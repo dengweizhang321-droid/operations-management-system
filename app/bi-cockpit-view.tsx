@@ -2,11 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { requestJson } from "@/lib/http/api-client";
+import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import { decodeBiCockpit, decodeBiFlowReply, flowData, inventoryData, operationsData, type BiCockpit, type BiMetric, type BiSource, type BiFlowMetric } from "@/lib/bi/cockpit-contract";
 import { salesRangeMap, type SalesRangeLabel, type CurrentUser } from "./module-view-shared";
 import styles from "./bi-cockpit-view.module.css";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import { AnimatedBarTrendChart } from "./ui/charts/AnimatedBarTrendChart";
+import { BiCockpitSkeleton } from "./ui/skeleton";
 
 const count = (n: number | null | undefined) => n == null ? "—" : new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(n);
 const money = (n: number | null | undefined) => n == null ? "—" : new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n / 100);
@@ -35,11 +37,11 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
 }) {
   const [platform, setPlatform] = useState(""), [shop, setShop] = useState(""), [mine, setMine] = useState(false);
   const [flowPlatform, setFlowPlatform] = useState(""), [flowShop, setFlowShop] = useState(""), [dimension, setDimension] = useState<"platform" | "shop">("shop");
-  const [refresh, setRefresh] = useState(0), [result, setResult] = useState<{ key: string; data: BiCockpit } | null>(null);
+  const [refresh, setRefresh] = useState(0), [result, setResult] = useState<{ key: string; data: BiCockpit; savedAt?: number; fromCache?: boolean } | null>(null);
   const [optionCache, setOptionCache] = useState<{ identity: string; items: BiCockpit["erp"]["options"] }>({ identity: "", items: [] }), [loading, setLoading] = useState(true), [error, setError] = useState("");
   const [editing, setEditing] = useState(false), [group, setGroup] = useState("");
-  const [flowResult, setFlowResult] = useState<{ key: string; source: BiSource } | null>(null), [flowLoading, setFlowLoading] = useState(false), [flowError, setFlowError] = useState("");
-  const generation = useRef(0), apiRange = salesRangeMap[range];
+  const [flowResult, setFlowResult] = useState<{ key: string; source: BiSource; window: { startDate: string; endDate: string } } | null>(null), [flowLoading, setFlowLoading] = useState(false), [flowError, setFlowError] = useState("");
+  const generation = useRef(0), flowGeneration = useRef(0), apiRange = salesRangeMap[range];
   const query = useMemo(() => {
     const params = new URLSearchParams({ range: apiRange, mine: mine ? "1" : "0", deferFlow: "1" });
     if (apiRange === "custom") { params.set("startDate", customStartDate); params.set("endDate", customEndDate); }
@@ -47,37 +49,65 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
     return params.toString();
   }, [apiRange, customStartDate, customEndDate, platform, shop, mine]);
   const identity = JSON.stringify([currentUser?.email, currentUser?.role, currentUser?.scopeRestricted, currentUser?.displayName]);
+  const principalKey = currentUser?.email ? identity : "";
   const requestKey = `${identity}:${query}`;
-  const options = optionCache.identity === identity ? optionCache.items : [];
+  const cachedEntry = useMemo(
+    () => (principalKey ? readViewSnapshot<BiCockpit>(principalKey, "bi-cockpit", query) : null),
+    [principalKey, query],
+  );
+  const options = optionCache.identity === identity ? optionCache.items : (cachedEntry?.value.erp.options ?? []);
   useEffect(() => {
     const attempt = ++generation.current, controller = new AbortController(); setLoading(true); setError("");
     void requestJson<unknown>(`/api/bi/cockpit?${query}`, { signal: controller.signal }).then(raw => {
       const data = decodeBiCockpit(raw); if (controller.signal.aborted || attempt !== generation.current) return;
-      setResult({ key: requestKey, data }); setOptionCache({ identity, items: data.erp.options });
+      if (principalKey) writeViewSnapshot(principalKey, "bi-cockpit", query, data, 90_000);
+      setResult({ key: requestKey, data, savedAt: Date.now(), fromCache: false }); setOptionCache({ identity, items: data.erp.options });
     }).catch(reason => { if (!controller.signal.aborted && attempt === generation.current) setError(reason instanceof Error ? reason.message : "BI读取失败"); })
       .finally(() => { if (attempt === generation.current) setLoading(false); });
     return () => controller.abort();
-  }, [query, requestKey, identity, refresh]);
-  const data = result?.key === requestKey ? result.data : null;
-  const flowKey = `${requestKey}:${flowPlatform}:${flowShop}`;
-  const needsFlow = Boolean(flowPlatform || flowShop || data?.sources.flow.reasonCode === "deferred");
+  }, [query, requestKey, identity, principalKey, refresh]);
+  const data = result?.key === requestKey ? result.data : (cachedEntry?.value ?? null);
+  const showingCached = result?.key !== requestKey && Boolean(cachedEntry);
+  const flowQuery = useMemo(() => {
+    const params = new URLSearchParams(query);
+    params.delete("mine");
+    if (flowPlatform) params.set("flowPlatform", flowPlatform);
+    if (flowShop) params.set("flowShop", flowShop);
+    return params.toString();
+  }, [query, flowPlatform, flowShop]);
+  const flowKey = `${identity}:${flowQuery}`;
+  const cachedFlowEntry = useMemo(
+    () => (principalKey ? readViewSnapshot<{ source: BiSource; window: { startDate: string; endDate: string } }>(principalKey, "bi-flow", flowQuery) : null),
+    [principalKey, flowQuery],
+  );
+  // 与主 cockpit 从第 0ms 并行发出，且不再依赖 data 对象引用，彻底解决串行等待与刷新双发。
   useEffect(() => {
-    if (!data || !needsFlow) { setFlowLoading(false); return; }
-    const controller = new AbortController(), params = new URLSearchParams(query);
-    params.delete("mine"); if (flowPlatform) params.set("flowPlatform", flowPlatform); if (flowShop) params.set("flowShop", flowShop);
+    const attempt = ++flowGeneration.current, controller = new AbortController();
     setFlowLoading(true); setFlowError("");
-    void requestJson<unknown>(`/api/bi/flow?${params}`, { signal: controller.signal }).then(raw => {
+    void requestJson<unknown>(`/api/bi/flow?${flowQuery}`, { signal: controller.signal }).then(raw => {
       const reply = decodeBiFlowReply(raw);
-      if (reply.window.startDate !== data.erp.periods.current.startDate || reply.window.endDate !== data.erp.periods.current.endDate) throw new Error("经营日期已变化，请刷新驾驶舱");
-      if (!controller.signal.aborted) setFlowResult({ key: flowKey, source: reply.source });
-    }).catch(reason => { if (!controller.signal.aborted) setFlowError(reason instanceof Error ? reason.message : "流量读取失败"); })
-      .finally(() => { if (!controller.signal.aborted) setFlowLoading(false); });
+      if (controller.signal.aborted || attempt !== flowGeneration.current) return;
+      const entry = { source: reply.source, window: reply.window };
+      if (principalKey) writeViewSnapshot(principalKey, "bi-flow", flowQuery, entry, 90_000);
+      setFlowResult({ key: flowKey, ...entry });
+    }).catch(reason => { if (!controller.signal.aborted && attempt === flowGeneration.current) setFlowError(reason instanceof Error ? reason.message : "流量读取失败"); })
+      .finally(() => { if (attempt === flowGeneration.current) setFlowLoading(false); });
     return () => controller.abort();
-  }, [data, flowPlatform, flowShop, flowKey, query, refresh, needsFlow]);
-  const controls = <div className={styles.controls}><label>平台<select value={platform} onChange={event => { setPlatform(event.target.value); setShop(""); setFlowPlatform(""); setFlowShop(""); }}><option value="">全部平台</option>{[...new Set(options.map(row => row.platform))].map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={shop} onChange={event => { setShop(event.target.value); setFlowPlatform(""); setFlowShop(""); }} disabled={!platform}><option value="">全部店铺</option>{options.filter(row => row.platform === platform).map(row => <option key={row.shop}>{row.shop}</option>)}</select></label><button onClick={() => setRefresh(n => n + 1)} disabled={loading}>{loading ? "读取中…" : "刷新"}</button></div>;
-  if (!data) return <div className={styles.root}><div className={styles.toolbar}>{controls}</div><section className={styles.empty} role={error ? "alert" : "status"}><strong>{error ? "BI经营驾驶舱暂不可用" : "正在读取经营驾驶舱"}</strong><p>{error || "读取ERP销售、运营事务、库存及网店经营来源"}</p>{error && <button onClick={() => setRefresh(n => n + 1)}>重新读取</button>}</section></div>;
+  }, [flowQuery, flowKey, principalKey, refresh]);
+  const controls = <div className={styles.controls}>{showingCached && loading && <span className="swr-refresh-pill" role="status"><i className="swr-refresh-dot" aria-hidden="true" />上次结果（{formatSnapshotAge(cachedEntry?.savedAt)}）· 后台同步中</span>}<label>平台<select value={platform} onChange={event => { setPlatform(event.target.value); setShop(""); setFlowPlatform(""); setFlowShop(""); }}><option value="">全部平台</option>{[...new Set(options.map(row => row.platform))].map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={shop} onChange={event => { setShop(event.target.value); setFlowPlatform(""); setFlowShop(""); }} disabled={!platform}><option value="">全部店铺</option>{options.filter(row => row.platform === platform).map(row => <option key={row.shop}>{row.shop}</option>)}</select></label><button onClick={() => setRefresh(n => n + 1)} disabled={loading}>{loading ? "读取中…" : "刷新"}</button></div>;
+  const activeFlowRecord = flowResult?.key === flowKey ? flowResult : cachedFlowEntry?.value ?? null;
+  if (!data) {
+    if (error) return <div className={styles.root}><div className={styles.toolbar}>{controls}</div><section className={styles.empty} role="alert"><strong>BI经营驾驶舱暂不可用</strong><p>{error}</p><button onClick={() => setRefresh(n => n + 1)}>重新读取</button></section></div>;
+    return <div className={styles.root}><div className={styles.toolbar}>{controls}</div><BiCockpitSkeleton stageText={activeFlowRecord ? "网店流量已就绪，正在并行汇总 ERP 销售、目标、库存与待办…" : "正在并行读取 ERP 销售、经营目标、库存健康、运营待办与网店流量…"} /></div>;
+  }
   const erp = data.erp, current = erp.sales.current;
-  const localFlowSource: BiSource = needsFlow ? flowResult?.key === flowKey ? flowResult.source : { source: "flow", status: "unavailable", revision: null, data: null } : data.sources.flow;
+  const flowWindowMismatch = Boolean(activeFlowRecord && (activeFlowRecord.window.startDate !== erp.periods.current.startDate || activeFlowRecord.window.endDate !== erp.periods.current.endDate));
+  const localFlowSource: BiSource = flowWindowMismatch
+    ? { source: "flow", status: "unavailable", revision: null, reasonCode: "revision_changed", data: null }
+    : activeFlowRecord
+      ? activeFlowRecord.source
+      : { source: "flow", status: "unavailable", revision: null, reasonCode: flowLoading ? "deferred" : undefined, data: null };
+  const effectiveFlowError = flowWindowMismatch ? "经营日期已变化，请刷新驾驶舱" : flowError;
   const ops = operationsData(data.sources.operations), inventory = inventoryData(data.sources.inventory), flow = flowData(localFlowSource);
   const declines = erp.shops.filter(row => row.yoy !== null && row.yoy < 0), unknownShops = erp.shops.filter(row => row.yoy === null).length;
   const activeGroup = ops?.groups.find(row => row.key === group);
@@ -118,7 +148,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       </Card>
       <Card title="网店流量与转化" hint="SPU商品日 · 平台成交口径 · 与经营选期一致" full actions={action("shop", "查看店铺明细", "outlets")}>
         <div className={styles.flowControls}><label>平台<select value={flowPlatform} onChange={event => { setFlowPlatform(event.target.value); setFlowShop(""); }}><option value="">全部适用平台</option>{["京东", "天猫"].filter(value => !platform || platform === value).map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={flowShop} onChange={event => { const pair = event.target.value; setFlowShop(pair); if (pair) setFlowPlatform((JSON.parse(pair) as [string, string])[0]); }} disabled={!flow || flow.status !== "ready"}><option value="">全部适用店铺</option>{flow?.options.map(row => <option key={`${row.platform}:${row.shopName}`} value={JSON.stringify([row.platform, row.shopName])}>{row.platform} · {row.shopName}</option>)}</select></label><div className={styles.segment}>{(["platform", "shop"] as const).map(value => <button key={value} aria-pressed={dimension === value} onClick={() => setDimension(value)}>按{value === "platform" ? "平台" : "店铺"}</button>)}</div></div>
-        {!flow || flow.status !== "ready" ? <Missing source={localFlowSource} text={flowLoading ? "正在读取网店流量…" : flowError || (flow?.reasonCode === "erp_store_mapping_unverified" ? "ERP店铺与平台店铺映射尚未确认，请先核对映射" : flow?.reasonCode === "parent_platform_unmapped" ? "当前ERP平台尚未接入网店流量来源" : undefined)} /> : <div className={styles.flowLayout}><div className={styles.flowStats}>{[["访客累计", "visitors", false], ["累计成交转化率", "conversion", true], ["平台成交额（元）", "payment", false], ["推广占比", "spendRate", true]].map(([label, key, ratio]) => <article key={String(key)}><span>{label}</span><strong><FlowValue metric={flow.summary[String(key)]} ratio={Boolean(ratio)} /></strong><small>环比 {flow.comparisons?.[String(key)]?.status === "available" ? flow.comparisons[String(key)].method === "percentage_points" ? `${flow.comparisons[String(key)].value?.toFixed(1)} 个百分点` : rate(flow.comparisons[String(key)].value) : "不可比"}</small></article>)}</div><div className={styles.table}><table><thead><tr><th>{dimension === "platform" ? "平台" : "店铺"}</th><th>访客累计</th><th>转化率</th><th>推广 ROI</th></tr></thead><tbody>{flowRows?.map(row => <tr key={`${row.platform}:${row.name}`}><td>{row.name}</td><td><FlowValue metric={row.metrics.visitors} /></td><td><FlowValue metric={row.metrics.conversion} ratio /></td><td><FlowValue metric={row.metrics.roas} /></td></tr>)}</tbody></table></div></div>}
+        {!flow || flow.status !== "ready" ? <Missing source={localFlowSource} text={flowLoading ? "正在读取网店流量…" : effectiveFlowError || (flow?.reasonCode === "erp_store_mapping_unverified" ? "ERP店铺与平台店铺映射尚未确认，请先核对映射" : flow?.reasonCode === "parent_platform_unmapped" ? "当前ERP平台尚未接入网店流量来源" : undefined)} /> : <div className={styles.flowLayout}><div className={styles.flowStats}>{[["访客累计", "visitors", false], ["累计成交转化率", "conversion", true], ["平台成交额（元）", "payment", false], ["推广占比", "spendRate", true]].map(([label, key, ratio]) => <article key={String(key)}><span>{label}</span><strong><FlowValue metric={flow.summary[String(key)]} ratio={Boolean(ratio)} /></strong><small>环比 {flow.comparisons?.[String(key)]?.status === "available" ? flow.comparisons[String(key)].method === "percentage_points" ? `${flow.comparisons[String(key)].value?.toFixed(1)} 个百分点` : rate(flow.comparisons[String(key)].value) : "不可比"}</small></article>)}</div><div className={styles.table}><table><thead><tr><th>{dimension === "platform" ? "平台" : "店铺"}</th><th>访客累计</th><th>转化率</th><th>推广 ROI</th></tr></thead><tbody>{flowRows?.map(row => <tr key={`${row.platform}:${row.name}`}><td>{row.name}</td><td><FlowValue metric={row.metrics.visitors} /></td><td><FlowValue metric={row.metrics.conversion} ratio /></td><td><FlowValue metric={row.metrics.roas} /></td></tr>)}</tbody></table></div></div>}
         <details className={styles.explain}><summary>流量指标口径</summary>京东、天猫各取SPU单一数据集，不叠加SKU。访客累计是商品×日累计，不是店铺去重UV；跨平台推广归因不同，不合并ROI。未覆盖的指标显示“—”。平台、店铺局部选择继承上方ERP范围。</details>
       </Card>
     </div>

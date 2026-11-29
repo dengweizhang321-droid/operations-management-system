@@ -5,6 +5,7 @@ import "./shell/top-navigation.css";
 import "./styles/shared-theme.css";
 import "./ui/charts/charts.css";
 import "./styles/layout-overhaul.css";
+import "./styles/perceived-speed.css";
 
 const title = "电商运营中台";
 const description = "销售、库存、商品与运营事务一体化管理平台。";

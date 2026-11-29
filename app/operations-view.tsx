@@ -828,12 +828,15 @@ export default function OperationsView({ currentUser, moduleView, onModuleViewCh
     try {
       const summaryParams = new URLSearchParams(commonParams);
       summaryParams.set("page", "1"); summaryParams.set("pageSize", "1");
-      const [payload, overduePayload, todayPayload, commonSummaryPayload] = await Promise.all([
-        requestJson<TaskListPayload>(`/api/workflow/tasks?${listParams}`, { signal }),
-        (overdueParams.get("dueFrom") && overdueParams.get("dueTo") && overdueParams.get("dueFrom")! >= overdueParams.get("dueTo")! ? Promise.resolve({ items: [], pagination: { total: 0 } } as TaskListPayload) : requestJson<TaskListPayload>(`/api/workflow/tasks?${overdueParams}`, { signal })),
-        (todayParams.get("dueFrom") && todayParams.get("dueTo") && todayParams.get("dueFrom")! >= todayParams.get("dueTo")! ? Promise.resolve({ items: [], pagination: { total: 0 } } as TaskListPayload) : requestJson<TaskListPayload>(`/api/workflow/tasks?${todayParams}`, { signal })),
-        statusFilter === "overdue" || statusFilter === "today" ? requestJson<TaskListPayload>(`/api/workflow/tasks?${summaryParams}`, { signal }) : Promise.resolve(null),
-      ]);
+      // 仅翻页追加时只请求当前页列表，不重复拉取未变的逾期/今日/汇总计数接口。
+      const [payload, overduePayload, todayPayload, commonSummaryPayload] = append
+        ? [await requestJson<TaskListPayload>(`/api/workflow/tasks?${listParams}`, { signal }), null, null, null]
+        : await Promise.all([
+          requestJson<TaskListPayload>(`/api/workflow/tasks?${listParams}`, { signal }),
+          (overdueParams.get("dueFrom") && overdueParams.get("dueTo") && overdueParams.get("dueFrom")! >= overdueParams.get("dueTo")! ? Promise.resolve({ items: [], pagination: { total: 0 } } as TaskListPayload) : requestJson<TaskListPayload>(`/api/workflow/tasks?${overdueParams}`, { signal })),
+          (todayParams.get("dueFrom") && todayParams.get("dueTo") && todayParams.get("dueFrom")! >= todayParams.get("dueTo")! ? Promise.resolve({ items: [], pagination: { total: 0 } } as TaskListPayload) : requestJson<TaskListPayload>(`/api/workflow/tasks?${todayParams}`, { signal })),
+          statusFilter === "overdue" || statusFilter === "today" ? requestJson<TaskListPayload>(`/api/workflow/tasks?${summaryParams}`, { signal }) : Promise.resolve(null),
+        ]);
       if (generation !== taskGeneration.current) return;
       const rawItems = Array.isArray(payload.items) ? payload.items : [];
       if (payload.facets) setTaskFacets(payload.facets);
@@ -866,20 +869,22 @@ export default function OperationsView({ currentUser, moduleView, onModuleViewCh
         returned: payload.pagination?.returned ?? nextItems.length,
         truncated: payload.pagination?.truncated ?? targetPage * TASK_PAGE_SIZE < legacyVisible.length,
       });
-      const fallbackSummary = {
-        total: legacyPool.length,
-        pending: legacyPool.filter((item) => item.status === "待开始").length,
-        inProgress: legacyPool.filter((item) => item.status === "工作中").length,
-        completed: legacyPool.filter((item) => item.status === "已完成").length,
-        open: legacyPool.filter((item) => item.status !== "已完成").length,
-      };
-      setTaskSummary(commonSummaryPayload?.summary ?? payload.summary ?? fallbackSummary);
-      const overdueFallback = (overduePayload.items ?? []).filter((item) => item.status !== "已完成" && item.due !== "待排期" && item.due < today).length;
-      const todayFallback = (todayPayload.items ?? []).filter((item) => item.status !== "已完成" && item.due === today).length;
-      setDueKpis({
-        overdue: overduePayload.pagination?.total ?? overdueFallback,
-        dueToday: todayPayload.pagination?.total ?? todayFallback,
-      });
+      if (!append) {
+        const fallbackSummary = {
+          total: legacyPool.length,
+          pending: legacyPool.filter((item) => item.status === "待开始").length,
+          inProgress: legacyPool.filter((item) => item.status === "工作中").length,
+          completed: legacyPool.filter((item) => item.status === "已完成").length,
+          open: legacyPool.filter((item) => item.status !== "已完成").length,
+        };
+        setTaskSummary(commonSummaryPayload?.summary ?? payload.summary ?? fallbackSummary);
+        const overdueFallback = (overduePayload?.items ?? []).filter((item) => item.status !== "已完成" && item.due !== "待排期" && item.due < today).length;
+        const todayFallback = (todayPayload?.items ?? []).filter((item) => item.status !== "已完成" && item.due === today).length;
+        setDueKpis({
+          overdue: overduePayload?.pagination?.total ?? overdueFallback,
+          dueToday: todayPayload?.pagination?.total ?? todayFallback,
+        });
+      }
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === "AbortError") return;
       if (generation !== taskGeneration.current) return;

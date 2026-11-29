@@ -279,24 +279,38 @@ export default function TableColumnFilters() {
       return { visibleRows: totalRows, totalRows };
     }
     const filters = filtersFor(table);
+    const hasActiveFilters = Array.from(filters.values()).some((values) => values.size > 0);
     const rows = tableRows(table);
     let visibleRows = 0;
-    for (const row of rows) {
-      if (Array.from(row.cells).some((cell) => cell.colSpan > 1)) {
+    let totalRows = 0;
+    if (!hasActiveFilters) {
+      // 无活跃列筛选时跳过逐单元格文本扫描，显著降低大表格挂载与翻页的主线程耗时。
+      for (const row of rows) {
         row.classList.remove("column-filter-row-hidden");
-        continue;
+        if (!Array.from(row.cells).some((cell) => cell.colSpan > 1)) {
+          totalRows += 1;
+          visibleRows += 1;
+        }
       }
-      const values = Array.from(row.cells).map((cell) => tableCellFilterValues(cell));
-      const visible = tableRowMatchesColumnFilters(values, filters);
-      row.classList.toggle("column-filter-row-hidden", !visible);
-      if (visible) visibleRows += 1;
+    } else {
+      for (const row of rows) {
+        if (Array.from(row.cells).some((cell) => cell.colSpan > 1)) {
+          row.classList.remove("column-filter-row-hidden");
+          continue;
+        }
+        totalRows += 1;
+        const values = Array.from(row.cells).map((cell) => tableCellFilterValues(cell));
+        const visible = tableRowMatchesColumnFilters(values, filters);
+        row.classList.toggle("column-filter-row-hidden", !visible);
+        if (visible) visibleRows += 1;
+      }
     }
     for (const header of Array.from(table.querySelectorAll<HTMLTableCellElement>("thead th"))) {
-      header.dataset.columnFilterActive = filters.get(header.cellIndex)?.size ? "true" : "false";
+      header.dataset.columnFilterActive = hasActiveFilters && filters.get(header.cellIndex)?.size ? "true" : "false";
     }
     table.dataset.columnFilterVisibleRows = String(visibleRows);
-    table.dataset.columnFilterTotalRows = String(rows.filter((row) => !Array.from(row.cells).some((cell) => cell.colSpan > 1)).length);
-    return { visibleRows, totalRows: Number(table.dataset.columnFilterTotalRows) };
+    table.dataset.columnFilterTotalRows = String(totalRows);
+    return { visibleRows, totalRows };
   }, [filtersFor]);
 
   const prepareTable = useCallback((table: HTMLTableElement) => {

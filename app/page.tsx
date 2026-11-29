@@ -4,6 +4,7 @@ import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, use
 import type { ReactNode, RefObject } from "react";
 import packageInfo from "../package.json";
 import { requestJson } from "@/lib/http/api-client";
+import { syncViewCachePrincipal } from "@/lib/http/view-cache";
 import {
   createAiPageContext,
   normalizeAiPageFilters,
@@ -70,23 +71,31 @@ import { SearchableSelect } from "./ui/searchable-select";
 import TableColumnFilters from "./ui/table-column-filters";
 
 const { Component: MarketView, controller: marketCode } = createReloadableLazy("market", () => import("./market-view"));
-const { Component: N8nWorkflowView } = createReloadableLazy("n8n_workflows", () => import("./n8n-workflow-view"));
-const { Component: OperationsView } = createReloadableLazy("workflow", () => import("./operations-view"));
-const { Component: SettingsView } = createReloadableLazy("settings", () => import("./settings-view"));
+const { Component: N8nWorkflowView, controller: n8nWorkflowCode } = createReloadableLazy("n8n_workflows", () => import("./n8n-workflow-view"));
+const { Component: OperationsView, controller: operationsCode } = createReloadableLazy("workflow", () => import("./operations-view"));
+const { Component: SettingsView, controller: settingsCode } = createReloadableLazy("settings", () => import("./settings-view"));
 const GlobalSearchDialog = lazy(() => import("./global-search-dialog"));
-const { Component: CustomerServiceView } = createReloadableLazy("customer_service", () => import("./customer-service-view"));
-const { Component: AiModuleView } = createReloadableLazy("ai", () => import("./ai-module-view"));
-const { Component: DashboardView } = createReloadableLazy("dashboard", () => import("./dashboard-module-view"));
-const { Component: ShopView } = createReloadableLazy("shop", () => import("./shop-module-view"));
+const { Component: CustomerServiceView, controller: customerServiceCode } = createReloadableLazy("customer_service", () => import("./customer-service-view"));
+const { Component: AiModuleView, controller: aiCode } = createReloadableLazy("ai", () => import("./ai-module-view"));
+const { Component: DashboardView, controller: dashboardCode } = createReloadableLazy("dashboard", () => import("./dashboard-module-view"));
+const { Component: ShopView, controller: shopCode } = createReloadableLazy("shop", () => import("./shop-module-view"));
 const { Component: SalesView, controller: salesCode } = createReloadableLazy("sales", () => import("./sales-module-view"));
 const { Component: InventoryView, controller: inventoryCode } = createReloadableLazy("inventory", () => import("./inventory-module-view"));
 const { Component: ProductView, controller: productCode } = createReloadableLazy("product", () => import("./product-module-view"));
-const { Component: ImportView } = createReloadableLazy("import", () => import("./import-module-view"));
+const { Component: ImportView, controller: importCode } = createReloadableLazy("import", () => import("./import-module-view"));
 const prepareNavigationModule = createNavigationPreloader({
   sales: salesCode.preload,
   inventory: inventoryCode.preload,
   product: productCode.preload,
   market: marketCode.preload,
+  dashboard: dashboardCode.preload,
+  shop: shopCode.preload,
+  workflow: operationsCode.preload,
+  customer_service: customerServiceCode.preload,
+  n8n_workflows: n8nWorkflowCode.preload,
+  import: importCode.preload,
+  settings: settingsCode.preload,
+  ai: aiCode.preload,
 });
 
 type GlobalSearchLoadBoundaryProps = {
@@ -268,11 +277,20 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    syncViewCachePrincipal(
+      currentUser
+        ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
+        : "",
+    );
+  }, [currentUser]);
+
+  useEffect(() => {
     if (shellLocationReady) prepareNavigationModule(active);
   }, [active, shellLocationReady]);
 
   const applyLocationState = useCallback(() => {
     const state = parseShellLocation(window.location.href);
+    prepareNavigationModule(state.module);
     const today = shanghaiIsoToday();
     const minDate = `${Number(today.slice(0, 4)) - 1}-01-01`;
     setActive(state.module);
@@ -454,8 +472,7 @@ export default function Home() {
       setShopContext(readBoundShopLocationContext(nextUrl, window.history.state, shopPresentationPrincipal));
     });
     closeMobileMenu();
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    window.scrollTo({ top: 0, behavior: reducedMotion ? "auto" : "smooth" });
+    window.scrollTo({ top: 0, behavior: "auto" });
     window.requestAnimationFrame(() => window.requestAnimationFrame(() => pageTitleRef.current?.focus()));
   }, [closeMobileMenu, currentShopLocation, setModuleViewSelection, shellPeriod, shopPresentationPrincipal, startModuleTransition]);
 
@@ -643,6 +660,7 @@ export default function Home() {
         collapsed={collapsed}
         mobileOpen={mobileMenu}
         onCloseMobile={closeMobileMenu}
+        transitionPending={moduleTransitionPending}
         sidebar={<SidebarNavigation active={active} activeView={activeModuleView} collapsed={collapsed} hrefForModule={hrefForModule} onNavigate={handleSidebarNavigate} onPrepareModule={prepareNavigationModule} onToggleCollapsed={toggleCollapsed} />}
         header={<GlobalHeader
           title={current.label}

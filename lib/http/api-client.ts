@@ -1,4 +1,5 @@
 import { ApiError } from "@/lib/http/api-error";
+import { beginNetworkActivity, endNetworkActivity } from "./network-activity";
 import { observeDuration, observeServerTiming, type PerformanceObserver } from "./performance";
 
 type JsonPrimitive = string | number | boolean | null;
@@ -141,52 +142,58 @@ export async function requestJsonObserved<T = unknown>(input: RequestInfo | URL,
 async function executeJson<T>(input: RequestInfo | URL, init: RequestJsonInit, options?: ObservedJsonOptions): Promise<T> {
   const signal = init.signal ?? options?.signal;
   if (options && signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
-  const headers = new Headers(init.headers);
-  if (!headers.has("accept")) headers.set("accept", "application/json");
-
-  const body = prepareBody(init.body, headers);
-  let response: Response;
-  const headersStarted = options?.observe ? performance.now() : 0;
+  const trackActivity = typeof window !== "undefined";
+  if (trackActivity) beginNetworkActivity();
   try {
-    response = await (options?.fetcher ?? fetch)(input, {
-      ...init,
-      ...(options ? { signal } : {}),
-      body,
-      headers,
-      credentials: init.credentials ?? "same-origin",
-      cache: init.cache ?? "no-store",
-    });
-  } catch (cause) {
-    if (isAbortError(cause)) throw cause;
-    throw new ApiError({
-      status: 0,
-      code: "network_error",
-      message: "网络请求失败",
-      cause,
-    });
-  }
+    const headers = new Headers(init.headers);
+    if (!headers.has("accept")) headers.set("accept", "application/json");
 
-  if (options?.observe) {
-    observeDuration(options.observe, "browser.headers", performance.now() - headersStarted);
-    observeServerTiming(response.headers.get("server-timing"), options.observe);
-  }
-  if (options && signal?.aborted) {
-    if (response.body) void response.body.cancel().catch(() => undefined);
-    throw new DOMException("The operation was aborted", "AbortError");
-  }
-  const payload = await readJson(response, options ? { ...options, signal } : undefined);
-  if (!response.ok) {
-    const errorPayload = parseErrorPayload(payload);
-    throw new ApiError({
-      status: response.status,
-      code:
-        typeof errorPayload?.code === "string" && errorPayload.code.trim()
-          ? errorPayload.code.trim()
-          : `http_${response.status}`,
-      message: errorMessage(errorPayload, response.status),
-      details: errorPayload?.details,
-    });
-  }
+    const body = prepareBody(init.body, headers);
+    let response: Response;
+    const headersStarted = options?.observe ? performance.now() : 0;
+    try {
+      response = await (options?.fetcher ?? fetch)(input, {
+        ...init,
+        ...(options ? { signal } : {}),
+        body,
+        headers,
+        credentials: init.credentials ?? "same-origin",
+        cache: init.cache ?? "no-store",
+      });
+    } catch (cause) {
+      if (isAbortError(cause)) throw cause;
+      throw new ApiError({
+        status: 0,
+        code: "network_error",
+        message: "网络请求失败",
+        cause,
+      });
+    }
 
-  return payload as T;
+    if (options?.observe) {
+      observeDuration(options.observe, "browser.headers", performance.now() - headersStarted);
+      observeServerTiming(response.headers.get("server-timing"), options.observe);
+    }
+    if (options && signal?.aborted) {
+      if (response.body) void response.body.cancel().catch(() => undefined);
+      throw new DOMException("The operation was aborted", "AbortError");
+    }
+    const payload = await readJson(response, options ? { ...options, signal } : undefined);
+    if (!response.ok) {
+      const errorPayload = parseErrorPayload(payload);
+      throw new ApiError({
+        status: response.status,
+        code:
+          typeof errorPayload?.code === "string" && errorPayload.code.trim()
+            ? errorPayload.code.trim()
+            : `http_${response.status}`,
+        message: errorMessage(errorPayload, response.status),
+        details: errorPayload?.details,
+      });
+    }
+
+    return payload as T;
+  } finally {
+    if (trackActivity) endNetworkActivity();
+  }
 }

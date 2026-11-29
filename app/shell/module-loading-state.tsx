@@ -1,10 +1,13 @@
 import type { ReactNode } from "react";
+import { DashboardGridSkeleton } from "../ui/skeleton";
 
-/** Region-local fallback; reserves a small stable footprint and exposes one status. */
+/** Region-local fallback; renders a layout-matched skeleton with one accessible status. */
 export default function ModuleLoadingState({ title, children }: { title: string; children?: ReactNode }) {
-  return <section className="panel data-state" role="status" aria-live="polite" aria-atomic="true" aria-busy="true" style={{ minHeight: 160 }}>
-    <span className="state-spinner" aria-hidden="true" />
-    <strong>{title}</strong>
-    {children && <p>{children}</p>}
-  </section>;
+  return (
+    <div className="data-state-skeleton" style={{ minHeight: 160 }}>
+      <DashboardGridSkeleton title={title} kpiCount={4} tableRows={5} showChart>
+        {children}
+      </DashboardGridSkeleton>
+    </div>
+  );
 }

@@ -16,9 +16,26 @@ export function NetshopModuleSlot({ active, renderers }: {
   return renderers[active]?.() ?? null;
 }
 
-export function NetshopNavigation({ active, onChange }: { active: NetshopView; onChange: (view: NetshopView) => void }) {
+export function NetshopNavigation({
+  active,
+  onChange,
+  onPrepareView,
+}: {
+  active: NetshopView;
+  onChange: (view: NetshopView) => void;
+  onPrepareView?: (view: NetshopView) => void;
+}) {
   return <div className="subnav outlet-subnav" role="tablist" aria-label="网店分析子版块">
-    {netshopViews.map((view, i) => <button type="button" key={view} role="tab" aria-selected={active === view} className={active === view ? "active" : ""} onClick={() => onChange(view)}>{labels[i]}</button>)}
+    {netshopViews.map((view, i) => <button
+      type="button"
+      key={view}
+      role="tab"
+      aria-selected={active === view}
+      className={active === view ? "active" : ""}
+      onMouseEnter={() => onPrepareView?.(view)}
+      onFocus={() => onPrepareView?.(view)}
+      onClick={() => onChange(view)}
+    >{labels[i]}</button>)}
     <button type="button" disabled title="待接入企业购明细">企业购分析</button>
     <button type="button" disabled title="待接入客服报表">客服分析</button>
   </div>;

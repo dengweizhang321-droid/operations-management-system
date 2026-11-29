@@ -1,5 +1,7 @@
 "use client";
 import { StableReadContent } from "./ui/stable-read-content";
+import { DashboardGridSkeleton } from "./ui/skeleton";
+import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import type { ReactNode } from "react";
 import { useAiPageDetails } from "./ai-page-context-provider";
 import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
@@ -214,13 +216,27 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
     setCategoryOptions({ key: categoryOptionsKey, payload });
   }, [categoryOptionsKey]);
   const debouncedProductQuery = useDebouncedValue(filters.productQuery);
+  const principalKey = currentUser?.email
+    ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
+    : "";
   const summaryKey = JSON.stringify([apiRange, customStartDate, customEndDate, filters.productQuery,
     filters.platforms, filters.outletKeys, filters.categories, currentUser]);
+  const cachedSummaryEntry = useMemo(
+    () => (principalKey ? readViewSnapshot<{ revision: string; payload: SalesSummaryProjection }>(principalKey, "sales-summary", summaryKey) : null),
+    [principalKey, summaryKey],
+  );
   const core = coreResult?.key === summaryKey ? coreResult : null;
   const full = fullResult?.key === summaryKey && (!core || (core.revision === fullResult.revision
     && core.payload.startDate === fullResult.payload.startDate && core.payload.endDate === fullResult.payload.endDate)) ? fullResult : null;
-  const summary = full?.payload ?? core?.payload ?? null;
-  const summaryComplete = !!full;
+  const liveSummary = full?.payload ?? core?.payload ?? null;
+  const showingCachedSummary = !liveSummary && Boolean(cachedSummaryEntry);
+  const summary = liveSummary ?? cachedSummaryEntry?.value.payload ?? null;
+  const summaryComplete = Boolean(full) || showingCachedSummary;
+  useEffect(() => {
+    if (full && principalKey) {
+      writeViewSnapshot(principalKey, "sales-summary", summaryKey, { revision: full.revision, payload: full.payload }, 90_000);
+    }
+  }, [full, principalKey, summaryKey]);
   const filterMetadataKey = JSON.stringify([customStartDate, customEndDate, currentUser]);
   const [filterMetadata, setFilterMetadata] = useState<{ key: string; options: SalesSharedFilterOptions } | null>(null);
   useEffect(() => {
@@ -372,17 +388,20 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
   if (activeTab === "finance") return <>{salesSubnav}{sharedFilterBar({ categories: false, product: false }, financeFilterOptions ?? salesFilterOptions)}<Suspense fallback={<section className="panel data-state" role="status">正在打开财报分析…</section>}><FinanceAnalysisView identity={currentUser} key={JSON.stringify(currentUser)} customStartDate={customStartDate} customEndDate={customEndDate} selectedPlatforms={filters.platforms} selectedShopKeys={filters.outletKeys} onDimensionFiltersChange={updateFinanceDimensionFilters} onFilterOptionsChange={setFinanceFilterOptions} /></Suspense></>;
   if (activeTab === "targets") return <>{salesSubnav}<Suspense fallback={<section className="panel data-state" role="status">正在打开目标进度…</section>}><FinanceTargetSettingsView key={JSON.stringify(currentUser)} canManageTargets={canManageTargets} /></Suspense></>;
 
+  const stableOwner = JSON.stringify([activeTab, customStartDate, customEndDate, currentUser]);
   const withSalesContent = (content: ReactNode) => <>{salesSubnav}{sharedFilterBar()}<StableReadContent
-    owner={JSON.stringify([activeTab, customStartDate, customEndDate, currentUser])} identity={currentUser}
-    pending={loading || !summaryComplete} complete={summaryComplete} error={Boolean(error)}>{content}</StableReadContent></>;
+    owner={stableOwner} identity={currentUser}
+    pending={loading && !summary} complete={Boolean(summary)} error={Boolean(error)}>{content}</StableReadContent></>;
 
   if (!summary && !error) {
     return withSalesContent(
-      <section className="panel data-state sales-data-state" role="status" aria-live="polite">
-          <span className="state-spinner" aria-hidden="true" />
-          <strong>正在读取{range}销售数据</strong>
-          <p>{customStartDate} 至 {customEndDate} · {readStatus}</p>
-        </section>
+      <DashboardGridSkeleton
+        title={`正在读取${range}销售数据`}
+        note={`${customStartDate} 至 ${customEndDate} · ${readStatus}`}
+        kpiCount={4}
+        tableRows={5}
+        showChart
+      />
     );
   }
 
@@ -417,49 +436,70 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
     .filter(Boolean)
     .join(" · ");
 
-  return withSalesContent(
+  // 分区稳定保护：核心 KPI 卡在 core 返回后即刻展示，不再被整页旧快照锁死到 full 结束；
+  // 下方图表与渠道明细独立保留旧结果直到 full 完成。
+  return (
     <>
-      <div className="sales-period-note sales-status-strip" role="status" aria-live="polite">
-        <div className="sales-status-strip-left">
-          <span><Dot tone="green" />已加载真实明细</span>
-          <strong>{rangeNote}</strong>
-          {sourceNote && <small title={sourceNote}>{sourceNote}</small>}
+      {salesSubnav}
+      {sharedFilterBar()}
+      <StableReadContent
+        owner={`${stableOwner}:core`}
+        identity={currentUser}
+        pending={loading && !liveSummary}
+        complete={Boolean(liveSummary)}
+        error={Boolean(error)}
+      >
+        <div className="sales-period-note sales-status-strip" role="status" aria-live="polite">
+          <div className="sales-status-strip-left">
+            <span><Dot tone="green" />已加载真实明细</span>
+            <strong>{rangeNote}</strong>
+            {sourceNote && <small title={sourceNote}>{sourceNote}</small>}
+          </div>
+          <div className="sales-status-strip-right">
+            {showingCachedSummary && loading && <span className="swr-refresh-pill"><i className="swr-refresh-dot" aria-hidden="true" />上次结果（{formatSnapshotAge(cachedSummaryEntry?.savedAt)}）· 后台同步中</span>}
+            <span className="sales-sync-state">{loading ? readStatus : error ? "更新未完成" : "全部区域已更新"}</span>
+            <button type="button" className="row-action" disabled={loading} onClick={() => setRetryKey((value) => value + 1)}>刷新销售数据</button>
+          </div>
         </div>
-        <div className="sales-status-strip-right">
-          <span className="sales-sync-state">{loading ? readStatus : error ? "更新未完成" : "全部区域已更新"}</span>
-          <button type="button" className="row-action" disabled={loading} onClick={() => setRetryKey((value) => value + 1)}>刷新销售数据</button>
-        </div>
-      </div>
-      {error && <section className="inventory-feedback inventory-feedback-error" role="alert"><span>!</span><div><strong>销售数据刷新失败</strong><p>{error}；已成功的同范围区域仍保留。</p></div><button className="row-action" onClick={() => setRetryKey((key) => key + 1)}>重试</button></section>}
-      {activeTab === "channel" ? (
-        <div className="data-refresh-region" aria-busy={loading}>{summaryComplete ? <ChannelAnalysisView channels={salesChannels} platforms={platforms} current={current} pagination={{ channel: summary.groupPagination?.shops, platform: summary.groupPagination?.platforms }} /> : <section className="panel data-state" role="status">{error ? "渠道明细未完成，请重试。" : "核心指标已就绪，正在读取渠道明细…"}</section>}</div>
-      ) : <>
-        <section className="metrics-grid sales-metrics-grid sales-metrics-primary data-refresh-region" aria-busy={loading}>
-          <MetricCard label="销售净额" value={formatCurrencyFromCents(current.netSalesCents)} change={formatChange(current.netSalesCents, previous?.netSalesCents)} hint={comparisonHint(current.netSalesCents, previous?.netSalesCents, yearAgo?.netSalesCents)} tone="green" />
-          <MetricCard label="销售额（GMV）" value={formatCurrencyFromCents(current.grossSalesCents)} change={formatChange(current.grossSalesCents, previous?.grossSalesCents)} hint={comparisonHint(current.grossSalesCents, previous?.grossSalesCents, yearAgo?.grossSalesCents)} tone="blue" />
-          <MetricCard label="订单毛利" value={formatCurrencyFromCents(current.grossProfitCents)} change={formatChange(current.grossProfitCents, previous?.grossProfitCents)} hint={comparisonHint(current.grossProfitCents, previous?.grossProfitCents, yearAgo?.grossProfitCents)} tone="purple" />
-          <MetricCard label="大毛利率" value={formatRate(current.grossMarginRate)} change={formatChange(rateAsPercent(current.grossMarginRate), rateAsPercent(previous?.grossMarginRate))} hint={comparisonHint(rateAsPercent(current.grossMarginRate), rateAsPercent(previous?.grossMarginRate), rateAsPercent(yearAgo?.grossMarginRate))} tone="green" />
-        </section>
-        <section className="sales-secondary-ribbon data-refresh-region" aria-label="销售辅助诊断指标" aria-busy={loading}>
-          {[
-            { label: "净销量", value: formatCount(current.netQuantity), change: formatChange(current.netQuantity, previous?.netQuantity), hint: comparisonHint(current.netQuantity, previous?.netQuantity, yearAgo?.netQuantity) },
-            { label: "客单价", value: formatCurrencyFromCents(current.averageOrderValueCents), change: formatChange(current.averageOrderValueCents, previous?.averageOrderValueCents), hint: comparisonHint(current.averageOrderValueCents, previous?.averageOrderValueCents, yearAgo?.averageOrderValueCents) },
-            { label: "退货金额", value: formatCurrencyFromCents(current.refundAmountCents), change: formatChange(current.refundAmountCents, previous?.refundAmountCents), hint: comparisonHint(current.refundAmountCents, previous?.refundAmountCents, yearAgo?.refundAmountCents) },
-            { label: "退货率", value: formatRate(current.refundRate), change: formatChange(rateAsPercent(current.refundRate), rateAsPercent(previous?.refundRate)), hint: comparisonHint(rateAsPercent(current.refundRate), rateAsPercent(previous?.refundRate), rateAsPercent(yearAgo?.refundRate)) },
-          ].map((metric) => (
-            <article key={metric.label} className="sales-ribbon-item">
-              <div>
-                <span>{metric.label}</span>
-                <strong>{metric.value}</strong>
-              </div>
-              <div className="sales-ribbon-meta">
-                {metric.change && <b className={metric.change.startsWith("-") ? "down" : metric.change.startsWith("+") ? "up" : ""}>{metric.change}</b>}
-                <small>{metric.hint}</small>
-              </div>
-            </article>
-          ))}
-        </section>
-        {summaryComplete ? <><section className="split-panels data-refresh-region" aria-busy={loading}>
+        {error && <section className="inventory-feedback inventory-feedback-error" role="alert"><span>!</span><div><strong>销售数据刷新失败</strong><p>{error}；已成功的同范围区域仍保留。</p></div><button className="row-action" onClick={() => setRetryKey((key) => key + 1)}>重试</button></section>}
+        {activeTab !== "channel" && <>
+          <section className="metrics-grid sales-metrics-grid sales-metrics-primary data-refresh-region" aria-busy={loading && !liveSummary}>
+            <MetricCard label="销售净额" value={formatCurrencyFromCents(current.netSalesCents)} change={formatChange(current.netSalesCents, previous?.netSalesCents)} hint={comparisonHint(current.netSalesCents, previous?.netSalesCents, yearAgo?.netSalesCents)} tone="green" />
+            <MetricCard label="销售额（GMV）" value={formatCurrencyFromCents(current.grossSalesCents)} change={formatChange(current.grossSalesCents, previous?.grossSalesCents)} hint={comparisonHint(current.grossSalesCents, previous?.grossSalesCents, yearAgo?.grossSalesCents)} tone="blue" />
+            <MetricCard label="订单毛利" value={formatCurrencyFromCents(current.grossProfitCents)} change={formatChange(current.grossProfitCents, previous?.grossProfitCents)} hint={comparisonHint(current.grossProfitCents, previous?.grossProfitCents, yearAgo?.grossProfitCents)} tone="purple" />
+            <MetricCard label="大毛利率" value={formatRate(current.grossMarginRate)} change={formatChange(rateAsPercent(current.grossMarginRate), rateAsPercent(previous?.grossMarginRate))} hint={comparisonHint(rateAsPercent(current.grossMarginRate), rateAsPercent(previous?.grossMarginRate), rateAsPercent(yearAgo?.grossMarginRate))} tone="green" />
+          </section>
+          <section className="sales-secondary-ribbon data-refresh-region" aria-label="销售辅助诊断指标" aria-busy={loading && !liveSummary}>
+            {[
+              { label: "净销量", value: formatCount(current.netQuantity), change: formatChange(current.netQuantity, previous?.netQuantity), hint: comparisonHint(current.netQuantity, previous?.netQuantity, yearAgo?.netQuantity) },
+              { label: "客单价", value: formatCurrencyFromCents(current.averageOrderValueCents), change: formatChange(current.averageOrderValueCents, previous?.averageOrderValueCents), hint: comparisonHint(current.averageOrderValueCents, previous?.averageOrderValueCents, yearAgo?.averageOrderValueCents) },
+              { label: "退货金额", value: formatCurrencyFromCents(current.refundAmountCents), change: formatChange(current.refundAmountCents, previous?.refundAmountCents), hint: comparisonHint(current.refundAmountCents, previous?.refundAmountCents, yearAgo?.refundAmountCents) },
+              { label: "退货率", value: formatRate(current.refundRate), change: formatChange(rateAsPercent(current.refundRate), rateAsPercent(previous?.refundRate)), hint: comparisonHint(rateAsPercent(current.refundRate), rateAsPercent(previous?.refundRate), rateAsPercent(yearAgo?.refundRate)) },
+            ].map((metric) => (
+              <article key={metric.label} className="sales-ribbon-item">
+                <div>
+                  <span>{metric.label}</span>
+                  <strong>{metric.value}</strong>
+                </div>
+                <div className="sales-ribbon-meta">
+                  {metric.change && <b className={metric.change.startsWith("-") ? "down" : metric.change.startsWith("+") ? "up" : ""}>{metric.change}</b>}
+                  <small>{metric.hint}</small>
+                </div>
+              </article>
+            ))}
+          </section>
+        </>}
+      </StableReadContent>
+      <StableReadContent
+        owner={`${stableOwner}:detail`}
+        identity={currentUser}
+        pending={loading || !full}
+        complete={Boolean(full)}
+        error={Boolean(error)}
+      >
+        {activeTab === "channel" ? (
+          <div className="data-refresh-region" aria-busy={loading}>{summaryComplete ? <ChannelAnalysisView channels={salesChannels} platforms={platforms} current={current} pagination={{ channel: summary.groupPagination?.shops, platform: summary.groupPagination?.platforms }} /> : <DashboardGridSkeleton title="核心指标已就绪，正在读取渠道明细…" kpiCount={0} tableRows={6} showChart={false} />}</div>
+        ) : summaryComplete ? <><section className="split-panels data-refresh-region" aria-busy={loading}>
           <article className="panel">
             <SectionHeader title="渠道销售构成" note="按销售净额统计渠道占比，并展示各渠道净销售同比" />
             <div className="channel-chart">
@@ -506,8 +546,8 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
             <div className="insight-card"><span>数据口径</span><p>渠道构成与订单行数来自当前周期销售明细；大毛利率统一按（分摊后金额 − 货品成本）÷ 分摊后金额计算，不扣费用分摊。</p></div>
           </article>
         </section>
-        <section className="product-situation-grid data-refresh-region" aria-busy={loading}><ProductSalesTrend daily={summary?.daily ?? []} selectedProductCount={productQueries.length} /><ShopSalesDistribution shops={summary?.outlets ?? []} /></section></> : <section className="panel data-state" role="status">{error ? "趋势与渠道读取未完成，请重试。" : "核心指标已就绪，正在读取趋势与渠道…"}</section>}
-      </>}
+        <section className="product-situation-grid data-refresh-region" aria-busy={loading}><ProductSalesTrend daily={summary?.daily ?? []} selectedProductCount={productQueries.length} /><ShopSalesDistribution shops={summary?.outlets ?? []} /></section></> : <DashboardGridSkeleton title={error ? "趋势与渠道读取未完成，请重试。" : "核心指标已就绪，正在读取趋势与渠道…"} kpiCount={0} tableRows={0} showChart />}
+      </StableReadContent>
     </>
   );
 }

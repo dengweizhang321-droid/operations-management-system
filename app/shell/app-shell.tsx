@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import TopProgressBar from "../ui/top-progress-bar";
 
 type AppShellProps = {
   collapsed: boolean;
@@ -13,6 +14,7 @@ type AppShellProps = {
   onCloseMobile: () => void;
   sidebar: ReactNode;
   header: ReactNode;
+  transitionPending?: boolean;
   children: ReactNode;
 };
 
@@ -57,6 +59,7 @@ export default function AppShell({
   onCloseMobile,
   sidebar,
   header,
+  transitionPending = false,
   children,
 }: AppShellProps) {
   const shellRef = useRef<HTMLDivElement>(null);
@@ -178,6 +181,7 @@ export default function AppShell({
           />
         )}
         <div className="masthead-tools" inert={mobileDrawerActive || undefined}>{header}</div>
+        <TopProgressBar pending={transitionPending} />
       </div>
       <main id="main-content" className="workspace" inert={mobileDrawerActive || undefined}>
         {children}
