@@ -809,3 +809,65 @@
     box-shadow: none;
   }
 }
+
+/* Decoupled viewport logical width (zoom) & independent font scale */
+html[data-ui-viewport-scaled="true"] .app-shell.top-navigation-shell .workspace {
+  zoom: var(--ui-viewport-scale, 1);
+  --app-workspace-sticky-offset: calc(var(--app-sticky-offset, 56px) / var(--ui-viewport-scale, 1));
+}
+
+html[data-ui-viewport-scaled="true"] .top-navigation-shell .content.content-ai-chat {
+  height: calc((100dvh - var(--app-sticky-offset, 56px)) / var(--ui-viewport-scale, 1));
+}
+
+html[data-ui-font-scaled="true"] .app-shell.top-navigation-shell .workspace {
+  --font-size-micro: calc(11px * var(--ui-effective-font-scale, 1));
+  --font-size-caption: calc(12px * var(--ui-effective-font-scale, 1));
+  --font-size-label: calc(13px * var(--ui-effective-font-scale, 1));
+  --font-size-body: calc(14px * var(--ui-effective-font-scale, 1));
+  --font-size-card-title: calc(16px * var(--ui-effective-font-scale, 1));
+  --font-size-heading: calc(18px * var(--ui-effective-font-scale, 1));
+  --font-size-section: calc(18px * var(--ui-effective-font-scale, 1));
+  --font-size-page-title: calc(20px * var(--ui-effective-font-scale, 1));
+  --font-size-display: calc(24px * var(--ui-effective-font-scale, 1));
+  --font-size-kpi: calc(24px * var(--ui-effective-font-scale, 1));
+  font-size: var(--font-size-body);
+}
+
+/* Ensure legacy fixed-px tables, KPIs and controls inside workspace respond cleanly to independent font scale. */
+html[data-ui-font-scaled="true"] .app-shell.top-navigation-shell .workspace :is(
+  .data-table,
+  .data-table th,
+  .data-table td,
+  .sp-table,
+  .sp-table th,
+  .sp-table td,
+  .np-table,
+  .np-table th,
+  .np-table td,
+  .nc-table,
+  .nc-table th,
+  .nc-table td
+) {
+  font-size: var(--font-size-label);
+}
+
+html[data-ui-font-scaled="true"] .app-shell.top-navigation-shell .workspace :is(
+  .primary-button,
+  .secondary-button,
+  .row-action,
+  .filter-button,
+  input,
+  select,
+  textarea
+) {
+  font-size: var(--font-size-label);
+}
+
+html[data-ui-font-scaled="true"] .app-shell.top-navigation-shell .workspace .metric-card > strong {
+  font-size: calc(25px * var(--ui-effective-font-scale, 1));
+}
+
+html[data-ui-font-scaled="true"] .app-shell.top-navigation-shell .workspace .sales-ribbon-item > strong {
+  font-size: calc(18px * var(--ui-effective-font-scale, 1));
+}

@@ -46,6 +46,7 @@ import { defaultShopLocationContext, type ShopLocationContext, type ShopDrillSco
 import { bindShopPresentationHistory, readBoundShopLocationContext, shopPresentationHistoryMatches } from "./shell/shop-presentation-history";
 import { normalizeModuleView } from "./shell/module-view-contract";
 import SidebarNavigation from "./shell/sidebar-navigation";
+import DisplaySettingsControl from "./shell/display-settings";
 import { createNavigationPreloader } from "./shell/navigation-preload";
 import { useModuleViewState } from "./shell/use-module-view-state";
 import {
@@ -693,6 +694,7 @@ export default function Home() {
               {range === "月度" && !statPeriodPickerOpen && <label className="month-selector"><span>选择月份</span><input type="month" value={selectedMonth} max={customMaxDate.slice(0, 7)} onChange={(event) => updateSelectedMonth(event.target.value)} aria-label="选择统计月份" /></label>}
               {statPeriodPickerOpen && <StatisticalPeriodPicker onCancel={() => setStatPeriodPickerOpen(false)} periodIntent={range === "自定义" ? customIntent : undefined} minDate={customMinDate} maxDate={customMaxDate} startDate={pickerStartDate} endDate={pickerEndDate} onApply={applyCustomPeriod} />}
             </div>}
+            <DisplaySettingsControl />
             <div className="shell-account">
               <button ref={accountButtonRef} type="button" className="shell-account-avatar" popoverTarget="shell-account-actions" aria-label="打开账号操作" title="账号操作">章</button>
               <div id="shell-account-actions" className="shell-account-popover" popover="auto" role="group" aria-label="账号操作">
