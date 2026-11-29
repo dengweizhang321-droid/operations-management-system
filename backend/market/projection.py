@@ -241,10 +241,31 @@ def _activate(payload: dict[str, object], principal: Principal) -> dict[str, obj
     return {"status": "active", **_control_value(control)}
 
 
+def _check_revision(payload: dict[str, object]) -> dict[str, object]:
+    """轻量只读版本预检（不加行锁、不写审计），避免源版本未变时触发 7-20s 全表扫描。"""
+    revision = _revision(payload.get("sourceRevision"))
+    control = MarketNetshopProjectionControl.objects.filter(id=1).first()
+    if control is None:
+        return {
+            "status": "syncing",
+            "activeRevision": "",
+            "activeTotal": 0,
+            "syncingRevision": "",
+            "syncingTotal": 0,
+            "syncingOffset": 0,
+            "leaseExpiresAt": None,
+        }
+    if control.active_revision == revision and not control.syncing_revision:
+        return {"status": "active", **_control_value(control)}
+    return {"status": "syncing", **_control_value(control)}
+
+
 def execute_projection_command(payload: dict[str, object], principal: Principal) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise _error("网店市场投影命令无效")
     action = payload.get("action")
+    if action == "check_revision" and set(payload) == {"action", "sourceRevision"}:
+        return _check_revision(payload)
     if action == "begin_sync" and set(payload) == {"action", "sourceRevision", "total"}:
         return _begin(payload, principal)
     if action == "stage_page" and set(payload) == {"action", "sourceRevision", "offset", "rows"}:

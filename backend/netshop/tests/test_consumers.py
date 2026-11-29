@@ -609,3 +609,19 @@ class NetshopProjectionSnapshotBackoffTests(_NetshopFixtureMixin, TestCase):
         self.assertEqual(second.status_code, 503)
         self.assertEqual(second.json()["code"], "source_not_ready")
         self.assertIn("等待重算", second.json()["error"])
+
+
+class MarketProjectionRevisionProbeTests(_NetshopFixtureMixin, TestCase):
+    def test_market_projection_revision_reads_only_revision_without_scanning_rows(self) -> None:
+        from netshop import consumers
+
+        with patch.object(
+            consumers,
+            "_projection_snapshot",
+            side_effect=AssertionError("market_projection_revision must never scan projection snapshot"),
+        ):
+            response = self.query({"operation": "market_projection_revision"}, request_id="netshop-rev-probe-1")
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(body["operation"], "market_projection_revision")
+        self.assertEqual(body["data"]["revision"], response["X-Netshop-Data-Revision"])

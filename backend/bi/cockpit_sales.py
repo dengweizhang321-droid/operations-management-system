@@ -22,6 +22,7 @@ from .errors import BiApiError
 
 MAX_SAFE = 9_007_199_254_740_991
 MAX_MEMBERS = 200
+MAX_GOAL_DAILY_ROWS = MAX_MEMBERS * 800
 RANGES = {"today", "yesterday", "last7", "last15", "last30", "month", "quarter", "custom"}
 
 
@@ -103,16 +104,36 @@ def periods(options, today=None):
             "goalWindows": goal_windows, "rule": "同月上月同期；滚动/跨月前等长区间"}
 
 
+def _merge_windows(windows):
+    """合并相互重叠或相邻的日期区间，减少 PostgreSQL WHERE OR 分支。"""
+    spans = sorted(
+        (window["startDate"], window["endExclusive"])
+        for window in windows.values()
+        if window["startDate"] < window["endExclusive"]
+    )
+    merged = []
+    for start, end in spans:
+        if not merged or start > merged[-1][1]:
+            merged.append([start, end])
+        elif end > merged[-1][1]:
+            merged[-1][1] = end
+    return merged
+
+
 def _query(windows, principal, options, *, include_order_annotations=True):
     first = min(window["startDate"] for window in windows.values())
     end = max(window["endExclusive"] for window in windows.values())
     queryset, _ = sales_queryset(start_date=first, end_exclusive=end, principal=principal,
         platforms=[options["platform"]] if options["platform"] else [],
         outlets=[{"platform": options["platform"], "shop": options["shop"]}] if options["shop"] else [], category_contract=True)
-    included = Q()
-    for window in windows.values():
-        included |= _filter(window)
-    base = queryset.filter(included)
+    merged = _merge_windows(windows)
+    if not merged:
+        base = queryset.none()
+    else:
+        included = Q()
+        for start_iso, end_iso in merged:
+            included |= Q(business_date__gte=start_iso, business_date__lt=end_iso)
+        base = queryset.filter(included)
     if include_order_annotations:
         return base.annotate(_order_trim=Trim("order_no"), _order_len=Length("order_no"))
     return base
@@ -159,7 +180,7 @@ def _goal_bucket_metrics(net_cents: int, row_count: int, days_count: int, window
 
 
 def compute_goal_actuals(principal, options, goal_windows):
-    """单次扫描按 (platform, shop, business_date) 流式聚合，替代原全表两次扫描。"""
+    """单次普通非游标聚合（允许 PostgreSQL 多核并行），替代原两次全表扫描与服务端游标。"""
     goal_query = _query(goal_windows, principal, options, include_order_annotations=False)
     parsed_windows = [
         (label, window, date.fromisoformat(window["startDate"]), date.fromisoformat(window["endExclusive"]))
@@ -168,14 +189,15 @@ def compute_goal_actuals(principal, options, goal_windows):
     total_buckets = {label: [0, 0, set()] for label in goal_windows}
     shop_buckets: dict[tuple[str, str], dict[str, list]] = {}
 
-    rows = (
+    rows = list(
         goal_query.values("platform_key", "shop_key", "business_date")
         .annotate(
             net=Coalesce(Sum("allocated_amount_cents", output_field=BigIntegerField()), Value(0)),
             rows=Count("pk"),
-        )
-        .iterator(chunk_size=2000)
+        )[: MAX_GOAL_DAILY_ROWS + 1]
     )
+    if len(rows) > MAX_GOAL_DAILY_ROWS:
+        raise BiApiError("目标实际店铺超过200项，未截断", code="capacity_exceeded", status=413)
     for row in rows:
         shop_id = (row["platform_key"], row["shop_key"])
         bucket = shop_buckets.get(shop_id)

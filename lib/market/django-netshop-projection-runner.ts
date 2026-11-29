@@ -75,6 +75,26 @@ async function page(offset: number, expectedRevision: string | null) {
 }
 
 export async function runDjangoMarketNetshopProjectionSync() {
+  // 先做毫秒级版本号预检：若网店源版本未变且市场侧已完整激活，直接空闲返回，
+  // 避免每分钟无谓触发 netshop_rows 全表 SELECT DISTINCT（7-20 秒）抢占数据库资源。
+  const probe = await readDjangoNetshopConsumer(INTERNAL_PROJECTION_PRINCIPAL, {
+    operation: "market_projection_revision",
+  });
+  const probedRevision = probe.revision;
+  if (!REVISION_RE.test(probedRevision)) {
+    throw unavailable("Django 网店投影源版本无效。");
+  }
+  const checked = await command({ action: "check_revision", sourceRevision: probedRevision });
+  if (checked.status === "active" && checked.activeRevision === probedRevision) {
+    return {
+      idle: true,
+      status: "active",
+      sourceRevision: probedRevision,
+      total: checked.activeTotal,
+      processedCount: 0,
+    };
+  }
+
   const first = await page(0, null);
   const sourceRevision = first.revision;
   const total = first.data.total;

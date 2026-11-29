@@ -95,3 +95,16 @@ class BiReadCacheTests(SimpleTestCase):
             cached_goal_actuals(principal, {"range": "month", "platform": "", "shop": ""}, windows, "1:2", load, lambda: None)
             cached_goal_actuals(principal, {"range": "month", "platform": "京东", "shop": ""}, windows, "1:1", load, lambda: None)
             self.assertEqual(len(calls), 3)
+
+    def test_merge_windows_coalesces_overlapping_goal_intervals(self):
+        from bi.cockpit_sales import _merge_windows
+
+        merged = _merge_windows({
+            "annual": {"startDate": "2026-01-01", "endExclusive": "2026-11-29"},
+            "month": {"startDate": "2026-11-01", "endExclusive": "2026-11-29"},
+            "annualPrevious": {"startDate": "2026-01-01", "endExclusive": "2026-11-01"},
+            "annualYearAgo": {"startDate": "2025-01-01", "endExclusive": "2025-11-29"},
+            "monthYearAgo": {"startDate": "2025-11-01", "endExclusive": "2025-11-29"},
+            "empty": {"startDate": "2026-01-01", "endExclusive": "2026-01-01"},
+        })
+        self.assertEqual(merged, [["2025-01-01", "2025-11-29"], ["2026-01-01", "2026-11-29"]])

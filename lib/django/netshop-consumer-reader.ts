@@ -68,6 +68,9 @@ export type NetshopConsumerRequestMap = {
     limit: number;
     expectedRevision: string | null;
   };
+  market_projection_revision: {
+    operation: "market_projection_revision";
+  };
 };
 
 export type NetshopConsumerResponseMap = {
@@ -79,6 +82,9 @@ export type NetshopConsumerResponseMap = {
     rows: MarketNetshopProjectionRow[];
     total: number;
     truncated: boolean;
+  };
+  market_projection_revision: {
+    revision: string;
   };
 };
 
@@ -94,8 +100,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function assertRequest(request: NetshopConsumerRequest): void {
-  if (!isRecord(request) || typeof request.operation !== "string"
-    || !["row_search", "import_batch_search", "brand_options", "product_master_lookup", "market_projection_page"].includes(request.operation)
+  if (!isRecord(request) || typeof request.operation !== "string") {
+    throw unavailable();
+  }
+  if (request.operation === "market_projection_revision") {
+    if (Object.keys(request).length !== 1) throw unavailable();
+    return;
+  }
+  if (!["row_search", "import_batch_search", "brand_options", "product_master_lookup", "market_projection_page"].includes(request.operation)
     || !Number.isSafeInteger(request.limit) || request.limit < 1
     || request.limit > (request.operation === "product_master_lookup" ? 10_000 : request.operation === "market_projection_page" ? 1_000 : request.operation === "brand_options" ? 500 : 100)) {
     throw unavailable();

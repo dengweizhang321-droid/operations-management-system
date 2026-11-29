@@ -18,6 +18,7 @@ OPERATIONS = frozenset(
         "brand_options",
         "product_master_lookup",
         "market_projection_page",
+        "market_projection_revision",
     }
 )
 
@@ -451,6 +452,10 @@ def execute_consumer_query(principal: Principal, request: dict[str, object]) -> 
         return _batch_search(principal, request)
     if operation == "product_master_lookup":
         return _product_master_lookup(principal, request)
+    if operation == "market_projection_revision":
+        from .query import revision_value
+
+        return {"revision": revision_value()}
     if operation == "market_projection_page":
         return _market_projection_page(principal, request)
     return _brand_options(principal, request)
@@ -460,7 +465,9 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
     if not isinstance(payload, dict) or payload.get("operation") not in OPERATIONS:
         raise NetshopApiError("网店消费查询操作无效")
     operation = str(payload["operation"])
-    if operation == "market_projection_page":
+    if operation == "market_projection_revision":
+        expected = {"operation"}
+    elif operation == "market_projection_page":
         expected = {"operation", "offset", "limit", "expectedRevision"}
     elif operation == "product_master_lookup":
         expected = {"operation", "lookupCodes", "spuIds", "limit"}
@@ -470,6 +477,8 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
         expected = {"operation", "query", "offset", "limit"}
     if set(payload) != expected:
         raise NetshopApiError("网店消费查询字段与契约不一致")
+    if operation == "market_projection_revision":
+        return {"operation": operation}
     if operation == "market_projection_page":
         expected_revision = payload.get("expectedRevision")
         if expected_revision is not None and (
