@@ -11,8 +11,16 @@ from django.db import connection, transaction
 
 from sales.query import revision_token
 
-from .cache import cached_sales_projection
-from .cockpit_sales import parse_options, periods, sales_projection, MAX_SAFE, _safe
+from .cache import cached_catalog_options, cached_goal_actuals, cached_sales_projection
+from .cockpit_sales import (
+    MAX_SAFE,
+    _safe,
+    compute_goal_actuals,
+    load_catalog_options,
+    parse_options,
+    periods,
+    sales_projection,
+)
 from .errors import BiApiError
 from .source_reader import read as read_source
 
@@ -60,8 +68,10 @@ def _fence(deadline):
     return execute
 
 
-def _source(principal, source, params, deadline):
+def _source(principal, source, params, deadline, *, previous_window=None):
     try:
+        if source == "flow" and previous_window is not None:
+            return read_source(principal, source, params, deadline=deadline, previous_window=previous_window)
         return read_source(principal, source, params, deadline=deadline)
     except BiApiError as error:
         if error.status in {401, 403}:
@@ -141,23 +151,63 @@ def read_cockpit(principal, options):
 
     before = revision_token()
 
-    def load_sales():
-        with transaction.atomic(), connection.execute_wrapper(_fence(deadline)):
-            if revision_token() != before:
-                raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
-            value = sales_projection(principal, options, precomputed_periods=spec, sales_revision=before)
-            if revision_token() != before:
-                raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
-            return value
-
     def verify_sales_revision():
         if revision_token() != before:
             raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
 
+    def load_goal_actuals():
+        with transaction.atomic(), connection.execute_wrapper(_fence(deadline)):
+            verify_sales_revision()
+            value = compute_goal_actuals(principal, options, spec["goalWindows"])
+            verify_sales_revision()
+            return value
+
+    def load_catalog():
+        with transaction.atomic(), connection.execute_wrapper(_fence(deadline)):
+            verify_sales_revision()
+            value = load_catalog_options()
+            verify_sales_revision()
+            return value
+
+    def load_sales():
+        # goal_actuals 与 catalog_options 在事务外层独立按 sales_revision 复用，
+        # 切换统计周期（本月/近7天/近30天/自定义）时不再重复扫描整整两年销售明细。
+        goal_actuals = cached_goal_actuals(
+            principal,
+            options,
+            spec["goalWindows"],
+            before,
+            load_goal_actuals,
+            verify_sales_revision,
+        )
+        catalog = cached_catalog_options(before, load_catalog, verify_sales_revision)
+        with transaction.atomic(), connection.execute_wrapper(_fence(deadline)):
+            verify_sales_revision()
+            value = sales_projection(
+                principal,
+                options,
+                precomputed_periods=spec,
+                sales_revision=before,
+                precomputed_goal_actuals=goal_actuals,
+                precomputed_catalog=catalog,
+            )
+            verify_sales_revision()
+            return value
+
     # 销售聚合与外部域（targets/operations/inventory/flow）从第 0ms 同步并行启动，
     # 不再串行死等销售 SQL 跑完才发跨域 HTTP RPC。
     with ThreadPoolExecutor(max_workers=len(requests)) as pool:
-        tasks = {key: pool.submit(_source, principal, key, params, deadline) for key, params in requests.items()}
+        tasks = {
+            key: pool.submit(
+                _source,
+                principal,
+                key,
+                params,
+                deadline,
+                previous_window=spec["previous"] if key == "flow" else None,
+            )
+            for key, params in requests.items()
+        }
         try:
             core = cached_sales_projection(principal, options, before, load_sales, verify_sales_revision)
         except Exception:
@@ -196,9 +246,24 @@ def read_cockpit(principal, options):
 def read_flow(principal, options):
     if principal.scope is not None:
         raise BiApiError("BI流量仅支持未受限数据范围", code="access_denied", status=403)
-    window = periods(options)["current"]
-    deadline = time.monotonic()+65
-    source = _source(principal, "flow", {"startDate": window["startDate"], "endDate": window["endDate"], "periodKind": options["range"], "platform": options["flowPlatform"], "shop": options["flowShop"], "parentPlatform": options["platform"], "parentShop": options["shop"]}, deadline)
+    spec = periods(options)
+    window = spec["current"]
+    deadline = time.monotonic() + 65
+    source = _source(
+        principal,
+        "flow",
+        {
+            "startDate": window["startDate"],
+            "endDate": window["endDate"],
+            "periodKind": options["range"],
+            "platform": options["flowPlatform"],
+            "shop": options["flowShop"],
+            "parentPlatform": options["platform"],
+            "parentShop": options["shop"],
+        },
+        deadline,
+        previous_window=spec["previous"],
+    )
     actor = {"email": principal.email, "role": principal.role, "scope": principal.scope}
     digest = hashlib.sha256(json.dumps({"actor": actor, "scope": options, "window": window, "revision": source["revision"]}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     result = {"contractVersion": "bi-flow-v1", "projection": "flow", "revision": digest, "window": window, "source": source}

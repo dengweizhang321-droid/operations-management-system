@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -148,15 +149,52 @@ def _comparison(current, baseline):
     return result
 
 
-def read(principal, source, params, *, deadline):
-    current = _read_once(principal, source, params, deadline=deadline)
-    if source != "flow" or current["data"].get("status") != "ready":
-        return current
-    # Read current and comparison as separate fixed owning RPCs, each retaining
-    # the original 8-second budget. BI's whole 65-second budget still applies.
-    # This avoids one monthly request rescanning both wide source intervals.
-    window = current["data"]["periods"]["previous"]
-    previous = _read_once(principal, source, {**params, "startDate": window["startDate"], "endDate": window["endDate"], "periodKind": "custom"}, deadline=deadline)
+def read(principal, source, params, *, deadline, previous_window=None):
+    if source == "flow" and previous_window is not None:
+        # 本期与环比上期作为两个独立有界 RPC 并行发出；若返回期次与预计算不一致则安全回退补读。
+        prev_params = {
+            **params,
+            "startDate": previous_window["startDate"],
+            "endDate": previous_window["endDate"],
+            "periodKind": "custom",
+        }
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            current_future = pool.submit(_read_once, principal, source, params, deadline=deadline)
+            previous_future = pool.submit(_read_once, principal, source, prev_params, deadline=deadline)
+            try:
+                current = current_future.result()
+            except Exception:
+                previous_future.cancel()
+                raise
+            if current["data"].get("status") != "ready":
+                previous_future.cancel()
+                return current
+            window = current["data"]["periods"]["previous"]
+            if (
+                window.get("startDate") == previous_window.get("startDate")
+                and window.get("endDate") == previous_window.get("endDate")
+            ):
+                previous = previous_future.result()
+            else:
+                previous_future.cancel()
+                previous = _read_once(
+                    principal,
+                    source,
+                    {**params, "startDate": window["startDate"], "endDate": window["endDate"], "periodKind": "custom"},
+                    deadline=deadline,
+                )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        current = _read_once(principal, source, params, deadline=deadline)
+        if source != "flow" or current["data"].get("status") != "ready":
+            return current
+        # Read current and comparison as separate fixed owning RPCs, each retaining
+        # the original 8-second budget. BI's whole 65-second budget still applies.
+        # This avoids one monthly request rescanning both wide source intervals.
+        window = current["data"]["periods"]["previous"]
+        previous = _read_once(principal, source, {**params, "startDate": window["startDate"], "endDate": window["endDate"], "periodKind": "custom"}, deadline=deadline)
     if previous["revision"] != current["revision"] or previous["data"].get("status") != "ready":
         raise BiApiError("网店比较读取期间来源变化", code="revision_changed", status=409)
     data, prior = current["data"], previous["data"]

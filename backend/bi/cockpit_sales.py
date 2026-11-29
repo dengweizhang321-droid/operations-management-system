@@ -145,19 +145,79 @@ def _safe(value):
     return value
 
 
-def _goal_aggregates(windows):
-    return {key: expression for label, window in windows.items() for key, expression in (
-        (f"{label}_net", Coalesce(Sum("allocated_amount_cents", filter=_filter(window), output_field=BigIntegerField()), Value(0))),
-        (f"{label}_rows", Count("pk", filter=_filter(window))),
-        (f"{label}_days", Count("business_date", distinct=True, filter=_filter(window))),
-    )}
+def _goal_bucket_metrics(net_cents: int, row_count: int, days_count: int, window):
+    return {
+        "netSalesCents": _safe(net_cents) if row_count else None,
+        "rowCount": _safe(row_count),
+        "coverage": {
+            "observedDays": days_count,
+            "expectedDays": window["days"],
+            "dateComplete": window["days"] > 0 and days_count == window["days"],
+            "basis": "published_business_row_dates",
+        },
+    }
 
 
-def _goal_metrics(row, label, window):
-    count = int(row[f"{label}_rows"] or 0)
-    days = int(row[f"{label}_days"] or 0)
-    return {"netSalesCents": _safe(int(row[f"{label}_net"] or 0)) if count else None, "rowCount": count,
-        "coverage": {"observedDays": days, "expectedDays": window["days"], "dateComplete": window["days"] > 0 and days == window["days"], "basis": "published_business_row_dates"}}
+def compute_goal_actuals(principal, options, goal_windows):
+    """单次扫描按 (platform, shop, business_date) 流式聚合，替代原全表两次扫描。"""
+    goal_query = _query(goal_windows, principal, options, include_order_annotations=False)
+    parsed_windows = [
+        (label, window, date.fromisoformat(window["startDate"]), date.fromisoformat(window["endExclusive"]))
+        for label, window in goal_windows.items()
+    ]
+    total_buckets = {label: [0, 0, set()] for label in goal_windows}
+    shop_buckets: dict[tuple[str, str], dict[str, list]] = {}
+
+    rows = (
+        goal_query.values("platform_key", "shop_key", "business_date")
+        .annotate(
+            net=Coalesce(Sum("allocated_amount_cents", output_field=BigIntegerField()), Value(0)),
+            rows=Count("pk"),
+        )
+        .iterator(chunk_size=2000)
+    )
+    for row in rows:
+        shop_id = (row["platform_key"], row["shop_key"])
+        bucket = shop_buckets.get(shop_id)
+        if bucket is None:
+            if len(shop_buckets) >= MAX_MEMBERS:
+                raise BiApiError("目标实际店铺超过200项，未截断", code="capacity_exceeded", status=413)
+            bucket = {label: [0, 0, set()] for label in goal_windows}
+            shop_buckets[shop_id] = bucket
+        day = row["business_date"]
+        if isinstance(day, str):
+            day = date.fromisoformat(day)
+        net = int(row["net"] or 0)
+        count = int(row["rows"] or 0)
+        if count <= 0:
+            continue
+        for label, _window, start_dt, end_dt in parsed_windows:
+            if start_dt <= day < end_dt:
+                t_acc = total_buckets[label]
+                t_acc[0] += net
+                t_acc[1] += count
+                t_acc[2].add(day)
+                s_acc = bucket[label]
+                s_acc[0] += net
+                s_acc[1] += count
+                s_acc[2].add(day)
+
+    actuals = {
+        label: _goal_bucket_metrics(total_buckets[label][0], total_buckets[label][1], len(total_buckets[label][2]), window)
+        for label, window in goal_windows.items()
+    }
+    actuals["shops"] = [
+        {
+            "platform": platform_key,
+            "shop": shop_key,
+            "periods": {
+                label: _goal_bucket_metrics(bucket[label][0], bucket[label][1], len(bucket[label][2]), window)
+                for label, window in goal_windows.items()
+            },
+        }
+        for (platform_key, shop_key), bucket in sorted(shop_buckets.items())
+    ]
+    return actuals
 
 
 def _metrics(row, label, window, *, include_order_quality=True):
@@ -210,7 +270,7 @@ def _bounded_groups(queryset, fields, windows, *, include_order_quality=False):
     return rows
 
 
-def _load_catalog_options():
+def load_catalog_options():
     catalog_rows = list(
         SalesOrderLine.objects.filter(is_business_row=True)
         .values("platform_key", "shop_key")
@@ -222,7 +282,15 @@ def _load_catalog_options():
     return [{"platform": row["platform_key"], "shop": row["shop_key"]} for row in catalog_rows]
 
 
-def sales_projection(principal, options, *, precomputed_periods=None, sales_revision=None):
+def sales_projection(
+    principal,
+    options,
+    *,
+    precomputed_periods=None,
+    sales_revision=None,
+    precomputed_goal_actuals=None,
+    precomputed_catalog=None,
+):
     if principal.scope is not None:
         raise BiApiError("BI驾驶舱仅支持未受限数据范围账号", code="access_denied", status=403)
     spec = precomputed_periods if precomputed_periods is not None else periods(options)
@@ -255,20 +323,16 @@ def sales_projection(principal, options, *, precomputed_periods=None, sales_revi
     daily_rows = list(_query(current_window, principal, options, include_order_annotations=False).values("business_date").annotate(**_aggregates(current_window, include_order_quality=False)).order_by("business_date"))
     daily = [{"date": row["business_date"].isoformat(), **_metrics(row, "current", {**spec["current"], "days": 1}, include_order_quality=False)} for row in daily_rows]
     goal_windows = spec["goalWindows"]
-    goal_query = _query(goal_windows, principal, options, include_order_annotations=False)
-    goal_totals = goal_query.aggregate(**_goal_aggregates(goal_windows))
-    goal_rows = list(goal_query.values("platform_key", "shop_key").annotate(**_goal_aggregates(goal_windows)).order_by("platform_key", "shop_key")[:MAX_MEMBERS + 1])
-    if len(goal_rows) > MAX_MEMBERS:
-        raise BiApiError("目标实际店铺超过200项，未截断", code="capacity_exceeded", status=413)
-    actuals = {label: _goal_metrics(goal_totals, label, window) for label, window in goal_windows.items()}
-    actuals["shops"] = [{"platform": row["platform_key"], "shop": row["shop_key"],
-        "periods": {label: _goal_metrics(row, label, window) for label, window in goal_windows.items()}} for row in goal_rows]
-    rev = sales_revision if sales_revision is not None else revision_token()
-    catalog_options = cached_catalog_options(
-        rev,
-        _load_catalog_options,
-        lambda: None if revision_token() == rev else (_ for _ in ()).throw(BiApiError("销售来源读取期间变化", code="revision_changed", status=409)),
-    )
+    actuals = precomputed_goal_actuals if precomputed_goal_actuals is not None else compute_goal_actuals(principal, options, goal_windows)
+    if precomputed_catalog is not None:
+        catalog_options = precomputed_catalog
+    else:
+        rev = sales_revision if sales_revision is not None else revision_token()
+        catalog_options = cached_catalog_options(
+            rev,
+            load_catalog_options,
+            lambda: None if revision_token() == rev else (_ for _ in ()).throw(BiApiError("销售来源读取期间变化", code="revision_changed", status=409)),
+        )
     return {"periods": spec, "filters": {"platform": options["platform"], "shop": options["shop"]},
         "options": catalog_options,
         "sales": {**totals, "daily": daily}, "shops": shops, "categories": categories, "goalActuals": actuals,

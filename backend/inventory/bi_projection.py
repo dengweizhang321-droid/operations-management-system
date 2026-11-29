@@ -1,10 +1,12 @@
 """Owning inventory/Guangdong summary, without copying stock facts to BI."""
+from django.db import connection
 from django.views.decorators.http import require_GET
 import re
 
 from .errors import InventoryApiError
 from .guangdong import RISK_LABELS, _bounded_items, _project_items
 from .query import _overview_items, _quality, _metrics, _health_distribution_items, _sales_revision
+from .read_cache import cached_base
 from .revisions import revision_value
 from .views import _principal, _json, _error
 from teruisi_backend.read_budget import bounded_read
@@ -61,6 +63,24 @@ def cockpit(request):
         principal = _principal(request, {"viewer", "analyst", "operator", "admin"})
         if request.GET:
             raise InventoryApiError("库存驾驶舱不接受任意范围参数")
+        if principal.scope is not None:
+            raise InventoryApiError("库存驾驶舱仅支持未受限数据范围", code="access_denied", status=403)
+        if not connection.in_atomic_block and connection.get_autocommit():
+            before = revision_value()
+
+            def _load():
+                with bounded_read(InventoryApiError):
+                    if revision_value() != before:
+                        raise InventoryApiError("库存来源读取期间变化", code="revision_changed", status=409)
+                    value = projection(principal)
+                    if revision_value() != before:
+                        raise InventoryApiError("库存来源读取期间变化", code="revision_changed", status=409)
+                    return value
+
+            result = cached_base("bi-cockpit", principal, {"view": "bi-cockpit"}, _load)
+            if revision_value() != before:
+                raise InventoryApiError("库存来源读取期间变化", code="revision_changed", status=409)
+            return _json(result, revision=before)
         with bounded_read(InventoryApiError):
             before = revision_value()
             result = projection(principal)

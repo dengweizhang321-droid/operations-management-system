@@ -11,10 +11,18 @@ from django.http import QueryDict
 from django.views.decorators.http import require_GET
 
 from .errors import NetshopApiError
+from .models import NetshopPromotionAggregateManifest
 from .query import revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 from .sales_client import CONTROLLED_JD_ALIASES
 from .store_overview import read, validate
 from .views import _principal, _platforms, _json, _error
+
+
+def _flow_revision_key(platform: str) -> tuple[str, str]:
+    manifest = NetshopPromotionAggregateManifest.objects.filter(platform=platform).first()
+    manifest_tag = f"{manifest.data_version}:{manifest.ready}" if manifest else "absent"
+    return (revision_value(), manifest_tag)
 
 
 def _combined(bodies):
@@ -79,8 +87,21 @@ def projection(principal, params):
             query.appendlist("outlet", value + "\x1f" + bound)
         spec = validate(query)
         spec["biSummary"] = True
-        with bounded_read(NetshopApiError, seconds=max(.001, deadline-time.monotonic())):
-            body = read(principal, spec, deadline=deadline)
+
+        def _load():
+            with bounded_read(NetshopApiError, seconds=max(.001, deadline - time.monotonic())):
+                return read(principal, spec, deadline=deadline)
+
+        if can_use_cache(principal):
+            rev_key = _flow_revision_key(value)
+
+            def _validate():
+                if _flow_revision_key(value) != rev_key:
+                    raise NetshopApiError("流量来源在读取期间变化", code="revision_changed", status=409)
+
+            body = cached_netshop_read("bi-flow-platform", principal, spec, rev_key, _load, _validate)
+        else:
+            body = _load()
         if body["shopPagination"]["hasMore"] or len(body["shops"]) != body["shopPagination"]["total"]:
             raise NetshopApiError("流量完整店铺集合缺失", code="quality_incomplete", status=422)
         return body

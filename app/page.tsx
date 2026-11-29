@@ -4,7 +4,7 @@ import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, use
 import type { ReactNode, RefObject } from "react";
 import packageInfo from "../package.json";
 import { requestJson } from "@/lib/http/api-client";
-import { syncViewCachePrincipal } from "@/lib/http/view-cache";
+import { clearViewCache, syncViewCachePrincipal } from "@/lib/http/view-cache";
 import {
   createAiPageContext,
   normalizeAiPageFilters,
@@ -98,6 +98,16 @@ const prepareNavigationModule = createNavigationPreloader({
   ai: aiCode.preload,
 });
 
+// 在入口模块求值的第 0ms 即预加载当前 URL 对应的首个业务模块（默认 dashboard），
+// 消除等 React 水合与 useEffect 后才开始下载首屏 chunk 的串行瀑布。
+if (typeof window !== "undefined") {
+  try {
+    prepareNavigationModule(parseShellLocation(window.location.href).module);
+  } catch {
+    // 忽略异常 URL，后续 applyLocationState 会兜底处理。
+  }
+}
+
 type GlobalSearchLoadBoundaryProps = {
   children: ReactNode;
   resetKey: number;
@@ -159,6 +169,7 @@ type ShellViewProps = {
   onModuleViewChange: (view: ModuleViewKey) => void;
   onApplyPeriod?: (startDate: string, endDate: string, intent?: "rolling" | "quarter") => void;
   currentUser: CurrentUser | null;
+  authReady: boolean;
   overview: StoreOverviewLocation;
   periodKind?: string;
   onOverviewChange: (next: StoreOverviewLocation) => void;
@@ -170,13 +181,13 @@ type ShellViewProps = {
 
 const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
   n8n_workflows: ({ currentUser, moduleView, onModuleViewChange }) => <N8nWorkflowView currentUser={currentUser} moduleView={normalizeModuleView("n8n_workflows", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
-  dashboard: ({ range, customStartDate, customEndDate, currentUser, onNavigate }) => <DashboardView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />,
+  dashboard: ({ range, customStartDate, customEndDate, currentUser, authReady, onNavigate }) => <DashboardView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} authReady={authReady} onNavigate={onNavigate} />,
   shop: ({ range, customStartDate, customEndDate, onNavigate, moduleView, onModuleViewChange, overview, onOverviewChange, onApplyPeriod, currentUser, periodKind, shopContext, onShopContextChange, onShopDrill, onShopReturn }) => <ShopView context={shopContext} onContextChange={onShopContextChange} onDrill={onShopDrill} onReturn={onShopReturn} periodKind={periodKind} overview={overview} onOverviewChange={onOverviewChange} onApplyPeriod={onApplyPeriod} currentUser={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} onNavigate={onNavigate} moduleView={normalizeModuleView("shop", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   market: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onApplyPeriod }) => <MarketView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("market", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onApplyPeriod={onApplyPeriod} />,
   customer_service: ({ customStartDate, customEndDate, currentUser, onNavigate }) => <CustomerServiceView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />,
   sales: ({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange }) => <SalesView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("sales", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   inventory: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onAskAi }) => <InventoryView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("inventory", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onAskAi={onAskAi} />,
-  product: ({ range, customStartDate, customEndDate, moduleView, onModuleViewChange, currentUser }) => <ProductView key={JSON.stringify(currentUser)} identity={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} moduleView={normalizeModuleView("product", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
+  product: ({ range, customStartDate, customEndDate, moduleView, onModuleViewChange, currentUser, authReady }) => authReady ? <ProductView key={JSON.stringify(currentUser)} identity={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} moduleView={normalizeModuleView("product", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} /> : <ModuleLoadingState title="正在加载货品管理">正在确认登录身份与数据范围…</ModuleLoadingState>,
   workflow: ({ currentUser, moduleView, onModuleViewChange }) => <OperationsView currentUser={currentUser} moduleView={normalizeModuleView("workflow", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   import: ({ importSource, currentUser, moduleView, onModuleViewChange }) => <ImportView importSource={importSource} currentUser={currentUser} moduleView={normalizeModuleView("import", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   settings: ({ currentUser, moduleView, onModuleViewChange }) => <SettingsView currentUser={currentUser} moduleView={normalizeModuleView("settings", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
@@ -185,6 +196,7 @@ const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
 
 export default function Home() {
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const shopPresentationPrincipal = currentUser ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted]) : null;
   const [active, setActive] = useState<ModuleKey>("dashboard");
   const [moduleTransitionPending, startModuleTransition] = useTransition();
@@ -272,17 +284,21 @@ export default function Home() {
       .then((payload) => {
         if (payload.user) setCurrentUser(payload.user);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!controller.signal.aborted) setAuthReady(true);
+      });
     return () => controller.abort();
   }, []);
 
   useEffect(() => {
+    if (!authReady) return;
     syncViewCachePrincipal(
       currentUser
         ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
         : "",
     );
-  }, [currentUser]);
+  }, [authReady, currentUser]);
 
   useEffect(() => {
     if (shellLocationReady) prepareNavigationModule(active);
@@ -680,7 +696,7 @@ export default function Home() {
             <div className="shell-account">
               <button ref={accountButtonRef} type="button" className="shell-account-avatar" popoverTarget="shell-account-actions" aria-label="打开账号操作" title="账号操作">章</button>
               <div id="shell-account-actions" className="shell-account-popover" popover="auto" role="group" aria-label="账号操作">
-                <button type="button" onClick={() => window.location.assign(currentUser ? "/signout-with-chatgpt?return_to=%2F" : "/signin-with-chatgpt?return_to=%2F")}>{currentUser ? "退出登录" : "管理员登录"}</button>
+                <button type="button" onClick={() => { if (currentUser) clearViewCache(); window.location.assign(currentUser ? "/signout-with-chatgpt?return_to=%2F" : "/signin-with-chatgpt?return_to=%2F"); }}>{currentUser ? "退出登录" : "管理员登录"}</button>
                 <span className="shell-account-version">系统版本 v{packageInfo.version}</span>
               </div>
             </div>
@@ -695,7 +711,7 @@ export default function Home() {
               onOpenDashboard={() => selectModule("dashboard")}
             >
               {shellLocationReady ? <Suspense fallback={<ModuleLoadingState title={`正在加载${current.label}`}>正在按需载入当前业务工作区…</ModuleLoadingState>}>
-                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} /></AiPageContextProvider>
+                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
               </Suspense> : <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>}
             </ModuleErrorBoundary>
           </div>

@@ -29,7 +29,7 @@ class _InflightSlot:
 
 
 class BiReadCache:
-    def __init__(self, *, capacity: int = 16, maximum_bytes: int = 16 * 1024 * 1024, ttl: float = 60.0, wait_timeout: float = 12.0):
+    def __init__(self, *, capacity: int = 16, maximum_bytes: int = 16 * 1024 * 1024, ttl: float = 900.0, wait_timeout: float = 12.0):
         self.lock = Lock()
         self.entries: OrderedDict[object, tuple[float, int, bytes]] = OrderedDict()
         self.capacity = capacity
@@ -125,8 +125,9 @@ class BiReadCache:
                 raise slot.error
 
 
-sales_cache = BiReadCache(capacity=16, maximum_bytes=16 * 1024 * 1024, ttl=60.0)
-catalog_cache = BiReadCache(capacity=4, maximum_bytes=2 * 1024 * 1024, ttl=120.0)
+sales_cache = BiReadCache(capacity=16, maximum_bytes=16 * 1024 * 1024, ttl=900.0)
+goal_cache = BiReadCache(capacity=8, maximum_bytes=4 * 1024 * 1024, ttl=900.0)
+catalog_cache = BiReadCache(capacity=4, maximum_bytes=2 * 1024 * 1024, ttl=900.0)
 
 
 def _db_identity() -> tuple[str, ...]:
@@ -160,6 +161,31 @@ def cached_sales_projection(principal, options, sales_revision: str, loader, val
         timezone.localdate().isoformat(),
     )
     return sales_cache.read(key, loader, validate)
+
+
+def cached_goal_actuals(principal, options, goal_windows, sales_revision: str, loader, validate):
+    if connection.in_atomic_block or not connection.get_autocommit():
+        value = loader()
+        validate()
+        return value
+    scope = {
+        "platform": options.get("platform", ""),
+        "shop": options.get("shop", ""),
+        "goalWindows": goal_windows,
+    }
+    scope_digest = hashlib.sha256(json.dumps(scope, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    key = (
+        "bi-goals",
+        _db_identity(),
+        _authority_epochs(),
+        principal.email,
+        principal.role,
+        json.dumps(principal.scope, sort_keys=True),
+        scope_digest,
+        sales_revision,
+        timezone.localdate().isoformat(),
+    )
+    return goal_cache.read(key, loader, validate)
 
 
 def cached_catalog_options(sales_revision: str, loader, validate):

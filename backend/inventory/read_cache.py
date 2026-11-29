@@ -39,7 +39,7 @@ class _InflightSlot:
 
 
 class InventoryReadCache:
-    def __init__(self, capacity=8, maximum_bytes=32 * 1024 * 1024, ttl=60, wait_timeout=5.0):
+    def __init__(self, capacity=12, maximum_bytes=32 * 1024 * 1024, ttl=900, wait_timeout=8.0):
         self.entries = OrderedDict()
         self.bytes = 0
         self.capacity, self.maximum_bytes, self.ttl = capacity, maximum_bytes, ttl

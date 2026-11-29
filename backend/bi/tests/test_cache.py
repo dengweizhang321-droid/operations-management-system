@@ -4,16 +4,18 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from bi.cache import BiReadCache, cached_sales_projection, sales_cache
+from bi.cache import BiReadCache, cached_goal_actuals, cached_sales_projection, goal_cache, sales_cache
 from sales.auth import Principal
 
 
 class BiReadCacheTests(SimpleTestCase):
     def setUp(self):
         sales_cache.clear()
+        goal_cache.clear()
 
     def tearDown(self):
         sales_cache.clear()
+        goal_cache.clear()
 
     def test_single_flight_and_cross_key_non_blocking(self):
         local = BiReadCache(capacity=4, maximum_bytes=4096, ttl=60.0)
@@ -69,3 +71,27 @@ class BiReadCacheTests(SimpleTestCase):
             cached_sales_projection(principal, options, "1:1", load, lambda: None)
             cached_sales_projection(principal, options, "1:1", load, lambda: None)
             self.assertEqual(len(calls), 6)
+
+    def test_goal_actuals_cache_reuses_across_range_switches_and_invalidates_on_revision(self):
+        principal = Principal("a@example.test", "A", "admin", None)
+        windows = {"annual": {"startDate": "2026-01-01", "endDate": "2026-11-28", "endExclusive": "2026-11-29", "days": 332}}
+        calls = []
+
+        def load():
+            calls.append(1)
+            return {"annual": {"netSalesCents": 100 * len(calls)}, "shops": []}
+
+        with patch("bi.cache.connection") as conn:
+            conn.in_atomic_block = False
+            conn.get_autocommit.return_value = True
+            conn.settings_dict = {"NAME": "db-a"}
+
+            r1 = cached_goal_actuals(principal, {"range": "month", "platform": "", "shop": ""}, windows, "1:1", load, lambda: None)
+            r2 = cached_goal_actuals(principal, {"range": "last7", "platform": "", "shop": ""}, windows, "1:1", load, lambda: None)
+            self.assertEqual(r1, r2)
+            self.assertEqual(len(calls), 1)
+
+            # Revision change or platform filter must invalidate.
+            cached_goal_actuals(principal, {"range": "month", "platform": "", "shop": ""}, windows, "1:2", load, lambda: None)
+            cached_goal_actuals(principal, {"range": "month", "platform": "京东", "shop": ""}, windows, "1:1", load, lambda: None)
+            self.assertEqual(len(calls), 3)

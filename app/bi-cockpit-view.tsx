@@ -32,8 +32,8 @@ function FlowValue({ metric, ratio = false }: { metric?: BiFlowMetric; ratio?: b
   return <>{ratio ? percent(metric.value) : metric.unit === "CNY_CENT" ? compactMoney(metric.value) : metric.unit === "MULTIPLE" ? metric.value.toFixed(2) : count(metric.value)}{metric.status === "partial" && <small title="仅显示已覆盖的记录，不能当完整经营总量"> 部分覆盖</small>}</>;
 }
 
-export default function BiCockpitView({ range, customStartDate, customEndDate, currentUser, onNavigate }: {
-  range: SalesRangeLabel; customStartDate: string; customEndDate: string; currentUser?: CurrentUser | null; onNavigate?: (module: "workflow" | "sales" | "inventory" | "shop", importSource?: undefined, view?: ModuleViewKey) => void;
+export default function BiCockpitView({ range, customStartDate, customEndDate, currentUser, authReady = true, onNavigate }: {
+  range: SalesRangeLabel; customStartDate: string; customEndDate: string; currentUser?: CurrentUser | null; authReady?: boolean; onNavigate?: (module: "workflow" | "sales" | "inventory" | "shop", importSource?: undefined, view?: ModuleViewKey) => void;
 }) {
   const [platform, setPlatform] = useState(""), [shop, setShop] = useState(""), [mine, setMine] = useState(false);
   const [flowPlatform, setFlowPlatform] = useState(""), [flowShop, setFlowShop] = useState(""), [dimension, setDimension] = useState<"platform" | "shop">("shop");
@@ -57,15 +57,16 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
   );
   const options = optionCache.identity === identity ? optionCache.items : (cachedEntry?.value.erp.options ?? []);
   useEffect(() => {
+    if (!authReady) return;
     const attempt = ++generation.current, controller = new AbortController(); setLoading(true); setError("");
     void requestJson<unknown>(`/api/bi/cockpit?${query}`, { signal: controller.signal }).then(raw => {
       const data = decodeBiCockpit(raw); if (controller.signal.aborted || attempt !== generation.current) return;
-      if (principalKey) writeViewSnapshot(principalKey, "bi-cockpit", query, data, 90_000);
+      if (principalKey) writeViewSnapshot(principalKey, "bi-cockpit", query, data, 300_000);
       setResult({ key: requestKey, data, savedAt: Date.now(), fromCache: false }); setOptionCache({ identity, items: data.erp.options });
     }).catch(reason => { if (!controller.signal.aborted && attempt === generation.current) setError(reason instanceof Error ? reason.message : "BI读取失败"); })
       .finally(() => { if (attempt === generation.current) setLoading(false); });
     return () => controller.abort();
-  }, [query, requestKey, identity, principalKey, refresh]);
+  }, [authReady, query, requestKey, identity, principalKey, refresh]);
   const data = result?.key === requestKey ? result.data : (cachedEntry?.value ?? null);
   const showingCached = result?.key !== requestKey && Boolean(cachedEntry);
   const flowQuery = useMemo(() => {
@@ -80,20 +81,21 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
     () => (principalKey ? readViewSnapshot<{ source: BiSource; window: { startDate: string; endDate: string } }>(principalKey, "bi-flow", flowQuery) : null),
     [principalKey, flowQuery],
   );
-  // 与主 cockpit 从第 0ms 并行发出，且不再依赖 data 对象引用，彻底解决串行等待与刷新双发。
+  // 等待身份落定后再与主 cockpit 从第 0ms 并行发出，避免首屏 currentUser=null 触发取消重发砸库。
   useEffect(() => {
+    if (!authReady) return;
     const attempt = ++flowGeneration.current, controller = new AbortController();
     setFlowLoading(true); setFlowError("");
     void requestJson<unknown>(`/api/bi/flow?${flowQuery}`, { signal: controller.signal }).then(raw => {
       const reply = decodeBiFlowReply(raw);
       if (controller.signal.aborted || attempt !== flowGeneration.current) return;
       const entry = { source: reply.source, window: reply.window };
-      if (principalKey) writeViewSnapshot(principalKey, "bi-flow", flowQuery, entry, 90_000);
+      if (principalKey) writeViewSnapshot(principalKey, "bi-flow", flowQuery, entry, 300_000);
       setFlowResult({ key: flowKey, ...entry });
     }).catch(reason => { if (!controller.signal.aborted && attempt === flowGeneration.current) setFlowError(reason instanceof Error ? reason.message : "流量读取失败"); })
       .finally(() => { if (attempt === flowGeneration.current) setFlowLoading(false); });
     return () => controller.abort();
-  }, [flowQuery, flowKey, principalKey, refresh]);
+  }, [authReady, flowQuery, flowKey, principalKey, refresh]);
   const controls = <div className={styles.controls}>{showingCached && loading && <span className="swr-refresh-pill" role="status"><i className="swr-refresh-dot" aria-hidden="true" />上次结果（{formatSnapshotAge(cachedEntry?.savedAt)}）· 后台同步中</span>}<label>平台<select value={platform} onChange={event => { setPlatform(event.target.value); setShop(""); setFlowPlatform(""); setFlowShop(""); }}><option value="">全部平台</option>{[...new Set(options.map(row => row.platform))].map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={shop} onChange={event => { setShop(event.target.value); setFlowPlatform(""); setFlowShop(""); }} disabled={!platform}><option value="">全部店铺</option>{options.filter(row => row.platform === platform).map(row => <option key={row.shop}>{row.shop}</option>)}</select></label><button onClick={() => setRefresh(n => n + 1)} disabled={loading}>{loading ? "读取中…" : "刷新"}</button></div>;
   const activeFlowRecord = flowResult?.key === flowKey ? flowResult : cachedFlowEntry?.value ?? null;
   if (!data) {

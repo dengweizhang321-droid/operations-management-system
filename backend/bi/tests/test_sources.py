@@ -102,6 +102,54 @@ class FlowProjectionTests(TestCase):
         with patch("bi.source_reader._read_once", side_effect=[current, previous]), self.assertRaises(BiApiError):
             read_source(PRINCIPAL, "flow", {"startDate": "2026-09-01", "endDate": "2026-09-30"}, deadline=time.monotonic()+65)
 
+    def test_parallel_flow_previous_window_reuses_and_falls_back_on_mismatch(self):
+        metric = {"value": 100, "unit": "COUNT", "status": "available"}
+        body = lambda s, e, ps, pe: {
+            "status": "ready",
+            "revision": "1:aaaaaaaaaaaa",
+            "data": {
+                "status": "ready",
+                "periods": {"current": {"startDate": s, "endDate": e}, "previous": {"startDate": ps, "endDate": pe}},
+                "summary": {"visitors": metric},
+                "platforms": [],
+                "shops": [],
+            },
+        }
+        calls = []
+
+        def fake_read(_principal, _source, params, *, deadline):
+            calls.append((params["startDate"], params["endDate"], params.get("periodKind")))
+            if params["startDate"] == "2026-09-01":
+                return body("2026-09-01", "2026-09-30", "2026-08-01", "2026-08-31")
+            return body(params["startDate"], params["endDate"], "2026-07-01", "2026-07-31")
+
+        with patch("bi.source_reader._read_once", side_effect=fake_read):
+            result = read_source(
+                PRINCIPAL,
+                "flow",
+                {"startDate": "2026-09-01", "endDate": "2026-09-30", "periodKind": "month"},
+                deadline=time.monotonic() + 65,
+                previous_window={"startDate": "2026-08-01", "endDate": "2026-08-31"},
+            )
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["data"]["comparisonWindow"], {"startDate": "2026-08-01", "endDate": "2026-08-31"})
+
+        # 若预计算窗口与返回窗口不一致，应安全补读真实窗口（若旧任务被及时 cancel 则为 2 次，否则 3 次）。
+        calls.clear()
+        with patch("bi.source_reader._read_once", side_effect=fake_read):
+            result2 = read_source(
+                PRINCIPAL,
+                "flow",
+                {"startDate": "2026-09-01", "endDate": "2026-09-30", "periodKind": "month"},
+                deadline=time.monotonic() + 65,
+                previous_window={"startDate": "2026-08-02", "endDate": "2026-08-31"},
+            )
+        self.assertEqual(result2["status"], "ready")
+        self.assertIn(len(calls), (2, 3))
+        self.assertEqual(result2["data"]["comparisonWindow"], {"startDate": "2026-08-01", "endDate": "2026-08-31"})
+        self.assertIn(("2026-08-01", "2026-08-31", "custom"), calls)
+
     def test_nonpositive_and_partial_baselines_do_not_get_growth(self):
         m = {"value": 10, "status": "available", "unit": "CNY_CENT"}
         for other in [{**m, "value": 0}, {**m, "value": -1}, {**m, "status": "partial"}]: self.assertIsNone(_comparison({"payment": m}, {"payment": other})["payment"]["value"])
