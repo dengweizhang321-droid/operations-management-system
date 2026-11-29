@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useState } from "react";
+import "./n8n-workflow.css";
 import jackyunWorkflowDefinition from "@/automation/n8n/jackyun-five-dataset-api.workflow.json";
 import tmallWorkflowDefinition from "@/automation/n8n/tmall-yijiu-direct-pm-candidate.workflow.json";
 import jdWorkflowDefinition from "@/automation/n8n/jd-multi-store-daily.workflow.json";

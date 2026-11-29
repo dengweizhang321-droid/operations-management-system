@@ -1,6 +1,7 @@
 "use client";
 
 import { useAiPageDetails } from "./ai-page-context-provider";
+import "./sales-category.css";
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { requestJson } from "@/lib/http/api-client";

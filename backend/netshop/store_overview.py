@@ -23,6 +23,7 @@ from .models import (NetshopRow, NetshopImportBatch, NetshopPromotionShopDaily,
                      NetshopPromotionAggregateManifest, NetshopPromotionAggregateState,
                      NetshopProductDailyScopeRevision, NetshopPromotionScopeRevision)
 from .query import period, positive, parse_outlets, _canonical_token, revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 from .promotion_presence import BITS, MAX_MASK, RULE
 from .context_queries import source_latest_date
 
@@ -216,14 +217,30 @@ def source_versions(platform, selected_names, revision):
 def read(principal, spec, *, deadline=None):
     """Two fenced attempts; manifest and source revisions are separately bound."""
     deadline = min(time.monotonic() + 65, deadline) if deadline is not None else time.monotonic() + 65
-    for _ in range(2):
-        before = revision_value()
-        payload = _read_once(principal, spec, before, deadline)
-        after = revision_value()
-        bound_names = [o["shopName"] for o in spec["outlets"]] or [o["shopName"] for o in payload["shopOptions"]]
-        if before == after and payload["sourceRevisions"] == source_versions(spec["platform"], bound_names, after):
-            return payload
-    raise NetshopApiError("网店来源版本持续变化，请重试总览", code="overview_revision_changed", status=409)
+
+    def _load():
+        for _ in range(2):
+            before = revision_value()
+            payload = _read_once(principal, spec, before, deadline)
+            after = revision_value()
+            bound_names = [o["shopName"] for o in spec["outlets"]] or [o["shopName"] for o in payload["shopOptions"]]
+            if before == after and payload["sourceRevisions"] == source_versions(spec["platform"], bound_names, after):
+                return payload
+        raise NetshopApiError("网店来源版本持续变化，请重试总览", code="overview_revision_changed", status=409)
+
+    if not can_use_cache(principal):
+        return _load()
+
+    rev = revision_value()
+
+    def _validate():
+        if revision_value() != rev:
+            raise NetshopApiError("网店来源版本持续变化，请重试总览", code="overview_revision_changed", status=409)
+
+    payload = cached_netshop_read("store-overview", principal, spec, rev, _load, _validate)
+    if spec.get("view") == "shop" and spec.get("token") != payload.get("overviewToken"):
+        raise NetshopApiError("网店数据版本已变化，请刷新总览", code="overview_revision_changed", status=409)
+    return payload
 
 
 def _read_once(principal, spec, revision, deadline):

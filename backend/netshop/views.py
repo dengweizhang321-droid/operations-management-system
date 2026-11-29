@@ -5,6 +5,7 @@ from sales.import_record_query import list_records, records_requested
 import hashlib
 import json
 import logging
+import time
 from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 
@@ -126,12 +127,13 @@ def store_panorama(request: HttpRequest) -> JsonResponse:
 @require_GET
 def comparison_insights(request: HttpRequest) -> JsonResponse:
     from .comparison_insights import read_comparison_insights
+    started = time.perf_counter()
     try:
         principal = _principal(request)
         payload = read_comparison_insights(principal, request.GET)
         revision = next(item["revision"] for item in payload["currentContext"]["sourceRevisions"]
                         if item["domain"] == "netshop" and item["kind"] == "owning_revision")
-        return _json(payload, revision=revision)
+        return _json(payload, revision=revision, timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
         return _error(error, "店铺与平台对比读取失败")
 
@@ -139,12 +141,13 @@ def comparison_insights(request: HttpRequest) -> JsonResponse:
 @require_GET
 def product_insights(request: HttpRequest) -> JsonResponse:
     from .product_insights import read_product_insights, validate_product_query
+    started = time.perf_counter()
     try:
         principal = _principal(request)
         spec = validate_product_query(request.GET)
         _platforms(principal, spec["platforms"])
         payload = read_product_insights(principal, spec)
-        return _json(payload, revision=payload["context"]["sourceRevisions"][0]["revision"])
+        return _json(payload, revision=payload["context"]["sourceRevisions"][0]["revision"], timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
         return _error(error, "商品经营分析读取失败")
 
@@ -152,12 +155,13 @@ def product_insights(request: HttpRequest) -> JsonResponse:
 @require_GET
 def product_insights_detail(request: HttpRequest) -> JsonResponse:
     from .product_insights import read_product_detail, validate_product_query
+    started = time.perf_counter()
     try:
         principal = _principal(request)
         spec = validate_product_query(request.GET, detail=True)
         _platforms(principal, spec["platforms"])
         payload = read_product_detail(principal, spec)
-        return _json(payload, revision=payload["context"]["sourceRevisions"][0]["revision"])
+        return _json(payload, revision=payload["context"]["sourceRevisions"][0]["revision"], timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
         return _error(error, "商品经营详情读取失败")
 
@@ -168,6 +172,7 @@ def _json(
     *,
     revision: str | None = None,
     replayed: bool = False,
+    timing: str | None = None,
 ) -> JsonResponse:
     response = JsonResponse(
         payload,
@@ -180,6 +185,8 @@ def _json(
         response["X-Netshop-Data-Revision"] = revision
     if replayed:
         response["X-Teruisi-Write-Replay"] = "1"
+    if timing:
+        response["Server-Timing"] = timing
     return response
 
 
@@ -722,11 +729,12 @@ def product_image(request: HttpRequest, content_hash: str) -> JsonResponse:
 @require_GET
 def store_overview(request: HttpRequest) -> JsonResponse:
     from .store_overview import validate, read
+    started = time.perf_counter()
     try:
         principal = _principal(request)
         spec = validate(request.GET)
         _platforms(principal, [spec["platform"]])
         payload = read(principal, spec)
-        return _json(payload, revision=payload["sourceRevisions"]["netshop"])
+        return _json(payload, revision=payload["sourceRevisions"]["netshop"], timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
         return _error(error, "读取网店均衡总览失败")

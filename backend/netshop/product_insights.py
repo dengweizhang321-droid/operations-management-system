@@ -30,6 +30,7 @@ from .models import (
 from .query import (
     PERFORMANCE_FIELD_ALIASES, _canonical_token, positive, revision_value,
 )
+from .read_cache import cached_netshop_read, can_use_cache
 from .store_overview import NumericMetricPresent
 
 
@@ -521,21 +522,35 @@ def _structure(base, spec, context, summary, baseline_errors, deadline):
     qualification = {"current": number, "paired": 0, "missingPrevious": 0, "missingYearAgo": 0, "incomplete": 0}
     classification = {}
     if "previous" not in baseline_errors:
-        paired_count = paired.count()
+        # 将原本 5 次独立扫描 paired 子查询（count + 3 个状态过滤 count + aggregate）
+        # 合并为单条条件聚合 SQL，数学口径完全等价，大幅减少 PostgreSQL 重复扫描。
+        paired_summary = paired.aggregate(
+            pairedCount=Count("pk"),
+            continuous=Count("pk", filter=Q(current_payment__gt=0, previous_payment__gt=0)),
+            newlyTraded=Count("pk", filter=Q(current_payment__gt=0, previous_payment=0)),
+            noLongerTraded=Count("pk", filter=Q(current_payment=0, previous_payment__gt=0)),
+            pairedCurrentPayment=Sum("current_payment"),
+            pairedPreviousPayment=Sum("previous_payment"),
+            growthPayment=Sum("delta", filter=Q(delta__gt=0)),
+            declinePayment=Sum("delta", filter=Q(delta__lt=0)),
+            netChange=Sum("delta"),
+        )
+        paired_count = int(paired_summary["pairedCount"] or 0)
         qualification["paired"] = paired_count
         prior = _window_rows(base, spec["periods"]["previous"]).filter(platform=OuterRef("platform"), shop_name=OuterRef("shop_name"), **{spec["dimension"] + "_id": OuterRef(spec["dimension"] + "_id")})
         qualification["missingPrevious"] = grouped.filter(~Exists(prior)).count()
         qualification["incomplete"] = max(0, number - qualification["missingPrevious"] - paired_count)
-        for key, conditions in {"continuous": {"current_payment__gt": 0, "previous_payment__gt": 0}, "newlyTraded": {"current_payment__gt": 0, "previous_payment": 0}, "noLongerTraded": {"current_payment": 0, "previous_payment__gt": 0}}.items():
-            classification[key] = _metric("quantity", paired.filter(**conditions).count(), "available" if paired_count == number else "partial", None if paired_count == number else "incomplete_baseline", summary["payment"]["sourceIds"], "products:current")
+        for key in ("continuous", "newlyTraded", "noLongerTraded"):
+            classification[key] = _metric("quantity", int(paired_summary[key] or 0), "available" if paired_count == number else "partial", None if paired_count == number else "incomplete_baseline", summary["payment"]["sourceIds"], "products:current")
+        change_values = paired_summary if paired_count else None
     else:
         for key in ("continuous", "newlyTraded", "noLongerTraded"):
             classification[key] = _metric("quantity", None, "unavailable", "incomplete_baseline", summary["payment"]["sourceIds"], "products:current")
         qualification["missingPrevious"] = number
+        change_values = None
     classification["unknownBaseline"] = _metric("quantity", number - qualification["paired"], "available", None, summary["payment"]["sourceIds"], "products:current")
     year = _window_rows(base, spec["periods"]["yearAgo"]).filter(platform=OuterRef("platform"), shop_name=OuterRef("shop_name"), **{spec["dimension"] + "_id": OuterRef(spec["dimension"] + "_id")})
     qualification["missingYearAgo"] = number if "yearAgo" in baseline_errors else grouped.filter(~Exists(year)).count()
-    change_values = paired.aggregate(pairedCurrentPayment=Sum("current_payment"), pairedPreviousPayment=Sum("previous_payment"), growthPayment=Sum("delta", filter=Q(delta__gt=0)), declinePayment=Sum("delta", filter=Q(delta__lt=0)), netChange=Sum("delta")) if qualification["paired"] and "previous" not in baseline_errors else None
     changes = {key: _metric("payment", int(change_values[key] or 0) if change_values is not None else None, "available" if change_values is not None else "unavailable", None if change_values is not None else "incomplete_baseline", summary["payment"]["sourceIds"], "products:paired_current") for key in ("pairedCurrentPayment", "pairedPreviousPayment", "growthPayment", "declinePayment", "netChange")}
     _check_budget(deadline)
     return {"collection": "complete_global_filter_set", "denominator": summary["payment"],
@@ -873,7 +888,25 @@ def _execute_product_reader(principal, spec, reader, deadline=None):
 
 
 def read_product_insights(principal, spec, *, deadline=None):
-    return _execute_product_reader(principal, spec, _read_product_insights, deadline)
+    if not can_use_cache(principal):
+        return _execute_product_reader(principal, spec, _read_product_insights, deadline)
+    rev = revision_value()
+    actor = actor_fence(principal)
+    cache_spec = {key: value for key, value in spec.items() if key != "sectionToken"}
+
+    def _load():
+        return _execute_product_reader(principal, spec, _read_product_insights, deadline)
+
+    def _validate():
+        if revision_value() != rev:
+            raise NetshopApiError("商品读取期间来源版本变化", code="insights_revision_changed", status=409)
+        if actor_fence(principal) != actor:
+            raise NetshopApiError("商品取数期间账号权限版本变化", code="access_denied", status=403)
+
+    payload = cached_netshop_read("product-insights", principal, cache_spec, rev, _load, _validate)
+    if spec.get("sectionToken") and payload.get("sectionToken") != spec["sectionToken"]:
+        raise NetshopApiError("商品sectionToken不属于当前范围或版本", code="insights_revision_changed", status=409)
+    return payload
 
 
 def _read_product_insights(principal, spec, deadline):

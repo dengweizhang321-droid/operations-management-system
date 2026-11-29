@@ -12,7 +12,8 @@ from .comparison_adapter import budget, load_comparison_sources, validate_joined
 from .comparison_contract import COMPARISON_SCHEMA, METRIC_KEYS, build_period_bindings, parse_comparison_v1
 from .errors import NetshopApiError
 from .insights_common import MAX_SAFE, actor_fence, compare_metrics, compare_derived_money_per_count, read_context, require_supported_scope, validate_metric
-from .query import _canonical_token
+from .query import _canonical_token, revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 
 MAX_RESPONSE_BYTES = 2*1024*1024
 PROMOTION_PARALLEL_KEYS = {"attributedPayment", "roas", "ctr", "cpc", "spendRate"}
@@ -148,6 +149,30 @@ def build_comparison_result(spec, sources, current, baseline, section_token, joi
 
 
 def read_comparison_insights(principal, params):
+    if not can_use_cache(principal):
+        return _read_comparison_insights_uncached(principal, params)
+    spec_preview = parse_comparison_v1(params)
+    require_supported_scope(principal)
+    actor_before = actor_fence(principal)
+    rev_before = revision_value()
+    cache_spec = {k: v for k, v in spec_preview.items() if k != "sectionToken"}
+
+    def _compute():
+        return _read_comparison_insights_uncached(principal, params)
+
+    def _validate():
+        if revision_value() != rev_before:
+            raise NetshopApiError("本基期所属来源版本变化", code="insights_revision_changed", status=409)
+        if actor_fence(principal) != actor_before:
+            raise NetshopApiError("比较读取期间账号权限变化", code="access_denied", status=403)
+
+    result = cached_netshop_read("comparison-insights", principal, cache_spec, rev_before, _compute, _validate)
+    if spec_preview.get("sectionToken") and result.get("sectionToken") != spec_preview["sectionToken"]:
+        raise NetshopApiError("比较sectionToken不属于本基期/来源/账号/显示范围", code="insights_revision_changed", status=409)
+    return result
+
+
+def _read_comparison_insights_uncached(principal, params):
     deadline = time.monotonic()+65
     def fence(execute, sql, values, many, context):
         statement = re.sub(r"\A(?:\s+|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*", "", str(sql))

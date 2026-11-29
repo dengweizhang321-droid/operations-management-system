@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from django.conf import settings
 from django.http import HttpRequest, JsonResponse
@@ -27,6 +28,7 @@ def flow(request: HttpRequest) -> JsonResponse:
 
 
 def _cockpit_request(request, *, flow_only=False):
+    started = time.perf_counter()
     try:
         if settings.DJANGO_PROCESS_ROLE not in {"bi_reader", "development"}:
             raise BiApiError("BI reader进程不可用", code="service_unavailable", status=503)
@@ -34,7 +36,8 @@ def _cockpit_request(request, *, flow_only=False):
         if principal.role not in {"viewer", "analyst", "operator", "admin"}:
             raise PrincipalEnvelopeError("当前角色无权访问", status=403, code="insufficient_role")
         payload, revision = (read_flow if flow_only else read_cockpit)(principal, parse_request(request.GET))
-        return _json(payload, revision=revision)
+        dur_ms = (time.perf_counter() - started) * 1000.0
+        return _json(payload, revision=revision, timing=f"django;dur={dur_ms:.1f}")
     except (PrincipalEnvelopeError, BiApiError) as error:
         return _json({"error": str(error), "code": error.code}, error.status)
     except Exception:
@@ -42,11 +45,13 @@ def _cockpit_request(request, *, flow_only=False):
         return _json({"error": "BI驾驶舱读取失败", "code": "internal_error"}, 500)
 
 
-def _json(payload: object, status: int = 200, *, revision: str | None = None) -> JsonResponse:
+def _json(payload: object, status: int = 200, *, revision: str | None = None, timing: str | None = None) -> JsonResponse:
     response = JsonResponse(payload, status=status, json_dumps_params={"ensure_ascii": False})
     response["Cache-Control"] = "no-store"
     if revision is not None and 200 <= status < 300:
         response["X-Bi-Data-Revision"] = revision
+    if timing:
+        response["Server-Timing"] = timing
     return response
 
 
