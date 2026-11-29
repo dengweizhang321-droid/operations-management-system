@@ -16,7 +16,13 @@
   box-shadow: 0 2px 10px rgba(24, 41, 31, 0.14);
 }
 
-.top-navigation-shell .workspace { margin-left: 0; min-height: 0; }
+.app-shell.top-navigation-shell .workspace,
+.app-shell.top-navigation-shell.sidebar-collapsed .workspace {
+  margin-left: 0;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+}
 .top-navigation-shell .masthead-tools { position: relative; z-index: 3; flex: 0 0 auto; }
 .top-navigation-shell .topbar { position: relative; top: auto; min-height: 36px; padding: 0; gap: 8px; border: 0; background: transparent; backdrop-filter: none; }
 .top-navigation-shell .topbar-actions { min-width: 0; gap: 8px; }
@@ -202,36 +208,41 @@
   transform: rotate(180deg);
 }
 
-/* White elevated dropdown popover on desktop */
-.top-navigation-shell .nav-group-menu {
+/* White elevated dropdown popover on desktop (primary modules + secondary flyout on the right) */
+.top-navigation-shell .nav-group-dropdown {
   display: none;
   position: absolute;
   top: 100%;
   left: 0;
   z-index: var(--z-overlay);
-  min-width: 244px;
-  margin: 0;
-  padding: 8px;
-  padding-top: 10px;
-  list-style: none;
+  padding-top: 6px;
 }
 
-.top-navigation-shell .nav-group-menu::before {
-  content: "";
-  position: absolute;
-  inset: 4px 0 0 0;
+.top-navigation-shell .nav-group:hover > .nav-group-dropdown,
+.top-navigation-shell .nav-group:focus-within > .nav-group-dropdown,
+.top-navigation-shell .nav-group.is-open > .nav-group-dropdown {
+  display: flex;
+  align-items: stretch;
+}
+
+.top-navigation-shell .nav-group-menu {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  min-width: 248px;
+  margin: 0;
+  padding: 8px;
+  list-style: none;
   border-radius: 12px;
   background: var(--color-bg-surface);
   border: 1px solid var(--color-border-default);
   box-shadow: var(--shadow-overlay);
-  z-index: -1;
 }
 
-.top-navigation-shell .nav-group:hover > .nav-group-menu,
-.top-navigation-shell .nav-group:focus-within > .nav-group-menu,
-.top-navigation-shell .nav-group.is-open > .nav-group-menu {
-  display: grid;
-  gap: 2px;
+.top-navigation-shell .nav-group-dropdown.has-subview .nav-group-menu {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right-color: var(--color-border-default);
 }
 
 .top-navigation-shell .nav-group-menu > li {
@@ -253,7 +264,8 @@
   transition: background 120ms ease, color 120ms ease;
 }
 
-.top-navigation-shell .nav-group-menu .sidebar-navigation-link:hover {
+.top-navigation-shell .nav-group-menu .sidebar-navigation-link:hover,
+.top-navigation-shell .nav-group-menu .sidebar-navigation-link.is-previewing {
   background: var(--color-brand-soft);
   color: var(--color-brand);
 }
@@ -291,6 +303,7 @@
 .top-navigation-shell .nav-group-menu .nav-copy {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -309,6 +322,110 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.top-navigation-shell .nav-subview-arrow {
+  flex: 0 0 auto;
+  margin-left: 4px;
+  color: var(--color-text-muted);
+  font-size: 15px;
+  line-height: 1;
+  transition: transform 120ms ease, color 120ms ease;
+}
+
+.top-navigation-shell .nav-group-menu .sidebar-navigation-link:hover .nav-subview-arrow,
+.top-navigation-shell .nav-group-menu .sidebar-navigation-link.is-previewing .nav-subview-arrow,
+.top-navigation-shell .nav-group-menu .sidebar-navigation-link.active .nav-subview-arrow {
+  color: var(--color-brand);
+  transform: translateX(2px);
+}
+
+.top-navigation-shell .nav-subview-panel {
+  min-width: 216px;
+  max-width: 280px;
+  display: flex;
+  flex-direction: column;
+  padding: 10px 8px 8px;
+  border-radius: 0 12px 12px 0;
+  background: #fbfdfb;
+  border: 1px solid var(--color-border-default);
+  border-left: 0;
+  box-shadow: 14px 18px 40px rgba(24, 41, 31, 0.14);
+}
+
+.top-navigation-shell .nav-subview-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 10px 8px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+
+.top-navigation-shell .nav-subview-heading strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-brand-active);
+  line-height: 1.3;
+}
+
+.top-navigation-shell .nav-subview-heading span {
+  font-size: 12px;
+  color: var(--color-text-muted);
+  line-height: 1.35;
+}
+
+.top-navigation-shell .nav-subview-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.top-navigation-shell .nav-subview-list > li {
+  margin: 0;
+}
+
+.top-navigation-shell .nav-subview-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  color: var(--color-text-primary);
+  font-size: 13px;
+  line-height: 1.35;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.top-navigation-shell .nav-subview-link:hover {
+  background: var(--color-brand-soft);
+  color: var(--color-brand);
+}
+
+.top-navigation-shell .nav-subview-link.active {
+  background: var(--color-brand-soft);
+  color: var(--color-brand);
+  font-weight: 600;
+}
+
+.top-navigation-shell .nav-subview-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--color-border-strong);
+  transition: background 120ms ease, transform 120ms ease;
+}
+
+.top-navigation-shell .nav-subview-link:hover .nav-subview-dot,
+.top-navigation-shell .nav-subview-link.active .nav-subview-dot {
+  background: var(--color-brand);
+  transform: scale(1.15);
 }
 
 /* Collapse button is redundant in grouped masthead on desktop; keep accessible node hidden cleanly. */
@@ -357,8 +474,17 @@
   background: var(--surface);
 }
 /* The chat panel is hosted after this tabs-only stage, so it cannot bound sticky. */
+.top-navigation-shell .module-stage { min-width: 0; width: 100%; }
 .top-navigation-shell .module-stage.module-stage-ai-chat { display: contents; }
-.top-navigation-shell .content { max-width: 1480px; margin: 0 auto; padding: 16px 24px 36px; }
+/* Fluid full-width workspace so zooming out reveals more columns/content instead of blank margins. */
+.top-navigation-shell .content {
+  max-width: none;
+  width: 100%;
+  margin: 0;
+  padding: 16px 24px 36px;
+  min-width: 0;
+  box-sizing: border-box;
+}
 
 @media (max-width: 1140px) {
   .top-navigation-shell .shell-masthead { padding: 8px 14px; gap: 10px; }
@@ -399,6 +525,11 @@
     font-weight: 600;
   }
   .top-navigation-shell .nav-group-trigger { display: none; }
+  .top-navigation-shell .nav-group-dropdown {
+    display: block !important;
+    position: static;
+    padding: 0;
+  }
   .top-navigation-shell .nav-group-menu {
     display: grid !important;
     position: static;
@@ -406,8 +537,13 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
     padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
   }
-  .top-navigation-shell .nav-group-menu::before { display: none; }
+  .top-navigation-shell .nav-subview-panel,
+  .top-navigation-shell .nav-subview-arrow { display: none !important; }
   .top-navigation-shell .nav-group-menu .sidebar-navigation-link {
     min-height: 44px;
     padding: 8px 10px;

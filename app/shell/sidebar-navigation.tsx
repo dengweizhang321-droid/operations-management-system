@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -9,13 +10,21 @@ import {
   type MouseEvent,
 } from "react";
 
-import { navGroups, navItems, type ModuleKey, type ModuleViewKey, type NavItem } from "./navigation-catalog";
+import {
+  getModuleSubNavItems,
+  navGroups,
+  navItems,
+  type ModuleKey,
+  type ModuleViewKey,
+  type NavItem,
+} from "./navigation-catalog";
 import { ShellModuleIcon, SidebarCollapseIcon } from "./shell-icons";
 
 export type SidebarNavigationProps = {
   active: ModuleKey;
   activeView?: ModuleViewKey;
   collapsed: boolean;
+  canManageAi?: boolean;
   hrefForModule: (moduleKey: ModuleKey, view?: ModuleViewKey) => string;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>, moduleKey: ModuleKey, view?: ModuleViewKey) => void;
   onToggleCollapsed: () => void;
@@ -30,6 +39,7 @@ export default function SidebarNavigation({
   active,
   activeView = "assistant",
   collapsed,
+  canManageAi = false,
   hrefForModule,
   onNavigate,
   onToggleCollapsed,
@@ -37,7 +47,9 @@ export default function SidebarNavigation({
 }: SidebarNavigationProps) {
   const navRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
   const [openGroup, setOpenGroup] = useState<string | null>(null);
+  const [hoveredModule, setHoveredModule] = useState<ModuleKey | null>(null);
   const [tooltip, setTooltip] = useState<{
     id: string;
     label: string;
@@ -45,6 +57,43 @@ export default function SidebarNavigation({
     top: number;
     left: number;
   } | null>(null);
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer]);
+
+  const openGroupPanel = (groupLabel: string, keys: readonly ModuleKey[]) => {
+    clearCloseTimer();
+    setOpenGroup(groupLabel);
+    setHoveredModule((current) => {
+      if (current && keys.includes(current)) return current;
+      const activeInGroup = keys.find(
+        (key) => key === active && (key !== "ai" || activeView !== "assistant")
+          && getModuleSubNavItems(key, { canManageAi }).length > 0,
+      );
+      return activeInGroup ?? null;
+    });
+  };
+
+  const scheduleCloseGroup = () => {
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      setOpenGroup(null);
+      setHoveredModule(null);
+    }, 150);
+  };
+
+  const closeMenusImmediately = useCallback(() => {
+    clearCloseTimer();
+    setOpenGroup(null);
+    setHoveredModule(null);
+    setTooltip(null);
+  }, [clearCloseTimer]);
 
   useEffect(() => {
     const viewport = scrollRef.current;
@@ -67,10 +116,10 @@ export default function SidebarNavigation({
   useEffect(() => {
     if (!openGroup) return;
     const closeOutside = (event: globalThis.PointerEvent) => {
-      if (!navRef.current?.contains(event.target as Node)) setOpenGroup(null);
+      if (!navRef.current?.contains(event.target as Node)) closeMenusImmediately();
     };
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") setOpenGroup(null);
+      if (event.key === "Escape") closeMenusImmediately();
     };
     document.addEventListener("pointerdown", closeOutside);
     document.addEventListener("keydown", closeOnEscape);
@@ -78,7 +127,7 @@ export default function SidebarNavigation({
       document.removeEventListener("pointerdown", closeOutside);
       document.removeEventListener("keydown", closeOnEscape);
     };
-  }, [openGroup]);
+  }, [openGroup, closeMenusImmediately]);
 
   const showTooltip = (element: HTMLElement, item: NavItem, id: string) => {
     if (!collapsed) return;
@@ -136,13 +185,26 @@ export default function SidebarNavigation({
             const groupActive = Boolean(activeItemInGroup);
             const isOpen = openGroup === group.label;
 
+            const groupKeys: readonly ModuleKey[] = group.keys;
+            const activeFlyoutKey = isOpen && hoveredModule && groupKeys.includes(hoveredModule)
+              ? hoveredModule
+              : null;
+            const flyoutItem = activeFlyoutKey ? navItemsByKey.get(activeFlyoutKey) ?? null : null;
+            const flyoutSubItems = activeFlyoutKey
+              ? getModuleSubNavItems(activeFlyoutKey, { canManageAi })
+              : [];
+
             return (
               <li
                 className={`nav-group${groupActive ? " has-active" : ""}${isOpen ? " is-open" : ""}`}
                 key={group.label}
+                onMouseEnter={() => {
+                  openGroupPanel(group.label, group.keys);
+                  for (const key of group.keys) onPrepareModule?.(key);
+                }}
                 onMouseLeave={(event) => {
                   if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-                  if (isOpen) setOpenGroup(null);
+                  scheduleCloseGroup();
                 }}
               >
                 <p id={groupLabelId} aria-hidden={collapsed || undefined}>{group.label}</p>
@@ -151,8 +213,11 @@ export default function SidebarNavigation({
                   className={`nav-group-trigger${groupActive ? " active" : ""}`}
                   aria-expanded={isOpen}
                   aria-haspopup="true"
-                  onClick={() => setOpenGroup((current) => (current === group.label ? null : group.label))}
-                  onMouseEnter={() => {
+                  onClick={() => {
+                    if (isOpen) closeMenusImmediately();
+                    else openGroupPanel(group.label, group.keys);
+                  }}
+                  onFocus={() => {
                     for (const key of group.keys) onPrepareModule?.(key);
                   }}
                 >
@@ -162,52 +227,111 @@ export default function SidebarNavigation({
                   )}
                   <span className="nav-group-caret" aria-hidden="true">▾</span>
                 </button>
-                <ul
-                  className="nav-group-menu"
-                  aria-label={collapsed ? group.label : undefined}
-                  aria-labelledby={collapsed ? undefined : groupLabelId}
+                <div
+                  className={`nav-group-dropdown${flyoutSubItems.length > 0 ? " has-subview" : ""}`}
+                  onMouseEnter={clearCloseTimer}
                 >
-                  {group.keys.map((moduleKey) => {
-                    const item = navItemsByKey.get(moduleKey);
-                    if (!item) return null;
-                    const tooltipId = `sidebar-navigation-tooltip-${moduleKey}`;
-                    const selected = active === moduleKey && (moduleKey !== "ai" || activeView !== "assistant");
-                    const tooltipVisible = collapsed && tooltip?.id === tooltipId;
+                  <ul
+                    className="nav-group-menu"
+                    aria-label={collapsed ? group.label : undefined}
+                    aria-labelledby={collapsed ? undefined : groupLabelId}
+                  >
+                    {group.keys.map((moduleKey) => {
+                      const item = navItemsByKey.get(moduleKey);
+                      if (!item) return null;
+                      const tooltipId = `sidebar-navigation-tooltip-${moduleKey}`;
+                      const selected = active === moduleKey && (moduleKey !== "ai" || activeView !== "assistant");
+                      const subItems = getModuleSubNavItems(moduleKey, { canManageAi });
+                      const hasSubItems = subItems.length > 0;
+                      const isFlyoutTarget = activeFlyoutKey === moduleKey && hasSubItems;
+                      const tooltipVisible = collapsed && tooltip?.id === tooltipId;
 
-                    return (
-                      <li key={moduleKey}>
-                        <a
-                          href={hrefForModule(moduleKey, moduleKey === "ai" ? "agents" : undefined)}
-                          className={`sidebar-navigation-link${selected ? " active" : ""}`}
-                          aria-current={selected ? "page" : undefined}
-                          aria-label={collapsed ? item.label : undefined}
-                          aria-describedby={tooltipVisible ? tooltipId : undefined}
-                          title={collapsed ? `${item.label} · ${item.description}` : undefined}
-                          onClick={(event) => {
-                            setTooltip(null);
-                            setOpenGroup(null);
-                            onPrepareModule?.(moduleKey);
-                            onNavigate(event, moduleKey, moduleKey === "ai" ? "agents" : undefined);
-                          }}
-                          onMouseEnter={(event) => { showTooltip(event.currentTarget, item, tooltipId); onPrepareModule?.(moduleKey); }}
-                          onMouseLeave={hideTooltip}
-                          onFocus={(event) => { showTooltip(event.currentTarget, item, tooltipId); onPrepareModule?.(moduleKey); }}
-                          onBlur={hideTooltip}
-                          onKeyDown={dismissTooltip}
-                        >
-                          <span className="nav-icon" aria-hidden="true">
-                            <ShellModuleIcon moduleKey={moduleKey} />
-                          </span>
-                          <span className="nav-copy">
-                            <b>{item.label}</b>
-                            <small>{item.description}</small>
-                          </span>
-                          {item.badge ? <em aria-label={`${item.badge} 项待处理`}>{item.badge}</em> : null}
-                        </a>
-                      </li>
-                    );
-                  })}
-                </ul>
+                      return (
+                        <li key={moduleKey}>
+                          <a
+                            href={hrefForModule(moduleKey, moduleKey === "ai" ? "agents" : undefined)}
+                            className={`sidebar-navigation-link${selected ? " active" : ""}${isFlyoutTarget ? " is-previewing" : ""}`}
+                            aria-current={selected ? "page" : undefined}
+                            aria-label={collapsed ? item.label : undefined}
+                            aria-describedby={tooltipVisible ? tooltipId : undefined}
+                            aria-expanded={hasSubItems ? isFlyoutTarget : undefined}
+                            title={collapsed ? `${item.label} · ${item.description}` : undefined}
+                            onClick={(event) => {
+                              closeMenusImmediately();
+                              onPrepareModule?.(moduleKey);
+                              onNavigate(event, moduleKey, moduleKey === "ai" ? "agents" : undefined);
+                            }}
+                            onMouseEnter={(event) => {
+                              clearCloseTimer();
+                              setOpenGroup(group.label);
+                              setHoveredModule(hasSubItems ? moduleKey : null);
+                              showTooltip(event.currentTarget, item, tooltipId);
+                              onPrepareModule?.(moduleKey);
+                            }}
+                            onMouseLeave={hideTooltip}
+                            onFocus={(event) => {
+                              clearCloseTimer();
+                              setOpenGroup(group.label);
+                              setHoveredModule(hasSubItems ? moduleKey : null);
+                              showTooltip(event.currentTarget, item, tooltipId);
+                              onPrepareModule?.(moduleKey);
+                            }}
+                            onBlur={hideTooltip}
+                            onKeyDown={dismissTooltip}
+                          >
+                            <span className="nav-icon" aria-hidden="true">
+                              <ShellModuleIcon moduleKey={moduleKey} />
+                            </span>
+                            <span className="nav-copy">
+                              <b>{item.label}</b>
+                              <small>{item.description}</small>
+                            </span>
+                            {item.badge ? <em aria-label={`${item.badge} 项待处理`}>{item.badge}</em> : null}
+                            {hasSubItems && (
+                              <span className="nav-subview-arrow" aria-hidden="true">›</span>
+                            )}
+                          </a>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {flyoutItem && activeFlyoutKey && flyoutSubItems.length > 0 && (
+                    <div
+                      className="nav-subview-panel"
+                      role="region"
+                      aria-label={`${flyoutItem.label}二级导航`}
+                      onMouseEnter={clearCloseTimer}
+                    >
+                      <div className="nav-subview-heading">
+                        <strong>{flyoutItem.label}</strong>
+                        <span>{flyoutItem.description}</span>
+                      </div>
+                      <ul className="nav-subview-list">
+                        {flyoutSubItems.map((sub) => {
+                          const subActive = active === activeFlyoutKey && activeView === sub.view;
+                          return (
+                            <li key={sub.view}>
+                              <a
+                                href={hrefForModule(activeFlyoutKey, sub.view)}
+                                className={`nav-subview-link${subActive ? " active" : ""}`}
+                                aria-current={subActive ? "page" : undefined}
+                                onClick={(event) => {
+                                  closeMenusImmediately();
+                                  onPrepareModule?.(activeFlyoutKey);
+                                  onNavigate(event, activeFlyoutKey, sub.view);
+                                }}
+                                onKeyDown={dismissTooltip}
+                              >
+                                <span className="nav-subview-dot" aria-hidden="true" />
+                                <span>{sub.label}</span>
+                              </a>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                </div>
               </li>
             );
           })}

@@ -9,6 +9,7 @@ import { readMarketJson } from "@/lib/market/read-request";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import { createReloadableLazy } from "./shell/reloadable-lazy";
 import Dialog from "./ui/dialog";
+import { HintBadge, HoverTip } from "./ui/hover-tip";
 
 const MARKET_RANKING_PAGE_SIZE = 20;
 const { Component: MarketAnnotationView } = createReloadableLazy("market", () => import("./market-annotation-view"));
@@ -572,7 +573,7 @@ function RankingTable({ data, compareKeys, loadingMore, onLoadMore, onPrevious, 
   const { items, pagination } = data;
   const hasMore = pagination.page < pagination.pageCount;
   return <section className="panel market-table-panel">
-    <div className="section-header"><div><h2>商品榜单</h2><p>每页读取 20 条；翻页时保留已选择的竞品。标题下方展示周期、SKU ID、POP/自营、品牌、细分类目和确认状态。</p></div><div className="market-ranking-actions"><span className="soft-tag">本页 {count(items.length)} 条 · 共 {count(pagination.total)} 条</span><button type="button" className="secondary-button" disabled={compareKeys.length < 2} onClick={onOpenCompare}>进入竞品对比{compareKeys.length ? `（${compareKeys.length}）` : ""}</button></div></div>
+    <div className="section-header"><div className="title-with-hint"><h2>商品榜单</h2><HintBadge content="每页读取 20 条；翻页时保留已选择的竞品。标题下方展示周期、SKU ID、POP/自营、品牌、细分类目和确认状态。" label="商品榜单说明" /></div><div className="market-ranking-actions"><span className="soft-tag">本页 {count(items.length)} 条 · 共 {count(pagination.total)} 条</span><HoverTip content={compareKeys.length < 2 ? "在左侧勾选至少 2 个商品（最多 5 个）后即可进入竞品对比" : "打开已选商品的多维度指标与趋势对照"}><button type="button" className="secondary-button" disabled={compareKeys.length < 2} onClick={onOpenCompare}>进入竞品对比{compareKeys.length ? `（${compareKeys.length}）` : ""}</button></HoverTip></div></div>
     <div className="data-table-wrap"><table className="data-table market-ranking-table market-ranking-table-v2"><thead><tr>
       <th>对比</th><th>排名</th><th>商品主图和标题</th><th>预估销售额</th><th>成交件数</th><th>成交单量</th><th>客单价</th><th>市场定位价（主图）</th><th>成交均价</th><th>访客</th><th>转化率</th><th>排名变化</th><th>趋势操作</th>
     </tr></thead><tbody>{items.map((item) => <tr key={item.id}>

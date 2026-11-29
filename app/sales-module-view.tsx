@@ -1,5 +1,6 @@
 "use client";
 import { StableReadContent } from "./ui/stable-read-content";
+import { HintBadge } from "./ui/hover-tip";
 import { DashboardGridSkeleton } from "./ui/skeleton";
 import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import type { ReactNode } from "react";
@@ -163,7 +164,7 @@ function ChannelAnalysisView({
 
       <section className="panel table-panel channel-detail-panel">
         <div className="table-toolbar">
-          <div><h2>{dimensionLabel}经营明细</h2><p>按销售净额从高到低排列，数据随顶部统计周期同步更新</p></div>
+          <div className="title-with-hint"><h2>{dimensionLabel}经营明细</h2><HintBadge content="按销售净额从高到低排列，数据随顶部统计周期同步更新。" label={`${dimensionLabel}经营明细说明`} /></div>
           <span className="soft-tag">共 {formatCount(rows.length)} 个{dimensionLabel}</span>
         </div>
         <div className="data-table-wrap">

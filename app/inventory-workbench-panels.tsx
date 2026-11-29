@@ -9,6 +9,7 @@ import {
   type InventoryInboundMonitorResponse,
   type InventoryOverviewResponse,
 } from "./module-view-shared";
+import { HintBadge } from "./ui/hover-tip";
 
 type AgeDistributionBucket = InventoryAgeAnalysisResponse["fineDistribution"][number];
 type PlanSummary = InventoryOverviewResponse["planSummary"];
@@ -50,7 +51,7 @@ export function InventoryAgeSummaryPanel({
 
   return <section className="panel table-panel inventory-age-summary-panel" aria-labelledby="inventory-age-summary-title">
     <div className="table-toolbar">
-      <div><h2 id="inventory-age-summary-title">库龄区间汇总</h2><p>当前筛选范围的全量区间汇总；下方明细仍按服务端分页读取。</p></div>
+      <div className="title-with-hint"><h2 id="inventory-age-summary-title">库龄区间汇总</h2><HintBadge content="当前筛选范围的全量区间汇总；下方明细仍按服务端分页读取。点击任意区间可继续筛选。" label="库龄区间汇总说明" /></div>
       <span className="soft-tag">10 个标准区间 · 点击区间继续筛选</span>
     </div>
     <div className="data-table-wrap">
@@ -77,7 +78,7 @@ export function InventoryPlanWorkflowPanel({ summary }: { summary: PlanSummary }
   ];
 
   return <section className="panel inventory-workflow-panel" aria-labelledby="inventory-plan-workflow-title">
-    <header className="inventory-workbench-heading"><div><span className="eyebrow">EXECUTION LOOP</span><h2 id="inventory-plan-workflow-title">备货执行闭环</h2><p>系统建议 → 人工确认 → 采购执行 → 库存快照复盘。</p></div><span className="soft-tag">人工确认 · 不自动下单</span></header>
+    <header className="inventory-workbench-heading"><div><span className="eyebrow">EXECUTION LOOP</span><div className="title-with-hint"><h2 id="inventory-plan-workflow-title">备货执行闭环</h2><HintBadge content="系统建议 → 人工确认 → 采购执行 → 库存快照复盘。" label="备货执行闭环说明" /></div></div><span className="soft-tag">人工确认 · 不自动下单</span></header>
     <div className="inventory-workflow-rail">{stages.map((stage) => <article key={stage.index}><i>{stage.index}</i><div><span>{stage.label}</span><strong>{stage.value}</strong><p>{stage.note}</p></div></article>)}</div>
     <footer>草稿、已确认以及完成后尚未被新快照覆盖的数量会持续计入计划在途。</footer>
   </section>;

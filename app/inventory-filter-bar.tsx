@@ -2,6 +2,7 @@
 
 import { SearchableMultiSelect, SearchableSelect, type SearchableSelectOption } from "./ui/searchable-select";
 import { AutomaticFilterFeedback, confirmFilterText, useAutomaticFilter, useFilterDraft } from "./ui/filter-draft";
+import { HintBadge, HoverTip } from "./ui/hover-tip";
 import type { InventoryAgeStatus, InventoryHealthStatus, ReplenishmentPlanItem } from "./module-view-shared";
 
 export type InventoryFilterTab = "overview" | "age" | "plan" | "stale" | "inbound" | "tmall_warehouse" | "guangdong";
@@ -260,11 +261,20 @@ export default function InventoryFilterBar({
           ? "滞销清理"
           : activeTab === "guangdong" ? "广东入仓监控" : "京东入仓监控";
 
+  const scopeSummaryText = `${pending || text.pending ? "待确认" : "当前"}范围：${filters.productQuery.trim() ? "已筛选货品" : "全部货品"}、${activeTab === "guangdong" ? "广东仓" : countLabel(filters.warehouses.length, "仓库", "全部仓库")}、${countLabel(filters.brands.length, "品牌", "全部品牌")}、${countLabel(filters.categories.length, "品类", "全部品类")}。`;
+  const scopeHint = `${activeTab === "guangdong" ? "广东监控固定使用广东仓；货品、品牌和品类沿用公共筛选，风险条件独立保存。" : "下拉选择自动更新；货品文本按 Enter 确认，条件写入链接；各页专属条件独立保留。"}切页继承已生效条件，取消尚未确认的编辑。${scopeSummaryText}`;
+
   return <section className="panel inventory-shared-filter-panel" aria-label={`${scopeLabel}公共筛选`} aria-busy={updating} {...automatic.compositionHandlers}>
     <div className="inventory-shared-filter-heading">
-      <div><span className="eyebrow">SHARED INVENTORY SCOPE</span><h2>库存管理公共筛选</h2><p>{activeTab === "guangdong" ? "广东监控固定使用广东仓；货品、品牌和品类沿用公共筛选，风险条件独立保存。" : "下拉选择自动更新；货品文本按 Enter 确认，条件写入链接；各页专属条件独立保留。"}切页继承已生效条件，取消尚未确认的编辑。</p></div>
+      <div>
+        <span className="eyebrow">SHARED INVENTORY SCOPE</span>
+        <div className="title-with-hint">
+          <h2>库存管理公共筛选</h2>
+          <HintBadge content={scopeHint} label="库存管理公共筛选说明" />
+        </div>
+      </div>
       <div className="inventory-shared-filter-controls">
-        <label className="inventory-shared-product-query"><span>货品编码或名称</span><input value={filters.productQuery} maxLength={100} onChange={event => text.setDraft(event.target.value.slice(0, 100))} onKeyDown={event => confirmFilterText(event, { composing: automatic.isComposing(), onConfirm: () => onChange({ ...dimensions, productQuery: text.draft }) })} placeholder="输入后按Enter确认；支持空格、逗号或换行分隔" aria-label="库存公共货品搜索" /></label>
+        <label className="inventory-shared-product-query"><span><HoverTip content="输入货品编码或名称后按 Enter 确认；支持空格、逗号或换行分隔多个条件。"><span>货品编码或名称</span></HoverTip></span><input value={filters.productQuery} maxLength={100} onChange={event => text.setDraft(event.target.value.slice(0, 100))} onKeyDown={event => confirmFilterText(event, { composing: automatic.isComposing(), onConfirm: () => onChange({ ...dimensions, productQuery: text.draft }) })} placeholder="输入后按 Enter 确认；支持多条件分隔" aria-label="库存公共货品搜索" /></label>
         {activeTab === "guangdong" ? <label><span>仓库</span><input value="广东仓" readOnly aria-label="广东监控固定仓库" /></label> : <label><span>仓库</span><SearchableMultiSelect values={filters.warehouses} onChange={(warehouses) => patch({ warehouses })} ariaLabel="库存公共仓库" allLabel="全部仓库" searchPlaceholder="搜索仓库" options={optionsWithSelections(options.warehouses, filters.warehouses)} /></label>}
         <label><span>品牌</span><SearchableMultiSelect values={filters.brands} onChange={(brands) => patch({ brands })} ariaLabel="库存公共品牌" allLabel="全部品牌" searchPlaceholder="搜索品牌" options={optionsWithSelections(options.brands, filters.brands)} /></label>
         <label><span>品类</span><SearchableMultiSelect values={filters.categories} onChange={(categories) => patch({ categories })} ariaLabel="库存公共品类" allLabel="全部品类" searchPlaceholder="搜索品类" options={optionsWithSelections(options.categories, filters.categories)} /></label>
@@ -276,7 +286,9 @@ export default function InventoryFilterBar({
         {activeTab === "inbound" && <label><span>供应商</span><SearchableMultiSelect values={filters.suppliers} onChange={(suppliers) => patch({ suppliers })} ariaLabel="京东入仓供应商" allLabel="全部供应商" searchPlaceholder="搜索供应商" options={optionsWithSelections(options.suppliers, filters.suppliers)} /></label>}
         {activeTab === "guangdong" && <label><span>供应商</span><SearchableMultiSelect values={filters.suppliers} onChange={(suppliers) => patch({ suppliers })} ariaLabel="广东入仓供应商" allLabel="全部供应商" searchPlaceholder="搜索供应商" options={optionsWithSelections(options.suppliers, filters.suppliers)} /></label>}
         {activeTab === "plan" && <label><span>计划状态</span><SearchableSelect value={filters.planStatus} onChange={(planStatus) => patch({ planStatus: planStatus as InventoryPlanStatus })} ariaLabel="备货计划状态" searchPlaceholder="搜索计划状态" options={planStatusOptions} /></label>}
-        <button type="button" className="secondary-button inventory-shared-filter-reset" disabled={!hasApplicableFilter} onClick={resetApplicable}>恢复当前页默认</button>
+        <HoverTip content={hasApplicableFilter ? "清空当前页已选筛选条件，恢复默认全量范围" : "当前已为默认范围"}>
+          <button type="button" className="secondary-button inventory-shared-filter-reset" disabled={!hasApplicableFilter} onClick={resetApplicable}>恢复当前页默认</button>
+        </HoverTip>
       </div>
     </div>
     {usesAgeFilters && <div className="inventory-shared-age-buckets" role="group" aria-label="库龄区间多选">
@@ -287,8 +299,8 @@ export default function InventoryFilterBar({
       })}
     </div>}
     <AutomaticFilterFeedback pending={pending} textPending={text.pending} composing={automatic.composing} />
-    <small role={updating ? "status" : undefined} aria-live="polite">{updating
+    {(updating || hasApplicableFilter || pending || text.pending) && <small role={updating ? "status" : undefined} aria-live="polite">{updating
       ? `正在按公共筛选更新${scopeLabel}…`
-      : `${pending || text.pending ? "待确认" : "当前"}范围：${filters.productQuery.trim() ? "已筛选货品" : "全部货品"}、${activeTab === "guangdong" ? "广东仓" : countLabel(filters.warehouses.length, "仓库", "全部仓库")}、${countLabel(filters.brands.length, "品牌", "全部品牌")}、${countLabel(filters.categories.length, "品类", "全部品类")}。`}</small>
+      : scopeSummaryText}</small>}
   </section>;
 }

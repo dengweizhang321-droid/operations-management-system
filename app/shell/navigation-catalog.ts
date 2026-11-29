@@ -81,6 +81,109 @@ export type NavGroup = {
   keys: readonly ModuleKey[];
 };
 
+export type ModuleSubNavItem<M extends ModuleKey = ModuleKey> = {
+  view: ModuleViewKey<M>;
+  label: string;
+  requiresAiAdmin?: boolean;
+};
+
+/**
+ * Secondary sub-navigation items shown beside each module in the grouped top
+ * navigation dropdown. Single-view modules intentionally have an empty array
+ * so no redundant flyout panel appears.
+ */
+export const moduleSubNavCatalog: {
+  [M in ModuleKey]: readonly ModuleSubNavItem<M>[];
+} = {
+  n8n_workflows: [
+    { view: "jackyun", label: "吉客云导入系统" },
+    { view: "tmall", label: "天猫店铺数据导入" },
+    { view: "tmall_warehouse", label: "天猫入仓导入" },
+    { view: "jd", label: "京东多店铺商品数据导入" },
+    { view: "jd_market", label: "京东市场商品榜单日补齐" },
+    { view: "jd_promotion", label: "京东 AI 推广数据导入" },
+    { view: "jd_promotion_cut_meat", label: "切肉机店 AI 推广导入" },
+    { view: "jd_logistics", label: "京东物流导入" },
+  ],
+  dashboard: [],
+  shop: [
+    { view: "analysis", label: "店铺分析" },
+    { view: "outlets", label: "网店总览" },
+    { view: "platforms", label: "平台对比" },
+    { view: "products", label: "商品表现" },
+    { view: "promotion", label: "推广分析" },
+  ],
+  market: [
+    { view: "ranking", label: "商品榜单" },
+    { view: "overview", label: "行业汇报" },
+    { view: "compare", label: "竞品对比" },
+    { view: "settings", label: "系统和 AI 设置" },
+  ],
+  customer_service: [],
+  sales: [
+    { view: "overview", label: "销售总览" },
+    { view: "channel", label: "渠道分析" },
+    { view: "category", label: "品类分析" },
+    { view: "finance", label: "财报分析" },
+    { view: "targets", label: "目标进度情况" },
+  ],
+  inventory: [
+    { view: "overview", label: "库存总览" },
+    { view: "age", label: "库龄分析" },
+    { view: "plan", label: "备货计划" },
+    { view: "stale", label: "滞销清理" },
+    { view: "inbound", label: "京东入仓监控" },
+    { view: "tmall_warehouse", label: "天猫入仓监控" },
+    { view: "guangdong", label: "广东入仓监控" },
+  ],
+  product: [
+    { view: "overview", label: "商品经营" },
+    { view: "calculator", label: "毛利测算" },
+  ],
+  workflow: [
+    { view: "plan", label: "工作计划" },
+    { view: "inspection", label: "巡店检查" },
+    { view: "reviews", label: "评价维护" },
+    { view: "launch", label: "新品上架" },
+    { view: "launch-followup", label: "上新跟进" },
+    { view: "variables", label: "变量配置" },
+  ],
+  import: [
+    { view: "files", label: "文件导入" },
+    { view: "history", label: "运行记录" },
+    { view: "chains", label: "链路规则" },
+  ],
+  settings: [
+    { view: "parameters", label: "系统参数" },
+    { view: "master", label: "主数据与映射" },
+    { view: "warehouses", label: "仓库映射" },
+    { view: "subdivisions", label: "货品细分映射" },
+    { view: "dingtalk", label: "钉钉机器人" },
+    { view: "backups", label: "数据库备份" },
+    { view: "permissions", label: "权限管理" },
+  ],
+  ai: [
+    { view: "reports", label: "报告模板", requiresAiAdmin: true },
+    { view: "skills", label: "Skill 管理", requiresAiAdmin: true },
+    { view: "pipelines", label: "AI 流水线", requiresAiAdmin: true },
+    { view: "agents", label: "Agent 工作流" },
+    { view: "memory", label: "全局记忆" },
+    { view: "space", label: "AI 空间" },
+    { view: "management", label: "AI 管理", requiresAiAdmin: true },
+    { view: "scheduled", label: "AI定时任务", requiresAiAdmin: true },
+    { view: "configuration", label: "配置设置", requiresAiAdmin: true },
+  ],
+};
+
+export function getModuleSubNavItems(
+  moduleKey: ModuleKey,
+  options?: { canManageAi?: boolean },
+): readonly ModuleSubNavItem[] {
+  const items = moduleSubNavCatalog[moduleKey] as readonly ModuleSubNavItem[];
+  if (options?.canManageAi !== false) return items;
+  return items.filter((item) => !item.requiresAiAdmin);
+}
+
 export const navGroups = [
   {
     label: "协同执行",

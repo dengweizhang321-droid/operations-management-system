@@ -7,7 +7,7 @@ import ProductMatrix, { decodeCwarehouseProductMonitor, type CwarehouseProductMo
 export default function JdMonitorInactiveProducts({ count, departmentId, businessUnitCode, warehouseKey, query, salesWindow, refresh, disabled, onMonitoringChange }: {
   count: number; departmentId: string; businessUnitCode: string; warehouseKey: string; query: string;
   salesWindow: 7 | 30; refresh: number; disabled: boolean;
-  onMonitoringChange?: (goodsCode: string, enabled: boolean) => void;
+  onMonitoringChange?: (goodsCode: string, enabled: boolean, departmentId?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState(1);
@@ -21,7 +21,9 @@ export default function JdMonitorInactiveProducts({ count, departmentId, busines
     if (!open) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ operation: "inventory_monitor", layout: "product", monitoringState: "inactive", healthState: "all",
-      departmentId, businessUnitCode, salesWindow: String(salesWindow), page: String(page), pageSize: "25" });
+      salesWindow: String(salesWindow), page: String(page), pageSize: "25" });
+    if (departmentId) params.set("departmentId", departmentId);
+    if (businessUnitCode) params.set("businessUnitCode", businessUnitCode);
     if (warehouseKey) params.set("warehouseKey", warehouseKey);
     if (query) params.set("q", query);
     setLoading(true); setError("");

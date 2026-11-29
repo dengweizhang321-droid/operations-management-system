@@ -677,7 +677,7 @@ export default function Home() {
         mobileOpen={mobileMenu}
         onCloseMobile={closeMobileMenu}
         transitionPending={moduleTransitionPending}
-        sidebar={<SidebarNavigation active={active} activeView={activeModuleView} collapsed={collapsed} hrefForModule={hrefForModule} onNavigate={handleSidebarNavigate} onPrepareModule={prepareNavigationModule} onToggleCollapsed={toggleCollapsed} />}
+        sidebar={<SidebarNavigation active={active} activeView={activeModuleView} collapsed={collapsed} canManageAi={currentUser?.role === "admin" && !currentUser.scopeRestricted} hrefForModule={hrefForModule} onNavigate={handleSidebarNavigate} onPrepareModule={prepareNavigationModule} onToggleCollapsed={toggleCollapsed} />}
         header={<GlobalHeader
           title={current.label}
           description={`${current.description}${active !== "n8n_workflows" ? ` · ${globalPeriod.startDate} 至 ${globalPeriod.endDate}` : ""}`}

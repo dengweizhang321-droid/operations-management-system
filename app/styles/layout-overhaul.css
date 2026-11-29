@@ -432,3 +432,380 @@
     transform: none;
   }
 }
+
+/* Hover tooltip & compact title hint badges (replaces verbose inline helper notes) */
+.title-with-hint,
+.section-header-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.title-with-hint h2,
+.title-with-hint h3,
+.section-header-title-row h2 {
+  margin: 0;
+}
+
+.hover-tip-anchor {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.hint-info-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 50%;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  flex: 0 0 auto;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.hint-info-badge:hover,
+.hint-info-badge:focus-visible {
+  background: var(--color-brand);
+  border-color: var(--color-brand);
+  color: #ffffff;
+  outline: none;
+}
+
+.hover-tip-bubble {
+  position: fixed;
+  z-index: 200;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: #1f3327;
+  color: #f3f7f4;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: normal;
+  word-break: break-word;
+  box-shadow: 0 10px 28px rgba(18, 34, 24, 0.28);
+  pointer-events: none;
+}
+
+.hover-tip-bubble.hover-tip-top {
+  transform: translate(-50%, -100%);
+}
+
+.hover-tip-bubble.hover-tip-bottom {
+  transform: translate(-50%, 0);
+}
+
+/* Prevent wide tables inside CSS grid modules (e.g. market ranking) from shifting/overflowing the page container. */
+.app-shell .market-module,
+.app-shell .market-module > *,
+.app-shell .market-annotation-module,
+.app-shell .market-annotation-module > *,
+.app-shell .panel,
+.app-shell .table-panel,
+.app-shell .market-table-panel,
+.app-shell .data-table-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.app-shell .market-module {
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Unified sticky frozen columns across wide business tables (excludes colspan empty/detail rows) */
+/* 1. 库存管理 → 备货计划（左冻结勾选框+货品，右冻结操作） */
+.app-shell .replenishment-plan-table th:nth-child(1),
+.app-shell .replenishment-plan-table td:nth-child(1):not([colspan]) {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 42px;
+  min-width: 42px;
+  max-width: 42px;
+  background: var(--color-bg-surface);
+}
+.app-shell .replenishment-plan-table th:nth-child(2),
+.app-shell .replenishment-plan-table td:nth-child(2):not([colspan]) {
+  position: sticky;
+  left: 42px;
+  z-index: 2;
+  min-width: 220px;
+  max-width: 280px;
+  background: var(--color-bg-surface);
+  border-right: 1px solid var(--color-border-default);
+  box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .replenishment-plan-table th:last-child,
+.app-shell .replenishment-plan-table td:last-child:not([colspan]) {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--color-bg-surface);
+  border-left: 1px solid var(--color-border-default);
+  box-shadow: -4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .replenishment-plan-table thead th:nth-child(-n+2),
+.app-shell .replenishment-plan-table thead th:last-child {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell .replenishment-plan-table tbody tr:hover td:nth-child(-n+2):not([colspan]),
+.app-shell .replenishment-plan-table tbody tr:hover td:last-child:not([colspan]) {
+  background: #f8fbf9;
+}
+
+/* 2. 库存总览货品明细（保留既有左冻结，补右冻结「创建备货计划」） */
+.app-shell .inventory-mapping-table th:last-child,
+.app-shell .inventory-mapping-table td:last-child:not([colspan]) {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--color-bg-surface);
+  border-left: 1px solid var(--color-border-default);
+  box-shadow: -4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .inventory-mapping-table thead th:last-child {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell .inventory-mapping-table tbody tr:hover td:nth-child(-n+2):not([colspan]),
+.app-shell .inventory-mapping-table tbody tr:hover td:last-child:not([colspan]) {
+  background: #f8fbf9;
+}
+
+/* 3. 左冻结首列（库龄分析、滞销清理、天猫入仓矩阵、商品经营、网店商品/全景、运营事务、客服分析、京东物流明细） */
+.app-shell :is(
+  .inventory-age-table,
+  .stale-cleanup-table,
+  .tmall-warehouse-matrix,
+  .product-live-table,
+  .np-table,
+  .sp-table:not(.sp-source-table),
+  .workflow-data-table,
+  .customer-service-analysis-table,
+  .jd-logistics-table
+) th:first-child,
+.app-shell :is(
+  .inventory-age-table,
+  .stale-cleanup-table,
+  .tmall-warehouse-matrix,
+  .product-live-table,
+  .np-table,
+  .sp-table:not(.sp-source-table),
+  .workflow-data-table,
+  .customer-service-analysis-table,
+  .jd-logistics-table
+) td:first-child:not([colspan]) {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--color-bg-surface);
+  border-right: 1px solid var(--color-border-default);
+  box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell :is(
+  .inventory-age-table,
+  .stale-cleanup-table,
+  .tmall-warehouse-matrix,
+  .product-live-table,
+  .np-table,
+  .sp-table:not(.sp-source-table),
+  .workflow-data-table,
+  .customer-service-analysis-table,
+  .jd-logistics-table
+) thead th:first-child {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell :is(
+  .inventory-age-table,
+  .stale-cleanup-table,
+  .tmall-warehouse-matrix,
+  .product-live-table,
+  .np-table,
+  .sp-table:not(.sp-source-table),
+  .workflow-data-table,
+  .customer-service-analysis-table,
+  .jd-logistics-table
+) tbody tr:hover td:first-child:not([colspan]) {
+  background: #f8fbf9;
+}
+
+/* 4. 右冻结末列操作列（滞销清理、商品经营、网店商品、运营事务、新品上架/跟进、市场榜单/主库、细分品类映射） */
+.app-shell :is(
+  .stale-cleanup-table,
+  .product-live-table,
+  .np-table,
+  .workflow-data-table,
+  .launch-matrix-table,
+  .launch-followup-table,
+  .market-ranking-table-v2,
+  .market-price-review-table,
+  .market-master-database-table,
+  .warehouse-mapping-table
+) th:last-child,
+.app-shell :is(
+  .stale-cleanup-table,
+  .product-live-table,
+  .np-table,
+  .workflow-data-table,
+  .launch-matrix-table,
+  .launch-followup-table,
+  .market-ranking-table-v2,
+  .market-price-review-table,
+  .market-master-database-table,
+  .warehouse-mapping-table
+) td:last-child:not([colspan]) {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  background: var(--color-bg-surface);
+  border-left: 1px solid var(--color-border-default);
+  box-shadow: -4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell :is(
+  .stale-cleanup-table,
+  .product-live-table,
+  .np-table,
+  .workflow-data-table,
+  .launch-matrix-table,
+  .launch-followup-table,
+  .market-ranking-table-v2,
+  .market-price-review-table,
+  .market-master-database-table,
+  .warehouse-mapping-table
+) thead th:last-child {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell :is(
+  .stale-cleanup-table,
+  .product-live-table,
+  .np-table,
+  .workflow-data-table,
+  .launch-matrix-table,
+  .launch-followup-table,
+  .market-ranking-table-v2,
+  .market-price-review-table,
+  .market-master-database-table,
+  .warehouse-mapping-table
+) tbody tr:hover td:last-child:not([colspan]) {
+  background: #f8fbf9;
+}
+
+/* 5. 多列左冻结：市场分析榜单（对比+排名+商品主图和标题）、价格复核/主库（主图+商品）、货品细分映射（规格代码+货品名称） */
+.app-shell .market-ranking-table-v2 th:nth-child(1),
+.app-shell .market-ranking-table-v2 td:nth-child(1):not([colspan]) {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 52px;
+  min-width: 52px;
+  max-width: 52px;
+  background: var(--color-bg-surface);
+}
+.app-shell .market-ranking-table-v2 th:nth-child(2),
+.app-shell .market-ranking-table-v2 td:nth-child(2):not([colspan]) {
+  position: sticky;
+  left: 52px;
+  z-index: 2;
+  width: 68px;
+  min-width: 68px;
+  max-width: 68px;
+  background: var(--color-bg-surface);
+}
+.app-shell .market-ranking-table-v2 th:nth-child(3),
+.app-shell .market-ranking-table-v2 td:nth-child(3):not([colspan]) {
+  position: sticky;
+  left: 120px;
+  z-index: 2;
+  background: var(--color-bg-surface);
+  border-right: 1px solid var(--color-border-default);
+  box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .market-ranking-table-v2 thead th:nth-child(-n+3) {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell .market-ranking-table-v2 tbody tr:hover td:nth-child(-n+3):not([colspan]) {
+  background: #f8fbf9;
+}
+
+.app-shell :is(.market-price-review-table, .market-master-database-table) th:nth-child(1),
+.app-shell :is(.market-price-review-table, .market-master-database-table) td:nth-child(1):not([colspan]) {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 72px;
+  min-width: 72px;
+  max-width: 72px;
+  background: var(--color-bg-surface);
+}
+.app-shell :is(.market-price-review-table, .market-master-database-table) th:nth-child(2),
+.app-shell :is(.market-price-review-table, .market-master-database-table) td:nth-child(2):not([colspan]) {
+  position: sticky;
+  left: 72px;
+  z-index: 2;
+  background: var(--color-bg-surface);
+  border-right: 1px solid var(--color-border-default);
+  box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell :is(.market-price-review-table, .market-master-database-table) thead th:nth-child(-n+2) {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell :is(.market-price-review-table, .market-master-database-table) tbody tr:hover td:nth-child(-n+2):not([colspan]) {
+  background: #f8fbf9;
+}
+
+.app-shell .warehouse-mapping-table th:nth-child(1),
+.app-shell .warehouse-mapping-table td:nth-child(1):not([colspan]) {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 150px;
+  min-width: 150px;
+  max-width: 150px;
+  background: var(--color-bg-surface);
+}
+.app-shell .warehouse-mapping-table th:nth-child(2),
+.app-shell .warehouse-mapping-table td:nth-child(2):not([colspan]) {
+  position: sticky;
+  left: 150px;
+  z-index: 2;
+  min-width: 210px;
+  background: var(--color-bg-surface);
+  border-right: 1px solid var(--color-border-default);
+  box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .warehouse-mapping-table thead th:nth-child(-n+2) {
+  z-index: 4;
+  background: var(--color-bg-subtle);
+}
+.app-shell .warehouse-mapping-table tbody tr:hover td:nth-child(-n+2):not([colspan]) {
+  background: #f8fbf9;
+}
+
+/* On narrow mobile screens release multi-column left sticky so horizontal scroll area stays usable. */
+@media (max-width: 860px) {
+  .app-shell .market-ranking-table-v2 th:nth-child(-n+3),
+  .app-shell .market-ranking-table-v2 td:nth-child(-n+3),
+  .app-shell .replenishment-plan-table th:nth-child(-n+2),
+  .app-shell .replenishment-plan-table td:nth-child(-n+2),
+  .app-shell .warehouse-mapping-table th:nth-child(-n+2),
+  .app-shell .warehouse-mapping-table td:nth-child(-n+2) {
+    position: static;
+    box-shadow: none;
+  }
+}

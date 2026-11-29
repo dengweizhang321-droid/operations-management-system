@@ -9,6 +9,7 @@ import type { GuangdongIdentity, GuangdongItem, GuangdongMonitor, GuangdongPrevi
 import styles from "./inventory-guangdong.module.css";
 
 import { StableReadContent } from "./ui/stable-read-content";
+import { HintBadge, HoverTip } from "./ui/hover-tip";
 import InventoryRegionNotice from "./inventory-region-notice";
 import { readInventoryRegions, mergeInventoryRegion, type InventoryRegionState, type InventoryReadSection } from "@/lib/inventory/read-regions";
 
@@ -169,9 +170,15 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
   return <div className={styles.root}>
     <section className="inventory-sync-bar"><div><h2>广东入仓库存监控</h2><p>库存快照 {data?.sync.inventoryAsOf ?? "—"} · 库龄快照 {data?.sync.inventoryAgeAsOf ?? "—"} · 销售截至 {data?.sync.salesThrough ?? "—"} · 固定仓库：广东仓</p></div><div className={styles.actions}>
       <button className="row-action" disabled={busy || loading} onClick={() => { setRetrySection(undefined); setRefresh((value) => value + 1); }}>刷新</button>
-      <button className="secondary-button" disabled={busy} onClick={() => openPanel("watchlist")}>监控清单</button>
-      <button className="secondary-button" disabled={busy} onClick={() => openPanel("suppliers")}>供应商备货周期</button>
-      <button className="secondary-button" disabled={busy || !data || loading || !!error} onClick={() => download("monitor")}>导出全部筛选结果</button>
+      <HoverTip content="维护纳入广东仓监控的货品编码清单，支持搜索添加、Excel 导入及批量粘贴">
+        <button className="secondary-button" disabled={busy} onClick={() => openPanel("watchlist")}>监控清单</button>
+      </HoverTip>
+      <HoverTip content="填写从下单到可用入库的完整生产周期；同一供应商共用设置，安全天数默认 7 天">
+        <button className="secondary-button" disabled={busy} onClick={() => openPanel("suppliers")}>供应商备货周期</button>
+      </HoverTip>
+      <HoverTip content="按当前搜索、品牌、品类、供应商与风险条件导出全部匹配结果">
+        <button className="secondary-button" disabled={busy || !data || loading || !!error} onClick={() => download("monitor")}>导出全部筛选结果</button>
+      </HoverTip>
       <button className="row-action" onClick={() => onAskAi(`请使用广东入仓监控只读工具分析当前风险。货品搜索：${filters.productQuery || "全部"}；品牌：${filters.brands.join("、") || "全部"}；品类：${filters.categories.join("、") || "全部"}；供应商：${filters.suppliers.join("、") || "全部"}；风险：${risk || "全部"}。不要创建备货计划。`)}>问问小特</button>
     </div></section>
     {error && <div className="inventory-feedback inventory-feedback-error" role="alert">{error}<button className="row-action" onClick={() => { setRetrySection(undefined); setRefresh((value) => value + 1); }}>重新读取</button></div>}
@@ -209,9 +216,8 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
     <StableReadContent owner="guangdong" identity={identity} pending={loading || !data || !dataState?.summary || !dataState?.detail} complete={Boolean(data && dataState?.summary && dataState?.detail)} error={Boolean(error || Object.values(regionErrors).some(Boolean))}>
     {data && <>
       {data.watchCount === 0 ? <section className="panel data-state"><h3>还没有启用的监控型号</h3><p>添加吉客云货品编码后，将自动关联广东仓库存、出库和供应商。</p><button className="primary-button" onClick={() => openPanel("watchlist")}>{canManage ? "添加或导入监控型号" : "查看监控清单"}</button></section> : <>
-        <section hidden={!dataState?.summary} style={dataState?.summary ? undefined : { display: "none" }} className={`panel ${styles.healthPanel}`}><div className={styles.heading}><div><h3>风险库存健康分布</h3><p>按搜索、品牌、品类及供应商统计；点击分类查看明细。</p></div><button className="row-action" onClick={() => changeRisk("")}>全部风险</button></div>
+        <section hidden={!dataState?.summary} style={dataState?.summary ? undefined : { display: "none" }} className={`panel ${styles.healthPanel}`}><div className={styles.heading}><div className="title-with-hint"><h3>风险库存健康分布</h3><HintBadge content={`按搜索、品牌、品类及供应商统计；点击分类卡片筛选明细。生产周期包含下单至可用入库，安全天数默认 7 天。库龄取最新吉客云库龄表；当前缺库存记录 ${data.metrics.missingStockCount} 个型号。`} label="风险库存健康分布说明" /></div><HoverTip content="清空当前风险分类筛选，展示全部监控型号"><button className="row-action" onClick={() => changeRisk("")}>全部风险</button></HoverTip></div>
           <div className={styles.distribution}>{data.distribution.map((item) => <button key={item.risk} aria-pressed={risk === item.risk} className={`${styles.riskCard} ${styles[item.risk]}`} onClick={() => changeRisk(risk === item.risk ? "" : item.risk)}><strong>{item.label}</strong><b>{item.itemCount} <small>个型号 · {formatRate(item.itemRate)}</small></b><progress aria-label={`${item.label}型号占比`} max={1} value={item.itemRate} /></button>)}</div>
-          <p className={styles.note}>生产周期包含下单至可用入库，安全天数默认7天。库龄取最新吉客云库龄表；当前缺库存记录 {data.metrics.missingStockCount} 个型号。</p>
         </section>
         {editing && <section className={`panel ${styles.itemEditor}`} aria-label={`${editing.productCode}型号设置`}>
           <div className={styles.heading}><div><h3>编辑型号设置：{editing.productCode}</h3><p>{editing.productName} · 留空后自动使用默认来源。</p></div><button className="row-action" disabled={busy} onClick={() => setEditing(null)}>取消</button></div>

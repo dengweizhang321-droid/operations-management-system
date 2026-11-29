@@ -66,7 +66,17 @@ export function confirmFilterText(event: KeyboardEvent, options: {
 export function AutomaticFilterFeedback({ pending, textPending = false, composing = false, invalid = false }: {
   pending: boolean; textPending?: boolean; composing?: boolean; invalid?: boolean;
 }) {
+  const message = invalid
+    ? "货品输入无效，请修正后按 Enter 确认；下拉条件仍自动生效。"
+    : composing
+      ? "正在选词，选词完成后按 Enter 确认货品筛选。"
+      : textPending
+        ? "货品输入尚未确认，请按 Enter；下拉条件自动更新。"
+        : pending
+          ? "正在自动更新下拉条件；下方仍对应上次条件。"
+          : "";
+  if (!message) return null;
   return <div className="filter-draft-actions">
-    <small role="status" aria-live="polite">{invalid ? "货品输入无效，请修正后按 Enter 确认；下拉条件仍自动生效。" : composing ? "正在选词，选词完成后按 Enter 确认货品筛选。" : textPending ? "货品输入尚未确认，请按 Enter；下拉条件自动更新。" : pending ? "正在自动更新下拉条件；下方仍对应上次条件。" : "下拉条件自动生效；货品文本按 Enter 确认。空选择表示全部授权范围。"}</small>
+    <small role="status" aria-live="polite">{message}</small>
   </div>;
 }

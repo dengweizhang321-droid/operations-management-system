@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { HintBadge } from "./ui/hover-tip";
 import type React from "react";
 import type { ShellPeriodState } from "./shell/navigation-contract";
 import type { ImportSourceKey } from "./shell/navigation-catalog";
@@ -1175,9 +1176,9 @@ export function MetricCard({
 export function SectionHeader({ title, note, action }: { title: string; note?: string; action?: string }) {
   return (
     <div className="section-header">
-      <div>
+      <div className="section-header-title-row">
         <h2>{title}</h2>
-        {note && <p>{note}</p>}
+        {note && <HintBadge content={note} label={`${title}说明`} />}
       </div>
       {action && <button className="text-button">{action} <span>→</span></button>}
     </div>

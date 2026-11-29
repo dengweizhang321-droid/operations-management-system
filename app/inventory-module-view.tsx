@@ -5,6 +5,7 @@ import { inventoryWarehouseCategoryLabel } from "@/lib/inventory/warehouse-class
 import { useAiPageDetails } from "./ai-page-context-provider";
 
 import { StableReadContent } from "./ui/stable-read-content";
+import { HintBadge, HoverTip } from "./ui/hover-tip";
 import Dialog from "./ui/dialog";
 import { requestJson } from "@/lib/http/api-client";
 import type { ReactNode } from "react";
@@ -1733,16 +1734,26 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
 
         <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel replenishment-plan-panel">
           <div className="table-toolbar">
-            <div><h2>备货计划</h2><p>草稿可多选后一键确认并提交钉钉；已确认计划可批量重试钉钉表或发送群消息</p></div>
+            <div className="title-with-hint"><h2>备货计划</h2><HintBadge content="草稿可多选后一键确认并提交钉钉；已确认计划可批量重试钉钉表或发送群消息。" label="备货计划说明" /></div>
             <span className="soft-tag">本页 {overview.plansPagination.returned} / 共 {overview.plansPagination.total} 项</span>
             <div className="inventory-toolbar-actions">
               {canManageInventory && <>
-                <a className="row-action" href="/api/inventory/replenishment/import" download>下载导入模板</a>
+                <HoverTip content="下载标准 Excel 备货计划导入模板">
+                  <a className="row-action" href="/api/inventory/replenishment/import" download>下载导入模板</a>
+                </HoverTip>
                 <input ref={planImportInputRef} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(event) => void importReplenishmentPlans(event.target.files?.[0])} />
-                <button type="button" className="row-action" disabled={planImporting || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading} onClick={() => planImportInputRef.current?.click()}>{planImporting ? "正在导入…" : "导入备货计划"}</button>
-                <button type="button" className="primary-button" disabled={selectedDraftPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchConfirmDraftPlans()}>{batchDraftConfirmLoading ? "正在确认并提交…" : `一键确认并提交钉钉（${selectedDraftPlans.length}）`}</button>
-                <button type="button" className="primary-button" disabled={selectedConfirmedPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchSyncPlansToDingTalk()}>{batchDingTalkLoading ? "正在批量提交…" : `批量提交钉钉表（${selectedConfirmedPlans.length}）`}</button>
-                <button type="button" className="primary-button plan-group-send-button" title={groupSelectionReady ? "按采购与工厂汇总后发送群消息" : "发送群消息要求全部所选计划均为已确认，且填写对应采购和供应商"} disabled={!groupSelectionReady || groupMessageLoading || batchDraftConfirmLoading || batchDingTalkLoading || planImporting} onClick={() => void previewDingTalkGroupMessage()}>{groupMessageLoading && !groupPreview ? "正在核验钉钉…" : `发送钉钉群（${selectedConfirmedPlans.length}）`}</button>
+                <HoverTip content="上传填写好的备货计划 Excel 批量导入草稿">
+                  <button type="button" className="row-action" disabled={planImporting || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading} onClick={() => planImportInputRef.current?.click()}>{planImporting ? "正在导入…" : "导入备货计划"}</button>
+                </HoverTip>
+                <HoverTip content="勾选待确认草稿后，一键确认数量并同步提交至钉钉多维表">
+                  <button type="button" className="primary-button" disabled={selectedDraftPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchConfirmDraftPlans()}>{batchDraftConfirmLoading ? "正在确认并提交…" : `一键确认并提交钉钉（${selectedDraftPlans.length}）`}</button>
+                </HoverTip>
+                <HoverTip content="对勾选的已确认计划批量重试同步至钉钉多维表">
+                  <button type="button" className="primary-button" disabled={selectedConfirmedPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchSyncPlansToDingTalk()}>{batchDingTalkLoading ? "正在批量提交…" : `批量提交钉钉表（${selectedConfirmedPlans.length}）`}</button>
+                </HoverTip>
+                <HoverTip content={groupSelectionReady ? "按采购与工厂汇总后发送钉钉群消息并 @ 对应采购" : "发送群消息要求全部所选计划均为已确认，且已填写对应采购和供应商"}>
+                  <button type="button" className="primary-button plan-group-send-button" disabled={!groupSelectionReady || groupMessageLoading || batchDraftConfirmLoading || batchDingTalkLoading || planImporting} onClick={() => void previewDingTalkGroupMessage()}>{groupMessageLoading && !groupPreview ? "正在核验钉钉…" : `发送钉钉群（${selectedConfirmedPlans.length}）`}</button>
+                </HoverTip>
               </>}
               <button type="button" className="row-action" disabled={overview.plans.length === 0} onClick={() => downloadInventoryCsv(`备货计划_${overview.sync.inventoryAsOf ?? "snapshot"}_第${overview.plansPagination.page}页.csv`, [["计划ID", "货品编号", "货品名称", "品牌", "分类", "供应商", "入库库房", "对应采购", "对应运营", "部门", "备货类型", "现有库存", "近30天销量", "预计消耗周期(天)", "系统建议", "备货数量", "下单日期", "预计到货日", "状态", "是否验货", "备注", "创建时间", "更新时间"], ...overview.plans.map((plan) => [plan.id, plan.productCode, plan.productName, plan.brand, plan.category, plan.supplier, plan.warehouse, plan.buyer, plan.operatorName, plan.department, plan.planType, plan.currentStockQuantity, plan.sales30dQuantity, plan.coverageDays, plan.suggestedQuantity, plan.plannedQuantity, plan.orderDate, plan.expectedArrivalDate, planStatusLabel[plan.status], plan.requiresInspection ? "是" : "否", plan.notes, plan.createdAt, plan.updatedAt])])}>导出当前页 CSV</button>
               <button className="secondary-button" onClick={() => onModuleViewChange("overview")}>返回库存明细</button>
@@ -1781,14 +1792,14 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
           <section hidden={!summaryReady} style={summaryReady ? undefined : { display: "none" }} className="inventory-kpi-grid age-kpi-grid data-refresh-region" aria-busy={ageLoading}><InventoryKpiCard label="库龄明细" value={`${formatCount(ageAnalysis.metrics.skuWarehouseCount)} 条`} note={`快照日期 ${ageAnalysis.sync.inventoryAsOf ?? "—"}`} tone="blue" icon="龄" /><InventoryKpiCard label={ageAnalysis.metrics.stockValueComplete ? "90天以上货值" : "已覆盖90天以上货值"} value={formatCurrencyFromCents(ageAnalysis.metrics.aged90ValueCents)} note={ageAnalysis.metrics.stockValueComplete ? `${formatCount(ageAnalysis.metrics.aged90Count)} 个 SKU × 仓库` : "缺少成本的库存未计入货值"} tone="orange" icon="90" /><InventoryKpiCard selected={ageCard === "stagnant"} onClick={() => setAgeCard(current => toggleSingleFilter(current, "stagnant", ""))} label="滞销清理" value={`${formatCount(ageAnalysis.metrics.stagnantCount)} 项`} note={ageAnalysis.sync.hasAgeSales ? "库龄≥90天且前30天销量为0" : "报表未提供前30天销量"} tone="purple" icon="清" /><InventoryKpiCard selected={ageCard === "zero_sales"} onClick={() => setAgeCard(current => toggleSingleFilter(current, "zero_sales", ""))} label="30天零销量" value={ageAnalysis.sync.hasAgeSales ? `${formatCount(ageAnalysis.metrics.zeroSalesCount)} 项` : "—"} note="仅统计有可用库存的商品" tone="green" icon="零" /></section>
           {ageAnalysis.coverage.unagedStockCount > 0 && <section className="inventory-feedback inventory-feedback-warning" role="status"><span>!</span><div><strong>部分库存缺少库龄</strong><p>{formatCount(ageAnalysis.coverage.unagedStockCount)} 个 SKU × 仓库、{formatCount(ageAnalysis.coverage.unagedQuantity)} 件库存未进入库龄区间占比。</p></div></section>}
           <section hidden={!summaryReady} style={summaryReady ? undefined : { display: "none" }} className="panel inventory-age-distribution-panel data-refresh-region" aria-labelledby="inventory-age-distribution-title" aria-busy={ageLoading}>
-            <div className="table-toolbar inventory-age-distribution-heading"><div><h2 id="inventory-age-distribution-title">库龄分布图</h2><p>库存数量按可用库存件数统计；库存金额按固定成本价 × 可用库存计算</p></div><div className="age-distribution-legend" aria-label="库龄分布图图例"><span><i className="quantity" />库存数量</span><span><i className="value" />库存金额</span></div></div>
+            <div className="table-toolbar inventory-age-distribution-heading"><div className="title-with-hint"><h2 id="inventory-age-distribution-title">库龄分布图</h2><HintBadge content="库存数量按可用库存件数统计；库存金额按固定成本价 × 可用库存计算。" label="库龄分布图说明" /></div><div className="age-distribution-legend" aria-label="库龄分布图图例"><span><i className="quantity" />库存数量</span><span><i className="value" />库存金额</span></div></div>
             {!hasKnownAgeDistribution && <div className="inventory-age-distribution-empty" role="status"><strong>当前筛选范围没有已识别的库龄数量</strong><p>10 个库龄区间和成本金额口径已启用；请确认当前库龄快照已正确导入“库龄(天)”列。</p></div>}
             {hasKnownAgeDistribution && <InventoryAgeDistributionChart buckets={ageDistribution} stockValueComplete={ageAnalysis.metrics.stockValueComplete} />}
           </section>
           {summaryReady && <InventoryAgeSummaryPanel buckets={ageDistribution} stockValueComplete={ageAnalysis.metrics.stockValueComplete} selectedBuckets={filters.ageBuckets} onToggleBucket={toggleAgeBucket} />}
           <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel inventory-age-table-panel data-refresh-region" aria-busy={ageLoading}>
             <div className="table-toolbar">
-              <div><h2>库龄分析明细</h2><p>{ageAnalysis.sync.hasAgeSales ? "库龄、前 7 天销量与前 30 天销量来自本次库龄报表" : "当前报表未提供销量列，系统仅展示库龄风险"}</p></div>
+              <div className="title-with-hint"><h2>库龄分析明细</h2><HintBadge content={ageAnalysis.sync.hasAgeSales ? "库龄、前 7 天销量与前 30 天销量来自本次库龄报表。" : "当前报表未提供销量列，系统仅展示库龄风险。"} label="库龄分析明细说明" /></div>
               <span className="soft-tag">显示 {formatCount(ageAnalysis.items.length)} / {formatCount(ageAnalysis.pagination.total)}</span>
               <button type="button" className="row-action" disabled={ageAnalysis.items.length === 0} onClick={() => downloadInventoryCsv(`库龄分析_${ageAnalysis.sync.inventoryAsOf ?? "snapshot"}_第${ageAnalysis.pagination.page}页.csv`, [["货品编码", "货品名称", "品牌", "品类", "仓库类型", "仓库", "计入库存", "库龄分布", "库龄天数", "库存数", "库存金额（元）", "前7天销量", "前30天销量", "状态"], ...ageAnalysis.items.map((item) => [item.productCode, item.productName, item.brand, item.category, item.warehouseLabel, item.warehouse, item.includedInInventory ? "是" : "否", item.ageBucketLabel, item.inventoryAgeDays, item.availableQuantity, item.stockValueCents === null ? null : (item.stockValueCents / 100).toFixed(2), item.sales7dQuantity, item.sales30dQuantity, item.statusLabel])])}>导出当前页 CSV</button>
             </div>
@@ -1816,7 +1827,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
           {summaryReady && <InventoryStalePlaybookPanel metrics={ageAnalysis.metrics} hasAgeSales={ageAnalysis.sync.hasAgeSales} />}
           <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel stale-cleanup-panel data-refresh-region" aria-busy={ageLoading}>
             <div className="table-toolbar">
-              <div><h2>滞销清理清单</h2><p>创建清理事项后进入“运营事务”跟进；系统不会自动改库存或删除数据。{filters.staleAgeBuckets.length === 0 ? "默认仅列库龄 181 天以上（含 1 年以上）。" : ""}</p></div>
+              <div className="title-with-hint"><h2>滞销清理清单</h2><HintBadge content={`创建清理事项后进入“运营事务”跟进；系统不会自动改库存或删除数据。${filters.staleAgeBuckets.length === 0 ? "默认仅列库龄 181 天以上（含 1 年以上）。" : ""}`} label="滞销清理清单说明" /></div>
               <span className="soft-tag">优先处理 {formatCount(ageAnalysis.metrics.cleanupCount)} 项</span>
               <button type="button" className="row-action" disabled={cleanupItems.length === 0} onClick={() => downloadInventoryCsv(`滞销清理_${ageAnalysis.sync.inventoryAsOf ?? "snapshot"}_第${ageAnalysis.pagination.page}页.csv`, [["货品编码", "货品名称", "品牌", "品类", "仓库类型", "仓库", "计入库存", "库龄天数", "前30天销量", "可用库存", "库存货值（元）", "清理策略", "清理建议", "风险状态"], ...cleanupItems.map((item) => {
                 const strategy = getInventoryCleanupStrategy(item.status);
