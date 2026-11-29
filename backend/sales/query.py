@@ -213,10 +213,13 @@ def sales_queryset(
     if categories:
         queryset = queryset.filter(resolved_category__in=categories)
     if channels:
-        queryset = queryset.filter(channel__in=channels, channel_key__in=channels)
+        if category_contract:
+            queryset = queryset.filter(channel_key__in=channels)
+        else:
+            queryset = queryset.filter(channel__in=channels, channel_key__in=channels)
     if platforms:
         if category_contract:
-            queryset = queryset.filter(platform__in=platforms, platform_key__in=platforms)
+            queryset = queryset.filter(platform_key__in=platforms)
         else:
             queryset = queryset.filter(report_platform_key__in=platforms, platform_key__in=platforms)
     if outlets:
@@ -224,7 +227,6 @@ def sales_queryset(
         for outlet in outlets:
             if category_contract:
                 outlet_query |= Q(
-                    platform=outlet["platform"],
                     platform_key=outlet["platform"],
                     shop_key=outlet["shop"],
                 )

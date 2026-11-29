@@ -17,6 +17,7 @@ test("sales overview preserves multiline code paste, sends all codes and restore
         moduleView="overview" onModuleViewChange={() => {}} />);`,
     loader: "tsx", resolveDir: fileURLToPath(new URL("../", import.meta.url)) },
     bundle: true, write: false, format: "iife", platform: "browser", jsx: "automatic",
+    loader: { ".css": "empty" },
     define: { "process.env.NODE_ENV": '"test"' },
   });
   const browser = await chromium.launch({ executablePath: chromePath, headless: true });

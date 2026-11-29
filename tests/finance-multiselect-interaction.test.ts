@@ -23,6 +23,7 @@ test("finance filters preserve search and multiple selections through loading, e
       loader: "tsx", resolveDir: root,
     },
     bundle: true, write: false, format: "iife", platform: "browser", jsx: "automatic",
+    loader: { ".css": "empty" },
     define: { "process.env.NODE_ENV": '"test"' },
   });
   const complete = JSON.parse(await readFile(new URL("../docs/performance/sales/fixtures/finance.json", import.meta.url), "utf8"));

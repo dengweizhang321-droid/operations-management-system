@@ -195,6 +195,12 @@ function countLabel(count: number, label: string, fallback: string) {
   return count ? `${count} 个${label}` : fallback;
 }
 
+export function formatSalesOutletFallbackLabel(shopKey: string) {
+  const [platform, name, ...rest] = shopKey.split("\u001f");
+  if (!platform || !name || rest.length > 0) return shopKey;
+  return platform === "未分类" ? name : `${platform} · ${name}`;
+}
+
 export default function SalesFilterBar({
   filters: appliedFilters,
   options,
@@ -221,6 +227,25 @@ export default function SalesFilterBar({
   const visibleShops = filters.platforms.length
     ? options.shops.filter((shop) => filters.platforms.includes(shop.platform))
     : options.shops;
+  const shopOptions = [
+    ...visibleShops.map((shop) => ({
+      value: shop.key,
+      label: shop.platform === "未分类" ? shop.name : `${shop.platform} · ${shop.name}`,
+      searchText: `${shop.platform} ${shop.name}`,
+    })),
+    ...filters.outletKeys
+      .filter((shopKey) => !visibleShops.some((shop) => shop.key === shopKey))
+      .map((shopKey) => {
+        const label = formatSalesOutletFallbackLabel(shopKey);
+        return { value: shopKey, label, searchText: label };
+      }),
+  ];
+  const platformOptions = [...new Set([...options.platforms, ...filters.platforms])]
+    .map((platform) => ({ value: platform, label: platform }));
+  const categoryOptions = [...new Set([...options.categories, ...filters.categories])]
+    .map((category) => ({ value: category, label: category }));
+  const channelOptions = [...new Set([...(options.channels ?? []), ...filters.channels])]
+    .map((channel) => ({ value: channel, label: channel }));
   let productQueryError = "";
   try { parseProductQueriesStrict(filters.productQuery); }
   catch (error) { productQueryError = error instanceof Error ? error.message : "货品筛选无效"; }
@@ -265,10 +290,10 @@ export default function SalesFilterBar({
         </div>
       </div>
       <div className="sales-overview-filter-controls">
-        <label><span>平台</span><SearchableMultiSelect values={filters.platforms} onChange={updatePlatforms} ariaLabel="销售分析平台" allLabel="全部平台" searchPlaceholder="搜索平台" maxSelections={maxSelectionsPerDimension} options={options.platforms.map((platform) => ({ value: platform, label: platform }))} /></label>
-        <label><span>店铺</span><SearchableMultiSelect values={filters.outletKeys} onChange={(outletKeys) => patch({ outletKeys })} ariaLabel="销售分析店铺" allLabel="全部店铺" searchPlaceholder="搜索店铺或平台" maxSelections={maxSelectionsPerDimension} options={visibleShops.map((shop) => ({ value: shop.key, label: shop.platform === "未分类" ? shop.name : `${shop.platform} · ${shop.name}`, searchText: `${shop.platform} ${shop.name}` }))} /></label>
-        {capabilities.categories !== false && <label><span>品类</span><SearchableMultiSelect values={filters.categories} onChange={(categories) => patch({ categories })} ariaLabel="销售分析品类" allLabel="全部品类" searchPlaceholder="搜索品类" maxSelections={maxSelectionsPerDimension} options={options.categories.map((category) => ({ value: category, label: category }))} /></label>}
-        {capabilities.channels && <label><span>渠道</span><SearchableMultiSelect values={filters.channels} onChange={(channels) => patch({ channels })} ariaLabel="销售分析渠道" allLabel="全部渠道" searchPlaceholder="搜索渠道" maxSelections={maxSelectionsPerDimension} options={(options.channels ?? []).map((channel) => ({ value: channel, label: channel }))} /></label>}
+        <div className="sales-filter-field"><span>平台</span><SearchableMultiSelect values={filters.platforms} onChange={updatePlatforms} ariaLabel="销售分析平台" allLabel="全部平台" searchPlaceholder="搜索平台" maxSelections={maxSelectionsPerDimension} options={platformOptions} /></div>
+        <div className="sales-filter-field"><span>店铺</span><SearchableMultiSelect values={filters.outletKeys} onChange={(outletKeys) => patch({ outletKeys })} ariaLabel="销售分析店铺" allLabel="全部店铺" searchPlaceholder="搜索店铺或平台" maxSelections={maxSelectionsPerDimension} options={shopOptions} /></div>
+        {capabilities.categories !== false && <div className="sales-filter-field"><span>品类</span><SearchableMultiSelect values={filters.categories} onChange={(categories) => patch({ categories })} ariaLabel="销售分析品类" allLabel="全部品类" searchPlaceholder="搜索品类" maxSelections={maxSelectionsPerDimension} options={categoryOptions} /></div>}
+        {capabilities.channels && <div className="sales-filter-field"><span>渠道</span><SearchableMultiSelect values={filters.channels} onChange={(channels) => patch({ channels })} ariaLabel="销售分析渠道" allLabel="全部渠道" searchPlaceholder="搜索渠道" maxSelections={maxSelectionsPerDimension} options={channelOptions} /></div>}
         {capabilities.product !== false && <label className="sales-shared-product-query"><span><HoverTip content="粘贴多个货品编码或名称，用逗号或换行分隔（最多1000字符、100项）；按 Enter 确认，Shift+Enter 换行。"><span>货品编码或名称</span></HoverTip></span><textarea rows={2} maxLength={SALES_PRODUCT_QUERY_TEXT_MAX_LENGTH} value={filters.productQuery} onChange={event => text.setDraft(event.target.value)} onKeyDown={event => confirmFilterText(event, { composing: automatic.isComposing(), invalid: Boolean(productQueryError), onConfirm: () => onChange({ ...dimensions, productQuery: text.draft }) })} placeholder="多个代码用逗号/换行分隔；Enter 确认" aria-label="销售分析货品编码或名称" aria-invalid={Boolean(productQueryError)} />{productQueryError && <small role="alert">{productQueryError}</small>}</label>}
         <HoverTip content={hasApplicableFilter ? "清空当前公共筛选条件，恢复全部授权范围" : "当前已为全部默认范围"}>
           <button type="button" className="secondary-button sales-overview-filter-reset" disabled={!hasApplicableFilter} onClick={resetApplicable}>恢复默认</button>

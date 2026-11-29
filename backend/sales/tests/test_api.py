@@ -162,6 +162,35 @@ class SalesApiContractTests(TransactionTestCase):
         detail = self.client.get(detail_url, headers=signed_headers(detail_url)).json()
         self.assertEqual(detail["totals"]["netSalesCents"], 9_000)
         self.assertEqual(detail["totals"]["shopCount"], 1)
+        filtered_category_url = iri_to_uri(
+            "/api/sales/category-analysis?startDate=2026-08-01&endDate=2026-08-02&platform=京东&outlet=京东%1F京东一店"
+        )
+        filtered_category = self.client.get(filtered_category_url, headers=signed_headers(filtered_category_url)).json()
+        self.assertEqual(filtered_category["summary"]["netSalesCents"], 14_000)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_category_filters_match_uncategorized_platform_channel_and_outlet_options(self) -> None:
+        from sales import calculation_cache
+        from sales.models import SalesDataRevision
+
+        make_line(
+            7, "L7", platform="", channel="", shop_name="线下直营店", product_code="P1",
+            allocated_amount_cents=3_000, cost_amount_cents=1_500, gross_profit_cents=1_500,
+            ship_time="2026-08-02 16:00:00",
+        ).save(force_insert=True)
+        SalesDataRevision.objects.filter(domain="sales").update(revision=8)
+        calculation_cache.clear()
+        base = "/api/sales/category-analysis?startDate=2026-08-01&endDate=2026-08-02&pageSize=100"
+        options = self.client.get(base, headers=signed_headers(base)).json()["filterOptions"]
+        self.assertIn("未分类", options["platforms"])
+        self.assertIn("未分类", options["channels"])
+        self.assertTrue(any(item["key"] == "未分类\x1f线下直营店" for item in options["outlets"]))
+
+        for extra in ("&platform=未分类", "&channel=未分类", "&outlet=未分类%1F线下直营店"):
+            url = iri_to_uri(base + extra)
+            response = self.client.get(url, headers=signed_headers(url))
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()["summary"]["netSalesCents"], 3_000, extra)
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_scope_is_intersected_and_empty_scope_denied(self) -> None:

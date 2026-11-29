@@ -3,7 +3,7 @@
 import { useAiPageDetails } from "./ai-page-context-provider";
 import "./sales-category.css";
 
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { requestJson } from "@/lib/http/api-client";
 import { SearchableSelect } from "./ui/searchable-select";
 import { validCategoryAnalysis, validCategoryDetail, validCategorySubdivisions } from "@/lib/sales/category-response";
@@ -589,8 +589,19 @@ function CategorySubdivisionTab({ identity, startDate, endDate, filters, onFilte
 export default function SalesCategoryView({ identity, startDate, endDate, filters, onFiltersChange, onFilterOptionsChange }: { identity?: unknown; startDate: string; endDate: string; filters: SalesSharedFilters; onFiltersChange: (filters: SalesSharedFilters) => void; onFilterOptionsChange?: (options: SalesSharedFilterOptions) => void }) {
   const [urlState, setUrlState] = useState<CategoryUrlState>(readCategoryUrl);
   const [tab, setTab] = useState<CategoryTab>(readCategoryTab);
+  const filterScopeKey = JSON.stringify([startDate, endDate, filters]);
+  const [pageScope, setPageScope] = useState(filterScopeKey);
+  const [popStateHref, setPopStateHref] = useState("");
+  const isPopStateSync = Boolean(popStateHref) && typeof window !== "undefined" && popStateHref === window.location.href;
+  const effectivePage = (pageScope === filterScopeKey || isPopStateSync) ? urlState.page : 1;
+  const effectiveUrlState = useMemo(
+    () => (effectivePage === urlState.page ? urlState : { ...urlState, page: effectivePage }),
+    [effectivePage, urlState],
+  );
   const [result, setResult] = useState<{ key: string; payload: CategoryAnalysisResponse } | null>(null);
-  const requestKey = JSON.stringify([startDate, endDate, filters, urlState]);
+  const optionsScopeKey = JSON.stringify([startDate, endDate, identity]);
+  const [retainedOptions, setRetainedOptions] = useState<{ key: string; options: CategoryAnalysisResponse["filterOptions"] } | null>(null);
+  const requestKey = JSON.stringify([startDate, endDate, filters, effectiveUrlState]);
   const data = result?.key === requestKey ? result.payload : null;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -618,19 +629,39 @@ export default function SalesCategoryView({ identity, startDate, endDate, filter
   }, []);
 
   const updateUrlState = useCallback((patch: Partial<CategoryUrlState>, mode: "push" | "replace" = "push") => {
-    const next = { ...urlState, ...patch, page: patch.page ?? 1 };
+    const next = { ...effectiveUrlState, ...patch, page: patch.page ?? 1 };
     writeCategoryUrl(next, tab, mode);
+    setPageScope(filterScopeKey);
     setUrlState(next);
-  }, [urlState, tab]);
+  }, [effectiveUrlState, filterScopeKey, tab]);
 
   const selectTab = useCallback((next: CategoryTab) => {
     if (next === tab) return;
-    writeCategoryUrl(urlState, next, "push");
+    writeCategoryUrl(effectiveUrlState, next, "push");
     setTab(next);
-  }, [urlState, tab]);
+  }, [effectiveUrlState, tab]);
 
   useEffect(() => {
-    const onPopState = () => { setUrlState(readCategoryUrl()); setTab(readCategoryTab()); };
+    if (isPopStateSync) {
+      setPageScope(filterScopeKey);
+      setPopStateHref("");
+      return;
+    }
+    if (pageScope === filterScopeKey) return;
+    setPageScope(filterScopeKey);
+    if (urlState.page !== 1) {
+      const next = { ...urlState, page: 1 };
+      writeCategoryUrl(next, tab, "replace");
+      setUrlState(next);
+    }
+  }, [filterScopeKey, isPopStateSync, pageScope, tab, urlState]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setPopStateHref(window.location.href);
+      setUrlState(readCategoryUrl());
+      setTab(readCategoryTab());
+    };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
@@ -650,11 +681,11 @@ export default function SalesCategoryView({ identity, startDate, endDate, filter
           startDate,
           endDate,
           level: "1",
-          granularity: urlState.granularity,
-          sortBy: urlState.sortBy,
-          direction: urlState.direction,
-          page: String(urlState.page),
-          pageSize: String(urlState.pageSize),
+          granularity: effectiveUrlState.granularity,
+          sortBy: effectiveUrlState.sortBy,
+          direction: effectiveUrlState.direction,
+          page: String(effectiveUrlState.page),
+          pageSize: String(effectiveUrlState.pageSize),
         });
         filters.categories.forEach((value) => query.append("category", value));
         filters.channels.forEach((value) => query.append("channel", value));
@@ -663,8 +694,9 @@ export default function SalesCategoryView({ identity, startDate, endDate, filter
         if (filters.productQuery.trim()) query.append("productQuery", filters.productQuery.trim());
         const payload = await requestJson<CategoryAnalysisResponse>(`/api/sales/category-analysis?${query}`, { signal: controller.signal });
         if (controller.signal.aborted || generation !== requestGenerationRef.current) return;
-        if (!validCategoryAnalysis(payload, { startDate, endDate, ...urlState })) throw new Error("品类响应不完整，请重试。");
+        if (!validCategoryAnalysis(payload, { startDate, endDate, ...effectiveUrlState })) throw new Error("品类响应不完整，请重试。");
         setResult({ key: requestKey, payload });
+        setRetainedOptions({ key: optionsScopeKey, options: payload.filterOptions });
         onFilterOptionsChange?.({ platforms: payload.filterOptions.platforms, shops: payload.filterOptions.outlets, categories: payload.filterOptions.categories });
       } catch (reason) {
         if (controller.signal.aborted || generation !== requestGenerationRef.current) return;
@@ -675,7 +707,7 @@ export default function SalesCategoryView({ identity, startDate, endDate, filter
       }
     })();
     return () => { window.clearTimeout(timeout); controller.abort(); };
-  }, [endDate, filters.categories, filters.channels, filters.outletKeys, filters.platforms, filters.productQuery, retryKey, startDate, urlState, requestKey, onFilterOptionsChange]);
+  }, [endDate, filters.categories, filters.channels, filters.outletKeys, filters.platforms, filters.productQuery, retryKey, startDate, effectiveUrlState, requestKey, optionsScopeKey, onFilterOptionsChange]);
 
   useEffect(() => {
     if (!detailCategory) return;
@@ -712,7 +744,8 @@ export default function SalesCategoryView({ identity, startDate, endDate, filter
     return () => { window.clearTimeout(timeout); controller.abort(); };
   }, [detailCategory, endDate, filters.channels, filters.outletKeys, filters.platforms, filters.productQuery, startDate, detailKey, detailRetry]);
 
-  const filterOptions = data?.filterOptions ?? { categories: [], channels: [], platforms: [], outlets: [], totals: { categories: 0, channels: 0, platforms: 0, outlets: 0 }, truncated: false, limit: 200 };
+  const filterOptions = data?.filterOptions
+    ?? (retainedOptions?.key === optionsScopeKey ? retainedOptions.options : { categories: [], channels: [], platforms: [], outlets: [], totals: { categories: 0, channels: 0, platforms: 0, outlets: 0 }, truncated: false, limit: 200 });
   const hasChannelFilter = filters.channels.length > 0;
 
   const settingsPanel = (<section className="panel category-filter-panel category-analysis-settings" aria-label="品类分析设置">
@@ -766,7 +799,7 @@ export default function SalesCategoryView({ identity, startDate, endDate, filter
       <section className="panel table-panel category-detail-panel">
         <div className="table-toolbar"><div className="title-with-hint"><h2>品类经营明细</h2><HintBadge content="同比为去年同期净销售额变化；环比上周按截止日近 7 天对比此前 7 天；退货率按退款金额 ÷ 正向销售额计算。" label="品类经营明细说明" /></div><span className="soft-tag">显示 {formatCount(data.details.pagination.returned)} / {formatCount(data.details.pagination.total)}{data.details.pagination.truncated ? " · 后续页未加载" : ""}</span></div>
         <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th><th>品类</th>{sortableColumns.map((column) => <th key={column.key}><button type="button" onClick={() => updateUrlState({ sortBy: column.key, direction: urlState.sortBy === column.key && urlState.direction === "desc" ? "asc" : "desc" })}>{column.label}{urlState.sortBy === column.key ? (urlState.direction === "desc" ? " ↓" : " ↑") : ""}</button></th>)}<th>品类趋势</th><th>详情</th></tr></thead><tbody>{data.details.items.map((item, index) => <tr key={item.category}><td>{(data.details.pagination.page - 1) * data.details.pagination.pageSize + index + 1}</td><td><strong>{item.category}</strong>{item.category === "未分类" && <small className="category-unclassified-tag">需补充映射</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td><td>{formatCurrency(item.grossProfitCents)}</td><td className={item.grossMarginRate < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate)}</td><td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td><button type="button" className="category-detail-button" onClick={() => setDetailCategory(item.category)}>查看详情</button></td></tr>)}</tbody></table></div>
-        <footer className="category-pagination"><span>第 {data.details.pagination.page} 页 · 每页 {data.details.pagination.pageSize} 条</span><div><button type="button" disabled={urlState.page <= 1 || loading} onClick={() => updateUrlState({ page: Math.max(1, urlState.page - 1) })}>上一页</button><button type="button" disabled={!data.details.pagination.truncated || loading} onClick={() => updateUrlState({ page: urlState.page + 1 })}>下一页</button></div></footer>
+        <footer className="category-pagination"><span>第 {data.details.pagination.page} 页 · 每页 {data.details.pagination.pageSize} 条</span><div><button type="button" disabled={effectiveUrlState.page <= 1 || loading} onClick={() => updateUrlState({ page: Math.max(1, effectiveUrlState.page - 1) })}>上一页</button><button type="button" disabled={!data.details.pagination.truncated || loading} onClick={() => updateUrlState({ page: effectiveUrlState.page + 1 })}>下一页</button></div></footer>
       </section>
     </>}
     <section className="category-source-note"><strong>数据来源与口径</strong><span>品类：ERP 商品主数据优先，销售明细品类兜底，以商品编码关联；未命中归“未分类”。</span><span>销售：吉客云销售单明细账，排除“刷刷仓”；净销量沿用销售总览口径，排除配件、赠品配件、补差价专用和销售行未分类，退货率 = 退款金额 / 正向销售额。</span><span>同比：{data.comparisonPeriods.yearAgo.startDate} 至 {data.comparisonPeriods.yearAgo.endDate}；环比上周：近 7 天 {data.comparisonPeriods.weekOverWeek.current.startDate} 至 {data.comparisonPeriods.weekOverWeek.current.endDate}，对比此前 7 天 {data.comparisonPeriods.weekOverWeek.previous.startDate} 至 {data.comparisonPeriods.weekOverWeek.previous.endDate}。</span><span>品类趋势：按当前{data.details.trend.granularity === "day" ? "日" : data.details.trend.granularity === "week" ? "周" : "月"}粒度展示最近 {data.details.trend.periodLimit} 个有数据周期；数据截止 {data.dataCutoffDate ?? "暂无"}。</span></section>

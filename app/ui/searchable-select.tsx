@@ -59,6 +59,7 @@ export function SearchableSelect({
   useEffect(() => { onOpenChange?.(open); }, [open, onOpenChange]);
   const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
   const selectedOption = options.find((option) => option.value === value);
   const visibleOptions = options.filter((option) => {
@@ -92,8 +93,8 @@ export function SearchableSelect({
     <button type="button" className="searchable-select-trigger" aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={open} disabled={disabled} onClick={() => { if (!disabled) { setOpen((current) => !current); setQuery(""); } }}>
       <span title={selectedOption?.label ?? placeholder}>{selectedOption?.label ?? placeholder}</span><i aria-hidden="true">⌄</i>
     </button>
-    {open && <div className="searchable-select-menu" role="listbox" aria-label={`${ariaLabel}选项`}>
-      <label className="searchable-select-search"><span aria-hidden="true">⌕</span><input autoFocus type="search" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && visibleOptions.length === 1 && !visibleOptions[0].disabled) { event.preventDefault(); choose(visibleOptions[0].value); } }} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} /></label>
+    {open && <div className="searchable-select-menu" role="listbox" aria-label={`${ariaLabel}选项`} onClick={(event) => { if (!(event.target as HTMLElement).closest("input")) event.preventDefault(); }}>
+      <div className="searchable-select-search" onClick={() => searchInputRef.current?.focus()}><span aria-hidden="true">⌕</span><input ref={searchInputRef} autoFocus type="search" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && visibleOptions.length === 1 && !visibleOptions[0].disabled) { event.preventDefault(); choose(visibleOptions[0].value); } }} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} /></div>
       <div className="searchable-select-options">
         {visibleOptions.map((option) => <button type="button" key={`${option.value}-${option.label}`} className={option.value === value ? "selected" : ""} role="option" aria-selected={option.value === value} disabled={option.disabled} onClick={() => choose(option.value)}><span title={option.label}>{option.label}</span>{option.value === value && <i aria-hidden="true">✓</i>}</button>)}
         {visibleOptions.length === 0 && <p>{emptyLabel}</p>}
@@ -129,6 +130,7 @@ export function SearchableMultiSelect({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const rootRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const normalizedQuery = query.trim().toLocaleLowerCase("zh-CN");
   const selectedValues = new Set(values);
   const availableOptions = options.filter((option) => !option.disabled);
@@ -172,9 +174,9 @@ export function SearchableMultiSelect({
     <button type="button" className="searchable-select-trigger" aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={open} disabled={disabled} onClick={() => { if (!disabled) { setOpen((current) => !current); setQuery(""); } }}>
       <span title={summary}>{summary}</span><i aria-hidden="true">⌄</i>
     </button>
-    {open && <div className="searchable-select-menu" role="listbox" aria-label={menuAriaLabel ?? `${ariaLabel}选项`} aria-multiselectable="true" onMouseDown={event => { if ((event.target as HTMLElement).closest("button")) event.preventDefault(); }}>
+    {open && <div className="searchable-select-menu" role="listbox" aria-label={menuAriaLabel ?? `${ariaLabel}选项`} aria-multiselectable="true" onMouseDown={event => { if ((event.target as HTMLElement).closest("button")) event.preventDefault(); }} onClick={(event) => { if (!(event.target as HTMLElement).closest("input")) event.preventDefault(); }}>
       <div className="searchable-select-menu-head"><strong>{ariaLabel}</strong><span><button type="button" onClick={selectAll} disabled={availableOptions.length === 0 || selectedOptions.length === availableOptions.length || allValues === null} title={allValues === null ? `最多可显式选择 ${maxSelections} 项；“${allLabel}”无需逐项全选。` : undefined}>全选</button><button type="button" onClick={() => onChange([])} disabled={selectedValues.size === 0}>清空</button></span></div>
-      <label className="searchable-select-search"><span aria-hidden="true">⌕</span><input autoFocus type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} /></label>
+      <div className="searchable-select-search" onClick={() => searchInputRef.current?.focus()}><span aria-hidden="true">⌕</span><input ref={searchInputRef} autoFocus type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} /></div>
       <div className="searchable-select-options searchable-multi-select-options">
         <button type="button" className={selectedValues.size === 0 ? "selected" : ""} role="option" aria-selected={selectedValues.size === 0} onClick={() => onChange([])}><span className="searchable-multi-check" aria-hidden="true">{selectedValues.size === 0 ? "✓" : ""}</span><span title={allLabel}>{allLabel}</span></button>
         {visibleOptions.map((option) => { const selected = selectedValues.has(option.value); const optionDisabled = option.disabled || (selectionLimitReached && !selected); return <button type="button" key={option.value} className={selected ? "selected" : ""} role="option" aria-selected={selected} disabled={optionDisabled} title={optionDisabled && !option.disabled ? `最多可选择 ${maxSelections} 项` : undefined} onClick={() => toggle(option.value)}><span className="searchable-multi-check" aria-hidden="true">{selected ? "✓" : ""}</span><span title={option.label}>{option.label}</span></button>; })}
