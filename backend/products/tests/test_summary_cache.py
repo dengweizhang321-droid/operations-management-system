@@ -21,6 +21,23 @@ class SummaryCacheTests(SimpleTestCase):
         self.assertEqual(list(cache.entries),['b','c'])
         self.assertLessEqual(cache.bytes,100)
 
+    def test_distinct_keys_and_warm_hits_do_not_block_on_slow_cold_loader(self):
+        from threading import Event
+        cache = SummaryCache(capacity=4, maximum_bytes=4096)
+        cache.read('warm', lambda: {'rows': [1]}, lambda: None)
+        started, release = Event(), Event()
+        def slow_cold():
+            started.set()
+            self.assertTrue(release.wait(2))
+            return {'rows': [2]}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cold_future = pool.submit(cache.read, 'cold-a', slow_cold, lambda: None)
+            self.assertTrue(started.wait(2))
+            self.assertEqual(cache.read('warm', lambda: self.fail('warm must hit'), lambda: None), {'rows': [1]})
+            self.assertEqual(cache.read('cold-b', lambda: {'rows': [3]}, lambda: None), {'rows': [3]})
+            release.set()
+            self.assertEqual(cold_future.result(2), {'rows': [2]})
+
     def test_expiry_failed_load_revision_and_oversize_never_reuse(self):
         cache=SummaryCache(ttl=.001, maximum_bytes=30)
         cache.read('a',lambda:{'n':1},lambda:None)

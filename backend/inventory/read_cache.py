@@ -2,12 +2,20 @@
 
 Values never leave this process or accept external serialized input. Independent
 copies protect callers that suppress recommendations or enrich current-page rows.
+
+Concurrency model:
+- A short metadata lock protects only the LRU dictionary and inflight map.
+- Warm cache hits decode and validate outside the metadata lock (zero contention).
+- Distinct cold keys execute loaders in parallel; duplicate cold keys share one
+  in-flight execution via per-key single-flight events.
+- Same-thread nested reads (e.g. Guangdong -> base inventory) bypass waiting on
+  different keys naturally and guard against same-key self-deadlock.
 """
 from collections import OrderedDict
 import json
 import hashlib
 import pickle
-from threading import RLock
+from threading import Event, Lock, get_ident
 from time import monotonic
 
 from django.conf import settings
@@ -19,45 +27,125 @@ from .revisions import revision_value
 from sales.models import SalesDataRevision
 
 
+class _InflightSlot:
+    __slots__ = ("owner_thread", "event", "encoded", "error", "done")
+
+    def __init__(self, owner_thread: int):
+        self.owner_thread = owner_thread
+        self.event = Event()
+        self.encoded: bytes | None = None
+        self.error: BaseException | None = None
+        self.done = False
+
+
 class InventoryReadCache:
-    def __init__(self, capacity=8, maximum_bytes=32 * 1024 * 1024, ttl=60):
+    def __init__(self, capacity=8, maximum_bytes=32 * 1024 * 1024, ttl=60, wait_timeout=5.0):
         self.entries = OrderedDict()
         self.bytes = 0
         self.capacity, self.maximum_bytes, self.ttl = capacity, maximum_bytes, ttl
-        self.lock = RLock()
+        self.wait_timeout = wait_timeout
+        self.lock = Lock()
+        self._inflight: dict[object, _InflightSlot] = {}
 
     def clear(self):
         with self.lock:
             self.entries.clear()
             self.bytes = 0
+            self._inflight.clear()
+
+    def _evict_expired_locked(self, now: float) -> None:
+        for old in list(self.entries):
+            if self.entries[old][0] <= now:
+                self.bytes -= self.entries.pop(old)[1]
 
     def read(self, key, loader, validate):
-        if not self.lock.acquire(timeout=5):
-            raise InventoryApiError("库存公共计算正在更新，请稍后重试", status=503, code="service_unavailable")
-        try:
-            now = monotonic()
-            for old in list(self.entries):
-                if self.entries[old][0] <= now:
-                    self.bytes -= self.entries.pop(old)[1]
-            entry = self.entries.get(key)
-            if entry is not None:
-                value = pickle.loads(entry[2])
+        deadline = monotonic() + self.wait_timeout
+        current_thread = get_ident()
+
+        while True:
+            slot: _InflightSlot | None = None
+            is_leader = False
+            hit_encoded: bytes | None = None
+
+            with self.lock:
+                now = monotonic()
+                self._evict_expired_locked(now)
+                entry = self.entries.get(key)
+                if entry is not None:
+                    hit_encoded = entry[2]
+                    self.entries.move_to_end(key)
+                else:
+                    existing = self._inflight.get(key)
+                    if existing is not None:
+                        if existing.owner_thread == current_thread:
+                            # 同线程对同一 key 重入：直接独立计算，防止自锁。
+                            slot = None
+                        else:
+                            slot = existing
+                    else:
+                        slot = _InflightSlot(current_thread)
+                        self._inflight[key] = slot
+                        is_leader = True
+
+            if hit_encoded is not None:
+                value = pickle.loads(hit_encoded)
                 validate()
-                self.entries.move_to_end(key)
                 return value
-            value = loader()
-            encoded = pickle.dumps(value, protocol=5)
-            validate()
-            size = len(encoded)
-            if size <= self.maximum_bytes:
-                while self.entries and (len(self.entries) >= self.capacity or self.bytes + size > self.maximum_bytes):
-                    _, old = self.entries.popitem(last=False)
-                    self.bytes -= old[1]
-                self.entries[key] = (monotonic() + self.ttl, size, encoded)
-                self.bytes += size
-            return value
-        finally:
-            self.lock.release()
+
+            if slot is None:
+                # 同线程重入兜底路径：不发布覆盖正在进行中的外层槽位。
+                value = loader()
+                validate()
+                return value
+
+            if is_leader:
+                try:
+                    value = loader()
+                    encoded = pickle.dumps(value, protocol=5)
+                    validate()
+                    size = len(encoded)
+                    with self.lock:
+                        now = monotonic()
+                        self._evict_expired_locked(now)
+                        if size <= self.maximum_bytes:
+                            while self.entries and (
+                                len(self.entries) >= self.capacity
+                                or self.bytes + size > self.maximum_bytes
+                            ):
+                                _, old = self.entries.popitem(last=False)
+                                self.bytes -= old[1]
+                            self.entries[key] = (now + self.ttl, size, encoded)
+                            self.bytes += size
+                        slot.encoded = encoded
+                        slot.done = True
+                        if self._inflight.get(key) is slot:
+                            self._inflight.pop(key, None)
+                        slot.event.set()
+                    return value
+                except BaseException as exc:
+                    with self.lock:
+                        slot.error = exc
+                        slot.done = True
+                        if self._inflight.get(key) is slot:
+                            self._inflight.pop(key, None)
+                        slot.event.set()
+                    raise
+
+            # 跟随者仅等待同一 key 的在途计算，不阻塞其他任何 key。
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not slot.event.wait(timeout=remaining):
+                raise InventoryApiError(
+                    "库存公共计算正在更新，请稍后重试",
+                    status=503,
+                    code="service_unavailable",
+                )
+            if slot.encoded is not None:
+                value = pickle.loads(slot.encoded)
+                validate()
+                return value
+            if slot.error is not None:
+                raise slot.error
+            # 极端情况（clear 导致 slot 未填充）：循环重试直至预算耗尽。
 
 
 cache = InventoryReadCache()

@@ -14,9 +14,10 @@ from django.db.models.functions import Coalesce, Length, Trim
 from django.utils import timezone
 
 from sales.models import ErpProductMaster, SalesOrderLine
-from sales.query import add_days, add_years, metric_aggregates, sales_queryset, serialize_metric
+from sales.query import add_days, add_years, metric_aggregates, revision_token, sales_queryset, serialize_metric
 from sales.summary import _custom_period, _period_for
 
+from .cache import cached_catalog_options
 from .errors import BiApiError
 
 MAX_SAFE = 9_007_199_254_740_991
@@ -102,7 +103,7 @@ def periods(options, today=None):
             "goalWindows": goal_windows, "rule": "同月上月同期；滚动/跨月前等长区间"}
 
 
-def _query(windows, principal, options):
+def _query(windows, principal, options, *, include_order_annotations=True):
     first = min(window["startDate"] for window in windows.values())
     end = max(window["endExclusive"] for window in windows.values())
     queryset, _ = sales_queryset(start_date=first, end_exclusive=end, principal=principal,
@@ -111,26 +112,30 @@ def _query(windows, principal, options):
     included = Q()
     for window in windows.values():
         included |= _filter(window)
-    return queryset.filter(included).annotate(_order_trim=Trim("order_no"), _order_len=Length("order_no"))
+    base = queryset.filter(included)
+    if include_order_annotations:
+        return base.annotate(_order_trim=Trim("order_no"), _order_len=Length("order_no"))
+    return base
 
 
 def _filter(window):
     return Q(business_date__gte=window["startDate"], business_date__lt=window["endExclusive"])
 
 
-def _aggregates(windows):
+def _aggregates(windows, *, include_order_quality=True):
     expressions = {}
-    trusted = Q(_order_len__gte=1, _order_len__lte=200, order_no=F("_order_trim")) & ~Q(order_no="") & ~Q(order_no__regex=r"[\x00-\x1f\x7f]")
+    trusted = Q(_order_len__gte=1, _order_len__lte=200, order_no=F("_order_trim")) & ~Q(order_no="") & ~Q(order_no__regex=r"[\x00-\x1f\x7f]") if include_order_quality else None
     function = "jsonb_build_array" if connection.vendor == "postgresql" else "json_array"
-    identity = Func(*(F(key) for key in ("platform", "shop_name", "channel", "order_no")), function=function, output_field=JSONField())
+    identity = Func(*(F(key) for key in ("platform", "shop_name", "channel", "order_no")), function=function, output_field=JSONField()) if include_order_quality else None
     for label, window in windows.items():
         condition = _filter(window)
         for name, expr in metric_aggregates(filter_q=condition).items():
             expressions[f"{label}_{name}"] = expr
         expressions[f"{label}_rows"] = Count("pk", filter=condition)
         expressions[f"{label}_days"] = Count("business_date", distinct=True, filter=condition)
-        expressions[f"{label}_trusted_orders"] = Count(identity, distinct=True, filter=condition & trusted)
-        expressions[f"{label}_trusted_rows"] = Count("pk", filter=condition & trusted)
+        if include_order_quality:
+            expressions[f"{label}_trusted_orders"] = Count(identity, distinct=True, filter=condition & trusted)
+            expressions[f"{label}_trusted_rows"] = Count("pk", filter=condition & trusted)
     return expressions
 
 
@@ -155,14 +160,22 @@ def _goal_metrics(row, label, window):
         "coverage": {"observedDays": days, "expectedDays": window["days"], "dateComplete": window["days"] > 0 and days == window["days"], "basis": "published_business_row_dates"}}
 
 
-def _metrics(row, label, window):
+def _metrics(row, label, window, *, include_order_quality=True):
     raw = {name: int(row.get(f"{label}_{name}") or 0) for name in metric_aggregates()}
     for value in raw.values():
         _safe(value)
     present = int(row.get(f"{label}_rows") or 0)
     covered_days = int(row.get(f"{label}_days") or 0)
-    orders = int(row.get(f"{label}_trusted_orders") or 0)
-    missing_orders = present - int(row.get(f"{label}_trusted_rows") or 0)
+    if include_order_quality:
+        orders = int(row.get(f"{label}_trusted_orders") or 0)
+        missing_orders = present - int(row.get(f"{label}_trusted_rows") or 0)
+        trusted_orders_out = orders if present else None
+        missing_orders_out = missing_orders if present else None
+        order_status = "available" if present and orders > 0 and missing_orders == 0 else "missing_order_no" if missing_orders else "no_records"
+    else:
+        trusted_orders_out = None
+        missing_orders_out = None
+        order_status = "available" if present else "no_records"
     value = serialize_metric(raw)
     net, cost = _safe(value["netSalesCents"]), _safe(value["costAmountCents"])
     net_quantity = value["netQuantity"]
@@ -174,9 +187,9 @@ def _metrics(row, label, window):
         "positiveSalesCents": value["grossSalesCents"] if present else None, "refundCents": value["refundAmountCents"] if present else None,
         "grossMarginRate": large_margin / net if present and net > 0 else None,
         "refundRate": value["refundAmountCents"] / value["grossSalesCents"] if present and value["grossSalesCents"] > 0 else None,
-        "trustedOrders": orders if present else None, "missingOrderNoRows": missing_orders if present else None,
+        "trustedOrders": trusted_orders_out, "missingOrderNoRows": missing_orders_out,
         "averageOrderValueCents": value["averageOrderValueCents"] if present and net_quantity > 0 else None,
-        "orderStatus": "available" if present and orders > 0 and missing_orders == 0 else "missing_order_no" if missing_orders else "no_records",
+        "orderStatus": order_status,
         "rowCount": present, "status": "available" if present else "unavailable",
         "coverage": {"observedDays": covered_days, "expectedDays": window["days"], "dateComplete": covered_days == window["days"],
             "basis": "published_business_row_dates", "disclosure": "仅证明已导入记录日期覆盖，不将缺记录日期假定零交易"}}
@@ -190,24 +203,39 @@ def _change(current, baseline):
     return (current["netSalesCents"] - baseline["netSalesCents"]) / baseline["netSalesCents"]
 
 
-def _bounded_groups(queryset, fields, windows):
-    rows = list(queryset.values(*fields).annotate(**_aggregates(windows)).order_by(*fields)[:MAX_MEMBERS + 1])
+def _bounded_groups(queryset, fields, windows, *, include_order_quality=False):
+    rows = list(queryset.values(*fields).annotate(**_aggregates(windows, include_order_quality=include_order_quality)).order_by(*fields)[:MAX_MEMBERS + 1])
     if len(rows) > MAX_MEMBERS:
         raise BiApiError("经营成员超过200项，请缩小范围；没有截断结果", code="capacity_exceeded", status=413)
     return rows
 
 
-def sales_projection(principal, options):
+def _load_catalog_options():
+    catalog_rows = list(
+        SalesOrderLine.objects.filter(is_business_row=True)
+        .values("platform_key", "shop_key")
+        .distinct()
+        .order_by("platform_key", "shop_key")[: MAX_MEMBERS + 1]
+    )
+    if len(catalog_rows) > MAX_MEMBERS:
+        raise BiApiError("ERP选项超过200项，不能静默截断", code="capacity_exceeded", status=413)
+    return [{"platform": row["platform_key"], "shop": row["shop_key"]} for row in catalog_rows]
+
+
+def sales_projection(principal, options, *, precomputed_periods=None, sales_revision=None):
     if principal.scope is not None:
         raise BiApiError("BI驾驶舱仅支持未受限数据范围账号", code="access_denied", status=403)
-    spec = periods(options)
+    spec = precomputed_periods if precomputed_periods is not None else periods(options)
     windows = {key: spec[key] for key in ("current", "previous", "yearAgo")}
-    queryset = _query(windows, principal, options)
-    totals_row = queryset.aggregate(**_aggregates(windows))
-    totals = {label: _metrics(totals_row, label, window) for label, window in windows.items()}
+    # totals 保留完整原订单号去重质量口径；shops/categories/daily 前端不展示原订单号计数，
+    # 省略昂贵的 jsonb_build_array DISTINCT + 正则扫描以大幅降低 PostgreSQL CPU 耗时。
+    totals_queryset = _query(windows, principal, options, include_order_annotations=True)
+    totals_row = totals_queryset.aggregate(**_aggregates(windows, include_order_quality=True))
+    totals = {label: _metrics(totals_row, label, window, include_order_quality=True) for label, window in windows.items()}
+    light_queryset = _query(windows, principal, options, include_order_annotations=False)
     shops = []
-    for row in _bounded_groups(queryset, ["platform_key", "shop_key"], windows):
-        values = {label: _metrics(row, label, window) for label, window in windows.items()}
+    for row in _bounded_groups(light_queryset, ["platform_key", "shop_key"], windows, include_order_quality=False):
+        values = {label: _metrics(row, label, window, include_order_quality=False) for label, window in windows.items()}
         current, old = values["current"], values["yearAgo"]
         change = _change(current, old)
         shops.append({"key": json.dumps([row["platform_key"], row["shop_key"]], ensure_ascii=False, separators=(",", ":")),
@@ -215,19 +243,19 @@ def sales_projection(principal, options):
             "deltaCents": current["netSalesCents"] - old["netSalesCents"] if change is not None else None,
             "severity": "unknown" if change is None else "severe" if change <= -.2 else "warning" if change <= -.1 else "decline" if change < 0 else "healthy"})
     shops.sort(key=lambda row: row["yoy"] if row["yoy"] is not None else float("inf"))
-    category_rows = _bounded_groups(queryset, ["resolved_category"], windows)
+    category_rows = _bounded_groups(light_queryset, ["resolved_category"], windows, include_order_quality=False)
     categories = []
     for row in category_rows:
-        values = {label: _metrics(row, label, window) for label, window in windows.items()}
+        values = {label: _metrics(row, label, window, include_order_quality=False) for label, window in windows.items()}
         categories.append({"name": row["resolved_category"] or "未分类", **values,
             "yoy": _change(values["current"], values["yearAgo"]), "mom": _change(values["current"], values["previous"]),
             "categoryBasis": "jackyun_resolved_category"})
     categories.sort(key=lambda row: -(row["current"]["netSalesCents"] or 0))
     current_window = {"current": spec["current"]}
-    daily_rows = list(_query(current_window, principal, options).values("business_date").annotate(**_aggregates(current_window)).order_by("business_date"))
-    daily = [{"date": row["business_date"].isoformat(), **_metrics(row, "current", {**spec["current"], "days": 1})} for row in daily_rows]
+    daily_rows = list(_query(current_window, principal, options, include_order_annotations=False).values("business_date").annotate(**_aggregates(current_window, include_order_quality=False)).order_by("business_date"))
+    daily = [{"date": row["business_date"].isoformat(), **_metrics(row, "current", {**spec["current"], "days": 1}, include_order_quality=False)} for row in daily_rows]
     goal_windows = spec["goalWindows"]
-    goal_query = _query(goal_windows, principal, options)
+    goal_query = _query(goal_windows, principal, options, include_order_annotations=False)
     goal_totals = goal_query.aggregate(**_goal_aggregates(goal_windows))
     goal_rows = list(goal_query.values("platform_key", "shop_key").annotate(**_goal_aggregates(goal_windows)).order_by("platform_key", "shop_key")[:MAX_MEMBERS + 1])
     if len(goal_rows) > MAX_MEMBERS:
@@ -235,10 +263,13 @@ def sales_projection(principal, options):
     actuals = {label: _goal_metrics(goal_totals, label, window) for label, window in goal_windows.items()}
     actuals["shops"] = [{"platform": row["platform_key"], "shop": row["shop_key"],
         "periods": {label: _goal_metrics(row, label, window) for label, window in goal_windows.items()}} for row in goal_rows]
-    catalog_rows = list(SalesOrderLine.objects.filter(is_business_row=True).values("platform_key", "shop_key").distinct().order_by("platform_key", "shop_key")[:MAX_MEMBERS + 1])
-    if len(catalog_rows) > MAX_MEMBERS:
-        raise BiApiError("ERP选项超过200项，不能静默截断", code="capacity_exceeded", status=413)
+    rev = sales_revision if sales_revision is not None else revision_token()
+    catalog_options = cached_catalog_options(
+        rev,
+        _load_catalog_options,
+        lambda: None if revision_token() == rev else (_ for _ in ()).throw(BiApiError("销售来源读取期间变化", code="revision_changed", status=409)),
+    )
     return {"periods": spec, "filters": {"platform": options["platform"], "shop": options["shop"]},
-        "options": [{"platform": row["platform_key"], "shop": row["shop_key"]} for row in catalog_rows],
+        "options": catalog_options,
         "sales": {**totals, "daily": daily}, "shops": shops, "categories": categories, "goalActuals": actuals,
         "limitations": ["ERP净销售、大毛利各按所属规则；不是财报利润。客单价为件均价（净销售额剔除配件 / 净数量），独立于可信原订单号分组是否完整", "比较须有已导入记录日期覆盖，缺失/非正基期不按新增或正常处理"]}

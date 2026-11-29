@@ -11,6 +11,7 @@ from django.db import connection, transaction
 
 from sales.query import revision_token
 
+from .cache import cached_sales_projection
 from .cockpit_sales import parse_options, periods, sales_projection, MAX_SAFE, _safe
 from .errors import BiApiError
 from .source_reader import read as read_source
@@ -126,23 +127,44 @@ def read_cockpit(principal, options):
     if principal.scope is not None:
         raise BiApiError("BI驾驶舱仅支持未受限数据范围账号", code="access_denied", status=403)
     deadline = time.monotonic() + 65
-    with transaction.atomic(), connection.execute_wrapper(_fence(deadline)):
-        before = revision_token()
-        core = sales_projection(principal, options)
-        if revision_token() != before:
-            raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
-    window = core["periods"]["current"]
+    spec = periods(options)
+    window = spec["current"]
     requests = {
-        "targets": {"year": core["periods"]["goalWindows"]["annual"]["startDate"][:4], "month": core["periods"]["goalWindows"]["month"]["startDate"][:7]},
-        "operations": {"mine": options["mine"]}, "inventory": {},
+        "targets": {"year": spec["goalWindows"]["annual"]["startDate"][:4], "month": spec["goalWindows"]["month"]["startDate"][:7]},
+        "operations": {"mine": options["mine"]},
+        "inventory": {},
         "flow": {"startDate": window["startDate"], "endDate": window["endDate"], "periodKind": options["range"],
             "platform": options["flowPlatform"], "shop": options["flowShop"], "parentPlatform": options["platform"], "parentShop": options["shop"]},
     }
-    _budget(deadline)
     if options.get("deferFlow"):
         requests.pop("flow")
-    with ThreadPoolExecutor(max_workers=3) as pool:
+
+    before = revision_token()
+
+    def load_sales():
+        with transaction.atomic(), connection.execute_wrapper(_fence(deadline)):
+            if revision_token() != before:
+                raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
+            value = sales_projection(principal, options, precomputed_periods=spec, sales_revision=before)
+            if revision_token() != before:
+                raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
+            return value
+
+    def verify_sales_revision():
+        if revision_token() != before:
+            raise BiApiError("销售来源读取期间变化", code="revision_changed", status=409)
+
+    # 销售聚合与外部域（targets/operations/inventory/flow）从第 0ms 同步并行启动，
+    # 不再串行死等销售 SQL 跑完才发跨域 HTTP RPC。
+    with ThreadPoolExecutor(max_workers=len(requests)) as pool:
         tasks = {key: pool.submit(_source, principal, key, params, deadline) for key, params in requests.items()}
+        try:
+            core = cached_sales_projection(principal, options, before, load_sales, verify_sales_revision)
+        except Exception:
+            for task in tasks.values():
+                task.cancel()
+            raise
+        _budget(deadline)
         try:
             sources = {key: task.result(timeout=max(.001, deadline - time.monotonic())) for key, task in tasks.items()}
         except TimeoutError as error:

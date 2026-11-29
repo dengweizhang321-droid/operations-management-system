@@ -52,6 +52,27 @@ class ReadCacheTests(SimpleTestCase):
             self.assertEqual(first.result(2),[2]); self.assertEqual(second.result(2),[2])
         self.assertEqual(len(loads),1)
 
+    def test_distinct_keys_and_warm_hits_do_not_block_on_slow_cold_loader(self):
+        local = InventoryReadCache()
+        local.read("warm", lambda: [{"v": 1}], lambda: None)
+        started, release = Event(), Event()
+
+        def slow_cold():
+            started.set()
+            self.assertTrue(release.wait(2))
+            return [{"v": 2}]
+
+        with ThreadPoolExecutor(3) as pool:
+            cold_future = pool.submit(local.read, "cold-a", slow_cold, lambda: None)
+            self.assertTrue(started.wait(2))
+            # While cold-a is blocked, warm hit and distinct cold-b must complete immediately.
+            warm_result = local.read("warm", lambda: self.fail("warm must hit"), lambda: None)
+            other_cold = local.read("cold-b", lambda: [{"v": 3}], lambda: None)
+            self.assertEqual(warm_result, [{"v": 1}])
+            self.assertEqual(other_cold, [{"v": 3}])
+            release.set()
+            self.assertEqual(cold_future.result(2), [{"v": 2}])
+
 
 class PrincipalCacheTests(TransactionTestCase):
     def setUp(self):
