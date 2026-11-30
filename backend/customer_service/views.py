@@ -28,6 +28,7 @@ from .query import (
     update_annotation,
 )
 from .revisions import revision_value
+from .read_cache import cached_customer_service_read
 from .uploads import CHUNK_SIZE_BYTES, MAX_FILE_SIZE_BYTES, execute_upload_action, read_chunk, receive_chunk
 from .write_requests import claim_write_request, complete_write_request, fail_write_request
 
@@ -211,14 +212,16 @@ def conversations(request: HttpRequest) -> JsonResponse:
     try:
         if request.method == "GET":
             _require_process("customer_service_reader")
-            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            principal = _principal(request, {"viewer", "analyst", "operator", "admin"})
             detail = _one(request, "id")
             if detail is not None:
                 _unknown(request, {"id"}, "客服会话详情")
                 payload, revision = _consistent_read(lambda: {"item": get_conversation(_positive(detail, 0, "会话 ID", 9_007_199_254_740_991))})
                 return _json(payload, revision=revision)
             options = _conversation_options(request)
-            payload, revision = _consistent_read(lambda: list_conversations(options))
+            payload, revision = cached_customer_service_read(
+                "conversations", principal, options, lambda: list_conversations(options)
+            )
             return _json(payload, revision=revision)
         _require_process("customer_service_writer")
         principal = _principal(request, {"operator", "admin"} if request.method == "PATCH" else {"admin"})

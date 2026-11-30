@@ -9,13 +9,31 @@ import { HintBadge, HoverTip } from "./ui/hover-tip";
 import Dialog from "./ui/dialog";
 import { requestJson } from "@/lib/http/api-client";
 import type { ReactNode } from "react";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import { InventoryKpiCard } from "./module-view-business-ui";
 import { AgeDualAxisChart } from "./ui/charts/AgeDualAxisChart";
-import GuangdongInventoryView from "./inventory-guangdong-view";
-import JdLogisticsCwarehouseView from "./jd-logistics-cwarehouse-view";
-import TmallWarehouseView from "./tmall-warehouse-view";
+import ModuleLoadingState from "./shell/module-loading-state";
+import { createReloadableLazy } from "./shell/reloadable-lazy";
+import { createNavigationPreloader } from "./shell/navigation-preload";
+
+const { Component: GuangdongInventoryView, controller: guangdongCode } = createReloadableLazy(
+  "inventory-guangdong",
+  () => import("./inventory-guangdong-view"),
+);
+const { Component: JdLogisticsCwarehouseView, controller: jdCwarehouseCode } = createReloadableLazy(
+  "inventory-jd-cwarehouse",
+  () => import("./jd-logistics-cwarehouse-view"),
+);
+const { Component: TmallWarehouseView, controller: tmallWarehouseCode } = createReloadableLazy(
+  "inventory-tmall-warehouse",
+  () => import("./tmall-warehouse-view"),
+);
+const prepareInventorySubtab = createNavigationPreloader({
+  guangdong: guangdongCode.preload,
+  inbound: jdCwarehouseCode.preload,
+  tmall_warehouse: tmallWarehouseCode.preload,
+});
 import { canonicalizeJdLogisticsLocation, readJdLogisticsLocation } from "@/lib/inventory/jd-logistics-contract";
 import InventoryFilterBar, {
   effectiveAgeBuckets,
@@ -1530,9 +1548,9 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       <button type="button" role="tab" aria-selected={activeTab === "age"} className={activeTab === "age" ? "active" : ""} onClick={() => onModuleViewChange("age")}>库龄分析</button>
       <button type="button" role="tab" aria-selected={activeTab === "plan"} className={activeTab === "plan" ? "active" : ""} onClick={() => onModuleViewChange("plan")}>备货计划</button>
       <button type="button" role="tab" aria-selected={activeTab === "stale"} className={activeTab === "stale" ? "active" : ""} onClick={() => onModuleViewChange("stale")}>滞销清理</button>
-      <button type="button" role="tab" aria-selected={activeTab === "inbound"} className={activeTab === "inbound" ? "active" : ""} onClick={() => onModuleViewChange("inbound")}>京东入仓监控</button>
-      <button type="button" role="tab" aria-selected={activeTab === "tmall_warehouse"} className={activeTab === "tmall_warehouse" ? "active" : ""} onClick={() => onModuleViewChange("tmall_warehouse")}>天猫入仓监控</button>
-      <button type="button" role="tab" aria-selected={activeTab === "guangdong"} className={activeTab === "guangdong" ? "active" : ""} onClick={() => onModuleViewChange("guangdong")}>广东入仓监控</button>
+      <button type="button" role="tab" aria-selected={activeTab === "inbound"} className={activeTab === "inbound" ? "active" : ""} onMouseEnter={() => prepareInventorySubtab("inbound")} onFocus={() => prepareInventorySubtab("inbound")} onClick={() => onModuleViewChange("inbound")}>京东入仓监控</button>
+      <button type="button" role="tab" aria-selected={activeTab === "tmall_warehouse"} className={activeTab === "tmall_warehouse" ? "active" : ""} onMouseEnter={() => prepareInventorySubtab("tmall_warehouse")} onFocus={() => prepareInventorySubtab("tmall_warehouse")} onClick={() => onModuleViewChange("tmall_warehouse")}>天猫入仓监控</button>
+      <button type="button" role="tab" aria-selected={activeTab === "guangdong"} className={activeTab === "guangdong" ? "active" : ""} onMouseEnter={() => prepareInventorySubtab("guangdong")} onFocus={() => prepareInventorySubtab("guangdong")} onClick={() => onModuleViewChange("guangdong")}>广东入仓监控</button>
     </div></>
   );
 
@@ -1571,10 +1589,10 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         </form>
       </div>;
 
-  if (activeTab === "guangdong") return <>{subnav}<GuangdongInventoryView identity={currentUser} key={principalKey} canManage={currentUser?.role === "operator" || currentUser?.role === "admin"} filters={filters} onFiltersChange={updateFilters} onAskAi={onAskAi} onCreatePlan={openGuangdongPlan} planActionId={planActionId} planSaving={planSaving} refreshKey={guangdongRefresh} />{syncFeedback && <div className={`sync-feedback ${syncFeedback.tone}`} role="status"><strong>{syncFeedback.title}</strong><p>{syncFeedback.message}</p></div>}{planModal}</>;
+  if (activeTab === "guangdong") return <>{subnav}<Suspense fallback={<ModuleLoadingState title="正在加载广东入仓监控">正在按需载入广东入仓监控工作台…</ModuleLoadingState>}><GuangdongInventoryView identity={currentUser} key={principalKey} canManage={currentUser?.role === "operator" || currentUser?.role === "admin"} filters={filters} onFiltersChange={updateFilters} onAskAi={onAskAi} onCreatePlan={openGuangdongPlan} planActionId={planActionId} planSaving={planSaving} refreshKey={guangdongRefresh} /></Suspense>{syncFeedback && <div className={`sync-feedback ${syncFeedback.tone}`} role="status"><strong>{syncFeedback.title}</strong><p>{syncFeedback.message}</p></div>}{planModal}</>;
   if (activeTab === "inbound" && jdLocation.workspace === "import") return <>{subnav}<section className="panel data-state" role="status">正在转到数据导入运行记录…</section></>;
-  if (activeTab === "inbound") return <>{subnav}<JdLogisticsCwarehouseView key={principalKey} currentUser={currentUser} /></>;
-  if (activeTab === "tmall_warehouse") return <>{subnav}<TmallWarehouseView key={principalKey} currentUser={currentUser} /></>;
+  if (activeTab === "inbound") return <>{subnav}<Suspense fallback={<ModuleLoadingState title="正在加载京东入仓监控">正在按需载入京东入仓监控工作台…</ModuleLoadingState>}><JdLogisticsCwarehouseView key={principalKey} currentUser={currentUser} /></Suspense></>;
+  if (activeTab === "tmall_warehouse") return <>{subnav}<Suspense fallback={<ModuleLoadingState title="正在加载天猫入仓监控">正在按需载入天猫入仓监控工作台…</ModuleLoadingState>}><TmallWarehouseView key={principalKey} currentUser={currentUser} /></Suspense></>;
 
   const activeInventoryHasData = usesInventoryAgeAnalysis ? ageAnalysis?.hasInventory : usesInboundMonitor ? inboundMonitor?.hasInventory : overview?.hasInventory;
   const activeInventoryAsOf = usesInventoryAgeAnalysis ? ageAnalysis?.sync.inventoryAsOf : usesInboundMonitor ? inboundMonitor?.sync.inventoryAsOf : overview?.sync.inventoryAsOf;

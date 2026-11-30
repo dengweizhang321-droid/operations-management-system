@@ -26,6 +26,7 @@ from .models import (NetshopImportBatch, NetshopPromotionAggregateManifest,
 from .promotion_diagnostic import SHOP_NAME, MAX_SOURCE_ROWS
 from .promotion_subjects import STORE_SUBJECT_Q
 from .query import _canonical_token, positive, revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 from .store_overview import NumericMetricPresent, days
 
 METRICS = {
@@ -748,7 +749,31 @@ def _read_once(principal, params, detail, deadline):
 
 
 def read_promotion_insights(principal, params: QueryDict, *, deadline=None) -> dict:
-    return _read(principal, params, deadline=deadline)
+    if not can_use_cache(principal):
+        return _read(principal, params, deadline=deadline)
+    spec, options = _validate(params, detail=False)
+    rev = revision_value()
+    actor = actor_fence(principal)
+    cache_scope = {
+        "spec": {k: v for k, v in spec.items() if k != "token"},
+        "options": {k: v for k, v in options.items() if k != "token"},
+    }
+
+    def _load():
+        return _read(principal, params, deadline=deadline)
+
+    def _validate_cache():
+        if revision_value() != rev:
+            raise NetshopApiError("推广读取期间来源版本变化", code="insights_revision_changed", status=409)
+        if actor_fence(principal) != actor:
+            raise NetshopApiError("推广读取期间账号权限变化", code="access_denied", status=403)
+
+    payload = cached_netshop_read("promotion-insights", principal, cache_scope, rev, _load, _validate_cache)
+    if spec.get("token") and payload.get("context", {}).get("snapshotToken") != spec["token"]:
+        raise NetshopApiError("共享范围版本已变化", code="insights_revision_changed", status=409)
+    if options.get("token") and payload.get("sectionToken") != options["token"]:
+        raise NetshopApiError("推广sectionToken不属于当前范围或版本", code="insights_revision_changed", status=409)
+    return payload
 
 
 def read_promotion_detail(principal, params: QueryDict, *, deadline=None) -> dict:

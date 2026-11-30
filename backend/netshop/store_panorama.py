@@ -6,11 +6,12 @@ covers all sources and final actor/revision checks.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import time
 
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, close_old_connections, connection, transaction
 from django.http import QueryDict
 
 from .errors import NetshopApiError
@@ -368,6 +369,43 @@ def _sections(sources, context):
     return result
 
 
+def _can_parallelize() -> bool:
+    return (
+        connection.vendor == "postgresql"
+        and not connection.in_atomic_block
+        and connection.get_autocommit()
+    )
+
+
+def _run_in_worker(loader, deadline):
+    close_old_connections()
+    try:
+        with connection.execute_wrapper(_sql_fence(deadline)):
+            return loader()
+    finally:
+        if connection.connection is not None:
+            connection.close()
+
+
+def _execute_parallel_map(tasks: list[tuple[str, object]], deadline: float, *, max_workers: int) -> dict[str, object]:
+    if not tasks:
+        return {}
+    if len(tasks) == 1 or not _can_parallelize():
+        return {key: fn() for key, fn in tasks}
+    results: dict[str, object] = {}
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+        futures = [(key, pool.submit(_run_in_worker, fn, deadline)) for key, fn in tasks]
+        try:
+            for key, future in futures:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise NetshopApiError("店铺全景读取超出65秒整体预算，请缩小日期范围", code="source_not_ready", status=503)
+                results[key] = future.result(timeout=max(0.001, remaining))
+        except TimeoutError as error:
+            raise NetshopApiError("店铺全景读取超出65秒整体预算，请缩小日期范围", code="source_not_ready", status=503) from error
+    return results
+
+
 def read_store_panorama(principal, params: QueryDict):
     deadline = time.monotonic() + READER_SECONDS
     with connection.execute_wrapper(_sql_fence(deadline)):
@@ -375,14 +413,15 @@ def read_store_panorama(principal, params: QueryDict):
         _budget(deadline)
         spec, table, expected_token = _validate(params)
         context = read_context(principal, spec, deadline=deadline)
-        sources = {
-            "products": _read_source(lambda: _read_products(principal, _products_query(params, table), deadline), deadline),
-            "productSeries": _read_source(lambda: _read_series(principal, params, table["grain"], deadline), deadline),
-            "promotion": _read_source(lambda: _read_promotion(principal, _promotion_query(params, spec["platforms"][0], table["grain"]), deadline), deadline),
-            "sales": _sales_source(principal, context, deadline, table["grain"]),
-            "finance": _finance_source(principal, context, deadline),
-            "workflow": _read_source(lambda: read_panorama_workflow(principal, _workflow_scope(context), deadline=deadline), deadline),
-        }
+        source_tasks = [
+            ("products", lambda: _read_source(lambda: _read_products(principal, _products_query(params, table), deadline), deadline)),
+            ("productSeries", lambda: _read_source(lambda: _read_series(principal, params, table["grain"], deadline), deadline)),
+            ("promotion", lambda: _read_source(lambda: _read_promotion(principal, _promotion_query(params, spec["platforms"][0], table["grain"]), deadline), deadline)),
+            ("sales", lambda: _sales_source(principal, context, deadline, table["grain"])),
+            ("finance", lambda: _finance_source(principal, context, deadline)),
+            ("workflow", lambda: _read_source(lambda: read_panorama_workflow(principal, _workflow_scope(context), deadline=deadline), deadline)),
+        ]
+        sources = _execute_parallel_map(source_tasks, deadline, max_workers=4)
         if actor_fence(principal) != actor:
             raise NetshopApiError("全景取数期间账号权限版本变化", code="access_denied", status=403)
         _budget(deadline)
@@ -396,15 +435,18 @@ def read_store_panorama(principal, params: QueryDict):
                 contexts.append(owned)
         if any(sources[key]["state"] == "ready" for key in ("sales", "finance", "workflow")) and actor_fence(principal) != actor:
             raise NetshopApiError("跨域最终核验前账号权限版本变化", code="access_denied", status=403)
+        verify_tasks = []
         for key, checker in (
             ("workflow", lambda: verify_panorama_workflow(principal, sources["workflow"]["data"], deadline=deadline)),
             ("sales", lambda: verify_panorama_sales(principal, context, sources["sales"]["data"], deadline=deadline)),
             ("finance", lambda: verify_panorama_finance(principal, context, sources["finance"]["data"], deadline=deadline)),
         ):
             if sources[key]["state"] == "ready":
-                checked = _read_source(checker, deadline)
-                if checked["state"] == "error":
-                    sources[key] = checked
+                verify_tasks.append((key, lambda _checker=checker: _read_source(_checker, deadline)))
+        verified = _execute_parallel_map(verify_tasks, deadline, max_workers=3)
+        for key, checked in verified.items():
+            if checked["state"] == "error":
+                sources[key] = checked
         # Failed final source reads have now rolled back and relinquished
         # their body/revisions. Common netshop scope remains authoritative.
         for owned in contexts:

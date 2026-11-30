@@ -24,6 +24,7 @@ from .images import execute_image_command, execute_image_query
 from .import_service import import_market_payload
 from .models import MarketWriteRequestReceipt, MarketMasterAuditLog
 from .projection import execute_projection_command
+from .overview_cache import cached_market_overview
 from .query import daily_coverage, filter_options, item_trend, overview
 from .revisions import assert_write_authority, revision_value
 from .read_health import record as record_read_health
@@ -383,7 +384,7 @@ def _execute_query(principal: Principal, payload: dict[str, object]) -> dict[str
     if operation == "filter_options" and set(payload) == {"operation"}:
         return {"filters": filter_options()}
     if operation == "overview":
-        return overview(principal, payload)
+        return cached_market_overview(principal, payload, lambda: overview(principal, payload))
     if operation == "trend":
         return item_trend(payload)
     if operation == "daily_coverage":

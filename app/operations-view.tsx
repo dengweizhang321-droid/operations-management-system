@@ -3,13 +3,27 @@ import { toggleSingleFilter, workCardStatuses, applyWorkCardDates, type WorkCard
 
 import { useAiPageDetails } from "./ai-page-context-provider";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { requestJson } from "@/lib/http/api-client";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import Dialog from "./ui/dialog";
 import { InteractiveDonutChart } from "./ui/charts/InteractiveDonutChart";
-import NewProductLaunchView from "./new-product-launch-view";
-import NewProductSalesFollowupView from "./new-product-sales-followup-view";
+import ModuleLoadingState from "./shell/module-loading-state";
+import { createReloadableLazy } from "./shell/reloadable-lazy";
+import { createNavigationPreloader } from "./shell/navigation-preload";
+
+const { Component: NewProductLaunchView, controller: launchCode } = createReloadableLazy(
+  "workflow-launch",
+  () => import("./new-product-launch-view"),
+);
+const { Component: NewProductSalesFollowupView, controller: launchFollowupCode } = createReloadableLazy(
+  "workflow-launch-followup",
+  () => import("./new-product-sales-followup-view"),
+);
+const prepareOperationsSubtab = createNavigationPreloader({
+  launch: launchCode.preload,
+  "launch-followup": launchFollowupCode.preload,
+});
 
 type Role = "viewer" | "analyst" | "operator" | "admin";
 type Status = "待开始" | "工作中" | "已完成";
@@ -1103,6 +1117,8 @@ export default function OperationsView({ currentUser, moduleView, onModuleViewCh
     tabIndex={activeTab === value ? 0 : -1}
     className={activeTab === value ? "active" : ""}
     key={value}
+    onMouseEnter={() => prepareOperationsSubtab(value)}
+    onFocus={() => prepareOperationsSubtab(value)}
     onClick={() => selectOperationsTab(value)}
     onKeyDown={(event) => {
       const tabs = Array.from(event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []);
@@ -1112,8 +1128,8 @@ export default function OperationsView({ currentUser, moduleView, onModuleViewCh
     }}
   >{label}</button>)}</div>;
   if (activeTab === "inspection" || activeTab === "reviews") return <>{subnav}<div role="tabpanel" id={`operations-panel-${activeTab}`} aria-labelledby={`operations-tab-${activeTab}`}><OperationsRecordWorkspace key={activeTab} type={activeTab === "reviews" ? "review" : activeTab} canWrite={canWrite} /></div></>;
-  if (activeTab === "launch") return <>{subnav}<div role="tabpanel" id="operations-panel-launch" aria-labelledby="operations-tab-launch"><NewProductLaunchView canWrite={canWrite} /></div></>;
-  if (activeTab === "launch-followup") return <>{subnav}<div role="tabpanel" id="operations-panel-launch-followup" aria-labelledby="operations-tab-launch-followup"><NewProductSalesFollowupView key={currentUser?.email ?? ""} canWrite={canWrite} actorEmail={currentUser?.email ?? ""} /></div></>;
+  if (activeTab === "launch") return <>{subnav}<div role="tabpanel" id="operations-panel-launch" aria-labelledby="operations-tab-launch"><Suspense fallback={<ModuleLoadingState title="正在加载新品上架">正在按需载入新品上架工作台…</ModuleLoadingState>}><NewProductLaunchView canWrite={canWrite} /></Suspense></div></>;
+  if (activeTab === "launch-followup") return <>{subnav}<div role="tabpanel" id="operations-panel-launch-followup" aria-labelledby="operations-tab-launch-followup"><Suspense fallback={<ModuleLoadingState title="正在加载上新跟进">正在按需载入上新跟进工作台…</ModuleLoadingState>}><NewProductSalesFollowupView key={currentUser?.email ?? ""} canWrite={canWrite} actorEmail={currentUser?.email ?? ""} /></Suspense></div></>;
   if (activeTab === "variables") return <>{subnav}<div role="tabpanel" id="operations-panel-variables" aria-labelledby="operations-tab-variables"><TemplateWorkspace templates={templates} loading={templatesLoading} error={templatesError} canWrite={canWrite} onReload={() => void loadTemplates()} onUse={useTemplate} /></div></>;
 
   const listTitle = statusFilter === "all" ? "全部工作事项" : statusFilter === "overdue" ? "已逾期事项" : statusFilter === "today" ? "今日到期事项" : statusFilter === "open" ? "进行中 + 未开始事项" : statusFilter === "pending" ? "未开始事项" : statusFilter === "active" ? "进行中事项" : "已完成事项";

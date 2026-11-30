@@ -6,12 +6,13 @@ browser joins, current-to-historical mapping, source writes or reader grants.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import time
 from datetime import date, timedelta
 
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, close_old_connections, connection, transaction
 from django.db.models import (
     BigIntegerField, Case, Count, Exists, ExpressionWrapper, F, FloatField, Max, OuterRef, Q, Subquery, Sum, Value, When,
 )
@@ -373,7 +374,7 @@ def _paired_query(base, spec):
     return grouped
 
 
-def _list_rows(base, spec):
+def _list_rows_impl(base, spec, observed_count=None):
     current = _window_rows(base, spec["periods"]["current"])
     identity_columns = _identity_fields(spec)
     offset = (spec["page"] - 1) * spec["pageSize"]
@@ -405,7 +406,15 @@ def _list_rows(base, spec):
         column, direction = spec["sort"].rsplit("_", 1)
         valid = quality & Q(**{column + "_present": F("rows"), column + "__gte": -MAX_SAFE, column + "__lte": MAX_SAFE})
         grouped = grouped.annotate(sort_value=Case(When(valid, then=F(column)), default=Value(None))).order_by(F("sort_value").asc(nulls_last=True) if direction == "asc" else F("sort_value").desc(nulls_last=True), *identity_columns)
-    return list(grouped[offset:offset + spec["pageSize"]]), grouped.count()
+    total = observed_count if (not spec["query"] and observed_count is not None) else grouped.count()
+    return list(grouped[offset:offset + spec["pageSize"]]), total
+
+
+def _list_rows(base, spec):
+    return _list_rows_impl(base, spec)
+
+
+_DEFAULT_LIST_ROWS = _list_rows
 
 
 def _section_token(context, spec):
@@ -416,18 +425,35 @@ def _section_token(context, spec):
     })
 
 
-def _counts(base, spec, context):
+def _counts_with_total(base, spec, context):
     current = _window_rows(base, spec["periods"]["current"])
-    grouped = _grouped(current, spec)
-    observed = grouped.count()
-    traded = grouped.filter(payment__gt=0, payment_present=F("rows")).count()
-    payment_missing = grouped.exclude(payment_present=F("rows")).exists()
+    payment_present_q = Q(_presence("transaction_amount_cents"))
+    # 将原本 3 次全字段 GROUP BY（count / traded count / missing exists）合并为单条轻量条件聚合。
+    light_grouped = current.values(*_identity_fields(spec)).annotate(
+        rows=Count("id"),
+        payment=Sum("transaction_amount_cents", filter=payment_present_q),
+        payment_present=Count("id", filter=payment_present_q),
+    )
+    summary = light_grouped.aggregate(
+        observed=Count("pk"),
+        traded=Count("pk", filter=Q(payment__gt=0, payment_present=F("rows"))),
+        missing_payment=Count("pk", filter=Q(payment_present__lt=F("rows"))),
+    )
+    observed = int(summary["observed"] or 0)
+    traded = int(summary["traded"] or 0)
+    payment_missing = int(summary["missing_payment"] or 0) > 0
     sources = [_source(platform, spec["dimension"])[0] for platform in spec["platforms"]]
     complete = _global_complete(context, "current")
-    return {
+    counts = {
         "dataProducts": _metric("quantity", observed if complete or observed else None, "available" if complete else "partial" if observed else "unavailable", None if complete else "incomplete_coverage" if observed else "no_records", sources, "products:current"),
         "tradedProducts": _metric("quantity", traded if complete or observed else None, "available" if complete and not payment_missing else "partial" if observed else "unavailable", None if complete and not payment_missing else "missing_field" if payment_missing else "incomplete_coverage" if observed else "no_records", sources, "products:current"),
     }
+    return counts, observed
+
+
+def _counts(base, spec, context):
+    counts, _ = _counts_with_total(base, spec, context)
+    return counts
 
 
 def _cohort(base, spec):
@@ -509,11 +535,11 @@ def _derived_buckets(grouped, context, denominator, *, price=False):
     return output
 
 
-def _structure(base, spec, context, summary, baseline_errors, deadline):
+def _structure(base, spec, context, summary, baseline_errors, deadline, *, observed_count=None):
     _check_budget(deadline)
     current = _window_rows(base, spec["periods"]["current"])
     grouped = current.values(*_identity_fields(spec)).annotate(category_label=Max("category"), **_annotations({"payment": "transaction_amount_cents", "quantity": "transaction_quantity"}))
-    number = grouped.count()
+    number = observed_count if observed_count is not None else grouped.count()
     complete = summary["payment"]["status"] == "available"
     top = list(grouped.order_by(F("payment").desc(nulls_last=True), *_identity_fields(spec)).values_list("payment", flat=True)[:10])
     top5, top10 = sum(int(value) for value in top[:5] if value is not None), sum(int(value) for value in top if value is not None)
@@ -561,19 +587,20 @@ def _structure(base, spec, context, summary, baseline_errors, deadline):
             "categoryBasis": "source_label_only", "priceBasis": "transaction_mean", "classification": classification, "qualification": qualification, "changes": changes}
 
 
-def _efficiency(base, spec, context, deadline, errors):
+def _efficiency(base, spec, context, deadline, errors, *, current_aggregate=None, observed_count=None):
     _check_budget(deadline)
     current = _window_rows(base, spec["periods"]["current"])
-    aggregate = _aggregate(current, ALL_FIELDS)
+    aggregate = current_aggregate if current_aggregate is not None else _aggregate(current, ALL_FIELDS)
     grouped = _grouped(current, spec)
     rules = {"id": "visitors-ge-300-conversion-lt-1pct-v1", "minimumVisitors": 300, "maximumConversion": 0.01, "requireComplete": True}
     qualified = grouped.filter(visitors__gte=300, visitors__lte=MAX_SAFE, customers__gte=0, customers__lte=MAX_SAFE, visitors_present=F("rows"), customers_present=F("rows"), days=spec["periods"]["current"]["days"]).filter(customers__lt=F("visitors") * 0.01).order_by("-visitors", *_identity_fields(spec))
     total = qualified.count()
     offset = (spec["page"] - 1) * spec["pageSize"]
     rows = list(qualified[offset:offset + spec["pageSize"]])
+    scanned = observed_count if observed_count is not None else grouped.count()
     return {"metrics": _extra_metrics(aggregate, context, "current"), "rules": rules,
             "watchlist": _rows_payload(rows, base, spec, context, deadline, errors), "pagination": _pagination(spec, total, len(rows)),
-            "scanned": grouped.count(), "qualified": total}
+            "scanned": scanned, "qualified": total}
 
 
 def _snapshot_metric(key, value, source, *, reason=None, unit="COUNT"):
@@ -866,14 +893,7 @@ def _finish(payload, principal, actor, deadline):
     return payload
 
 
-def _execute_product_reader(principal, spec, reader, deadline=None):
-    """One outer deadline fences every new read statement, including helpers.
-
-    An already executing SQL is not killed. Post-execution expiry fails the
-    whole read and no subsequent read SQL starts. Transaction cleanup remains
-    permitted; the existing per-statement limit is not changed here.
-    """
-    deadline = resolve_read_deadline(deadline)
+def _sql_fence(deadline):
     def fence(execute, sql, params, many, context):
         statement = re.sub(r"\A(?:\s+|/\*[\s\S]*?\*/|--[^\n]*(?:\n|$))*", "", str(sql))
         read_sql = re.match(r"(?:SELECT|WITH|SHOW|EXPLAIN)\b", statement, re.I) is not None
@@ -883,7 +903,55 @@ def _execute_product_reader(principal, spec, reader, deadline=None):
         if read_sql:
             _check_budget(deadline)
         return value
-    with connection.execute_wrapper(fence):
+    return fence
+
+
+def _can_parallelize() -> bool:
+    return (
+        connection.vendor == "postgresql"
+        and not connection.in_atomic_block
+        and connection.get_autocommit()
+    )
+
+
+def _run_product_worker(loader, deadline):
+    close_old_connections()
+    try:
+        with connection.execute_wrapper(_sql_fence(deadline)):
+            return loader()
+    finally:
+        if connection.connection is not None:
+            connection.close()
+
+
+def _execute_parallel(tasks: list[tuple[str, object]], deadline: float, *, max_workers: int) -> dict[str, object]:
+    if not tasks:
+        return {}
+    if len(tasks) == 1 or not _can_parallelize():
+        return {key: fn() for key, fn in tasks}
+    results: dict[str, object] = {}
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+        futures = [(key, pool.submit(_run_product_worker, fn, deadline)) for key, fn in tasks]
+        try:
+            for key, future in futures:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise NetshopApiError("商品来源读取超出65秒预算", code="source_not_ready", status=503)
+                results[key] = future.result(timeout=max(0.001, remaining))
+        except TimeoutError as error:
+            raise NetshopApiError("商品来源读取超出65秒预算", code="source_not_ready", status=503) from error
+    return results
+
+
+def _execute_product_reader(principal, spec, reader, deadline=None):
+    """One outer deadline fences every new read statement, including helpers.
+
+    An already executing SQL is not killed. Post-execution expiry fails the
+    whole read and no subsequent read SQL starts. Transaction cleanup remains
+    permitted; the existing per-statement limit is not changed here.
+    """
+    deadline = resolve_read_deadline(deadline)
+    with connection.execute_wrapper(_sql_fence(deadline)):
         return reader(principal, spec, deadline)
 
 
@@ -924,32 +992,93 @@ def _read_product_insights(principal, spec, deadline):
         raise NetshopApiError("商品sectionToken不属于当前范围或版本", code="insights_revision_changed", status=409)
     base = _cohort(_base(context), spec)
     metrics, baseline_errors = {}, {}
-    for kind in ("current", "previous", "yearAgo"):
-        _check_budget(deadline)
-        aggregate = _aggregate(_window_rows(base, spec["periods"][kind])) if kind == "current" else _baseline_read(lambda: _aggregate(_window_rows(base, spec["periods"][kind])), kind, baseline_errors, deadline)
-        _check_budget(deadline)
-        metrics[kind] = _metrics(aggregate or {}, context, kind)
+
+    def _load_current_agg():
+        return _aggregate(_window_rows(base, spec["periods"]["current"]), ALL_FIELDS)
+
+    def _load_baseline_agg(kind):
+        local_errors = {}
+        agg = _baseline_read(lambda: _aggregate(_window_rows(base, spec["periods"][kind])), kind, local_errors, deadline)
+        return agg, local_errors
+
+    wave1 = _execute_parallel([
+        ("current", _load_current_agg),
+        ("previous", lambda: _load_baseline_agg("previous")),
+        ("yearAgo", lambda: _load_baseline_agg("yearAgo")),
+        ("counts", lambda: _counts_with_total(base, spec, context)),
+    ], deadline, max_workers=4)
+    current_aggregate = wave1["current"] or {}
+    metrics["current"] = _metrics(current_aggregate, context, "current")
+    for kind in ("previous", "yearAgo"):
+        agg, local_errors = wave1[kind]
+        baseline_errors.update(local_errors)
+        metrics[kind] = _metrics(agg or {}, context, kind)
+    counts_payload, observed_count = wave1["counts"]
     _check_budget(deadline)
-    grouped, total = _list_rows(base, spec)
-    _check_budget(deadline)
-    items = _rows_payload(grouped, base, spec, context, deadline, baseline_errors)
+
     growth_spec = {**spec, "sort": "decline_desc" if spec["sort"] == "decline_desc" else "growth_desc"}
-    if spec["sort"] == growth_spec["sort"]:
+    same_growth_sort = spec["sort"] == growth_spec["sort"]
+    can_read_growth = (not same_growth_sort) and "previous" not in baseline_errors and metrics["previous"]["payment"]["reasonCode"] != "no_records"
+
+    def _load_list():
+        local_errors = dict(baseline_errors)
+        grouped, total_count = (
+            _list_rows_impl(base, spec, observed_count=observed_count)
+            if _list_rows is _DEFAULT_LIST_ROWS
+            else _list_rows(base, spec)
+        )
+        _check_budget(deadline)
+        list_items = _rows_payload(grouped, base, spec, context, deadline, local_errors)
+        return list_items, total_count, local_errors
+
+    def _load_growth():
+        if not can_read_growth:
+            return [], 0, {}
+        local_errors = dict(baseline_errors)
+        growth_rows, g_total = _list_rows(base, growth_spec)
+        g_items = _rows_payload(growth_rows, base, growth_spec, context, deadline, local_errors)
+        return g_items, g_total, local_errors
+
+    def _load_efficiency():
+        local_errors = dict(baseline_errors)
+        eff = _efficiency(
+            base, spec, context, deadline, local_errors,
+            current_aggregate=current_aggregate, observed_count=observed_count,
+        )
+        return eff, local_errors
+
+    def _load_structure():
+        local_errors = dict(baseline_errors)
+        struct = _structure(
+            base, spec, context, metrics["current"], local_errors, deadline,
+            observed_count=observed_count,
+        )
+        return struct, local_errors
+
+    wave2_tasks = [
+        ("list", _load_list),
+        ("efficiency", _load_efficiency),
+        ("structure", _load_structure),
+        ("quality", lambda: _quality(base, spec, context, deadline)),
+    ]
+    if can_read_growth:
+        wave2_tasks.insert(1, ("growth", _load_growth))
+    wave2 = _execute_parallel(wave2_tasks, deadline, max_workers=4)
+
+    items, total, list_errors = wave2["list"]
+    baseline_errors.update(list_errors)
+    if same_growth_sort:
         growth_items, growth_total = items, total
+    elif can_read_growth:
+        growth_items, growth_total, growth_errors = wave2["growth"]
+        baseline_errors.update(growth_errors)
     else:
-        growth_rows, growth_total = _list_rows(base, growth_spec) if "previous" not in baseline_errors and metrics["previous"]["payment"]["reasonCode"] != "no_records" else ([], 0)
-        growth_items = _rows_payload(growth_rows, base, growth_spec, context, deadline, baseline_errors)
-    for kind in baseline_errors:
-        metrics[kind] = _empty_metrics(context, kind)
-        for item in items + growth_items:
-            empty = _empty_metrics(context, kind, item["identity"]["platform"])
-            for key in CORE_KEYS:
-                item["comparisons"][key][kind] = compare_metrics(item["metrics"][key], empty[key])
-            item["baselineMetrics"][kind] = empty
-            item["paymentDelta"] = _payment_delta(item["metrics"]["payment"], item["baselineMetrics"]["previous"]["payment"])
-    efficiency = _efficiency(base, spec, context, deadline, baseline_errors)
-    structure = _structure(base, spec, context, metrics["current"], baseline_errors, deadline)
-    quality = _quality(base, spec, context, deadline)
+        growth_items, growth_total = [], 0
+    efficiency, eff_errors = wave2["efficiency"]
+    baseline_errors.update(eff_errors)
+    structure, struct_errors = wave2["structure"]
+    baseline_errors.update(struct_errors)
+    quality = wave2["quality"]
     _page_images(items + growth_items + efficiency["watchlist"], context, deadline, image_uncertain=quality["counts"]["missingImage"]["reasonCode"] == "unverified_source")
     # Optional sections may perform more exact baseline reads. Clear all
     # comparisons for a failed baseline, not only the later watchlist rows.
@@ -972,7 +1101,7 @@ def _read_product_insights(principal, spec, deadline):
             "summary": metrics["current"],
             "comparisons": _comparison(metrics["current"], metrics["previous"], metrics["yearAgo"]),
             "items": items, "pagination": _pagination(spec, total, len(items)),
-            "counts": _counts(base, spec, context),
+            "counts": counts_payload,
             "baselineReads": {kind: baseline_errors.get(kind, {"state": "ready", "data": metrics[kind]}) for kind in ("previous", "yearAgo")},
             "growth": baseline_errors.get("previous", {"state": "ready", "data": {"collection": "paired_full_set_before_pagination", "items": growth_items, "pagination": _pagination(spec, growth_total, len(growth_items))}}),
             "structure": structure, "efficiency": efficiency, "dataQuality": quality,

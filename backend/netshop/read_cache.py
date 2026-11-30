@@ -31,7 +31,7 @@ class _InflightSlot:
 
 
 class NetshopReadCache:
-    def __init__(self, *, capacity: int = 32, maximum_bytes: int = 32 * 1024 * 1024, ttl: float = 900.0, wait_timeout: float = 15.0):
+    def __init__(self, *, capacity: int = 64, maximum_bytes: int = 32 * 1024 * 1024, ttl: float = 900.0, wait_timeout: float = 15.0):
         self.lock = Lock()
         self.entries: OrderedDict[object, tuple[float, int, bytes]] = OrderedDict()
         self.capacity = capacity

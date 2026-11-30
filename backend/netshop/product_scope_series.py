@@ -14,7 +14,8 @@ from django.db.models import Case, F, TextField, Value, When
 from . import product_insights as owner
 from .errors import NetshopApiError
 from .insights_common import actor_fence, period_groups, read_context, validate_context
-from .query import _canonical_token
+from .query import _canonical_token, revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 
 
 SCHEMA = "netshop-product-scope-series-v1"
@@ -176,4 +177,22 @@ def _read_series(principal, spec, deadline):
 def read_product_scope_series(principal, params, *, deadline=None):
     """Read exact single-shop full-source three-period series within 65 seconds."""
     spec = validate_product_scope_series_query(params)
-    return owner._execute_product_reader(principal, spec, _read_series, deadline)
+    if not can_use_cache(principal):
+        return owner._execute_product_reader(principal, spec, _read_series, deadline)
+    rev = revision_value()
+    actor = actor_fence(principal)
+    cache_spec = {k: v for k, v in spec.items() if k != "token"}
+
+    def _load():
+        return owner._execute_product_reader(principal, spec, _read_series, deadline)
+
+    def _validate():
+        if revision_value() != rev:
+            raise NetshopApiError("商品序列读取期间来源版本变化", code="insights_revision_changed", status=409)
+        if actor_fence(principal) != actor:
+            raise NetshopApiError("商品序列取数期间账号权限版本变化", code="access_denied", status=403)
+
+    payload = cached_netshop_read("product-scope-series", principal, cache_spec, rev, _load, _validate)
+    if spec.get("token") and payload.get("context", {}).get("snapshotToken") != spec["token"]:
+        raise NetshopApiError("商品序列快照版本已变化", code="insights_revision_changed", status=409)
+    return payload

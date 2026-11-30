@@ -20,6 +20,7 @@ from .errors import NetshopApiError
 from .models import NetshopImportBatch, NetshopRow
 from .context_queries import discover_shop_names, source_latest_date
 from .query import _canonical_token, parse_outlets, revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 from .store_overview import NumericMetricPresent, days, grouped_dates, periods, source_versions
 
 SCHEMA_VERSION = "netshop-insights-v1"
@@ -272,10 +273,29 @@ def read_context(principal, spec, *, deadline=None):
             _context_budget(deadline)
         return value
 
-    # The standalone shared route owns the same fence as enclosing columns;
-    # nested readers can only shrink this deadline, never restart its budget.
-    with connection.execute_wrapper(fence):
-        return _read_context(principal, spec, deadline=deadline)
+    def _run():
+        # The standalone shared route owns the same fence as enclosing columns;
+        # nested readers can only shrink this deadline, never restart its budget.
+        with connection.execute_wrapper(fence):
+            return _read_context(principal, spec, deadline=deadline)
+
+    if not can_use_cache(principal):
+        return _run()
+
+    rev = revision_value()
+    actor = actor_fence(principal)
+    cache_spec = {k: v for k, v in spec.items() if k != "token"}
+
+    def _validate():
+        if revision_value() != rev:
+            raise NetshopApiError("共享范围版本已变化", code="insights_revision_changed", status=409)
+        if actor_fence(principal) != actor:
+            raise NetshopApiError("取数期间账号权限版本已变化", code="access_denied", status=403)
+
+    payload = cached_netshop_read("insights-context", principal, cache_spec, rev, _run, _validate)
+    if spec.get("token") and payload.get("snapshotToken") != spec["token"]:
+        raise NetshopApiError("共享范围版本已变化", code="insights_revision_changed", status=409)
+    return payload
 
 
 def _read_context(principal, spec, *, deadline):
