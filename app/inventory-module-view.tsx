@@ -77,6 +77,8 @@ import { confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inv
 
 import InventoryRegionNotice from "./inventory-region-notice";
 import { readInventoryRegions, mergeInventoryRegion, type InventoryRegionState, type InventoryReadSection } from "@/lib/inventory/read-regions";
+import { SectionOutline } from "./ui/section-outline";
+import { DashboardGridSkeleton, SectionKpiSkeleton, SectionTableSkeleton } from "./ui/skeleton";
 
 type InventoryTab = ModuleViewKey<"inventory">;
 
@@ -1642,7 +1644,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     if (!ageLoading && (ageError || Object.values(activeRegionErrors).some(Boolean))) {
       return withInventoryContent(<section className="panel data-state inventory-data-state data-state-error" role="alert"><span className="state-symbol">!</span><strong>库龄数据加载失败</strong><p>{ageError || "请重试未就绪区域。"}</p><button className="secondary-button" onClick={() => setAgeRetryKey((key) => key + 1)}>重新加载</button></section>);
     }
-    return withInventoryContent(<section className="panel data-state inventory-data-state" role="status"><span className="state-spinner" /><strong>正在汇总库龄与动销数据</strong><p>正在读取最新库存快照中的库龄、前 7 天与前 30 天销量…</p></section>);
+    return withInventoryContent(<DashboardGridSkeleton title="正在汇总库龄与动销数据" note="正在读取最新库存快照中的库龄、前 7 天与前 30 天销量…" kpiCount={4} tableRows={6} showChart />);
   }
 
   if (usesInventoryAgeAnalysis && ageAnalysis && !ageAnalysis.hasInventory) {
@@ -1653,7 +1655,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     if (!inboundLoading && (inboundError || Object.values(activeRegionErrors).some(Boolean))) {
       return withInventoryContent(<section className="panel data-state inventory-data-state data-state-error" role="alert"><span className="state-symbol">!</span><strong>京东入仓监控加载失败</strong><p>{inboundError || "请重试未就绪区域。"}</p><button className="secondary-button" onClick={() => setInboundRetryKey((key) => key + 1)}>重新加载</button></section>);
     }
-    return withInventoryContent(<section className="panel data-state inventory-data-state" role="status"><span className="state-spinner" /><strong>正在汇总京东入仓库存</strong><p>正在关联 RDC / DC 库存、供应商和近 7/30/90 日正向出库…</p></section>);
+    return withInventoryContent(<DashboardGridSkeleton title="正在汇总京东入仓库存" note="正在关联 RDC / DC 库存、供应商和近 7/30/90 日正向出库…" kpiCount={4} tableRows={6} showChart={false} />);
   }
 
   if (usesInboundMonitor && inboundMonitor && !inboundMonitor.hasInventory) {
@@ -1661,7 +1663,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   }
 
   if (usesInventoryOverview && loading && !overview) {
-    return withInventoryContent(<section className="panel data-state inventory-data-state" role="status"><span className="state-spinner" /><strong>正在同步库存健康数据</strong><p>正在关联最新库存快照与近30天正向销售明细…</p></section>);
+    return withInventoryContent(<DashboardGridSkeleton title="正在同步库存健康数据" note="汇总与分布将优先到达，明细大表随后独立补齐…" kpiCount={4} tableRows={6} showChart />);
   }
 
   if (usesInventoryOverview && !overview) {
@@ -1682,7 +1684,15 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   return withInventoryContent(
     <>
       {activeTab === "overview" && overview ? <>
-        <section hidden={!summaryReady} style={summaryReady ? undefined : { display: "none" }} className="inventory-diagnosis-grid">
+        <SectionOutline
+          ariaLabel="库存总览板块大纲"
+          items={[
+            { id: "inv-sec-diagnosis", label: "健康分布与补货建议", status: activeRegionErrors.summary ? "error" : summaryReady ? "ready" : "loading" },
+            { id: "inv-sec-detail", label: "库存健康明细（近30天）", status: activeRegionErrors.detail ? "error" : detailReady ? "ready" : "loading" },
+          ]}
+        />
+        {!summaryReady && !activeRegionErrors.summary && <SectionKpiSkeleton count={4} title="正在汇总库存健康分布与补货建议…" />}
+        <section id="inv-sec-diagnosis" hidden={!summaryReady} style={summaryReady ? undefined : { display: "none" }} className="inventory-diagnosis-grid ui-reveal-section">
           <article className="panel inventory-health-panel">
             <SectionHeader title="库存健康分布" note="仅统计京东仓、天猫仓、广东仓、自营仓" />
             <div className={`health-stack${hoveredHealthStatus ? " has-hover" : ""}`} aria-label="库存健康状态分布" onPointerLeave={() => setHoveredHealthStatus(null)}>
@@ -1736,7 +1746,8 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
           </article>
         </section>
 
-        <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel inventory-mapping-panel inventory-health-thirty-day-panel">
+        {!detailReady && !activeRegionErrors.detail && <SectionTableSkeleton rows={6} title="正在读取库存健康明细（近30天）" note="上方健康分布与补货建议已可交互，明细表独立加载中…" />}
+        <section id="inv-sec-detail" hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel inventory-mapping-panel inventory-health-thirty-day-panel ui-reveal-section">
           <div className="table-toolbar"><div><h2>库存健康明细（近30天）</h2><p>与“销量近30天”保持同一货品汇总口径和列布局，库存、销量、周转、在途及补货预警可直接横向核对</p></div><span className="soft-tag">展示 {formatCount(overview.mapping.samples.length)} 个货品</span><button type="button" className="row-action" disabled={overview.mapping.samples.length === 0} onClick={() => downloadInventoryCsv(`库存健康_近30天_${overview.sync.inventoryAsOf ?? "snapshot"}.csv`, inventoryThirtyDayCsvRows(overview.mapping.samples))}>导出当前明细 CSV</button></div>
           <InventoryThirtyDayTable samples={overview.mapping.samples} loading={loading} canManageInventory={canManageInventory} planActionId={planActionId} onCreatePlan={openPlanModal} />
         </section>
@@ -1750,7 +1761,8 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
 
         {summaryReady && <InventoryPlanWorkflowPanel summary={overview.planSummary} />}
 
-        <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel replenishment-plan-panel">
+        {!detailReady && !activeRegionErrors.detail && <SectionTableSkeleton rows={5} title="正在读取备货计划列表" note="上方计划汇总指标已可用，列表明细独立加载中…" />}
+        <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel replenishment-plan-panel ui-reveal-section">
           <div className="table-toolbar">
             <div className="title-with-hint"><h2>备货计划</h2><HintBadge content="草稿可多选后一键确认并提交钉钉；已确认计划可批量重试钉钉表或发送群消息。" label="备货计划说明" /></div>
             <span className="soft-tag">本页 {overview.plansPagination.returned} / 共 {overview.plansPagination.total} 项</span>

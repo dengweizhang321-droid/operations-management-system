@@ -10,3 +10,8 @@
 .full{grid-column:1 / -1}
 
 .chart{position:relative}.chart i{position:absolute}.axis{position:absolute;left:0;right:0;height:0;border-top:1px solid var(--color-border-default);z-index:1;pointer-events:none}
+.card{position:relative;overflow:hidden;transition:border-color 200ms ease,box-shadow 240ms cubic-bezier(.22,1,.36,1),transform 240ms cubic-bezier(.22,1,.36,1)}
+.card::after{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:linear-gradient(90deg,transparent,rgba(57,97,73,.48),rgba(45,138,126,.42),transparent);opacity:0;transition:opacity 220ms ease;pointer-events:none}
+.card:hover{border-color:var(--color-brand-border);box-shadow:0 12px 28px rgba(24,41,31,.09);transform:translateY(-2px)}
+.card:hover::after{opacity:1}
+@media(prefers-reduced-motion:reduce){.card,.card::after{transition:none}.card:hover{transform:none}}

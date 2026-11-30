@@ -185,3 +185,98 @@ export function BiCockpitSkeleton({
     </section>
   );
 }
+
+/** 局部 KPI 卡片组骨架：用于汇总区独立加载时原地固定高度占位。 */
+export function SectionKpiSkeleton({
+  count = 4,
+  title,
+}: {
+  count?: number;
+  title?: string;
+}) {
+  return (
+    <section className="ui-skeleton-inline" role="status" aria-live="polite" aria-busy="true">
+      {title && (
+        <div className="ui-skeleton-inline-head">
+          <span className="state-spinner ui-skeleton-spinner" aria-hidden="true" />
+          <strong>{title}</strong>
+        </div>
+      )}
+      <div className="ui-skeleton-kpi-grid" aria-hidden="true">
+        {Array.from({ length: count }).map((_, index) => (
+          <div key={index} className="ui-skeleton-card">
+            <SkeletonBlock width="46%" height={13} />
+            <SkeletonBlock width="66%" height={26} />
+            <SkeletonBlock width="52%" height={12} />
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** 局部表格区骨架：用于大明细表晚于顶部汇总区到达时的原地占位。 */
+export function SectionTableSkeleton({
+  rows = 6,
+  title = "正在读取明细数据…",
+  note = "上方汇总结果已可用，当前明细表独立加载中。",
+}: {
+  rows?: number;
+  title?: string;
+  note?: string;
+}) {
+  return (
+    <section className="ui-skeleton-card ui-skeleton-table ui-skeleton-inline" role="status" aria-live="polite" aria-busy="true">
+      <div className="ui-skeleton-inline-head">
+        <span className="state-spinner ui-skeleton-spinner" aria-hidden="true" />
+        <div className="ui-skeleton-banner-copy">
+          <strong>{title}</strong>
+          <p>{note}</p>
+        </div>
+      </div>
+      <div className="ui-skeleton-table-head" aria-hidden="true">
+        <SkeletonBlock width="20%" height={14} />
+        <SkeletonBlock width="14%" height={14} />
+        <SkeletonBlock width="14%" height={14} />
+        <SkeletonBlock width="14%" height={14} />
+        <SkeletonBlock width="12%" height={14} />
+      </div>
+      {Array.from({ length: rows }).map((_, index) => (
+        <div key={index} className="ui-skeleton-table-row" aria-hidden="true">
+          <SkeletonBlock width={`${24 + (index % 3) * 6}%`} height={14} />
+          <SkeletonBlock width="13%" height={14} />
+          <SkeletonBlock width="14%" height={14} />
+          <SkeletonBlock width="12%" height={14} />
+          <SkeletonBlock width="10%" height={14} />
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/** BI 网店流量卡片专属局部骨架：避免加载时显示空白文字占位。 */
+export function SectionFlowSkeleton() {
+  return (
+    <div className="ui-skeleton-flow" role="status" aria-live="polite" aria-busy="true">
+      <div className="ui-skeleton-kpi-grid" aria-hidden="true">
+        {Array.from({ length: 4 }).map((_, index) => (
+          <div key={index} className="ui-skeleton-bi-sub">
+            <SkeletonBlock width="48%" height={12} />
+            <SkeletonBlock width="72%" height={24} />
+            <SkeletonBlock width="58%" height={11} />
+          </div>
+        ))}
+      </div>
+      <div className="ui-skeleton-list" aria-hidden="true">
+        {Array.from({ length: 4 }).map((_, index) => (
+          <div key={index} className="ui-skeleton-list-row">
+            <SkeletonBlock width="34%" height={13} />
+            <SkeletonBlock width="16%" height={13} />
+            <SkeletonBlock width="16%" height={13} />
+            <SkeletonBlock width="14%" height={13} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

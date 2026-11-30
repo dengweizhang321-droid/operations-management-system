@@ -19,6 +19,8 @@ import { decodePanoramaScroll, formatPanoramaNative, formatPanoramaFinanceState,
 import "../promotion/promotion.css";
 import { useNetshopIntegratedLayout } from "../shared/integrated-layout";
 import IntegratedStoreOverview from "./IntegratedStoreOverview";
+import { DashboardGridSkeleton } from "../../ui/skeleton";
+import { locateSectionById } from "../../ui/section-outline";
 import "./panorama.css";
 
 const sourceLabels = { products: "平台商品经营", productSeries: "平台店日序列", promotion: "推广归因", sales: "ERP销售", finance: "月度财报与年度目标", workflow: "已记录经营事件" };
@@ -60,8 +62,8 @@ function Gaps({ capabilities, ids }: { capabilities: PanoramaCapability[]; ids?:
 function Chapter({ id, data, note, tools, children }: { id: PanoramaSectionKey; data: StorePanoramaResponse; note: string; tools?: ReactNode; children: ReactNode }) {
   const integrated = useNetshopIntegratedLayout();
   const chapter = panoramaChapters.find(([key]) => key === id)!;
-  if (integrated) return <details id={`panorama-${id}`} className="sp-chapter sp-integrated-chapter" data-section-state={data.sections[id].state} aria-labelledby={`panorama-heading-${id}`}><summary><div className="sp-section-head"><div><h2 id={`panorama-heading-${id}`}><span>{chapter[1]}</span>{chapter[2]}</h2><p className="sp-caption">{note}</p></div></div></summary><div className="sp-integrated-chapter-body">{tools && <div className="sp-section-tools">{tools}</div>}{children}</div></details>;
-  return <section id={`panorama-${id}`} className="sp-chapter" data-section-state={data.sections[id].state} aria-labelledby={`panorama-heading-${id}`}><header className="sp-section-head"><div><h2 id={`panorama-heading-${id}`}><span>{chapter[1]}</span>{chapter[2]}</h2><p className="sp-caption">{note}</p></div>{tools && <div className="sp-section-tools">{tools}</div>}</header>{children}</section>;
+  if (integrated) return <details id={`panorama-${id}`} className="sp-chapter sp-integrated-chapter ui-reveal-section" data-section-state={data.sections[id].state} aria-labelledby={`panorama-heading-${id}`}><summary><div className="sp-section-head"><div><h2 id={`panorama-heading-${id}`}><span>{chapter[1]}</span>{chapter[2]}</h2><p className="sp-caption">{note}</p></div></div></summary><div className="sp-integrated-chapter-body">{tools && <div className="sp-section-tools">{tools}</div>}{children}</div></details>;
+  return <section id={`panorama-${id}`} className="sp-chapter ui-reveal-section" data-section-state={data.sections[id].state} aria-labelledby={`panorama-heading-${id}`}><header className="sp-section-head"><div><h2 id={`panorama-heading-${id}`}><span>{chapter[1]}</span>{chapter[2]}</h2><p className="sp-caption">{note}</p></div>{tools && <div className="sp-section-tools">{tools}</div>}</header>{children}</section>;
 }
 function Bars({ rows }: { rows: Array<{ label: string; share: MetricValue; payment: MetricValue }> }) {
   return <div className="sp-bars">{rows.map((row, index) => <div key={`${row.label}:${index}`}><div className="sp-bar-label"><span>{row.label}</span><span><Value metric={row.payment}/> · <Value metric={row.share}/></span></div>{row.share.status === "available" && row.share.value !== null && <div className="sp-bar-track" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(1, row.share.value)) * 100}%` }}/></div>}</div>)}</div>;
@@ -287,7 +289,12 @@ function SelectedPanorama({ props, refreshNonce, onChapter }: { props: NetshopCo
     presentationFocus.current = control ? { scope: focusScope, control } : null;
     props.onContextChange(next);
   } };
-  if (!read.data) return <InsightReadState status={read.status} error={read.error} onRetry={retry}/>;
+  if (!read.data) {
+    if (read.status === "loading") {
+      return <DashboardGridSkeleton title="正在读取店铺全景" note="并行汇总平台成交、店日趋势、推广归因、ERP 毛利与财报…" kpiCount={4} tableRows={5} showChart />;
+    }
+    return <InsightReadState status={read.status} error={read.error} onRetry={retry}/>;
+  }
   const periods = read.data.context.periods;
   return <><div className="sp-scope-line" aria-label="来源实际比较日期"><span><strong>本期</strong> {periods.current.startDate} — {periods.current.endDate}</span>{props.context.previous && <span><strong>环比基期</strong> {periods.previous.startDate} — {periods.previous.endDate}</span>}{props.context.yearAgo && <span><strong>同比基期</strong> {periods.yearAgo.startDate} — {periods.yearAgo.endDate}</span>}<span>{periods.rule} · Asia/Shanghai</span></div><PanoramaSections key={`${read.data.context.scopeKey}:${read.data.sectionToken}`} data={read.data} props={contentProps} onRetry={retry} onChapter={onChapter} onSavePosition={savePosition}/></>;
 }
@@ -327,7 +334,10 @@ export default function StorePanoramaView(props: NetshopColumnProps) {
     }
   }, [shop, blocked?.scope, directoryScope, props.context.outlets.length, directory.status, shops, onContextChange]);
   const activeChapter = panoramaChapter(props.context.section);
-  const onChapter = (id: PanoramaSectionKey) => { props.onContextChange({ section: id }); const target = document.getElementById(`panorama-${id}`); if (target instanceof HTMLDetailsElement) target.open = true; target?.scrollIntoView({ block: "start", behavior: "instant" }); };
+  const onChapter = (id: PanoramaSectionKey) => {
+    props.onContextChange({ section: id });
+    locateSectionById(`panorama-${id}`);
+  };
   const refresh = () => {
     if (shop) { try { sessionStorage.setItem(panoramaScrollStorageKey(props), String(window.scrollY)); } catch { /* Only presentation coordinates are stored. */ } }
     setRefreshNonce(value => value + 1);

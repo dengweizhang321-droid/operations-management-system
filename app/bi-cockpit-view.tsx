@@ -8,15 +8,16 @@ import { salesRangeMap, type SalesRangeLabel, type CurrentUser } from "./module-
 import styles from "./bi-cockpit-view.module.css";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import { AnimatedBarTrendChart } from "./ui/charts/AnimatedBarTrendChart";
-import { BiCockpitSkeleton } from "./ui/skeleton";
+import { SectionOutline, type SectionOutlineItem } from "./ui/section-outline";
+import { BiCockpitSkeleton, SectionFlowSkeleton } from "./ui/skeleton";
 
 const count = (n: number | null | undefined) => n == null ? "—" : new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(n);
 const money = (n: number | null | undefined) => n == null ? "—" : new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n / 100);
 const compactMoney = (n: number | null | undefined) => n == null ? "—" : Math.abs(n) >= 1_000_000 ? `${new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n / 1_000_000)}万` : money(n);
 const rate = (n: number | null | undefined) => n == null ? "不可比" : `${n > 0 ? "+" : ""}${(n * 100).toFixed(1)}%`;
 const percent = (n: number | null | undefined) => n == null ? "—" : `${(n * 100).toFixed(1)}%`;
-function Card({ title, hint, actions, children, wide = false, full = false }: { title: string; hint?: string; actions?: ReactNode; children: ReactNode; wide?: boolean; full?: boolean }) {
-  return <section className={`${styles.card} ${wide ? styles.wide : ""} ${full ? styles.full : ""}`}><header className={styles.heading}><div><h2>{title}</h2>{hint && <small>{hint}</small>}</div>{actions}</header>{children}</section>;
+function Card({ id, title, hint, actions, children, wide = false, full = false }: { id?: string; title: string; hint?: string; actions?: ReactNode; children: ReactNode; wide?: boolean; full?: boolean }) {
+  return <section id={id} className={`${styles.card} ui-reveal-section ${wide ? styles.wide : ""} ${full ? styles.full : ""}`}><header className={styles.heading}><div><h2>{title}</h2>{hint && <small>{hint}</small>}</div>{actions}</header>{children}</section>;
 }
 function Missing({ source, text }: { source?: BiSource; text?: string }) {
   const reason: Record<string, string> = { source_not_configured: "数据连接尚未完成", revision_changed: "数据更新中，请稍后刷新", sales_revision_changed: "销售数据正在更新，请刷新后核对", source_timeout: "读取超时，请稍后刷新", deferred: "正在加载", capacity_exceeded: "当前范围超过读取上限，请缩小范围" };
@@ -41,6 +42,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
   const [optionCache, setOptionCache] = useState<{ identity: string; items: BiCockpit["erp"]["options"] }>({ identity: "", items: [] }), [loading, setLoading] = useState(true), [error, setError] = useState("");
   const [editing, setEditing] = useState(false), [group, setGroup] = useState("");
   const [flowResult, setFlowResult] = useState<{ key: string; source: BiSource; window: { startDate: string; endDate: string } } | null>(null), [flowLoading, setFlowLoading] = useState(false), [flowError, setFlowError] = useState("");
+  const [flowRetryNonce, setFlowRetryNonce] = useState(0);
   const generation = useRef(0), flowGeneration = useRef(0), apiRange = salesRangeMap[range];
   const query = useMemo(() => {
     const params = new URLSearchParams({ range: apiRange, mine: mine ? "1" : "0", deferFlow: "1" });
@@ -95,7 +97,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
     }).catch(reason => { if (!controller.signal.aborted && attempt === flowGeneration.current) setFlowError(reason instanceof Error ? reason.message : "流量读取失败"); })
       .finally(() => { if (attempt === flowGeneration.current) setFlowLoading(false); });
     return () => controller.abort();
-  }, [authReady, flowQuery, flowKey, principalKey, refresh]);
+  }, [authReady, flowQuery, flowKey, principalKey, refresh, flowRetryNonce]);
   const controls = <div className={styles.controls}>{showingCached && loading && <span className="swr-refresh-pill" role="status"><i className="swr-refresh-dot" aria-hidden="true" />上次结果（{formatSnapshotAge(cachedEntry?.savedAt)}）· 后台同步中</span>}<label>平台<select value={platform} onChange={event => { setPlatform(event.target.value); setShop(""); setFlowPlatform(""); setFlowShop(""); }}><option value="">全部平台</option>{[...new Set(options.map(row => row.platform))].map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={shop} onChange={event => { setShop(event.target.value); setFlowPlatform(""); setFlowShop(""); }} disabled={!platform}><option value="">全部店铺</option>{options.filter(row => row.platform === platform).map(row => <option key={row.shop}>{row.shop}</option>)}</select></label><button onClick={() => setRefresh(n => n + 1)} disabled={loading}>{loading ? "读取中…" : "刷新"}</button></div>;
   const activeFlowRecord = flowResult?.key === flowKey ? flowResult : cachedFlowEntry?.value ?? null;
   if (!data) {
@@ -123,34 +125,62 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
     tooltipTitle: day.date,
     tooltipValue: `${money(day.netSalesCents)} 元`,
   }));
+  const flowSectionStatus: SectionOutlineItem["status"] = flowLoading && !flow
+    ? "loading"
+    : effectiveFlowError || (localFlowSource.status === "unavailable" && localFlowSource.reasonCode && localFlowSource.reasonCode !== "deferred")
+      ? "error"
+      : "ready";
+  const outlineItems: SectionOutlineItem[] = [
+    { id: "bi-sec-goals", label: "目标进度", status: data.sources.targets.status === "ready" ? "ready" : "idle" },
+    { id: "bi-sec-ops", label: "待处理", status: ops ? "ready" : "error" },
+    { id: "bi-sec-sales", label: "本期经营与趋势", status: "ready" },
+    { id: "bi-sec-shops", label: "店铺与类目", status: "ready" },
+    { id: "bi-sec-inventory", label: "库存与广东仓", status: inventory ? "ready" : "error" },
+    { id: "bi-sec-flow", label: "网店流量与转化", status: flowSectionStatus },
+  ];
   return <div className={styles.root} aria-busy={loading}>
     <div className={styles.toolbar}><div><strong>综合经营驾驶舱</strong><small>经营周期 {erp.periods.current.startDate} — {erp.periods.current.endDate} · ERP日销售口径</small></div>{controls}</div>
+    <SectionOutline items={outlineItems} ariaLabel="经营驾驶舱板块大纲" />
     {error && <p className={styles.notice} role="alert">{error}；当前仍显示本范围上一次成功结果。</p>}
     <div className={styles.grid}>
-      <Card title="目标进度" hint={`ERP净销售 · 截至 ${erp.periods.asOfDate}`} wide actions={currentUser?.role === "admin" && <button className={styles.link} disabled={data.sources.targets.status !== "ready"} onClick={() => setEditing(true)}>设置ERP目标 ›</button>}>
+      <Card id="bi-sec-goals" title="目标进度" hint={`ERP净销售 · 截至 ${erp.periods.asOfDate}`} wide actions={currentUser?.role === "admin" && <button className={styles.link} disabled={data.sources.targets.status !== "ready"} onClick={() => setEditing(true)}>设置ERP目标 ›</button>}>
         <div className={styles.goals}>{data.goals.periods.map(goal => <article key={goal.kind}><div className={styles.goalTitle}><span>{goal.kind === "year" ? `${goal.period} 年目标` : `${goal.period} 月目标`}</span><strong>{goal.completion === null ? goal.targetStatus === "not_set" ? "未设目标" : goal.targetStatus === "source_unavailable" ? "目标未读取" : goal.targetStatus === "zero_target" ? "目标为0" : "进度待核对" : percent(goal.completion)}</strong></div><p className={styles.actual}>{compactMoney(goal.actualCents)}<small>元 / 目标 {compactMoney(goal.targetCents)} 元</small></p><div className={styles.progress}><i style={{ width: `${Math.max(0, Math.min(100, (goal.completion ?? 0) * 100))}%` }} /><b style={{ left: `${Math.min(100, goal.pace * 100)}%` }} title={`时间进度 ${percent(goal.pace)}`} /></div><div className={styles.goalFooter}><span>{goal.kind === "year" ? <>较上月末进度 {goal.progressChangePp === null ? "不可比" : `${goal.progressChangePp >= 0 ? "+" : ""}${goal.progressChangePp.toFixed(1)} 个百分点`}</> : <>环比 <Trend value={goal.mom} /></>}</span><span>同比 <Trend value={goal.yoy} /></span></div>{!goal.actualCoverageComplete && <small className={styles.muted}>已导入日期覆盖不足，暂不计算完成率</small>}{goal.targetedShops > 0 && !goal.companyTarget && <small className={styles.muted}>仅 {goal.targetedShops} 个已配置目标店铺进入目标进度</small>}</article>)}</div>
         <details className={styles.explain}><summary>目标口径说明</summary>{data.goals.disclosure}。时间进度竖线仅供对照。</details>
       </Card>
-      <Card title="待处理" hint="公司工作计划 · 新品上架" actions={<button className={styles.link} aria-pressed={mine} onClick={() => { setMine(!mine); setGroup(""); }}>{mine ? "我的事项" : "全部事项"} ⇄</button>}>
+      <Card id="bi-sec-ops" title="待处理" hint="公司工作计划 · 新品上架" actions={<button className={styles.link} aria-pressed={mine} onClick={() => { setMine(!mine); setGroup(""); }}>{mine ? "我的事项" : "全部事项"} ⇄</button>}>
         {!ops ? <Missing source={data.sources.operations} /> : <><div className={styles.pending}>{ops.groups.map(row => <button key={row.key} onClick={() => setGroup(row.key === group ? "" : row.key)} aria-pressed={row.key === group}><span>{row.label}</span><strong className={row.total ? styles.risk : ""}>{count(row.total)}</strong></button>)}</div><small className={styles.muted}>关注事项去重 {count(ops.uniqueAttentionCount)} 项 · 7天无业务进展</small>{activeGroup && <div className={styles.taskList}><strong>{activeGroup.label}</strong>{activeGroup.items.length ? activeGroup.items.map(item => <p key={item.id}>{item.title}<small>{item.owner || "待分配"} · {item.dueDate ?? "待排期"}</small></p>) : <p>暂无事项</p>}{activeGroup.truncated && <small>这里只显示20项；更多请进入运营事务</small>}</div>}{action("workflow", "进入运营事务")}</>}
       </Card>
-      <Card title={apiRange === "month" && erp.periods.current.startDate.slice(0, 7) === data.goals.periods.find(row => row.kind === "month")?.period ? "本月经营" : "本期经营"} hint="ERP日销售 · 金额单位：元" wide actions={action("sales", "查看销售明细")}>
+      <Card id="bi-sec-sales" title={apiRange === "month" && erp.periods.current.startDate.slice(0, 7) === data.goals.periods.find(row => row.kind === "month")?.period ? "本月经营" : "本期经营"} hint="ERP日销售 · 金额单位：元" wide actions={action("sales", "查看销售明细")}>
         <div className={styles.metrics}><article><span>净销售额</span><strong>{compactMoney(current.netSalesCents)}</strong>{change("netSalesCents")}</article><article><span>大毛利</span><strong>{compactMoney(current.grossProfitCents)}</strong>{change("grossProfitCents")}</article><article><span>大毛利率</span><strong>{percent(current.grossMarginRate)}</strong><small>净销售额 − 销售成本</small></article><article><span>客单价</span><strong>{money(current.averageOrderValueCents)}</strong>{change("averageOrderValueCents")}<small>净销售额（剔除配件）/ 净数量</small></article><article><span>退款金额 / 比例</span><strong>{compactMoney(current.refundCents)}</strong><small>{percent(current.refundRate)} · 正向销售额为基数</small></article></div>
         {current.missingOrderNoRows !== null && current.missingOrderNoRows > 0 && <p className={styles.notice}>有 {count(current.missingOrderNoRows)} 行缺少可信原订单号，可信原订单组数暂不可用（不影响客单价）。</p>}
         {dailyBarItems.length > 0 && <div style={{ margin: "20px 0 12px" }}><AnimatedBarTrendChart items={dailyBarItems} ariaLabel="ERP每日净销售趋势" seriesLabel="ERP净销售" height={176} formatAxisValue={(value) => compactMoney(value)} /></div>}
         <small className={styles.muted}>环比：{erp.periods.previous.startDate} — {erp.periods.previous.endDate}；同比：{erp.periods.yearAgo.startDate} — {erp.periods.yearAgo.endDate}。已导入 {current.coverage.observedDays}/{current.coverage.expectedDays} 个经营日期。</small>
       </Card>
-      <Card title="店铺净销售同比下滑" hint="严重 ≤−20% · 预警 ≤−10%" actions={action("sales", "查看店铺经营")}><div className={styles.table}><table><thead><tr><th>店铺</th><th>本期净销售</th><th>同比</th></tr></thead><tbody>{declines.slice(0, 20).map(row => <tr key={row.key}><td>{row.name}<small>{row.platform}</small></td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!declines.length && <Missing text={unknownShops ? "当前可比较店铺暂无下滑；仍有店铺待核对" : "当前可比较店铺暂无同比下滑"} />}<small className={styles.muted}>下滑 {declines.length} 家 · 不可比 {unknownShops} 家{declines.length > 20 ? "；这里显示下滑最明显的20家" : ""}</small></Card>
+      <Card id="bi-sec-shops" title="店铺净销售同比下滑" hint="严重 ≤−20% · 预警 ≤−10%" actions={action("sales", "查看店铺经营")}><div className={styles.table}><table><thead><tr><th>店铺</th><th>本期净销售</th><th>同比</th></tr></thead><tbody>{declines.slice(0, 20).map(row => <tr key={row.key}><td>{row.name}<small>{row.platform}</small></td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!declines.length && <Missing text={unknownShops ? "当前可比较店铺暂无下滑；仍有店铺待核对" : "当前可比较店铺暂无同比下滑"} />}<small className={styles.muted}>下滑 {declines.length} 家 · 不可比 {unknownShops} 家{declines.length > 20 ? "；这里显示下滑最明显的20家" : ""}</small></Card>
       <Card title="类目经营表现" hint="吉客云货品分类 · 净销售额单位：元" wide><div className={styles.table}><table><thead><tr><th>类目</th><th>本期净销售</th><th>环比</th><th>同比</th></tr></thead><tbody>{erp.categories.map(row => <tr key={row.name}><td>{row.name}</td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.mom} /></td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!erp.categories.length && <Missing text="当前范围暂无已导入类目销售记录" />}<small className={styles.muted}>优先吉客云货品主数据类目，未匹配时保留销售源类目；“未分类”单独展示。</small></Card>
-      <Card title="库存健康" hint={`公司库存最新快照 ${inventory?.snapshotDate ?? "暂无"}`} actions={action("inventory", "查看库存预警")}>
+      <Card id="bi-sec-inventory" title="库存健康" hint={`公司库存最新快照 ${inventory?.snapshotDate ?? "暂无"}`} actions={action("inventory", "查看库存预警")}>
         {!inventory || !inventory.hasInventory ? <Missing source={data.sources.inventory} text={inventory ? "尚无库存快照" : undefined} /> : <><div className={styles.stockStats}><article><span>已知成本库存货值</span><strong>{compactMoney(typeof inventory.metrics.knownStockValueCents === "number" ? inventory.metrics.knownStockValueCents : null)}<small>元</small></strong></article><article><span>已识别&gt;90天 / 无销量货值占比</span><strong>{percent(inventory.riskShareKnown)}</strong></article></div><div className={styles.stockBuckets}>{inventory.buckets.map(row => <p key={row.label}><span>{row.label}</span><strong>{money(row.knownStockValueCents)} 元</strong><small>{row.positions} 个货仓位</small></p>)}</div>{inventory.stale && <p className={styles.notice}>库存快照超过3天，请先核对同步状态。</p>}<small className={styles.muted}>成本覆盖 {percent(typeof inventory.metrics.costCoverageRate === "number" ? inventory.metrics.costCoverageRate : null)} · 销量匹配 {percent(typeof inventory.metrics.salesDemandMatchRate === "number" ? inventory.metrics.salesDemandMatchRate : null)}；原30日正向出库口径。</small></>}
       </Card>
       <Card title="广东仓异常" hint="复用生产周期、安全天数及人工设置" full actions={action("inventory", "进入广东仓监控", "guangdong")}>
         {!inventory ? <Missing source={data.sources.inventory} /> : <><div className={styles.gdMetrics}>{[["断货", "no_stock"], ["紧急", "urgent"], ["预警", "warning"], ["滞销", "stale"], ["待核对", "unknown"]].map(([label, key]) => <article key={key}><span>{label}</span><strong>{count(inventory.guangdong.counts[key] ?? 0)}</strong></article>)}</div><div className={styles.table}><table><thead><tr><th>货品</th><th>可用库存</th><th>覆盖天数</th><th>生产周期</th><th>异常</th></tr></thead><tbody>{inventory.guangdong.items.map(row => <tr key={row.productCode}><td>{row.productName}<small>{row.productCode}</small></td><td>{count(row.availableQuantity)}</td><td>{row.turnoverDays === null ? "—" : row.turnoverDays.toFixed(1)}</td><td>{count(row.leadDays)}</td><td>{row.riskLabel}</td></tr>)}</tbody></table></div>{inventory.guangdong.watchCount === 0 && <Missing text="尚未配置广东仓监控货品" />}<small className={styles.muted}>监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? "；这里显示风险优先的20项" : ""}</small></>}
       </Card>
-      <Card title="网店流量与转化" hint="SPU商品日 · 平台成交口径 · 与经营选期一致" full actions={action("shop", "查看店铺明细", "outlets")}>
+      <Card id="bi-sec-flow" title="网店流量与转化" hint="SPU商品日 · 平台成交口径 · 与经营选期一致" full actions={action("shop", "查看店铺明细", "outlets")}>
         <div className={styles.flowControls}><label>平台<select value={flowPlatform} onChange={event => { setFlowPlatform(event.target.value); setFlowShop(""); }}><option value="">全部适用平台</option>{["京东", "天猫"].filter(value => !platform || platform === value).map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={flowShop} onChange={event => { const pair = event.target.value; setFlowShop(pair); if (pair) setFlowPlatform((JSON.parse(pair) as [string, string])[0]); }} disabled={!flow || flow.status !== "ready"}><option value="">全部适用店铺</option>{flow?.options.map(row => <option key={`${row.platform}:${row.shopName}`} value={JSON.stringify([row.platform, row.shopName])}>{row.platform} · {row.shopName}</option>)}</select></label><div className={styles.segment}>{(["platform", "shop"] as const).map(value => <button key={value} aria-pressed={dimension === value} onClick={() => setDimension(value)}>按{value === "platform" ? "平台" : "店铺"}</button>)}</div></div>
-        {!flow || flow.status !== "ready" ? <Missing source={localFlowSource} text={flowLoading ? "正在读取网店流量…" : effectiveFlowError || (flow?.reasonCode === "erp_store_mapping_unverified" ? "ERP店铺与平台店铺映射尚未确认，请先核对映射" : flow?.reasonCode === "parent_platform_unmapped" ? "当前ERP平台尚未接入网店流量来源" : undefined)} /> : <div className={styles.flowLayout}><div className={styles.flowStats}>{[["访客累计", "visitors", false], ["累计成交转化率", "conversion", true], ["平台成交额（元）", "payment", false], ["推广占比", "spendRate", true]].map(([label, key, ratio]) => <article key={String(key)}><span>{label}</span><strong><FlowValue metric={flow.summary[String(key)]} ratio={Boolean(ratio)} /></strong><small>环比 {flow.comparisons?.[String(key)]?.status === "available" ? flow.comparisons[String(key)].method === "percentage_points" ? `${flow.comparisons[String(key)].value?.toFixed(1)} 个百分点` : rate(flow.comparisons[String(key)].value) : "不可比"}</small></article>)}</div><div className={styles.table}><table><thead><tr><th>{dimension === "platform" ? "平台" : "店铺"}</th><th>访客累计</th><th>转化率</th><th>推广 ROI</th></tr></thead><tbody>{flowRows?.map(row => <tr key={`${row.platform}:${row.name}`}><td>{row.name}</td><td><FlowValue metric={row.metrics.visitors} /></td><td><FlowValue metric={row.metrics.conversion} ratio /></td><td><FlowValue metric={row.metrics.roas} /></td></tr>)}</tbody></table></div></div>}
+        {!flow || flow.status !== "ready" ? (
+          flowLoading ? (
+            <SectionFlowSkeleton />
+          ) : effectiveFlowError ? (
+            <div className="ui-section-inline-error" role="alert">
+              <div>
+                <strong>网店流量模块读取失败</strong>
+                <p>{effectiveFlowError}（上方经营、库存与待办不受影响）</p>
+              </div>
+              <button type="button" onClick={() => setFlowRetryNonce((n) => n + 1)}>重新加载网店流量</button>
+            </div>
+          ) : (
+            <Missing source={localFlowSource} text={flow?.reasonCode === "erp_store_mapping_unverified" ? "ERP店铺与平台店铺映射尚未确认，请先核对映射" : flow?.reasonCode === "parent_platform_unmapped" ? "当前ERP平台尚未接入网店流量来源" : undefined} />
+          )
+        ) : <div className={`${styles.flowLayout} ui-reveal-section`}><div className={styles.flowStats}>{[["访客累计", "visitors", false], ["累计成交转化率", "conversion", true], ["平台成交额（元）", "payment", false], ["推广占比", "spendRate", true]].map(([label, key, ratio]) => <article key={String(key)}><span>{label}</span><strong><FlowValue metric={flow.summary[String(key)]} ratio={Boolean(ratio)} /></strong><small>环比 {flow.comparisons?.[String(key)]?.status === "available" ? flow.comparisons[String(key)].method === "percentage_points" ? `${flow.comparisons[String(key)].value?.toFixed(1)} 个百分点` : rate(flow.comparisons[String(key)].value) : "不可比"}</small></article>)}</div><div className={styles.table}><table><thead><tr><th>{dimension === "platform" ? "平台" : "店铺"}</th><th>访客累计</th><th>转化率</th><th>推广 ROI</th></tr></thead><tbody>{flowRows?.map(row => <tr key={`${row.platform}:${row.name}`}><td>{row.name}</td><td><FlowValue metric={row.metrics.visitors} /></td><td><FlowValue metric={row.metrics.conversion} ratio /></td><td><FlowValue metric={row.metrics.roas} /></td></tr>)}</tbody></table></div></div>}
         <details className={styles.explain}><summary>流量指标口径</summary>京东、天猫各取SPU单一数据集，不叠加SKU。访客累计是商品×日累计，不是店铺去重UV；跨平台推广归因不同，不合并ROI。未覆盖的指标显示“—”。平台、店铺局部选择继承上方ERP范围。</details>
       </Card>
     </div>

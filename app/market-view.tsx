@@ -6,10 +6,13 @@ import { useAiPageDetails } from "./ai-page-context-provider";
 import { Suspense, type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { beginLatestRequest, invalidateLatestRequest } from "@/lib/market/latest-request";
 import { readMarketJson } from "@/lib/market/read-request";
+import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import { createReloadableLazy } from "./shell/reloadable-lazy";
 import Dialog from "./ui/dialog";
 import { HintBadge, HoverTip } from "./ui/hover-tip";
+import { SectionOutline } from "./ui/section-outline";
+import { DashboardGridSkeleton } from "./ui/skeleton";
 
 const MARKET_RANKING_PAGE_SIZE = 20;
 const { Component: MarketAnnotationView } = createReloadableLazy("market", () => import("./market-annotation-view"));
@@ -1055,7 +1058,14 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
     return params;
   }, [query, categories, scopes, dimensions, operationModes, brands, subcategories, priceBands, marketStartDate, marketEndDate]);
   const currentRequestKey = buildOverviewParams(requestedView, 1).toString();
-  const data = dataRequestKey === currentRequestKey ? loadedData : null;
+  const marketPrincipalKey = currentUser?.email ? JSON.stringify([currentUser.email, currentUser.role]) : "";
+  const cachedSnapshot = useMemo(
+    () => (marketPrincipalKey ? readViewSnapshot<MarketOverview>(marketPrincipalKey, "market-overview", currentRequestKey) : null),
+    [marketPrincipalKey, currentRequestKey],
+  );
+  const liveData = dataRequestKey === currentRequestKey ? loadedData : null;
+  const data = liveData ?? cachedSnapshot?.value ?? null;
+  const showingCachedSnapshot = !liveData && Boolean(cachedSnapshot);
   const load = useCallback(async (signal?: AbortSignal, maximumCacheAgeMs = 0) => {
     const requestId = ++loadRequestId.current;
     loadMoreController.current?.abort();
@@ -1063,10 +1073,12 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
     setLoading(true); setError("");
     try {
       const params = buildOverviewParams(requestedView, 1);
-      const payload = await requestMarketOverview(params.toString(), signal, maximumCacheAgeMs);
+      const serialized = params.toString();
+      const payload = await requestMarketOverview(serialized, signal, maximumCacheAgeMs);
       if (signal?.aborted || requestId !== loadRequestId.current) return;
+      if (marketPrincipalKey) writeViewSnapshot(marketPrincipalKey, "market-overview", serialized, payload, 180_000);
       setData(payload);
-      setDataRequestKey(params.toString());
+      setDataRequestKey(serialized);
       setLoadedAt(new Date().toLocaleString("zh-CN", { hour12: false }));
     } catch (reason) {
       if (signal?.aborted || requestId !== loadRequestId.current) return;
@@ -1074,7 +1086,7 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
     } finally {
       if (!signal?.aborted && requestId === loadRequestId.current) setLoading(false);
     }
-  }, [buildOverviewParams, requestedView]);
+  }, [buildOverviewParams, marketPrincipalKey, requestedView]);
   useEffect(() => {
     if (activeSection === "settings" || activeSection === "compare") {
       loadMoreController.current?.abort();
@@ -1227,24 +1239,44 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
         <SearchMultiFilter label="价格带" values={priceBands} options={filterOptions.priceBands} onChange={setPriceBands} />
         <button type="button" className="secondary-button" disabled={loading} onClick={() => setReloadKey((key) => key + 1)}>重新加载</button>
       </div>
-      {data && <footer><span className="status status-success">当前 TOP 榜单覆盖口径</span><strong>截止 {data.dataRange.endDate ?? "暂无日期"} · 覆盖 {monthText(data.dataRange.startDate, data.dataRange.endDate)}</strong><small>有效 {reportDimensionLabel} {count(data.summary.activeSkuCount)} · 待确认 AI 数据 {count(data.summary.pendingAiCount)} · 图片缓存 {count(data.imageCache.cached)}/{count(data.imageCache.total)}{data.imageCache.pending ? ` · 待处理 ${count(data.imageCache.pending)}` : ""}{loadedAt ? ` · 读取于 ${loadedAt}` : ""}</small></footer>}
+      {data && <footer><span className="status status-success">当前 TOP 榜单覆盖口径</span>{showingCachedSnapshot && loading && <span className="swr-refresh-pill" role="status"><i className="swr-refresh-dot" aria-hidden="true" />上次结果（{formatSnapshotAge(cachedSnapshot?.savedAt)}）· 后台同步中</span>}<strong>截止 {data.dataRange.endDate ?? "暂无日期"} · 覆盖 {monthText(data.dataRange.startDate, data.dataRange.endDate)}</strong><small>有效 {reportDimensionLabel} {count(data.summary.activeSkuCount)} · 待确认 AI 数据 {count(data.summary.pendingAiCount)} · 图片缓存 {count(data.imageCache.cached)}/{count(data.imageCache.total)}{data.imageCache.pending ? ` · 待处理 ${count(data.imageCache.pending)}` : ""}{loadedAt ? ` · 读取于 ${loadedAt}` : ""}</small></footer>}
     </section>}
-    {activeSection !== "settings" && activeSection !== "compare" && loading && !data && <section className="panel data-state" role="status"><span className="state-spinner" /><strong>正在读取市场数据</strong><p>可以继续调整筛选或切换子页面。</p></section>}
+    {activeSection !== "settings" && activeSection !== "compare" && loading && !data && <DashboardGridSkeleton title={activeSection === "overview" ? "正在生成行业汇报" : "正在读取市场数据"} note={activeSection === "overview" ? "正在汇总执行摘要、月度趋势、价格带结构、品牌竞争与机会矩阵…" : "可以继续调整上方筛选或切换子页面…"} kpiCount={4} tableRows={5} showChart />}
     {filterError && activeSection !== "settings" && activeSection !== "compare" && <div className="market-feedback error" role="alert">{filterError}；仍可调整日期或搜索商品。</div>}
     {error && activeSection !== "settings" && activeSection !== "compare" && <div className="market-feedback error" role="alert">{error}。请调整上方筛选或重新加载。{data ? "当前保留上次成功读取的数据。" : ""}</div>}
-    {activeSection === "ranking" && data && <RankingTable data={data} compareKeys={compareKeys} loadingMore={loadingMore || loading} onLoadMore={() => void loadMore()} onPrevious={() => void loadMore(-1)} onToggleCompare={toggleCompare} onTrend={setTrendItem} onOpenCompare={() => selectMarketSection("compare")} />}
-    {activeSection === "overview" && data && data.view !== "full" ? loading && !error && <section className="panel data-state" role="status" aria-live="polite"><span className="state-spinner" /><strong>正在生成行业汇报</strong><p>商品榜单已可用，趋势、结构、竞争和机会矩阵正在按需汇总…</p></section> : activeSection === "overview" && data && <>
-      <IndustryExecutiveSummary data={data} />
-      <MarketKpis data={data} />
-      <TrendSection data={data} />
-      <PriceBandSection data={data} />
-      <BrandSection data={data} />
-      <SubcategorySection data={data} />
-      <OperationModeSection data={data} />
-      <TrafficQuadrantSection data={data} />
-      <ProductSignalSection data={data} />
-      <OpportunityMatrixSection data={data} />
-      <IndustryDataGapSection data={data} />
+    {activeSection === "ranking" && data && <div className="ui-reveal-section"><RankingTable data={data} compareKeys={compareKeys} loadingMore={loadingMore || loading} onLoadMore={() => void loadMore()} onPrevious={() => void loadMore(-1)} onToggleCompare={toggleCompare} onTrend={setTrendItem} onOpenCompare={() => selectMarketSection("compare")} /></div>}
+    {activeSection === "overview" && data && data.view !== "full" ? loading && !error && <DashboardGridSkeleton title="正在生成行业汇报" note="商品榜单已可用，趋势、结构、竞争和机会矩阵正在按需汇总…" kpiCount={4} tableRows={4} showChart /> : activeSection === "overview" && data && <>
+      <SectionOutline
+        ariaLabel="行业汇报板块大纲"
+        items={[
+          { id: "mkt-sec-summary", label: "执行摘要与核心指标", status: "ready" },
+          { id: "mkt-sec-trend", label: "月度趋势与价格带", status: "ready" },
+          { id: "mkt-sec-brand", label: "品牌格局与细分类目", status: "ready" },
+          { id: "mkt-sec-quadrant", label: "经营模式与流量四象限", status: "ready" },
+          { id: "mkt-sec-opportunity", label: "机会矩阵与数据缺口", status: "ready" },
+        ]}
+      />
+      <div id="mkt-sec-summary" className="ui-reveal-section">
+        <IndustryExecutiveSummary data={data} />
+        <MarketKpis data={data} />
+      </div>
+      <div id="mkt-sec-trend" className="ui-reveal-section">
+        <TrendSection data={data} />
+        <PriceBandSection data={data} />
+      </div>
+      <div id="mkt-sec-brand" className="ui-reveal-section">
+        <BrandSection data={data} />
+        <SubcategorySection data={data} />
+      </div>
+      <div id="mkt-sec-quadrant" className="ui-reveal-section">
+        <OperationModeSection data={data} />
+        <TrafficQuadrantSection data={data} />
+        <ProductSignalSection data={data} />
+      </div>
+      <div id="mkt-sec-opportunity" className="ui-reveal-section">
+        <OpportunityMatrixSection data={data} />
+        <IndustryDataGapSection data={data} />
+      </div>
     </>}
     {activeSection === "compare" && <CompareWorkspace selections={compareSelections} onClear={() => setCompareSelections([])} onRemoveCompare={removeCompare} onGoRanking={() => selectMarketSection("ranking")} query={query} categories={categories} scopes={scopes} rankingDimensions={dimensions} operationModes={operationModes} brands={brands} subcategories={subcategories} priceBands={priceBands} startDate={marketStartDate} endDate={marketEndDate} refreshKey={reloadKey} />}
     {activeSection === "settings" && settingsStatusLoading && !settingsData && <section className="panel data-state" role="status"><span className="state-spinner" /><strong>正在读取市场设置状态</strong><p>正在同步导入记录、图片缓存和业务日期…</p></section>}
