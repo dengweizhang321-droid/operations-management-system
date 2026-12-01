@@ -74,6 +74,15 @@ export function decodeBiFlowReply(value: unknown): { contractVersion: "bi-flow-v
   return value as ReturnType<typeof decodeBiFlowReply>;
 }
 
+export function decodeBiInventoryReply(value: unknown): { contractVersion: "bi-inventory-v1"; projection: "inventory"; revision: string; salesRevision: string; source: BiSource } {
+  safeTree(value); const data = record(value);
+  if (data.contractVersion !== "bi-inventory-v1" || data.projection !== "inventory" || typeof data.revision !== "string" || !/^[a-f0-9]{64}$/.test(data.revision) || typeof data.salesRevision !== "string") throw new Error("BI库存响应契约无效");
+  const source = record(data.source);
+  if (source.source !== "inventory" || !["ready", "unavailable"].includes(String(source.status)) || source.status === "ready" && !source.data || source.status === "unavailable" && source.data !== null) throw new Error("BI库存来源状态无效");
+  inventoryData(source as BiSource);
+  return value as ReturnType<typeof decodeBiInventoryReply>;
+}
+
 export function operationsData(source: BiSource): BiOperations | null {
   if (source.status !== "ready" || !source.data) return null;
   const data = source.data;

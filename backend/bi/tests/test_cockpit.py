@@ -7,7 +7,7 @@ from django.http import QueryDict
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from bi.cockpit import goals, parse_request, read_cockpit, read_flow
+from bi.cockpit import goals, parse_request, read_cockpit, read_flow, read_inventory
 from bi.cockpit_sales import periods, sales_projection
 from bi.errors import BiApiError
 from sales.auth import Principal
@@ -108,6 +108,21 @@ class CockpitSalesTests(TestCase):
         with patch("bi.cockpit.sales_projection", side_effect=AssertionError("ERP must not be rescanned")), patch("bi.cockpit.read_source", unavailable):
             flow, _ = read_flow(PRINCIPAL, self.options)
         self.assertEqual(flow["contractVersion"], "bi-flow-v1")
+
+    def test_deferred_inventory_does_not_block_core_and_loads_separately(self):
+        calls = []
+        def unavailable(principal, source, params, **kwargs):
+            calls.append((source, kwargs.get("budget_seconds"))); raise BiApiError("missing", status=503)
+        with patch("bi.cockpit.read_source", unavailable):
+            data, _ = read_cockpit(PRINCIPAL, {**self.options, "deferInventory": True})
+        self.assertNotIn("inventory", [source for source, _ in calls])
+        self.assertEqual(data["sources"]["inventory"]["reasonCode"], "deferred")
+        calls.clear()
+        with patch("bi.cockpit.sales_projection", side_effect=AssertionError("ERP must not be rescanned")), patch("bi.cockpit.read_source", unavailable):
+            inventory, _ = read_inventory(PRINCIPAL, self.options)
+        self.assertEqual(inventory["contractVersion"], "bi-inventory-v1")
+        self.assertEqual(inventory["source"]["status"], "unavailable")
+        self.assertEqual(calls, [("inventory", 25)])
 
     def test_personal_counts_bind_actor_to_cockpit_revision(self):
         other = Principal(email="another@example.test", display_name="Other", role="viewer", scope=None)

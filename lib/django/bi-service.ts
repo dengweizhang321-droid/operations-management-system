@@ -10,6 +10,7 @@ import { PublicApiError } from "@/lib/http/api-error";
 export const BI_OVERVIEW_PATH = "/api/bi/overview";
 export const BI_COCKPIT_PATH = "/api/bi/cockpit";
 export const BI_FLOW_PATH = "/api/bi/flow";
+export const BI_INVENTORY_PATH = "/api/bi/inventory";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
@@ -123,12 +124,13 @@ async function requestDjangoBiRead<T>(
   options: DjangoBiServiceOptions = {},
   cockpit = false,
   flow = false,
+  inventory = false,
 ): Promise<DjangoBiServiceResult<T>> {
   if (rawQuery.startsWith("?") || rawQuery.length > 2_048 || /[\r\n]/.test(rawQuery)) {
     throw unavailable();
   }
   const config = normalizedConfig(options.config ?? await loadConfig());
-  const path = flow ? BI_FLOW_PATH : cockpit ? BI_COCKPIT_PATH : BI_OVERVIEW_PATH;
+  const path = inventory ? BI_INVENTORY_PATH : flow ? BI_FLOW_PATH : cockpit ? BI_COCKPIT_PATH : BI_OVERVIEW_PATH;
   const headers = await createBiGatewayAuthHeaders({
     secret: config.internalSecret,
     principal,
@@ -166,8 +168,8 @@ async function requestDjangoBiRead<T>(
     const revision = response.headers.get("x-bi-data-revision") ?? "";
     if (!(cockpit ? /^[a-f0-9]{64}$/.test(revision) : /^\d+:\d+\|\d+:[a-f0-9]{12}$/.test(revision))
       || data.revision !== revision
-      || data.contractVersion !== (flow ? "bi-flow-v1" : cockpit ? "bi-cockpit-v1" : "bi-dashboard-read-model-v1")
-      || data.projection !== (flow ? "flow" : cockpit ? "cockpit" : "dashboard")) {
+      || data.contractVersion !== (inventory ? "bi-inventory-v1" : flow ? "bi-flow-v1" : cockpit ? "bi-cockpit-v1" : "bi-dashboard-read-model-v1")
+      || data.projection !== (inventory ? "inventory" : flow ? "flow" : cockpit ? "cockpit" : "dashboard")) {
       throw unavailable();
     }
     return { status: response.status, data: data as T, revision };
@@ -188,4 +190,8 @@ export function requestDjangoBiCockpit<T>(principal: AppPrincipal, rawQuery: str
 
 export function requestDjangoBiFlow<T>(principal: AppPrincipal, rawQuery: string, options: DjangoBiServiceOptions = {}) {
   return requestDjangoBiRead<T>(principal, rawQuery, options, true, true);
+}
+
+export function requestDjangoBiInventory<T>(principal: AppPrincipal, rawQuery: string, options: DjangoBiServiceOptions = {}) {
+  return requestDjangoBiRead<T>(principal, rawQuery, options, true, false, true);
 }

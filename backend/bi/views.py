@@ -11,7 +11,7 @@ from sales.auth import PrincipalEnvelopeError, verify_principal
 
 from .errors import BiApiError
 from .query import get_bi_overview, parse_overview_options
-from .cockpit import parse_request, read_cockpit, read_flow
+from .cockpit import parse_request, read_cockpit, read_flow, read_inventory
 
 
 logger = logging.getLogger(__name__)
@@ -24,10 +24,15 @@ def cockpit(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def flow(request: HttpRequest) -> JsonResponse:
-    return _cockpit_request(request, flow_only=True)
+    return _cockpit_request(request, reader=read_flow)
 
 
-def _cockpit_request(request, *, flow_only=False):
+@require_GET
+def inventory(request: HttpRequest) -> JsonResponse:
+    return _cockpit_request(request, reader=read_inventory)
+
+
+def _cockpit_request(request, *, reader=read_cockpit):
     started = time.perf_counter()
     try:
         if settings.DJANGO_PROCESS_ROLE not in {"bi_reader", "development"}:
@@ -35,7 +40,7 @@ def _cockpit_request(request, *, flow_only=False):
         principal = verify_principal(request)
         if principal.role not in {"viewer", "analyst", "operator", "admin"}:
             raise PrincipalEnvelopeError("当前角色无权访问", status=403, code="insufficient_role")
-        payload, revision = (read_flow if flow_only else read_cockpit)(principal, parse_request(request.GET))
+        payload, revision = reader(principal, parse_request(request.GET))
         dur_ms = (time.perf_counter() - started) * 1000.0
         return _json(payload, revision=revision, timing=f"django;dur={dur_ms:.1f}")
     except (PrincipalEnvelopeError, BiApiError) as error:

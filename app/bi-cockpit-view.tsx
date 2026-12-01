@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { requestJson } from "@/lib/http/api-client";
 import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
-import { decodeBiCockpit, decodeBiFlowReply, flowData, inventoryData, operationsData, type BiCockpit, type BiMetric, type BiSource, type BiFlowMetric } from "@/lib/bi/cockpit-contract";
+import { decodeBiCockpit, decodeBiFlowReply, decodeBiInventoryReply, flowData, inventoryData, operationsData, type BiCockpit, type BiMetric, type BiSource, type BiFlowMetric } from "@/lib/bi/cockpit-contract";
 import { salesRangeMap, type SalesRangeLabel, type CurrentUser } from "./module-view-shared";
 import styles from "./bi-cockpit-view.module.css";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
@@ -43,9 +43,10 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
   const [editing, setEditing] = useState(false), [group, setGroup] = useState("");
   const [flowResult, setFlowResult] = useState<{ key: string; source: BiSource; window: { startDate: string; endDate: string } } | null>(null), [flowLoading, setFlowLoading] = useState(false), [flowError, setFlowError] = useState("");
   const [flowRetryNonce, setFlowRetryNonce] = useState(0);
-  const generation = useRef(0), flowGeneration = useRef(0), apiRange = salesRangeMap[range];
+  const [inventoryResult, setInventoryResult] = useState<{ key: string; source: BiSource; salesRevision: string } | null>(null), [inventoryLoading, setInventoryLoading] = useState(false), [inventoryError, setInventoryError] = useState("");
+  const generation = useRef(0), flowGeneration = useRef(0), inventoryGeneration = useRef(0), apiRange = salesRangeMap[range];
   const query = useMemo(() => {
-    const params = new URLSearchParams({ range: apiRange, mine: mine ? "1" : "0", deferFlow: "1" });
+    const params = new URLSearchParams({ range: apiRange, mine: mine ? "1" : "0", deferFlow: "1", deferInventory: "1" });
     if (apiRange === "custom") { params.set("startDate", customStartDate); params.set("endDate", customEndDate); }
     if (platform) params.set("platform", platform); if (shop) params.set("shop", shop);
     return params.toString();
@@ -98,6 +99,31 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       .finally(() => { if (attempt === flowGeneration.current) setFlowLoading(false); });
     return () => controller.abort();
   }, [authReady, flowQuery, flowKey, principalKey, refresh, flowRetryNonce]);
+  // 库存卡片独立读取：库存冷缓存较慢时不再拖住整页首屏。库存只按销售版本复核，与平台/店铺/个人筛选无关。
+  const inventoryQuery = useMemo(() => {
+    const params = new URLSearchParams(query);
+    for (const key of ["mine", "platform", "shop", "deferFlow", "deferInventory"]) params.delete(key);
+    return params.toString();
+  }, [query]);
+  const inventoryKey = `${identity}:${inventoryQuery}`;
+  const cachedInventoryEntry = useMemo(
+    () => (principalKey ? readViewSnapshot<{ source: BiSource; salesRevision: string }>(principalKey, "bi-inventory", inventoryQuery) : null),
+    [principalKey, inventoryQuery],
+  );
+  useEffect(() => {
+    if (!authReady) return;
+    const attempt = ++inventoryGeneration.current, controller = new AbortController();
+    setInventoryLoading(true); setInventoryError("");
+    void requestJson<unknown>(`/api/bi/inventory?${inventoryQuery}`, { signal: controller.signal }).then(raw => {
+      const reply = decodeBiInventoryReply(raw);
+      if (controller.signal.aborted || attempt !== inventoryGeneration.current) return;
+      const entry = { source: reply.source, salesRevision: reply.salesRevision };
+      if (principalKey && reply.source.status === "ready") writeViewSnapshot(principalKey, "bi-inventory", inventoryQuery, entry, 300_000);
+      setInventoryResult({ key: inventoryKey, ...entry });
+    }).catch(reason => { if (!controller.signal.aborted && attempt === inventoryGeneration.current) setInventoryError(reason instanceof Error ? reason.message : "库存读取失败"); })
+      .finally(() => { if (attempt === inventoryGeneration.current) setInventoryLoading(false); });
+    return () => controller.abort();
+  }, [authReady, inventoryQuery, inventoryKey, principalKey, refresh]);
   const controls = <div className={styles.controls}>{showingCached && loading && <span className="swr-refresh-pill" role="status"><i className="swr-refresh-dot" aria-hidden="true" />上次结果（{formatSnapshotAge(cachedEntry?.savedAt)}）· 后台同步中</span>}<label>平台<select value={platform} onChange={event => { setPlatform(event.target.value); setShop(""); setFlowPlatform(""); setFlowShop(""); }}><option value="">全部平台</option>{[...new Set(options.map(row => row.platform))].map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={shop} onChange={event => { setShop(event.target.value); setFlowPlatform(""); setFlowShop(""); }} disabled={!platform}><option value="">全部店铺</option>{options.filter(row => row.platform === platform).map(row => <option key={row.shop}>{row.shop}</option>)}</select></label><button onClick={() => setRefresh(n => n + 1)} disabled={loading}>{loading ? "读取中…" : "刷新"}</button></div>;
   const activeFlowRecord = flowResult?.key === flowKey ? flowResult : cachedFlowEntry?.value ?? null;
   if (!data) {
@@ -112,7 +138,13 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       ? activeFlowRecord.source
       : { source: "flow", status: "unavailable", revision: null, reasonCode: flowLoading ? "deferred" : undefined, data: null };
   const effectiveFlowError = flowWindowMismatch ? "经营日期已变化，请刷新驾驶舱" : flowError;
-  const ops = operationsData(data.sources.operations), inventory = inventoryData(data.sources.inventory), flow = flowData(localFlowSource);
+  const activeInventoryRecord = inventoryResult?.key === inventoryKey ? inventoryResult : cachedInventoryEntry?.value ?? null;
+  const localInventorySource: BiSource = activeInventoryRecord
+    ? activeInventoryRecord.salesRevision === data.sourceRevisions.salesErp
+      ? activeInventoryRecord.source
+      : { source: "inventory", status: "unavailable", revision: null, reasonCode: inventoryLoading ? "deferred" : "sales_revision_changed", data: null }
+    : { source: "inventory", status: "unavailable", revision: null, reasonCode: inventoryLoading ? "deferred" : inventoryError ? "source_unavailable" : undefined, data: null };
+  const ops = operationsData(data.sources.operations), inventory = inventoryData(localInventorySource), flow = flowData(localFlowSource);
   const declines = erp.shops.filter(row => row.yoy !== null && row.yoy < 0), unknownShops = erp.shops.filter(row => row.yoy === null).length;
   const activeGroup = ops?.groups.find(row => row.key === group);
   const flowRows = dimension === "shop" ? flow?.shops.map(row => ({ name: row.shopName, platform: row.platform, metrics: row.metrics })) : flow?.platforms.map(row => ({ name: row.platform, platform: row.platform, metrics: row.metrics }));
@@ -135,7 +167,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
     { id: "bi-sec-ops", label: "待处理", status: ops ? "ready" : "error" },
     { id: "bi-sec-sales", label: "本期经营与趋势", status: "ready" },
     { id: "bi-sec-shops", label: "店铺与类目", status: "ready" },
-    { id: "bi-sec-inventory", label: "库存与广东仓", status: inventory ? "ready" : "error" },
+    { id: "bi-sec-inventory", label: "库存与广东仓", status: inventory ? "ready" : inventoryLoading ? "loading" : "error" },
     { id: "bi-sec-flow", label: "网店流量与转化", status: flowSectionStatus },
   ];
   return <div className={styles.root} aria-busy={loading}>
@@ -159,10 +191,10 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       <Card id="bi-sec-shops" title="店铺净销售同比下滑" hint="严重 ≤−20% · 预警 ≤−10%" actions={action("sales", "查看店铺经营")}><div className={styles.table}><table><thead><tr><th>店铺</th><th>本期净销售</th><th>同比</th></tr></thead><tbody>{declines.slice(0, 20).map(row => <tr key={row.key}><td>{row.name}<small>{row.platform}</small></td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!declines.length && <Missing text={unknownShops ? "当前可比较店铺暂无下滑；仍有店铺待核对" : "当前可比较店铺暂无同比下滑"} />}<small className={styles.muted}>下滑 {declines.length} 家 · 不可比 {unknownShops} 家{declines.length > 20 ? "；这里显示下滑最明显的20家" : ""}</small></Card>
       <Card title="类目经营表现" hint="吉客云货品分类 · 净销售额单位：元" wide><div className={styles.table}><table><thead><tr><th>类目</th><th>本期净销售</th><th>环比</th><th>同比</th></tr></thead><tbody>{erp.categories.map(row => <tr key={row.name}><td>{row.name}</td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.mom} /></td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!erp.categories.length && <Missing text="当前范围暂无已导入类目销售记录" />}<small className={styles.muted}>优先吉客云货品主数据类目，未匹配时保留销售源类目；“未分类”单独展示。</small></Card>
       <Card id="bi-sec-inventory" title="库存健康" hint={`公司库存最新快照 ${inventory?.snapshotDate ?? "暂无"}`} actions={action("inventory", "查看库存预警")}>
-        {!inventory || !inventory.hasInventory ? <Missing source={data.sources.inventory} text={inventory ? "尚无库存快照" : undefined} /> : <><div className={styles.stockStats}><article><span>已知成本库存货值</span><strong>{compactMoney(typeof inventory.metrics.knownStockValueCents === "number" ? inventory.metrics.knownStockValueCents : null)}<small>元</small></strong></article><article><span>已识别&gt;90天 / 无销量货值占比</span><strong>{percent(inventory.riskShareKnown)}</strong></article></div><div className={styles.stockBuckets}>{inventory.buckets.map(row => <p key={row.label}><span>{row.label}</span><strong>{money(row.knownStockValueCents)} 元</strong><small>{row.positions} 个货仓位</small></p>)}</div>{inventory.stale && <p className={styles.notice}>库存快照超过3天，请先核对同步状态。</p>}<small className={styles.muted}>成本覆盖 {percent(typeof inventory.metrics.costCoverageRate === "number" ? inventory.metrics.costCoverageRate : null)} · 销量匹配 {percent(typeof inventory.metrics.salesDemandMatchRate === "number" ? inventory.metrics.salesDemandMatchRate : null)}；原30日正向出库口径。</small></>}
+        {!inventory || !inventory.hasInventory ? <Missing source={localInventorySource} text={inventory ? "尚无库存快照" : undefined} /> : <><div className={styles.stockStats}><article><span>已知成本库存货值</span><strong>{compactMoney(typeof inventory.metrics.knownStockValueCents === "number" ? inventory.metrics.knownStockValueCents : null)}<small>元</small></strong></article><article><span>已识别&gt;90天 / 无销量货值占比</span><strong>{percent(inventory.riskShareKnown)}</strong></article></div><div className={styles.stockBuckets}>{inventory.buckets.map(row => <p key={row.label}><span>{row.label}</span><strong>{money(row.knownStockValueCents)} 元</strong><small>{row.positions} 个货仓位</small></p>)}</div>{inventory.stale && <p className={styles.notice}>库存快照超过3天，请先核对同步状态。</p>}<small className={styles.muted}>成本覆盖 {percent(typeof inventory.metrics.costCoverageRate === "number" ? inventory.metrics.costCoverageRate : null)} · 销量匹配 {percent(typeof inventory.metrics.salesDemandMatchRate === "number" ? inventory.metrics.salesDemandMatchRate : null)}；原30日正向出库口径。</small></>}
       </Card>
       <Card title="广东仓异常" hint="复用生产周期、安全天数及人工设置" full actions={action("inventory", "进入广东仓监控", "guangdong")}>
-        {!inventory ? <Missing source={data.sources.inventory} /> : <><div className={styles.gdMetrics}>{[["断货", "no_stock"], ["紧急", "urgent"], ["预警", "warning"], ["滞销", "stale"], ["待核对", "unknown"]].map(([label, key]) => <article key={key}><span>{label}</span><strong>{count(inventory.guangdong.counts[key] ?? 0)}</strong></article>)}</div><div className={styles.table}><table><thead><tr><th>货品</th><th>可用库存</th><th>覆盖天数</th><th>生产周期</th><th>异常</th></tr></thead><tbody>{inventory.guangdong.items.map(row => <tr key={row.productCode}><td>{row.productName}<small>{row.productCode}</small></td><td>{count(row.availableQuantity)}</td><td>{row.turnoverDays === null ? "—" : row.turnoverDays.toFixed(1)}</td><td>{count(row.leadDays)}</td><td>{row.riskLabel}</td></tr>)}</tbody></table></div>{inventory.guangdong.watchCount === 0 && <Missing text="尚未配置广东仓监控货品" />}<small className={styles.muted}>监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? "；这里显示风险优先的20项" : ""}</small></>}
+        {!inventory ? <Missing source={localInventorySource} /> : <><div className={styles.gdMetrics}>{[["断货", "no_stock"], ["紧急", "urgent"], ["预警", "warning"], ["滞销", "stale"], ["待核对", "unknown"]].map(([label, key]) => <article key={key}><span>{label}</span><strong>{count(inventory.guangdong.counts[key] ?? 0)}</strong></article>)}</div><div className={styles.table}><table><thead><tr><th>货品</th><th>可用库存</th><th>覆盖天数</th><th>生产周期</th><th>异常</th></tr></thead><tbody>{inventory.guangdong.items.map(row => <tr key={row.productCode}><td>{row.productName}<small>{row.productCode}</small></td><td>{count(row.availableQuantity)}</td><td>{row.turnoverDays === null ? "—" : row.turnoverDays.toFixed(1)}</td><td>{count(row.leadDays)}</td><td>{row.riskLabel}</td></tr>)}</tbody></table></div>{inventory.guangdong.watchCount === 0 && <Missing text="尚未配置广东仓监控货品" />}<small className={styles.muted}>监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? "；这里显示风险优先的20项" : ""}</small></>}
       </Card>
       <Card id="bi-sec-flow" title="网店流量与转化" hint="SPU商品日 · 平台成交口径 · 与经营选期一致" full actions={action("shop", "查看店铺明细", "outlets")}>
         <div className={styles.flowControls}><label>平台<select value={flowPlatform} onChange={event => { setFlowPlatform(event.target.value); setFlowShop(""); }}><option value="">全部适用平台</option>{["京东", "天猫"].filter(value => !platform || platform === value).map(value => <option key={value}>{value}</option>)}</select></label><label>店铺<select value={flowShop} onChange={event => { const pair = event.target.value; setFlowShop(pair); if (pair) setFlowPlatform((JSON.parse(pair) as [string, string])[0]); }} disabled={!flow || flow.status !== "ready"}><option value="">全部适用店铺</option>{flow?.options.map(row => <option key={`${row.platform}:${row.shopName}`} value={JSON.stringify([row.platform, row.shopName])}>{row.platform} · {row.shopName}</option>)}</select></label><div className={styles.segment}>{(["platform", "shop"] as const).map(value => <button key={value} aria-pressed={dimension === value} onClick={() => setDimension(value)}>按{value === "platform" ? "平台" : "店铺"}</button>)}</div></div>

@@ -29,14 +29,14 @@ MAX_BYTES = 2 * 1024 * 1024
 
 
 def parse_request(query):
-    extra = {"mine", "flowPlatform", "flowShop", "deferFlow"}
+    extra = {"mine", "flowPlatform", "flowShop", "deferFlow", "deferInventory"}
     if set(query) - (extra | {"range", "startDate", "endDate", "platform", "shop"}) or any(len(query.getlist(key)) != 1 for key in query):
         raise BiApiError("驾驶舱参数未知或重复")
     base = query.copy()
     for key in extra:
         base.pop(key, None)
     options = parse_options(base)
-    if query.get("mine", "0") not in {"0", "1"} or query.get("deferFlow", "0") not in {"0", "1"} or query.get("flowPlatform", "") not in {"", "京东", "天猫"}:
+    if query.get("mine", "0") not in {"0", "1"} or query.get("deferFlow", "0") not in {"0", "1"} or query.get("deferInventory", "0") not in {"0", "1"} or query.get("flowPlatform", "") not in {"", "京东", "天猫"}:
         raise BiApiError("驾驶舱局部筛选无效")
     shop = query.get("flowShop", "")
     if not isinstance(shop, str) or len(shop) > 500:
@@ -48,7 +48,7 @@ def parse_request(query):
                 raise ValueError()
         except (ValueError, TypeError) as error:
             raise BiApiError("流量店铺复合键无效") from error
-    return {**options, "mine": query.get("mine", "0"), "flowPlatform": query.get("flowPlatform", ""), "flowShop": shop, "deferFlow": query.get("deferFlow", "0") == "1"}
+    return {**options, "mine": query.get("mine", "0"), "flowPlatform": query.get("flowPlatform", ""), "flowShop": shop, "deferFlow": query.get("deferFlow", "0") == "1", "deferInventory": query.get("deferInventory", "0") == "1"}
 
 
 def _budget(deadline):
@@ -68,11 +68,11 @@ def _fence(deadline):
     return execute
 
 
-def _source(principal, source, params, deadline, *, previous_window=None):
+def _source(principal, source, params, deadline, *, previous_window=None, budget_seconds=8):
     try:
         if source == "flow" and previous_window is not None:
             return read_source(principal, source, params, deadline=deadline, previous_window=previous_window)
-        return read_source(principal, source, params, deadline=deadline)
+        return read_source(principal, source, params, deadline=deadline, budget_seconds=budget_seconds)
     except BiApiError as error:
         if error.status in {401, 403}:
             raise
@@ -148,6 +148,10 @@ def read_cockpit(principal, options):
     }
     if options.get("deferFlow"):
         requests.pop("flow")
+    # A cold inventory projection can take longer than the whole ERP view; let the
+    # page render sales first and load the inventory card through read_inventory.
+    if options.get("deferInventory"):
+        requests.pop("inventory")
 
     before = revision_token()
 
@@ -222,6 +226,8 @@ def read_cockpit(principal, options):
     _budget(deadline)
     if options.get("deferFlow"):
         sources["flow"] = {"source": "flow", "status": "unavailable", "revision": None, "reasonCode": "deferred", "data": None}
+    if options.get("deferInventory"):
+        sources["inventory"] = {"source": "inventory", "status": "unavailable", "revision": None, "reasonCode": "deferred", "data": None}
     if revision_token() != before:
         raise BiApiError("组合读取期间销售来源变化", code="revision_changed", status=409)
     if sources["inventory"]["status"] == "ready" and sources["inventory"]["data"].get("salesRevision") != before:
@@ -270,4 +276,24 @@ def read_flow(principal, options):
     _budget(deadline)
     if len(json.dumps(result, ensure_ascii=False).encode()) > MAX_BYTES:
         raise BiApiError("流量响应超过2MiB，未截断", code="capacity_exceeded", status=413)
+    return result, digest
+
+
+def read_inventory(principal, options):
+    """Deferred inventory card: same owning RPC and sales-revision check as the cockpit."""
+    if principal.scope is not None:
+        raise BiApiError("BI库存仅支持未受限数据范围", code="access_denied", status=403)
+    deadline = time.monotonic() + 65
+    before = revision_token()
+    # Only this deferred card waits past the 8-second in-cockpit source budget, so
+    # a cold inventory projection can finish once and fill the owning reader cache.
+    source = _source(principal, "inventory", {}, deadline, budget_seconds=25)
+    if source["status"] == "ready" and (source["data"].get("salesRevision") != before or revision_token() != before):
+        source = {"source": "inventory", "status": "unavailable", "revision": None, "reasonCode": "sales_revision_changed", "data": None}
+    actor = {"email": principal.email, "role": principal.role, "scope": principal.scope}
+    digest = hashlib.sha256(json.dumps({"actor": actor, "salesRevision": before, "revision": source["revision"]}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    result = {"contractVersion": "bi-inventory-v1", "projection": "inventory", "revision": digest, "salesRevision": before, "source": source}
+    _budget(deadline)
+    if len(json.dumps(result, ensure_ascii=False).encode()) > MAX_BYTES:
+        raise BiApiError("库存响应超过2MiB，未截断", code="capacity_exceeded", status=413)
     return result, digest

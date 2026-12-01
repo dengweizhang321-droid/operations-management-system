@@ -350,31 +350,43 @@ def _stockout_days_map(
     if not sales_start or not sales_end or not product_codes:
         return {}
     recent_7d_start = sales_end - timedelta(days=6)
-    completed_batches = InventoryImportBatch.objects.filter(
-        dataset="stock",
-        status="completed",
-        snapshot_date__gte=sales_start,
-        snapshot_date__lte=sales_end,
-    ).values("id")
+    # Resolve the (few dozen) completed batch ids first and scan the window once.
+    # A per-chunk `product_code IN (...)` joined to a batch subquery let a stale
+    # planner estimate pick a nested loop that rescanned the whole 30-day window
+    # once per batch (~10s per 1000 codes, past the reader's statement timeout).
+    completed_batches = list(
+        InventoryImportBatch.objects.filter(
+            dataset="stock",
+            status="completed",
+            snapshot_date__gte=sales_start,
+            snapshot_date__lte=sales_end,
+        ).values_list("id", flat=True)
+    )
+    if not completed_batches:
+        return {}
+    wanted = set(product_codes)
+    filters: dict[str, object] = {
+        "batch_id__in": completed_batches,
+        "snapshot_date__gte": sales_start,
+        "snapshot_date__lte": sales_end,
+        "available_quantity__lte": 0,
+    }
+    if len(wanted) <= 1000:
+        filters["product_code__in"] = sorted(wanted)
+    rows = InventoryStockLine.objects.filter(**filters).values_list(
+        "product_code", "warehouse", "snapshot_date"
+    )
     dates_30d: dict[tuple[str, str], set[date]] = defaultdict(set)
     dates_7d: dict[tuple[str, str], set[date]] = defaultdict(set)
-    for offset in range(0, len(product_codes), 1000):
-        chunk = product_codes[offset : offset + 1000]
-        rows = (
-            InventoryStockLine.objects.filter(
-                batch_id__in=completed_batches,
-                snapshot_date__gte=sales_start,
-                snapshot_date__lte=sales_end,
-                product_code__in=chunk,
-                available_quantity__lte=0,
-            )
-            .values_list("product_code", "warehouse", "snapshot_date")
-        )
-        for code, warehouse, snap_day in rows:
-            key = (code, warehouse)
-            dates_30d[key].add(snap_day)
-            if snap_day >= recent_7d_start:
-                dates_7d[key].add(snap_day)
+    canonical_days: dict[date, date] = {}
+    for code, warehouse, snap_day in rows.iterator(chunk_size=10000):
+        if code not in wanted:
+            continue
+        snap_day = canonical_days.setdefault(snap_day, snap_day)
+        key = (code, warehouse)
+        dates_30d[key].add(snap_day)
+        if snap_day >= recent_7d_start:
+            dates_7d[key].add(snap_day)
     result: dict[tuple[str, str], tuple[int, int]] = {}
     for key, days in dates_30d.items():
         recent = dates_7d.get(key, set())

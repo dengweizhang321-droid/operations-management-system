@@ -10,6 +10,7 @@ import { runScheduledCustomerServiceAnalysis } from "../lib/customer-service/aut
 import { enforceDynamicCachePolicy } from "./cache-policy";
 import { evaluateSameOriginWriteGate } from "./same-origin-write-gate";
 import { bootWarmupSkipFor, isBootWarmupRequest, type BootWarmupSkip } from "./boot-warmup";
+import { warmHomeCaches } from "./home-cache-warmup";
 
 interface Env {
   ASSETS: Fetcher;
@@ -179,11 +180,14 @@ const worker = {
       if (!allowsLocalScheduledRequest(request, env)) return new Response(null, { status: 404 });
       try {
         // 本地触发器不会重叠执行，因此限制标注时间片，让图片缓存也能按分钟持续推进。
+        const bootWarmup = isBootWarmupRequest(request.headers);
+        // 首页缓存预热与后台队列独立并行，自带节流与失败静默，不拖慢也不影响队列结果。
+        ctx.waitUntil(warmHomeCaches(request, (warmRequest) => handler.fetch(warmRequest, env, ctx), { bootWarmup }));
         const result = await runScheduledMarketMaintenance({
           marketImageBucket: env.SALES_IMPORT_FILES,
           signal: request.signal,
           // 标记仅在本地 scheduled 鉴权通过后读取，且只会让任务变少。
-          bootWarmup: isBootWarmupRequest(request.headers),
+          bootWarmup,
         });
         return Response.json({ ok: true, result }, { headers: { "cache-control": "no-store" } });
       } catch (error) {

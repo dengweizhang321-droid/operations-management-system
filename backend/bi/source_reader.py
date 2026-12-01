@@ -53,7 +53,7 @@ def _numbers(value, depth=0):
             _numbers(child, depth + 1)
 
 
-def _read_once(principal, source, params, *, deadline):
+def _read_once(principal, source, params, *, deadline, budget_seconds=8):
     domain, path, header, schema = SOURCES[source]
     base = os.getenv(f"TERUISI_DJANGO_{domain}_READER_BASE_URL", "").strip()
     secret = os.getenv("TERUISI_DJANGO_INTERNAL_SECRET", "")
@@ -63,7 +63,7 @@ def _read_once(principal, source, params, *, deadline):
             raise ValueError()
     except ValueError as error:
         raise BiApiError(f"{source}所属读取服务未配置", code="source_not_configured", status=503) from error
-    end = min(time.monotonic() + 8, deadline)
+    end = min(time.monotonic() + budget_seconds, deadline)
     query = urllib.parse.urlencode(params)
     actor = json.dumps({"email": principal.email, "displayName": principal.display_name, "role": principal.role, "scope": principal.scope}, ensure_ascii=False, separators=(",", ":")).encode()
     envelope = base64.urlsafe_b64encode(actor).rstrip(b"=").decode()
@@ -149,7 +149,7 @@ def _comparison(current, baseline):
     return result
 
 
-def read(principal, source, params, *, deadline, previous_window=None):
+def read(principal, source, params, *, deadline, previous_window=None, budget_seconds=8):
     if source == "flow" and previous_window is not None:
         # 本期与环比上期作为两个独立有界 RPC 并行发出；若返回期次与预计算不一致则安全回退补读。
         prev_params = {
@@ -187,7 +187,7 @@ def read(principal, source, params, *, deadline, previous_window=None):
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
     else:
-        current = _read_once(principal, source, params, deadline=deadline)
+        current = _read_once(principal, source, params, deadline=deadline, budget_seconds=budget_seconds)
         if source != "flow" or current["data"].get("status") != "ready":
             return current
         # Read current and comparison as separate fixed owning RPCs, each retaining
