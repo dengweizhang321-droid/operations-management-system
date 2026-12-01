@@ -63,7 +63,13 @@ def child_codes(definitions: dict[str, dict[str, Any]]) -> list[str]:
 
 
 def allocate(lines: Iterable[dict[str, Any]], definitions: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return consumed pieces: {line, parent, quantity (pieces), sets (only on the set's first piece), amounts}."""
+    """Return consumed pieces: {line, parent, quantity (pieces), sets (only on the set's first piece), amounts}.
+
+    Uses ``online_order_no`` first (falling back to ``order_no``) so split-shipment
+    bundles join within the same platform order. Positive sales are matched first;
+    partial child returns on the same platform order then refund back into the
+    parent bundle's subdivision (``sets=0``) instead of distorting standalone accessories.
+    """
     ordered = sorted(definitions, key=lambda code: (-len(definitions[code]["ratios"]), code.encode("utf-8")))
     priority = {code: index for index, code in enumerate(ordered)}
     parents_by_child: dict[str, set[str]] = defaultdict(set)
@@ -74,12 +80,21 @@ def allocate(lines: Iterable[dict[str, Any]], definitions: dict[str, dict[str, A
     for line in lines:
         if not line["quantity"]:
             continue
-        identity = line["order_no"] or line["online_order_no"] or line["source_line_key"]
+        order_identity = (line.get("online_order_no") or "").strip() or (line.get("order_no") or "").strip()
+        has_order_identity = bool(order_identity)
+        identity = order_identity or line["source_line_key"]
         sign = -1 if line["quantity"] < 0 else 1
-        groups[(line["platform"], line["shop_name"], line["channel"], identity, sign)].append(line)
+        groups[(line["platform"], line["shop_name"], line["channel"], identity, has_order_identity, sign)].append(line)
 
     pieces: list[dict[str, Any]] = []
-    for (*_, sign), members in groups.items():
+    # Track positive bundle allocations per (platform, shop, channel, order_identity, child_code)
+    # as [[parent, remaining_returnable_qty], ...] so partial child returns can be attributed back.
+    positive_consumed: dict[tuple[str, str, str, str, str], list[list[Any]]] = defaultdict(list)
+
+    # Process positive groups before negative groups so return groups can see
+    # which bundle parent originally consumed each child piece on the same order.
+    sorted_group_items = sorted(groups.items(), key=lambda item: (0 if item[0][5] > 0 else 1, item[0][:4]))
+    for (platform, shop_name, channel, identity, has_order_identity, sign), members in sorted_group_items:
         members.sort(key=lambda line: line["source_line_key"])
         remaining = {line["source_line_key"]: abs(int(line["quantity"])) for line in members}
         taken = {line["source_line_key"]: {field: 0 for field in AMOUNT_FIELDS} for line in members}
@@ -111,6 +126,7 @@ def allocate(lines: Iterable[dict[str, Any]], definitions: dict[str, dict[str, A
             first = True
             for code, ratio in ratios.items():
                 needed = int(sets * ratio)
+                consumed_for_code = 0
                 for line in by_code[code]:
                     count = min(needed, remaining[line["source_line_key"]])
                     if count:
@@ -118,6 +134,50 @@ def allocate(lines: Iterable[dict[str, Any]], definitions: dict[str, dict[str, A
                                        "sets": sign * sets if first else 0, "amounts": take(line, count)})
                         first = False
                         needed -= count
+                        consumed_for_code += count
                     if not needed:
                         break
+                if has_order_identity and consumed_for_code:
+                    order_child_key = (platform, shop_name, channel, identity, code)
+                    if sign > 0:
+                        positive_consumed[order_child_key].append([parent, consumed_for_code])
+                    else:
+                        to_deduct = consumed_for_code
+                        for entry in positive_consumed.get(order_child_key, ()):
+                            if entry[0] == parent and entry[1] > 0:
+                                used = min(to_deduct, entry[1])
+                                entry[1] -= used
+                                to_deduct -= used
+                                if not to_deduct:
+                                    break
+
+        # Partial child return attribution: leftover negative pieces on the same
+        # platform order return amounts/costs back to the bundle parent that
+        # originally consumed that child, without reducing whole-set count.
+        if sign < 0 and has_order_identity:
+            for line in members:
+                line_key = line["source_line_key"]
+                leftover = remaining[line_key]
+                if leftover <= 0:
+                    continue
+                order_child_key = (platform, shop_name, channel, identity, line["product_code"])
+                allocations = positive_consumed.get(order_child_key)
+                if not allocations:
+                    continue
+                for entry in allocations:
+                    if leftover <= 0:
+                        break
+                    available_qty = entry[1]
+                    if available_qty <= 0:
+                        continue
+                    count = min(leftover, available_qty)
+                    entry[1] -= count
+                    leftover -= count
+                    pieces.append({
+                        "line": line,
+                        "parent": entry[0],
+                        "quantity": count,
+                        "sets": 0,
+                        "amounts": take(line, count),
+                    })
     return pieces

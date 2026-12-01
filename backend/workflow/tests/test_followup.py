@@ -409,6 +409,20 @@ class NewProductWeeklyFollowupTests(TestCase):
         )
         self.assertEqual(configured.status_code, 200, configured.content)
         self.assertTrue(configured.json()["config"]["enabled"])
+        with patch("workflow.followup.settings.DJANGO_ENVIRONMENT", "production"):
+            prod_updated = self.request_json(
+                "PATCH", "/api/workflow/new-product-weekly-report-config",
+                {
+                    "enabled": True,
+                    "targetGroupName": "新品运营正式周报群",
+                    "robotName": "志高助手",
+                    "expectedVersion": 2,
+                },
+                "followup-config-prod-group",
+            )
+            self.assertEqual(prod_updated.status_code, 200, prod_updated.content)
+            self.assertEqual(prod_updated.json()["config"]["targetGroupName"], "新品运营正式周报群")
+            self.assertTrue(prod_updated.json()["config"]["allowCustomGroup"])
 
     def test_delivery_claim_is_idempotent_and_bot_resolution_requires_one_exact_match(self) -> None:
         self.create_line()

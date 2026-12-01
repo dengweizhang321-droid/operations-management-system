@@ -397,6 +397,11 @@ function Write-SupervisorAlert(
     $now.ToString("yyyyMMdd'T'HHmmss'Z'")
   ), ([Guid]::NewGuid().ToString("N").Substring(0, 12))
   $path = Join-Path $SupervisorAlertDirectory "$eventId.json"
+  $targetAlertGroup = if ($env:TERUISI_SUPERVISOR_ALERT_GROUP -and $env:TERUISI_SUPERVISOR_ALERT_GROUP.Trim()) {
+    $env:TERUISI_SUPERVISOR_ALERT_GROUP.Trim()
+  } else {
+    "测试群聊"
+  }
   Write-AtomicJson $path ([pscustomobject][ordered]@{
     version = "teruisi-django-health-alert-v1"
     eventId = $eventId
@@ -405,7 +410,9 @@ function Write-SupervisorAlert(
     code = $Code
     statusFingerprint = $StatusFingerprint
     notificationStatus = "pending_local_outbox"
-    notificationConstraint = "志高助手_to_测试群聊_only"
+    notificationTargetRobot = "志高助手"
+    notificationTargetGroup = $targetAlertGroup
+    notificationConstraint = "志高助手_to_${targetAlertGroup}_only"
     containsBusinessData = $false
     containsCredentials = $false
   })

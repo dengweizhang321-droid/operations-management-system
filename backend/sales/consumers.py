@@ -589,9 +589,29 @@ def _inventory_demand(principal: Principal, request: dict[str, object]) -> dict[
         facts = facts.filter(
             business_date__gte=request["startDate"], business_date__lt=request["endDate"]
         )
+        recent_7d_start = (date.fromisoformat(str(request["endDate"])) - timedelta(days=7)).isoformat()
+    elif data_cutoff is not None:
+        recent_7d_start = (date.fromisoformat(data_cutoff) - timedelta(days=6)).isoformat()
+    else:
+        recent_7d_start = None
     product_codes = request["productCodes"]
     if product_codes:
         facts = facts.filter(product_code__in=product_codes)
+    sales_7d_expr = (
+        Coalesce(
+            Sum(
+                Case(
+                    When(business_date__gte=recent_7d_start, quantity__gt=0, then=F("quantity")),
+                    default=Value(0),
+                    output_field=BigIntegerField(),
+                )
+            ),
+            Value(0),
+            output_field=BigIntegerField(),
+        )
+        if recent_7d_start is not None
+        else Value(0, output_field=BigIntegerField())
+    )
     grouped = (
         facts.annotate(warehouse_key=_warehouse_key_expression())
         .values("product_code", "warehouse_key")
@@ -608,6 +628,7 @@ def _inventory_demand(principal: Principal, request: dict[str, object]) -> dict[
                 Value(0),
                 output_field=BigIntegerField(),
             ),
+            sales_7d_quantity=sales_7d_expr,
             absolute_quantity=Coalesce(
                 Sum(Abs(F("quantity"))), Value(0), output_field=BigIntegerField()
             ),
@@ -631,6 +652,7 @@ def _inventory_demand(principal: Principal, request: dict[str, object]) -> dict[
                 "warehouseKey": str(row["warehouse_key"])[:200],
                 "productName": str(row["product_name"] or row["product_code"])[:300],
                 "salesQuantity": int(row["sales_quantity"] or 0),
+                "sales7dQuantity": int(row["sales_7d_quantity"] or 0),
                 "absoluteQuantity": int(row["absolute_quantity"] or 0),
                 "absoluteCostCents": int(row["absolute_cost_cents"] or 0),
             }

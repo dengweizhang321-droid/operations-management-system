@@ -13,6 +13,8 @@ type ReportConfig = {
   deliveryMode: "png_drive_preview_by_bot";
   targetGroupName: string;
   robotName: string;
+  allowCustomGroup?: boolean;
+  allowedGroups?: string[] | null;
   sendWeekday: number;
   sendLocalTime: string;
   version: number;
@@ -118,7 +120,23 @@ export default function DingTalkRobotSettings({ canWrite }: { canWrite: boolean 
         <label><span>接入模式</span><input readOnly value="Stream 模式（DWS 授权连接）" /></label>
         <label><span>凭据保管</span><input readOnly value={draft.credentialsManagedExternally ? "本机 DWS 安全凭据库" : "未配置"} /></label>
         <label><span>机器人名称</span><input readOnly value={draft.robotName} /><small>安全边界固定为唯一企业机器人“志高助手”。</small></label>
-        <label><span>目标群名称</span><input readOnly value={draft.targetGroupName} /><small>安全边界固定为唯一群聊“测试群聊”。</small></label>
+        <label>
+          <span>目标群名称</span>
+          <input
+            disabled={!canWrite || draft.allowCustomGroup === false}
+            value={draft.targetGroupName}
+            maxLength={200}
+            placeholder="请输入精确的钉钉目标群名称"
+            onChange={(event) => setDraft({ ...draft, targetGroupName: event.target.value })}
+          />
+          <small>
+            {draft.allowCustomGroup === false
+              ? `当前非生产环境锁定为测试群（${(draft.allowedGroups ?? ["测试群聊"]).join("、")}），防止开发调试误发正式群。`
+              : draft.allowedGroups?.length
+                ? `允许配置的白名单群聊：${draft.allowedGroups.join("、")}；发送前仍动态唯一核验群与机器人入群关系。`
+                : "生产环境支持管理员配置精确目标群名称；发送前将动态唯一核验目标群及机器人入群关系。"}
+          </small>
+        </label>
         <label className="dingtalk-settings-delivery"><span>图片投递方式</span><input readOnly value="PNG 上传钉盘 + 机器人在线预览链接" /><small>机器人发出的消息可直接打开钉钉在线预览。</small></label>
       </div>
       <div className="launch-followup-robot-notice"><strong>发送门禁</strong><span>每次发送前动态唯一核验机器人、目标群及机器人入群关系，并用投递账本阻止同一报告周重复发送。</span></div>

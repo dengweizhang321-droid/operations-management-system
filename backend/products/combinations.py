@@ -41,8 +41,9 @@ def infer_combinations(facts, relations):
             parents_by_child[child["child_code"]].add(parent)
     groups = defaultdict(list)
     for fact in facts:
-        # Blank order numbers cannot join independent lines.
-        identity = fact["order_no"] or fact["online_order_no"] or fact["source_line_key"]
+        # Prefer platform order identity so split-warehouse shipments still join;
+        # blank order numbers cannot join independent lines.
+        identity = (fact.get("online_order_no") or "").strip() or (fact.get("order_no") or "").strip() or fact["source_line_key"]
         sign = -1 if fact["quantity"] < 0 else 1
         groups[(fact["platform"], fact["shop_name"], fact["channel"], identity, sign)].append(fact)
     result = {"single": {}, "combo": {}}

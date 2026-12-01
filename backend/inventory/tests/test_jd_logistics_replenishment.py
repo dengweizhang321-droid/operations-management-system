@@ -19,8 +19,8 @@ ACTOR = "replenishment-fixture@example.invalid"
 BASE = "/api/inventory/jd-logistics"
 
 
-def warehouse(*, demand=30, cycle=30, available=0, purchase=0, transfer=0, window=30, on_hand=None, date_reasons=None):
-    live, snapshot = pair(on_hand=on_hand, available=available, sales30=demand)
+def warehouse(*, demand=30, cycle=30, available=0, purchase=0, transfer=0, window=30, on_hand=None, date_reasons=None, sales7=None):
+    live, snapshot = pair(on_hand=on_hand, available=available, sales30=demand, sales7=sales7)
     live.data.update(purchaseInTransitQuantity=purchase, transferInTransitQuantity=transfer)
     result = source._warehouse_metrics(live, snapshot, date_reasons or [], window, cycle)
     return {**result, "realtimeDate": live.business_date.isoformat(), "snapshotDate": snapshot.business_date.isoformat(), "qualifications": [], "stockoutThresholdDays": None, "monitorEnabled": False}
@@ -70,6 +70,36 @@ class ReplenishmentMathTests(SimpleTestCase):
         self.assertIn("mixed_replenishment_cycles", result["metricQualifications"]["suggestedReplenishmentQuantity"])
         self.assertIn("mixed_replenishment_cycles", result["qualifications"])
 
+    def test_stockout_exclusion_and_recency_weighting(self):
+        from inventory.query import _effective_daily_sales
+
+        # JD: 30d sales = 30 with 15 observed stockout days => 30 / 15 = 2/day => cycle 30 needs 60
+        live, snapshot = pair(on_hand=0, available=0, sales30=30, sales7=14)
+        live.data.update(purchaseInTransitQuantity=0, transferInTransitQuantity=0)
+        adjusted = source._warehouse_metrics(live, snapshot, [], 30, 30, stockout_days_30d=15, stockout_days_7d=0)
+        self.assertEqual(adjusted["stockoutDays30d"], 15)
+        self.assertEqual(adjusted["effectiveSalesDays30d"], 15)
+        self.assertEqual(adjusted["suggestedReplenishmentQuantity"], 60)
+
+        # Seasonal ramp-up: 30d = 30 (1/day), 7d = 21 (3/day) => 0.6*3 + 0.4*1 = 2.2/day => 66
+        live_ramp, snap_ramp = pair(on_hand=10, available=10, sales30=30, sales7=21)
+        live_ramp.data.update(purchaseInTransitQuantity=0, transferInTransitQuantity=0)
+        ramp = source._warehouse_metrics(live_ramp, snap_ramp, [], 30, 30)
+        self.assertEqual(ramp["suggestedReplenishmentQuantity"], 56)
+
+        # Stockout protection: currently out of stock (available=0), recent 7d dropped to 0 due to stockout
+        # Must NOT drop below 30d in-stock baseline (30/20 = 1.5/day => 45)
+        live_out, snap_out = pair(on_hand=0, available=0, sales30=30, sales7=0)
+        live_out.data.update(purchaseInTransitQuantity=0, transferInTransitQuantity=0)
+        protected = source._warehouse_metrics(live_out, snap_out, [], 30, 30, stockout_days_30d=10, stockout_days_7d=7)
+        self.assertEqual(protected["suggestedReplenishmentQuantity"], 45)
+
+        # Jackyun overview: 30d continuous stockout with 0 sales falls back to 90d historical velocity
+        daily, eff_days, method = _effective_daily_sales(
+            0, 0, available=0, window_days=30, stockout_days_30d=25, stockout_days_7d=7, fallback_daily_90d=2.5
+        )
+        self.assertEqual((daily, eff_days, method), (2.5, 5, "stockout_history_fallback"))
+
 
 class ReplenishmentCycleSettingsTests(TestCase):
     def setUp(self):
@@ -110,7 +140,7 @@ class ReplenishmentCycleSettingsTests(TestCase):
         today = now.astimezone(source.SHANGHAI).date()
         yesterday = today - timedelta(days=1)
         live = {"businessUnitCode": "CYCLE-BU", "goodsCode": "CYCLE-SKU", "goodsName": "合成周期商品", "warehouseCode": "", "warehouseName": "合成来源仓", "snapshotDate": today.isoformat(), "onHandQuantity": None, "availableQuantity": 0, "purchaseInTransitQuantity": 0, "transferInTransitQuantity": 0}
-        snapshot = {**live, "snapshotDate": yesterday.isoformat(), "sales7dQuantity": 1, "sales30dQuantity": 30}
+        snapshot = {**live, "snapshotDate": yesterday.isoformat(), "availableQuantity": 5, "sales7dQuantity": 1, "sales30dQuantity": 30}
         for kind, row in (("realtime_inventory", live), ("inventory_snapshot", snapshot)):
             source.import_payload({"operation": "import", "sourceKind": kind, "departmentId": "cycle-fixture", "businessUnitCode": "CYCLE-BU", "rangeStart": yesterday.isoformat(), "rangeEnd": (today + timedelta(days=1)).isoformat(), "rawFileHash": "f" * 64, "fileName": "synthetic-cycle.xlsx", "complete": True, "expectedScopeRevision": 0, "origin": "manual", "collectedAt": now.isoformat(), "rows": [row]}, ACTOR)
         filters = {"departmentId": "cycle-fixture", "page": 1, "pageSize": 50, "layout": "product", "salesWindow": 7}

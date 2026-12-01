@@ -90,6 +90,17 @@ class NotificationTests(TestCase):
             with patch.object(notify, "_configuration_path", return_value=config):
                 result = notify.notify(self.body, ACTOR, gateway=gateway)
         self.assertEqual(result["status"], "not_configured")
+        # Production environment unlocks configured business groups and respects optional whitelist.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "notification.json"
+            config.write_text(json.dumps({"version": 1, "enabled": True, "groupName": "京东缺货正式告警群", "robotName": notify.ROBOT_NAME}), encoding="utf-8")
+            with patch.object(notify, "_configuration_path", return_value=config), patch.object(notify.settings, "DJANGO_ENVIRONMENT", "production"):
+                prod_policy = notify.notification_policy()
+            self.assertTrue(prod_policy["configured"])
+            self.assertEqual(prod_policy["groupName"], "京东缺货正式告警群")
+            with patch.object(notify, "_configuration_path", return_value=config), patch.object(notify.settings, "DJANGO_ENVIRONMENT", "production"), patch.dict("os.environ", {"TERUISI_DINGTALK_ALLOWED_GROUPS": "仅允许白名单群"}):
+                denied_policy = notify.notification_policy()
+            self.assertFalse(denied_policy["configured"])
 
     def test_sent_duplicate_and_independent_exact_receipt_read(self):
         gateway = FakeGateway(on_send=lambda: self.assertEqual(JdLogisticsDelivery.objects.get().status, "sending"))

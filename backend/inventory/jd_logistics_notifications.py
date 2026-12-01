@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -48,6 +49,33 @@ def _configuration_path():
     return settings.BASE_DIR.parent / "config" / "jd-logistics-notifications.json"
 
 
+def _allowed_groups():
+    """Return allowed DingTalk group names for the active environment.
+
+    Non-production environments default to ``(GROUP_NAME,)`` to avoid accidental
+    live dispatches; production honors administrator-configured group names
+    (optionally narrowed by ``TERUISI_DINGTALK_ALLOWED_GROUPS``).
+    """
+    raw = os.getenv("TERUISI_DINGTALK_ALLOWED_GROUPS", "").strip()
+    if raw:
+        groups = tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
+        if groups:
+            return groups
+    if getattr(settings, "DJANGO_ENVIRONMENT", "development") == "production":
+        return None
+    return (GROUP_NAME,)
+
+
+def _is_approved_group(group_name):
+    if not isinstance(group_name, str):
+        return False
+    normalized = group_name.strip()
+    if not normalized or len(normalized) > 200 or any(ord(ch) < 32 for ch in normalized):
+        return False
+    allowed = _allowed_groups()
+    return True if allowed is None else normalized in allowed
+
+
 def notification_policy():
     policy = {"implemented": True, "enabled": False, "configured": False, "groupName": GROUP_NAME, "robotName": ROBOT_NAME, "configDigest": "", "reason": "not_configured"}
     try:
@@ -59,11 +87,12 @@ def notification_policy():
                 value[key] = item
             return value
         raw = json.loads(_configuration_path().read_text(encoding="utf-8"), object_pairs_hook=unique)
-        if not isinstance(raw, dict) or set(raw) != {"version", "enabled", "groupName", "robotName"} or type(raw["version"]) is not int or raw["version"] != 1 or type(raw["enabled"]) is not bool or raw["groupName"] != GROUP_NAME or raw["robotName"] != ROBOT_NAME:
+        if not isinstance(raw, dict) or set(raw) != {"version", "enabled", "groupName", "robotName"} or type(raw["version"]) is not int or raw["version"] != 1 or type(raw["enabled"]) is not bool or not _is_approved_group(raw["groupName"]) or raw["robotName"] != ROBOT_NAME:
             return policy
     except (OSError, ValueError, TypeError):
         return policy
-    return {**policy, "configured": True, "enabled": raw["enabled"], "configDigest": source._hash({"configuration": raw, "ruleVersion": RULE_VERSION}), "reason": "requires_dynamic_preflight" if raw["enabled"] else "disabled"}
+    configured_group = raw["groupName"].strip()
+    return {**policy, "configured": True, "enabled": raw["enabled"], "groupName": configured_group, "configDigest": source._hash({"configuration": {**raw, "groupName": configured_group}, "ruleVersion": RULE_VERSION}), "reason": "requires_dynamic_preflight" if raw["enabled"] else "disabled"}
 
 
 def notification_available():
@@ -113,8 +142,8 @@ class JdNotificationGateway(DingTalkGroupGateway):
         return next(iter(matches))
 
     def preflight(self, group_name, robot_name, buyers):
-        if group_name != GROUP_NAME or robot_name != ROBOT_NAME or buyers:
-            raise InventoryApiError("京东通知仅支持已指定群与机器人，不接受人员或其他目标", code="target_not_verified", status=409)
+        if not _is_approved_group(group_name) or robot_name != ROBOT_NAME or buyers:
+            raise InventoryApiError("京东通知仅支持已授权群与机器人，不接受人员或其他目标", code="target_not_verified", status=409)
         if self.profile is not None and _load_controlled_profile() != self.profile:
             raise InventoryApiError("受控钉钉身份配置已变化", code="target_not_verified", status=409)
         group_id = self.resolve_group(group_name)
@@ -329,9 +358,10 @@ def notify(payload, actor, *, gateway=None):
         candidate = _capture(ids, metadata)
     if candidate["status"] != "ready":
         return _result(candidate["status"], ids, reason=candidate.get("reason", ""), candidate=candidate, available=True)
+    target_group_name = policy["groupName"]
     try:
         active = gateway or JdNotificationGateway()
-        group_id, robot_code, users = active.preflight(GROUP_NAME, ROBOT_NAME, [])
+        group_id, robot_code, users = active.preflight(target_group_name, ROBOT_NAME, [])
         if not group_id or not robot_code or users:
             raise InventoryApiError("通知目标预检不完整", code="target_not_verified", status=409)
     except Exception:
@@ -365,7 +395,7 @@ def notify(payload, actor, *, gateway=None):
             _lock_notification_authority()
             revision_value(for_update=True)
             current = JdLogisticsDelivery.objects.select_for_update().get(id=delivery.id)
-            target = active.preflight(GROUP_NAME, ROBOT_NAME, [])
+            target = active.preflight(target_group_name, ROBOT_NAME, [])
             refreshed = _capture(ids, metadata)
             lock_active_authority()
             current.refresh_from_db(fields=["status", "owner_token"])

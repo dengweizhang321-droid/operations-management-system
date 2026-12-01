@@ -5,6 +5,7 @@ import binascii
 import hashlib
 from ipaddress import ip_address
 import json
+import os
 import re
 import unicodedata
 from datetime import date, datetime, time, timedelta
@@ -12,6 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.db import connection, transaction
 from django.db.models import F, Max
 from django.utils import timezone
@@ -761,9 +763,35 @@ def render_weekly_message(report: dict[str, object]) -> str:
     return "新品销售周报"
 
 
+def _allowed_dingtalk_groups() -> tuple[str, ...] | None:
+    """Return allowed DingTalk target group names for the active runtime environment.
+
+    - Non-production environments default to ``(APPROVED_DINGTALK_GROUP,)`` to prevent
+      accidental dispatches to live business groups during development/rehearsals.
+    - Production allows administrator-configured group names, optionally restricted by
+      the comma-separated ``TERUISI_DINGTALK_ALLOWED_GROUPS`` whitelist.
+    """
+    raw = os.getenv("TERUISI_DINGTALK_ALLOWED_GROUPS", "").strip()
+    if raw:
+        groups = tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
+        if groups:
+            return groups
+    if getattr(settings, "DJANGO_ENVIRONMENT", "development") == "production":
+        return None
+    return (APPROVED_DINGTALK_GROUP,)
+
+
+def _is_approved_dingtalk_group(group_name: str) -> bool:
+    allowed = _allowed_dingtalk_groups()
+    if allowed is None:
+        return bool(group_name and group_name.strip())
+    return group_name in allowed
+
+
 def get_report_config() -> dict[str, object]:
     config = NewProductWeeklyReportConfig.objects.get(id=1)
     latest = NewProductWeeklyDelivery.objects.order_by("-created_at", "-id").first()
+    allowed_groups = _allowed_dingtalk_groups()
     return {
         "enabled": config.enabled,
         "connectionMode": "dws_stream",
@@ -771,6 +799,8 @@ def get_report_config() -> dict[str, object]:
         "deliveryMode": "png_drive_preview_by_bot",
         "targetGroupName": config.target_group_name,
         "robotName": config.robot_name,
+        "allowCustomGroup": allowed_groups is None or len(allowed_groups) > 1,
+        "allowedGroups": list(allowed_groups) if allowed_groups is not None else None,
         "sendWeekday": int(config.send_weekday),
         "sendLocalTime": config.send_local_time.strftime("%H:%M"),
         "version": int(config.version),
@@ -818,8 +848,12 @@ def update_report_config(payload: object, principal: Principal) -> dict[str, obj
         next_robot = str(values.get("robot_name", config.robot_name))
         if next_enabled and (not next_group or not next_robot):
             raise _error("启用周报前必须填写唯一的钉钉群名称和机器人名称")
-        if next_group != APPROVED_DINGTALK_GROUP or next_robot != APPROVED_DINGTALK_ROBOT:
-            raise _error("新品周报只允许由“志高助手”发送到“测试群聊”")
+        if next_robot != APPROVED_DINGTALK_ROBOT:
+            raise _error(f"新品周报只允许由“{APPROVED_DINGTALK_ROBOT}”发送")
+        if not _is_approved_dingtalk_group(next_group):
+            allowed = _allowed_dingtalk_groups()
+            allowed_text = "、".join(f"“{name}”" for name in (allowed or (APPROVED_DINGTALK_GROUP,)))
+            raise _error(f"当前环境的新品周报目标群仅允许：{allowed_text}")
         changed = False
         for key, value in values.items():
             if getattr(config, key) != value:

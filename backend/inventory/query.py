@@ -334,6 +334,85 @@ def _quality(items: list[dict[str, object]], inventory_stale: bool, auto_repleni
     }
 
 
+def _stockout_days_map(
+    sales_start: date | None,
+    sales_end: date | None,
+    product_codes: list[str],
+) -> dict[tuple[str, str], tuple[int, int]]:
+    """Count distinct historical stockout snapshot days (available <= 0) in 30d and recent 7d windows."""
+    if not sales_start or not sales_end or not product_codes:
+        return {}
+    recent_7d_start = sales_end - timedelta(days=6)
+    completed_batches = InventoryImportBatch.objects.filter(
+        dataset="stock",
+        status="completed",
+        snapshot_date__gte=sales_start,
+        snapshot_date__lte=sales_end,
+    ).values("id")
+    dates_30d: dict[tuple[str, str], set[date]] = defaultdict(set)
+    dates_7d: dict[tuple[str, str], set[date]] = defaultdict(set)
+    for offset in range(0, len(product_codes), 1000):
+        chunk = product_codes[offset : offset + 1000]
+        rows = (
+            InventoryStockLine.objects.filter(
+                batch_id__in=completed_batches,
+                snapshot_date__gte=sales_start,
+                snapshot_date__lte=sales_end,
+                product_code__in=chunk,
+                available_quantity__lte=0,
+            )
+            .values_list("product_code", "warehouse", "snapshot_date")
+        )
+        for code, warehouse, snap_day in rows:
+            key = (code, warehouse)
+            dates_30d[key].add(snap_day)
+            if snap_day >= recent_7d_start:
+                dates_7d[key].add(snap_day)
+    return {
+        key: (min(29, len(days)), min(7, len(dates_7d.get(key, set()))))
+        for key, days in dates_30d.items()
+    }
+
+
+def _effective_daily_sales(
+    sales_30d: int | None,
+    sales_7d: int | None,
+    *,
+    available: int,
+    window_days: int,
+    stockout_days_30d: int,
+    stockout_days_7d: int,
+    fallback_daily_90d: float | None = None,
+) -> tuple[float | None, int, str]:
+    """Compute stockout-adjusted, recency-weighted daily sales velocity.
+
+    Excludes observed zero-inventory days from the denominator, blends recent 7d
+    demand (60%) with 30d demand (40%) to track seasonal ramps/declines, protects
+    currently stocked-out items from recency depression, and falls back to 90d
+    historical velocity when an item has been continuously stocked out for 30 days.
+    """
+    effective_days_30d = max(1, 30 - min(29, max(0, stockout_days_30d)))
+    if sales_30d is None or sales_30d <= 0:
+        if available <= 0 and stockout_days_30d > 0 and fallback_daily_90d and fallback_daily_90d > 0:
+            return fallback_daily_90d, effective_days_30d, "stockout_history_fallback"
+        return (0.0 if sales_30d == 0 else None), effective_days_30d, "standard_30d"
+
+    base_daily_30d = sales_30d / effective_days_30d
+    if sales_7d is not None and sales_7d >= 0 and window_days >= 7:
+        effective_days_7d = max(1, 7 - min(6, max(0, stockout_days_7d)))
+        recent_daily_7d = sales_7d / effective_days_7d
+        weighted = 0.6 * recent_daily_7d + 0.4 * base_daily_30d
+        if available <= 0 or stockout_days_7d >= 7:
+            daily = max(base_daily_30d, weighted)
+        else:
+            daily = weighted
+        method = "stockout_adjusted_weighted" if stockout_days_30d > 0 else "weighted_7d_30d"
+        return daily, effective_days_30d, method
+
+    method = "stockout_adjusted_30d" if stockout_days_30d > 0 else "standard_30d"
+    return base_daily_30d, effective_days_30d, method
+
+
 def _uncached_overview_items(principal: Principal, options: dict[str, object]) -> tuple[
     InventoryImportBatch | None,
     list[dict[str, object]],
@@ -357,6 +436,29 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
     stock_rows = list(InventoryStockLine.objects.filter(batch_id=latest.id).order_by("product_code", "warehouse", "id"))
     product_codes = sorted({row.product_code for row in stock_rows if row.product_code})
     demand = _sales_demand(principal, product_codes, sales_start, sales_end, revision) if product_codes else {}
+    stockout_days = _stockout_days_map(sales_start, sales_end, product_codes)
+    # Only query prior 90d fallback velocity for items that are currently out of stock,
+    # observed stocked-out during the 30d window, and recorded zero 30d sales.
+    stockout_zero_codes = sorted({
+        row.product_code
+        for row in stock_rows
+        if row.product_code
+        and row.warehouse.strip() != "刷刷仓"
+        and int(row.available_quantity) <= 0
+        and stockout_days.get((row.product_code, row.warehouse), (0, 0))[0] > 0
+        and int((demand.get((row.product_code, _warehouse_key(row.warehouse))) or {}).get("salesQuantity") or 0) <= 0
+    })
+    fallback_90d_demand = (
+        _sales_demand(
+            principal,
+            stockout_zero_codes,
+            sales_start - timedelta(days=90),
+            sales_start - timedelta(days=1),
+            revision,
+        )
+        if stockout_zero_codes and sales_start is not None
+        else {}
+    )
     product_sales: dict[str, int] = defaultdict(int)
     products_with_sales: set[str] = set()
     for (product_code, _warehouse), sales_row in demand.items():
@@ -382,6 +484,11 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
             continue
         sales = demand.get((row.product_code, _warehouse_key(row.warehouse)))
         sales_quantity = int(sales["salesQuantity"]) if sales is not None else None
+        sales_7d_quantity = (
+            int(sales["sales7dQuantity"])
+            if sales is not None and sales.get("sales7dQuantity") is not None
+            else None
+        )
         product_sales_quantity = product_sales[row.product_code] if row.product_code in products_with_sales else None
         absolute_quantity = int(sales.get("absoluteQuantity", 0)) if sales else 0
         absolute_cost = int(sales.get("absoluteCostCents", 0)) if sales else 0
@@ -395,7 +502,22 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         known_value = round(imported_value + fallback_quantity * fallback_cost)
         complete_value = known_value if covered >= max(available, 0) else None
         unit_cost = round(known_value / covered) if covered > 0 else 0
-        daily_sales = sales_quantity / 30 if sales_quantity is not None else None
+        stockout_30d, stockout_7d = stockout_days.get((row.product_code, row.warehouse), (0, 0))
+        fallback_row = fallback_90d_demand.get((row.product_code, _warehouse_key(row.warehouse)))
+        fallback_daily_90d = (
+            int(fallback_row["salesQuantity"]) / 90
+            if fallback_row is not None and int(fallback_row.get("salesQuantity") or 0) > 0
+            else None
+        )
+        daily_sales, effective_sales_days, velocity_method = _effective_daily_sales(
+            sales_quantity,
+            sales_7d_quantity,
+            available=available,
+            window_days=window_days,
+            stockout_days_30d=stockout_30d,
+            stockout_days_7d=stockout_7d,
+            fallback_daily_90d=fallback_daily_90d,
+        )
         coverage_days = max(available, 0) / daily_sales if daily_sales and daily_sales > 0 else None
         status, label, reason = _health(
             available,
@@ -405,6 +527,8 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
             settings,
             30,
         )
+        if velocity_method == "stockout_history_fallback":
+            reason = f"近 30 日持续断货（已观测断货 {stockout_30d} 天），已沿用此前 90 日历史动销核算补货"
         gd = guangdong.get(row.product_code) if row.warehouse == "广东仓" else None
         if gd:
             status = {"no_stock": "no_stock", "urgent": "urgent", "warning": "warning",
@@ -416,13 +540,13 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
             max(
                 0,
                 math.ceil(
-                    (sales_quantity or 0) * int(settings["targetDays"]) / 30
+                    daily_sales * int(settings["targetDays"])
                     - available
                     - int(row.in_transit_quantity)
                     - int(plan["quantity"])
                 ),
             )
-            if sales_quantity is not None and sales_quantity > 0
+            if daily_sales is not None and daily_sales > 0
             else None
         )
         master = erp.get(row.product_code)
@@ -462,7 +586,11 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
                 "knownStockValueCents": known_value,
                 "costCoverageRate": covered / max(available, 0) if available > 0 else 1,
                 "sales30d": sales_quantity,
+                "sales7d": sales_7d_quantity,
                 "productSales30d": product_sales_quantity,
+                "effectiveSalesDays": effective_sales_days,
+                "stockoutDays30d": stockout_30d,
+                "demandVelocityMethod": velocity_method,
                 "averageDailySales": daily_sales,
                 "coverageDays": coverage_days,
                 "suggestedQuantity": suggested,

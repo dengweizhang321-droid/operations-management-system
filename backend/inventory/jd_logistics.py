@@ -6,7 +6,8 @@ occurrences: the source has not supplied a proven stable event identifier.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone as datetime_timezone
+from datetime import date, datetime, timedelta, timezone as datetime_timezone
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -844,19 +845,89 @@ def _health_filter_scope(items, state):
     return [row for row in items if (row["departmentId"], row["goodsCode"]) in selected], counts, filter_counts
 
 
-def _replenishment_quantity(metrics, suggested_reasons, replenishment_cycle_days):
-    """Shared authoritative quantity projection, including offline day vectors."""
+def _jd_stockout_days_map(groups, latest_days):
+    """Count distinct historical stockout dates (availableQuantity <= 0) aligned to the sales snapshot window."""
+    if not groups or not latest_days:
+        return {}
+    dept_ids = sorted({key[0] for key in groups})
+    goods_codes = sorted({key[1] for key in groups})
+    as_of_by_dept = {}
+    for (dept_id, kind), day in latest_days.items():
+        if kind == "inventory_snapshot":
+            as_of_by_dept[dept_id] = day
+    if not as_of_by_dept:
+        return {}
+    min_start = min(as_of_by_dept.values()) - timedelta(days=29)
+    max_end = max(as_of_by_dept.values())
+    dates_30d = defaultdict(set)
+    dates_7d = defaultdict(set)
+    rows = (
+        JdLogisticsFact.objects.filter(
+            department_id__in=dept_ids,
+            goods_code__in=goods_codes,
+            source_kind__in=["realtime_inventory", "inventory_snapshot"],
+            business_date__gte=min_start,
+            business_date__lte=max_end,
+        )
+        .values_list("department_id", "goods_code", "warehouse_key", "business_date", "data")
+    )
+    for dept_id, goods_code, warehouse_key, business_date, data in rows:
+        as_of = as_of_by_dept.get(dept_id)
+        if as_of is None or not (as_of - timedelta(days=29) <= business_date <= as_of):
+            continue
+        available = data.get("availableQuantity") if isinstance(data, dict) else None
+        if isinstance(available, int) and not isinstance(available, bool) and available <= 0:
+            key = (dept_id, goods_code, warehouse_key)
+            dates_30d[key].add(business_date)
+            if business_date >= as_of - timedelta(days=6):
+                dates_7d[key].add(business_date)
+    return {
+        key: (min(29, len(days)), min(7, len(dates_7d.get(key, set()))))
+        for key, days in dates_30d.items()
+    }
+
+
+def _replenishment_quantity(
+    metrics,
+    suggested_reasons,
+    replenishment_cycle_days,
+    *,
+    stockout_days_30d=0,
+    stockout_days_7d=0,
+    use_weighted_velocity=True,
+):
+    """Shared authoritative quantity projection with stockout-day exclusion and recency weighting."""
     cycle = _integer(replenishment_cycle_days, "补货周期天数", 3650, minimum=1)
     suggested_reasons = list(suggested_reasons)
-    if metrics["sales30dQuantity"] is not None and metrics["sales30dQuantity"] < 0:
+    sales30 = metrics["sales30dQuantity"]
+    if sales30 is not None and sales30 < 0:
         suggested_reasons = _reasons(suggested_reasons, ["negative_sales30dQuantity"])
     suggested = None
+    effective_days_30d = max(1, 30 - min(29, max(0, int(stockout_days_30d))))
     if not suggested_reasons:
-        # Integer numerator retains exact ceiling semantics even for large
-        # quantities or fractional daily demand; zero demand follows the same
-        # formula so a known negative net stock still produces a shortage.
-        shortage_numerator = metrics["sales30dQuantity"] * cycle - 30 * sum(metrics[key] for key in ("availableQuantity", "purchaseInTransitQuantity", "transferInTransitQuantity"))
-        suggested = max(0, (shortage_numerator + 29) // 30)
+        # Exact rational arithmetic avoids floating-point rounding drift even for
+        # very large quantities; zero demand still surfaces negative net stock.
+        base_daily_30d = Fraction(sales30, effective_days_30d)
+        sales7 = metrics.get("sales7dQuantity")
+        daily = base_daily_30d
+        if (
+            use_weighted_velocity
+            and sales30 > 0
+            and isinstance(sales7, int)
+            and not isinstance(sales7, bool)
+            and 0 <= sales7 <= sales30
+        ):
+            effective_days_7d = max(1, 7 - min(6, max(0, int(stockout_days_7d))))
+            recent_daily_7d = Fraction(sales7, effective_days_7d)
+            weighted = Fraction(3, 5) * recent_daily_7d + Fraction(2, 5) * base_daily_30d
+            # Do not let recent stockouts depress replenishment velocity below 30d in-stock baseline.
+            if metrics["availableQuantity"] <= 0 or stockout_days_7d >= 7:
+                daily = max(base_daily_30d, weighted)
+            else:
+                daily = weighted
+        supply = sum(metrics[key] for key in ("availableQuantity", "purchaseInTransitQuantity", "transferInTransitQuantity"))
+        shortage = daily * cycle - supply
+        suggested = max(0, math.ceil(shortage))
     return suggested, suggested_reasons, cycle
 
 
@@ -872,7 +943,16 @@ def _aggregate_replenishment(rows):
     return quantity, suggested_reasons, cycles
 
 
-def _warehouse_metrics(live, snapshot, date_qualifications, sales_window, replenishment_cycle_days=30):
+def _warehouse_metrics(
+    live,
+    snapshot,
+    date_qualifications,
+    sales_window,
+    replenishment_cycle_days=30,
+    *,
+    stockout_days_30d=0,
+    stockout_days_7d=0,
+):
     live_data = live.data if live else {}
     snapshot_data = snapshot.data if snapshot else {}
     metrics = {key: live_data.get(key) for key in LIVE_METRICS}
@@ -900,10 +980,24 @@ def _warehouse_metrics(live, snapshot, date_qualifications, sales_window, replen
     metrics["nativeTurnover30d"] = native
     reasons["nativeTurnover30d"] = _reasons(snapshot_reasons, native_reasons)
     suggested_reasons = _reasons(*(reasons[key] for key in ("availableQuantity", "purchaseInTransitQuantity", "transferInTransitQuantity", "sales30dQuantity")), date_qualifications)
-    suggested, suggested_reasons, cycle = _replenishment_quantity(metrics, suggested_reasons, replenishment_cycle_days)
+    suggested, suggested_reasons, cycle = _replenishment_quantity(
+        metrics,
+        suggested_reasons,
+        replenishment_cycle_days,
+        stockout_days_30d=stockout_days_30d,
+        stockout_days_7d=stockout_days_7d,
+    )
     metrics["suggestedReplenishmentQuantity"] = suggested
     reasons["suggestedReplenishmentQuantity"] = suggested_reasons
-    result = {**metrics, "metricQualifications": reasons, "replenishmentCycleDays": cycle, "replenishmentCycleDaysValues": [cycle]}
+    effective_sales_days = max(1, 30 - min(29, max(0, int(stockout_days_30d))))
+    result = {
+        **metrics,
+        "metricQualifications": reasons,
+        "replenishmentCycleDays": cycle,
+        "replenishmentCycleDaysValues": [cycle],
+        "stockoutDays30d": min(29, max(0, int(stockout_days_30d))),
+        "effectiveSalesDays30d": effective_sales_days,
+    }
     return {**result, **_warehouse_inventory_health(result)}
 
 
@@ -1022,6 +1116,7 @@ def inventory_monitor(filters):
         if row.business_date == latest_days[(row.department_id, row.source_kind)]:
             groups[(row.department_id, row.goods_code, row.warehouse_key)][row.source_kind].append(row)
     mappings, _manuals = _manual_maps(rows)
+    stockout_days = _jd_stockout_days_map(groups, latest_days)
     departments = {row.id: row for row in JdLogisticsDepartment.objects.filter(id__in={key[0] for key in groups})}
     preferences_by_department = {key: {value["warehouseKey"]: (index, value) for index, value in enumerate(department.warehouse_preferences)} for key, department in departments.items()}
     items = []
@@ -1049,7 +1144,16 @@ def inventory_monitor(filters):
             qualifications.append("unconfirmed_product_mapping")
         data = live.data if live else {}
         snapshot_data = snap.data if snap else {}
-        metrics = _warehouse_metrics(live, snap, date_qualifications, sales_window, department.replenishment_cycle_days)
+        stockout_30d, stockout_7d = stockout_days.get((department_id, goods, warehouse_key), (0, 0))
+        metrics = _warehouse_metrics(
+            live,
+            snap,
+            date_qualifications,
+            sales_window,
+            department.replenishment_cycle_days,
+            stockout_days_30d=stockout_30d,
+            stockout_days_7d=stockout_7d,
+        )
         if any(metrics[key] is None for key in LIVE_METRICS + SALES_METRICS):
             qualifications.append("missing_quantity_components")
         if metrics["sales30dQuantity"] is not None and metrics["sales30dQuantity"] <= 0:
