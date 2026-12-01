@@ -1,0 +1,7 @@
+interface:
+  display_name: "规划汇报与工作日志"
+  short_description: "月度汇报与动作规划、运营与产品线规划、每日工作日志草稿"
+  default_prompt: "使用 $planning-report 根据近期数据和工作痕迹，写本月数据汇报的动作规划。"
+
+policy:
+  allow_implicit_invocation: true

@@ -14,10 +14,11 @@
 | [市场行业与竞品分析](市场行业与竞品分析.md) | 行业类目、榜单、价格带、品牌格局、竞品对标 | `market-industry-competitor-analysis` |
 | [库存与备货分析](库存与备货分析.md) | 库龄积压、库存周转、季节性销量预测与备货 | `inventory-replenishment-analysis` |
 | [周报与表格填报](周报与表格填报.md) | 项目周报、月度会议表、在原有表格上补数 | `weekly-report-table-fill` |
+| [规划汇报与工作日志](规划汇报与工作日志.md) | 月度汇报与动作规划、运营与产品线规划、每日工作日志草稿 | `planning-report` |
 
 抖音账号竞品另有 `douyin-competitor-analysis` 技能及其复用手册。
 
-## 通用规则（六类分析都适用）
+## 通用规则（以下各类都适用）
 
 ### 1. 先读规范，不另立口径
 
