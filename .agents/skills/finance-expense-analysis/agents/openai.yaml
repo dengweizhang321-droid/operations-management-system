@@ -1,0 +1,7 @@
+interface:
+  display_name: "财务费用分析"
+  short_description: "费用同环比异常、费率、盈亏核算与预测"
+  default_prompt: "使用 $finance-expense-analysis 分析本月及本季度各项费用的同比环比和异常点，生成 Excel 和 HTML。"
+
+policy:
+  allow_implicit_invocation: true

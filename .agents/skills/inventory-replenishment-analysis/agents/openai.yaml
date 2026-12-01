@@ -1,0 +1,7 @@
+interface:
+  display_name: "库存与备货分析"
+  short_description: "库龄积压、周转评估与季节性销量预测"
+  default_prompt: "使用 $inventory-replenishment-analysis 评估这个产品的库存周转和是否需要追加备货，并给出旺季销量预测。"
+
+policy:
+  allow_implicit_invocation: true

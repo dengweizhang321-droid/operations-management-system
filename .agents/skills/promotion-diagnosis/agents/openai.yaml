@@ -1,0 +1,7 @@
+interface:
+  display_name: "推广诊断"
+  short_description: "推广效率拆解、SKU花费调整与预算规划"
+  default_prompt: "使用 $promotion-diagnosis 对这个店铺近30天的推广做深度诊断，指出异常和调整方向，输出 HTML 和 Excel。"
+
+policy:
+  allow_implicit_invocation: true

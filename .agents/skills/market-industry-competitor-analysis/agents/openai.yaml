@@ -1,0 +1,7 @@
+interface:
+  display_name: "市场行业与竞品分析"
+  short_description: "榜单大盘、价格带、品牌格局与竞品对标"
+  default_prompt: "使用 $market-industry-competitor-analysis 分析这个品类的行业榜单、价格带和品牌格局，并对比主要竞品，输出 HTML 和 Excel。"
+
+policy:
+  allow_implicit_invocation: true

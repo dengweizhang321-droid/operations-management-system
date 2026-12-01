@@ -1,0 +1,7 @@
+interface:
+  display_name: "销售与品类分析"
+  short_description: "同环比、下滑拆解、退货率、客单价与毛利核查"
+  default_prompt: "使用 $sales-category-analysis 分析这个品类近期的销售、同比环比和下滑原因，并输出 Excel。"
+
+policy:
+  allow_implicit_invocation: true

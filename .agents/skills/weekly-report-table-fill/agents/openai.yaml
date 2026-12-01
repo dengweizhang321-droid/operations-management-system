@@ -1,0 +1,7 @@
+interface:
+  display_name: "周报与表格填报"
+  short_description: "周报月报填数、原表补数与订单明细导出"
+  default_prompt: "使用 $weekly-report-table-fill 按这份周报的格式，补充本周和去年同期的类目销售数据。"
+
+policy:
+  allow_implicit_invocation: true
