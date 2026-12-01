@@ -1,6 +1,6 @@
 # 首页与库存加载提速（2026-12-01）
 
-状态：开发分支 `codex/load-speed-20261201`，未合并、未上线；统计信息维护脚本未执行。
+状态：开发分支 `codex/load-speed-20261201`，未合并、未上线；统计信息维护脚本已于 2026-12-01 14:56 经用户授权执行（见文末）。
 
 ## 实测现象（生产只读，2026-12-01 14:3x）
 
@@ -29,4 +29,15 @@
 
 ## 待授权的生产维护
 
-`refresh-planner-stats.ps1`：`ALTER SYSTEM SET autovacuum_analyze_scale_factor = 0.02` + `pg_reload_conf()` + 全库 `ANALYZE`。不停服、不改数据；`postgresql.auto.conf` 未被发布/启动工具读取。须用户单独授权后执行。
+`refresh-planner-stats.ps1`：`ALTER SYSTEM SET autovacuum_analyze_scale_factor = 0.02` + `pg_reload_conf()` + 全库 `ANALYZE`。不停服、不改数据；`postgresql.auto.conf` 未被发布/启动工具读取。
+
+执行结果（2026-12-01 14:56，用户授权“统计信息修复”）：全库 ANALYZE 45.2 秒，`autovacuum_analyze_scale_factor` 回读 0.02，五张大表 analyzed 时间均为 14:56–14:57。仅统计修复、代码未上线时复测：
+
+| 接口 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `/api/bi/cockpit` 本月，库存来源 | 8.3 秒，unavailable | 冷 6.6–8.3 秒 → 缓存后 0.37–0.49 秒，ready |
+| `/api/inventory/overview` 冷 | 30.7 秒 | 6.4 秒 |
+| 客服会话冷 | 6.5 秒 | 3.9 秒 |
+| 市场筛选冷 | 6.1 秒 | 5.4 秒（主要非统计原因） |
+
+库存 reader 日志此后无 `QueryCanceled`。首页冷读取仍需本分支代码上线（延后库存 + 预热）消除。
