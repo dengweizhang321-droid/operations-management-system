@@ -131,7 +131,7 @@ export function parseJdLogisticsSettings(value: unknown): JdLogisticsSettings {
 }
 export function planJdLogisticsNotifications(settings: JdLogisticsSettings, operations: readonly JdLogisticsSelection[]): JdLogisticsNotificationPlan {
   const policy = settings.notification ?? { implemented: false, enabled: false, configured: false, groupName: "测试群聊", robotName: "志高助手", configDigest: "unavailable" };
-  if (policy.enabled && policy.configured && (policy.groupName !== "测试群聊" || policy.robotName !== "志高助手")) throw new Error("JD_LOGISTICS_NOTIFICATION_TARGET_MISMATCH");
+  if (policy.enabled && policy.configured && (!policy.groupName.trim() || policy.robotName !== "志高助手")) throw new Error("JD_LOGISTICS_NOTIFICATION_TARGET_MISMATCH");
   const departments = settings.departments.filter(department => operations.some(op => op.departmentId === department.id)).map(department => ({
     departmentId: department.id, revision: department.revision, logisticsEnabled: department.logisticsEnabled,
     monitorEnabled: department.monitorEnabled === true, pushEnabled: department.pushEnabled === true,

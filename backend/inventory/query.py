@@ -338,8 +338,15 @@ def _stockout_days_map(
     sales_start: date | None,
     sales_end: date | None,
     product_codes: list[str],
+    demand: dict[tuple[str, str], dict[str, object]] | None = None,
 ) -> dict[tuple[str, str], tuple[int, int]]:
-    """Count distinct historical stockout snapshot days (available <= 0) in 30d and recent 7d windows."""
+    """Count whole stockout days in 30d and recent 7d windows.
+
+    A day counts only when that day's snapshot shows available <= 0 and the same
+    product/warehouse had no positive sales that day; a sell-out day still counts as
+    in stock so its sales are not divided by fewer days. When ``demand`` is given but a
+    row lacks ``positiveSalesDates`` the evidence is unknown and no day is excluded.
+    """
     if not sales_start or not sales_end or not product_codes:
         return {}
     recent_7d_start = sales_end - timedelta(days=6)
@@ -368,10 +375,21 @@ def _stockout_days_map(
             dates_30d[key].add(snap_day)
             if snap_day >= recent_7d_start:
                 dates_7d[key].add(snap_day)
-    return {
-        key: (min(29, len(days)), min(7, len(dates_7d.get(key, set()))))
-        for key, days in dates_30d.items()
-    }
+    result: dict[tuple[str, str], tuple[int, int]] = {}
+    for key, days in dates_30d.items():
+        recent = dates_7d.get(key, set())
+        if demand is not None:
+            sales_row = demand.get((key[0], _warehouse_key(key[1])))
+            if sales_row is not None:
+                sold = sales_row.get("positiveSalesDates")
+                if not isinstance(sold, list):
+                    continue
+                sold_days = {date.fromisoformat(str(value)) for value in sold}
+                days = days - sold_days
+                recent = recent - sold_days
+        if days:
+            result[key] = (min(29, len(days)), min(7, len(recent)))
+    return result
 
 
 def _effective_daily_sales(
@@ -436,7 +454,7 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
     stock_rows = list(InventoryStockLine.objects.filter(batch_id=latest.id).order_by("product_code", "warehouse", "id"))
     product_codes = sorted({row.product_code for row in stock_rows if row.product_code})
     demand = _sales_demand(principal, product_codes, sales_start, sales_end, revision) if product_codes else {}
-    stockout_days = _stockout_days_map(sales_start, sales_end, product_codes)
+    stockout_days = _stockout_days_map(sales_start, sales_end, product_codes, demand)
     # Only query prior 90d fallback velocity for items that are currently out of stock,
     # observed stocked-out during the 30d window, and recorded zero 30d sales.
     stockout_zero_codes = sorted({

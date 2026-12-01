@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any, Callable
 
@@ -643,21 +644,41 @@ def _inventory_demand(principal: Principal, request: dict[str, object]) -> dict[
     limit = request["limit"]
     selected = list(grouped[: limit + 1])
     truncated = len(selected) > limit
+    # Days with positive sales let inventory keep sell-out days as in-stock days.
+    # Only bounded windows return them; an unbounded request has no day evidence.
+    sales_dates: dict[tuple[str, str], list[str]] | None = None
+    if request["startDate"] is not None and not truncated:
+        sales_dates = defaultdict(list)
+        dated = (
+            facts.filter(quantity__gt=0)
+            .annotate(warehouse_key=_warehouse_key_expression())
+            .values_list("product_code", "warehouse_key", "business_date")
+            .distinct()
+            .order_by("product_code", "warehouse_key", "business_date")
+        )
+        for code, warehouse_key, business_date in dated:
+            sales_dates[(str(code), str(warehouse_key))].append(
+                business_date.isoformat() if hasattr(business_date, "isoformat") else str(business_date)[:10]
+            )
+
+    def _row(row: dict[str, object]) -> dict[str, object]:
+        payload = {
+            "productCode": str(row["product_code"])[:200],
+            "warehouseKey": str(row["warehouse_key"])[:200],
+            "productName": str(row["product_name"] or row["product_code"])[:300],
+            "salesQuantity": int(row["sales_quantity"] or 0),
+            "sales7dQuantity": int(row["sales_7d_quantity"] or 0),
+            "absoluteQuantity": int(row["absolute_quantity"] or 0),
+            "absoluteCostCents": int(row["absolute_cost_cents"] or 0),
+        }
+        if sales_dates is not None:
+            payload["positiveSalesDates"] = sales_dates.get((str(row["product_code"]), str(row["warehouse_key"])), [])
+        return payload
+
     return {
         "dataStartDate": data_start,
         "dataCutoffDate": data_cutoff,
-        "rows": [
-            {
-                "productCode": str(row["product_code"])[:200],
-                "warehouseKey": str(row["warehouse_key"])[:200],
-                "productName": str(row["product_name"] or row["product_code"])[:300],
-                "salesQuantity": int(row["sales_quantity"] or 0),
-                "sales7dQuantity": int(row["sales_7d_quantity"] or 0),
-                "absoluteQuantity": int(row["absolute_quantity"] or 0),
-                "absoluteCostCents": int(row["absolute_cost_cents"] or 0),
-            }
-            for row in selected[:limit]
-        ],
+        "rows": [_row(row) for row in selected[:limit]],
         "truncated": truncated,
     }
 

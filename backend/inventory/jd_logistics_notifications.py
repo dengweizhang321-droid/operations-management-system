@@ -70,7 +70,7 @@ def _is_approved_group(group_name):
     if not isinstance(group_name, str):
         return False
     normalized = group_name.strip()
-    if not normalized or len(normalized) > 200 or any(ord(ch) < 32 for ch in normalized):
+    if not normalized or len(normalized) > 100 or any(ord(ch) < 32 for ch in normalized):
         return False
     allowed = _allowed_groups()
     return True if allowed is None else normalized in allowed

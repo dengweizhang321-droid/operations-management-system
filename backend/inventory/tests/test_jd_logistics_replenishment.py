@@ -156,3 +156,43 @@ class ReplenishmentCycleSettingsTests(TestCase):
         second = source.inventory_monitor({**filters, "salesWindow": 30})["items"][0]
         self.assertEqual(second["summary"]["suggestedReplenishmentQuantity"], 45)
         self.assertEqual(second["details"][0]["replenishmentCycleDays"], 45)
+
+
+class StockoutDayCountingTests(TestCase):
+    """A sell-out day stays an in-stock day; only whole stockout days are excluded."""
+
+    def test_jackyun_stockout_days_skip_days_with_positive_sales(self):
+        from datetime import date
+
+        from inventory.models import InventoryImportBatch, InventoryStockLine
+        from inventory.query import _stockout_days_map, _warehouse_key
+
+        end = date(2026, 11, 30)
+        start = end - timedelta(days=29)
+        for offset, available in enumerate((0, 0, 0, 5)):
+            day = end - timedelta(days=offset)
+            batch_id = f"stockout-{offset}"
+            InventoryImportBatch.objects.create(id=batch_id, dataset="stock", source="test", file_name="t.xlsx", file_size_bytes=1, file_hash=f"{offset}" * 64, raw_file_hash=f"{offset}" * 64, content_hash=f"{offset}" * 64, scope_key=f"stockout-{offset}", sheet_name="t", snapshot_date=day, status="completed", completed_at=timezone.now())
+            InventoryStockLine.objects.create(batch_id=batch_id, row_key=f"P1-{offset}", source_row_number=1, snapshot_date=day, warehouse="主仓", product_code="P1", available_quantity=available)
+        sold_out_day = end - timedelta(days=2)
+        demand = {("P1", _warehouse_key("主仓")): {"salesQuantity": 9, "positiveSalesDates": [sold_out_day.isoformat()]}}
+        # Three zero-stock snapshots, one of them sold out that day -> only two whole stockout days.
+        self.assertEqual(_stockout_days_map(start, end, ["P1"], demand), {("P1", "主仓"): (2, 2)})
+        # No sales row at all: every zero-stock day is a whole stockout day.
+        self.assertEqual(_stockout_days_map(start, end, ["P1"], {}), {("P1", "主仓"): (3, 3)})
+        # Sales row without day evidence: unknown, so nothing is excluded.
+        self.assertEqual(_stockout_days_map(start, end, ["P1"], {("P1", _warehouse_key("主仓")): {"salesQuantity": 9}}), {})
+
+    def test_jd_stockout_days_require_previous_day_also_out_of_stock(self):
+        from datetime import date
+        from unittest.mock import MagicMock
+
+        as_of = date(2026, 11, 30)
+        availability = {as_of - timedelta(days=4): 8, as_of - timedelta(days=3): 0, as_of - timedelta(days=2): 0, as_of - timedelta(days=1): 0, as_of: 6}
+        rows = [(1, "G1", "W1", day, {"availableQuantity": value}) for day, value in availability.items()]
+        manager = MagicMock()
+        manager.filter.return_value.values_list.return_value = rows
+        with patch.object(source.JdLogisticsFact, "objects", manager):
+            result = source._jd_stockout_days_map({(1, "G1", "W1"): {}}, {(1, "inventory_snapshot"): as_of})
+        # Day -3 sold out after a stocked day -4, so it still counts as in stock.
+        self.assertEqual(result, {(1, "G1", "W1"): (2, 2)})

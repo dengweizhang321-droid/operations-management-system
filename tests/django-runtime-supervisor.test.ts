@@ -123,7 +123,10 @@ test("supervisor process ownership and login replacement are fail-closed", async
 test("alerts are deduplicated local outbox events with the mandated DingTalk identity constraint", async () => {
   const script = await readFile(supervisorPath, "utf8");
   assert.match(script, /pending_local_outbox/);
-  assert.match(script, /志高助手_to_测试群聊_only/);
+  assert.match(script, /notificationTargetRobot = "志高助手"/);
+  assert.match(script, /TERUISI_SUPERVISOR_ALERT_GROUP/);
+  assert.match(script, /\} else \{\s*"测试群聊"\s*\}/);
+  assert.match(script, /notificationConstraint = "志高助手_to_\$\{targetAlertGroup\}_only"/);
   assert.match(script, /containsBusinessData = \$false/);
   assert.match(script, /containsCredentials = \$false/);
   assert.match(script, /TotalMinutes -lt 30/);

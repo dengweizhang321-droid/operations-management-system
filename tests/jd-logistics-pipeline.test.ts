@@ -259,7 +259,11 @@ test("notification planning freezes paired source scope, all three switches, thr
     const altered = { ...current, departments: current.departments.map(department => ({ ...department, ...change })) };
     assert.deepEqual(planJdLogisticsNotifications(altered, operations).departmentIds, []);
   }
-  assert.throws(() => planJdLogisticsNotifications({ ...current, notification: { ...current.notification!, groupName: "other" } }, operations), /TARGET_MISMATCH/);
+  // The backend owns the approved group list; Worker freezes whatever exact group it approved.
+  const businessGroup = planJdLogisticsNotifications({ ...current, notification: { ...current.notification!, groupName: "京东缺货正式告警群" } }, operations);
+  assert.equal(businessGroup.groupName, "京东缺货正式告警群");
+  assert.throws(() => planJdLogisticsNotifications({ ...current, notification: { ...current.notification!, groupName: "  " } }, operations), /TARGET_MISMATCH/);
+  assert.throws(() => planJdLogisticsNotifications({ ...current, notification: { ...current.notification!, robotName: "other" } }, operations), /TARGET_MISMATCH/);
 });
 test("D step rejects owner changes and any attempt before full C verification", async () => {
   const f = await fixture(); enableNotifications(f.state.settings); const p = await f.plan();

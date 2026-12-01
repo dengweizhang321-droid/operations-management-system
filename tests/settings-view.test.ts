@@ -157,7 +157,8 @@ test("DingTalk robot is a dedicated system settings workspace", async () => {
   assert.match(robot, /new-product-weekly-report-config/);
   assert.match(robot, /本机 DWS 安全凭据库/);
   assert.match(robot, /安全边界固定为唯一企业机器人“志高助手”/);
-  assert.match(robot, /安全边界固定为唯一群聊“测试群聊”/);
+  assert.match(robot, /当前非生产环境锁定为测试群/);
+  assert.match(robot, /生产环境支持管理员配置精确目标群名称/);
   assert.match(followup, /\?module=settings&view=dingtalk/);
   assert.doesNotMatch(followup, /const saveConfig/);
 });

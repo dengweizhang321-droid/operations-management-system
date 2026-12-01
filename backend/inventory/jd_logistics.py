@@ -846,7 +846,13 @@ def _health_filter_scope(items, state):
 
 
 def _jd_stockout_days_map(groups, latest_days):
-    """Count distinct historical stockout dates (availableQuantity <= 0) aligned to the sales snapshot window."""
+    """Count whole stockout days aligned to the sales snapshot window.
+
+    JD snapshots carry no per-day sales, so a day counts only when both that day's
+    and the previous day's end-of-day availableQuantity are <= 0 (no stock to sell
+    all day). A sell-out day (previous day still stocked) stays an in-stock day, and
+    a day whose previous snapshot is missing is not excluded.
+    """
     if not groups or not latest_days:
         return {}
     dept_ids = sorted({key[0] for key in groups})
@@ -857,10 +863,9 @@ def _jd_stockout_days_map(groups, latest_days):
             as_of_by_dept[dept_id] = day
     if not as_of_by_dept:
         return {}
-    min_start = min(as_of_by_dept.values()) - timedelta(days=29)
+    min_start = min(as_of_by_dept.values()) - timedelta(days=30)
     max_end = max(as_of_by_dept.values())
-    dates_30d = defaultdict(set)
-    dates_7d = defaultdict(set)
+    available_by_day = {}
     rows = (
         JdLogisticsFact.objects.filter(
             department_id__in=dept_ids,
@@ -872,15 +877,27 @@ def _jd_stockout_days_map(groups, latest_days):
         .values_list("department_id", "goods_code", "warehouse_key", "business_date", "data")
     )
     for dept_id, goods_code, warehouse_key, business_date, data in rows:
-        as_of = as_of_by_dept.get(dept_id)
-        if as_of is None or not (as_of - timedelta(days=29) <= business_date <= as_of):
+        if dept_id not in as_of_by_dept:
             continue
         available = data.get("availableQuantity") if isinstance(data, dict) else None
-        if isinstance(available, int) and not isinstance(available, bool) and available <= 0:
-            key = (dept_id, goods_code, warehouse_key)
-            dates_30d[key].add(business_date)
-            if business_date >= as_of - timedelta(days=6):
-                dates_7d[key].add(business_date)
+        if not isinstance(available, int) or isinstance(available, bool):
+            continue
+        day_key = (dept_id, goods_code, warehouse_key, business_date)
+        # Any stocked row on that day means the item was sellable that day.
+        available_by_day[day_key] = max(available, available_by_day.get(day_key, available))
+    dates_30d = defaultdict(set)
+    dates_7d = defaultdict(set)
+    for (dept_id, goods_code, warehouse_key, business_date), available in available_by_day.items():
+        as_of = as_of_by_dept[dept_id]
+        if available > 0 or not (as_of - timedelta(days=29) <= business_date <= as_of):
+            continue
+        previous = available_by_day.get((dept_id, goods_code, warehouse_key, business_date - timedelta(days=1)))
+        if previous is None or previous > 0:
+            continue
+        key = (dept_id, goods_code, warehouse_key)
+        dates_30d[key].add(business_date)
+        if business_date >= as_of - timedelta(days=6):
+            dates_7d[key].add(business_date)
     return {
         key: (min(29, len(days)), min(7, len(dates_7d.get(key, set()))))
         for key, days in dates_30d.items()

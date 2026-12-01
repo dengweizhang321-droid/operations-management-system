@@ -90,8 +90,10 @@ class SalesConsumerApiTests(TestCase):
                     "warehouseKey": "主",
                     "productName": "饮水机",
                     "salesQuantity": 2,
+                    "sales7dQuantity": 2,
                     "absoluteQuantity": 3,
                     "absoluteCostCents": 8_500,
+                    "positiveSalesDates": ["2026-08-01"],
                 }
             ],
         )
