@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>右侧详情样稿</title>
+<style>
+:root{
+  --color-brand:#396149;--color-brand-hover:#293f32;--color-brand-soft:#f3f7f4;--color-brand-tint:#cce8d9;--color-brand-border:#abc4b4;
+  --color-bg-app:#f5f7f6;--color-bg-surface:#fff;--color-bg-subtle:#f3f7f4;
+  --color-text-primary:#2a3b31;--color-text-secondary:#4e6456;--color-text-muted:#6e7e74;
+  --color-border-default:#e4eae6;--color-border-strong:#c5d3ca;--color-focus-ring:rgba(57,97,73,.28);
+  --color-success:#16825d;--color-danger:#c83e4d;--color-warning:#a96518;--color-warning-soft:#fff5e9;
+  --compare:#c9a26b;--bar:#4f8264;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;color:var(--color-text-primary);background:var(--color-bg-app);font-size:14px;line-height:1.6}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer}
+button:focus-visible,tr[tabindex]:focus-visible{outline:3px solid var(--color-focus-ring);outline-offset:-2px}
+
+/* 顶部导航（仿系统） */
+.topnav{display:flex;align-items:center;gap:22px;height:56px;padding:0 24px;background:#fff;border-bottom:1px solid var(--color-border-default);overflow-x:auto;white-space:nowrap}
+.topnav .logo{font-weight:600;color:var(--color-brand);display:flex;align-items:center;gap:8px}
+.topnav .logo i{width:22px;height:22px;border-radius:6px;background:var(--color-brand);display:inline-block}
+.topnav a{color:var(--color-text-secondary);text-decoration:none;font-size:14px;padding:16px 0;border-bottom:2px solid transparent;cursor:pointer}
+.topnav a.active{color:var(--color-brand);border-bottom-color:var(--color-brand);font-weight:500}
+
+.demo-banner{margin:14px 24px 0;padding:8px 14px;border:1px dashed var(--color-warning);background:var(--color-warning-soft);color:var(--color-warning);border-radius:8px;font-size:13px}
+.page{padding:18px 24px 48px;max-width:1440px}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.toolbar strong{font-size:18px;font-weight:500}
+.toolbar small{display:block;color:var(--color-text-muted);font-size:13px}
+.toolbar .ctrl{display:flex;gap:8px;flex-wrap:wrap}
+.toolbar select{border:1px solid var(--color-border-default);border-radius:6px;padding:6px 9px;background:#fff;min-height:36px}
+
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.card{min-width:0;background:#fff;border:1px solid var(--color-border-default);border-radius:12px;padding:20px;box-shadow:0 2px 10px rgba(31,51,39,.04)}
+.wide{grid-column:span 2}.full{grid-column:1/-1}
+.heading{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.heading h2{margin:0;font-size:18px;font-weight:500}
+.heading small{color:var(--color-text-muted);font-size:13px}
+.link{border:0;background:none;color:var(--color-brand);font-size:13px;padding:4px 0}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.metrics span{color:var(--color-text-muted);font-size:13px;display:block}
+.metrics strong{font-size:22px;font-weight:500}
+
+.tag-new{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;background:var(--color-brand-tint);color:var(--color-brand);font-weight:500;vertical-align:middle;margin-left:6px}
+.tag-old{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;background:#eef1ef;color:var(--color-text-muted);vertical-align:middle;margin-left:6px}
+
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--color-text-muted);font-weight:500;padding:8px 10px;border-bottom:1px solid var(--color-border-default);white-space:nowrap;background:var(--color-bg-subtle)}
+td{padding:9px 10px;border-bottom:1px solid var(--color-border-default);white-space:nowrap}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.clickable{cursor:pointer;transition:background .15s}
+tr.clickable:hover,tr.clickable.selected{background:var(--color-brand-soft)}
+tr.clickable td:first-child{color:var(--color-brand)}
+tr.clickable .chev{color:var(--color-text-muted);opacity:0;transition:opacity .15s;margin-left:6px}
+tr.clickable:hover .chev,tr.clickable.selected .chev{opacity:1}
+.up{color:var(--color-danger)}.down{color:var(--color-success)}
+.hint-line{margin:10px 0 0;color:var(--color-text-muted);font-size:12px}
+
+/* 销售分析 */
+.subtabs{display:flex;gap:4px;margin-bottom:16px;border-bottom:1px solid var(--color-border-default)}
+.subtabs button{border:0;background:none;padding:8px 14px;color:var(--color-text-secondary);border-bottom:2px solid transparent}
+.subtabs button.active{color:var(--color-brand);border-bottom-color:var(--color-brand);font-weight:500}
+
+/* 右侧抽屉 */
+.overlay{position:fixed;inset:0;background:rgba(31,45,37,.28);opacity:0;pointer-events:none;transition:opacity .2s;z-index:40}
+.overlay.open{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(640px,100vw);background:#fff;z-index:50;box-shadow:-8px 0 28px rgba(31,51,39,.14);transform:translateX(102%);transition:transform .26s cubic-bezier(.22,1,.36,1);display:flex;flex-direction:column}
+.drawer.open{transform:none}
+.drawer header{display:flex;gap:12px;align-items:flex-start;padding:18px 22px 14px;border-bottom:1px solid var(--color-border-default)}
+.drawer header .close{border:0;background:none;font-size:24px;line-height:1;color:var(--color-text-muted);padding:2px 6px}
+.drawer header h2{margin:0;font-size:17px;font-weight:600;line-height:1.45}
+.drawer header p{margin:2px 0 0;color:var(--color-text-muted);font-size:12px}
+.drawer .body{overflow-y:auto;padding:16px 22px 28px;flex:1}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:12px}
+.kpis div span{display:block;color:var(--color-text-muted);font-size:12px}
+.kpis div strong{display:block;font-size:20px;font-weight:600;line-height:1.3}
+.kpis div small{display:block;color:var(--color-text-muted);font-size:12px}
+.kpis div em{font-style:normal;font-size:12px}
+.subline{font-size:12px;color:var(--color-text-secondary);background:var(--color-bg-subtle);border-radius:6px;padding:6px 10px;margin-bottom:14px}
+.chart-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--color-text-secondary)}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+.legend i.line{height:2px;border-radius:0;vertical-align:3px;width:14px}
+.seg{display:inline-flex;border:1px solid var(--color-border-default);border-radius:6px;overflow:hidden}
+.seg button{border:0;background:#fff;padding:3px 12px;font-size:12px;color:var(--color-text-secondary)}
+.seg button.active{background:var(--color-brand);color:#fff}
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:auto}
+.chart .axis text{font-size:10px;fill:var(--color-text-muted)}
+.chart .grid line{stroke:var(--color-border-default)}
+.tip{position:absolute;pointer-events:none;background:#293f32;color:#f3f7f4;font-size:12px;padding:6px 9px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-110%);opacity:0;transition:opacity .1s}
+.section-title{margin:18px 0 8px;font-size:13px;color:var(--color-text-secondary);font-weight:500}
+.spark{display:block}
+.drawer footer{padding:10px 22px;border-top:1px solid var(--color-border-default);font-size:12px;color:var(--color-text-muted);background:var(--color-bg-subtle)}
+.drawer footer b{color:var(--color-warning);font-weight:500}
+
+/* 工作计划附页 */
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.cmp h3{margin:0 0 10px;font-size:15px;font-weight:500}
+.plan-title{display:grid;gap:3px;max-width:180px}
+.plan-title strong{font-size:13px;color:#35465d;line-height:1.5}
+.plan-title small{font-size:11px;color:#8a96a6}
+.before strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.after strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.plan-table td{vertical-align:top;white-space:normal}
+.plan-table td p{margin:0;max-width:300px;font-size:12px;color:var(--color-text-secondary)}
+
+.hidden{display:none!important}
+@media (max-width:1100px){.grid{grid-template-columns:1fr 1fr}.wide{grid-column:1/-1}}
+@media (max-width:760px){.page{padding:14px 16px 40px}.grid,.cmp{grid-template-columns:1fr}.metrics,.kpis{grid-template-columns:1fr 1fr}.demo-banner{margin:12px 16px 0}}
+</style>
+</head>
+<body>
+<nav class="topnav" aria-label="系统导航（样稿示意）">
+  <span class="logo"><i></i>小特</span>
+  <a data-view="bi" class="active">BI看板</a>
+  <a data-view="sales">销售分析</a>
+  <a data-view="plan">运营事务 · 工作计划（附）</a>
+</nav>
+<div class="demo-banner">样稿 · 全部为合成演示数据，不连接系统、不代表真实经营结果。标 <span class="tag-new">新增</span> 的是本次要加的能力，标 <span class="tag-old">现有</span> 的是系统已有的部分。点表格里的任意一行，右侧会弹出详情。</div>
+
+<!-- ============ BI 看板 ============ -->
+<main class="page" id="view-bi">
+  <div class="toolbar">
+    <div><strong>综合经营驾驶舱</strong><small>经营周期 2026-11-01 — 2026-11-30 · ERP日销售口径</small></div>
+    <div class="ctrl"><select aria-label="平台"><option>全部平台</option></select><select aria-label="店铺"><option>全部店铺</option></select><select aria-label="周期"><option>本月</option></select></div>
+  </div>
+  <div class="grid">
+    <section class="card wide">
+      <div class="heading"><div><h2>本月经营 <span class="tag-old">现有</span></h2></div><button class="link" type="button">查看销售明细 ›</button></div>
+      <div class="metrics" id="bi-metrics"></div>
+    </section>
+    <section class="card">
+      <div class="heading"><div><h2>店铺净销售同比下滑 <span class="tag-new">行可点开</span></h2><small>严重 ≤−20% · 预警 ≤−10%</small></div></div>
+      <div class="table-wrap"><table><thead><tr><th>店铺</th><th class="num">本期净销售</th><th class="num">同比</th></tr></thead><tbody id="bi-shop-rows"></tbody></table></div>
+    </section>
+    <section class="card full">
+      <div class="heading"><div><h2>类目经营表现 <span class="tag-new">行可点开</span></h2><small>吉客云货品分类 · 净销售额单位：元</small></div></div>
+      <div class="table-wrap"><table><thead><tr><th>类目</th><th class="num">本期净销售</th><th class="num">环比</th><th class="num">同比</th><th>近 30 天走势</th></tr></thead><tbody id="bi-cat-rows"></tbody></table></div>
+      <p class="hint-line">走势小图为本次新增，让表格内也能先看一眼方向；点开行看完整趋势。</p>
+    </section>
+  </div>
+</main>
+
+<!-- ============ 销售分析 ============ -->
+<main class="page hidden" id="view-sales">
+  <div class="toolbar">
+    <div><strong>销售分析</strong><small>统计周期 2026-11-01 — 2026-11-30 · ERP日销售口径</small></div>
+    <div class="ctrl"><select aria-label="渠道"><option>全部渠道</option></select><select aria-label="平台"><option>全部平台</option></select></div>
+  </div>
+  <div class="subtabs" role="tablist">
+    <button type="button" class="active" data-sub="shop">渠道 / 店铺经营</button>
+    <button type="button" data-sub="cat">品类分析</button>
+  </div>
+  <section class="card" id="sub-shop">
+    <div class="heading"><div><h2>店铺经营明细 <span class="tag-new">行可点开</span></h2><small>按销售净额从高到低</small></div></div>
+    <div class="table-wrap"><table><thead><tr><th>店铺</th><th>平台</th><th class="num">净销售额</th><th class="num">占比</th><th class="num">大毛利率</th><th class="num">环比</th><th class="num">同比</th><th>近 30 天走势</th></tr></thead><tbody id="sales-shop-rows"></tbody></table></div>
+  </section>
+  <section class="card hidden" id="sub-cat">
+    <div class="heading"><div><h2>品类经营明细 <span class="tag-old">现有：点开有店铺表</span> <span class="tag-new">新增：详情加趋势图</span></h2><small>按净销售额排序</small></div></div>
+    <div class="table-wrap"><table><thead><tr><th>品类</th><th class="num">净销售额</th><th class="num">贡献率</th><th class="num">环比</th><th class="num">同比</th><th>走势</th></tr></thead><tbody id="sales-cat-rows"></tbody></table></div>
+  </section>
+</main>
+
+<!-- ============ 工作计划附页 ============ -->
+<main class="page hidden" id="view-plan">
+  <div class="toolbar"><div><strong>工作计划 · “工作事项”标题显示对比</strong><small>第 1 项：标题由一行省略改为最多两行，并加鼠标悬停显示全文</small></div></div>
+  <div class="cmp">
+    <section class="card before"><h3>现在 <span class="tag-old">一行省略、悬停无提示</span></h3><div class="table-wrap"><table class="plan-table"><thead><tr><th>工作事项</th><th>工作内容</th></tr></thead><tbody id="plan-before"></tbody></table></div></section>
+    <section class="card after"><h3>调整后 <span class="tag-new">两行 + 悬停看全文</span></h3><div class="table-wrap"><table class="plan-table"><thead><tr><th>工作事项</th><th>工作内容</th></tr></thead><tbody id="plan-after"></tbody></table></div><p class="hint-line">鼠标停在右侧标题上会显示完整标题；表格行高不变（工作内容本来就占 2–3 行）。</p></section>
+  </div>
+</main>
+
+<!-- ============ 抽屉 ============ -->
+<div class="overlay" id="overlay"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="dw-title" aria-hidden="true">
+  <header>
+    <button class="close" type="button" id="dw-close" aria-label="关闭详情">×</button>
+    <div><h2 id="dw-title"></h2><p id="dw-sub"></p></div>
+  </header>
+  <div class="body">
+    <div class="kpis" id="dw-kpis"></div>
+    <div class="subline" id="dw-subline"></div>
+    <div class="chart-head">
+      <div class="legend"><span><i style="background:var(--bar)"></i>净销售额</span><span><i class="line" style="background:var(--compare)"></i><span id="dw-cmp-label">上期同位</span></span></div>
+      <div class="seg" role="group" aria-label="趋势粒度"><button type="button" data-g="day" class="active">日</button><button type="button" data-g="week">周</button></div>
+    </div>
+    <div class="chart" id="dw-chart"><div class="tip" id="dw-tip"></div></div>
+    <div class="section-title" id="dw-table-title"></div>
+    <div class="table-wrap"><table><thead id="dw-thead"></thead><tbody id="dw-tbody"></tbody></table></div>
+  </div>
+  <footer id="dw-foot"></footer>
+</aside>
+
+<script>
+(function(){
+  "use strict";
+  // ---------- 合成数据 ----------
+  var seed = 20261202;
+  function rnd(){ seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; }
+  var DAYS = 30, START = new Date(2026, 10, 1);
+  function dateLabel(i){ var d = new Date(START.getTime() + i * 86400000); return (d.getMonth()+1) + "/" + d.getDate(); }
+  function fullDate(i){ var d = new Date(START.getTime() + i * 86400000); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0"); }
+  function series(base, vol, spikes){
+    var out = [];
+    for (var i = 0; i < DAYS; i++){
+      var dow = new Date(START.getTime() + i * 86400000).getDay();
+      var v = base * (0.75 + rnd() * vol) * (dow === 0 || dow === 6 ? 0.82 : 1);
+      if (spikes && spikes.indexOf(i) >= 0) v *= 2.4 + rnd();
+      out.push(Math.round(v));
+    }
+    return out;
+  }
+  function sum(a){ return a.reduce(function(s,x){ return s + x; }, 0); }
+
+  var CATS = ["切菜机","绞肉机","油烟净化器","开水器","和面机","冷藏工作台","商务直饮机","干手器"];
+  var SHOPS = [
+    {name:"京东 · 特睿思商用厨电旗舰店", platform:"京东", base:42000, yoy:-0.27, mom:0.08, gm:0.31},
+    {name:"天猫 · 特睿思旗舰店", platform:"天猫", base:36000, yoy:-0.18, mom:0.12, gm:0.29},
+    {name:"拼多多 · 特睿思厨房设备店", platform:"拼多多", base:15000, yoy:-0.22, mom:-0.04, gm:0.22},
+    {name:"抖音 · 特睿思官方店", platform:"抖音", base:12000, yoy:-0.11, mom:0.21, gm:0.26},
+    {name:"京东 · 特睿思厨具专营店", platform:"京东", base:9000, yoy:-0.13, mom:-0.06, gm:0.28},
+    {name:"1688 · 特睿思工厂店", platform:"1688", base:6000, yoy:0.05, mom:0.03, gm:0.19}
+  ];
+  SHOPS.forEach(function(s, k){
+    s.days = series(s.base, 0.5, k === 0 ? [10, 26] : k === 1 ? [10] : []);
+    s.prev = series(s.base / (1 + s.mom), 0.45, k < 2 ? [10] : []);
+    s.net = sum(s.days); s.prevNet = sum(s.prev); s.lastYear = Math.round(s.net / (1 + s.yoy));
+    s.orders = Math.round(s.net / (900 + rnd() * 500));
+    s.cats = CATS.slice(0, 5 + (k % 3)).map(function(c){ return {name:c, w: 0.3 + rnd()}; });
+    var w = sum(s.cats.map(function(c){ return c.w; }));
+    s.cats.forEach(function(c){ c.net = Math.round(s.net * c.w / w); c.mom = (rnd() - 0.4) * 0.5; c.yoy = (rnd() - 0.6) * 0.6; });
+    s.cats.sort(function(a,b){ return b.net - a.net; });
+  });
+  var CAT_DATA = CATS.map(function(c, k){
+    var base = [26000,22000,18000,14000,9000,7000,5000,3000][k];
+    var d = { name:c, days: series(base, 0.55, k === 2 ? [10, 17] : []), mom:(rnd() - 0.35) * 0.5, yoy:(rnd() - 0.6) * 0.6 };
+    d.prev = series(base / (1 + d.mom), 0.5, []);
+    d.net = sum(d.days); d.prevNet = sum(d.prev); d.lastYear = Math.round(d.net / (1 + d.yoy));
+    d.shops = SHOPS.slice(0, 3 + (k % 4)).map(function(s){ return {name:s.name, platform:s.platform, w:0.2 + rnd()}; });
+    var w = sum(d.shops.map(function(x){ return x.w; }));
+    d.shops.forEach(function(x){ x.net = Math.round(d.net * x.w / w); x.qty = Math.round(x.net / (700 + rnd() * 800)); x.spark = series(x.net / DAYS, 0.6, []); });
+    d.shops.sort(function(a,b){ return b.net - a.net; });
+    return d;
+  });
+  var totalNet = sum(SHOPS.map(function(s){ return s.net; }));
+
+  // ---------- 格式 ----------
+  function money(v){ var a = Math.abs(v); return (v < 0 ? "-" : "") + (a >= 10000 ? (a / 10000).toFixed(2) + " 万" : a.toLocaleString("zh-CN")); }
+  function pct(v){ return (v >= 0 ? "+" : "") + (v * 100).toFixed(1) + "%"; }
+  function pctCls(v){ return v >= 0 ? "up" : "down"; }
+  function esc(s){ return String(s).replace(/[&<>"]/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]; }); }
+  function spark(vals, w, h){
+    w = w || 96; h = h || 24;
+    var max = Math.max.apply(null, vals), min = Math.min.apply(null, vals), span = Math.max(1, max - min);
+    var pts = vals.map(function(v, i){ return (i / (vals.length - 1) * (w - 2) + 1).toFixed(1) + "," + (h - 2 - (v - min) / span * (h - 4)).toFixed(1); }).join(" ");
+    var up = vals[vals.length - 1] >= vals[0];
+    return '<svg class="spark" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true"><polyline points="' + pts + '" fill="none" stroke="' + (up ? "#4f8264" : "#c83e4d") + '" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+  }
+
+  // ---------- 页面渲染 ----------
+  function $(id){ return document.getElementById(id); }
+  $("bi-metrics").innerHTML = [["净销售额", money(totalNet), "环比 +7.8%"],["大毛利", money(Math.round(totalNet * 0.28)), "环比 +5.1%"],["大毛利率","28.0%","环比 −0.7pt"],["订单数", sum(SHOPS.map(function(s){return s.orders;})).toLocaleString("zh-CN"), "环比 +4.2%"]]
+    .map(function(m){ return '<div><span>' + m[0] + '</span><strong>' + m[1] + '</strong><small style="color:var(--color-text-muted);font-size:12px">' + m[2] + '</small></div>'; }).join("");
+
+  function rowAttrs(kind, idx){ return ' class="clickable" tabindex="0" role="button" data-kind="' + kind + '" data-idx="' + idx + '"'; }
+  $("bi-shop-rows").innerHTML = SHOPS.filter(function(s){ return s.yoy <= -0.1; }).map(function(s){
+    return '<tr' + rowAttrs("shop", SHOPS.indexOf(s)) + '><td>' + esc(s.name) + '<span class="chev">›</span></td><td class="num">' + money(s.net) + '</td><td class="num ' + pctCls(s.yoy) + '">' + pct(s.yoy) + '</td></tr>';
+  }).join("");
+  $("bi-cat-rows").innerHTML = CAT_DATA.map(function(c, i){
+    return '<tr' + rowAttrs("cat", i) + '><td>' + esc(c.name) + '<span class="chev">›</span></td><td class="num">' + money(c.net) + '</td><td class="num ' + pctCls(c.mom) + '">' + pct(c.mom) + '</td><td class="num ' + pctCls(c.yoy) + '">' + pct(c.yoy) + '</td><td>' + spark(c.days) + '</td></tr>';
+  }).join("");
+  $("sales-shop-rows").innerHTML = SHOPS.map(function(s, i){
+    return '<tr' + rowAttrs("shop", i) + '><td>' + esc(s.name) + '<span class="chev">›</span></td><td>' + s.platform + '</td><td class="num">' + money(s.net) + '</td><td class="num">' + (s.net / totalNet * 100).toFixed(1) + '%</td><td class="num">' + (s.gm * 100).toFixed(1) + '%</td><td class="num ' + pctCls(s.mom) + '">' + pct(s.mom) + '</td><td class="num ' + pctCls(s.yoy) + '">' + pct(s.yoy) + '</td><td>' + spark(s.days) + '</td></tr>';
+  }).join("");
+  var catTotal = sum(CAT_DATA.map(function(c){ return c.net; }));
+  $("sales-cat-rows").innerHTML = CAT_DATA.map(function(c, i){
+    return '<tr' + rowAttrs("cat", i) + '><td>' + esc(c.name) + '<span class="chev">›</span></td><td class="num">' + money(c.net) + '</td><td class="num">' + (c.net / catTotal * 100).toFixed(1) + '%</td><td class="num ' + pctCls(c.mom) + '">' + pct(c.mom) + '</td><td class="num ' + pctCls(c.yoy) + '">' + pct(c.yoy) + '</td><td>' + spark(c.days) + '</td></tr>';
+  }).join("");
+
+  var PLAN = [
+    ["轻商务机的滤芯代发货，统一用公司自有滤芯", "工作计划", "轻商务机的滤芯，用我们公司的滤芯"],
+    ["配置京东试发供应商与吉客云后台关联", "运营事务", "为群内指定的京东店铺和试发供应商，处理京东后台与吉客云后台的关联，准备试发。"],
+    ["整理滤芯代码并切换至自有仓发货", "运营事务", "这两天整理滤芯代码，尽快切换至自有仓发货，降低配送成本。"],
+    ["排查订单异常并优化吉客云替换策略", "运营事务", "排查其他订单是否存在同类异常，检查并优化吉客云替换策略，避免盘点再次受影响。"],
+    ["干手器", "工作计划", "干手器查找供应链"]
+  ];
+  function planRows(withTitle){
+    return PLAN.map(function(p){
+      return '<tr><td><div class="plan-title"><strong' + (withTitle ? ' title="' + esc(p[0]) + '"' : '') + '>' + esc(p[0]) + '</strong><small>' + p[1] + '</small></div></td><td><p>' + esc(p[2]) + '</p></td></tr>';
+    }).join("");
+  }
+  $("plan-before").innerHTML = planRows(false);
+  $("plan-after").innerHTML = planRows(true);
+
+  // ---------- 视图切换 ----------
+  var navLinks = document.querySelectorAll(".topnav a[data-view]");
+  navLinks.forEach(function(a){
+    a.addEventListener("click", function(){
+      closeDrawer();
+      navLinks.forEach(function(x){ x.classList.toggle("active", x === a); });
+      ["bi","sales","plan"].forEach(function(v){ $("view-" + v).classList.toggle("hidden", v !== a.dataset.view); });
+    });
+  });
+  document.querySelectorAll(".subtabs button").forEach(function(b){
+    b.addEventListener("click", function(){
+      document.querySelectorAll(".subtabs button").forEach(function(x){ x.classList.toggle("active", x === b); });
+      $("sub-shop").classList.toggle("hidden", b.dataset.sub !== "shop");
+      $("sub-cat").classList.toggle("hidden", b.dataset.sub !== "cat");
+    });
+  });
+
+  // ---------- 趋势图 ----------
+  var current = null, gran = "day", lastRow = null;
+  function bucket(vals){
+    if (gran === "day") return vals.map(function(v, i){ return {label:dateLabel(i), full:fullDate(i), v:v}; });
+    var out = [];
+    for (var i = 0; i < vals.length; i += 7){
+      var end = Math.min(i + 6, vals.length - 1);
+      out.push({label:dateLabel(i) + "周", full:fullDate(i) + " 至 " + fullDate(end), v:sum(vals.slice(i, end + 1))});
+    }
+    return out;
+  }
+  function drawChart(){
+    var cur = bucket(current.days), cmp = bucket(current.prev);
+    var W = 600, H = 220, L = 52, R = 12, T = 12, B = 28;
+    var max = Math.max.apply(null, cur.map(function(x){ return x.v; }).concat(cmp.map(function(x){ return x.v; })));
+    var nice = Math.pow(10, Math.floor(Math.log10(max))), top = Math.ceil(max / nice) * nice;
+    var n = cur.length, slot = (W - L - R) / n, bw = Math.max(4, slot * 0.58);
+    function y(v){ return T + (H - T - B) * (1 - v / top); }
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(current.title) + '净销售趋势">';
+    svg += '<g class="grid">';
+    for (var g = 0; g <= 4; g++){ var gv = top * g / 4; svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(gv) + '" y2="' + y(gv) + '"/>'; }
+    svg += '</g><g class="axis">';
+    for (g = 0; g <= 4; g++){ gv = top * g / 4; svg += '<text x="' + (L - 6) + '" y="' + (y(gv) + 3) + '" text-anchor="end">' + (gv >= 10000 ? (gv / 10000) + "万" : gv) + '</text>'; }
+    var step = gran === "day" ? 7 : 1;
+    cur.forEach(function(p, i){ if (i % step === 0) svg += '<text x="' + (L + slot * i + slot / 2) + '" y="' + (H - 8) + '" text-anchor="middle">' + p.label + '</text>'; });
+    svg += '</g>';
+    cur.forEach(function(p, i){ var x = L + slot * i + (slot - bw) / 2; svg += '<rect x="' + x.toFixed(1) + '" y="' + y(p.v).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (H - B - y(p.v)).toFixed(1) + '" rx="2" fill="#4f8264" opacity=".85"/>'; });
+    var pts = cmp.map(function(p, i){ return (L + slot * i + slot / 2).toFixed(1) + "," + y(p.v).toFixed(1); }).join(" ");
+    svg += '<polyline points="' + pts + '" fill="none" stroke="#c9a26b" stroke-width="2" stroke-dasharray="5 3" stroke-linejoin="round"/>';
+    cur.forEach(function(p, i){ svg += '<rect class="hit" data-i="' + i + '" x="' + (L + slot * i) + '" y="' + T + '" width="' + slot + '" height="' + (H - T - B) + '" fill="transparent"/>'; });
+    svg += '</svg>';
+    var box = $("dw-chart"), tip = $("dw-tip");
+    box.innerHTML = svg; box.appendChild(tip);
+    box.querySelectorAll(".hit").forEach(function(r){
+      r.addEventListener("mouseenter", function(){
+        var i = +r.dataset.i, rect = box.getBoundingClientRect(), sv = box.querySelector("svg").getBoundingClientRect();
+        var scale = sv.width / W;
+        tip.innerHTML = cur[i].full + "<br>净销售 " + money(cur[i].v) + "<br>上期同位 " + money(cmp[i].v);
+        tip.style.left = ((L + slot * i + slot / 2) * scale + (sv.left - rect.left)) + "px";
+        tip.style.top = (y(Math.max(cur[i].v, cmp[i].v)) * scale) + "px";
+        tip.style.opacity = 1;
+      });
+      r.addEventListener("mouseleave", function(){ tip.style.opacity = 0; });
+    });
+  }
+
+  // ---------- 抽屉 ----------
+  function kpi(label, val, sub, delta){
+    return '<div><span>' + label + '</span><strong>' + val + '</strong>' + (delta !== undefined ? '<em class="' + pctCls(delta) + '">' + pct(delta) + '</em> ' : '') + '<small>' + sub + '</small></div>';
+  }
+  function openShop(i){
+    var s = SHOPS[i];
+    current = {title:s.name, days:s.days, prev:s.prev};
+    $("dw-title").textContent = "店铺详情 · " + s.name;
+    $("dw-sub").textContent = s.platform + " · 2026-11-01 至 2026-11-30 · ERP日销售口径";
+    $("dw-kpis").innerHTML = kpi("净销售额", money(s.net), "上期 " + money(s.prevNet), s.mom) + kpi("同比", pct(s.yoy), "去年同期 " + money(s.lastYear)) + kpi("大毛利率", (s.gm * 100).toFixed(1) + "%", "上期 " + ((s.gm + 0.008) * 100).toFixed(1) + "%") + kpi("订单数", s.orders.toLocaleString("zh-CN"), "客单价 " + Math.round(s.net / s.orders).toLocaleString("zh-CN"));
+    $("dw-subline").textContent = "占全公司净销售 " + (s.net / totalNet * 100).toFixed(1) + "% · 退款已按负值计入 · 店铺按“平台 + 店铺”区分";
+    $("dw-cmp-label").textContent = "上期同位（10/02—10/31）";
+    $("dw-table-title").textContent = "展开到类目 · 同一时间窗 · 按净销售额";
+    $("dw-thead").innerHTML = '<tr><th>类目</th><th class="num">净销售额</th><th class="num">占本店</th><th class="num">环比</th><th class="num">同比</th></tr>';
+    $("dw-tbody").innerHTML = s.cats.map(function(c){ return '<tr><td>' + c.name + '</td><td class="num">' + money(c.net) + '</td><td class="num">' + (c.net / s.net * 100).toFixed(1) + '%</td><td class="num ' + pctCls(c.mom) + '">' + pct(c.mom) + '</td><td class="num ' + pctCls(c.yoy) + '">' + pct(c.yoy) + '</td></tr>'; }).join("");
+    $("dw-foot").innerHTML = '<b>开发说明：</b>店铺每日趋势与按类目拆分需新增后端（Django）店铺详情查询；前后端都要发布。';
+  }
+  function openCat(i){
+    var c = CAT_DATA[i];
+    current = {title:c.name, days:c.days, prev:c.prev};
+    $("dw-title").textContent = "品类详情 · " + c.name;
+    $("dw-sub").textContent = "2026-11-01 至 2026-11-30 · 吉客云货品分类 · ERP日销售口径";
+    var plats = {}; c.shops.forEach(function(x){ plats[x.platform] = 1; });
+    $("dw-kpis").innerHTML = kpi("净销售额", money(c.net), "上期 " + money(c.prevNet), c.mom) + kpi("同比", pct(c.yoy), "去年同期 " + money(c.lastYear)) + kpi("平台", Object.keys(plats).length + " 个", "有销售的平台") + kpi("店铺", c.shops.length + " 个", "有销售的店铺");
+    $("dw-subline").textContent = "占全部品类 " + (c.net / catTotal * 100).toFixed(1) + "% · 退款已按负值计入";
+    $("dw-cmp-label").textContent = "上期同位（10/02—10/31）";
+    $("dw-table-title").textContent = "平台店铺分布 · 同一时间窗 · 按净销售额（现有表格，新增走势列）";
+    $("dw-thead").innerHTML = '<tr><th>店铺</th><th class="num">净销售额</th><th class="num">贡献率</th><th class="num">净销量</th><th>走势</th></tr>';
+    $("dw-tbody").innerHTML = c.shops.map(function(x){ return '<tr><td>' + esc(x.name) + '</td><td class="num">' + money(x.net) + '</td><td class="num">' + (x.net / c.net * 100).toFixed(1) + '%</td><td class="num">' + x.qty + '</td><td>' + spark(x.spark, 80, 20) + '</td></tr>'; }).join("");
+    $("dw-foot").innerHTML = '<b>开发说明：</b>品类趋势后端已能按日/周统计，主要改前端；表内“走势”列需后端按店铺补每日数，可视情况先不做。';
+  }
+  function openDrawer(row){
+    if (lastRow) lastRow.classList.remove("selected");
+    lastRow = row; row.classList.add("selected");
+    gran = "day"; document.querySelectorAll(".seg button").forEach(function(b){ b.classList.toggle("active", b.dataset.g === "day"); });
+    if (row.dataset.kind === "shop") openShop(+row.dataset.idx); else openCat(+row.dataset.idx);
+    $("overlay").classList.add("open"); $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
+    drawChart();
+    $("dw-close").focus();
+  }
+  function closeDrawer(){
+    if (!$("drawer").classList.contains("open")) return;
+    $("overlay").classList.remove("open"); $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true");
+    if (lastRow){ lastRow.classList.remove("selected"); lastRow.focus(); }
+  }
+  document.addEventListener("click", function(e){ var row = e.target.closest && e.target.closest("tr.clickable"); if (row) openDrawer(row); });
+  document.addEventListener("keydown", function(e){
+    if (e.key === "Escape") closeDrawer();
+    if ((e.key === "Enter" || e.key === " ") && e.target.matches && e.target.matches("tr.clickable")){ e.preventDefault(); openDrawer(e.target); }
+  });
+  $("overlay").addEventListener("click", closeDrawer);
+  $("dw-close").addEventListener("click", closeDrawer);
+  document.querySelectorAll(".seg button").forEach(function(b){
+    b.addEventListener("click", function(){ gran = b.dataset.g; document.querySelectorAll(".seg button").forEach(function(x){ x.classList.toggle("active", x === b); }); drawChart(); });
+  });
+  window.__mockReady = true;
+})();
+</script>
+</body>
+</html>
