@@ -16,6 +16,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .auth import PrincipalEnvelopeError, verify_principal
 from .category import get_category_analysis, get_category_detail
+from .detail import drilldown
 from .consumers import execute_consumer_query, parse_consumer_body
 from . import subdivisions
 from .subdivision_analysis import get_subdivision_analysis
@@ -294,11 +295,41 @@ def category_detail(request: HttpRequest) -> JsonResponse:
     def execute(inner: HttpRequest) -> JsonResponse:
         principal, params = _category_common(inner)
         params["category"] = _first(inner.GET, "category", "") or ""
+        params.update(_detail_options(inner))
         payload, stable_revision, _cache_status = _consistent_read(lambda: get_category_detail(
             {**params, "productCodes": resolve_product_codes(params["productQueries"], principal)}, principal
         ), lambda: _cache_identity(inner, principal))
         return _json(payload, revision=stable_revision)
 
+    return _handle(execute, request)
+
+
+def _detail_options(request):
+    mode = _first(request.GET, "identityMode", "category")
+    if mode not in {"category", "summary"}:
+        raise SalesRequestError("identityMode 无效")
+    return {"identityMode": mode,
+            "previousStartDate": _first(request.GET, "previousStartDate"),
+            "previousEndDate": _first(request.GET, "previousEndDate"),
+            "categories": selected_values(request.GET, "scopeCategory", label="scopeCategory")}
+
+
+@require_GET
+def shop_detail(request: HttpRequest) -> JsonResponse:
+    def execute(inner):
+        principal, params = _category_common(inner)
+        params.update(_detail_options(inner))
+        for field in ("targetPlatform", "targetShop"):
+            value = _first(inner.GET, field, "") or ""
+            if not value or len(value) > 200 or "\x1f" in value:
+                raise SalesRequestError(f"{field} 不能为空且不能超过 200 字")
+            params[field] = value
+        payload, revision, _ = _consistent_read(lambda: {
+            "range": {"startDate": params["startDate"], "endDate": params["endDate"], "timezone": "Asia/Shanghai"},
+            "platform": params["targetPlatform"], "shop": params["targetShop"],
+            **drilldown({**params, "productCodes": resolve_product_codes(params["productQueries"], principal)}, principal),
+        }, lambda: _cache_identity(inner, principal))
+        return _json(payload, revision=revision)
     return _handle(execute, request)
 
 

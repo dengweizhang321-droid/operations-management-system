@@ -399,6 +399,17 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
         previous_daily = []
         year_ago_daily = []
         options = {"shops": [], "platforms": [], "categories": []}
+    outlet_trend_meta = None
+    if projection == "full":
+        # Mini trend per returned shop: one grouped read over the last <=30 days of the period.
+        from .detail import shop_trends
+        spark_params = {"startDate": max(period["startDate"], add_days(period["endDate"], -29)),
+                        "endDate": period["endDate"], **filters, "identityMode": "summary"}
+        pairs = [tuple(item["groupKey"].split("\x1f", 1)) for item in outlet_result["items"]]
+        trends, meta = shop_trends(spark_params, principal, pairs)
+        for item, pair in zip(outlet_result["items"], pairs):
+            item["daily"] = trends.get(pair)
+        outlet_trend_meta = {**meta, "startDate": spark_params["startDate"], "endDate": spark_params["endDate"]}
     payload: dict[str, object] = {
         "projection": projection,
         "range": range_name,
@@ -432,6 +443,7 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
             "shops": channel_result["pagination"],
             "platforms": platform_result["pagination"],
         },
+        "outletTrend": outlet_trend_meta,
         "daily": daily,
         "previousDaily": previous_daily,
         "yearAgoDaily": year_ago_daily,
