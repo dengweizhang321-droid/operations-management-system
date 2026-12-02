@@ -19,7 +19,7 @@
 .sales-detail-chart-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
 .sales-detail-legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--color-text-secondary); font-size: 12px; }
 .sales-detail-legend i { display: inline-block; width: 10px; height: 10px; margin-right: 4px; border-radius: 2px; background: var(--color-brand); vertical-align: -1px; }
-.sales-detail-legend i.line { width: 14px; height: 2px; border-radius: 0; background: #c9a26b; vertical-align: 3px; }
+.sales-detail-legend i.line { width: 14px; height: 2px; border-radius: 0; background: var(--sales-detail-compare, #c9a26b); vertical-align: 3px; }
 .sales-detail-drawer h3 { margin: 18px 0 8px; font-size: 13px; font-weight: 500; color: var(--color-text-secondary); }
 .sales-detail-drawer .data-table th,.sales-detail-drawer .data-table td { padding: 8px 10px; font-size: 12px; }
 .sales-detail-drawer .data-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }

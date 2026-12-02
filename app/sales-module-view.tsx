@@ -43,7 +43,7 @@ function SalesSubnav({ active, onChange }: { active: SalesTab; onChange: (tab: S
 }
 
 function ChannelAnalysisView({
-  shops, onOpenShop,
+  shops, onOpenShop, dimension, setDimension,
   channels,
   platforms,
   current,
@@ -51,6 +51,8 @@ function ChannelAnalysisView({
 }: {
   shops: SalesChannel[];
   onOpenShop: (item: SalesChannel) => void;
+  dimension: ChannelDimension;
+  setDimension: (dimension: ChannelDimension) => void;
   channels: SalesChannel[];
   platforms: SalesChannel[];
   current: SalesStats;
@@ -60,7 +62,6 @@ function ChannelAnalysisView({
     platform?: { total: number; returned: number; truncated: boolean };
   };
 }) {
-  const [dimension, setDimension] = useState<ChannelDimension>("shop");
   const rows = useMemo(
     () => [...(dimension === "shop" ? shops : dimension === "channel" ? channels : platforms)].sort((a, b) => b.netSalesCents - a.netSalesCents),
     [shops, channels, dimension, platforms],
@@ -208,6 +209,9 @@ function ChannelAnalysisView({
 export default function SalesView({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange }: { range: SalesRangeLabel; customStartDate: string; customEndDate: string; currentUser: CurrentUser | null; moduleView: SalesTab; onModuleViewChange: (view: SalesTab) => void }) {
   const apiRange = salesRangeMap[range];
   const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
+  const [channelDimension, setChannelDimension] = useState<ChannelDimension>("channel");
+  const wantShopTrend = moduleView === "channel" && channelDimension === "shop";
+  useEffect(() => { if (moduleView !== "channel") setDetailTarget(null); }, [moduleView]);
   const activeTab = moduleView;
   const usesSalesSummary = activeTab === "overview" || activeTab === "channel";
   const canManageTargets = canManageFinanceTargets(currentUser);
@@ -231,7 +235,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
     ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
     : "";
   const summaryKey = JSON.stringify([apiRange, customStartDate, customEndDate, filters.productQuery,
-    filters.platforms, filters.outletKeys, filters.categories, currentUser]);
+    filters.platforms, filters.outletKeys, filters.categories, currentUser, wantShopTrend]);
   const cachedSummaryEntry = useMemo(
     () => (principalKey ? readViewSnapshot<{ revision: string; payload: SalesSummaryProjection }>(principalKey, "sales-summary", summaryKey) : null),
     [principalKey, summaryKey],
@@ -325,6 +329,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
           const params = new URLSearchParams(query);
           if (projection === "core") params.set("view", "core");
           if (revision) params.set("expectedRevision", revision);
+          if (projection === "full" && wantShopTrend) params.set("includeOutletTrend", "1");
           let attempt = 0;
           const response = await fetchWithTransientRetry(`/api/sales/summary?${params}`, { cache: "no-store", signal: controller.signal }, {
             delaysMs: retryRemaining > 0 ? [1_000] : [],
@@ -412,7 +417,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
   const salesSubnav = <SalesSubnav active={activeTab} onChange={changeSalesTab} />;
   const sharedFilterBar = (capabilities?: { categories?: boolean; product?: boolean }, options: SalesSharedFilterOptions = salesFilterOptions) => <SalesFilterBar filters={filters} scopeKey={filterMetadataKey} key="sales-shared-filters" options={options} capabilities={capabilities} updating={usesSalesSummary && loading} scopeLabel={activeTab === "finance" ? "财报分析" : activeTab === "category" ? "品类分析" : activeTab === "channel" ? "渠道分析" : "销售总览"} onChange={updateFilters} />;
 
-  if (activeTab === "category") return <>{salesSubnav}{sharedFilterBar()}<Suspense fallback={<section className="panel data-state" role="status">正在打开品类分析…</section>}><SalesCategoryView identity={currentUser} key={JSON.stringify(currentUser)} startDate={customStartDate} endDate={customEndDate} filters={filters} onFiltersChange={updateFilters} onFilterOptionsChange={publishCategoryOptions} /></Suspense></>;
+  if (activeTab === "category") return <>{salesSubnav}{sharedFilterBar()}<Suspense fallback={<section className="panel data-state" role="status">正在打开品类分析…</section>}><SalesCategoryView identity={currentUser} range={apiRange} key={JSON.stringify(currentUser)} startDate={customStartDate} endDate={customEndDate} filters={filters} onFiltersChange={updateFilters} onFilterOptionsChange={publishCategoryOptions} /></Suspense></>;
   if (activeTab === "finance") return <>{salesSubnav}{sharedFilterBar({ categories: false, product: false }, financeFilterOptions ?? salesFilterOptions)}<Suspense fallback={<section className="panel data-state" role="status">正在打开财报分析…</section>}><FinanceAnalysisView identity={currentUser} key={JSON.stringify(currentUser)} customStartDate={customStartDate} customEndDate={customEndDate} selectedPlatforms={filters.platforms} selectedShopKeys={filters.outletKeys} onDimensionFiltersChange={updateFinanceDimensionFilters} onFilterOptionsChange={setFinanceFilterOptions} /></Suspense></>;
   if (activeTab === "targets") return <>{salesSubnav}<Suspense fallback={<section className="panel data-state" role="status">正在打开目标进度…</section>}><FinanceTargetSettingsView key={JSON.stringify(currentUser)} canManageTargets={canManageTargets} /></Suspense></>;
 
@@ -508,7 +513,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
       </>}
     </>;
     detailContent = activeTab === "channel" ? (
-      <div className="data-refresh-region" aria-busy={loading}>{detailSummary ? <ChannelAnalysisView shops={detailSummary.outlets ?? []} onOpenShop={item => { const [platform, shop] = item.groupKey.split("\u001f"); if (platform && shop) setDetailTarget({ kind: "shop", platform, shop }); }} channels={salesChannels} platforms={platforms} current={current} pagination={{ shop: detailSummary.groupPagination?.outlets, channel: detailSummary.groupPagination?.shops, platform: detailSummary.groupPagination?.platforms }} /> : <DashboardGridSkeleton title="核心指标已就绪，正在读取渠道明细…" kpiCount={0} tableRows={6} showChart={false} />}</div>
+      <div className="data-refresh-region" aria-busy={loading}>{detailSummary ? <ChannelAnalysisView dimension={channelDimension} setDimension={setChannelDimension} shops={detailSummary.outlets ?? []} onOpenShop={item => { const [platform, shop] = item.groupKey.split("\u001f"); if (platform && shop) setDetailTarget({ kind: "shop", platform, shop }); }} channels={salesChannels} platforms={platforms} current={current} pagination={{ shop: detailSummary.groupPagination?.outlets, channel: detailSummary.groupPagination?.shops, platform: detailSummary.groupPagination?.platforms }} /> : <DashboardGridSkeleton title="核心指标已就绪，正在读取渠道明细…" kpiCount={0} tableRows={6} showChart={false} />}</div>
     ) : detailSummary ? <><section className="split-panels data-refresh-region" aria-busy={loading}>
       <article className="panel">
         <SectionHeader title="渠道销售构成" note="按销售净额统计渠道占比，并展示各渠道净销售同比" />

@@ -101,7 +101,7 @@ export default function SalesDetailDrawer({ target, query, identity, onClose }: 
   const pagination = shop?.pagination ?? category?.pagination;
   const kpi = (label: string, main: string, sub: string, delta?: number | null) => <div><span>{label}</span><strong>{main}</strong>
     {delta !== undefined && <em className={tone(delta)}>{rate(delta)}</em>} <small>{sub}</small></div>;
-  return <Dialog open onClose={onClose} dialogId="sales-detail-drawer" ariaLabel={title} initialFocusRef={closeRef} className={`sales-detail-drawer${category ? " sales-detail-drawer-wide" : ""}`}>
+  return <Dialog open onClose={onClose} dialogId="sales-detail-drawer" ariaLabel={title} initialFocusRef={closeRef} className={`sales-detail-drawer${target.kind === "category" ? " sales-detail-drawer-wide" : ""}`}>
     <header>
       <button ref={closeRef} className="sales-detail-close" type="button" onClick={onClose} aria-label="关闭详情">×</button>
       <div><h2>{title}</h2><p>{subtitle}</p></div>
@@ -122,7 +122,7 @@ export default function SalesDetailDrawer({ target, query, identity, onClose }: 
             {kpi("店铺", `${category?.totals.shopCount ?? 0} 个`, "有销售的店铺")}
           </>}
         </section>
-        <p className="sales-detail-share">占{shop ? "全公司" : "全部品类"}净销售 {share(detail.shareRate)} · 退款已按负值计入{shop ? " · 店铺按“平台 + 店铺”区分" : ""}</p>
+        <p className="sales-detail-share">占当前筛选范围净销售 {share(detail.shareRate)} · 退款已按负值计入{shop ? " · 店铺按“平台 + 店铺”区分" : ""}</p>
         <DetailTrend data={detail} />
         {shop && <section><h3>展开到类目 · 同一时间窗 · 按净销售额</h3>
           <div className="data-table-wrap"><table className="data-table" data-column-filter-scope={shop.pagination.truncated ? "none" : "full"}><thead><tr><th>类目</th><th className="num">净销售额</th><th className="num">占本店</th><th className="num">环比</th><th className="num">同比</th></tr></thead>

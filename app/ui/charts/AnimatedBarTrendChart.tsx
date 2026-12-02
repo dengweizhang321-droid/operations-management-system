@@ -157,7 +157,7 @@ export function AnimatedBarTrendChart({
           );
         })}
         {comparisonLabel && <path d={items.map((item, index) => item.comparisonValue == null ? "" : `${index === 0 || items[index-1].comparisonValue == null ? "M" : "L"}${padLeft+slotW*(index+.5)},${yFor(item.comparisonValue)}`).join(" ")}
-          fill="none" stroke="#c9a26b" strokeWidth="2" strokeDasharray="5 4" pointerEvents="none" />}
+          fill="none" stroke="var(--ui-chart-compare, #c9a26b)" strokeWidth="2" strokeDasharray="5 4" pointerEvents="none" />}
       </svg>
 
       {activeItem && (
