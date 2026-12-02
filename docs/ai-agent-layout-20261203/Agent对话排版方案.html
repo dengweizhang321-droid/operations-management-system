@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent 对话排版</title>
+<style>
+:root{
+  --brand:#396149;--brand-hover:#293f32;--brand-soft:#f3f7f4;--brand-tint:#cce8d9;--brand-border:#abc4b4;
+  --ink:#33453a;--ink-2:#526959;--muted:#7b8780;--line:#e7ebe9;--line-2:#d7e1da;
+  --bg:#f5f7f6;--panel:#fff;--side:#f7f8f9;--focus:rgba(103,157,131,.35);
+  --warn:#a96518;--warn-soft:#fff5e9;--danger:#c83e4d;--danger-soft:#fff0f1;--ok:#16825d;--ok-soft:#eaf8f3;
+  --agent:#4a5a92;--agent-soft:#eef0fa;--nav:#1f2d25;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:13px/1.6 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:where(button,input,textarea,summary,[tabindex]):focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+svg{flex-shrink:0}
+.demo-banner{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:8px 16px;background:var(--warn-soft);color:var(--warn);font-size:12px;border-bottom:1px solid #f1dfc6}
+.demo-banner button{margin-left:auto;border:1px solid #e6cfae;background:#fff;color:var(--warn);border-radius:6px;padding:3px 10px;font-size:12px}
+.topnav{height:46px;background:var(--nav);display:flex;align-items:center;gap:22px;padding:0 18px;color:#c9d6ce;font-size:13px}
+.topnav b{background:#e8efe9;color:var(--brand-hover);padding:5px 12px;border-radius:8px;font-weight:600}
+.content{padding:10px 12px 12px}
+.wb{display:flex;height:calc(100vh - 37px - 46px - 22px);min-height:560px;background:#fff;border:1px solid var(--line);border-radius:13px;overflow:hidden;position:relative}
+
+/* 左栏（沿用已上线版本，略） */
+.side{width:248px;flex-shrink:0;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:12px 10px;gap:8px}
+.side .new{border:1px solid #dfe5e1;background:#fff;border-radius:9px;padding:9px 12px;text-align:left;color:#42604e}
+.side .s{background:#eff2f0;border-radius:7px;padding:6px 9px;color:#89978e;font-size:12px}
+.side h5{margin:10px 6px 2px;font-size:11px;color:#8b988f;font-weight:500}
+.side .row{padding:7px 8px;border-radius:7px;font-size:12px;color:#445c4c;display:flex;justify-content:space-between;gap:6px}
+.side .row.sel{background:#fff;box-shadow:0 1px 4px #24342a12}
+.side .row small{font-size:10px;color:var(--agent);background:var(--agent-soft);border-radius:4px;padding:0 5px;align-self:center}
+.side .note{margin-top:auto;font-size:11px;color:var(--muted);border-top:1px solid var(--line);padding-top:8px}
+
+/* 对话列 */
+.chat{flex:1;min-width:0;display:flex;flex-direction:column;position:relative}
+.titlebar{height:46px;flex-shrink:0;display:flex;align-items:center;gap:10px;padding:0 12px 0 10px;border-bottom:1px solid var(--line)}
+.titlebar h1{margin:0;font-size:14px;font-weight:600;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.ibtn{display:inline-grid;place-items:center;width:30px;height:30px;border:0;border-radius:7px;background:transparent;color:var(--muted)}
+.ibtn:hover{background:var(--brand-soft);color:var(--brand)}
+.pill{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border:1px solid var(--line);border-radius:14px;background:#fff;font-size:12px;color:var(--ink-2);white-space:nowrap}
+.pill:hover{border-color:var(--brand-border)}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.pill.warn .dot{background:var(--warn)}
+.tb-right{margin-left:auto;display:flex;align-items:center;gap:6px}
+.tbtn{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px;color:var(--ink-2)}
+.tbtn:hover{border-color:var(--brand-border);color:var(--brand)}
+.tbtn .n{font-size:10px;background:var(--brand-soft);color:var(--brand);border-radius:8px;padding:0 5px}
+
+.alert{margin:8px auto 0;width:min(100% - 32px,820px);padding:8px 12px;border-radius:8px;font-size:12px;background:var(--danger-soft);color:#9b3d48;display:none}
+.alert.show{display:block}
+
+.scroll{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
+.msgs{width:min(100%,820px);margin:0 auto;padding:18px 24px 10px}
+.u{display:flex;justify-content:flex-end;margin:6px 0 22px}
+.u div{max-width:80%;background:#f3f5f4;border:1px solid #edf0ee;border-radius:12px 3px 12px 12px;padding:10px 14px;color:#526159}
+.a{margin-bottom:26px;font-size:14px;line-height:1.85;color:#465a4d}
+.a h3{font-size:16px;margin:18px 0 8px;color:#344b3c}
+.a ul{padding-left:22px;margin:8px 0 14px}.a li{margin:5px 0}
+.a code{font-family:Consolas,monospace;font-size:12px;background:#eef4f0;color:#47755a;border-radius:4px;padding:2px 5px}
+.process{border:1px dashed #dbe4de;border-radius:9px;background:#fafcfb;font-size:12px;color:var(--muted);margin:4px 0 14px}
+.process summary{padding:7px 11px;cursor:pointer;list-style:none;display:flex;align-items:center;gap:8px}
+.process summary::-webkit-details-marker{display:none}
+.process ol{margin:0;padding:0 14px 10px 32px;line-height:1.8}
+.file{display:flex;align-items:center;gap:12px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0;background:#fff}
+.file .ic{width:30px;height:30px;border-radius:7px;display:grid;place-items:center;font-size:10px;font-weight:700;color:#fff}
+.file .ic.x{background:#2f7d4f}.file .ic.h{background:#d4612c}
+.file b{flex:1;min-width:0;font-weight:500;font-size:13px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.file small{color:var(--muted);font-size:11px}
+.file button{border:1px solid var(--line);background:#fff;border-radius:7px;padding:3px 10px;font-size:12px;color:var(--ink-2)}
+.file button:hover{border-color:var(--brand-border);color:var(--brand)}
+.foot{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin-top:10px;font-size:12px;color:var(--muted)}
+.foot button{border:0;background:transparent;color:var(--muted);font-size:12px;padding:2px 0;display:inline-flex;gap:5px;align-items:center}
+.foot button:hover{color:var(--brand)}
+.foot .sep{width:1px;height:12px;background:var(--line)}
+.meta{font-size:11px;color:#97a29b;margin-top:2px}
+.meta .ok{color:var(--ok)}
+
+/* 输入区 */
+.composer-area{width:min(100%,820px);margin:0 auto;padding:6px 24px 14px;flex-shrink:0}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.chip{font-size:11px;padding:2px 8px;border-radius:12px;background:var(--brand-soft);color:var(--brand);border:1px solid #dce8e0}
+.composer{border:1px solid var(--line-2);border-radius:14px;background:#fff;box-shadow:0 3px 16px #203b2b0a}
+.composer:focus-within{border-color:#96b6a2}
+.composer textarea{display:block;width:100%;min-height:50px;resize:none;border:0;outline:0;background:transparent;padding:12px 15px 2px;line-height:1.8}
+.composer textarea::placeholder{color:#9aa69e}
+.bar{display:flex;align-items:center;gap:4px;padding:6px 8px 8px 8px;flex-wrap:wrap}
+.c{position:relative}
+.c>button{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 9px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ink-2);font-size:12px;white-space:nowrap}
+.c>button:hover,.c.open>button{background:var(--brand-soft);border-color:#dce8e0;color:var(--brand)}
+.c>button.agent{background:var(--agent-soft);color:var(--agent);border-color:#dde2f3}
+.c>button[aria-pressed=true]{background:#fbf3e6;color:#8d6328;border-color:#efe1cb}
+.grow{flex:1}
+.send{width:34px;height:34px;border-radius:50%;border:0;background:var(--brand);color:#fff;display:grid;place-items:center}
+.pop{position:absolute;bottom:calc(100% + 8px);left:0;z-index:30;width:280px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 38px rgba(31,48,40,.16);padding:8px;display:none}
+.c.open .pop{display:block}
+.pop.r{left:auto;right:0}
+.pop h4{margin:4px 8px 6px;font-size:12px;color:var(--muted);font-weight:500}
+.opt{width:100%;display:flex;gap:10px;align-items:flex-start;border:0;background:transparent;border-radius:8px;padding:7px 8px;text-align:left}
+.opt:hover,.opt[aria-checked=true]{background:var(--brand-soft)}
+.opt b{display:block;font-weight:500}.opt small{display:block;font-size:11px;color:var(--muted)}
+.seg{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:2px 6px 6px}
+.seg button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 0;font-size:12px}
+.seg button[aria-checked=true]{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);font-weight:500}
+.hint{font-size:11px;color:var(--muted);padding:2px 8px 6px;margin:0}
+
+/* 图片拖入 */
+.drop{position:absolute;inset:8px;z-index:25;border:2px dashed var(--brand-border);border-radius:14px;background:rgba(243,247,244,.92);display:none;place-items:center;text-align:center;color:var(--brand);pointer-events:none}
+.drop.show{display:grid}
+.drop b{display:block;font-size:16px;margin-bottom:4px}
+.drop small{color:var(--muted)}
+.thumbs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.thumb{position:relative;width:64px;height:64px;border-radius:9px;border:1px solid var(--line);overflow:hidden;background:#f3f5f4}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb button{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;border:0;background:rgba(30,40,34,.7);color:#fff;font-size:11px;line-height:18px;padding:0}
+.thumb span{position:absolute;left:0;right:0;bottom:0;font-size:9px;background:rgba(30,40,34,.55);color:#fff;text-align:center}
+
+/* 右侧抽屉（产物 / 终端 / 过程 / 控制） */
+.drawer{width:0;flex-shrink:0;border-left:1px solid var(--line);background:#fff;overflow:hidden;transition:width .18s;display:flex;flex-direction:column}
+.drawer.open{width:360px}
+.drawer header{display:flex;align-items:center;gap:4px;padding:8px 8px 0;border-bottom:1px solid var(--line)}
+.drawer header button.tab{border:0;background:transparent;padding:8px 10px;font-size:12px;color:var(--muted);border-bottom:2px solid transparent}
+.drawer header button.tab[aria-selected=true]{color:var(--brand);border-bottom-color:var(--brand);font-weight:500}
+.drawer header .ibtn{margin-left:auto}
+.dbody{flex:1;overflow:auto;padding:12px 14px;font-size:12px;min-width:360px}
+.dbody h4{margin:12px 0 6px;font-size:12px;color:var(--muted);font-weight:500}
+.dbody details{border:1px solid var(--line);border-radius:8px;margin:6px 0;background:#fafbfa}
+.dbody summary{padding:8px 10px;cursor:pointer}
+.dbody details p{margin:0;padding:0 10px 10px;color:var(--ink-2)}
+.term{background:#1d2621;color:#cfe3d6;font:12px/1.6 Consolas,monospace;border-radius:8px;padding:10px;min-height:180px;white-space:pre}
+.dbody .frow{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)}
+
+/* 环境弹层 */
+.envpop{position:absolute;top:42px;left:10px;z-index:30;width:330px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 38px rgba(31,48,40,.16);padding:12px 14px;font-size:12px;display:none}
+.envpop.open{display:block}
+.envpop dl{display:grid;grid-template-columns:auto 1fr;gap:5px 12px;margin:0 0 10px}
+.envpop dt{color:var(--muted)}.envpop dd{margin:0}
+.envpop .tip{background:var(--warn-soft);color:var(--warn);border-radius:7px;padding:7px 9px;margin:8px 0;line-height:1.6}
+.envpop .row{display:flex;gap:8px;justify-content:flex-end}
+
+/* 方案说明 */
+.notes{max-width:1180px;margin:18px auto 30px;padding:0 16px}
+.notes h2{font-size:16px;margin:0 0 10px}
+.tw{overflow-x:auto;border-radius:10px}
+.notes table{width:100%;min-width:680px;border-collapse:collapse;background:#fff;border:1px solid var(--line);font-size:12px}
+.notes th,.notes td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.notes th{background:#f4f7f5;color:#698271;font-weight:500}
+.notes td:first-child{white-space:nowrap;font-weight:500}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#22332a;color:#fff;font-size:12px;padding:8px 14px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:50}
+.toast.show{opacity:.95}
+
+@media (max-width:1100px){.drawer.open{position:absolute;right:0;top:0;bottom:0;z-index:20;box-shadow:-10px 0 30px rgba(0,0,0,.1)}}
+@media (max-width:760px){
+  .side{display:none}.topnav{gap:12px;overflow:hidden}
+  .content{padding:8px}.wb{height:calc(100vh - 37px - 46px - 16px)}
+  .msgs,.composer-area{padding-left:12px;padding-right:12px}
+  .tbtn .l,.pill .l{display:none}
+  .drawer.open{width:100%}.dbody{min-width:0}
+  .c>button .l{display:none}
+  .pop{width:min(280px,calc(100vw - 40px))}
+}
+</style>
+</head>
+<body>
+<div class="demo-banner" role="note"><strong>Agent 模式排版方案 · 合成演示数据</strong><span>内容为示例；不连服务端、不执行任务。</span><button type="button" id="jump">查看调整说明 ↓</button></div>
+<nav class="topnav" aria-label="系统主导航（示意）"><b>AI 对话</b><span>协同执行 ▾</span><span>经营分析 ▾</span><span>商品与供应链 ▾</span><span>系统与智能 ▾</span></nav>
+<div class="content">
+<article class="wb" aria-label="Agent 对话工作台">
+  <aside class="side" aria-label="对话记录（沿用已上线版本）">
+    <button type="button" class="new">＋ 新对话</button>
+    <div class="s">⌕ 搜索对话标题</div>
+    <h5>功能 · 对话记录（沿用现版，此处从略）</h5>
+    <div class="row sel"><span>直饮机细分品类数据分析</span><small>Agent</small></div>
+    <div class="row"><span>志高助手 · 定时任务</span></div>
+    <div class="row"><span>京东开水器 SKU 分析</span><small>Agent</small></div>
+    <div class="row"><span>特睿思本月毛利率分析</span></div>
+    <p class="note">左栏不变，本方案只调整右侧对话区。</p>
+  </aside>
+
+  <section class="chat" aria-label="Agent 对话">
+    <!-- 一行细标题栏：取代现在的 7 块顶部内容 -->
+    <header class="titlebar">
+      <button type="button" class="ibtn" aria-label="收起会话栏" title="收起会话栏"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 4h18v16H3ZM9 4v16"/></svg></button>
+      <h1>直饮机细分品类数据分析</h1>
+      <button type="button" class="pill" id="envBtn" aria-expanded="false" title="执行环境"><span class="dot"></span><span>可用 · 执行</span><span class="l">· 全部店铺</span></button>
+      <div class="tb-right">
+        <button type="button" class="tbtn" data-tab="files" title="产物与附件"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 2h9l5 5v15H6zM14 2v6h6"/></svg><span class="l">产物</span><span class="n">2</span></button>
+        <button type="button" class="tbtn" data-tab="term" title="网页终端"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m4 17 6-5-6-5M12 19h8"/></svg><span class="l">终端</span></button>
+        <button type="button" class="tbtn" data-tab="ctrl" title="计划、子代理、思考、技能、回执"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><span class="l">控制</span></button>
+        <button type="button" class="ibtn" aria-label="刷新" title="刷新" data-toast="已刷新（演示）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 7A9 9 0 1 0 21 14M20 3v5h-5"/></svg></button>
+      </div>
+    </header>
+
+    <div class="envpop" id="envPop" role="dialog" aria-label="执行环境">
+      <dl>
+        <dt>状态</dt><dd>可用 · 执行模式</dd>
+        <dt>数据范围</dt><dd>未限定店铺，查询仍受账号数据权限约束</dd>
+        <dt>环境代际</dt><dd>3 / 7</dd>
+        <dt>本轮技能</dt><dd>品类细分分析 v4（已加载）</dd>
+      </dl>
+      <div class="tip">当前是保留的一期镜像：终端、文件面板和用户依赖需先采用镜像升级计划，或新建环境使用新镜像。</div>
+      <div class="row"><button type="button" class="tbtn" data-toast="重新连接（演示）">重新连接</button><button type="button" class="tbtn" data-toast="新建环境（演示）">新建环境</button></div>
+    </div>
+
+    <div class="alert" id="alert" role="alert">当前环境因权限变化被冻结，不能继续执行。请先核实原操作，不要重发原任务。</div>
+
+    <div class="scroll"><div class="msgs">
+      <div class="u"><div>帮我分析商用净饮水设备 2026 年 1–10 月的细分品类，导出 Excel 和 HTML</div></div>
+      <div class="a">
+        <details class="process"><summary>▸ 执行过程 · 14 条事件 · 用时 5 分 48 秒</summary><ol><li>读取市场榜单 1–10 月整月榜</li><li>按 SKU 聚合品牌、件数、均价</li><li>生成 Excel 与 HTML 报告</li></ol></details>
+        <h3>取数口径与未做的部分</h3>
+        <ul>
+          <li>范围是二级类目「商用净饮水设备」下，细分为立式、柜式、台式、步进式、轻商务、幼儿园的 SKU，用 2026 年 1–10 月整月榜。</li>
+          <li>品牌、件数、均价来自榜单 SKU 明细聚合，与月度销额约有 2% 的口径差。</li>
+          <li>未对未分类 SKU 做补标注后的重算，建议先补标注再看细分同比。</li>
+        </ul>
+        <div class="file"><span class="ic x">XLS</span><b>直饮机细分品类行业分析_2026年1-10月.xlsx</b><small>186 KB</small><button type="button" data-toast="下载（演示）">下载</button></div>
+        <div class="file"><span class="ic h">HTML</span><b>直饮机细分品类行业分析_2026年1-10月.html</b><small>94 KB</small><button type="button" data-toast="预览（演示）">预览</button><button type="button" data-toast="新窗口打开（演示）">新窗口</button><button type="button" data-toast="下载（演示）">下载</button></div>
+        <div class="foot">
+          <button type="button" data-toast="已复制（演示）">⧉ 复制</button>
+          <button type="button" data-toast="打开方法提炼（演示）">✦ 提炼为技能</button>
+          <span class="sep"></span>
+          <button type="button" data-tab="ctrl">协作代理 · 2</button>
+        </div>
+        <div class="meta"><span class="ok">● 本轮已完成</span> · 通用对话模型 A · 高 · 用时 5 分 48 秒 · 12-03 10:12</div>
+      </div>
+    </div></div>
+
+    <div class="drop" id="drop" aria-hidden="true"><div><b>松开即可添加图片</b><small>支持 PNG / JPG / WebP，最多 4 张；也可以直接 Ctrl+V 粘贴截图</small></div></div>
+    <div class="composer-area">
+      <div class="thumbs" id="thumbs"></div>
+      <div class="chips"><span class="chip">技能：品类细分分析 v4 ×</span><span class="chip">附件：榜单补充.xlsx ×</span></div>
+      <div class="composer">
+        <textarea rows="2" placeholder="向小特布置任务，/技能，@引用当前页…（Enter 发送）" aria-label="Agent 任务"></textarea>
+        <div class="bar">
+          <div class="c"><button type="button" aria-label="添加图片或附件" title="添加图片或附件（也可拖入、粘贴）" id="pick">📎</button><input type="file" id="fileIn" accept="image/png,image/jpeg,image/webp" multiple hidden></div>
+          <div class="c" data-pop><button type="button" class="agent"><span>Agent</span> ▾</button>
+            <div class="pop"><h4>对话模式</h4><button type="button" class="opt" role="radio" aria-checked="false" data-toast="切换到 Chat（演示）"><span><b>Chat</b><small>只读查询，快速问答</small></span></button><button type="button" class="opt" role="radio" aria-checked="true"><span><b>Agent</b><small>可执行计划、生成文件、调用技能</small></span></button></div></div>
+          <div class="c"><button type="button" id="planBtn" aria-pressed="false" title="开启后先出计划，确认后再执行">先出计划</button></div>
+          <div class="c" data-pop><button type="button">/ 技能</button>
+            <div class="pop"><h4>本轮技能（最多 3 项）</h4><button type="button" class="opt" role="checkbox" aria-checked="true"><span><b>品类细分分析</b><small>v4 · 已审核</small></span></button><button type="button" class="opt" role="checkbox" aria-checked="false"><span><b>京东差评归类</b><small>v2 · 已审核</small></span></button></div></div>
+          <div class="c" data-pop><button type="button"><span class="l">范围 ·</span> 全部店铺</button>
+            <div class="pop"><h4>本轮数据范围与店铺</h4><p class="hint">空白沿用账号授权；只能进一步收窄。改变范围会隔离旧消息与附件。</p><button type="button" class="opt" role="radio" aria-checked="true"><span><b>全部店铺</b></span></button><button type="button" class="opt" role="radio" aria-checked="false"><span><b>京东 · 指定店铺</b></span></button></div></div>
+          <div class="c" data-pop><button type="button"><span class="l">动作</span></button>
+            <div class="pop"><h4>本轮业务动作</h4><p class="hint">只勾选你明确要执行的事项；补缺和投递先预览再确认。</p><button type="button" class="opt" role="checkbox" aria-checked="false"><span><b>保存工作计划</b></span></button><button type="button" class="opt" role="checkbox" aria-checked="false"><span><b>生成补货草稿</b></span></button></div></div>
+          <span class="grow"></span>
+          <div class="c" data-pop><button type="button" id="mt"><span>通用对话模型 A · 高</span> ▾</button>
+            <div class="pop r"><h4>模型</h4>
+              <button type="button" class="opt" role="radio" aria-checked="true" data-m="通用对话模型 A"><span><b>通用对话模型 A</b><small>支持思考强度</small></span></button>
+              <button type="button" class="opt" role="radio" aria-checked="false" data-m="长上下文模型 B"><span><b>长上下文模型 B</b><small>支持思考强度</small></span></button>
+              <h4>思考强度</h4>
+              <div class="seg" role="radiogroup"><button type="button" role="radio" data-t="默认" aria-checked="false">默认</button><button type="button" role="radio" data-t="低" aria-checked="false">低</button><button type="button" role="radio" data-t="中" aria-checked="false">中</button><button type="button" role="radio" data-t="高" aria-checked="true">高</button></div>
+              <p class="hint">模型和思考强度合并成一个按钮；Chat 模式同样适用。</p>
+            </div></div>
+          <button type="button" class="send" aria-label="发送" data-toast="发送（演示，不执行）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="drawer" id="drawer" aria-label="侧边面板">
+    <header>
+      <button type="button" class="tab" role="tab" data-tab="files" aria-selected="true">产物</button>
+      <button type="button" class="tab" role="tab" data-tab="term" aria-selected="false">终端</button>
+      <button type="button" class="tab" role="tab" data-tab="ctrl" aria-selected="false">控制</button>
+      <button type="button" class="ibtn" id="closeDrawer" aria-label="关闭侧边面板">✕</button>
+    </header>
+    <div class="dbody" id="d-files">
+      <h4>本环境产物</h4>
+      <div class="frow"><span>直饮机细分品类行业分析_2026年1-10月.xlsx</span><span>下载</span></div>
+      <div class="frow"><span>直饮机细分品类行业分析_2026年1-10月.html</span><span>下载</span></div>
+      <h4>上传附件</h4>
+      <div class="frow"><span>榜单补充.xlsx</span><span>本轮使用 ✓</span></div>
+      <h4>工作文件（原“文件”页签）</h4>
+      <p style="color:var(--muted);margin:0">浏览 /ws 目录、上传、读取工作文件。</p>
+    </div>
+    <div class="dbody" id="d-term" hidden>
+      <h4>网页终端（原“终端”页签）</h4>
+      <div class="term">$ ls /ws/out
+直饮机细分品类行业分析_2026年1-10月.html
+直饮机细分品类行业分析_2026年1-10月.xlsx
+$ _</div>
+    </div>
+    <div class="dbody" id="d-ctrl" hidden>
+      <details open><summary>执行模式与计划 · 执行模式 · 计划版本 2</summary><p>原“执行模式与计划”面板整体搬到这里，计划草稿、版本历史、执行确认全部保留。</p></details>
+      <details><summary>协作代理 · 2 个子代理</summary><p>原代理树、消息、等待、交接产物。</p></details>
+      <details><summary>会话历史与思考</summary><p>读取会话树、克隆、压缩历史、导出；思考档请求 / 实际 / 待生效。</p></details>
+      <details><summary>Skills 状态与诊断</summary><p>原内容不变。</p></details>
+      <details><summary>公开联网研究</summary><p>原内容不变。</p></details>
+      <details><summary>上下文恢复清单</summary><p>原内容不变。</p></details>
+      <details><summary>控制回执 · 1</summary><p>原内容不变。</p></details>
+    </div>
+  </aside>
+</article>
+</div>
+
+<section class="notes" id="notes" aria-label="调整说明">
+  <h2>Agent 模式：顶部 7 块内容去哪了</h2>
+  <div class="tw"><table>
+    <thead><tr><th>现在的位置（顶部）</th><th>调整后</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>当前环境未限定店铺…</td><td>标题栏“环境”胶囊里显示“全部店铺 / 仅该店”，点开看完整说明</td><td>不再单独占一行</td></tr>
+      <tr><td>主代理本轮已完成 · 查看分析结果</td><td>最后一条回复底部显示“● 本轮已完成 · 模型 · 档位 · 用时 · 时间”</td><td>结果就在眼前，不需要“查看分析结果”跳转</td></tr>
+      <tr><td>提炼为 Skill 草稿 / 查看候选</td><td>回复底部操作栏“✦ 提炼为技能”</td><td>原提炼面板不变，只换入口</td></tr>
+      <tr><td>对话 / 文件 / 终端 页签</td><td>标题栏右侧“产物 · 终端”按钮，打开右侧面板；对话始终在中间</td><td>看文件或终端时不用离开对话</td></tr>
+      <tr><td>环境：可用 · 执行 · 重新连接</td><td>标题栏“环境”胶囊（绿点=可用、黄点=需注意），点开有重新连接、新建环境</td><td></td></tr>
+      <tr><td>一期镜像升级提示</td><td>环境胶囊变黄点，提示放在环境弹层里</td><td>不影响当前对话时不打扰</td></tr>
+      <tr><td>上下文恢复清单、控制回执、执行模式与计划、协作代理、会话历史与思考、Skills、联网研究</td><td>标题栏“控制”按钮 → 右侧面板，按原样折叠排列</td><td>功能一个不删，只是搬家</td></tr>
+      <tr><td>文件产物列表（原在消息下方）</td><td>回复里直接显示文件卡片：预览 / 新窗口 / 下载</td><td>参考你朋友那种样式</td></tr>
+      <tr><td>执行过程 · N 条事件</td><td>回复开头一行可展开的“执行过程 · 用时”</td><td></td></tr>
+      <tr><td>输入框下方</td><td>📎 · Agent ▾ · 先出计划 · / 技能 · 范围 · 动作 … 模型·思考 ▾ · 发送</td><td>“先出计划”= 计划模式开关；模型与思考强度合并成一个按钮（Chat 同步改）</td></tr>
+      <tr><td>图片（新增）</td><td>把图片拖到对话区任意位置、Ctrl+V 粘贴截图，或点 📎 选择；输入框上方显示缩略图，可单张移除，最多 4 张</td><td><b>Agent</b>：走现有附件上传，图片作为本轮附件；超过 512 KiB 的截图在浏览器里先压缩再上传。<b>Chat</b>：需补后端，把图片随本条消息发给模型，只对“视觉”类模型开放，选到非视觉模型时提示切换；图片只用于这一条，不进历史记录</td></tr>
+      <tr><td>冻结、待核实、错误提示</td><td>保留，在标题栏下方显示一条红/黄提示</td><td>这类必须让你看到，不收起来</td></tr>
+      <tr><td>标题栏</td><td>新增一行 46px 细标题栏（对话名 + 环境 + 产物/终端/控制 + 刷新）</td><td>现在顶部 7 块合计约 260px，换成这 1 行，对话区净多约 210px</td></tr>
+    </tbody>
+  </table></div>
+</section>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function(){
+  "use strict";
+  var $=function(id){return document.getElementById(id);};
+  var tt;
+  function toast(s){var el=$("toast");el.textContent=s;el.classList.add("show");clearTimeout(tt);tt=setTimeout(function(){el.classList.remove("show");},1600);}
+  function closePops(except){document.querySelectorAll(".c.open").forEach(function(c){if(c!==except)c.classList.remove("open");});if(except!=="env"){$("envPop").classList.remove("open");$("envBtn").setAttribute("aria-expanded","false");}}
+  function openTab(t){
+    $("drawer").classList.add("open");
+    ["files","term","ctrl"].forEach(function(k){$("d-"+k).hidden=k!==t;});
+    document.querySelectorAll(".drawer .tab").forEach(function(b){b.setAttribute("aria-selected",String(b.dataset.tab===t));});
+  }
+  document.addEventListener("click",function(e){
+    var path=e.composedPath();
+    var inPop=path.some(function(n){return n.nodeType===1&&(n.matches(".c[data-pop]")||n.id==="envPop"||n.id==="envBtn");});
+    if(!inPop)closePops(null);
+    var b=e.target.closest("button");if(!b)return;
+    if(b.dataset.toast)toast(b.dataset.toast);
+    if(b.dataset.tab)openTab(b.dataset.tab);
+    var c=b.parentElement;
+    if(c&&c.matches(".c[data-pop]")&&b===c.firstElementChild){var o=!c.classList.contains("open");closePops(c);c.classList.toggle("open",o);}
+    if(b.dataset.m){document.querySelectorAll("[data-m]").forEach(function(x){x.setAttribute("aria-checked",String(x===b));});upd();}
+    if(b.dataset.t){document.querySelectorAll("[data-t]").forEach(function(x){x.setAttribute("aria-checked",String(x===b));});upd();}
+  });
+  function upd(){var m=document.querySelector("[data-m][aria-checked=true]").dataset.m,t=document.querySelector("[data-t][aria-checked=true]").dataset.t;$("mt").firstElementChild.textContent=m+" · "+t;}
+  $("envBtn").addEventListener("click",function(){var o=!$("envPop").classList.contains("open");closePops("env");$("envPop").classList.toggle("open",o);this.setAttribute("aria-expanded",String(o));});
+  $("planBtn").addEventListener("click",function(){var p=this.getAttribute("aria-pressed")!=="true";this.setAttribute("aria-pressed",String(p));toast(p?"已开启：先出计划，确认后执行":"已关闭：直接执行");});
+  $("closeDrawer").addEventListener("click",function(){$("drawer").classList.remove("open");});
+  $("jump").addEventListener("click",function(){$("notes").scrollIntoView({behavior:"smooth"});});
+  document.addEventListener("keydown",function(e){if(e.key==="Escape"){closePops(null);$("drawer").classList.remove("open");}});
+
+  /* 图片：拖入 / 粘贴 / 选择（仅本地预览，不上传） */
+  var images=[], MAX=4, chat=document.querySelector(".chat"), depth=0;
+  function hasFiles(e){return e.dataTransfer&&Array.prototype.indexOf.call(e.dataTransfer.types||[],"Files")>=0;}
+  function addFiles(list){
+    var added=0;
+    Array.prototype.forEach.call(list||[],function(f){
+      if(!/^image\/(png|jpeg|webp)$/.test(f.type)){toast("只支持 PNG / JPG / WebP 图片");return;}
+      if(images.length>=MAX){toast("最多 4 张图片");return;}
+      images.push({name:f.name||"粘贴的截图.png",url:URL.createObjectURL(f),big:f.size>512*1024});added++;
+    });
+    if(added){renderThumbs();toast("已添加 "+added+" 张图片（演示，不上传）");}
+  }
+  function renderThumbs(){
+    $("thumbs").innerHTML=images.map(function(im,i){return '<div class="thumb" title="'+im.name.replace(/"/g,"&quot;")+'"><img alt="" src="'+im.url+'"><button type="button" aria-label="移除图片" data-rm="'+i+'">×</button>'+(im.big?'<span>将压缩</span>':'')+'</div>';}).join("");
+  }
+  $("thumbs").addEventListener("click",function(e){var b=e.target.closest("[data-rm]");if(!b)return;var i=+b.dataset.rm;URL.revokeObjectURL(images[i].url);images.splice(i,1);renderThumbs();});
+  chat.addEventListener("dragenter",function(e){if(!hasFiles(e))return;e.preventDefault();depth++;$("drop").classList.add("show");});
+  chat.addEventListener("dragover",function(e){if(!hasFiles(e))return;e.preventDefault();e.dataTransfer.dropEffect="copy";});
+  chat.addEventListener("dragleave",function(){depth=Math.max(0,depth-1);if(!depth)$("drop").classList.remove("show");});
+  chat.addEventListener("drop",function(e){if(!hasFiles(e))return;e.preventDefault();depth=0;$("drop").classList.remove("show");addFiles(e.dataTransfer.files);});
+  // 拖到对话区外不要让浏览器直接打开图片
+  window.addEventListener("dragover",function(e){if(hasFiles(e))e.preventDefault();});
+  window.addEventListener("drop",function(e){if(hasFiles(e))e.preventDefault();});
+  document.querySelector(".composer textarea").addEventListener("paste",function(e){
+    var files=[];Array.prototype.forEach.call((e.clipboardData&&e.clipboardData.items)||[],function(it){if(it.kind==="file"){var f=it.getAsFile();if(f)files.push(f);}});
+    if(files.length){e.preventDefault();addFiles(files);}
+  });
+  $("pick").addEventListener("click",function(){$("fileIn").click();});
+  $("fileIn").addEventListener("change",function(){addFiles(this.files);this.value="";});
+})();
+</script>
+</body>
+</html>
