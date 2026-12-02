@@ -1,0 +1,619 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 对话排版方案</title>
+<style>
+:root{
+  --brand:#396149;--brand-hover:#293f32;--brand-soft:#f3f7f4;--brand-tint:#cce8d9;--brand-border:#abc4b4;
+  --ink:#33453a;--ink-2:#526959;--muted:#7b8780;--line:#e7ebe9;--line-2:#d7e1da;
+  --bg:#f5f7f6;--panel:#fff;--side:#f7f8f9;--focus:rgba(103,157,131,.35);
+  --warn:#a96518;--warn-soft:#fff5e9;--danger:#c83e4d;--danger-soft:#fff0f1;--ok:#16825d;--ok-soft:#eaf8f3;
+  --nav:#1f2d25;--nav-ink:#c9d6ce;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font:13px/1.6 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:where(a,button,input,select,textarea,summary,[tabindex]):focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+svg{flex-shrink:0}
+
+/* 演示说明条 */
+.demo-banner{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:8px 16px;background:var(--warn-soft);color:var(--warn);font-size:12px;border-bottom:1px solid #f1dfc6}
+.demo-banner strong{font-weight:600}
+.demo-banner button{margin-left:auto;border:1px solid #e6cfae;background:#fff;color:var(--warn);border-radius:6px;padding:3px 10px;font-size:12px}
+
+/* 系统外壳（示意） */
+.app{display:flex;min-height:calc(100vh - 37px)}
+.sys-nav{width:64px;flex-shrink:0;background:var(--nav);color:var(--nav-ink);display:flex;flex-direction:column;align-items:center;gap:6px;padding:14px 0}
+.sys-nav .logo{width:34px;height:34px;border-radius:9px;background:var(--brand);color:#fff;display:grid;place-items:center;font-weight:700;margin-bottom:10px}
+.sys-nav a{width:44px;height:40px;border-radius:9px;display:grid;place-items:center;color:inherit;text-decoration:none;font-size:11px;opacity:.75}
+.sys-nav a.active{background:#33493c;color:#fff;opacity:1}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{height:56px;display:flex;align-items:center;gap:12px;padding:0 20px;background:#fff;border-bottom:1px solid var(--line)}
+.crumb{font-size:13px;color:var(--muted)}.crumb b{color:var(--ink);font-weight:600}
+.topbar .gsearch{margin-left:auto;width:230px;height:34px;border:1px solid var(--line);border-radius:8px;background:var(--brand-soft);display:flex;align-items:center;gap:8px;padding:0 10px;color:var(--muted);font-size:12px}
+.topbar .avatar{width:32px;height:32px;border-radius:50%;background:#e9efeb;display:grid;place-items:center;font-size:12px;color:var(--ink-2)}
+.content{flex:1;min-height:0;padding:10px 12px 12px}
+
+/* 对话工作台 */
+.wb{display:flex;flex-direction:column;height:calc(100vh - 37px - 22px);min-height:560px;background:var(--panel);border:1px solid var(--line);border-radius:13px;overflow:hidden;position:relative}
+.wb-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 18px;border-bottom:1px solid var(--line)}
+.wb-top>div{display:flex;align-items:center;gap:10px;min-width:0}
+.brand-mark{width:29px;height:29px;border-radius:9px;background:var(--brand-hover);color:var(--brand-tint);display:grid;place-items:center;flex-shrink:0}
+.wb-title{font-weight:600;font-size:15px}
+.wb-sub{font-size:12px;color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:36vw}
+.badge{font-size:11px;padding:1px 8px;border-radius:10px;background:var(--brand-soft);color:var(--brand);border:1px solid #dce8e0;white-space:nowrap}
+.badge.agent{background:#f1f3fb;color:#4a5a92;border-color:#dde2f3}
+.ibtn,.tbtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;background:transparent;color:var(--muted);font-size:12px;padding:6px;border-radius:6px}
+.ibtn:hover,.tbtn:hover{background:#f2f6f3;color:var(--brand)}
+.layout{flex:1;min-height:0;display:flex;position:relative}
+
+/* 左侧：对话记录 + 功能 */
+.side{width:256px;flex-shrink:0;display:flex;flex-direction:column;background:var(--side);border-right:1px solid var(--line);transition:margin .18s}
+.side.collapsed{margin-left:-256px}
+.side-head{padding:14px 12px 8px;display:grid;gap:10px}
+.new-btn{display:flex;align-items:center;gap:9px;border:1px solid #dfe5e1;background:#fff;padding:10px 12px;border-radius:9px;color:#42604e;font-weight:500}
+.new-btn:hover{border-color:var(--brand-border)}
+.new-btn kbd{margin-left:auto;font:10px/1.4 inherit;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:1px 5px;background:var(--side)}
+.search{display:flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid transparent;border-radius:7px;color:#89978e;background:#eff2f0}
+.search:focus-within{border-color:var(--brand-border);background:#fff}
+.search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font-size:12px}
+.side-scroll{flex:1;min-height:0;overflow:auto;padding:0 8px 8px;scrollbar-width:thin}
+.group-title{display:flex;align-items:center;justify-content:space-between;margin:14px 6px 4px;font-size:11px;color:#8b988f;letter-spacing:.02em}
+.group-title button{border:0;background:transparent;color:inherit;font-size:11px;padding:0 2px}
+.feat{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+.feat button{display:flex;align-items:center;gap:7px;border:0;background:transparent;border-radius:7px;padding:7px 8px;font-size:12px;color:var(--ink-2);text-align:left;min-width:0}
+.feat button span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.feat button:hover{background:#eaf0ec;color:var(--brand)}
+.feat button .lock{margin-left:auto;font-style:normal;font-size:10px;color:#a3aea7}
+.feat.hidden{display:none}
+.conv{display:flex;align-items:center;border-radius:7px;margin:1px 0}
+.conv:hover{background:#eef2f0}
+.conv.sel{background:#fff;box-shadow:0 1px 4px #24342a12}
+.conv>button:first-child{flex:1;min-width:0;display:flex;align-items:center;gap:8px;border:0;background:transparent;padding:8px;text-align:left}
+.conv .t{display:block;font-size:12px;color:#445c4c;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.conv .m{display:flex;gap:6px;align-items:center;font-size:10px;color:#8e9a92}
+.conv .mode{font-size:10px;padding:0 5px;border-radius:4px;background:#e7efe9;color:var(--brand)}
+.conv .mode.is-agent{background:#e8ebf7;color:#4a5a92}
+.conv .more{opacity:0;border:0;background:transparent;color:#a0aaa4;padding:4px 6px;border-radius:5px}
+.conv:hover .more,.conv.sel .more{opacity:1}
+.conv .more:hover{color:var(--danger)}
+.side-empty{font-size:11px;color:#8b988f;padding:8px 6px}
+.side-foot{border-top:1px solid var(--line);padding:10px 12px;display:flex;align-items:center;gap:9px;font-size:12px;color:var(--ink-2)}
+.side-foot .avatar{width:28px;height:28px;border-radius:50%;background:#e4ebe6;display:grid;place-items:center;font-size:11px}
+.side-foot small{display:block;color:var(--muted);font-size:10px;line-height:1.3}
+.side-foot .ibtn{margin-left:auto}
+
+/* 中间：对话 */
+.chat{flex:1;min-width:0;display:flex;flex-direction:column;position:relative}
+.float-tools{position:absolute;top:8px;z-index:5;display:flex;gap:2px;padding:2px;border-radius:9px;background:rgba(255,255,255,.85);backdrop-filter:blur(4px)}
+.float-tools.left{left:8px}.float-tools.right{right:14px}
+.crumb{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.crumb-conv{color:var(--ink-2)}
+.crumb .badge{margin-left:8px;display:inline-block;vertical-align:1px}
+.scroll{flex:1;min-height:0;overflow:auto;scrollbar-width:thin}
+.msgs{width:min(100%,860px);margin:0 auto;padding:18px 28px 12px}
+.msg{margin:6px 0 26px}
+.msg.user{display:flex;justify-content:flex-end;gap:10px}
+.msg.user .bubble{max-width:82%;padding:10px 15px;border:1px solid #edf0ee;border-radius:12px 3px 12px 12px;background:#f3f5f4;color:#526159;white-space:pre-wrap;overflow-wrap:anywhere}
+.uav{width:28px;height:28px;border-radius:50%;background:#eef1f0;color:#7f8a83;font-size:11px;display:grid;place-items:center;flex-shrink:0;margin-top:4px}
+.msg-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.msg-head strong{font-size:13px;color:#425b4b}
+.msg-head .meta{font-size:11px;color:var(--muted)}
+.answer{margin-left:39px;font-size:14px;line-height:1.85;color:#515f56}
+.answer p{margin:4px 0 12px}
+.answer table{border-collapse:collapse;width:100%;font-size:12px;margin:10px 0;border:1px solid #e3ebe6;border-radius:7px;overflow:hidden;font-variant-numeric:tabular-nums}
+.answer th,.answer td{padding:8px 11px;border-bottom:1px solid #e9eeeb;text-align:left}
+.answer th{background:#f4f7f5;font-weight:500;color:#698271}
+.think{margin:0 0 10px 39px;border:1px dashed #dbe4de;border-radius:8px;background:#fafcfb;font-size:12px;color:var(--muted)}
+.think summary{padding:6px 10px;cursor:pointer;list-style:none;display:flex;align-items:center;gap:6px}
+.think summary::-webkit-details-marker{display:none}
+.think p{margin:0;padding:0 12px 8px;line-height:1.7}
+.actions{display:flex;gap:14px;align-items:center;margin-top:4px}
+.actions .tbtn{padding-left:0;font-size:11px}
+.actions time{font-size:10px;color:#95a198}
+.empty{text-align:center;padding:9vh 10px 10px}
+.empty h3{margin:12px 0 4px;font-size:18px;color:#354a3d;font-weight:600}
+.empty p{margin:0 0 20px;color:var(--muted)}
+.sugg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;max-width:640px;margin:0 auto;text-align:left}
+.sugg button{border:1px solid var(--line);background:#fff;border-radius:10px;padding:12px;display:grid;gap:3px}
+.sugg button:hover{border-color:var(--brand-border);background:var(--brand-soft)}
+.sugg strong{font-size:13px;color:var(--ink)}.sugg span{font-size:11px;color:var(--muted)}
+
+/* 底部输入区 */
+.composer-area{width:min(100%,860px);margin:0 auto;padding:8px 28px 14px;flex-shrink:0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:7px}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:3px 8px;border-radius:12px;background:var(--brand-soft);color:var(--brand);border:1px solid #dce8e0}
+.chip button{border:0;background:transparent;color:inherit;padding:0;line-height:1}
+.chip.prompt{background:#fbf6ee;color:#8d6328;border-color:#efe1cb}
+.composer{border:1px solid var(--line-2);border-radius:14px;background:#fff;box-shadow:0 3px 16px #203b2b0a}
+.composer:focus-within{border-color:#96b6a2;box-shadow:0 0 0 2px #eef5f0}
+.composer textarea{display:block;width:100%;min-height:52px;max-height:160px;resize:none;border:0;outline:0;background:transparent;padding:12px 15px 4px;line-height:1.8;color:#42594c}
+.composer textarea::placeholder{color:#93a197}
+.bar{display:flex;align-items:center;gap:6px;padding:6px 8px 8px 10px;flex-wrap:wrap}
+.bar .sep{width:1px;height:18px;background:var(--line);margin:0 2px}
+.bar .grow{flex:1}
+.ctl{position:relative}
+.ctl>button{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--ink-2);font-size:12px;white-space:nowrap}
+.ctl>button:hover,.ctl.open>button{background:var(--brand-soft);border-color:#dce8e0;color:var(--brand)}
+.ctl>button .k{color:var(--muted)}
+.ctl>button .caret{opacity:.55}
+.ctl>button.warn{color:var(--warn)}
+.ctl>button.warn:hover,.ctl.open>button.warn{background:var(--warn-soft);border-color:#f1dfc6}
+.ctl>button:disabled{opacity:.45;cursor:not-allowed}
+.mode-sw{display:inline-flex;padding:2px;border-radius:8px;background:#eef2ef}
+.mode-sw button{border:0;background:transparent;border-radius:6px;padding:3px 10px;font-size:12px;color:var(--muted)}
+.mode-sw button[aria-pressed=true]{background:#fff;color:var(--brand);box-shadow:0 1px 3px #24342a1a;font-weight:500}
+.send{width:34px;height:34px;border-radius:10px;border:0;background:var(--brand);color:#fff;display:grid;place-items:center}
+.send:disabled{background:#c6d3cb;cursor:not-allowed}
+.send.stop{background:var(--brand-hover)}
+.note{display:flex;justify-content:space-between;gap:10px;margin-top:6px;font-size:11px;color:#97a29b}
+
+/* 弹层 */
+.pop{position:absolute;bottom:calc(100% + 8px);left:0;z-index:20;width:300px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 38px rgba(31,48,40,.16);padding:8px;display:none}
+.ctl.open .pop{display:block}
+.pop.right{left:auto;right:0}
+.pop h4{margin:4px 8px 6px;font-size:12px;color:var(--muted);font-weight:500}
+.opt{width:100%;display:flex;align-items:flex-start;gap:10px;border:0;background:transparent;border-radius:8px;padding:8px;text-align:left}
+.opt:hover{background:var(--brand-soft)}
+.opt[aria-checked=true]{background:var(--brand-soft)}
+.opt .dot{width:16px;height:16px;border-radius:50%;border:1.5px solid #b9c8be;margin-top:2px;flex-shrink:0;display:grid;place-items:center}
+.opt[aria-checked=true] .dot{border-color:var(--brand)}
+.opt[aria-checked=true] .dot::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--brand)}
+.opt b{display:block;font-weight:500;font-size:13px;color:var(--ink)}
+.opt small{display:block;font-size:11px;color:var(--muted);line-height:1.5}
+.opt:disabled{opacity:.45;cursor:not-allowed}
+.tag{display:inline-block;font-size:10px;padding:0 5px;border-radius:4px;background:#eef2ef;color:var(--ink-2);margin-left:5px;font-weight:400;vertical-align:1px}
+.tag.v{background:#eef0fa;color:#4a5a92}.tag.t{background:#fbf3e6;color:#8d6328}
+.pop-foot{border-top:1px solid var(--line);margin:6px -8px -8px;padding:8px 14px;font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;gap:8px}
+.pop-foot button{border:0;background:transparent;color:var(--brand);font-size:11px;padding:0}
+.seg{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:4px 6px 6px}
+.seg button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:7px 0;font-size:12px;color:var(--ink-2)}
+.seg button[aria-checked=true]{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);font-weight:500}
+.seg button:disabled{opacity:.4;cursor:not-allowed}
+.seg-desc{margin:2px 8px 6px;font-size:11px;color:var(--muted);line-height:1.6}
+.pop textarea{width:100%;min-height:74px;resize:vertical;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px;outline:0}
+.pop textarea:focus{border-color:var(--brand-border)}
+.pop .field{padding:4px 8px 8px}
+.pop .field label{display:block;font-size:11px;color:var(--muted);margin-bottom:4px}
+.pop .row{display:flex;justify-content:flex-end;gap:8px;padding:0 8px 6px}
+.btn{border:1px solid var(--line);background:#fff;border-radius:7px;padding:4px 12px;font-size:12px;color:var(--ink-2)}
+.btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+
+/* 右侧详情 */
+.details{width:280px;flex-shrink:0;border-left:1px solid var(--line);padding:14px 16px;overflow:auto;font-size:12px;display:none;background:#fff}
+.details.open{display:block}
+.details header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.details h3{margin:0;font-size:14px}
+.details h4{margin:14px 0 4px;font-size:12px;color:var(--muted);font-weight:500}
+.details p{margin:0;color:var(--ink-2)}
+.details dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:4px 10px}
+.details dt{color:var(--muted)}.details dd{margin:0;color:var(--ink)}
+
+/* 方案注释 */
+.notes{max-width:1180px;margin:18px auto 30px;padding:0 20px}
+.notes h2{font-size:16px;margin:0 0 10px}
+.notes table{width:100%;border-collapse:collapse;background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:12px}
+.notes th,.notes td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.notes th{background:#f4f7f5;color:#698271;font-weight:500;white-space:nowrap}
+.notes td:first-child{white-space:nowrap;font-weight:500}
+.st{font-size:11px;padding:1px 7px;border-radius:9px;white-space:nowrap}
+.st.reuse{background:var(--ok-soft);color:var(--ok)}.st.move{background:#eef2ff;color:#4a5a92}.st.new{background:var(--warn-soft);color:var(--warn)}
+
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#22332a;color:#fff;font-size:12px;padding:8px 14px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:50}
+.toast.show{opacity:.95}
+.scrim{display:none}
+
+@media (max-width:1100px){.details.open{position:absolute;right:0;top:0;bottom:0;z-index:15;box-shadow:-10px 0 30px rgba(0,0,0,.08)}}
+@media (max-width:760px){
+  .sys-nav{display:none}
+  .topbar{padding:0 12px}.topbar .gsearch{display:none}
+  .content{padding:10px}
+  .wb{height:calc(100vh - 37px - 20px)}
+  .side{position:absolute;left:0;top:0;bottom:0;z-index:16;margin-left:-270px;box-shadow:12px 0 30px rgba(0,0,0,.12)}
+  .side.mobile-open{margin-left:0}
+  .side.collapsed{margin-left:-270px}
+  .scrim.show{display:block;position:absolute;inset:0;background:rgba(20,30,25,.25);z-index:14}
+  .msgs,.composer-area{padding-left:12px;padding-right:12px}
+  .answer,.think{margin-left:0}
+  .sugg{grid-template-columns:1fr}
+  .bar .lbl{display:none}
+  .wb-sub{max-width:30vw}
+  .msgs{padding-top:44px}
+  .crumb>b,.crumb>.crumb-conv{max-width:42vw}
+  .crumb{font-size:12px;overflow:hidden}
+  .topbar .avatar{margin-left:auto}
+  .pop{width:min(300px,calc(100vw - 40px))}
+  .note span:last-child{display:none}
+}
+</style>
+</head>
+<body>
+<div class="demo-banner" role="note">
+  <strong>页面方案 · 合成演示数据</strong>
+  <span>会话、模型、回复均为示例；本文件不连接服务端、不调用模型、不保存任何设置。</span>
+  <button type="button" id="jumpNotes">查看排版说明 ↓</button>
+</div>
+
+<div class="app">
+  <nav class="sys-nav" aria-label="系统主导航（示意）">
+    <div class="logo">T</div>
+    <a href="#" title="工作流">工作</a><a href="#" title="BI 看板">BI</a><a href="#" title="销售分析">销售</a><a href="#" title="库存管理">库存</a><a href="#" class="active" title="AI 助理" aria-current="page">AI</a><a href="#" title="系统设置">设置</a>
+  </nav>
+  <div class="main">
+    <!-- AI 对话页不显示系统顶栏：当前对话以左栏高亮标识，模式见输入框下方切换 -->
+    <div class="content">
+      <article class="wb" aria-label="AI 对话工作台">
+        <!-- 不设标题栏：标题并入顶部面包屑，开关与刷新/详情为浮动小图标，不占高度 -->
+        <div class="layout">
+          <div class="scrim" id="scrim"></div>
+          <!-- 左侧：对话记录 + 功能 -->
+          <aside class="side" id="side" aria-label="对话记录与功能">
+            <div class="side-head">
+              <button type="button" class="new-btn" id="newChat"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 5v14M5 12h14"/></svg>新对话<kbd>Ctrl N</kbd></button>
+              <label class="search"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m21 21-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0"/></svg><input id="q" placeholder="搜索对话标题" aria-label="搜索对话标题"></label>
+            </div>
+            <div class="side-scroll">
+              <div class="group-title"><span>功能</span><button type="button" id="toggleFeat" aria-expanded="true">收起</button></div>
+              <div class="feat" id="feat">
+                <button type="button" data-toast="打开 AI 空间（演示）"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7h18v13H3zM3 7l3-4h12l3 4"/></svg><span>AI 空间</span></button>
+                <button type="button" data-toast="打开 Agent 工作流（演示）"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3v6m0 6v6M18 3v18M6 9h12M6 15h12"/></svg><span>Agent 工作流</span></button>
+                <button type="button" data-toast="打开全局记忆（演示）"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3a7 7 0 0 0-4 12.7V20h8v-4.3A7 7 0 0 0 12 3Z"/></svg><span>全局记忆</span></button>
+                <button type="button" data-toast="打开报告模板（演示）"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 2h9l5 5v15H6zM14 2v6h6"/></svg><span>报告模板</span><i class="lock" title="管理员">管</i></button>
+                <button type="button" data-toast="打开 Skill 管理（演示）"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m12 2 3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></svg><span>Skill 管理</span><i class="lock" title="管理员">管</i></button>
+                <button type="button" data-toast="打开 AI 定时任务（演示）"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/></svg><span>定时任务</span><i class="lock" title="管理员">管</i></button>
+              </div>
+              <div id="convList"></div>
+            </div>
+            <div class="side-foot">
+              <span class="avatar">运</span>
+              <div>运营负责人<small>管理员 · 全部数据范围</small></div>
+              <button type="button" class="ibtn" aria-label="AI 配置设置" data-toast="打开 配置设置（管理员）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg></button>
+            </div>
+          </aside>
+
+          <!-- 中间：对话 -->
+          <section class="chat" aria-label="对话内容">
+            <div class="float-tools left">
+              <button type="button" class="ibtn" id="toggleSide" aria-label="显示或收起左侧栏" title="显示/收起左侧栏" aria-expanded="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 4h18v16H3ZM9 4v16"/></svg></button>
+            </div>
+            <div class="float-tools right">
+              <button type="button" class="ibtn" aria-label="刷新" title="刷新" data-toast="已刷新（演示）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 7A9 9 0 1 0 21 14M20 3v5h-5"/></svg></button>
+              <button type="button" class="ibtn" id="toggleDetails" aria-label="对话详情" title="对话详情" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></svg></button>
+            </div>
+            <div class="scroll" id="scroll"><div class="msgs" id="msgs"></div></div>
+
+            <div class="composer-area">
+              <div class="chips" id="chips"></div>
+              <div class="composer">
+                <textarea id="input" rows="2" maxlength="12000" placeholder="向小特提问，或继续追问…（Enter 发送，Shift + Enter 换行）" aria-label="输入问题"></textarea>
+                <div class="bar">
+                  <div class="ctl"><button type="button" aria-label="添加附件" data-toast="选择附件（演示，不上传）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m21 11-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/></svg></button></div>
+
+                  <!-- 提示词设置 -->
+                  <div class="ctl" data-pop="prompt">
+                    <button type="button" aria-haspopup="dialog" aria-expanded="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5h16M4 10h10M4 15h16M4 20h7"/></svg><span class="lbl">提示词</span><span class="k" id="promptLbl">经营复盘</span><span class="caret">▾</span></button>
+                    <div class="pop" role="dialog" aria-label="提示词设置">
+                      <h4>本对话角色预设</h4>
+                      <div id="promptOpts" role="radiogroup"></div>
+                      <div class="field"><label for="extraPrompt">本对话附加要求（只作用于当前对话）</label><textarea id="extraPrompt" placeholder="例如：金额统一用万元，结论先行，每条附数据来源"></textarea></div>
+                      <div class="row"><button type="button" class="btn" id="clearExtra">清空</button><button type="button" class="btn primary" id="saveExtra">应用</button></div>
+                      <div class="pop-foot"><span>全局提示词与业务口径仍自动生效</span><button type="button" data-toast="打开 配置设置 → 全局提示词（管理员）">全局配置 ›</button></div>
+                    </div>
+                  </div>
+
+                  <span class="sep"></span>
+                  <div class="mode-sw" role="group" aria-label="对话模式">
+                    <button type="button" data-mode="chat" aria-pressed="true">Chat</button>
+                    <button type="button" data-mode="agent" aria-pressed="false">Agent</button>
+                  </div>
+                  <span class="grow"></span>
+
+                  <!-- 模型 -->
+                  <div class="ctl" data-pop="model">
+                    <button type="button" aria-haspopup="dialog" aria-expanded="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/></svg><span id="modelLbl">—</span><span class="caret">▾</span></button>
+                    <div class="pop right" role="dialog" aria-label="选择模型">
+                      <label class="search" style="margin:2px 4px 6px"><input id="modelQ" placeholder="搜索模型" aria-label="搜索模型"></label>
+                      <div id="modelOpts" role="radiogroup"></div>
+                      <div class="pop-foot"><span>切换后从下一条消息起生效</span></div>
+                    </div>
+                  </div>
+
+                  <!-- 思考强度 -->
+                  <div class="ctl" data-pop="think">
+                    <button type="button" aria-haspopup="dialog" aria-expanded="false" id="thinkBtn"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z"/></svg><span class="lbl">思考</span><span class="k" id="thinkLbl">中</span><span class="caret">▾</span></button>
+                    <div class="pop right" role="dialog" aria-label="思考强度">
+                      <h4>思考强度</h4>
+                      <div class="seg" id="thinkSeg" role="radiogroup"></div>
+                      <p class="seg-desc" id="thinkDesc"></p>
+                      <div class="pop-foot"><span>档位按所选模型能力提供；不显示私有思考</span></div>
+                    </div>
+                  </div>
+
+                  <!-- 权限 -->
+                  <div class="ctl" data-pop="perm">
+                    <button type="button" aria-haspopup="dialog" aria-expanded="false" id="permBtn"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5Z"/></svg><span class="lbl">权限</span><span class="k" id="permLbl">只读查询</span><span class="caret">▾</span></button>
+                    <div class="pop right" role="dialog" aria-label="权限设置" style="width:330px">
+                      <h4>本对话执行权限</h4>
+                      <div id="permOpts" role="radiogroup"></div>
+                      <div class="pop-foot"><span>所有模式都不超出账号数据范围</span></div>
+                    </div>
+                  </div>
+
+                  <button type="button" class="send" id="send" aria-label="发送" disabled><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+                </div>
+              </div>
+              <div class="note"><span>回答请结合数据来源与统计口径复核</span><span>Enter 发送 · Shift + Enter 换行</span></div>
+            </div>
+          </section>
+
+          <!-- 右侧：对话详情（按需打开） -->
+          <aside class="details" id="details" aria-label="对话详情">
+            <header><h3>对话详情</h3><button type="button" class="ibtn" id="closeDetails" aria-label="关闭">✕</button></header>
+            <h4>当前设置</h4>
+            <dl id="detailDl"></dl>
+            <h4>页面上下文</h4>
+            <p>销售分析 · 2026-06-01 至 2026-06-30 · 天猫</p>
+            <h4>会话与权限</h4>
+            <p>仅显示你有权访问的个人会话；查询按当前账号的数据范围执行。断线后核对原请求回执，不自动重发。</p>
+          </aside>
+        </div>
+      </article>
+    </div>
+  </div>
+</div>
+
+<section class="notes" id="notes" aria-label="排版说明">
+  <h2>排版说明与现状对照</h2>
+  <div style="overflow-x:auto;border-radius:10px"><table style="min-width:640px">
+    <thead><tr><th>区域</th><th>本方案</th><th>现状（app/ 实际组件）</th><th>改动性质</th></tr></thead>
+    <tbody>
+      <tr><td>左侧 · 顶部</td><td>新对话 + 搜索标题，固定在顶</td><td><code>ai-conversation-shell.tsx</code> 已有新对话、搜索</td><td><span class="st reuse">复用</span></td></tr>
+      <tr><td>左侧 · 功能</td><td>AI 空间、Agent 工作流、全局记忆，以及管理员可见的报告模板 / Skill / 定时任务；可收起</td><td>这些入口在 <code>ai-module-view.tsx</code> 的 subnav 页签里，AI 对话页隐藏 subnav，聊天时看不到</td><td><span class="st move">入口搬入左栏</span></td></tr>
+      <tr><td>左侧 · 对话记录</td><td>按 今天 / 昨天 / 近 7 天 / 更早 分组，置顶区；每行标 Chat / Agent</td><td>已合并 Chat 与 Agent 并按时间排序，但没有分组和置顶</td><td><span class="st new">分组为新增；置顶需后端字段</span></td></tr>
+      <tr><td>左侧 · 底部</td><td>账号、数据范围，齿轮进 配置设置</td><td>底部只有一行说明文字</td><td><span class="st move">轻改</span></td></tr>
+      <tr><td>底部 · 模式</td><td>Chat / Agent 切换放在输入框工具条左侧</td><td>已有，位置在发送键旁</td><td><span class="st reuse">复用，换位置</span></td></tr>
+      <tr><td>底部 · 模型</td><td>弹层列出模型，带 视觉 / 支持思考 标签，可搜索</td><td>已有 <code>SearchableSelect</code> 模型下拉（Chat 顶栏和输入框各有一个）</td><td><span class="st reuse">复用，去掉顶栏重复的那个</span></td></tr>
+      <tr><td>底部 · 思考强度</td><td>关 / 低 / 中 / 高 四档，按模型能力置灰</td><td>只在 Agent 的“会话历史与思考”折叠区里有思考档下拉，Chat 模式没有</td><td><span class="st new">Agent 前移到输入框；Chat 需后端支持</span></td></tr>
+      <tr><td>底部 · 权限</td><td>只读查询 / 计划后确认 / 授权内执行 三档</td><td>Agent 已有 计划模式 / 执行模式 及执行前确认，藏在“执行模式与计划”折叠区</td><td><span class="st move">Agent 前移；Chat 固定为只读</span></td></tr>
+      <tr><td>底部 · 提示词</td><td>本对话角色预设 + 本对话附加要求，链接到全局配置</td><td>只有管理员的 配置设置 → 全局提示词 / 业务口径，没有“每个对话”的提示词</td><td><span class="st new">新增，需后端保存到会话</span></td></tr>
+      <tr><td>顶部两行</td><td>AI 对话页不显示系统顶栏（面包屑、全局搜索、头像），也不设工作台标题栏。当前对话靠左栏高亮识别，模式看输入框下方切换；侧栏开关、刷新、对话详情为对话区角落浮动小图标，不占高度。其他页面顶栏不变</td><td>系统壳 <code>app/shell/</code> 的顶栏在所有页面显示；<code>ai-conversation-shell.tsx</code> 另有一整行 <code>ai-workbench-top</code></td><td><span class="st move">删两行，约多出 120px；系统壳需按页面隐藏顶栏</span></td></tr>
+      <tr><td>右侧详情</td><td>默认收起，点右上角 ⓘ 打开</td><td>已有</td><td><span class="st reuse">复用</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function(){
+  "use strict";
+  var $ = function(id){ return document.getElementById(id); };
+  var esc = function(s){ return String(s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]; }); };
+
+  /* ---------- 合成演示数据 ---------- */
+  var MODELS = [
+    { id:"m1", name:"通用对话模型 A", tags:["默认"], levels:["off","low","medium","high"] },
+    { id:"m2", name:"长上下文模型 B", tags:[], levels:["off","low","medium"] },
+    { id:"m3", name:"视觉模型 C", tags:["视觉"], levels:["off"] },
+    { id:"m4", name:"本地模型 D", tags:["本地"], levels:["off"] }
+  ];
+  var LEVELS = { off:"关", low:"低", medium:"中", high:"高" };
+  var LEVEL_DESC = { off:"直接回答，最快。适合简单查询。", low:"简短思考，速度与质量兼顾。", medium:"默认档。适合多步分析、对比与复盘。", high:"深入推理，耗时和 Token 更多。适合方案、预算等复杂问题。" };
+  var PERMS = [
+    { id:"read", name:"只读查询", desc:"只读取权限内数据并回答，不写入任何业务数据。", chat:true },
+    { id:"plan", name:"计划后确认", desc:"先给出执行计划，逐项确认后才执行写入或发送（对应 Agent 计划模式）。", chat:false },
+    { id:"auto", name:"授权内执行", desc:"在账号授权范围内直接执行；业务动作仍需各自的专用确认。", chat:false, warn:true }
+  ];
+  var PROMPTS = [
+    { id:"general", name:"通用助理", desc:"默认角色，按全局提示词工作" },
+    { id:"review", name:"经营复盘", desc:"结论先行，指标对比并给原因" },
+    { id:"report", name:"报告撰写", desc:"按报告模板结构输出，可导出" },
+    { id:"data", name:"数据核对", desc:"只列数据与口径，不做推断" }
+  ];
+  var now = Date.now(), H = 3600e3, D = 24*H;
+  var convs = [
+    { id:"c1", title:"6 月天猫销售复盘", mode:"chat", t:now-0.3*H, pin:true, model:"m1", think:"medium", perm:"read", prompt:"review",
+      msgs:[
+        { r:"user", c:"帮我复盘 6 月天猫销售，和 5 月对比" },
+        { r:"ai", think:"已读取销售分析 2026-06 与 2026-05 天猫数据，按 GMV、订单、客单价对比…", c:"<p><b>结论：</b>6 月天猫 GMV 环比 +12.4%，主要来自 618 大促期间客单价提升。</p><table><thead><tr><th>指标</th><th>5 月</th><th>6 月</th><th>环比</th></tr></thead><tbody><tr><td>GMV（万元）</td><td>286.0</td><td>321.5</td><td>+12.4%</td></tr><tr><td>订单数</td><td>9,820</td><td>10,150</td><td>+3.4%</td></tr><tr><td>客单价（元）</td><td>291</td><td>317</td><td>+8.9%</td></tr></tbody></table><p>数据来源：销售分析 · 天猫 · 合成示例数据。</p>" }
+      ]},
+    { id:"c2", title:"广东仓补货建议", mode:"agent", t:now-2*H, pin:false, model:"m1", think:"high", perm:"plan", prompt:"general",
+      msgs:[ { r:"user", c:"根据广东仓库存和近 30 天销量，给补货计划草稿" }, { r:"ai", think:"计划模式：先列出计划，等待确认后再保存草稿…", c:"<p>已生成 <b>计划版本 1</b>（3 个步骤），等待你确认后再写入补货草稿。</p>" } ]},
+    { id:"c3", title:"京东差评原因归类", mode:"chat", t:now-1.2*D, pin:false, model:"m2", think:"low", perm:"read", prompt:"data", msgs:[ { r:"user", c:"上周京东差评主要是什么原因？" }, { r:"ai", c:"<p>上周差评 37 条，前三原因：物流慢（14）、包装破损（9）、与描述不符（6）。（合成示例）</p>" } ]},
+    { id:"c4", title:"新品上市周报", mode:"chat", t:now-3*D, pin:false, model:"m1", think:"medium", perm:"read", prompt:"report", msgs:[] },
+    { id:"c5", title:"推广 ROI 异常排查", mode:"agent", t:now-5*D, pin:false, model:"m1", think:"medium", perm:"read", prompt:"general", msgs:[] },
+    { id:"c6", title:"5 月库存周转分析", mode:"chat", t:now-20*D, pin:false, model:"m2", think:"off", perm:"read", prompt:"review", msgs:[] }
+  ];
+  var cur = convs[0], seq = 7, sending = null;
+
+  /* ---------- 左侧记录 ---------- */
+  function groupOf(t){ var a=now-t; return a<D?"今天":a<2*D?"昨天":a<7*D?"近 7 天":"更早"; }
+  function renderList(){
+    var q = $("q").value.trim().toLowerCase();
+    var list = convs.filter(function(c){ return c.title.toLowerCase().indexOf(q) >= 0; }).sort(function(a,b){ return b.t-a.t; });
+    var groups = [], map = {};
+    list.forEach(function(c){ var g = c.pin ? "置顶" : groupOf(c.t); if(!map[g]){ map[g]=[]; groups.push(g); } map[g].push(c); });
+    groups.sort(function(a,b){ return (a==="置顶"?-1:0)-(b==="置顶"?-1:0); });
+    var html = "";
+    groups.forEach(function(g){
+      html += '<div class="group-title"><span>'+g+'</span><span>'+map[g].length+'</span></div>';
+      map[g].forEach(function(c){
+        var d = new Date(c.t), tm = groupOf(c.t)==="今天" ? d.toTimeString().slice(0,5) : (d.getMonth()+1)+"/"+d.getDate();
+        html += '<div class="conv'+(c===cur?' sel':'')+'"><button type="button" data-open="'+c.id+'"><span style="min-width:0;flex:1"><span class="t">'+esc(c.title)+'</span><span class="m"><span class="mode is-'+c.mode+'">'+(c.mode==="chat"?"Chat":"Agent")+'</span>'+tm+'</span></span></button><button type="button" class="more" data-pin="'+c.id+'" title="'+(c.pin?"取消置顶":"置顶")+'" aria-label="'+(c.pin?"取消置顶":"置顶")+' '+esc(c.title)+'">'+(c.pin?"★":"☆")+'</button><button type="button" class="more" data-del="'+c.id+'" aria-label="删除对话 '+esc(c.title)+'">✕</button></div>';
+      });
+    });
+    if(!list.length) html = '<p class="side-empty">'+(q?"没有匹配的对话标题。":"发送第一条消息后，会自动保存到这里。")+'</p>';
+    $("convList").innerHTML = '<div class="group-title" style="margin-top:16px"><span style="font-weight:600;color:#6c7e71">对话记录</span><span>'+convs.length+'</span></div>' + html;
+  }
+
+  /* ---------- 中间消息 ---------- */
+  var spark = '<span class="brand-mark"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg></span>';
+  function renderMsgs(){
+    var h = "";
+    if(!cur.msgs.length){
+      h = '<div class="empty">'+spark+'<h3>有什么需要一起解决？</h3><p>结合系统数据复盘经营，或把一个问题理清楚。</p><div class="sugg">'+
+        [["发现数据","当前有哪些数据可以查询？"],["分析当前页面","帮我分析当前页面，先确认数据范围"],["查看可用工具","帮助"]].map(function(s){ return '<button type="button" data-sugg="'+esc(s[1])+'"><strong>'+s[0]+'</strong><span>'+esc(s[1])+'</span></button>'; }).join("")+'</div></div>';
+    }
+    cur.msgs.forEach(function(m){
+      if(m.r==="user"){ h += '<div class="msg user"><div class="bubble">'+esc(m.c)+'</div><span class="uav">我</span></div>'; return; }
+      var model = MODELS.filter(function(x){ return x.id===(m.model||cur.model); })[0];
+      h += '<div class="msg"><div class="msg-head">'+spark+'<strong>小特</strong><span class="meta">'+esc(model?model.name:"")+(m.think? ' · 思考 '+LEVELS[m.level||cur.think] : '')+'</span></div>';
+      if(m.think) h += '<details class="think"><summary>💭 思考过程摘要</summary><p>'+esc(m.think)+'</p></details>';
+      h += '<div class="answer">'+m.c+'<div class="actions"><button type="button" class="tbtn" data-toast="已复制（演示）">复制</button><button type="button" class="tbtn" data-toast="重新生成（演示，不发送）">重新生成</button><time>'+(m.time||"刚刚")+'</time></div></div></div>';
+    });
+    $("msgs").innerHTML = h;
+    $("scroll").scrollTop = $("scroll").scrollHeight;
+  }
+
+  /* ---------- 底部控件 ---------- */
+  function model(){ return MODELS.filter(function(m){ return m.id===cur.model; })[0] || MODELS[0]; }
+  function renderControls(){
+    var m = model();
+    if(m.levels.indexOf(cur.think) < 0) cur.think = m.levels[m.levels.length-1];
+    if(cur.mode==="chat") cur.perm = "read";
+    $("modelLbl").textContent = m.name;
+    $("thinkLbl").textContent = LEVELS[cur.think];
+    var perm = PERMS.filter(function(p){ return p.id===cur.perm; })[0];
+    $("permLbl").textContent = perm.name;
+    $("permBtn").classList.toggle("warn", !!perm.warn);
+    $("promptLbl").textContent = PROMPTS.filter(function(p){ return p.id===cur.prompt; })[0].name;
+    document.querySelectorAll(".mode-sw button").forEach(function(b){ b.setAttribute("aria-pressed", String(b.dataset.mode===cur.mode)); });
+    document.title = cur.title + " · AI 对话";
+
+    var mq = $("modelQ").value.trim().toLowerCase();
+    $("modelOpts").innerHTML = MODELS.filter(function(x){ return x.name.toLowerCase().indexOf(mq)>=0; }).map(function(x){
+      var tags = x.tags.map(function(t){ return '<span class="tag'+(t==="视觉"?" v":"")+'">'+t+'</span>'; }).join("") + (x.levels.length>1 ? '<span class="tag t">支持思考</span>' : '');
+      return '<button type="button" class="opt" role="radio" aria-checked="'+(x.id===cur.model)+'" data-model="'+x.id+'"><span class="dot"></span><span><b>'+esc(x.name)+tags+'</b><small>思考档：'+x.levels.map(function(l){ return LEVELS[l]; }).join(" / ")+'</small></span></button>';
+    }).join("") || '<p class="side-empty">没有匹配的模型。</p>';
+
+    $("thinkSeg").innerHTML = Object.keys(LEVELS).map(function(l){
+      var ok = m.levels.indexOf(l) >= 0;
+      return '<button type="button" role="radio" aria-checked="'+(l===cur.think)+'" data-think="'+l+'"'+(ok?'':' disabled title="当前模型不支持"')+'>'+LEVELS[l]+'</button>';
+    }).join("");
+    $("thinkDesc").textContent = m.levels.length===1 ? "「"+m.name+"」不支持思考强度，已固定为“关”。" : LEVEL_DESC[cur.think];
+
+    $("permOpts").innerHTML = PERMS.map(function(p){
+      var dis = cur.mode==="chat" && !p.chat;
+      return '<button type="button" class="opt" role="radio" aria-checked="'+(p.id===cur.perm)+'" data-perm="'+p.id+'"'+(dis?' disabled':'')+'><span class="dot"></span><span><b>'+p.name+(p.warn?'<span class="tag t">谨慎</span>':'')+'</b><small>'+p.desc+(dis?' 切换到 Agent 后可选。':'')+'</small></span></button>';
+    }).join("");
+
+    $("promptOpts").innerHTML = PROMPTS.map(function(p){
+      return '<button type="button" class="opt" role="radio" aria-checked="'+(p.id===cur.prompt)+'" data-prompt="'+p.id+'"><span class="dot"></span><span><b>'+p.name+'</b><small>'+p.desc+'</small></span></button>';
+    }).join("");
+
+    var chips = '<span class="chip">销售分析 · 2026-06 · 天猫<button type="button" aria-label="移除页面上下文" data-toast="已移除上下文（演示）">✕</button></span>';
+    if(cur.extra) chips += '<span class="chip prompt" title="'+esc(cur.extra)+'">附加要求：'+esc(cur.extra.length>18?cur.extra.slice(0,18)+"…":cur.extra)+'<button type="button" aria-label="移除附加要求" data-clear-extra>✕</button></span>';
+    $("chips").innerHTML = chips;
+
+    $("detailDl").innerHTML = '<dt>模式</dt><dd>'+(cur.mode==="chat"?"Chat":"Agent")+'</dd><dt>模型</dt><dd>'+esc(m.name)+'</dd><dt>思考</dt><dd>'+LEVELS[cur.think]+'</dd><dt>权限</dt><dd>'+perm.name+'</dd><dt>提示词</dt><dd>'+$("promptLbl").textContent+(cur.extra?' + 附加要求':'')+'</dd>';
+    updateSend();
+  }
+  function updateSend(){
+    var b = $("send");
+    if(sending){ b.disabled=false; b.classList.add("stop"); b.setAttribute("aria-label","停止生成"); b.innerHTML='<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>'; return; }
+    b.classList.remove("stop"); b.setAttribute("aria-label","发送");
+    b.innerHTML='<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>';
+    b.disabled = !$("input").value.trim();
+  }
+  function renderAll(){ renderList(); renderMsgs(); renderControls(); }
+
+  /* ---------- 弹层 ---------- */
+  function closePops(except){
+    document.querySelectorAll(".ctl.open").forEach(function(c){ if(c!==except){ c.classList.remove("open"); c.firstElementChild.setAttribute("aria-expanded","false"); } });
+  }
+  document.querySelectorAll(".ctl[data-pop]").forEach(function(ctl){
+    ctl.firstElementChild.addEventListener("click", function(){
+      var open = !ctl.classList.contains("open");
+      closePops(ctl);
+      ctl.classList.toggle("open", open);
+      this.setAttribute("aria-expanded", String(open));
+      if(open && ctl.dataset.pop==="prompt") $("extraPrompt").value = cur.extra || "";
+      if(open && ctl.dataset.pop==="model") setTimeout(function(){ $("modelQ").focus(); }, 0);
+    });
+  });
+  document.addEventListener("click", function(e){
+    // composedPath 记录派发时的祖先；选项重绘后 target 已脱离 DOM，仍能判断点击发生在弹层内
+    var inside = e.composedPath().some(function(n){ return n.nodeType===1 && n.matches(".ctl[data-pop]"); });
+    if(!inside) closePops(null);
+  });
+  document.addEventListener("keydown", function(e){
+    if(e.key==="Escape"){ closePops(null); setMobileSide(false); }
+    if((e.ctrlKey||e.metaKey) && (e.key==="n"||e.key==="N")){ e.preventDefault(); newChat(); }
+  });
+
+  /* ---------- 事件委托 ---------- */
+  document.body.addEventListener("click", function(e){
+    var t = e.target.closest("button"); if(!t) return;
+    var d = t.dataset;
+    if(d.toast){ toast(d.toast); }
+    if(d.open){ cur = convs.filter(function(c){ return c.id===d.open; })[0]; stopSending(); setMobileSide(false); renderAll(); }
+    if(d.pin){ var c = convs.filter(function(x){ return x.id===d.pin; })[0]; c.pin=!c.pin; renderList(); }
+    if(d.del){
+      var i = convs.findIndex(function(x){ return x.id===d.del; });
+      if(i>=0 && confirm("删除对话「"+convs[i].title+"」？（演示，不会真的删除）")){ var was = convs[i]===cur; convs.splice(i,1); if(was){ cur = convs[0] || blank(); if(!convs.length) convs.push(cur); } renderAll(); }
+    }
+    if(d.model){ cur.model=d.model; renderControls(); toast("已切换模型，下一条消息起生效"); closePops(null); }
+    if(d.think){ cur.think=d.think; renderControls(); }
+    if(d.perm){ cur.perm=d.perm; renderControls(); closePops(null); }
+    if(d.prompt){ cur.prompt=d.prompt; renderControls(); }
+    if(d.sugg){ $("input").value=d.sugg; $("input").focus(); updateSend(); }
+    if(d.mode){ cur.mode=d.mode; renderControls(); renderList(); }
+    if(t.hasAttribute("data-clear-extra")){ cur.extra=""; renderControls(); }
+  });
+  $("modelQ").addEventListener("input", renderControls);
+  $("saveExtra").addEventListener("click", function(){ cur.extra=$("extraPrompt").value.trim(); renderControls(); closePops(null); toast(cur.extra?"附加要求已应用到本对话（演示）":"已清除附加要求"); });
+  $("clearExtra").addEventListener("click", function(){ $("extraPrompt").value=""; });
+  $("q").addEventListener("input", renderList);
+
+  function blank(){ return { id:"c"+(seq++), title:"新对话", mode:cur?cur.mode:"chat", t:Date.now(), pin:false, model:cur?cur.model:"m1", think:cur?cur.think:"medium", perm:"read", prompt:"general", msgs:[] }; }
+  function newChat(){ var c = blank(); convs.unshift(c); cur=c; stopSending(); setMobileSide(false); renderAll(); $("input").focus(); }
+  $("newChat").addEventListener("click", newChat);
+
+  /* ---------- 发送（仅本地演示回复） ---------- */
+  function stopSending(){ if(sending){ clearTimeout(sending); sending=null; } }
+  function send(){
+    if(sending){ stopSending(); var last=cur.msgs[cur.msgs.length-1]; if(last&&last.r==="ai"&&last.pending){ last.pending=false; last.c="<p>已停止生成。</p>"; } renderMsgs(); updateSend(); return; }
+    var v = $("input").value.trim(); if(!v) return;
+    if(cur.title==="新对话") cur.title = v.length>14 ? v.slice(0,14)+"…" : v;
+    cur.t = Date.now();
+    cur.msgs.push({ r:"user", c:v });
+    var p = PERMS.filter(function(x){ return x.id===cur.perm; })[0];
+    var ai = { r:"ai", pending:true, level:cur.think, model:cur.model, think: cur.think!=="off" ? "（演示）按「"+$("promptLbl").textContent+"」预设与「"+p.name+"」权限规划回答…" : "", c:'<p style="color:#8b988f">正在生成…</p>' };
+    cur.msgs.push(ai);
+    $("input").value=""; renderList(); renderMsgs(); renderControls();
+    sending = setTimeout(function(){
+      sending=null; ai.pending=false;
+      ai.c = "<p>这是<b>演示回复</b>，未调用任何模型。实际回答会按所选模型、思考强度「"+LEVELS[cur.think]+"」、权限「"+p.name+"」"+(cur.extra?"和本对话附加要求":"")+"执行。</p>";
+      renderMsgs(); updateSend();
+    }, 1400);
+    updateSend();
+  }
+  $("send").addEventListener("click", send);
+  $("input").addEventListener("input", updateSend);
+  $("input").addEventListener("keydown", function(e){ if(e.key==="Enter" && !e.shiftKey && !e.isComposing){ e.preventDefault(); if(sending || this.value.trim()) send(); } });
+
+  /* ---------- 侧栏 / 详情 / 功能折叠 ---------- */
+  var narrow = window.matchMedia("(max-width:760px)");
+  function setMobileSide(v){ $("side").classList.toggle("mobile-open", v); $("scrim").classList.toggle("show", v); }
+  $("toggleSide").addEventListener("click", function(){
+    if(narrow.matches){ var v=!$("side").classList.contains("mobile-open"); setMobileSide(v); this.setAttribute("aria-expanded", String(v)); }
+    else { var c=$("side").classList.toggle("collapsed"); this.setAttribute("aria-expanded", String(!c)); }
+  });
+  $("scrim").addEventListener("click", function(){ setMobileSide(false); });
+  $("toggleDetails").addEventListener("click", function(){ var o=$("details").classList.toggle("open"); this.setAttribute("aria-expanded", String(o)); });
+  $("closeDetails").addEventListener("click", function(){ $("details").classList.remove("open"); $("toggleDetails").setAttribute("aria-expanded","false"); });
+  $("toggleFeat").addEventListener("click", function(){ var h=$("feat").classList.toggle("hidden"); this.textContent=h?"展开":"收起"; this.setAttribute("aria-expanded", String(!h)); });
+  $("jumpNotes").addEventListener("click", function(){ $("notes").scrollIntoView({ behavior:"smooth" }); });
+
+  var tt;
+  function toast(s){ var el=$("toast"); el.textContent=s; el.classList.add("show"); clearTimeout(tt); tt=setTimeout(function(){ el.classList.remove("show"); }, 1800); }
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
