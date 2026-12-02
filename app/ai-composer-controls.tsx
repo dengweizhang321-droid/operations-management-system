@@ -149,14 +149,16 @@ function PromptForm({ settings, onApply, onOpenConfiguration }: { settings: Chat
 export function ThinkingControl({ value, supported, onSelect, disabled, note }: {
   value: string; supported: string[]; onSelect: (level: string) => void; disabled?: boolean; note?: ReactNode;
 }) {
-  const adjustable = supported.some(level => level !== "off");
-  const shown = adjustable ? value : "";
+  const hasAny = supported.length > 0;
+  const hasMulti = supported.some(level => level !== "off");
+  const shown = hasAny ? value : "";
   return <ComposerPopover label="思考" value={thinkingLabel(shown)} icon={<Icon name="think" />} disabled={disabled} title="思考强度" align="right">
     {close => <>
       <h4>思考强度</h4>
       <ComposerOptions label="思考强度" value={shown} onSelect={level => { onSelect(level); close(); }}
-        options={[{ value: "", label: "默认（模型配置）" }, ...supported.map(level => ({ value: level, label: thinkingLabel(level), disabled: !adjustable }))]} />
-      {!adjustable && <p className="ai-composer-note">当前模型不支持调节思考强度，将沿用模型配置。</p>}
+        options={[{ value: "", label: "默认（模型配置）" }, ...supported.map(level => ({ value: level, label: thinkingLabel(level), disabled: !hasAny }))]} />
+      {!hasAny && <p className="ai-composer-note">当前模型不支持调节思考强度，将沿用模型配置。</p>}
+      {hasAny && !hasMulti && <p className="ai-composer-note">当前模型仅支持默认或关闭思考；如需低/中/高档位，请在 AI 管理中配置该模型的推理参数格式。</p>}
       {note}
       <div className="ai-composer-pop-foot"><span>档位按所选模型能力提供；不显示私有思考</span></div>
     </>}

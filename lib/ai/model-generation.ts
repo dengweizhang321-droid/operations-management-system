@@ -20,9 +20,22 @@ export const DEFAULT_AI_GENERATION: AiGenerationOptions = {
   thinkingBudgetTokens: 4096, includeStreamUsage: false, systemPrompt: "",
 };
 export type AiMessageAttachmentInfo = { name: string; mimeType: string; sizeBytes: number; sha256: string };
+export type AiToolStepInfo = {
+  id?: string;
+  name: string;
+  title: string;
+  status: "running" | "succeeded" | "failed";
+  ok: boolean;
+  durationMs?: number;
+  summary?: string;
+  rowCount?: number;
+  truncated?: boolean;
+};
 export type AiExecutionInfo = {
   attachments?: AiMessageAttachmentInfo[];
+  toolSteps?: AiToolStepInfo[];
   inputTokens?: number | null; outputTokens?: number | null; reasoningTokens?: number | null;
+  cachedInputTokens?: number | null; cacheWriteTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;
   stopReason?: string; outputTruncated?: boolean;
   // execution_json is capped at 16384 bytes by ai_execution_bound

@@ -11,6 +11,7 @@ import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceH
 import { ComposerOptions, ComposerPopover, Icon, thinkingLabel } from "./ai-composer-controls";
 import { AiConversationComposer, useConversationSurface } from "./ai-conversation-shell";
 import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
+import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
@@ -123,6 +124,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [filePreviews, setFilePreviews] = useState<Record<string, string>>({});
   const [previewImage, setPreviewImage] = useState<{ name: string; url: string } | null>(null);
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
+  const [stagedFiles, setStagedFiles] = useState<{ id: string; fileName: string; mimeType: string; sizeBytes: number; base64: string; previewUrl?: string }[]>([]);
+  const [serverSearch, setServerSearch] = useState("");
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
   const dragDepthRef = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const draftInputRef = useRef<HTMLTextAreaElement>(null);
@@ -173,7 +178,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const controller = new AbortController();
     setLoading(true);
     void Promise.all([
-      piJson<{ items: PiSession[]; hasMore?: boolean }>(`sessions?limit=${listLimit}`, { signal: controller.signal }),
+      piJson<{ items: PiSession[]; hasMore?: boolean }>(`sessions?limit=${listLimit}${serverSearch ? `&q=${encodeURIComponent(serverSearch)}` : ""}`, { signal: controller.signal }),
       piJson<{ items: PiSkill[]; models: PiModel[]; scope?: PiScope }>("skills", { signal: controller.signal }),
     ]).then(([list, catalog]) => {
       if (controller.signal.aborted) return;
@@ -185,7 +190,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (recovered) { persistPending(pendingRef.current.filter(item => item !== createPending)); if (!selectedRef.current) selectSession(recovered.id); }
     }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [revision, listLimit, persistPending, selectSession]);
+  }, [revision, listLimit, serverSearch, persistPending, selectSession]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -294,12 +299,54 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const result = await mutate<{ session: PiSession }>("create", "sessions", frozen ? {} : { scope: piScopeFromDraft(scope, allowedScope), shopSelection });
     if (result) { selectSession(result.session.id); setNotice("新环境已创建。请填写本轮任务。"); }
   };
+  const renameSession = async (id: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed || !canWrite || busy) return;
+    setError("");
+    try {
+      const result = await piJson<{ session: PiSession }>(`sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: trimmed }),
+      });
+      setSessions(items => items.map(item => item.id === id ? { ...item, title: result.session.title } : item));
+      setDetail(current => current && current.session.id === id ? { ...current, session: { ...current.session, title: result.session.title } } : current);
+      setNotice(`Agent 会话已重命名为“${result.session.title}”。`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "重命名失败。");
+    }
+  };
   const send = async (event: FormEvent) => {
     event.preventDefault();
-    if (!writable || !detail || !draft.trim() || !modelId) return;
-    const id = sessionId;
-    const submitted = draft.trim();
-    const command = commandFromDraft(draft.trim());
+    const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
+    if (!writable || !submitted || !modelId) return;
+    let id = sessionId;
+    let uploadedIds = [...fileIds];
+    if (!detail) {
+      if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
+      const title = Array.from(submitted).slice(0, 40).join("") || "新对话";
+      const created = await mutate<{ session: PiSession }>("create", "sessions", { title, scope: piScopeFromDraft(scope, allowedScope), shopSelection });
+      if (!created) return;
+      id = created.session.id;
+      selectSession(id);
+      if (stagedFiles.length) {
+        const nextIds: string[] = [];
+        const previews: Record<string, string> = {};
+        for (const item of stagedFiles) {
+          const uploaded = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName: item.fileName, mimeType: item.mimeType, base64: item.base64 });
+          if (!uploaded) return;
+          nextIds.push(uploaded.file.id);
+          if (item.previewUrl) previews[uploaded.file.id] = item.previewUrl;
+        }
+        uploadedIds = nextIds;
+        setStagedFiles([]);
+        setFilePreviews(cur => ({ ...cur, ...previews }));
+      }
+      const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNotice("已自动创建 Agent 环境并接收任务，执行过程由服务端持续保存。"); }
+      return;
+    }
+    const command = commandFromDraft(submitted);
     const targetAgentId = workspaceRef.current?.targetAgentId;
     if (command || active || targetAgentId) {
       const target = workspaceRef.current?.targetAgent;
@@ -310,7 +357,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       return;
     }
     if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
-    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: draft.trim(), modelId, skillRefs, scope: desiredScope, shopSelection, fileIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
     if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNotice("任务已接收，执行过程由服务端持续保存。"); }
   };
   const abort = async () => {
@@ -337,12 +384,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     return () => window.removeEventListener("keydown", onKey);
   }, [previewImage]);
 
-  const canAttachFile = Boolean(writable && !active && detail && !attachmentEnvironmentChanged);
+  const canAttachFile = Boolean(writable && !active && (!detail || !attachmentEnvironmentChanged));
 
   const uploadSingleFile = async (file: File) => {
-    if (!writable || active || !detail || attachmentEnvironmentChanged) {
-      if (!detail) setError("请先新建或选择一个 Agent 环境后再拖入附件。");
-      else if (attachmentEnvironmentChanged) setError("更换范围或店铺后需先新建环境再上传附件。");
+    if (!writable || active || (detail && attachmentEnvironmentChanged)) {
+      if (detail && attachmentEnvironmentChanged) setError("更换范围或店铺后需先新建环境再上传附件。");
       return;
     }
     const id = sessionId;
@@ -367,6 +413,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (file.size > 512 * 1024) { setError("单个附件不能超过 512 KiB。"); return; }
       const bytes = new Uint8Array(await file.arrayBuffer());
       base64 = bytesToBase64(bytes);
+    }
+    if (!detail) {
+      const staged = { id: `staged-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, fileName, mimeType, sizeBytes: Math.round((base64.length * 3) / 4), base64, previewUrl: previewUrl || undefined };
+      setStagedFiles(items => [...items.slice(0, 7), staged]);
+      setNotice(`已暂存“${fileName}”，发送任务时将自动创建环境并上传。`);
+      return;
     }
     if (selectedRef.current !== id || busyRef.current) return;
     const result = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName, mimeType, base64 });
@@ -485,8 +537,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     entries: sessions.map(item => ({ id: item.id, title: item.title, updatedAt: item.updatedAt, status: stateLabel(item.latestOperationStatus ?? item.status) })),
     canNew: canWrite && storageReady && !busy && !pending.some(item => item.kind === "create"), busy,
     loading, hasMore: hasMoreSessions && listLimit < 100, headerKey, headerSlot, onNew: () => { void createSession(); }, onOpen: selectSession,
+    onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
     onDetails: () => setDetailsOpen(value => !value) });
+  const activePiTrigger = !mentionDismissed ? detectComposerTrigger(draft) : null;
+  const applyPiSuggestion = (item: ComposerSuggestion, startIndex: number) => {
+    setMentionIndex(0);
+    setMentionDismissed(false);
+    if (item.apply.kind === "replace") setDraft(item.apply.text);
+    else if (item.apply.kind === "insert") setDraft(`${draft.slice(0, startIndex)}${item.apply.text} `);
+    draftInputRef.current?.focus();
+  };
 
   return <section ref={rootRef} className={`ai-workbench ai-pi${embedded ? " ai-pi-embedded" : ""} ${shared ? "ai-conversation-controller" : ""} ${detailsOpen ? "is-details-open" : ""}`} aria-label="Pi Agent 工作区">
     {!shared && <header className="ai-workbench-top"><div><strong>Pi Agent</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新</button></header>}
@@ -531,7 +592,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           onPointerDown={() => { pointerScrolling.current = true; }} onPointerUp={() => { pointerScrolling.current = false; }} onPointerCancel={() => { pointerScrolling.current = false; }} onPointerLeave={() => { pointerScrolling.current = false; }}
           onKeyDown={event => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) pinned.current = false; if (event.key === "End") pinned.current = true; }}
           onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) pinned.current = true; else if (pointerScrolling.current) pinned.current = false; } }}><div className="ai-workbench-messages" ref={messageBody}>
-          {!messages.length && <div className="ai-workbench-empty ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>{detail ? "Agent 执行环境已就绪" : "选择或新建 Agent 环境"}</h3><p>选择模型与技能后提交任务，支持直接拖拽图片或表格文件进入工作区，也可用 /skill:技能标识 指定技能。</p></div>}
+          {!messages.length && <div className="ai-workbench-empty ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>{detail ? "Agent 执行环境已就绪" : "随时开始 Agent 任务"}</h3><p>{detail ? "输入任务或直接拖拽图片/表格文件进入工作区，也可用 /skill:技能标识 指定技能。" : "直接输入任务或拖入图片/文件即可自动创建隔离执行环境，也可先手动新建空闲环境。"}</p>{!detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>＋ 手动新建空闲环境</button>}</div>}
+          {!detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {models.find(m => m.id === modelId)?.name || "未选择"}、技能 {skillRefs.length} 项。直接发送任务将按当前配置自动建环境。</div>}
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Agent</strong></div>}
             <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</button></div></>}</div>
@@ -544,9 +606,22 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         <form className="ai-pi-composer" hidden={panel !== "chat"} onSubmit={event => { void send(event); }}>
           <AiConversationComposer
             dragActive={dragActive}
-            context={!!(skillRefs.length || fileIds.length || businessActions.length) && <div className="ai-composer-tray">
-              {fileIds.some(id => !!filePreviews[id]) && (
+            options={activePiTrigger ? <ComposerSuggestionMenu draft={draft} extraSkills={skills} activeIndex={mentionIndex} onSelect={applyPiSuggestion} /> : undefined}
+            context={!!(skillRefs.length || fileIds.length || stagedFiles.length || businessActions.length) && <div className="ai-composer-tray">
+              {(fileIds.some(id => !!filePreviews[id]) || stagedFiles.some(f => !!f.previewUrl)) && (
                 <div className="ai-composer-images" aria-label="本轮已附带图片">
+                  {stagedFiles.filter(f => !!f.previewUrl).map(item => (
+                    <div key={item.id} className="ai-composer-image-item">
+                      <button type="button" className="ai-composer-image-thumb" title={`${item.fileName}，点击预览`} onClick={() => setPreviewImage({ name: item.fileName, url: item.previewUrl! })}>
+                        <img src={item.previewUrl} alt={item.fileName} />
+                      </button>
+                      <span className="ai-composer-image-meta" title={item.fileName}>
+                        <strong>{item.fileName}</strong>
+                        <small>{formatAttachmentSize(item.sizeBytes)} · 发送时上传</small>
+                      </span>
+                      <button type="button" className="ai-composer-image-remove" aria-label={`移除暂存附件 ${item.fileName}`} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>×</button>
+                    </div>
+                  ))}
                   {fileIds.filter(id => !!filePreviews[id]).map(id => {
                     const file = detail?.files.find(item => item.id === id);
                     const name = file?.fileName || "图片附件";
@@ -564,9 +639,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                   })}
                 </div>
               )}
-              {(skillRefs.length > 0 || businessActions.length > 0 || fileIds.some(id => !filePreviews[id])) && (
+              {(skillRefs.length > 0 || businessActions.length > 0 || fileIds.some(id => !filePreviews[id]) || stagedFiles.some(f => !f.previewUrl)) && (
                 <div className="ai-composer-selection" aria-label="本轮已选内容">
                   {skillRefs.map(ref => <button type="button" key={ref.id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}
+                  {stagedFiles.filter(f => !f.previewUrl).map(item => <button type="button" key={item.id} className="ai-composer-chip-btn" onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>{item.fileName}（待上传） ×</button>)}
                   {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{detail?.files.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
                   {businessActions.map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setBusinessActions(ids => ids.filter(value => value !== id))}>{piBusinessChoices.find(choice => choice.value === id)?.label} ×</button>)}
                 </div>
@@ -578,7 +654,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               </button>
               <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />
             </>}
-            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="Agent 任务" value={draft} onChange={event => setDraft(event.target.value)} onPaste={handlePaste} placeholder="描述任务或提出问题，支持拖拽图片/文件、/skill:技能、!命令" rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />}
+            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="Agent 任务" value={draft} onChange={event => { setDraft(event.target.value); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder="描述任务或提出问题，输入 / 选技能、@ 引用模块，支持拖拽图片/文件、!命令" rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => {
+              if (activePiTrigger) {
+                if (event.key === "Escape") { event.preventDefault(); setMentionDismissed(true); return; }
+                if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
+                if (event.key === "ArrowUp") { event.preventDefault(); setMentionIndex(i => i - 1); return; }
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  const option = document.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+                  if (option) { event.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
+                }
+              }
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
+            }} />}
             primaryAction={<div className="ai-composer-primary-group">
               {detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && (
                 <select className="ai-composer-queue-select" aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}>
@@ -591,15 +678,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                   <Icon name="stop" />
                 </button>
               )}
-              <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || !detail || !draft.trim() || !modelId || (!active && staleSkillSelection)}>
+              <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || (!draft.trim() && !stagedFiles.length) || !modelId || (!active && staleSkillSelection)}>
                 <Icon name="send" />
               </button>
             </div>}
             tools={<>
               {composerModeControl}
-              <details className="ai-pi-settings ai-composer-menu">
-                <summary>技能与上下文{skillRefs.length ? ` · ${skillRefs.length}` : ""}</summary>
-                <div className="ai-composer-popover">
+              <ComposerPopover label="技能与上下文" value={skillRefs.length ? String(skillRefs.length) : undefined} icon={<Icon name="spark" />} title="技能、范围与店铺设置" wide>
+                {() => <div className="ai-pi-popover-scroll">
                   <fieldset disabled={!writable || active}>
                     <legend>受管 Pi 技能包（每轮最多3项）</legend>
                     {skills.length ? skills.map(skill => {
@@ -617,8 +703,20 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                       </label>;
                     }) : <p>未发现已部署技能。请检查 Runner 与技能清单。</p>}
                   </fieldset>
-                  <fieldset disabled={!writable || active}><legend>本轮数据范围</legend><p>空白沿用当前环境与账号授权；填写后仅可进一步收窄。改变范围会隔离旧消息与附件；需要附件时，请先以所选范围新建环境。多个值用逗号分隔。</p>{([['warehouses', '仓库'], ['channels', '渠道'], ['platforms', '平台']] as const).map(([key, label]) => <label key={key}>{label}<input value={scope[key]} onChange={event => { setScope(values => ({ ...values, [key]: event.target.value })); setFileIds([]); }} /></label>)}</fieldset><fieldset disabled={!writable || active}><legend>本轮店铺</legend><div className="ai-pi-shop"><SearchableSelect ariaLabel="本轮店铺平台" value={shopPlatform} onChange={value => { setShopPlatform(value as "京东" | "天猫"); setFileIds([]); }} options={[{ value: "京东", label: "京东" }, { value: "天猫", label: "天猫" }]} disabled={!writable || active} /><label>精确店铺名称<input value={shopName} maxLength={200} onChange={event => { setShopName(event.target.value); setFileIds([]); }} placeholder="输入完整精确店名" /></label></div><p>{shopSelection ? `本轮仅该店：${shopSelection.platform} / ${shopSelection.shop}` : "留空沿用当前环境店铺。新建环境时留空则不额外限定店铺。"}</p><p>更换店铺会建立新环境代际，隔离旧消息与附件；需要附件时，先选择店铺并新建环境。</p></fieldset></div></details>
-              {currentUser && ["operator", "admin"].includes(currentUser.role) && <details className="ai-composer-menu"><summary>本轮动作{businessActions.length ? ` · ${businessActions.length}` : ""}</summary><div className="ai-composer-popover"><fieldset className="ai-pi-business-choice" disabled={!writable || active || !!shopSelection || !!detail?.session.shopSelection}><legend>本轮业务动作</legend><p>首批业务需要未限定单店的执行环境及领域允许的数据权限；在任务中明确填写真实业务店铺。只选择你明确要求执行的事项。工作计划和补货草稿参数完整后直接保存；补缺及投递先展示预览，再确认一次。</p>{piBusinessChoices.map(choice => <label key={choice.value}><input type="checkbox" checked={businessActions.includes(choice.value)} onChange={() => setBusinessActions(items => items.includes(choice.value) ? items.filter(item => item !== choice.value) : [...items, choice.value])} />{choice.label}</label>)}</fieldset></div></details>}
+                  <fieldset disabled={!writable || active}><legend>本轮数据范围</legend><p>空白沿用当前环境与账号授权；填写后仅可进一步收窄。改变范围会隔离旧消息与附件；需要附件时，请先以所选范围新建环境。多个值用逗号分隔。</p>{([['warehouses', '仓库'], ['channels', '渠道'], ['platforms', '平台']] as const).map(([key, label]) => <label key={key}>{label}<input value={scope[key]} onChange={event => { setScope(values => ({ ...values, [key]: event.target.value })); setFileIds([]); }} /></label>)}</fieldset><fieldset disabled={!writable || active}><legend>本轮店铺</legend><div className="ai-pi-shop"><SearchableSelect ariaLabel="本轮店铺平台" value={shopPlatform} onChange={value => { setShopPlatform(value as "京东" | "天猫"); setFileIds([]); }} options={[{ value: "京东", label: "京东" }, { value: "天猫", label: "天猫" }]} disabled={!writable || active} /><label>精确店铺名称<input value={shopName} maxLength={200} onChange={event => { setShopName(event.target.value); setFileIds([]); }} placeholder="输入完整精确店名" /></label></div><p>{shopSelection ? `本轮仅该店：${shopSelection.platform} / ${shopSelection.shop}` : "留空沿用当前环境店铺。新建环境时留空则不额外限定店铺。"}</p><p>更换店铺会建立新环境代际，隔离旧消息与附件；需要附件时，先选择店铺并新建环境。</p></fieldset>
+                </div>}
+              </ComposerPopover>
+              {currentUser && ["operator", "admin"].includes(currentUser.role) && (
+                <ComposerPopover label="本轮动作" value={businessActions.length ? String(businessActions.length) : undefined} icon={<Icon name="bolt" />} title="本轮业务执行动作" wide>
+                  {() => <div className="ai-pi-popover-scroll">
+                    <fieldset className="ai-pi-business-choice" disabled={!writable || active || !!shopSelection || !!detail?.session.shopSelection}>
+                      <legend>本轮业务动作</legend>
+                      <p>首批业务需要未限定单店的执行环境及领域允许的数据权限；在任务中明确填写真实业务店铺。只选择你明确要求执行的事项。工作计划和补货草稿参数完整后直接保存；补缺及投递先展示预览，再确认一次。</p>
+                      {piBusinessChoices.map(choice => <label key={choice.value}><input type="checkbox" checked={businessActions.includes(choice.value)} onChange={() => setBusinessActions(items => items.includes(choice.value) ? items.filter(item => item !== choice.value) : [...items, choice.value])} />{choice.label}</label>)}
+                    </fieldset>
+                  </div>}
+                </ComposerPopover>
+              )}
               <button type="button" className="ai-composer-trigger" onClick={() => setDetailsOpen(value => !value)}><Icon name="sliders" /><span>会话与运行</span></button>
             </>}
             actions={<>

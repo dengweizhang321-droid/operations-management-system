@@ -126,12 +126,16 @@ def create_session(payload, principal):
 
 
 def listing(params, principal):
-    fields(params, {"limit"})
+    fields(params, {"limit", "q"})
     limit = number(params.get("limit", "30"), "limit", 1, 100)
     current_principal(principal)
     from django.db.models import OuterRef, Subquery
     latest = PiOperation.objects.filter(session_id=OuterRef("pk")).order_by("-seq").values("status")[:1]
-    rows = list(PiSession.objects.filter(owner_email=principal.email.lower()).annotate(
+    query = PiSession.objects.filter(owner_email=principal.email.lower())
+    q = params.get("q")
+    if isinstance(q, str) and q.strip():
+        query = query.filter(title__icontains=text(q, "q", 100))
+    rows = list(query.annotate(
         latest_operation_status=Subquery(latest)).order_by("-updated_at", "id")[:limit + 1])
     items = []
     for row in rows[:limit]:
@@ -144,6 +148,20 @@ def listing(params, principal):
             value["title"] = "已隔离会话"
         items.append(value)
     return {"items": items, "hasMore": len(rows) > limit}
+
+
+def rename_session(session_id, payload, principal):
+    fields(payload, {"title"}, {"title"})
+    new_title = text(payload["title"], "标题", 160)
+    get_session(session_id, principal)
+    with mutation(principal):
+        row = get_session(session_id, principal, lock=True)
+        if row.status == "frozen":
+            raise AiError("已隔离会话不能修改标题", "conflict", 409)
+        row.title = new_title
+        row.updated_at = timezone.now()
+        row.save(update_fields=["title", "updated_at"])
+        return {"session": session_record(row)}
 
 
 def detail(session_id, principal):

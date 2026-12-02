@@ -73,6 +73,12 @@ export default function AiModuleView({
 
   return <>
     {moduleView !== "assistant" && <div className="subnav ai-module-tabs" role="tablist" aria-label="AI 工作区">
+      <button
+        type="button"
+        className="ai-back-to-chat-btn"
+        aria-label="返回 AI 对话"
+        onClick={() => onModuleViewChange("assistant")}
+      >← 返回 AI 对话</button>
       {availableViews.map((view) => <button
         key={view}
         id={`ai-tab-${view}`}

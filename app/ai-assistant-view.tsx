@@ -13,8 +13,9 @@ import { DEFAULT_CHAT_SETTINGS, chatSettingsKey, chatSettingsRequestFields, norm
 import { readAiChatStream, AiChatStreamError } from "@/lib/ai/chat-stream";
 
 import AiModelGenerationFields from "./ai-model-generation-fields";
-import { DEFAULT_AI_GENERATION, MAX_AI_REPLY_CHARACTERS, type AiGenerationOptions, type AiExecutionInfo } from "@/lib/ai/model-generation";
+import { DEFAULT_AI_GENERATION, MAX_AI_REPLY_CHARACTERS, type AiGenerationOptions, type AiExecutionInfo, type AiToolStepInfo } from "@/lib/ai/model-generation";
 import { probeAttempt } from "@/lib/ai/model-probe-request";
+import type { CanvasPayload } from "./ai-artifact-canvas";
 
 type CurrentUser = AppCurrentUser;
 type AiModelProtocol = "openai_compatible" | "anthropic";
@@ -130,6 +131,7 @@ type AiConversationPageRequestOptions = {
   workspaceModule?: AiPageModule;
   page?: number;
   pageSize?: number;
+  q?: string;
   signal?: AbortSignal;
 };
 
@@ -220,8 +222,9 @@ export async function requestAiConversationPage(
 ): Promise<AiConversationPagePayload> {
   const page = options.page ?? 1;
   const pageSize = options.pageSize ?? 30;
+  const qParam = options.q?.trim() ? `&q=${encodeURIComponent(options.q.trim())}` : "";
   const response = await requestAiInitializationResponse(
-    () => fetcher(`/api/ai/conversations?page=${page}&pageSize=${pageSize}${options.workspaceModule ? `&workspaceModule=${options.workspaceModule}` : ""}`, {
+    () => fetcher(`/api/ai/conversations?page=${page}&pageSize=${pageSize}${options.workspaceModule ? `&workspaceModule=${options.workspaceModule}` : ""}${qParam}`, {
       cache: "no-store",
       signal: options.signal,
     }),
@@ -390,11 +393,17 @@ function channelKindLabel(kind: AiChannelKind): string {
   return ({ dingtalk_group_bot: "钉钉群机器人", wechat_work_group_bot: "企业微信群机器人", dingtalk_app: "钉钉应用（暂未启用）", wechat_work_app: "企业微信应用回调" })[kind];
 }
 
-function AiMessageArtifacts({ artifacts }: { artifacts: AiTableArtifact[] }) {
+function AiMessageArtifacts({ artifacts, onOpenCanvas }: { artifacts: AiTableArtifact[]; onOpenCanvas?: (payload: CanvasPayload) => void }) {
   if (artifacts.length === 0) return null;
   return <div className="ai-artifact-list" aria-label="本条回复的数据产物">
     {artifacts.map((artifact) => <section key={artifact.id} className="ai-artifact-card">
-      <header><div><strong>{artifact.title}</strong><small>来源工具：{artifact.sourceTool} · 展示 {artifact.rows.length}/{artifact.rowCount} 行{artifact.truncated ? " · 已截断" : ""}</small></div><a href={artifact.downloadUrl} download={artifact.fileName}>下载 CSV</a></header>
+      <header>
+        <div><strong>{artifact.title}</strong><small>来源工具：{artifact.sourceTool} · 展示 {artifact.rows.length}/{artifact.rowCount} 行{artifact.truncated ? " · 已截断" : ""}</small></div>
+        <span className="ai-artifact-card-actions">
+          {onOpenCanvas && <button type="button" className="ai-workbench-text" onClick={() => onOpenCanvas({ kind: "table", artifact })}>图表/画布</button>}
+          <a href={artifact.downloadUrl} download={artifact.fileName}>下载 CSV</a>
+        </span>
+      </header>
       <div className="ai-artifact-table-wrap">
         <table data-column-filter-scope={artifact.truncated ? "none" : "full"} data-column-filter-total={artifact.rowCount}><thead><tr>{artifact.columns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead><tbody>{artifact.rows.map((row, rowIndex) => <tr key={`${artifact.id}-${rowIndex}`}>{artifact.columns.map((column, columnIndex) => <td key={`${column}-${columnIndex}`}>{formatAiArtifactCell(row[columnIndex])}</td>)}</tr>)}</tbody></table>
       </div>
@@ -636,7 +645,7 @@ function AiAssistantView({
     }
   }, [currentUser, isAdmin]);
 
-  const loadConversations = useCallback(async (options: { page?: number; append?: boolean; signal?: AbortSignal } = {}) => {
+  const loadConversations = useCallback(async (options: { page?: number; append?: boolean; q?: string; signal?: AbortSignal } = {}) => {
     const page = options.page ?? 1;
     const generation = ++conversationGenerationRef.current;
     conversationControllerRef.current?.abort();
@@ -651,6 +660,7 @@ function AiAssistantView({
         workspaceModule,
         page,
         pageSize: 30,
+        q: options.q,
         signal: controller.signal,
       });
       if (controller.signal.aborted || generation !== conversationGenerationRef.current) return;
@@ -1003,7 +1013,7 @@ function AiAssistantView({
     stopRequestRef.current = null;
     const stopWasRequested = () => stopRequestRef.current?.controller === controller;
     setSending(true); setError(""); setNotice("");
-    setLiveAnswer({ prompt: displayPrompt, images: previewImages, content: "", stage: "正在连接", tools: [] });
+    setLiveAnswer({ prompt: displayPrompt, images: previewImages, content: "", stage: "正在连接", tools: [], toolSteps: [] });
     let deltaBuffer = "";
     let deltaTimer: ReturnType<typeof setTimeout> | undefined;
     const flushDelta = () => {
@@ -1027,11 +1037,37 @@ function AiAssistantView({
             return;
           }
           if (event === "reset") { clearTimeout(deltaTimer); deltaTimer = undefined; deltaBuffer = ""; }
+          else { flushDelta(); }
           setLiveAnswer(current => {
             if (!current) return current;
             if (event === "reset") return { ...current, content: "", stage: typeof value.stage === "string" ? value.stage : "正在生成" };
-            if (event === "status") return { ...current, stage: typeof value.stage === "string" ? value.stage : current.stage };
-            if (event === "tool" && value.ok === true && typeof value.title === "string") return { ...current, tools: [...current.tools, value.title].slice(0, 74) };
+            if (event === "status") return {
+              ...current,
+              stage: typeof value.stage === "string" ? value.stage : current.stage,
+              thinking: value.phase === "thinking" ? true : value.phase ? false : current.thinking,
+            };
+            if (event === "tool" && typeof value.title === "string") {
+              const step: AiToolStepInfo = {
+                id: typeof value.id === "string" ? value.id : undefined,
+                name: typeof value.name === "string" ? value.name : value.title,
+                title: value.title,
+                status: value.status === "running" ? "running" : value.ok === true ? "succeeded" : "failed",
+                ok: value.ok === true,
+                durationMs: typeof value.durationMs === "number" ? value.durationMs : undefined,
+                summary: typeof value.summary === "string" ? value.summary : undefined,
+                rowCount: typeof value.rowCount === "number" ? value.rowCount : undefined,
+                truncated: value.truncated === true ? true : undefined,
+              };
+              const existingSteps = current.toolSteps ?? [];
+              const idx = step.id ? existingSteps.findIndex(item => item.id === step.id) : -1;
+              const nextSteps = idx >= 0
+                ? existingSteps.map((item, i) => (i === idx ? step : item))
+                : [...existingSteps, step].slice(0, 24);
+              const nextTools = value.ok === true && !current.tools.includes(value.title)
+                ? [...current.tools, value.title].slice(0, 74)
+                : current.tools;
+              return { ...current, tools: nextTools, toolSteps: nextSteps, thinking: false };
+            }
             return current;
           });
         }, controller.signal)
@@ -1221,6 +1257,48 @@ function AiAssistantView({
     }
   };
 
+  const renameConversation = async (conversationId: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed || conversationBusy || conversationMutationRef.current || !canChat) return;
+    conversationMutationRef.current = true;
+    setBusyConversationId(conversationId); setError(""); setNotice("");
+    try {
+      const response = await fetch("/api/ai/conversations", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "rename", conversationId, title: trimmed }),
+      });
+      const payload = await response.json().catch(() => null) as { item?: AiConversationRecord; error?: string } | null;
+      if (!mountedRef.current) return;
+      if (!response.ok || !payload?.item) throw new Error(payload?.error || "重命名对话失败");
+      setConversationItems((items) => items.map((item) => item.id === payload.item?.id ? payload.item : item));
+      setNotice(`对话已重命名为“${payload.item.title}”。`);
+    } catch (reason) {
+      if (mountedRef.current) setError(reason instanceof Error ? reason.message : "重命名对话失败");
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const searchConversations = (q: string) => {
+    void loadConversations({ page: 1, q }).catch(() => undefined);
+  };
+
+  const saveMemoryFromChat = async (draftMemory: { kind: "preference" | "glossary" | "business_context"; key: string; content: string }) => {
+    setError(""); setNotice("");
+    const response = await fetch("/api/ai/memories", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ confirmed: true, kind: draftMemory.kind, key: draftMemory.key, content: draftMemory.content }),
+    });
+    const payload = await response.json().catch(() => null) as { item?: { key: string }; duplicate?: boolean; error?: string } | null;
+    if (!response.ok) throw new Error(payload?.error || "保存全局记忆失败");
+    if (mountedRef.current) {
+      setNotice(payload?.duplicate ? "相同全局记忆已存在，未重复写入。" : `已保存为全局记忆“${payload?.item?.key ?? draftMemory.key}”，后续提问自动生效。`);
+    }
+  };
+
   const deleteConversation = async (item: AiConversationRecord) => {
     if (conversationBusy || conversationMutationRef.current || !canChat || !window.confirm(`确定删除对话“${item.title}”吗？对话消息和生成的数据产物将一并删除，此操作无法撤销。`)) return;
     conversationMutationRef.current = true;
@@ -1392,10 +1470,13 @@ function AiAssistantView({
       onDraft={setMessageDraft} onSend={() => void sendMessage()} onStop={() => void stopMessage()}
       onNew={startNewConversation} onOpen={id => { setLiveAnswer(null); void openConversation(id); }}
       onDelete={id => { const item = conversationItems.find(item => item.id === id); if (item) void deleteConversation(item); }}
+      onRename={(id, title) => renameConversation(id, title)}
+      onSearch={searchConversations}
+      onSaveMemory={saveMemoryFromChat}
       onModel={id => void changeConversationModel(id)} onMore={() => void loadMoreConversations()}
       onExpand={id => void expandMessage(id)} onOlder={() => void loadOlderMessages()} onRefresh={() => { setLiveAnswer(null); void refresh(); }}
       onRemoveContext={() => setPageContext(null)}
-      renderArtifacts={id => { const message = messages.find(item => item.id === id); return <><AiMessageArtifacts artifacts={message?.artifacts ?? []} />{message && <><AiPromotionEvidenceCard message={message} /><AiPromotionReportLinks message={message} /></>}</>; }}
+      renderArtifacts={(id, openCanvas) => { const message = messages.find(item => item.id === id); return <><AiMessageArtifacts artifacts={message?.artifacts ?? []} onOpenCanvas={openCanvas} />{message && <><AiPromotionEvidenceCard message={message} /><AiPromotionReportLinks message={message} /></>}</>; }}
     />}
     {showManagement && (isAdmin ? <>
       <article className="panel ai-permission-card">

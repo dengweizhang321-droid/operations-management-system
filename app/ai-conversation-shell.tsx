@@ -12,6 +12,8 @@ export type ConversationSurface = {
   canNew: boolean; canDelete?: boolean; busy?: boolean; loading?: boolean; hasMore?: boolean;
   headerKey?: string; headerSlot?: ReactNode;
   onNew: () => void; onOpen: (id: string) => void; onDelete?: (id: string) => void;
+  onRename?: (id: string, title: string) => Promise<void> | void;
+  onSearch?: (query: string) => void;
   onMore?: () => void; onRefresh: () => void; onDetails?: () => void;
 };
 type Registration = { signature: string; read: () => ConversationSurface };
@@ -77,7 +79,30 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   const [narrow, setNarrow] = useState(false);
   const [featuresCollapsed, setFeaturesCollapsed] = useState(false);
   const [pins, setPins] = useState<string[]>([]);
+  const [renamingKey, setRenamingKey] = useState<string>("");
+  const [renameDraft, setRenameDraft] = useState<string>("");
+  const [previewAgentEntries, setPreviewAgentEntries] = useState<{ id: string; title: string; updatedAt?: string; status?: string }[]>([]);
+  const lastSearchRef = useRef("");
   const email = currentUser?.email ?? "anonymous";
+  const agentRegistered = Boolean(registered.agent);
+  useEffect(() => {
+    if (agentRegistered || !currentUser) return;
+    const controller = new AbortController();
+    void fetch("/api/ai/pi/sessions?limit=30", { cache: "no-store", signal: controller.signal })
+      .then(async (res) => (res.ok ? await res.json().catch(() => null) : null))
+      .then((payload: { items?: { id: string; title?: string; updatedAt?: string; status?: string; latestOperationStatus?: string }[] } | null) => {
+        if (controller.signal.aborted || !Array.isArray(payload?.items)) return;
+        const statusMap: Record<string, string> = { idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", succeeded: "已完成", failed: "失败", canceled: "已停止", frozen: "已冻结", unknown: "结果待核实" };
+        setPreviewAgentEntries(payload.items.map(item => ({
+          id: item.id,
+          title: item.title || "新对话",
+          updatedAt: item.updatedAt,
+          status: statusMap[item.latestOperationStatus ?? item.status ?? ""] ?? item.latestOperationStatus ?? item.status,
+        })));
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [agentRegistered, currentUser]);
   const canManage = currentUser?.role === "admin" && !currentUser.scopeRestricted;
   const publish = useCallback((key: ConversationMode, signature: string, read: () => ConversationSurface) => {
     setRegistered(current => current[key]?.signature === signature ? current : { ...current, [key]: { signature, read } });
@@ -103,10 +128,32 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
     try { localStorage.setItem(featuresKey(email), current ? "0" : "1"); } catch { /* Convenience only. */ }
     return !current;
   });
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed === lastSearchRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastSearchRef.current = trimmed;
+      (["chat", "agent"] as const).forEach(key => {
+        registered[key]?.read().onSearch?.(trimmed);
+      });
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [query, registered]);
+
+  const commitRename = async (entryMode: ConversationMode, entryId: string) => {
+    const nextTitle = renameDraft.trim();
+    setRenamingKey("");
+    if (!nextTitle) return;
+    await registered[entryMode]?.read().onRename?.(entryId, nextTitle);
+  };
+
   const toggleSide = () => { if (narrow) setHistoryOpen(value => !value); else setSideCollapsed(value => !value); };
   const sideExpanded = narrow ? historyOpen : !sideCollapsed;
   const surface = registered[mode]?.read();
-  const entries = (["chat", "agent"] as const).flatMap(key => (registered[key]?.read().entries ?? []).map(entry => ({ ...entry, mode: key })));
+  const entries = [
+    ...(registered.chat?.read().entries ?? []).map(entry => ({ ...entry, mode: "chat" as const })),
+    ...(registered.agent ? registered.agent.read().entries : previewAgentEntries).map(entry => ({ ...entry, mode: "agent" as const })),
+  ];
   entries.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
   const filtered = entries.filter(entry => entry.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
   const now = new Date();
@@ -158,20 +205,44 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
               const pinId = `${entry.mode}:${entry.id}`;
               const pinned = pins.includes(pinId);
               const tone = statusTone(entry.status);
+              const isRenaming = renamingKey === pinId;
               return <div key={pinId} className={`ai-workbench-history-row ${entry.mode === mode && entry.id === surface?.selectedId ? "is-selected" : ""} ${pinned ? "is-pinned-row" : ""}`}>
-                <button type="button" disabled={owner?.busy} onClick={() => { owner?.onOpen(entry.id); onMode(entry.mode); setHistoryOpen(false); }}>
-                  <span className="ai-history-row-text">
-                    <span className="ai-history-row-title-line">
-                      {tone !== "idle" && <i className={`ai-history-status-dot is-${tone}`} aria-hidden="true" />}
-                      <strong>{entry.title || "新对话"}</strong>
+                {isRenaming ? (
+                  <form className="ai-history-rename-form" onSubmit={(e) => { e.preventDefault(); void commitRename(entry.mode, entry.id); }}>
+                    <input
+                      aria-label={`重命名对话 ${entry.title}`}
+                      value={renameDraft}
+                      maxLength={120}
+                      autoFocus
+                      onChange={e => setRenameDraft(e.target.value)}
+                      onBlur={() => void commitRename(entry.mode, entry.id)}
+                      onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); setRenamingKey(""); } }}
+                    />
+                  </form>
+                ) : (
+                  <button type="button" disabled={owner?.busy} onClick={() => {
+                    if (entry.mode === "agent" && !owner) {
+                      try { localStorage.setItem(`ai-pi-v1:${email}:session`, entry.id); } catch { /* ignore */ }
+                    } else {
+                      owner?.onOpen(entry.id);
+                    }
+                    onMode(entry.mode);
+                    setHistoryOpen(false);
+                  }}>
+                    <span className="ai-history-row-text">
+                      <span className="ai-history-row-title-line">
+                        {tone !== "idle" && <i className={`ai-history-status-dot is-${tone}`} aria-hidden="true" />}
+                        <strong>{entry.title || "新对话"}</strong>
+                      </span>
+                      <small>{entry.mode === "chat" ? "Chat" : "Agent"}{entry.status ? ` · ${entry.status}` : entry.updatedAt ? ` · ${new Date(entry.updatedAt).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })}` : ""}</small>
                     </span>
-                    <small>{entry.mode === "chat" ? "Chat" : "Agent"}{entry.status ? ` · ${entry.status}` : entry.updatedAt ? ` · ${new Date(entry.updatedAt).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })}` : ""}</small>
-                  </span>
-                </button>
-                <div className="ai-history-row-actions">
+                  </button>
+                )}
+                {!isRenaming && <div className="ai-history-row-actions">
+                  {owner?.onRename && <button type="button" className="ai-workbench-rename" aria-label={`重命名对话 ${entry.title}`} title="重命名" disabled={owner.busy} onClick={() => { setRenamingKey(pinId); setRenameDraft(entry.title || ""); }}>✎</button>}
                   <button type="button" className={`ai-workbench-pin ${pinned ? "is-pinned" : ""}`} aria-pressed={pinned} aria-label={`${pinned ? "取消置顶" : "置顶"}对话 ${entry.title}`} title={pinned ? "取消置顶" : "置顶"} onClick={() => togglePin(pinId)}>{pinned ? "★" : "☆"}</button>
                   {owner?.canDelete && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${entry.title}`} title="删除" disabled={owner.busy} onClick={() => owner.onDelete?.(entry.id)}>×</button>}
-                </div>
+                </div>}
               </div>;
             })}
           </section>)}{!filtered.length && <p className="ai-history-empty">{query ? "已加载会话中没有匹配标题。" : "发送第一条消息后，会话会自动保存在这里。"}</p>}</div>

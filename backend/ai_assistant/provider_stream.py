@@ -16,14 +16,20 @@ def invalid(reason="sse_event_shape"):
 
 
 class ProviderStream:
-    def __init__(self, protocol, on_text):
-        self.protocol, self.on_text = protocol, on_text
+    def __init__(self, protocol, on_text, on_thinking=None):
+        self.protocol, self.on_text, self.on_thinking = protocol, on_text, on_thinking
+        self._thinking_notified = False
         self.decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self.buffer, self.done, self.started, self.stopped = "", False, False, False
         self.message = {"content": "", "reasoning_content": ""}
         self.calls, self.blocks, self.partial_json = {}, {}, {}
         self.closed_blocks = set()
         self.result, self.reason, self.text_count = {}, None, 0
+
+    def _notify_thinking(self):
+        if self.on_thinking and not self._thinking_notified:
+            self._thinking_notified = True
+            self.on_thinking()
 
     def text(self, value):
         if not isinstance(value, str):
@@ -119,6 +125,8 @@ class ProviderStream:
         if delta.get("reasoning_content") is not None:
             if not isinstance(delta["reasoning_content"], str):
                 raise invalid("sse_reasoning_shape")
+            if delta["reasoning_content"]:
+                self._notify_thinking()
             self.message["reasoning_content"] += delta["reasoning_content"]
         updates = delta.get("tool_calls")
         if updates is None:
@@ -178,6 +186,8 @@ class ProviderStream:
                 block[key] = block.get(key, "") + value
                 if key == "text":
                     self.text(value)
+                elif key == "thinking" and value:
+                    self._notify_thinking()
             elif delta_type == "input_json_delta" and block.get("type") == "tool_use" and isinstance(delta.get("partial_json"), str):
                 self.partial_json[index] = self.partial_json.get(index, "") + delta["partial_json"]
             else:
