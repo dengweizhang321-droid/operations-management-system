@@ -210,7 +210,6 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
   const apiRange = salesRangeMap[range];
   const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
   const [channelDimension, setChannelDimension] = useState<ChannelDimension>("channel");
-  const wantShopTrend = moduleView === "channel" && channelDimension === "shop";
   useEffect(() => { if (moduleView !== "channel") setDetailTarget(null); }, [moduleView]);
   const activeTab = moduleView;
   const usesSalesSummary = activeTab === "overview" || activeTab === "channel";
@@ -235,7 +234,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
     ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
     : "";
   const summaryKey = JSON.stringify([apiRange, customStartDate, customEndDate, filters.productQuery,
-    filters.platforms, filters.outletKeys, filters.categories, currentUser, wantShopTrend]);
+    filters.platforms, filters.outletKeys, filters.categories, currentUser]);
   const cachedSummaryEntry = useMemo(
     () => (principalKey ? readViewSnapshot<{ revision: string; payload: SalesSummaryProjection }>(principalKey, "sales-summary", summaryKey) : null),
     [principalKey, summaryKey],
@@ -329,7 +328,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
           const params = new URLSearchParams(query);
           if (projection === "core") params.set("view", "core");
           if (revision) params.set("expectedRevision", revision);
-          if (projection === "full" && wantShopTrend) params.set("includeOutletTrend", "1");
+          if (projection === "full") params.set("includeOutletTrend", "1");
           let attempt = 0;
           const response = await fetchWithTransientRetry(`/api/sales/summary?${params}`, { cache: "no-store", signal: controller.signal }, {
             delaysMs: retryRemaining > 0 ? [1_000] : [],
