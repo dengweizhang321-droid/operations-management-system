@@ -46,6 +46,7 @@ export type SalesStats = {
 };
 
 export type SalesChannel = {
+  daily?: Array<{ date: string; netSalesCents: number }> | null;
   groupKey: string;
   name: string;
   platform: string;

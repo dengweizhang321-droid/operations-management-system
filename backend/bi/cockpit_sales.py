@@ -13,6 +13,7 @@ from django.db.models import Count, F, Func, JSONField, Q, Sum, BigIntegerField,
 from django.db.models.functions import Coalesce, Length, Trim
 from django.utils import timezone
 
+from sales.detail import dense
 from sales.models import ErpProductMaster, SalesOrderLine
 from sales.query import add_days, add_years, metric_aggregates, revision_token, sales_queryset, serialize_metric
 from sales.summary import _custom_period, _period_for
@@ -341,6 +342,16 @@ def sales_projection(
             "yoy": _change(values["current"], values["yearAgo"]), "mom": _change(values["current"], values["previous"]),
             "categoryBasis": "jackyun_resolved_category"})
     categories.sort(key=lambda row: -(row["current"]["netSalesCents"] or 0))
+    spark_start = max(spec["current"]["startDate"], add_days(spec["current"]["endDate"], -29))
+    spark_rows = list(light_queryset.filter(business_date__gte=spark_start, business_date__lt=spec["current"]["endExclusive"])
+        .values("resolved_category", "business_date").annotate(net=Coalesce(Sum("allocated_amount_cents", output_field=BigIntegerField()), Value(0)))[:MAX_MEMBERS*30+1])
+    if len(spark_rows) > MAX_MEMBERS*30:
+        raise BiApiError("类目走势超过容量", code="capacity_exceeded", status=413)
+    spark_values = {}
+    for row in spark_rows:
+        spark_values.setdefault(row["resolved_category"] or "未分类", {})[row["business_date"].isoformat()] = _safe(int(row["net"]))
+    for item in categories:
+        item["daily"] = dense(spark_start, spec["current"]["endDate"], spark_values.get(item["name"], {}))
     current_window = {"current": spec["current"]}
     daily_rows = list(_query(current_window, principal, options, include_order_annotations=False).values("business_date").annotate(**_aggregates(current_window, include_order_quality=False)).order_by("business_date"))
     daily = [{"date": row["business_date"].isoformat(), **_metrics(row, "current", {**spec["current"], "days": 1}, include_order_quality=False)} for row in daily_rows]

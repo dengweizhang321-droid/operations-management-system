@@ -324,7 +324,7 @@ def _filter_options(period: dict[str, str], product_codes: list[str], principal:
     }
 
 
-def get_sales_summary(*, range_name: str, projection: str, start_date: str | None, end_date: str | None, product_queries: list[str], product_codes: list[str], platforms: list[str], shop: str | None, outlets: list[dict[str, str]], categories: list[str], principal: Principal | None = None, include_metadata: bool = True) -> dict[str, object]:
+def get_sales_summary(*, range_name: str, projection: str, start_date: str | None, end_date: str | None, product_queries: list[str], product_codes: list[str], platforms: list[str], shop: str | None, outlets: list[dict[str, str]], categories: list[str], principal: Principal | None = None, include_metadata: bool = True, include_shop_trend: bool = False) -> dict[str, object]:
     if range_name not in SALES_RANGES:
         raise SalesRequestError(f"range 必须是 {', '.join(['today', 'yesterday', 'last7', 'last15', 'last30', 'month', 'quarter', 'custom', 'all'])} 之一")
     if projection not in {"full", "dashboard", "core"}:
@@ -399,6 +399,17 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
         previous_daily = []
         year_ago_daily = []
         options = {"shops": [], "platforms": [], "categories": []}
+    outlet_trend_meta = None
+    if projection == "full" and include_shop_trend:
+        # Opt-in (sales channel/shop table only). Mini trend per returned shop: one grouped read over the last <=30 days of the period.
+        from .detail import shop_trends
+        spark_params = {"startDate": max(period["startDate"], add_days(period["endDate"], -29)),
+                        "endDate": period["endDate"], **filters, "identityMode": "summary"}
+        pairs = [tuple(item["groupKey"].split("\x1f", 1)) for item in outlet_result["items"]]
+        trends, meta = shop_trends(spark_params, principal, pairs)
+        for item, pair in zip(outlet_result["items"], pairs):
+            item["daily"] = trends.get(pair)
+        outlet_trend_meta = {**meta, "startDate": spark_params["startDate"], "endDate": spark_params["endDate"]}
     payload: dict[str, object] = {
         "projection": projection,
         "range": range_name,
@@ -443,6 +454,8 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
     }
     if previous:
         payload["previous"] = metrics["previous"]
+    if outlet_trend_meta:
+        payload["outletTrend"] = outlet_trend_meta
     return payload
 
 

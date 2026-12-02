@@ -9,6 +9,7 @@ analytics_patterns = [
     path("analysis-records/continuation", continuation, name="sales-analysis-continuation"),
     path("analysis-options", views.analysis_options, name="sales-analysis-options"),
     path("summary", views.summary, name="sales-summary"),
+    path("shop-detail", views.shop_detail, name="sales-shop-detail"),
     path("category-analysis", views.category_analysis, name="sales-category-analysis"),
     path("category-analysis/detail", views.category_detail, name="sales-category-detail"),
     path("category-analysis/subdivisions", views.category_subdivisions, name="sales-category-subdivisions"),

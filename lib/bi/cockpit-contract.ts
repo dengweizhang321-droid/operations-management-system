@@ -8,7 +8,7 @@ export type BiMetric = {
 };
 export type BiCashMetric = Pick<BiMetric, "netSalesCents" | "rowCount" | "coverage">;
 export type BiStore = { key: string; platform: string; name: string; current: BiMetric; previous: BiMetric; yearAgo: BiMetric; yoy: number | null; deltaCents: number | null; severity: string };
-export type BiCategory = { name: string; current: BiMetric; previous: BiMetric; yearAgo: BiMetric; yoy: number | null; mom: number | null; categoryBasis: string };
+export type BiCategory = { daily?: Array<{ date: string; netSalesCents: number }>; name: string; current: BiMetric; previous: BiMetric; yearAgo: BiMetric; yoy: number | null; mom: number | null; categoryBasis: string };
 export type ErpGoal = { id: string; basis: "erp_net_sales"; periodType: "year" | "month"; periodKey: string; platform: string; shopName: string; salesTargetCents: number; version: number; updatedAt: string };
 export type BiGoalProgress = { kind: "year" | "month"; period: string; basis: string; targetCents: number | null; actualCents: number | null; completion: number | null; targetStatus: string; actualCoverageComplete: boolean; startDate: string; endDate: string; pace: number; targetedShops: number; companyTarget: boolean; mom: number | null; yoy: number | null; progressChangePp: number | null; sourceTargetIds: string[] };
 export type BiSource = { source: string; status: "ready" | "unavailable"; revision: string | null; reasonCode?: string; data: Record<string, unknown> | null };

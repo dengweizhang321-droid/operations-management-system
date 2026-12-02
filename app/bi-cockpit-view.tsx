@@ -7,6 +7,8 @@ import { decodeBiCockpit, decodeBiFlowReply, decodeBiInventoryReply, flowData, i
 import { salesRangeMap, type SalesRangeLabel, type CurrentUser } from "./module-view-shared";
 import styles from "./bi-cockpit-view.module.css";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
+import SalesDetailDrawer, { detailRowProps, SalesSparkline } from "./sales-detail-drawer";
+import type { DetailTarget } from "@/lib/sales/detail-response";
 import { AnimatedBarTrendChart } from "./ui/charts/AnimatedBarTrendChart";
 import { SectionOutline, type SectionOutlineItem } from "./ui/section-outline";
 import { BiCockpitSkeleton, SectionFlowSkeleton } from "./ui/skeleton";
@@ -40,6 +42,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
   const [flowPlatform, setFlowPlatform] = useState(""), [flowShop, setFlowShop] = useState(""), [dimension, setDimension] = useState<"platform" | "shop">("shop");
   const [refresh, setRefresh] = useState(0), [result, setResult] = useState<{ key: string; data: BiCockpit; savedAt?: number; fromCache?: boolean } | null>(null);
   const [optionCache, setOptionCache] = useState<{ identity: string; items: BiCockpit["erp"]["options"] }>({ identity: "", items: [] }), [loading, setLoading] = useState(true), [error, setError] = useState("");
+  const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
   const [editing, setEditing] = useState(false), [group, setGroup] = useState("");
   const [flowResult, setFlowResult] = useState<{ key: string; source: BiSource; window: { startDate: string; endDate: string } } | null>(null), [flowLoading, setFlowLoading] = useState(false), [flowError, setFlowError] = useState("");
   const [flowRetryNonce, setFlowRetryNonce] = useState(0);
@@ -145,6 +148,10 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       : { source: "inventory", status: "unavailable", revision: null, reasonCode: inventoryLoading ? "deferred" : "sales_revision_changed", data: null }
     : { source: "inventory", status: "unavailable", revision: null, reasonCode: inventoryLoading ? "deferred" : inventoryError ? "source_unavailable" : undefined, data: null };
   const ops = operationsData(data.sources.operations), inventory = inventoryData(localInventorySource), flow = flowData(localFlowSource);
+  const detailQuery = new URLSearchParams({ startDate: erp.periods.current.startDate, endDate: erp.periods.current.endDate,
+    previousStartDate: erp.periods.previous.startDate, previousEndDate: erp.periods.previous.endDate, identityMode: "category" });
+  if (platform) detailQuery.set("platform", platform);
+  if (shop) detailQuery.set("outlet", `${platform}\u001f${shop}`);
   const declines = erp.shops.filter(row => row.yoy !== null && row.yoy < 0), unknownShops = erp.shops.filter(row => row.yoy === null).length;
   const activeGroup = ops?.groups.find(row => row.key === group);
   const flowRows = dimension === "shop" ? flow?.shops.map(row => ({ name: row.shopName, platform: row.platform, metrics: row.metrics })) : flow?.platforms.map(row => ({ name: row.platform, platform: row.platform, metrics: row.metrics }));
@@ -188,8 +195,8 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
         {dailyBarItems.length > 0 && <div style={{ margin: "20px 0 12px" }}><AnimatedBarTrendChart items={dailyBarItems} ariaLabel="ERP每日净销售趋势" seriesLabel="ERP净销售" height={176} formatAxisValue={(value) => compactMoney(value)} /></div>}
         <small className={styles.muted}>环比：{erp.periods.previous.startDate} — {erp.periods.previous.endDate}；同比：{erp.periods.yearAgo.startDate} — {erp.periods.yearAgo.endDate}。已导入 {current.coverage.observedDays}/{current.coverage.expectedDays} 个经营日期。</small>
       </Card>
-      <Card id="bi-sec-shops" title="店铺净销售同比下滑" hint="严重 ≤−20% · 预警 ≤−10%" actions={action("sales", "查看店铺经营")}><div className={styles.table}><table><thead><tr><th>店铺</th><th>本期净销售</th><th>同比</th></tr></thead><tbody>{declines.slice(0, 20).map(row => <tr key={row.key}><td>{row.name}<small>{row.platform}</small></td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!declines.length && <Missing text={unknownShops ? "当前可比较店铺暂无下滑；仍有店铺待核对" : "当前可比较店铺暂无同比下滑"} />}<small className={styles.muted}>下滑 {declines.length} 家 · 不可比 {unknownShops} 家{declines.length > 20 ? "；这里显示下滑最明显的20家" : ""}</small></Card>
-      <Card title="类目经营表现" hint="吉客云货品分类 · 净销售额单位：元" wide><div className={styles.table}><table><thead><tr><th>类目</th><th>本期净销售</th><th>环比</th><th>同比</th></tr></thead><tbody>{erp.categories.map(row => <tr key={row.name}><td>{row.name}</td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.mom} /></td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!erp.categories.length && <Missing text="当前范围暂无已导入类目销售记录" />}<small className={styles.muted}>优先吉客云货品主数据类目，未匹配时保留销售源类目；“未分类”单独展示。</small></Card>
+      <Card id="bi-sec-shops" title="店铺净销售同比下滑" hint="严重 ≤−20% · 预警 ≤−10%" actions={action("sales", "查看店铺经营")}><div className={styles.table}><table><thead><tr><th>店铺</th><th>本期净销售</th><th>同比</th></tr></thead><tbody>{declines.slice(0, 20).map(row => <tr key={row.key} {...detailRowProps(() => setDetailTarget({ kind: "shop", platform: row.platform, shop: row.name }))}><td>{row.name}<span className="sales-detail-chevron" aria-hidden="true">›</span><small>{row.platform}</small></td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.yoy} /></td></tr>)}</tbody></table></div>{!declines.length && <Missing text={unknownShops ? "当前可比较店铺暂无下滑；仍有店铺待核对" : "当前可比较店铺暂无同比下滑"} />}<small className={styles.muted}>下滑 {declines.length} 家 · 不可比 {unknownShops} 家{declines.length > 20 ? "；这里显示下滑最明显的20家" : ""}</small></Card>
+      <Card title="类目经营表现" hint="吉客云货品分类 · 净销售额单位：元" wide><div className={styles.table}><table><thead><tr><th>类目</th><th>本期净销售</th><th>环比</th><th>同比</th><th>本期走势</th></tr></thead><tbody>{erp.categories.map(row => <tr key={row.name} {...detailRowProps(() => setDetailTarget({ kind: "category", category: row.name }))}><td>{row.name}<span className="sales-detail-chevron" aria-hidden="true">›</span></td><td>{money(row.current.netSalesCents)}</td><td><Trend value={row.mom} /></td><td><Trend value={row.yoy} /></td><td><SalesSparkline points={row.daily} label="本期最近 30 天净销售走势" /></td></tr>)}</tbody></table></div>{!erp.categories.length && <Missing text="当前范围暂无已导入类目销售记录" />}<small className={styles.muted}>优先吉客云货品主数据类目，未匹配时保留销售源类目；“未分类”单独展示。</small></Card>
       <Card id="bi-sec-inventory" title="库存健康" hint={`公司库存最新快照 ${inventory?.snapshotDate ?? "暂无"}`} actions={action("inventory", "查看库存预警")}>
         {!inventory || !inventory.hasInventory ? <Missing source={localInventorySource} text={inventory ? "尚无库存快照" : undefined} /> : <><div className={styles.stockStats}><article><span>已知成本库存货值</span><strong>{compactMoney(typeof inventory.metrics.knownStockValueCents === "number" ? inventory.metrics.knownStockValueCents : null)}<small>元</small></strong></article><article><span>已识别&gt;90天 / 无销量货值占比</span><strong>{percent(inventory.riskShareKnown)}</strong></article></div><div className={styles.stockBuckets}>{inventory.buckets.map(row => <p key={row.label}><span>{row.label}</span><strong>{money(row.knownStockValueCents)} 元</strong><small>{row.positions} 个货仓位</small></p>)}</div>{inventory.stale && <p className={styles.notice}>库存快照超过3天，请先核对同步状态。</p>}<small className={styles.muted}>成本覆盖 {percent(typeof inventory.metrics.costCoverageRate === "number" ? inventory.metrics.costCoverageRate : null)} · 销量匹配 {percent(typeof inventory.metrics.salesDemandMatchRate === "number" ? inventory.metrics.salesDemandMatchRate : null)}；原30日正向出库口径。</small></>}
       </Card>
@@ -217,6 +224,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       </Card>
     </div>
     <p className={styles.sources}>各模块保留自己的更新时间与统计口径。缺少来源时不补零。</p>
+    {detailTarget && <SalesDetailDrawer target={detailTarget} query={detailQuery.toString()} identity={identity} onClose={() => setDetailTarget(null)} />}
     {editing && <ErpTargetEditor data={data} close={() => setEditing(false)} saved={() => { setEditing(false); setRefresh(n => n + 1); }} />}
   </div>;
 }

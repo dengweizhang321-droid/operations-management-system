@@ -354,6 +354,7 @@ def get_category_analysis(params: dict[str, Any], principal: Principal) -> dict[
 
 
 def get_category_detail(params: dict[str, Any], principal: Principal) -> dict[str, Any]:
+    from .detail import MAX_CATEGORY_SHOP_TRENDS, drilldown, shop_trends
     _validate_range(params["startDate"], params["endDate"])
     category = params["category"].strip()
     if not category or len(category) > 100:
@@ -401,11 +402,17 @@ def get_category_detail(params: dict[str, Any], principal: Principal) -> dict[st
         platform["shopCount"] = len(platform["shops"])
         platforms.append(platform)
     platforms.sort(key=lambda item: (-item["netSalesCents"], binary_text_key(item["platform"])))
+    trends, trend_meta = shop_trends(detail_params, principal, [(row["platform_key"], row["shop_key"]) for row in rows], limit=MAX_CATEGORY_SHOP_TRENDS)
+    for platform in platforms:
+        for shop in platform["shops"]:
+            shop["daily"] = trends.get((platform["platform"], shop["shop"]))
     return {
         "range": {"startDate": params["startDate"], "endDate": params["endDate"], "endExclusive": add_days(params["endDate"], 1), "timezone": "Asia/Shanghai"},
         "category": category,
         "totals": {"netSalesCents": total_net, "platformCount": len(platforms), "shopCount": len(rows)},
         "platforms": platforms,
         "pagination": {"total": total_count, "returned": len(rows), "truncated": len(rows) < total_count, "limit": 500},
+        "detail": drilldown(params, principal, category=category),
+        "shopTrendMeta": {**trend_meta, "total": total_count, "truncated": total_count > trend_meta["returned"]},
     }
 
