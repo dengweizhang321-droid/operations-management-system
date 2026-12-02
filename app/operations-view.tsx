@@ -1220,7 +1220,7 @@ export default function OperationsView({ currentUser, moduleView, onModuleViewCh
       <div className="data-table-wrap"><table className="data-table workflow-data-table workflow-plan-table operations-plan-table">
         <thead><tr><th>工作事项</th><th>工作内容</th><th>店铺 / 来源</th><th>紧急程度</th><th>跟进人</th><th>截止 / 录入</th><th>状态</th><th>协作</th><th>操作</th></tr></thead>
         <tbody>{tasks.map((task) => <tr key={task.id}>
-          <td><div className="workflow-plan-title"><strong>{task.title}</strong><small>{task.category}</small></div></td>
+          <td><div className="workflow-plan-title"><strong title={task.title}>{task.title}</strong><small>{task.category}</small></div></td>
           <td><p className="workflow-plan-content" title={task.workContent}>{task.workContent}</p></td>
           <td><span className="workflow-plan-shop" title={task.shopName}>{task.shopName || "未关联店铺"}</span><small className="operations-cell-note">来源：{task.source || "未知"}</small></td>
           <td><b className={`workflow-priority priority-${task.priority}`}>{priorityLabel(task.priority)}</b></td>
