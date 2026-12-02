@@ -677,6 +677,7 @@ export default function Home() {
         collapsed={collapsed}
         mobileOpen={mobileMenu}
         onCloseMobile={closeMobileMenu}
+        headerHidden={isAiChat}
         transitionPending={moduleTransitionPending}
         sidebar={<SidebarNavigation active={active} activeView={activeModuleView} collapsed={collapsed} canManageAi={currentUser?.role === "admin" && !currentUser.scopeRestricted} hrefForModule={hrefForModule} onNavigate={handleSidebarNavigate} onPrepareModule={prepareNavigationModule} onToggleCollapsed={toggleCollapsed} />}
         header={<GlobalHeader
@@ -723,6 +724,7 @@ export default function Home() {
             contextError={aiContextError}
             open={aiPanelOpen} fullPage={active === "ai" && activeModuleView === "assistant"}
             onClose={closeAiPanel} prompt={aiContextPrompt} promptModule={aiPageContext?.module} promptId={aiPromptId}
+            onAiViewChange={selectModuleView}
           />}
           {!isAiChat && <footer className="page-footer"><span>TERUISI 电商运营中台 · 业务数据中心</span><span>销售分析以最近成功导入批次为准</span></footer>}
         </div>

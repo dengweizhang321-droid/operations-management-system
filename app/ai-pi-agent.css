@@ -141,7 +141,6 @@
 .ai-composer-selection { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:6px; }
 .ai-composer-selection button { border:1px solid var(--color-border-default); border-radius:5px; background:var(--color-bg-subtle,#f5f8f6); color:var(--color-brand); padding:3px 7px; font-size:10px; }
 .ai-conversation-controller>.ai-workbench-layout>.ai-workbench-details { position:absolute; z-index:30; right:0; top:0; bottom:0; width:min(330px,100%); background:var(--color-bg-surface,#fff); overflow:auto; }
-@media(min-width:761px) { .ai-unified-chat>.ai-workbench-top .ai-workbench-icon { display:none; } }
 @media(max-width:760px) {
   .ai-unified-chat>.ai-unified-layout { min-height:520px; height:76vh; }
   .ai-unified-layout>.ai-workbench-history { display:none; position:absolute; z-index:40; top:0; bottom:0; left:0; width:220px; }

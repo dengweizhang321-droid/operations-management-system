@@ -2,6 +2,7 @@
 
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { AI_PAGE_CONTEXT_CATALOG, type AiPageContext, type AiPageModule } from "@/lib/ai/page-context";
+import type { ModuleViewKey } from "./shell/navigation-catalog";
 import type { AppCurrentUser } from "./shell/view-contract";
 
 const Chat = lazy(() => import("./ai-assistant-view"));
@@ -21,11 +22,12 @@ class ChatBoundary extends Component<{ children: ReactNode }, { failed: boolean 
 }
 
 /** One mounted controller per visited module; hiding never cancels an admitted request. */
-export default function AiWorkspaceHost({ currentUser, module, context, contextError, open, fullPage, onClose, prompt, promptModule, promptId }: {
+export default function AiWorkspaceHost({ currentUser, module, context, contextError, open, fullPage, onClose, prompt, promptModule, promptId, onAiViewChange }: {
   currentUser: AppCurrentUser; module: AiPageModule; context: AiPageContext;
   contextError?: string;
   open: boolean; fullPage: boolean; onClose: () => void;
   prompt: string; promptModule?: string; promptId: number;
+  onAiViewChange?: (view: ModuleViewKey<"ai">) => void;
 }) {
   const [visited, setVisited] = useState<AiPageModule[]>([]);
   useEffect(() => {
@@ -50,7 +52,7 @@ export default function AiWorkspaceHost({ currentUser, module, context, contextE
       <button type="button" aria-label="关闭 AI 对话" onClick={onClose}>×</button>
     </header>}
     <ChatBoundary><Suspense fallback={<p role="status">正在恢复本板块对话…</p>}>
-      {key === "ai" ? <Conversation currentUser={currentUser} workspaceModule={key} compact={!fullPage}
+      {key === "ai" ? <Conversation currentUser={currentUser} workspaceModule={key} compact={!fullPage} onModuleViewChange={fullPage ? onAiViewChange : undefined}
         initialPageContext={key === module ? context : undefined}
         contextError={key === module ? contextError : undefined}
         initialContextPrompt={promptModule === key ? prompt : ""}

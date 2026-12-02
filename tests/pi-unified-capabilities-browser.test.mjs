@@ -104,7 +104,7 @@ test("child target hooks restore lost receipts by original child GET and expose 
     await page.getByRole("button", { name: "暂停整个环境", exact: true }).click();
     await page.getByRole("dialog", { name: "环境操作确认" }).waitFor();
     await page.evaluate(() => { window.fixture.generation = 2; });
-    await page.getByRole("button", { name: "刷新记录", exact: true }).click();
+    await page.getByRole("button", { name: "刷新", exact: true }).click();
     await page.waitForFunction(() => document.querySelector(".ai-pi-conversation-meta")?.textContent.includes("1 / 2"));
     assert.equal(await page.getByRole("dialog", { name: "环境操作确认" }).count(), 0);
     assert.equal(await page.evaluate(() => window.fixture.posts.filter(post => post.command === "pause").length), 0);

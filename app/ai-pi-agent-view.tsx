@@ -7,7 +7,8 @@ import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import { AiMarkdown } from "./ai-chat-workbench";
 import AiPiBusinessActions, { piBusinessChoices } from "./ai-pi-business-actions";
-import AiPiWorkspace, { commandFromDraft, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
+import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
+import { ComposerOptions, ComposerPopover, Icon, PromptControl, thinkingLabel, DEFAULT_CHAT_SETTINGS } from "./ai-composer-controls";
 import { AiConversationComposer, useConversationSurface } from "./ai-conversation-shell";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 
@@ -330,6 +331,46 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const completedFiles = latest?.status === "succeeded" ? detail?.files.filter(file => file.operationId === latest.id && file.direction === "output") ?? [] : [];
   const displayStatus = frozen ? detail?.operations.some(op => op.status === "unknown") ? "unknown" : detail?.session.status ?? "frozen" : latest?.status ?? detail?.session.status ?? "idle";
   const finalAnswerSeq = eventsCaughtUp ? messages.filter(item => item.type === "assistant_message" && item.operationId === latest?.id).at(-1)?.eventSeq : undefined;
+  const rootRef = useRef<HTMLElement>(null);
+  const [piStatus, setPiStatus] = useState<PiComposerStatus | null>(null);
+  // Fallback for steps that need the existing confirmation flow: reveal the original folded section.
+  const openSection = (name: "mode" | "thinking") => {
+    setDetailsOpen(true);
+    window.requestAnimationFrame(() => {
+      const element = rootRef.current?.querySelector<HTMLDetailsElement>(`[data-pi-section="${name}"]`);
+      if (!element) return;
+      element.open = true; element.scrollIntoView({ block: "nearest" }); element.querySelector("summary")?.focus();
+    });
+  };
+  const status = detail && !frozen ? piStatus : null;
+  const thinkingLevels = status?.supported ?? [];
+  const requestedThinking = status?.requested && thinkingLevels.includes(status.requested) ? status.requested : "";
+  const modeValue = !status?.mode ? "—" : status.transition && status.transition !== "stable" ? "切换中" : status.mode === "plan" ? "计划后确认" : "授权内执行";
+  const thinkingControl = <ComposerPopover label="思考" value={requestedThinking ? thinkingLabel(requestedThinking) : "默认"} icon={<Icon name="think" />} disabled={!writable || !status} title="思考强度" align="right" wide>
+    {close => <>
+      <h4>思考强度</h4>
+      {thinkingLevels.length ? <ComposerOptions label="思考强度" value={requestedThinking} options={thinkingLevels.map(level => ({ value: level, label: thinkingLabel(level) }))}
+        onSelect={level => { void workspaceRef.current?.submit("thinking_set", { level }); close(); }} /> : <p className="ai-composer-note">当前模型没有可调档位，沿用模型配置。</p>}
+      <p className="ai-composer-note">请求档：{status?.requested ? thinkingLabel(status.requested) : "未记录"}；实际档：{status?.effective ? thinkingLabel(status.effective) : "未确认"}；待生效：{status?.pending && status.pending !== "无" ? thinkingLabel(status.pending) : "无"}。在安全点生效，不显示私有思考。</p>
+      <div className="ai-composer-pop-foot"><span>更多会话历史操作在“会话与运行”</span><button type="button" onClick={() => { close(); openSection("thinking"); }}>打开 ›</button></div>
+    </>}
+  </ComposerPopover>;
+  const permissionControl = <ComposerPopover label="权限" value={modeValue} icon={<Icon name="shield" />} disabled={!writable || !status} title="本对话执行权限" align="right" wide>
+    {close => <>
+      <h4>本对话执行权限</h4>
+      <ComposerOptions label="执行权限" value={status?.mode ?? ""}
+        options={[
+          { value: "plan", label: "计划后确认", hint: "计划模式：先形成计划，经你确认后才执行", disabled: !status?.mode || status.transition !== "stable" || status.mode === "plan" },
+          { value: "execute", label: "授权内执行", hint: "执行模式：在账号授权范围内执行已批准的计划；切换须在“执行模式与计划”中确认当前计划", disabled: status?.mode === "execute" },
+        ]}
+        onSelect={value => {
+          if (value === "plan") void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status?.modeRevision, treeVersion: status?.treeVersion });
+          else openSection("mode");
+          close();
+        }} />
+      <div className="ai-composer-pop-foot"><span>所有模式都不超出账号数据范围</span><button type="button" onClick={() => { close(); openSection("mode"); }}>执行模式与计划 ›</button></div>
+    </>}
+  </ComposerPopover>;
   const shared = useConversationSurface("agent", { title: detail?.session.title || "新对话", selectedId: sessionId,
     entries: sessions.map(item => ({ id: item.id, title: item.title, updatedAt: item.updatedAt, status: stateLabel(item.latestOperationStatus ?? item.status) })),
     canNew: canWrite && storageReady && !busy && !pending.some(item => item.kind === "create"), busy,
@@ -337,8 +378,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
     onDetails: () => setDetailsOpen(value => !value) });
 
-  return <section className={`ai-workbench ai-pi${embedded ? " ai-pi-embedded" : ""} ${shared ? "ai-conversation-controller" : ""} ${detailsOpen ? "is-details-open" : ""}`} aria-label="Pi Agent 工作区">
-    <header className="ai-workbench-top"><div><strong>Pi Agent</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新记录</button></header>
+  return <section ref={rootRef} className={`ai-workbench ai-pi${embedded ? " ai-pi-embedded" : ""} ${shared ? "ai-conversation-controller" : ""} ${detailsOpen ? "is-details-open" : ""}`} aria-label="Pi Agent 工作区">
+    {!shared && <header className="ai-workbench-top"><div><strong>Pi Agent</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新记录</button></header>}
     <div className="ai-workbench-layout">
       <aside className="ai-workbench-history" aria-label="执行环境">
         <button type="button" className="ai-workbench-new" onClick={() => { void createSession(); }} disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")}>＋ 新建环境</button>
@@ -358,7 +399,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         {currentPending && <div className="ai-workbench-feedback" role="status">原请求正在核实中。请使用刷新记录查看；同一环境暂不接收新消息。</div>}
         {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>主代理本轮已完成</strong><span>协作树状态见代理面板</span><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "查看分析结果"}</button>{completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}</div>}
         {detail && !frozen && <AiPiSkillDistillation key={`${storageKey}:${sessionId}`} operations={detail.operations} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} models={models} />}
-        {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} panel={panel} onPanel={setPanel} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onOpenSession={selectSession} models={models} files={detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} />}
+        {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} panel={panel} onPanel={setPanel} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} />}
         {detail && <AiPiBusinessActions sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status)} />}
         <div className="ai-workbench-scroll" hidden={panel !== "chat"} ref={scroll}
           onWheel={event => { if (event.deltaY < 0) pinned.current = false; }}
@@ -399,8 +440,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               </fieldset>
               <fieldset disabled={!writable || active}><legend>本轮数据范围</legend><p>空白沿用当前环境与账号授权；填写后仅可进一步收窄。改变范围会隔离旧消息与附件；需要附件时，请先以所选范围新建环境。多个值用逗号分隔。</p>{([['warehouses', '仓库'], ['channels', '渠道'], ['platforms', '平台']] as const).map(([key, label]) => <label key={key}>{label}<input value={scope[key]} onChange={event => { setScope(values => ({ ...values, [key]: event.target.value })); setFileIds([]); }} /></label>)}</fieldset><fieldset disabled={!writable || active}><legend>本轮店铺</legend><div className="ai-pi-shop"><SearchableSelect ariaLabel="本轮店铺平台" value={shopPlatform} onChange={value => { setShopPlatform(value as "京东" | "天猫"); setFileIds([]); }} options={[{ value: "京东", label: "京东" }, { value: "天猫", label: "天猫" }]} disabled={!writable || active} /><label>精确店铺名称<input value={shopName} maxLength={200} onChange={event => { setShopName(event.target.value); setFileIds([]); }} placeholder="输入完整精确店名" /></label></div><p>{shopSelection ? `本轮仅该店：${shopSelection.platform} / ${shopSelection.shop}` : "留空沿用当前环境店铺。新建环境时留空则不额外限定店铺。"}</p><p>更换店铺会建立新环境代际，隔离旧消息与附件；需要附件时，先选择店铺并新建环境。</p></fieldset></div></details>
           {currentUser && ["operator", "admin"].includes(currentUser.role) && <details className="ai-composer-menu"><summary>本轮动作{businessActions.length ? ` · ${businessActions.length}` : ""}</summary><div className="ai-composer-popover"><fieldset className="ai-pi-business-choice" disabled={!writable || active || !!shopSelection || !!detail?.session.shopSelection}><legend>本轮业务动作</legend><p>首批业务需要未限定单店的执行环境及领域允许的数据权限；在任务中明确填写真实业务店铺。只选择你明确要求执行的事项。工作计划和补货草稿参数完整后直接保存；补缺及投递先展示预览，再确认一次。</p>{piBusinessChoices.map(choice => <label key={choice.value}><input type="checkbox" checked={businessActions.includes(choice.value)} onChange={() => setBusinessActions(items => items.includes(choice.value) ? items.filter(item => item !== choice.value) : [...items, choice.value])} />{choice.label}</label>)}</fieldset></div></details>}
-            <button type="button" className="ai-workbench-text" onClick={() => setDetailsOpen(value => !value)}>会话与运行</button></>}
-            actions={<>{detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && <select aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}><option value="steer">插话</option><option value="follow_up">排队</option></select>}{composerModeControl}<div className="ai-workbench-model"><SearchableSelect ariaLabel="Pi Agent 模型" value={modelId} onChange={value => { if (detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value); }} disabled={!writable || active} options={models.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder="暂无可用模型" /></div>{active && !frozen && <button type="button" className="ai-workbench-text" onClick={() => { void abort(); }} disabled={!canWrite || busy || pending.some(item => item.sessionId === sessionId && item.kind === "abort")}>停止</button>}<button type="submit" className="ai-workbench-send" aria-label="发送任务" disabled={!writable || !detail || !draft.trim() || !modelId || (!active && staleSkillSelection)}>↑</button></>}
+            <PromptControl settings={DEFAULT_CHAT_SETTINGS} onChange={() => undefined} disabledReason="Agent 暂不支持对话提示词" />{composerModeControl}<button type="button" className="ai-workbench-text" onClick={() => setDetailsOpen(value => !value)}>会话与运行</button></>}
+            actions={<>{detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && <select aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}><option value="steer">插话</option><option value="follow_up">排队</option></select>}<div className="ai-workbench-model"><SearchableSelect ariaLabel="Pi Agent 模型" value={modelId} onChange={value => { if (detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value); }} disabled={!writable || active} options={models.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder="暂无可用模型" /></div>{thinkingControl}{permissionControl}{active && !frozen && <button type="button" className="ai-workbench-text" onClick={() => { void abort(); }} disabled={!canWrite || busy || pending.some(item => item.sessionId === sessionId && item.kind === "abort")}>停止</button>}<button type="submit" className="ai-workbench-send" aria-label="发送任务" disabled={!writable || !detail || !draft.trim() || !modelId || (!active && staleSkillSelection)}>↑</button></>}
             note={<><span>{!canWrite ? "当前角色仅可查看" : frozen ? "结果待核实时保留原任务，不重新发送" : active ? "运行中可插话或排队；停止会清除待执行队列" : "附件≤512 KiB · 按发送开始执行"}</span><span>Shift + Enter 换行</span></>} />
         </form>
       </div>

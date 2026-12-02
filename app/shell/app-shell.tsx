@@ -14,6 +14,8 @@ type AppShellProps = {
   onCloseMobile: () => void;
   sidebar: ReactNode;
   header: ReactNode;
+  /** Hides the page header row on desktop only; the mobile header carries the navigation button. */
+  headerHidden?: boolean;
   transitionPending?: boolean;
   children: ReactNode;
 };
@@ -59,6 +61,7 @@ export default function AppShell({
   onCloseMobile,
   sidebar,
   header,
+  headerHidden = false,
   transitionPending = false,
   children,
 }: AppShellProps) {
@@ -180,7 +183,7 @@ export default function AppShell({
             tabIndex={-1}
           />
         )}
-        <div className="masthead-tools" inert={mobileDrawerActive || undefined}>{header}</div>
+        <div className={`masthead-tools${headerHidden ? " masthead-tools-hidden-desktop" : ""}`} inert={mobileDrawerActive || undefined}>{header}</div>
         <TopProgressBar pending={transitionPending} />
       </div>
       <main id="main-content" className="workspace" inert={mobileDrawerActive || undefined}>

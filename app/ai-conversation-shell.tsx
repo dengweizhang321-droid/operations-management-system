@@ -1,6 +1,9 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { ModuleViewKey } from "./shell/navigation-catalog";
+import type { AppCurrentUser } from "./shell/view-contract";
+import { Icon } from "./ai-composer-controls";
 
 export type ConversationMode = "chat" | "agent";
 export type ConversationSurface = {
@@ -24,34 +27,127 @@ export function useConversationSurface(mode: ConversationMode, surface: Conversa
   return !!host;
 }
 
-export function AiConversationShell({ mode, onMode, children }: { mode: ConversationMode; onMode: (mode: ConversationMode) => void; children: ReactNode }) {
+type AiView = ModuleViewKey<"ai">;
+type NavContextValue = { canManage: boolean; openView?: (view: AiView) => void };
+const NavContext = createContext<NavContextValue>({ canManage: false });
+/** Lets composer controls reach AI module views (for example 配置设置) without owning navigation. */
+export function useConversationNav() { return useContext(NavContext); }
+
+const featureItems: { view: AiView; label: string; admin?: boolean; path: string }[] = [
+  { view: "space", label: "AI 空间", path: "M3 7h18v13H3zM3 7l3-4h12l3 4" },
+  { view: "agents", label: "Agent 工作流", path: "M6 3v6m0 6v6M18 3v18M6 9h12M6 15h12" },
+  { view: "memory", label: "全局记忆", path: "M12 3a7 7 0 0 0-4 12.7V20h8v-4.3A7 7 0 0 0 12 3Z" },
+  { view: "reports", label: "报告模板", admin: true, path: "M6 2h9l5 5v15H6zM14 2v6h6" },
+  { view: "skills", label: "Skill 管理", admin: true, path: "m12 2 3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z" },
+  { view: "scheduled", label: "AI定时任务", admin: true, path: "M12 5a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM12 9v4l2.5 2M9 2h6" },
+];
+const groupOrder = ["置顶", "今天", "昨天", "近 7 天", "更早"] as const;
+function timeGroup(updatedAt: string | undefined, now: Date): (typeof groupOrder)[number] {
+  const time = updatedAt ? new Date(updatedAt) : null;
+  if (!time || Number.isNaN(time.getTime())) return "更早";
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const day = new Date(time.getFullYear(), time.getMonth(), time.getDate()).getTime();
+  const age = Math.round((today - day) / 86_400_000);
+  return age <= 0 ? "今天" : age === 1 ? "昨天" : age < 7 ? "近 7 天" : "更早";
+}
+const featuresKey = (email: string) => `ai-conversation-features-collapsed:v1:${email}`;
+const pinsKey = (email: string) => `ai-conversation-pins:v1:${email}`;
+function readList(key: string): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, 500) : [];
+  } catch { return []; }
+}
+
+export function AiConversationShell({ mode, onMode, currentUser, onModuleViewChange, children }: {
+  mode: ConversationMode; onMode: (mode: ConversationMode) => void;
+  currentUser?: AppCurrentUser | null; onModuleViewChange?: (view: AiView) => void; children: ReactNode;
+}) {
   const [registered, setRegistered] = useState<Partial<Record<ConversationMode, Registration>>>({});
   const [query, setQuery] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [sideCollapsed, setSideCollapsed] = useState(false);
+  const [narrow, setNarrow] = useState(false);
+  const [featuresCollapsed, setFeaturesCollapsed] = useState(false);
+  const [pins, setPins] = useState<string[]>([]);
+  const email = currentUser?.email ?? "anonymous";
+  const canManage = currentUser?.role === "admin" && !currentUser.scopeRestricted;
   const publish = useCallback((key: ConversationMode, signature: string, read: () => ConversationSurface) => {
     setRegistered(current => current[key]?.signature === signature ? current : { ...current, [key]: { signature, read } });
   }, []);
   const context = useMemo(() => ({ publish }), [publish]);
+  const nav = useMemo<NavContextValue>(() => ({ canManage: !!canManage, openView: onModuleViewChange }), [canManage, onModuleViewChange]);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width:760px)");
+    const update = () => setNarrow(media.matches);
+    update(); media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  useEffect(() => {
+    setPins(readList(pinsKey(email)));
+    try { setFeaturesCollapsed(localStorage.getItem(featuresKey(email)) === "1"); } catch { /* Defaults to expanded. */ }
+  }, [email]);
+  const togglePin = (id: string) => setPins(current => {
+    const next = current.includes(id) ? current.filter(item => item !== id) : [id, ...current].slice(0, 200);
+    try { localStorage.setItem(pinsKey(email), JSON.stringify(next)); } catch { /* Pins are a browser-side convenience. */ }
+    return next;
+  });
+  const toggleFeatures = () => setFeaturesCollapsed(current => {
+    try { localStorage.setItem(featuresKey(email), current ? "0" : "1"); } catch { /* Convenience only. */ }
+    return !current;
+  });
+  const toggleSide = () => { if (narrow) setHistoryOpen(value => !value); else setSideCollapsed(value => !value); };
+  const sideExpanded = narrow ? historyOpen : !sideCollapsed;
   const surface = registered[mode]?.read();
   const entries = (["chat", "agent"] as const).flatMap(key => (registered[key]?.read().entries ?? []).map(entry => ({ ...entry, mode: key })));
   entries.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
   const filtered = entries.filter(entry => entry.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
-  return <SurfaceContext.Provider value={context}><article className="ai-workbench ai-unified-chat" aria-label="统一 AI 对话工作台">
-    <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon" aria-label="显示或收起会话列表" aria-expanded={historyOpen} onClick={() => setHistoryOpen(value => !value)}>☰</button><span className="ai-workbench-brand" aria-hidden="true">✧</span><strong>小特</strong><span className="ai-workbench-subtitle">{surface?.title || "新对话"}</span><span className="ai-unified-mode-badge">{mode === "chat" ? "Chat" : "Agent"}</span></div><div><button type="button" className="ai-workbench-text" disabled={!surface || surface.loading} onClick={() => surface?.onRefresh()}>刷新</button>{surface?.onDetails && <button type="button" className="ai-workbench-text" onClick={() => surface.onDetails?.()}>对话详情</button>}</div></header>
-    <div className={`ai-workbench-layout ai-unified-layout ${historyOpen ? "is-history-open" : ""}`}>
-      <aside className="ai-workbench-history" aria-label="会话记录">
+  const now = new Date();
+  const groups = groupOrder
+    .map(name => ({ name, items: filtered.filter(entry => (pins.includes(`${entry.mode}:${entry.id}`) ? "置顶" : timeGroup(entry.updatedAt, now)) === name) }))
+    .filter(group => group.items.length);
+  const features = onModuleViewChange ? featureItems.filter(item => !item.admin || canManage) : [];
+  return <SurfaceContext.Provider value={context}><NavContext.Provider value={nav}><article className="ai-workbench ai-unified-chat" aria-label="统一 AI 对话工作台">
+    <div className={`ai-workbench-layout ai-unified-layout ${historyOpen ? "is-history-open" : ""} ${sideCollapsed ? "is-side-collapsed" : ""}`}>
+      <aside className="ai-workbench-history" aria-label="对话记录与功能">
         <button type="button" className="ai-workbench-new" disabled={!surface?.canNew} onClick={() => { surface?.onNew(); setHistoryOpen(false); }}>＋ 新对话</button>
         <label className="ai-workbench-search"><span aria-hidden="true">⌕</span><input aria-label="搜索已加载会话标题" placeholder="搜索已加载会话标题" value={query} onChange={event => setQuery(event.target.value)} /></label>
-        <div className="ai-workbench-history-title"><span>最近会话</span><small>{entries.length}</small></div>
-        <div className="ai-workbench-history-list">{filtered.map(entry => {
-          const owner = registered[entry.mode]?.read();
-          return <div key={`${entry.mode}:${entry.id}`} className={`ai-workbench-history-row ${entry.mode === mode && entry.id === surface?.selectedId ? "is-selected" : ""}`}><button type="button" disabled={owner?.busy} onClick={() => { owner?.onOpen(entry.id); onMode(entry.mode); setHistoryOpen(false); }}><span><strong>{entry.title || "新对话"}</strong><small>{entry.mode === "chat" ? "Chat" : "Agent"}{entry.status ? ` · ${entry.status}` : entry.updatedAt ? ` · ${new Date(entry.updatedAt).toLocaleDateString("zh-CN")}` : ""}</small></span></button>{owner?.canDelete && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${entry.title}`} disabled={owner.busy} onClick={() => owner.onDelete?.(entry.id)}>×</button>}</div>;
-        })}{!filtered.length && <p>{query ? "已加载会话中没有匹配标题。" : "发送消息后，会话会保存在这里。"}</p>}</div>
-        {(["chat", "agent"] as const).filter(key => registered[key]?.read().hasMore).map(key => <button key={key} type="button" className="ai-workbench-text" disabled={registered[key]?.read().loading} onClick={() => registered[key]?.read().onMore?.()}>加载更多 {key === "chat" ? "Chat" : "Agent"} 会话</button>)}
-        <small className="ai-workbench-history-foot">切换模式保留各自草稿和任务；不会重发请求。</small>
-      </aside><div className="ai-unified-surfaces">{children}</div>
+        <div className="ai-workbench-history-scroll">
+          {!!features.length && <section className="ai-workbench-features" aria-label="功能">
+            <div className="ai-workbench-history-title"><span>功能</span><button type="button" className="ai-workbench-text" aria-expanded={!featuresCollapsed} onClick={toggleFeatures}>{featuresCollapsed ? "展开" : "收起"}</button></div>
+            {!featuresCollapsed && <div className="ai-workbench-feature-list">{features.map(item => <button key={item.view} type="button" onClick={() => onModuleViewChange?.(item.view)}>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.path} /></svg><span>{item.label}</span>{item.admin && <i title="管理员">管</i>}
+            </button>)}</div>}
+          </section>}
+          <div className="ai-workbench-history-title"><span>对话记录</span><small>{entries.length}</small></div>
+          <div className="ai-workbench-history-list">{groups.map(group => <section key={group.name} aria-label={group.name}>
+            <h4 className="ai-workbench-history-group">{group.name}</h4>
+            {group.items.map(entry => {
+              const owner = registered[entry.mode]?.read();
+              const pinId = `${entry.mode}:${entry.id}`;
+              const pinned = pins.includes(pinId);
+              return <div key={pinId} className={`ai-workbench-history-row ${entry.mode === mode && entry.id === surface?.selectedId ? "is-selected" : ""}`}><button type="button" disabled={owner?.busy} onClick={() => { owner?.onOpen(entry.id); onMode(entry.mode); setHistoryOpen(false); }}><span><strong>{entry.title || "新对话"}</strong><small>{entry.mode === "chat" ? "Chat" : "Agent"}{entry.status ? ` · ${entry.status}` : entry.updatedAt ? ` · ${new Date(entry.updatedAt).toLocaleDateString("zh-CN")}` : ""}</small></span></button>
+                <button type="button" className={`ai-workbench-pin ${pinned ? "is-pinned" : ""}`} aria-pressed={pinned} aria-label={`${pinned ? "取消置顶" : "置顶"}对话 ${entry.title}`} title={pinned ? "取消置顶" : "置顶"} onClick={() => togglePin(pinId)}>{pinned ? "★" : "☆"}</button>
+                {owner?.canDelete && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${entry.title}`} disabled={owner.busy} onClick={() => owner.onDelete?.(entry.id)}>×</button>}</div>;
+            })}
+          </section>)}{!filtered.length && <p>{query ? "已加载会话中没有匹配标题。" : "发送消息后，会话会保存在这里。"}</p>}</div>
+          {(["chat", "agent"] as const).filter(key => registered[key]?.read().hasMore).map(key => <button key={key} type="button" className="ai-workbench-text" disabled={registered[key]?.read().loading} onClick={() => registered[key]?.read().onMore?.()}>加载更多 {key === "chat" ? "Chat" : "Agent"} 会话</button>)}
+        </div>
+        <div className="ai-workbench-history-foot ai-workbench-account">
+          <span className="ai-workbench-user-avatar" aria-hidden="true">{(currentUser?.displayName || currentUser?.email || "我").slice(0, 1)}</span>
+          <div><strong>{currentUser?.displayName || currentUser?.email || "未登录"}</strong>{(currentUser?.roleLabel || currentUser?.scopeRestricted !== undefined) && <small>{[currentUser?.roleLabel, currentUser?.scopeRestricted === true ? "限定数据范围" : currentUser?.scopeRestricted === false ? "全部数据范围" : ""].filter(Boolean).join(" · ")}</small>}</div>
+          {canManage && onModuleViewChange && <button type="button" className="ai-workbench-icon" aria-label="AI 配置设置" title="配置设置" onClick={() => onModuleViewChange("configuration")}><Icon name="gear" /></button>}
+        </div>
+      </aside><div className="ai-unified-surfaces">
+        <div className="ai-unified-float is-left"><button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="显示/收起会话栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button></div>
+        <div className="ai-unified-float is-right">
+          <button type="button" className="ai-workbench-icon" aria-label="刷新" title="刷新" disabled={!surface || surface.loading} onClick={() => surface?.onRefresh()}><Icon name="refresh" /></button>
+          {surface?.onDetails && <button type="button" className="ai-workbench-icon" aria-label="对话详情" title="对话详情" onClick={() => surface.onDetails?.()}><Icon name="info" /></button>}
+        </div>
+        {children}
+      </div>
     </div>
-  </article></SurfaceContext.Provider>;
+  </article></NavContext.Provider></SurfaceContext.Provider>;
 }
 
 export function AiConversationComposer({ input, tools, actions, context, options, note }: { input: ReactNode; tools?: ReactNode; actions: ReactNode; context?: ReactNode; options?: ReactNode; note?: ReactNode }) {

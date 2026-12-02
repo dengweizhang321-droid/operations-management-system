@@ -8,6 +8,7 @@ import { ApiError } from "@/lib/http/api-error";
 import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import AiChatWorkbench, { type LiveAiAnswer } from "./ai-chat-workbench";
+import { DEFAULT_CHAT_SETTINGS, chatSettingsKey, chatSettingsRequestFields, normalizeChatSettings, readChatSettings, removeChatSettings, writeChatSettings, type ChatComposerSettings } from "./ai-composer-controls";
 import { readAiChatStream, AiChatStreamError } from "@/lib/ai/chat-stream";
 
 import AiModelGenerationFields from "./ai-model-generation-fields";
@@ -23,7 +24,7 @@ type AiChannelKind = "dingtalk_group_bot" | "dingtalk_app" | "wechat_work_group_
 type AiArtifactCell = string | number | boolean | null;
 type AiTableArtifact = { id: string; kind: "table"; title: string; sourceTool: string; columns: string[]; rows: AiArtifactCell[][]; rowCount: number; truncated: boolean; fileName: string; mimeType: "text/csv; charset=utf-8"; contentDigest: string; downloadUrl: string; createdAt: string };
 type AiConversationMessage = { execution?: AiExecutionInfo; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: "message" | "context_reset" | "help"; createdAt: string; artifacts: AiTableArtifact[]; contentBytes: number; contentTruncated: boolean };
-type AiAvailableChatModel = { id: string; name: string; protocol: AiModelProtocol; modelType: AiModelType; modelName: string; isDefault: boolean };
+type AiAvailableChatModel = { id: string; name: string; protocol: AiModelProtocol; modelType: AiModelType; modelName: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type AiConversationPagination = { page: number; pageSize: number; total: number; returned: number; truncated: boolean; hasMore: boolean };
 type AiMessagePagination = { pageSize: number; total: number; returned: number; truncated: boolean; hasMore: boolean; nextBefore: number | null };
 type AiConfigurationState = "idle" | "loading" | "ready" | "error";
@@ -142,6 +143,10 @@ export type AiChatPostPayload = {
   message: string;
   title: string;
   pageContext?: AiPageContext | null;
+  // Non-default per-conversation settings; stored with the pending request so a replay is byte-identical.
+  thinkingLevel?: string;
+  promptPreset?: string;
+  extraInstructions?: string;
 };
 
 export type PendingAiChatRequest = {
@@ -507,6 +512,7 @@ function AiAssistantView({
   const [messageDraft, setMessageDraft] = useState("");
   const [pageContext, setPageContext] = useState<AiPageContext | null>(initialPageContext);
   const [selectedModelId, setSelectedModelId] = useState("");
+  const [chatSettings, setChatSettings] = useState<ChatComposerSettings>(DEFAULT_CHAT_SETTINGS);
   const [modelDraft, setModelDraft] = useState<AiModelDraft>(() => newAiModelDraft());
   const [modelBaseUrlDirty, setModelBaseUrlDirty] = useState(false);
   const [channelDraft, setChannelDraft] = useState<AiChannelDraft>(() => newAiChannelDraft());
@@ -554,6 +560,15 @@ function AiAssistantView({
   useEffect(() => { currentContextRef.current = initialPageContext; }, [initialPageContext]);
   const conversationBusy = sending || stopping || chatLoading || activatingConversation || switchingModel || Boolean(busyConversationId);
   const chatModule = workspaceModule ?? "ai";
+  // Only the unified conversation shell (it passes the mode control) has these controls; drawers never read, write or send them.
+  const settingsEnabled = composerModeControl != null;
+  const settingsOwner = currentUser?.email;
+  // A first message that created a conversation hands over the settings it was actually sent with.
+  const adoptDraftSettings = useCallback((payload: AiChatPostPayload | undefined, conversationId: string) => {
+    if (!settingsEnabled || !payload || payload.conversationId) return;
+    writeChatSettings(chatSettingsKey(settingsOwner, chatModule, conversationId), normalizeChatSettings(payload));
+    removeChatSettings(chatSettingsKey(settingsOwner, chatModule, ""));
+  }, [settingsEnabled, settingsOwner, chatModule]);
   const recoveryKey = currentUser ? `teruisi.ai.pending.v1:${currentUser.email.toLowerCase()}:${chatModule}` : "";
   const rememberPending = useCallback((id: string | null) => {
     if (!recoveryKey) return;
@@ -726,6 +741,7 @@ function AiAssistantView({
     const terminal = receipt.status === "cancelled" || receipt.status === "stopped" || notDispatched;
     if (terminal) {
       if (notDispatched) rememberPending(null);
+      if (receipt.conversationId) adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, receipt.conversationId);
       pendingChatRequestRef.current = null;
       setRecoveryBlocked(false);
       setLiveAnswer(null);
@@ -752,7 +768,7 @@ function AiAssistantView({
       default:
         setNotice("停止尚未确认。已保留原请求号，请刷新核对，也可新建对话。");
     }
-  }, [rememberPending, setRecoveryBlocked]);
+  }, [rememberPending, setRecoveryBlocked, adoptDraftSettings]);
 
   const recoverPending = useCallback(async (signal: AbortSignal, explicitId?: string) => {
     let id = explicitId ?? null;
@@ -773,6 +789,7 @@ function AiAssistantView({
       showUnfinishedReceipt(recovered);
     } else if (recovered) {
       rememberPending(null);
+      adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, recovered.conversationId);
       pendingChatRequestRef.current = null;
       setRecoveryBlocked(false);
       setMessageDraft("");
@@ -782,7 +799,7 @@ function AiAssistantView({
       if (signal.aborted || !mountedRef.current || generation !== navigationGenerationRef.current) return;
       setNotice("上次回复已恢复，可继续提问。");
     } else setNotice("上次请求尚未确认完成。刷新可核对原请求，也可新建对话。");
-  }, [recoveryKey, chatModule, rememberPending, loadMessages, showUnfinishedReceipt, setRecoveryBlocked]);
+  }, [recoveryKey, chatModule, rememberPending, loadMessages, showUnfinishedReceipt, setRecoveryBlocked, adoptDraftSettings]);
 
   const refresh = useCallback(async () => {
     if (sendControllerRef.current || stopRequestRef.current?.active || conversationMutationRef.current) return;
@@ -883,6 +900,19 @@ function AiAssistantView({
     }
   };
 
+  // Per-conversation settings live in this browser only; they are re-read when the conversation changes.
+  useEffect(() => { if (settingsEnabled) setChatSettings(readChatSettings(chatSettingsKey(settingsOwner, chatModule, activeConversationId))); }, [settingsEnabled, settingsOwner, chatModule, activeConversationId]);
+  const supportedThinking = availableChatModels.find(model => model.id === selectedModelId)?.supportedThinkingLevels ?? [];
+  // A saved level that the selected model does not list falls back to the model's own configuration.
+  const effectiveThinkingLevel = chatSettings.thinkingLevel && supportedThinking.includes(chatSettings.thinkingLevel) ? chatSettings.thinkingLevel : "";
+  const changeChatSettings = (patch: Partial<ChatComposerSettings>) => {
+    if (!settingsEnabled) return;
+    // A stored thinking level is only replaced when the patch sets it explicitly.
+    const next = { ...chatSettings, ...patch };
+    setChatSettings(next);
+    writeChatSettings(chatSettingsKey(settingsOwner, chatModule, activeConversationId), next);
+  };
+
   const sendMessage = async () => {
     const text = messageDraft.trim();
     if (!text || conversationBusy || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
@@ -894,6 +924,7 @@ function AiAssistantView({
       title: Array.from(text).slice(0, 40).join(""),
       workspaceModule,
       pageContext: workspaceModule ? pageContext : pageContext ?? undefined,
+      ...(settingsEnabled ? chatSettingsRequestFields({ ...chatSettings, thinkingLevel: effectiveThinkingLevel }) : {}),
     } satisfies AiChatPostPayload;
     const pendingRequest = resolvePendingAiChatRequest(pendingChatRequestRef.current, requestPayload);
     rememberPending(pendingRequest.clientRequestId);
@@ -963,6 +994,7 @@ function AiAssistantView({
       setMessageDraft("");
       setLiveAnswer(null);
       if (payload?.modelId) setSelectedModelId(payload.modelId);
+      adoptDraftSettings(pendingRequest.requestPayload, conversationId);
       setActiveConversationId(conversationId);
       const visibleMessage: AiConversationMessage = {
         id: payload.assistantMessageId,
@@ -1277,6 +1309,7 @@ function AiAssistantView({
     {contextError && pageContext && <p className="inventory-feedback inventory-feedback-error" role="alert">{contextError}</p>}
     {showChat && <AiChatWorkbench
       composerModeControl={composerModeControl}
+      settings={{ ...chatSettings, thinkingLevel: effectiveThinkingLevel }} onSettings={changeChatSettings}
       compact={compact} currentTitle={conversationItems.find(item => item.id === activeConversationId)?.title || ""}
       activeConversationId={activeConversationId} conversations={conversationItems} conversationTotal={conversationPagination.total}
       hasMoreConversations={conversationPagination.hasMore} loadingMoreConversations={loadingMoreConversations}
