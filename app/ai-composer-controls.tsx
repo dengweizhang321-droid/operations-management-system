@@ -49,7 +49,7 @@ export function chatSettingsRequestFields(value: ChatComposerSettings): { thinki
   };
 }
 
-export function Icon({ name }: { name: "prompt" | "think" | "shield" | "gear" | "star" | "star-filled" | "panel" | "refresh" | "info" | "chevron" }) {
+export function Icon({ name }: { name: "prompt" | "think" | "shield" | "gear" | "star" | "star-filled" | "panel" | "refresh" | "info" | "chevron" | "plus" | "image" | "paperclip" | "send" | "stop" | "sliders" | "spark" | "bolt" | "search" }) {
   const paths: Record<string, string> = {
     prompt: "M4 5h16M4 10h10M4 15h16M4 20h7",
     think: "M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z",
@@ -61,8 +61,17 @@ export function Icon({ name }: { name: "prompt" | "think" | "shield" | "gear" | 
     refresh: "M20 7A9 9 0 1 0 21 14M20 3v5h-5",
     info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 11v6M12 7.5v.5",
     chevron: "m6 9 6 6 6-6",
+    plus: "M12 5v14M5 12h14",
+    image: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 11 4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1.2 1.2 0 1 0 0-.01",
+    paperclip: "m21.4 11.1-8.5 8.5a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 1 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.5-8.5",
+    send: "M12 19V5m-6 6 6-6 6 6",
+    stop: "M7 7h10v10H7Z",
+    sliders: "M4 6h16M8 6v0a2 2 0 1 0 0-.01M4 12h16M16 12v0a2 2 0 1 0 0-.01M4 18h16M10 18v0a2 2 0 1 0 0-.01",
+    spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z",
+    bolt: "M13 2 4 14h7l-1 8 9-12h-7l1-8Z",
+    search: "m21 21-4.3-4.3M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z",
   };
-  return <svg width="15" height="15" viewBox="0 0 24 24" fill={name === "star-filled" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
+  return <svg width="15" height="15" viewBox="0 0 24 24" fill={name === "star-filled" || name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
 /** Button + dialog above the toolbar. Closes on outside pointer, Esc or focus leaving. */

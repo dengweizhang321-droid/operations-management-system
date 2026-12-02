@@ -2,14 +2,15 @@
 
 import { piLiveText } from "@/lib/ai/pi-live-text";
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import { AiMarkdown } from "./ai-chat-workbench";
 import AiPiBusinessActions, { piBusinessChoices } from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
-import { ComposerOptions, ComposerPopover, Icon, PromptControl, thinkingLabel, DEFAULT_CHAT_SETTINGS } from "./ai-composer-controls";
+import { ComposerOptions, ComposerPopover, Icon, thinkingLabel } from "./ai-composer-controls";
 import { AiConversationComposer, useConversationSurface } from "./ai-conversation-shell";
+import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
@@ -118,7 +119,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [forbidden, setForbidden] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [sessionQuery, setSessionQuery] = useState("");
+  const [dragActive, setDragActive] = useState(false);
+  const [filePreviews, setFilePreviews] = useState<Record<string, string>>({});
+  const [previewImage, setPreviewImage] = useState<{ name: string; url: string } | null>(null);
+  const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
+  const dragDepthRef = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
+  const draftInputRef = useRef<HTMLTextAreaElement>(null);
   const generation = useRef(0);
   const environmentRef = useRef("");
   const parametersRestoredRef = useRef("");
@@ -312,17 +319,107 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     try { await workspaceRef.current?.submit("clear_queue"); await mutate("abort", `sessions/${encodeURIComponent(sessionId)}/abort`, {}); }
     finally { abortInFlight.current = false; setBusy(false); }
   };
-  const upload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]; event.target.value = "";
-    if (!file || !writable || active || !detail || attachmentEnvironmentChanged) return;
-    if (file.size > 512 * 1024) { setError("单个附件不能超过 512 KiB。"); return; }
+  useEffect(() => {
+    const element = draftInputRef.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${Math.min(element.scrollHeight, 180)}px`;
+  }, [draft]);
+  useEffect(() => {
+    if (copiedSeq == null) return;
+    const timer = setTimeout(() => setCopiedSeq(null), 2000);
+    return () => clearTimeout(timer);
+  }, [copiedSeq]);
+  useEffect(() => {
+    if (!previewImage) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setPreviewImage(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewImage]);
+
+  const canAttachFile = Boolean(writable && !active && detail && !attachmentEnvironmentChanged);
+
+  const uploadSingleFile = async (file: File) => {
+    if (!writable || active || !detail || attachmentEnvironmentChanged) {
+      if (!detail) setError("请先新建或选择一个 Agent 环境后再拖入附件。");
+      else if (attachmentEnvironmentChanged) setError("更换范围或店铺后需先新建环境再上传附件。");
+      return;
+    }
     const id = sessionId;
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    let fileName = file.name || "attachment";
+    let mimeType = file.type || "application/octet-stream";
+    let base64 = "";
+    let previewUrl = "";
+    let compressed = false;
+    if (isImageFile(file)) {
+      try {
+        const prepared = await prepareImageAttachment(file, { maxBytes: 512 * 1024, targetBytes: 460 * 1024 });
+        fileName = prepared.name;
+        mimeType = prepared.mimeType;
+        base64 = prepared.base64;
+        previewUrl = prepared.previewUrl;
+        compressed = !!prepared.compressed;
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "图片处理失败。");
+        return;
+      }
+    } else {
+      if (file.size > 512 * 1024) { setError("单个附件不能超过 512 KiB。"); return; }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      base64 = bytesToBase64(bytes);
+    }
     if (selectedRef.current !== id || busyRef.current) return;
-    let binary = "";
-    for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
-    const result = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName: file.name, mimeType: file.type || "application/octet-stream", base64: btoa(binary) });
-    if (result && selectedRef.current === id) setFileIds(items => [...items, result.file.id]);
+    const result = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName, mimeType, base64 });
+    if (result && selectedRef.current === id) {
+      setFileIds(items => items.includes(result.file.id) ? items : [...items, result.file.id]);
+      if (previewUrl) setFilePreviews(current => ({ ...current, [result.file.id]: previewUrl }));
+      if (compressed) setNotice(`图片“${fileName}”已自动压缩并附带到本轮任务。`);
+    }
+  };
+
+  const uploadFiles = async (files: File[]) => {
+    for (const file of files) {
+      await uploadSingleFile(file);
+    }
+  };
+
+  const upload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (!picked.length) return;
+    await uploadFiles(picked);
+  };
+
+  const handleDragEnter = (event: DragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+  const handleDragOver = (event: DragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canAttachFile ? "copy" : "none";
+    if (!dragActive) setDragActive(true);
+  };
+  const handleDragLeave = (event: DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  };
+  const handleDrop = (event: DragEvent<HTMLElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length) void uploadFiles(files);
+  };
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pastedImages = extractClipboardImages(event.clipboardData);
+    if (!pastedImages.length) return;
+    event.preventDefault();
+    void uploadFiles(pastedImages);
   };
   const messages = events.filter(item => ["user_message", "assistant_message"].includes(item.type));
   const latest = detail?.operations[0];
@@ -379,7 +476,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     onDetails: () => setDetailsOpen(value => !value) });
 
   return <section ref={rootRef} className={`ai-workbench ai-pi${embedded ? " ai-pi-embedded" : ""} ${shared ? "ai-conversation-controller" : ""} ${detailsOpen ? "is-details-open" : ""}`} aria-label="Pi Agent 工作区">
-    {!shared && <header className="ai-workbench-top"><div><strong>Pi Agent</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新记录</button></header>}
+    {!shared && <header className="ai-workbench-top"><div><strong>Pi Agent</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新</button></header>}
     <div className="ai-workbench-layout">
       <aside className="ai-workbench-history" aria-label="执行环境">
         <button type="button" className="ai-workbench-new" onClick={() => { void createSession(); }} disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")}>＋ 新建环境</button>
@@ -389,7 +486,22 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         {hasMoreSessions && (listLimit < 100 ? <button type="button" className="ai-workbench-text" onClick={() => setListLimit(value => Math.min(100, value + 30))}>加载更多环境</button> : <p>仅展示最近 100 个环境，列表已截断。</p>)}
         <p className="ai-workbench-history-foot">刷新与断线只恢复已存记录。结果待核实时保留原请求，不自动重新执行。</p>
       </aside>
-      <div className="ai-workbench-conversation">
+      <div
+        className={`ai-workbench-conversation${dragActive ? " is-drag-over" : ""}`}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        {dragActive && (
+          <div className="ai-drop-overlay" role="status" aria-live="polite">
+            <div className="ai-drop-overlay-card">
+              <Icon name="image" />
+              <strong>{canAttachFile ? "松开鼠标即可上传图片或附件" : "当前环境暂不可上传附件"}</strong>
+              <span>{canAttachFile ? "支持图片（大图自动压缩）与常见文档，单文件 ≤ 512 KiB" : "请先选择/新建空闲环境后再拖入"}</span>
+            </div>
+          </div>
+        )}
         <div className="ai-workbench-conversation-title ai-pi-conversation-meta"><h2>{detail?.session.title || "选择或新建执行环境"}</h2>{detail && <span>{stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>
         {detail && <div className="ai-pi-shop-current">{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
@@ -407,44 +519,114 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           onPointerDown={() => { pointerScrolling.current = true; }} onPointerUp={() => { pointerScrolling.current = false; }} onPointerCancel={() => { pointerScrolling.current = false; }} onPointerLeave={() => { pointerScrolling.current = false; }}
           onKeyDown={event => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) pinned.current = false; if (event.key === "End") pinned.current = true; }}
           onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) pinned.current = true; else if (pointerScrolling.current) pinned.current = false; } }}><div className="ai-workbench-messages" ref={messageBody}>
-          {!messages.length && <p className="ai-workbench-subtitle">选择模型与真实技能后提交任务。技能也可以通过 /skill:技能标识 指定。经营结果与生成文件需要人工复核。</p>}
-          {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}><div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <AiMarkdown content={eventText(item)} />}</div></article>)}
-          {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><AiMarkdown content={liveText} partial /></article>}
+          {!messages.length && <div className="ai-workbench-empty ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>{detail ? "Agent 执行环境已就绪" : "选择或新建 Agent 环境"}</h3><p>选择模型与技能后提交任务，支持直接拖拽图片或表格文件进入工作区，也可用 /skill:技能标识 指定技能。</p></div>}
+          {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
+            {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Agent</strong></div>}
+            <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</button></div></>}</div>
+          </article>)}
+          {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Agent</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial /><span className="ai-workbench-cursor" /></div></article>}
           {!!process.length && <details className="ai-workbench-execution"><summary>执行过程 · {process.length} 条事件</summary><ol className="ai-pi-events">{process.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪" } as Record<string, string>)[item.type] || item.type}</strong><span>{piEventDetail(item.data)}</span></li>)}</ol></details>}
           {!!detail?.files.length && <section className="ai-pi-files" aria-label="附件与来源"><h3>附件与来源</h3>{detail.files.map(file => <div key={file.id}><a href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a><small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>{file.direction === "input" && <label><input type="checkbox" checked={fileIds.includes(file.id)} disabled={!writable || active || attachmentEnvironmentChanged} onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />本轮使用</label>}<details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details></div>)}</section>}
         </div></div>
         <form className="ai-pi-composer" hidden={panel !== "chat"} onSubmit={event => { void send(event); }}>
           <AiConversationComposer
-            context={!!(skillRefs.length || fileIds.length || businessActions.length) && <div className="ai-composer-selection" aria-label="本轮已选内容">{skillRefs.map(ref => <button type="button" key={ref.id} disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}{fileIds.map(id => <button type="button" key={id} disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{detail?.files.find(file => file.id === id)?.fileName || "附件"} ×</button>)}{businessActions.map(id => <button type="button" key={id} disabled={!writable || active} onClick={() => setBusinessActions(ids => ids.filter(value => value !== id))}>{piBusinessChoices.find(choice => choice.value === id)?.label} ×</button>)}</div>}
-            input={<textarea id="pi-agent-prompt" aria-label="Agent 任务" value={draft} onChange={event => setDraft(event.target.value)} placeholder="向小特提问，/skill:技能；!命令进入上下文，!!命令排除输出" rows={2} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />}
-            tools={<><button type="button" className="ai-workbench-text" onClick={() => fileInput.current?.click()} disabled={!writable || active || !detail || attachmentEnvironmentChanged}>＋ 附件</button><input ref={fileInput} type="file" hidden onChange={event => { void upload(event); }} />
-          <details className="ai-pi-settings ai-composer-menu">
-            <summary>技能与上下文{skillRefs.length ? ` · 已选 ${skillRefs.length}` : ""}</summary>
-            <div className="ai-composer-popover">
-              <fieldset disabled={!writable || active}>
-                <legend>受管 Pi 技能包（每轮最多3项）</legend>
-                {skills.length ? skills.map(skill => {
-                  const checked = skillRefs.some(ref => sameSkill(ref, skill));
-                  const atLimit = skillRefs.length >= 3 && !skillRefs.some(ref => ref.id === skill.id);
-                  return <label key={skill.id} className="ai-pi-skill">
-                    <input type="checkbox" checked={checked} disabled={!selectableSkill(skill) || atLimit}
-                      onChange={() => setSkillRefs(items => checked
-                        ? items.filter(ref => !sameSkill(ref, skill))
-                        : [...items.filter(ref => ref.id !== skill.id), skillRef(skill)])} />
-                    <span><strong>{skill.name}</strong> · {stateLabel(skill.status)}
-                      <small>{skill.description}{skill.reason ? ` · ${skill.reason}` : ""}</small>
-                      <small>/skill:{skill.id} · 包 {skill.packageVersion} · {skill.sha256.slice(0, 12)}</small>
-                    </span>
-                  </label>;
-                }) : <p>未发现已部署技能。请检查 Runner 与技能清单。</p>}
-              </fieldset>
-              <fieldset disabled={!writable || active}><legend>本轮数据范围</legend><p>空白沿用当前环境与账号授权；填写后仅可进一步收窄。改变范围会隔离旧消息与附件；需要附件时，请先以所选范围新建环境。多个值用逗号分隔。</p>{([['warehouses', '仓库'], ['channels', '渠道'], ['platforms', '平台']] as const).map(([key, label]) => <label key={key}>{label}<input value={scope[key]} onChange={event => { setScope(values => ({ ...values, [key]: event.target.value })); setFileIds([]); }} /></label>)}</fieldset><fieldset disabled={!writable || active}><legend>本轮店铺</legend><div className="ai-pi-shop"><SearchableSelect ariaLabel="本轮店铺平台" value={shopPlatform} onChange={value => { setShopPlatform(value as "京东" | "天猫"); setFileIds([]); }} options={[{ value: "京东", label: "京东" }, { value: "天猫", label: "天猫" }]} disabled={!writable || active} /><label>精确店铺名称<input value={shopName} maxLength={200} onChange={event => { setShopName(event.target.value); setFileIds([]); }} placeholder="输入完整精确店名" /></label></div><p>{shopSelection ? `本轮仅该店：${shopSelection.platform} / ${shopSelection.shop}` : "留空沿用当前环境店铺。新建环境时留空则不额外限定店铺。"}</p><p>更换店铺会建立新环境代际，隔离旧消息与附件；需要附件时，先选择店铺并新建环境。</p></fieldset></div></details>
-          {currentUser && ["operator", "admin"].includes(currentUser.role) && <details className="ai-composer-menu"><summary>本轮动作{businessActions.length ? ` · ${businessActions.length}` : ""}</summary><div className="ai-composer-popover"><fieldset className="ai-pi-business-choice" disabled={!writable || active || !!shopSelection || !!detail?.session.shopSelection}><legend>本轮业务动作</legend><p>首批业务需要未限定单店的执行环境及领域允许的数据权限；在任务中明确填写真实业务店铺。只选择你明确要求执行的事项。工作计划和补货草稿参数完整后直接保存；补缺及投递先展示预览，再确认一次。</p>{piBusinessChoices.map(choice => <label key={choice.value}><input type="checkbox" checked={businessActions.includes(choice.value)} onChange={() => setBusinessActions(items => items.includes(choice.value) ? items.filter(item => item !== choice.value) : [...items, choice.value])} />{choice.label}</label>)}</fieldset></div></details>}
-            <PromptControl settings={DEFAULT_CHAT_SETTINGS} onChange={() => undefined} disabledReason="Agent 暂不支持对话提示词" />{composerModeControl}<button type="button" className="ai-workbench-text" onClick={() => setDetailsOpen(value => !value)}>会话与运行</button></>}
-            actions={<>{detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && <select aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}><option value="steer">插话</option><option value="follow_up">排队</option></select>}<div className="ai-workbench-model"><SearchableSelect ariaLabel="Pi Agent 模型" value={modelId} onChange={value => { if (detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value); }} disabled={!writable || active} options={models.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder="暂无可用模型" /></div>{thinkingControl}{permissionControl}{active && !frozen && <button type="button" className="ai-workbench-text" onClick={() => { void abort(); }} disabled={!canWrite || busy || pending.some(item => item.sessionId === sessionId && item.kind === "abort")}>停止</button>}<button type="submit" className="ai-workbench-send" aria-label="发送任务" disabled={!writable || !detail || !draft.trim() || !modelId || (!active && staleSkillSelection)}>↑</button></>}
-            note={<><span>{!canWrite ? "当前角色仅可查看" : frozen ? "结果待核实时保留原任务，不重新发送" : active ? "运行中可插话或排队；停止会清除待执行队列" : "附件≤512 KiB · 按发送开始执行"}</span><span>Shift + Enter 换行</span></>} />
+            dragActive={dragActive}
+            context={!!(skillRefs.length || fileIds.length || businessActions.length) && <div className="ai-composer-tray">
+              {fileIds.some(id => !!filePreviews[id]) && (
+                <div className="ai-composer-images" aria-label="本轮已附带图片">
+                  {fileIds.filter(id => !!filePreviews[id]).map(id => {
+                    const file = detail?.files.find(item => item.id === id);
+                    const name = file?.fileName || "图片附件";
+                    const previewUrl = filePreviews[id]!;
+                    return <div key={id} className="ai-composer-image-item">
+                      <button type="button" className="ai-composer-image-thumb" title={`${name}，点击预览`} onClick={() => setPreviewImage({ name, url: previewUrl })}>
+                        <img src={previewUrl} alt={name} />
+                      </button>
+                      <span className="ai-composer-image-meta" title={name}>
+                        <strong>{name}</strong>
+                        <small>{file ? formatAttachmentSize(file.sizeBytes) : "已上传"}</small>
+                      </span>
+                      <button type="button" className="ai-composer-image-remove" aria-label={`移除附件 ${name}`} disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>×</button>
+                    </div>;
+                  })}
+                </div>
+              )}
+              {(skillRefs.length > 0 || businessActions.length > 0 || fileIds.some(id => !filePreviews[id])) && (
+                <div className="ai-composer-selection" aria-label="本轮已选内容">
+                  {skillRefs.map(ref => <button type="button" key={ref.id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}
+                  {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{detail?.files.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
+                  {businessActions.map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setBusinessActions(ids => ids.filter(value => value !== id))}>{piBusinessChoices.find(choice => choice.value === id)?.label} ×</button>)}
+                </div>
+              )}
+            </div>}
+            leading={<>
+              <button type="button" className="ai-composer-add-btn" aria-label="添加图片或附件" title="添加图片或附件（支持拖拽或 Ctrl+V 粘贴图片，≤512 KiB）" onClick={() => fileInput.current?.click()} disabled={!canAttachFile}>
+                <Icon name="plus" />
+              </button>
+              <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />
+            </>}
+            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="Agent 任务" value={draft} onChange={event => setDraft(event.target.value)} onPaste={handlePaste} placeholder="描述任务或提出问题，支持拖拽图片/文件、/skill:技能、!命令" rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />}
+            primaryAction={<div className="ai-composer-primary-group">
+              {detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && (
+                <select className="ai-composer-queue-select" aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}>
+                  <option value="steer">插话</option>
+                  <option value="follow_up">排队</option>
+                </select>
+              )}
+              {active && !frozen && (
+                <button type="button" className="ai-workbench-send is-stop" aria-label="停止" title="停止当前任务" onClick={() => { void abort(); }} disabled={!canWrite || busy || pending.some(item => item.sessionId === sessionId && item.kind === "abort")}>
+                  <Icon name="stop" />
+                </button>
+              )}
+              <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || !detail || !draft.trim() || !modelId || (!active && staleSkillSelection)}>
+                <Icon name="send" />
+              </button>
+            </div>}
+            tools={<>
+              {composerModeControl}
+              <details className="ai-pi-settings ai-composer-menu">
+                <summary>技能与上下文{skillRefs.length ? ` · ${skillRefs.length}` : ""}</summary>
+                <div className="ai-composer-popover">
+                  <fieldset disabled={!writable || active}>
+                    <legend>受管 Pi 技能包（每轮最多3项）</legend>
+                    {skills.length ? skills.map(skill => {
+                      const checked = skillRefs.some(ref => sameSkill(ref, skill));
+                      const atLimit = skillRefs.length >= 3 && !skillRefs.some(ref => ref.id === skill.id);
+                      return <label key={skill.id} className="ai-pi-skill">
+                        <input type="checkbox" checked={checked} disabled={!selectableSkill(skill) || atLimit}
+                          onChange={() => setSkillRefs(items => checked
+                            ? items.filter(ref => !sameSkill(ref, skill))
+                            : [...items.filter(ref => ref.id !== skill.id), skillRef(skill)])} />
+                        <span><strong>{skill.name}</strong> · {stateLabel(skill.status)}
+                          <small>{skill.description}{skill.reason ? ` · ${skill.reason}` : ""}</small>
+                          <small>/skill:{skill.id} · 包 {skill.packageVersion} · {skill.sha256.slice(0, 12)}</small>
+                        </span>
+                      </label>;
+                    }) : <p>未发现已部署技能。请检查 Runner 与技能清单。</p>}
+                  </fieldset>
+                  <fieldset disabled={!writable || active}><legend>本轮数据范围</legend><p>空白沿用当前环境与账号授权；填写后仅可进一步收窄。改变范围会隔离旧消息与附件；需要附件时，请先以所选范围新建环境。多个值用逗号分隔。</p>{([['warehouses', '仓库'], ['channels', '渠道'], ['platforms', '平台']] as const).map(([key, label]) => <label key={key}>{label}<input value={scope[key]} onChange={event => { setScope(values => ({ ...values, [key]: event.target.value })); setFileIds([]); }} /></label>)}</fieldset><fieldset disabled={!writable || active}><legend>本轮店铺</legend><div className="ai-pi-shop"><SearchableSelect ariaLabel="本轮店铺平台" value={shopPlatform} onChange={value => { setShopPlatform(value as "京东" | "天猫"); setFileIds([]); }} options={[{ value: "京东", label: "京东" }, { value: "天猫", label: "天猫" }]} disabled={!writable || active} /><label>精确店铺名称<input value={shopName} maxLength={200} onChange={event => { setShopName(event.target.value); setFileIds([]); }} placeholder="输入完整精确店名" /></label></div><p>{shopSelection ? `本轮仅该店：${shopSelection.platform} / ${shopSelection.shop}` : "留空沿用当前环境店铺。新建环境时留空则不额外限定店铺。"}</p><p>更换店铺会建立新环境代际，隔离旧消息与附件；需要附件时，先选择店铺并新建环境。</p></fieldset></div></details>
+              {currentUser && ["operator", "admin"].includes(currentUser.role) && <details className="ai-composer-menu"><summary>本轮动作{businessActions.length ? ` · ${businessActions.length}` : ""}</summary><div className="ai-composer-popover"><fieldset className="ai-pi-business-choice" disabled={!writable || active || !!shopSelection || !!detail?.session.shopSelection}><legend>本轮业务动作</legend><p>首批业务需要未限定单店的执行环境及领域允许的数据权限；在任务中明确填写真实业务店铺。只选择你明确要求执行的事项。工作计划和补货草稿参数完整后直接保存；补缺及投递先展示预览，再确认一次。</p>{piBusinessChoices.map(choice => <label key={choice.value}><input type="checkbox" checked={businessActions.includes(choice.value)} onChange={() => setBusinessActions(items => items.includes(choice.value) ? items.filter(item => item !== choice.value) : [...items, choice.value])} />{choice.label}</label>)}</fieldset></div></details>}
+              <button type="button" className="ai-composer-trigger" onClick={() => setDetailsOpen(value => !value)}><Icon name="sliders" /><span>会话与运行</span></button>
+            </>}
+            actions={<>
+              <div className="ai-workbench-model"><SearchableSelect ariaLabel="Pi Agent 模型" value={modelId} onChange={value => { if (detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value); }} disabled={!writable || active} options={models.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder="暂无可用模型" /></div>
+              {thinkingControl}
+              {permissionControl}
+            </>}
+            note={<><span>{!canWrite ? "当前角色仅可查看" : frozen ? "结果待核实时保留原任务，不重新发送" : active ? "运行中可插话或排队；停止会清除待执行队列" : "支持拖拽/粘贴图片或附件（≤512 KiB）· 按 Enter 发送"}</span><span>Shift + Enter 换行</span></>} />
         </form>
       </div>
     </div>
+    {previewImage && (
+      <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label={`图片预览 ${previewImage.name}`} onClick={() => setPreviewImage(null)}>
+        <div className="ai-image-lightbox-body" onClick={e => e.stopPropagation()}>
+          <header>
+            <strong>{previewImage.name}</strong>
+            <button type="button" className="ai-workbench-icon" aria-label="关闭预览" onClick={() => setPreviewImage(null)}>×</button>
+          </header>
+          <img src={previewImage.url} alt={previewImage.name} />
+        </div>
+      </div>
+    )}
   </section>;
 }

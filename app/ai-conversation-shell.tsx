@@ -50,6 +50,12 @@ function timeGroup(updatedAt: string | undefined, now: Date): (typeof groupOrder
   const age = Math.round((today - day) / 86_400_000);
   return age <= 0 ? "今天" : age === 1 ? "昨天" : age < 7 ? "近 7 天" : "更早";
 }
+function statusTone(status?: string): "running" | "warn" | "idle" {
+  if (!status) return "idle";
+  if (status.includes("执行") || status.includes("排队") || status.includes("正在")) return "running";
+  if (status.includes("失败") || status.includes("核实") || status.includes("冻结")) return "warn";
+  return "idle";
+}
 const featuresKey = (email: string) => `ai-conversation-features-collapsed:v1:${email}`;
 const pinsKey = (email: string) => `ai-conversation-pins:v1:${email}`;
 function readList(key: string): string[] {
@@ -107,49 +113,143 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
     .map(name => ({ name, items: filtered.filter(entry => (pins.includes(`${entry.mode}:${entry.id}`) ? "置顶" : timeGroup(entry.updatedAt, now)) === name) }))
     .filter(group => group.items.length);
   const features = onModuleViewChange ? featureItems.filter(item => !item.admin || canManage) : [];
+
   return <SurfaceContext.Provider value={context}><NavContext.Provider value={nav}><article className="ai-workbench ai-unified-chat" aria-label="统一 AI 对话工作台">
     <div className={`ai-workbench-layout ai-unified-layout ${historyOpen ? "is-history-open" : ""} ${sideCollapsed ? "is-side-collapsed" : ""}`}>
-      <aside className="ai-workbench-history" aria-label="对话记录与功能">
-        <button type="button" className="ai-workbench-new" disabled={!surface?.canNew} onClick={() => { surface?.onNew(); setHistoryOpen(false); }}>＋ 新对话</button>
-        <label className="ai-workbench-search"><span aria-hidden="true">⌕</span><input aria-label="搜索已加载会话标题" placeholder="搜索已加载会话标题" value={query} onChange={event => setQuery(event.target.value)} /></label>
+      {narrow && historyOpen && <button type="button" className="ai-unified-backdrop" aria-label="关闭会话栏" onClick={() => setHistoryOpen(false)} />}
+      <aside className="ai-workbench-history ai-claude-sidebar" aria-label="对话记录与功能" hidden={!narrow && sideCollapsed}>
+        <div className="ai-sidebar-head">
+          <div className="ai-sidebar-brand">
+            <span className="ai-workbench-brand"><Icon name="spark" /></span>
+            <strong>小特</strong>
+          </div>
+          <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="收起侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>
+        </div>
+        <div className="ai-sidebar-actions">
+          <button type="button" className="ai-workbench-new ai-claude-new" aria-label="＋ 新对话" disabled={!surface?.canNew} onClick={() => { surface?.onNew(); setHistoryOpen(false); }}>
+            <Icon name="plus" /><span>新对话</span>
+          </button>
+          <label className="ai-workbench-search ai-claude-search">
+            <Icon name="search" />
+            <input aria-label="搜索已加载会话标题" placeholder="搜索会话…" value={query} onChange={event => setQuery(event.target.value)} />
+          </label>
+        </div>
         <div className="ai-workbench-history-scroll">
           {!!features.length && <section className="ai-workbench-features" aria-label="功能">
-            <div className="ai-workbench-history-title"><span>功能</span><button type="button" className="ai-workbench-text" aria-expanded={!featuresCollapsed} onClick={toggleFeatures}>{featuresCollapsed ? "展开" : "收起"}</button></div>
+            <div className="ai-workbench-history-title">
+              <span>工作区</span>
+              <button type="button" className="ai-workbench-text" aria-expanded={!featuresCollapsed} onClick={toggleFeatures}>{featuresCollapsed ? "展开" : "收起"}</button>
+            </div>
             {!featuresCollapsed && <div className="ai-workbench-feature-list">{features.map(item => <button key={item.view} type="button" onClick={() => onModuleViewChange?.(item.view)}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.path} /></svg><span>{item.label}</span>{item.admin && <i title="管理员">管</i>}
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.path} /></svg>
+              <span>{item.label}</span>
+              {item.admin && <i title="管理员">管</i>}
             </button>)}</div>}
           </section>}
-          <div className="ai-workbench-history-title"><span>对话记录</span><small>{entries.length}</small></div>
+          <div className="ai-workbench-history-title">
+            <span>最近对话</span>
+            <small>{entries.length}</small>
+          </div>
           <div className="ai-workbench-history-list">{groups.map(group => <section key={group.name} aria-label={group.name}>
             <h4 className="ai-workbench-history-group">{group.name}</h4>
             {group.items.map(entry => {
               const owner = registered[entry.mode]?.read();
               const pinId = `${entry.mode}:${entry.id}`;
               const pinned = pins.includes(pinId);
-              return <div key={pinId} className={`ai-workbench-history-row ${entry.mode === mode && entry.id === surface?.selectedId ? "is-selected" : ""}`}><button type="button" disabled={owner?.busy} onClick={() => { owner?.onOpen(entry.id); onMode(entry.mode); setHistoryOpen(false); }}><span><strong>{entry.title || "新对话"}</strong><small>{entry.mode === "chat" ? "Chat" : "Agent"}{entry.status ? ` · ${entry.status}` : entry.updatedAt ? ` · ${new Date(entry.updatedAt).toLocaleDateString("zh-CN")}` : ""}</small></span></button>
-                <button type="button" className={`ai-workbench-pin ${pinned ? "is-pinned" : ""}`} aria-pressed={pinned} aria-label={`${pinned ? "取消置顶" : "置顶"}对话 ${entry.title}`} title={pinned ? "取消置顶" : "置顶"} onClick={() => togglePin(pinId)}>{pinned ? "★" : "☆"}</button>
-                {owner?.canDelete && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${entry.title}`} disabled={owner.busy} onClick={() => owner.onDelete?.(entry.id)}>×</button>}</div>;
+              const tone = statusTone(entry.status);
+              return <div key={pinId} className={`ai-workbench-history-row ${entry.mode === mode && entry.id === surface?.selectedId ? "is-selected" : ""} ${pinned ? "is-pinned-row" : ""}`}>
+                <button type="button" disabled={owner?.busy} onClick={() => { owner?.onOpen(entry.id); onMode(entry.mode); setHistoryOpen(false); }}>
+                  <span className="ai-history-row-text">
+                    <span className="ai-history-row-title-line">
+                      {tone !== "idle" && <i className={`ai-history-status-dot is-${tone}`} aria-hidden="true" />}
+                      <strong>{entry.title || "新对话"}</strong>
+                    </span>
+                    <small>{entry.mode === "chat" ? "Chat" : "Agent"}{entry.status ? ` · ${entry.status}` : entry.updatedAt ? ` · ${new Date(entry.updatedAt).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })}` : ""}</small>
+                  </span>
+                </button>
+                <div className="ai-history-row-actions">
+                  <button type="button" className={`ai-workbench-pin ${pinned ? "is-pinned" : ""}`} aria-pressed={pinned} aria-label={`${pinned ? "取消置顶" : "置顶"}对话 ${entry.title}`} title={pinned ? "取消置顶" : "置顶"} onClick={() => togglePin(pinId)}>{pinned ? "★" : "☆"}</button>
+                  {owner?.canDelete && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${entry.title}`} title="删除" disabled={owner.busy} onClick={() => owner.onDelete?.(entry.id)}>×</button>}
+                </div>
+              </div>;
             })}
-          </section>)}{!filtered.length && <p>{query ? "已加载会话中没有匹配标题。" : "发送消息后，会话会保存在这里。"}</p>}</div>
-          {(["chat", "agent"] as const).filter(key => registered[key]?.read().hasMore).map(key => <button key={key} type="button" className="ai-workbench-text" disabled={registered[key]?.read().loading} onClick={() => registered[key]?.read().onMore?.()}>加载更多 {key === "chat" ? "Chat" : "Agent"} 会话</button>)}
+          </section>)}{!filtered.length && <p className="ai-history-empty">{query ? "已加载会话中没有匹配标题。" : "发送第一条消息后，会话会自动保存在这里。"}</p>}</div>
+          {(["chat", "agent"] as const).filter(key => registered[key]?.read().hasMore).map(key => <button key={key} type="button" className="ai-workbench-text ai-history-more" disabled={registered[key]?.read().loading} onClick={() => registered[key]?.read().onMore?.()}>加载更多 {key === "chat" ? "Chat" : "Agent"} 会话</button>)}
         </div>
         <div className="ai-workbench-history-foot ai-workbench-account">
           <span className="ai-workbench-user-avatar" aria-hidden="true">{(currentUser?.displayName || currentUser?.email || "我").slice(0, 1)}</span>
-          <div><strong>{currentUser?.displayName || currentUser?.email || "未登录"}</strong>{(currentUser?.roleLabel || currentUser?.scopeRestricted !== undefined) && <small>{[currentUser?.roleLabel, currentUser?.scopeRestricted === true ? "限定数据范围" : currentUser?.scopeRestricted === false ? "全部数据范围" : ""].filter(Boolean).join(" · ")}</small>}</div>
+          <div><strong>{currentUser?.displayName || currentUser?.email || "未登录"}</strong>{(currentUser?.roleLabel || currentUser?.scopeRestricted !== undefined) && <small>{[currentUser?.roleLabel, currentUser?.scopeRestricted === true ? "限定范围" : currentUser?.scopeRestricted === false ? "全范围" : ""].filter(Boolean).join(" · ")}</small>}</div>
           {canManage && onModuleViewChange && <button type="button" className="ai-workbench-icon" aria-label="AI 配置设置" title="配置设置" onClick={() => onModuleViewChange("configuration")}><Icon name="gear" /></button>}
         </div>
-      </aside><div className="ai-unified-surfaces">
-        <div className="ai-unified-float is-left"><button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="显示/收起会话栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button></div>
-        <div className="ai-unified-float is-right">
-          <button type="button" className="ai-workbench-icon" aria-label="刷新" title="刷新" disabled={!surface || surface.loading} onClick={() => surface?.onRefresh()}><Icon name="refresh" /></button>
-          {surface?.onDetails && <button type="button" className="ai-workbench-icon" aria-label="对话详情" title="对话详情" onClick={() => surface.onDetails?.()}><Icon name="info" /></button>}
+      </aside>
+      <div className="ai-unified-main">
+        <header className="ai-unified-header">
+          <div className="ai-unified-header-left">
+            {(sideCollapsed || narrow) && <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="展开侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>}
+            <h2 className="ai-unified-title">{surface?.title || "新对话"}</h2>
+            <span className="ai-unified-mode-badge">{mode === "chat" ? "Chat" : "Agent"}</span>
+          </div>
+          <div className="ai-unified-header-right">
+            <button type="button" className="ai-workbench-icon" aria-label="刷新" title="刷新" disabled={!surface || surface.loading} onClick={() => surface?.onRefresh()}><Icon name="refresh" /></button>
+            {surface?.onDetails && <button type="button" className="ai-workbench-icon" aria-label="对话详情" title="对话详情" onClick={() => surface.onDetails?.()}><Icon name="info" /></button>}
+          </div>
+        </header>
+        <div className="ai-unified-surfaces">
+          {children}
         </div>
-        {children}
       </div>
     </div>
   </article></NavContext.Provider></SurfaceContext.Provider>;
 }
 
-export function AiConversationComposer({ input, tools, actions, context, options, note }: { input: ReactNode; tools?: ReactNode; actions: ReactNode; context?: ReactNode; options?: ReactNode; note?: ReactNode }) {
-  return <div className="ai-workbench-composer-area ai-conversation-composer">{context}{options}<div className="ai-workbench-composer">{input}<div className="ai-workbench-composer-toolbar"><div className="ai-conversation-tools">{tools}</div><div className="ai-conversation-send-tools">{actions}</div></div></div>{note && <div className="ai-workbench-composer-note">{note}</div>}</div>;
+export function AiConversationComposer({
+  input,
+  leading,
+  primaryAction,
+  tools,
+  actions,
+  context,
+  options,
+  note,
+  dragActive = false,
+}: {
+  input: ReactNode;
+  leading?: ReactNode;
+  primaryAction?: ReactNode;
+  tools?: ReactNode;
+  actions?: ReactNode;
+  context?: ReactNode;
+  options?: ReactNode;
+  note?: ReactNode;
+  dragActive?: boolean;
+}) {
+  const twoTier = leading !== undefined || primaryAction !== undefined;
+  return <div className="ai-workbench-composer-area ai-conversation-composer">
+    {options}
+    <div className={`ai-workbench-composer${twoTier ? " ai-composer-card" : ""}${dragActive ? " is-drag-active" : ""}`}>
+      {context}
+      {twoTier ? (
+        <div className="ai-composer-input-row">
+          {leading && <div className="ai-composer-leading">{leading}</div>}
+          <div className="ai-composer-field-wrap">{input}</div>
+          {primaryAction && <div className="ai-composer-primary-action">{primaryAction}</div>}
+        </div>
+      ) : (
+        <>
+          {input}
+          <div className="ai-workbench-composer-toolbar">
+            <div className="ai-conversation-tools">{tools}</div>
+            <div className="ai-conversation-send-tools">{actions}</div>
+          </div>
+        </>
+      )}
+    </div>
+    {twoTier && (tools || actions) && (
+      <div className="ai-composer-bar">
+        <div className="ai-conversation-tools">{tools}</div>
+        <div className="ai-conversation-send-tools">{actions}</div>
+      </div>
+    )}
+    {note && <div className="ai-workbench-composer-note">{note}</div>}
+  </div>;
 }

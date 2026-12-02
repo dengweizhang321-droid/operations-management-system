@@ -8,6 +8,7 @@ import { ApiError } from "@/lib/http/api-error";
 import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import AiChatWorkbench, { type LiveAiAnswer } from "./ai-chat-workbench";
+import { CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_TOTAL_BYTES, formatAttachmentSize, prepareImageAttachment, type ChatImagePayload, type PendingChatImage } from "./ai-image-attachments";
 import { DEFAULT_CHAT_SETTINGS, chatSettingsKey, chatSettingsRequestFields, normalizeChatSettings, readChatSettings, removeChatSettings, writeChatSettings, type ChatComposerSettings } from "./ai-composer-controls";
 import { readAiChatStream, AiChatStreamError } from "@/lib/ai/chat-stream";
 
@@ -147,6 +148,7 @@ export type AiChatPostPayload = {
   thinkingLevel?: string;
   promptPreset?: string;
   extraInstructions?: string;
+  images?: ChatImagePayload[];
 };
 
 export type PendingAiChatRequest = {
@@ -157,6 +159,11 @@ export type PendingAiChatRequest = {
   synchronized: { conversation: boolean; message: boolean };
 };
 
+function imageIntentSignature(images?: ChatImagePayload[]): string {
+  if (!images?.length) return "";
+  return images.map((item) => `${item.name}:${item.mimeType}:${item.base64.length}:${item.base64.slice(0, 24)}:${item.base64.slice(-24)}`).join("|");
+}
+
 export function resolvePendingAiChatRequest(
   current: PendingAiChatRequest | null,
   candidate: AiChatPostPayload,
@@ -164,9 +171,11 @@ export function resolvePendingAiChatRequest(
 ): PendingAiChatRequest {
   // Conversation/model state can change after a lost response. The user's message and explicit
   // new-topic/model actions control rotation; otherwise retain the exact originally billed payload.
+  const imagesKey = imageIntentSignature(candidate.images);
   if (candidate.workspaceModule && current?.requestPayload.workspaceModule === candidate.workspaceModule
-    && current.requestPayload.message === candidate.message) return current;
-  const intentKey = JSON.stringify([candidate.message, candidate.title, candidate.pageContext ?? null]);
+    && current.requestPayload.message === candidate.message
+    && imageIntentSignature(current.requestPayload.images) === imagesKey) return current;
+  const intentKey = JSON.stringify([candidate.message, candidate.title, candidate.pageContext ?? null, imagesKey]);
   if (current?.intentKey === intentKey) return current;
   return {
     clientRequestId: createId(),
@@ -510,6 +519,8 @@ function AiAssistantView({
   const [messages, setMessages] = useState<AiConversationMessage[]>([]);
   const [messagePagination, setMessagePagination] = useState<AiMessagePagination>({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
   const [messageDraft, setMessageDraft] = useState("");
+  const [attachedImages, setAttachedImages] = useState<PendingChatImage[]>([]);
+  const [preparingImages, setPreparingImages] = useState(false);
   const [pageContext, setPageContext] = useState<AiPageContext | null>(initialPageContext);
   const [selectedModelId, setSelectedModelId] = useState("");
   const [chatSettings, setChatSettings] = useState<ChatComposerSettings>(DEFAULT_CHAT_SETTINGS);
@@ -913,18 +924,75 @@ function AiAssistantView({
     writeChatSettings(chatSettingsKey(settingsOwner, chatModule, activeConversationId), next);
   };
 
+  const addImages = async (files: File[]) => {
+    if (!files.length || !canChat || sending || preparingImages) return;
+    setError("");
+    setPreparingImages(true);
+    try {
+      const next = [...attachedImages];
+      let totalBytes = next.reduce((sum, item) => sum + item.sizeBytes, 0);
+      let compressedCount = 0;
+      const warnings: string[] = [];
+      for (const file of files) {
+        if (next.length >= CHAT_IMAGE_MAX_COUNT) {
+          warnings.push(`单条消息最多附带 ${CHAT_IMAGE_MAX_COUNT} 张图片。`);
+          break;
+        }
+        try {
+          const remaining = CHAT_IMAGE_TOTAL_BYTES - totalBytes;
+          const prepared = await prepareImageAttachment(file, {
+            maxBytes: Math.min(512 * 1024, Math.max(96 * 1024, remaining)),
+            targetBytes: Math.min(340 * 1024, Math.max(96 * 1024, remaining)),
+          });
+          if (totalBytes + prepared.sizeBytes > CHAT_IMAGE_TOTAL_BYTES) {
+            warnings.push(`图片总大小不能超过 ${formatAttachmentSize(CHAT_IMAGE_TOTAL_BYTES)}，已跳过“${file.name || "未命名"}”。`);
+            continue;
+          }
+          totalBytes += prepared.sizeBytes;
+          if (prepared.compressed) compressedCount += 1;
+          next.push(prepared);
+        } catch (reason) {
+          warnings.push(reason instanceof Error ? reason.message : "图片处理失败。");
+        }
+      }
+      if (!mountedRef.current) return;
+      setAttachedImages(next);
+      if (warnings.length) setError(warnings[0]!);
+      else if (next.length > attachedImages.length) {
+        const selectedModel = availableChatModels.find((item) => item.id === selectedModelId);
+        const visionHint = selectedModel && selectedModel.modelType !== "vision" ? " 若当前模型不支持识图，请在下方切换带“视觉”标记的模型。" : "";
+        setNotice(`${compressedCount > 0 ? "已自动压缩并添加图片。" : "已添加图片到本条消息。"}${visionHint}`);
+      }
+    } finally {
+      if (mountedRef.current) setPreparingImages(false);
+    }
+  };
+
+  const removeImage = (id: string) => {
+    setAttachedImages((current) => current.filter((item) => item.id !== id));
+  };
+
   const sendMessage = async () => {
     const text = messageDraft.trim();
-    if (!text || conversationBusy || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
+    const hasImages = attachedImages.length > 0;
+    if ((!text && !hasImages) || conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
       || recoveryBlocked || recoveryBlockedRef.current || (contextError && pageContext) || !canChat) return;
+    const displayPrompt = text || "请查看并分析附带的图片";
+    const imagePayloads: ChatImagePayload[] | undefined = hasImages
+      ? attachedImages.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
+      : undefined;
+    const previewImages = hasImages
+      ? attachedImages.map(({ name, previewUrl, sizeBytes }) => ({ name, previewUrl, sizeBytes }))
+      : undefined;
     const requestPayload = {
       conversationId: activeConversationId || undefined,
       modelId: selectedModelId || undefined,
       message: text,
-      title: Array.from(text).slice(0, 40).join(""),
+      title: Array.from(text || attachedImages[0]?.name || "图片分析").slice(0, 40).join(""),
       workspaceModule,
       pageContext: workspaceModule ? pageContext : pageContext ?? undefined,
       ...(settingsEnabled ? chatSettingsRequestFields({ ...chatSettings, thinkingLevel: effectiveThinkingLevel }) : {}),
+      ...(imagePayloads ? { images: imagePayloads } : {}),
     } satisfies AiChatPostPayload;
     const pendingRequest = resolvePendingAiChatRequest(pendingChatRequestRef.current, requestPayload);
     rememberPending(pendingRequest.clientRequestId);
@@ -935,7 +1003,7 @@ function AiAssistantView({
     stopRequestRef.current = null;
     const stopWasRequested = () => stopRequestRef.current?.controller === controller;
     setSending(true); setError(""); setNotice("");
-    setLiveAnswer({ prompt: text, content: "", stage: "正在连接", tools: [] });
+    setLiveAnswer({ prompt: displayPrompt, images: previewImages, content: "", stage: "正在连接", tools: [] });
     let deltaBuffer = "";
     let deltaTimer: ReturnType<typeof setTimeout> | undefined;
     const flushDelta = () => {
@@ -992,6 +1060,7 @@ function AiAssistantView({
       });
       clearTimeout(deltaTimer); deltaBuffer = "";
       setMessageDraft("");
+      setAttachedImages([]);
       setLiveAnswer(null);
       if (payload?.modelId) setSelectedModelId(payload.modelId);
       adoptDraftSettings(pendingRequest.requestPayload, conversationId);
@@ -1055,6 +1124,7 @@ function AiAssistantView({
     setLiveAnswer(null);
     setMessagePagination({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
     setMessageDraft("");
+    setAttachedImages([]);
     pendingChatRequestRef.current = null;
     setError("");
     setNotice("");
@@ -1086,6 +1156,7 @@ function AiAssistantView({
         rememberPending(null);
       }
       setMessages([]);
+      setAttachedImages([]);
       setMessagePagination({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
       setActiveConversationId(conversationId);
     } catch (reason) {
@@ -1314,8 +1385,9 @@ function AiAssistantView({
       activeConversationId={activeConversationId} conversations={conversationItems} conversationTotal={conversationPagination.total}
       hasMoreConversations={conversationPagination.hasMore} loadingMoreConversations={loadingMoreConversations}
       messages={messages} hasOlderMessages={messagePagination.hasMore} loadingOlderMessages={loadingOlderMessages}
-      models={availableChatModels} selectedModelId={selectedModelId} canChat={canChat} busy={conversationBusy}
+      models={availableChatModels} selectedModelId={selectedModelId} canChat={canChat} busy={conversationBusy || preparingImages}
       sending={sending} loading={chatLoading} recoveryBlocked={recoveryBlocked} draft={messageDraft}
+      images={attachedImages} onAddImages={files => void addImages(files)} onRemoveImage={removeImage}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}
       onDraft={setMessageDraft} onSend={() => void sendMessage()} onStop={() => void stopMessage()}
       onNew={startNewConversation} onOpen={id => { setLiveAnswer(null); void openConversation(id); }}

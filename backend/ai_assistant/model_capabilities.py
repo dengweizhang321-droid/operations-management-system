@@ -182,8 +182,50 @@ def structured_output_parameters(model, *, schema_name, schema, strict=None):
         "strict": not violations if strict is None else strict}}}
 
 
+def _strip_image_data_for_estimate(value):
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if kind == "image" and isinstance(value.get("source"), dict) and value["source"].get("type") == "base64":
+            return {"type": "image", "estimatedImage": True}
+        if kind in {"image_url", "input_image"}:
+            return {"type": kind, "estimatedImage": True}
+        return {k: _strip_image_data_for_estimate(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_image_data_for_estimate(item) for item in value]
+    return value
+
+
+def _count_images(value):
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if kind == "image" and isinstance(value.get("source"), dict) and value["source"].get("type") == "base64":
+            return 1
+        if kind in {"image_url", "input_image"}:
+            return 1
+        return sum(_count_images(v) for v in value.values())
+    if isinstance(value, list):
+        return sum(_count_images(item) for item in value)
+    return 0
+
+
+def _is_user_turn_frame(frame):
+    if frame.get("role") != "user":
+        return False
+    content = frame.get("content")
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list):
+        return not any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+    return False
+
+
 def estimate_tokens(value):
     # Conservative UTF-8 heuristic, not a provider tokenizer or actual billing.
+    # Multimodal images use a bounded per-image estimate rather than raw base64 byte length.
+    image_count = _count_images(value)
+    if image_count:
+        stripped = _strip_image_data_for_estimate(value)
+        return math.ceil(len(canonical(stripped).encode("utf-8")) / 2) + image_count * 1600 + 16
     return math.ceil(len(canonical(value).encode("utf-8")) / 2) + 16
 
 
@@ -194,7 +236,7 @@ def fit_context(model, transcript, system, tools):
     budget = window - model.max_tokens - reserve
     frames = list(transcript)
     # Discard complete old user turns only. Never split live tool calls/results.
-    starts = [i for i, f in enumerate(frames) if f.get("role") == "user" and isinstance(f.get("content"), str)]
+    starts = [i for i, f in enumerate(frames) if _is_user_turn_frame(f)]
     dropped = 0
     if starts and starts[0] > 0:
         dropped = starts[0]

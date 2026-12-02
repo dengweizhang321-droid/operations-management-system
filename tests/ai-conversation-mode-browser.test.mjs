@@ -45,7 +45,7 @@ test("Chat/Agent preserves running controllers and restores completed results an
     await page.getByLabel("输入 AI 问题").fill("保留的普通对话草稿");
     await page.getByRole("button", { name: "Agent", exact: true }).click();
     await page.getByRole("button", { name: "＋ 新对话" }).click();
-    await page.locator(".ai-unified-chat > header").getByText("合成报告", { exact: true }).waitFor();
+    await page.locator(".ai-unified-header").getByText("合成报告", { exact: true }).waitFor();
     await page.getByLabel("Agent 任务", { exact: true }).fill("生成合成报告");
     await page.getByRole("button", { name: "发送任务", exact: true }).click();
     await page.waitForFunction(() => window.fixture.posts === 1);
@@ -58,7 +58,7 @@ test("Chat/Agent preserves running controllers and restores completed results an
       f.events = Array.from({length: 100}, (_, i) => ({eventSeq:i+1,operationId:"op1",type:"assistant_message",data:{text:"过程记录 "+i+"："+"合成过程说明".repeat(30)}}));
       f.events.push({eventSeq:101,operationId:"op1",type:"assistant_message",data:{text:"最终中文分析结果已完成，报告可下载。"}});
     });
-    await page.locator(".ai-unified-chat > header").getByRole("button", { name: "刷新", exact:true }).click();
+    await page.locator(".ai-unified-header").getByRole("button", { name: "刷新", exact:true }).click();
     await page.waitForFunction(() => typeof window.releaseEvents === "function");
     assert.equal(await page.getByRole("button", {name:"正在恢复结果…",exact:true}).isDisabled(), true);
     assert.equal(await page.locator(".ai-pi-completed").getByRole("link", {name:"本轮报告.xlsx"}).count(), 1);
@@ -82,7 +82,7 @@ test("Chat/Agent preserves running controllers and restores completed results an
       await writeFile(process.env.PI_KEEP_MODE_HTML, demo);
       const review = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       await review.goto(pathToFileURL(process.env.PI_KEEP_MODE_HTML).href);
-      await review.locator(".ai-unified-chat > header").getByText(demoSession.title, { exact: true }).waitFor();
+      await review.locator(".ai-unified-header").getByText(demoSession.title, { exact: true }).waitFor();
       const composer = review.getByLabel("Agent 任务", { exact: true });
       const originalBox = await composer.boundingBox();
       assert.ok(originalBox && originalBox.y + originalBox.height < 1000);

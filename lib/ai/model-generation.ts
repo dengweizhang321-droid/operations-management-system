@@ -19,7 +19,9 @@ export const DEFAULT_AI_GENERATION: AiGenerationOptions = {
   temperatureMode: "custom", reasoningFormat: "default", reasoningEffort: "default",
   thinkingBudgetTokens: 4096, includeStreamUsage: false, systemPrompt: "",
 };
+export type AiMessageAttachmentInfo = { name: string; mimeType: string; sizeBytes: number; sha256: string };
 export type AiExecutionInfo = {
+  attachments?: AiMessageAttachmentInfo[];
   inputTokens?: number | null; outputTokens?: number | null; reasoningTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;
   stopReason?: string; outputTruncated?: boolean;

@@ -34,7 +34,7 @@ export async function requestDjangoAiStream(principal: AppPrincipal, payload: Re
         }
         text += decoder.decode();
         const parsed = JSON.parse(text) as { error?: string; code?: string };
-        const codes = new Set(["invalid_request", "access_denied", "not_found", "conflict", "rate_limited", "ai_chat_not_dispatched", "ai_chat_result_unknown", "ai_request_cancelled", "service_unavailable"]);
+        const codes = new Set(["invalid_request", "access_denied", "not_found", "conflict", "payload_too_large", "rate_limited", "ai_chat_not_dispatched", "ai_chat_result_unknown", "ai_request_cancelled", "service_unavailable"]);
         if (!codes.has(parsed.code ?? "") || typeof parsed.error !== "string") throw unavailable();
         throw new PublicApiError((upstream.status === 401 ? 403 : upstream.status) as PublicApiError["status"], parsed.code as PublicApiError["code"], parsed.error);
       } finally { await errorReader.cancel().catch(() => undefined); errorReader.releaseLock(); }
