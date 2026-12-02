@@ -9,6 +9,8 @@ export type BarTrendItem = {
   tooltipTitle?: string;
   tooltipValue: string;
   tooltipNote?: string;
+  comparisonValue?: number | null;
+  comparisonTooltipValue?: string;
 };
 
 /**
@@ -22,12 +24,14 @@ export function AnimatedBarTrendChart({
   seriesLabel = "净销售额",
   height = 176,
   formatAxisValue,
+  comparisonLabel,
 }: {
   items: BarTrendItem[];
   ariaLabel: string;
   seriesLabel?: string;
   height?: number;
   formatAxisValue?: (value: number) => string;
+  comparisonLabel?: string;
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -41,16 +45,17 @@ export function AnimatedBarTrendChart({
   const plotW = width - padLeft - padRight;
   const plotH = height - padTop - padBottom;
 
-  const maxVal = Math.max(0, ...items.map((item) => item.value));
-  const minVal = Math.min(0, ...items.map((item) => item.value));
+  const chartValues = items.flatMap(item => [item.value, ...(item.comparisonValue == null ? [] : [item.comparisonValue])]);
+  const maxVal = Math.max(0, ...chartValues);
+  const minVal = Math.min(0, ...chartValues);
   const span = maxVal - minVal || 1;
   const yFor = (val: number) => padTop + ((maxVal - val) / span) * plotH;
   const zeroY = yFor(0);
 
   const slotW = plotW / items.length;
-  const barW = Math.max(4, Math.min(26, slotW * 0.62));
+  const barW = Math.max(Math.min(4, slotW * 0.8), Math.min(26, slotW * 0.62));
   const labelStep = Math.max(1, Math.ceil(items.length / 8));
-  const activeItem = hoveredIndex !== null ? items[hoveredIndex] : null;
+  const activeItem = hoveredIndex !== null ? items[hoveredIndex] ?? null : null;
   const activeXPercent = hoveredIndex !== null
     ? ((padLeft + slotW * (hoveredIndex + 0.5)) / width) * 100
     : 50;
@@ -151,6 +156,8 @@ export function AnimatedBarTrendChart({
             </g>
           );
         })}
+        {comparisonLabel && <path d={items.map((item, index) => item.comparisonValue == null ? "" : `${index === 0 || items[index-1].comparisonValue == null ? "M" : "L"}${padLeft+slotW*(index+.5)},${yFor(item.comparisonValue)}`).join(" ")}
+          fill="none" stroke="#c9a26b" strokeWidth="2" strokeDasharray="5 4" pointerEvents="none" />}
       </svg>
 
       {activeItem && (
@@ -173,6 +180,7 @@ export function AnimatedBarTrendChart({
             </span>
             <span className="ui-chart-tip-value">{activeItem.tooltipValue}</span>
           </div>
+          {comparisonLabel && <div className="ui-chart-tip-row"><span className="ui-chart-tip-label">{comparisonLabel}</span><span className="ui-chart-tip-value">{activeItem.comparisonTooltipValue ?? "—"}</span></div>}
           {activeItem.tooltipNote && <div className="ui-chart-tip-note">{activeItem.tooltipNote}</div>}
         </div>
       )}
