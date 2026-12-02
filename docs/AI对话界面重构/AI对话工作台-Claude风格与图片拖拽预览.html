@@ -347,10 +347,11 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 .searchable-select-trigger { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; border: 1px solid var(--color-border-default); border-radius: 7px; background: #fff; color: var(--color-text-primary); font-size: 12px; padding: 4px 9px; cursor: pointer; }
 .searchable-select-trigger-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .searchable-select-menu { position: absolute; left: 0; right: 0; min-width: 200px; z-index: 80; background: #fff; border: 1px solid var(--color-border-default); border-radius: 10px; padding: 6px; box-shadow: 0 12px 32px rgba(23,44,35,.16); }
-.searchable-select-search { width: 100%; box-sizing: border-box; border: 1px solid var(--color-border-default); border-radius: 6px; padding: 5px 8px; font-size: 12px; margin-bottom: 5px; }
+.searchable-select-search { display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box; border: 1px solid var(--color-border-default); border-radius: 6px; padding: 4px 8px; font-size: 12px; margin-bottom: 5px; }
+.searchable-select-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 12px; color: var(--color-text-primary); }
 .searchable-select-options { max-height: 220px; overflow: auto; display: grid; gap: 2px; }
-.searchable-select-option { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0; background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px; font-size: 12px; color: var(--color-text-primary); cursor: pointer; }
-.searchable-select-option:hover, .searchable-select-option.active { background: #f1f6f3; color: var(--color-brand); }
+.searchable-select-options button { display: flex; align-items: center; justify-content: space-between; width: 100%; border: 0; background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px; font-size: 12px; color: var(--color-text-primary); cursor: pointer; }
+.searchable-select-options button:hover, .searchable-select-options button.selected { background: #f1f6f3; color: var(--color-brand); }
 
 
 .ai-workbench { --chat-line:var(--color-border-default); --chat-muted:var(--color-text-muted); --chat-ink:var(--color-text-primary); width:100%; min-width:0; border:1px solid var(--chat-line); border-radius:13px; overflow:hidden; background:#fff; color:var(--chat-ink); }
@@ -603,6 +604,7 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 .ai-unified-main { display:flex; flex-direction:column; flex:1; min-width:0; min-height:0; background:#fff; }
 .ai-unified-header { height:48px; flex-shrink:0; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:0 16px; border-bottom:1px solid #edf1ee; background:rgba(255,255,255,.96); }
 .ai-unified-header-left { display:flex; align-items:center; gap:10px; min-width:0; }
+.ai-unified-header-center { display:flex; align-items:center; gap:8px; margin-left:auto; flex-shrink:0; }
 .ai-unified-title { margin:0; font-size:14px; font-weight:600; color:var(--color-text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ai-unified-header-right { display:flex; align-items:center; gap:4px; flex-shrink:0; }
 .ai-unified-header .ai-workbench-icon { width:30px; height:30px; padding:0; border-radius:7px; }
@@ -639,8 +641,8 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 
 /* Tier-2 secondary control strip right beneath the typing card */
 .ai-composer-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:7px; padding:0 4px; flex-wrap:wrap; min-height:30px; }
-.ai-unified-chat .ai-composer-bar .ai-workbench-model { display:block; max-width:210px; width:auto; min-width:130px; }
-.ai-unified-chat .ai-composer-bar .ai-workbench-model .searchable-select-trigger { height:28px; min-height:28px; padding:2px 8px; border-radius:7px; font-size:12px; font-weight:500; color:var(--color-text-secondary); }
+.ai-unified-chat .ai-composer-bar .ai-workbench-model { display:block; max-width:210px; width:auto; min-width:0; }
+.ai-unified-chat .ai-composer-bar .ai-workbench-model .searchable-select-trigger { width:auto; justify-content:flex-start; gap:5px; height:28px; min-height:28px; padding:2px 8px; border-radius:7px; font-size:12px; font-weight:500; color:var(--color-text-secondary); }
 .ai-unified-chat .ai-composer-bar .ai-workbench-model .searchable-select-trigger:hover:not(:disabled) { background:#f0f4f1; color:var(--color-text-primary); }
 
 /* Image attachment tray, message chips, drag-and-drop overlay & lightbox */
@@ -767,7 +769,8 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 .ai-pi-shop>label { display:flex; align-items:center; gap:8px; }
 .ai-pi-shop>label>input { min-width:180px; }
 .ai-pi-shop-current { margin:0 24px 9px; font-size:11px; color:var(--color-brand); overflow-wrap:anywhere; }
-@media(max-width:760px) { .ai-pi .ai-workbench-layout { height:auto; min-height:650px; flex-direction:column; }.ai-pi .ai-workbench-history { width:100%; max-height:180px; border-right:0; border-bottom:1px solid var(--color-border-default); padding:10px; }.ai-pi .ai-workbench-history-foot,.ai-pi .ai-workbench-history-title { display:none; }.ai-pi .ai-workbench-conversation { min-height:580px; }.ai-pi .ai-workbench-scroll { max-height:65vh; }.ai-pi-composer { padding:12px; }.ai-pi .ai-workbench-top { padding:12px; }.ai-pi .ai-workbench-subtitle { font-size:10px; }.ai-pi-actions>span { max-width:45%; } }
+@media(max-width:760px) {
+  .ai-pi-header-target,.ai-pi-header-reconnect { display:none; } .ai-pi .ai-workbench-layout { height:auto; min-height:650px; flex-direction:column; }.ai-pi .ai-workbench-history { width:100%; max-height:180px; border-right:0; border-bottom:1px solid var(--color-border-default); padding:10px; }.ai-pi .ai-workbench-history-foot,.ai-pi .ai-workbench-history-title { display:none; }.ai-pi .ai-workbench-conversation { min-height:580px; }.ai-pi .ai-workbench-scroll { max-height:65vh; }.ai-pi-composer { padding:12px; }.ai-pi .ai-workbench-top { padding:12px; }.ai-pi .ai-workbench-subtitle { font-size:10px; }.ai-pi-actions>span { max-width:45%; } }
 .ai-pi-workspace-bar { display:flex; align-items:center; gap:12px; padding:8px 24px; border-bottom:1px solid var(--color-border-default); font-size:12px; }
 .ai-pi-workspace-bar nav { display:flex; gap:4px; }
 .ai-pi-workspace-bar nav button { border:0; background:transparent; padding:6px 12px; color:var(--color-text-muted); cursor:pointer; }
@@ -836,6 +839,15 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 .ai-unified-chat .ai-conversation-controller>.ai-workbench-layout { flex:1; height:auto; min-height:0; }
 .ai-unified-chat .ai-workbench-conversation { min-height:0; position:relative; }
 .ai-unified-chat .ai-workbench-conversation-title,.ai-unified-chat .ai-pi:not(.is-details-open) .ai-pi-conversation-meta { display:none; }
+.ai-unified-chat .ai-pi:not(.is-details-open) .ai-pi-shop-current:not(.is-restricted),.ai-unified-chat .ai-pi:not(.is-details-open) .ai-pi-distillation { display:none; }
+.ai-unified-chat .ai-workbench-messages .ai-pi-completed { margin:14px 0 8px; padding:8px 12px; border-radius:10px; background:#f5f9f6; border-color:#dde8e1; }
+.ai-pi-header-inline { display:flex; align-items:center; gap:6px; }
+.ai-pi-header-tabs { display:inline-flex; align-items:center; gap:2px; padding:2px; background:#f2f5f3; border:1px solid #e1e8e3; border-radius:8px; height:28px; }
+.ai-pi-header-tabs button { border:0; background:transparent; color:var(--color-text-secondary); padding:0 9px; height:22px; border-radius:6px; font-size:12px; font-weight:500; cursor:pointer; }
+.ai-pi-header-tabs button.active { background:#fff; color:var(--color-brand); box-shadow:0 1px 2px rgba(24,41,31,.08); }
+.ai-pi-header-target { font-size:11px; color:var(--color-text-muted); max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ai-pi-header-reconnect { border:0; background:transparent; color:var(--color-text-muted); font-size:12px; padding:4px 7px; border-radius:6px; cursor:pointer; }
+.ai-pi-header-reconnect:hover { background:#eff4f1; color:var(--color-brand); }
 .ai-pi:not(.is-details-open) .ai-pi-workspace-menus { display:none; }
 .ai-pi.is-details-open .ai-pi-workspace-menus { max-height:44vh; overflow:auto; flex-shrink:0; border-bottom:1px solid var(--color-border-default); }
 .ai-pi-workspace-bar { padding:6px 18px; gap:8px; flex-wrap:wrap; flex-shrink:0; background:#fafcfb; }
@@ -845,7 +857,7 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 .ai-pi-composer .ai-workbench-composer textarea { border:0; border-radius:0; min-height:34px; max-height:180px; resize:none; padding:5px 2px; line-height:1.65; }
 .ai-conversation-tools { display:flex; align-items:center; gap:4px!important; flex-wrap:wrap; min-width:0; }
 .ai-conversation-send-tools { display:flex; align-items:center; gap:4px!important; min-width:0; margin-left:auto; flex-wrap:wrap; }
-.ai-conversation-send-tools .ai-workbench-model { max-width:210px; width:auto; min-width:130px; }
+.ai-conversation-send-tools .ai-workbench-model { max-width:210px; width:auto; min-width:0; }
 .ai-conversation-composer { position:relative; }
 .ai-composer-menu { font-size:12px; margin:0; color:var(--color-text-secondary); }
 .ai-composer-menu>summary { cursor:pointer; list-style:none; padding:4px 8px; height:28px; display:inline-flex; align-items:center; border-radius:7px; white-space:nowrap; transition:background .12s ease,color .12s ease; }
@@ -858,6 +870,7 @@ table th[data-column-filter-active="true"]::after { color: var(--color-brand); }
 .ai-composer-selection button { border:1px solid #dbe4de; border-radius:999px; background:#f4f8f5; color:var(--color-brand); padding:3px 9px; font-size:11px; }
 .ai-conversation-controller>.ai-workbench-layout>.ai-workbench-details { position:absolute; z-index:30; right:0; top:0; bottom:0; width:min(330px,100%); background:var(--color-bg-surface,#fff); overflow:auto; box-shadow:-6px 0 24px rgba(24,41,31,.08); }
 @media(max-width:760px) {
+  .ai-pi-header-target,.ai-pi-header-reconnect { display:none; }
   .ai-unified-chat>.ai-unified-layout { min-height:520px; height:76vh; }
   .ai-unified-layout>.ai-workbench-history { display:none; position:absolute; z-index:40; top:0; bottom:0; left:0; width:220px; }
   .ai-unified-layout.is-history-open>.ai-workbench-history { display:flex; }
@@ -1270,9 +1283,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     mod
   ));
 
-  // node_modules/react/cjs/react.production.js
+  // ../../运营管理系统/node_modules/react/cjs/react.production.js
   var require_react_production = __commonJS({
-    "node_modules/react/cjs/react.production.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react/cjs/react.production.js"(exports) {
       "use strict";
       var REACT_ELEMENT_TYPE = /* @__PURE__ */ Symbol.for("react.transitional.element");
       var REACT_PORTAL_TYPE = /* @__PURE__ */ Symbol.for("react.portal");
@@ -1711,9 +1724,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react/index.js
+  // ../../运营管理系统/node_modules/react/index.js
   var require_react = __commonJS({
-    "node_modules/react/index.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react/index.js"(exports, module) {
       "use strict";
       if (true) {
         module.exports = require_react_production();
@@ -1723,9 +1736,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/scheduler/cjs/scheduler.production.js
+  // ../../运营管理系统/node_modules/scheduler/cjs/scheduler.production.js
   var require_scheduler_production = __commonJS({
-    "node_modules/scheduler/cjs/scheduler.production.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/scheduler/cjs/scheduler.production.js"(exports) {
       "use strict";
       function push2(heap, node2) {
         var index2 = heap.length;
@@ -1996,9 +2009,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/scheduler/index.js
+  // ../../运营管理系统/node_modules/scheduler/index.js
   var require_scheduler = __commonJS({
-    "node_modules/scheduler/index.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/scheduler/index.js"(exports, module) {
       "use strict";
       if (true) {
         module.exports = require_scheduler_production();
@@ -2008,9 +2021,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react-dom/cjs/react-dom.production.js
+  // ../../运营管理系统/node_modules/react-dom/cjs/react-dom.production.js
   var require_react_dom_production = __commonJS({
-    "node_modules/react-dom/cjs/react-dom.production.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react-dom/cjs/react-dom.production.js"(exports) {
       "use strict";
       var React2 = require_react();
       function formatProdErrorMessage(code4) {
@@ -2157,9 +2170,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react-dom/index.js
+  // ../../运营管理系统/node_modules/react-dom/index.js
   var require_react_dom = __commonJS({
-    "node_modules/react-dom/index.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react-dom/index.js"(exports, module) {
       "use strict";
       function checkDCE() {
         if (typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ === "undefined" || typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE !== "function") {
@@ -2183,9 +2196,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react-dom/cjs/react-dom-client.production.js
+  // ../../运营管理系统/node_modules/react-dom/cjs/react-dom-client.production.js
   var require_react_dom_client_production = __commonJS({
-    "node_modules/react-dom/cjs/react-dom-client.production.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react-dom/cjs/react-dom-client.production.js"(exports) {
       "use strict";
       var Scheduler = require_scheduler();
       var React2 = require_react();
@@ -13924,9 +13937,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react-dom/client.js
+  // ../../运营管理系统/node_modules/react-dom/client.js
   var require_client = __commonJS({
-    "node_modules/react-dom/client.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react-dom/client.js"(exports, module) {
       "use strict";
       function checkDCE() {
         if (typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ === "undefined" || typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.checkDCE !== "function") {
@@ -13950,9 +13963,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react/cjs/react-jsx-runtime.production.js
+  // ../../运营管理系统/node_modules/react/cjs/react-jsx-runtime.production.js
   var require_react_jsx_runtime_production = __commonJS({
-    "node_modules/react/cjs/react-jsx-runtime.production.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react/cjs/react-jsx-runtime.production.js"(exports) {
       "use strict";
       var REACT_ELEMENT_TYPE = /* @__PURE__ */ Symbol.for("react.transitional.element");
       var REACT_FRAGMENT_TYPE = /* @__PURE__ */ Symbol.for("react.fragment");
@@ -13980,9 +13993,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react/jsx-runtime.js
+  // ../../运营管理系统/node_modules/react/jsx-runtime.js
   var require_jsx_runtime = __commonJS({
-    "node_modules/react/jsx-runtime.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react/jsx-runtime.js"(exports, module) {
       "use strict";
       if (true) {
         module.exports = require_react_jsx_runtime_production();
@@ -13992,7 +14005,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-composer-controls.tsx
+  // app/ai-composer-controls.tsx
   function normalizeChatSettings(value) {
     const record = value && typeof value === "object" ? value : {};
     const preset = typeof record.promptPreset === "string" && PRESET_VALUES.has(record.promptPreset) ? record.promptPreset : "general";
@@ -14174,7 +14187,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_react, import_jsx_runtime, DEFAULT_CHAT_SETTINGS, EXTRA_INSTRUCTIONS_LIMIT, PROMPT_PRESETS, THINKING_LABELS, thinkingLabel, presetLabel, PRESET_VALUES, chatSettingsKey;
   var init_ai_composer_controls = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-composer-controls.tsx"() {
+    "app/ai-composer-controls.tsx"() {
       "use strict";
       "use client";
       import_react = __toESM(require_react(), 1);
@@ -14195,7 +14208,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-conversation-shell.tsx
+  // app/ai-conversation-shell.tsx
   function useConversationSurface(mode, surface) {
     const host = (0, import_react2.useContext)(SurfaceContext);
     const latest = (0, import_react2.useRef)(surface);
@@ -14209,7 +14222,8 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
       surface.busy,
       surface.loading,
       surface.hasMore,
-      !!surface.onDetails
+      !!surface.onDetails,
+      surface.headerKey ?? ""
     ]);
     const publish = host?.publish;
     (0, import_react2.useEffect)(() => {
@@ -14391,6 +14405,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h2", { className: "ai-unified-title", children: surface?.title || "\u65B0\u5BF9\u8BDD" }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "ai-unified-mode-badge", children: mode === "chat" ? "Chat" : "Agent" })
           ] }),
+          surface?.headerSlot && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ai-unified-header-center", children: surface.headerSlot }),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ai-unified-header-right", children: [
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "ai-workbench-icon", "aria-label": "\u5237\u65B0", title: "\u5237\u65B0", disabled: !surface || surface.loading, onClick: () => surface?.onRefresh(), children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "refresh" }) }),
             surface?.onDetails && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "ai-workbench-icon", "aria-label": "\u5BF9\u8BDD\u8BE6\u60C5", title: "\u5BF9\u8BDD\u8BE6\u60C5", onClick: () => surface.onDetails?.(), children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Icon, { name: "info" }) })
@@ -14437,7 +14452,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_react2, import_jsx_runtime2, SurfaceContext, NavContext, featureItems, groupOrder, featuresKey, pinsKey;
   var init_ai_conversation_shell = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-conversation-shell.tsx"() {
+    "app/ai-conversation-shell.tsx"() {
       "use strict";
       "use client";
       import_react2 = __toESM(require_react(), 1);
@@ -14459,7 +14474,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/page-context.ts
+  // lib/ai/page-context.ts
   function normalizeAiPageFilters(value) {
     if (value === void 0) return {};
     if (!isRecord(value)) return null;
@@ -14515,7 +14530,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var AI_PAGE_CONTEXT_VERSION, AI_PAGE_CONTEXT_CATALOG, AI_PAGE_FILTER_KEYS, isoDayPattern, safeKeyPattern, FILTER_LABELS;
   var init_page_context = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/page-context.ts"() {
+    "lib/ai/page-context.ts"() {
       "use strict";
       AI_PAGE_CONTEXT_VERSION = 1;
       AI_PAGE_CONTEXT_CATALOG = {
@@ -14711,7 +14726,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/workspace-recovery.ts
+  // lib/ai/workspace-recovery.ts
   function readReceipt(payload) {
     if (!payload || typeof payload !== "object" || !("request" in payload)) return null;
     const receipt = payload.request;
@@ -14749,16 +14764,16 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var CHAT_RECEIPT_STATUSES;
   var init_workspace_recovery = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/workspace-recovery.ts"() {
+    "lib/ai/workspace-recovery.ts"() {
       "use strict";
       CHAT_RECEIPT_STATUSES = ["processing", "dispatched", "succeeded", "failed", "unknown", "cancelled", "stopped", "stopping"];
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/http/api-error.ts
+  // lib/http/api-error.ts
   var ApiError;
   var init_api_error = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/http/api-error.ts"() {
+    "lib/http/api-error.ts"() {
       "use strict";
       ApiError = class extends Error {
         constructor({ status, code: code4, message, details, cause }) {
@@ -14772,7 +14787,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ui/searchable-select.tsx
+  // app/ui/searchable-select.tsx
   function SearchableSelect({
     value,
     onChange,
@@ -14852,7 +14867,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_react3, import_jsx_runtime3;
   var init_searchable_select = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ui/searchable-select.tsx"() {
+    "app/ui/searchable-select.tsx"() {
       "use strict";
       "use client";
       import_react3 = __toESM(require_react(), 1);
@@ -14860,7 +14875,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-image-attachments.ts
+  // app/ai-image-attachments.ts
   function isImageFile(file) {
     return file.type.startsWith("image/") || IMAGE_NAME_RE.test(file.name);
   }
@@ -14999,7 +15014,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_TOTAL_BYTES, DIRECT_MIME_TYPES, IMAGE_NAME_RE;
   var init_ai_image_attachments = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-image-attachments.ts"() {
+    "app/ai-image-attachments.ts"() {
       "use strict";
       "use client";
       CHAT_IMAGE_MAX_COUNT = 4;
@@ -15010,17 +15025,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/devlop/lib/default.js
+  // ../../运营管理系统/node_modules/devlop/lib/default.js
   function ok() {
   }
   function unreachable() {
   }
   var init_default = __esm({
-    "node_modules/devlop/lib/default.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/devlop/lib/default.js"() {
     }
   });
 
-  // node_modules/comma-separated-tokens/index.js
+  // ../../运营管理系统/node_modules/comma-separated-tokens/index.js
   function stringify(values, options) {
     const settings = options || {};
     const input = values[values.length - 1] === "" ? [...values, ""] : values;
@@ -15029,11 +15044,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     ).trim();
   }
   var init_comma_separated_tokens = __esm({
-    "node_modules/comma-separated-tokens/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/comma-separated-tokens/index.js"() {
     }
   });
 
-  // node_modules/estree-util-is-identifier-name/lib/index.js
+  // ../../运营管理系统/node_modules/estree-util-is-identifier-name/lib/index.js
   function name(name2, options) {
     const settings = options || emptyOptions;
     const re3 = settings.jsx ? nameReJsx : nameRe;
@@ -15041,21 +15056,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var nameRe, nameReJsx, emptyOptions;
   var init_lib = __esm({
-    "node_modules/estree-util-is-identifier-name/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/estree-util-is-identifier-name/lib/index.js"() {
       nameRe = /^[$_\p{ID_Start}][$_\u{200C}\u{200D}\p{ID_Continue}]*$/u;
       nameReJsx = /^[$_\p{ID_Start}][-$_\u{200C}\u{200D}\p{ID_Continue}]*$/u;
       emptyOptions = {};
     }
   });
 
-  // node_modules/estree-util-is-identifier-name/index.js
+  // ../../运营管理系统/node_modules/estree-util-is-identifier-name/index.js
   var init_estree_util_is_identifier_name = __esm({
-    "node_modules/estree-util-is-identifier-name/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/estree-util-is-identifier-name/index.js"() {
       init_lib();
     }
   });
 
-  // node_modules/hast-util-whitespace/lib/index.js
+  // ../../运营管理系统/node_modules/hast-util-whitespace/lib/index.js
   function whitespace(thing) {
     return typeof thing === "object" ? thing.type === "text" ? empty(thing.value) : false : empty(thing);
   }
@@ -15064,22 +15079,22 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var re;
   var init_lib2 = __esm({
-    "node_modules/hast-util-whitespace/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/hast-util-whitespace/lib/index.js"() {
       re = /[ \t\n\f\r]/g;
     }
   });
 
-  // node_modules/hast-util-whitespace/index.js
+  // ../../运营管理系统/node_modules/hast-util-whitespace/index.js
   var init_hast_util_whitespace = __esm({
-    "node_modules/hast-util-whitespace/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/hast-util-whitespace/index.js"() {
       init_lib2();
     }
   });
 
-  // node_modules/property-information/lib/util/schema.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/schema.js
   var Schema;
   var init_schema = __esm({
-    "node_modules/property-information/lib/util/schema.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/schema.js"() {
       Schema = class {
         /**
          * @param {SchemaType['property']} property
@@ -15105,7 +15120,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/util/merge.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/merge.js
   function merge(definitions, space2) {
     const property = {};
     const normal = {};
@@ -15116,24 +15131,24 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return new Schema(property, normal, space2);
   }
   var init_merge = __esm({
-    "node_modules/property-information/lib/util/merge.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/merge.js"() {
       init_schema();
     }
   });
 
-  // node_modules/property-information/lib/normalize.js
+  // ../../运营管理系统/node_modules/property-information/lib/normalize.js
   function normalize(value) {
     return value.toLowerCase();
   }
   var init_normalize = __esm({
-    "node_modules/property-information/lib/normalize.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/normalize.js"() {
     }
   });
 
-  // node_modules/property-information/lib/util/info.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/info.js
   var Info;
   var init_info = __esm({
-    "node_modules/property-information/lib/util/info.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/info.js"() {
       Info = class {
         /**
          * @param {string} property
@@ -15163,7 +15178,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/util/types.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/types.js
   var types_exports = {};
   __export(types_exports, {
     boolean: () => boolean,
@@ -15179,7 +15194,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var powers, boolean, booleanish, overloadedBoolean, number, spaceSeparated, commaSeparated, commaOrSpaceSeparated;
   var init_types = __esm({
-    "node_modules/property-information/lib/util/types.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/types.js"() {
       powers = 0;
       boolean = increment();
       booleanish = increment();
@@ -15191,7 +15206,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/util/defined-info.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/defined-info.js
   function mark(values, key, value) {
     if (value) {
       values[key] = value;
@@ -15199,7 +15214,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var checks, DefinedInfo;
   var init_defined_info = __esm({
-    "node_modules/property-information/lib/util/defined-info.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/defined-info.js"() {
       init_info();
       init_types();
       checks = /** @type {ReadonlyArray<keyof typeof types>} */
@@ -15234,7 +15249,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/util/create.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/create.js
   function create(definition3) {
     const properties = {};
     const normals = {};
@@ -15255,17 +15270,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return new Schema(properties, normals, definition3.space);
   }
   var init_create = __esm({
-    "node_modules/property-information/lib/util/create.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/create.js"() {
       init_normalize();
       init_defined_info();
       init_schema();
     }
   });
 
-  // node_modules/property-information/lib/aria.js
+  // ../../运营管理系统/node_modules/property-information/lib/aria.js
   var aria;
   var init_aria = __esm({
-    "node_modules/property-information/lib/aria.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/aria.js"() {
       init_create();
       init_types();
       aria = create({
@@ -15327,29 +15342,29 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/util/case-sensitive-transform.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/case-sensitive-transform.js
   function caseSensitiveTransform(attributes, attribute) {
     return attribute in attributes ? attributes[attribute] : attribute;
   }
   var init_case_sensitive_transform = __esm({
-    "node_modules/property-information/lib/util/case-sensitive-transform.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/case-sensitive-transform.js"() {
     }
   });
 
-  // node_modules/property-information/lib/util/case-insensitive-transform.js
+  // ../../运营管理系统/node_modules/property-information/lib/util/case-insensitive-transform.js
   function caseInsensitiveTransform(attributes, property) {
     return caseSensitiveTransform(attributes, property.toLowerCase());
   }
   var init_case_insensitive_transform = __esm({
-    "node_modules/property-information/lib/util/case-insensitive-transform.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/util/case-insensitive-transform.js"() {
       init_case_sensitive_transform();
     }
   });
 
-  // node_modules/property-information/lib/html.js
+  // ../../运营管理系统/node_modules/property-information/lib/html.js
   var html;
   var init_html = __esm({
-    "node_modules/property-information/lib/html.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/html.js"() {
       init_case_insensitive_transform();
       init_create();
       init_types();
@@ -15728,10 +15743,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/svg.js
+  // ../../运营管理系统/node_modules/property-information/lib/svg.js
   var svg;
   var init_svg = __esm({
-    "node_modules/property-information/lib/svg.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/svg.js"() {
       init_case_sensitive_transform();
       init_create();
       init_types();
@@ -16300,10 +16315,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/xlink.js
+  // ../../运营管理系统/node_modules/property-information/lib/xlink.js
   var xlink;
   var init_xlink = __esm({
-    "node_modules/property-information/lib/xlink.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/xlink.js"() {
       init_create();
       xlink = create({
         properties: {
@@ -16323,10 +16338,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/xmlns.js
+  // ../../运营管理系统/node_modules/property-information/lib/xmlns.js
   var xmlns;
   var init_xmlns = __esm({
-    "node_modules/property-information/lib/xmlns.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/xmlns.js"() {
       init_create();
       init_case_insensitive_transform();
       xmlns = create({
@@ -16338,10 +16353,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/xml.js
+  // ../../运营管理系统/node_modules/property-information/lib/xml.js
   var xml;
   var init_xml = __esm({
-    "node_modules/property-information/lib/xml.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/xml.js"() {
       init_create();
       xml = create({
         properties: { xmlBase: null, xmlLang: null, xmlSpace: null },
@@ -16353,10 +16368,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/hast-to-react.js
+  // ../../运营管理系统/node_modules/property-information/lib/hast-to-react.js
   var hastToReact;
   var init_hast_to_react = __esm({
-    "node_modules/property-information/lib/hast-to-react.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/hast-to-react.js"() {
       hastToReact = {
         classId: "classID",
         dataType: "datatype",
@@ -16379,7 +16394,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/lib/find.js
+  // ../../运营管理系统/node_modules/property-information/lib/find.js
   function find(schema, value) {
     const normal = normalize(value);
     let property = value;
@@ -16413,7 +16428,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var cap, dash, valid;
   var init_find = __esm({
-    "node_modules/property-information/lib/find.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/lib/find.js"() {
       init_defined_info();
       init_info();
       init_normalize();
@@ -16423,10 +16438,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/property-information/index.js
+  // ../../运营管理系统/node_modules/property-information/index.js
   var html2, svg2;
   var init_property_information = __esm({
-    "node_modules/property-information/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/property-information/index.js"() {
       init_merge();
       init_aria();
       init_html();
@@ -16441,18 +16456,18 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/space-separated-tokens/index.js
+  // ../../运营管理系统/node_modules/space-separated-tokens/index.js
   function stringify2(values) {
     return values.join(" ").trim();
   }
   var init_space_separated_tokens = __esm({
-    "node_modules/space-separated-tokens/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/space-separated-tokens/index.js"() {
     }
   });
 
-  // node_modules/inline-style-parser/cjs/index.js
+  // ../../运营管理系统/node_modules/inline-style-parser/cjs/index.js
   var require_cjs = __commonJS({
-    "node_modules/inline-style-parser/cjs/index.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/inline-style-parser/cjs/index.js"(exports, module) {
       "use strict";
       var COMMENT_REGEX = /\/\*[^*]*\*+([^/*][^*]*\*+)*\//g;
       var NEWLINE_REGEX = /\n/g;
@@ -16589,9 +16604,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/style-to-object/cjs/index.js
+  // ../../运营管理系统/node_modules/style-to-object/cjs/index.js
   var require_cjs2 = __commonJS({
-    "node_modules/style-to-object/cjs/index.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/style-to-object/cjs/index.js"(exports) {
       "use strict";
       var __importDefault = exports && exports.__importDefault || function(mod) {
         return mod && mod.__esModule ? mod : { "default": mod };
@@ -16623,9 +16638,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/style-to-js/cjs/utilities.js
+  // ../../运营管理系统/node_modules/style-to-js/cjs/utilities.js
   var require_utilities = __commonJS({
-    "node_modules/style-to-js/cjs/utilities.js"(exports) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/style-to-js/cjs/utilities.js"(exports) {
       "use strict";
       Object.defineProperty(exports, "__esModule", { value: true });
       exports.camelCase = void 0;
@@ -16662,9 +16677,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/style-to-js/cjs/index.js
+  // ../../运营管理系统/node_modules/style-to-js/cjs/index.js
   var require_cjs3 = __commonJS({
-    "node_modules/style-to-js/cjs/index.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/style-to-js/cjs/index.js"(exports, module) {
       "use strict";
       var __importDefault = exports && exports.__importDefault || function(mod) {
         return mod && mod.__esModule ? mod : { "default": mod };
@@ -16688,7 +16703,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/unist-util-position/lib/index.js
+  // ../../运营管理系统/node_modules/unist-util-position/lib/index.js
   function point(type) {
     return point4;
     function point4(node2) {
@@ -16711,20 +16726,20 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var pointEnd, pointStart;
   var init_lib3 = __esm({
-    "node_modules/unist-util-position/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-position/lib/index.js"() {
       pointEnd = point("end");
       pointStart = point("start");
     }
   });
 
-  // node_modules/unist-util-position/index.js
+  // ../../运营管理系统/node_modules/unist-util-position/index.js
   var init_unist_util_position = __esm({
-    "node_modules/unist-util-position/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-position/index.js"() {
       init_lib3();
     }
   });
 
-  // node_modules/unist-util-stringify-position/lib/index.js
+  // ../../运营管理系统/node_modules/unist-util-stringify-position/lib/index.js
   function stringifyPosition(value) {
     if (!value || typeof value !== "object") {
       return "";
@@ -16750,21 +16765,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return value && typeof value === "number" ? value : 1;
   }
   var init_lib4 = __esm({
-    "node_modules/unist-util-stringify-position/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-stringify-position/lib/index.js"() {
     }
   });
 
-  // node_modules/unist-util-stringify-position/index.js
+  // ../../运营管理系统/node_modules/unist-util-stringify-position/index.js
   var init_unist_util_stringify_position = __esm({
-    "node_modules/unist-util-stringify-position/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-stringify-position/index.js"() {
       init_lib4();
     }
   });
 
-  // node_modules/vfile-message/lib/index.js
+  // ../../运营管理系统/node_modules/vfile-message/lib/index.js
   var VFileMessage;
   var init_lib5 = __esm({
-    "node_modules/vfile-message/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile-message/lib/index.js"() {
       init_unist_util_stringify_position();
       VFileMessage = class extends Error {
         /**
@@ -16903,14 +16918,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/vfile-message/index.js
+  // ../../运营管理系统/node_modules/vfile-message/index.js
   var init_vfile_message = __esm({
-    "node_modules/vfile-message/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile-message/index.js"() {
       init_lib5();
     }
   });
 
-  // node_modules/hast-util-to-jsx-runtime/lib/index.js
+  // ../../运营管理系统/node_modules/hast-util-to-jsx-runtime/lib/index.js
   function toJsxRuntime(tree, options) {
     if (!options || options.Fragment === void 0) {
       throw new TypeError("Expected `Fragment` in options");
@@ -17284,7 +17299,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_style_to_js, own, emptyMap, cap2, tableElements, tableCellElement, docs;
   var init_lib6 = __esm({
-    "node_modules/hast-util-to-jsx-runtime/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/hast-util-to-jsx-runtime/lib/index.js"() {
       init_comma_separated_tokens();
       init_default();
       init_estree_util_is_identifier_name();
@@ -17303,17 +17318,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/hast-util-to-jsx-runtime/index.js
+  // ../../运营管理系统/node_modules/hast-util-to-jsx-runtime/index.js
   var init_hast_util_to_jsx_runtime = __esm({
-    "node_modules/hast-util-to-jsx-runtime/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/hast-util-to-jsx-runtime/index.js"() {
       init_lib6();
     }
   });
 
-  // node_modules/html-url-attributes/lib/index.js
+  // ../../运营管理系统/node_modules/html-url-attributes/lib/index.js
   var urlAttributes;
   var init_lib7 = __esm({
-    "node_modules/html-url-attributes/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/html-url-attributes/lib/index.js"() {
       urlAttributes = {
         action: ["form"],
         cite: ["blockquote", "del", "ins", "q"],
@@ -17340,14 +17355,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/html-url-attributes/index.js
+  // ../../运营管理系统/node_modules/html-url-attributes/index.js
   var init_html_url_attributes = __esm({
-    "node_modules/html-url-attributes/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/html-url-attributes/index.js"() {
       init_lib7();
     }
   });
 
-  // node_modules/mdast-util-to-string/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-string/lib/index.js
   function toString(value, options) {
     const settings = options || emptyOptions2;
     const includeImageAlt = typeof settings.includeImageAlt === "boolean" ? settings.includeImageAlt : true;
@@ -17384,19 +17399,19 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var emptyOptions2;
   var init_lib8 = __esm({
-    "node_modules/mdast-util-to-string/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-string/lib/index.js"() {
       emptyOptions2 = {};
     }
   });
 
-  // node_modules/mdast-util-to-string/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-string/index.js
   var init_mdast_util_to_string = __esm({
-    "node_modules/mdast-util-to-string/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-string/index.js"() {
       init_lib8();
     }
   });
 
-  // node_modules/decode-named-character-reference/index.dom.js
+  // ../../运营管理系统/node_modules/decode-named-character-reference/index.dom.js
   function decodeNamedCharacterReference(value) {
     const characterReference2 = "&" + value + ";";
     element2.innerHTML = characterReference2;
@@ -17408,12 +17423,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var element2;
   var init_index_dom = __esm({
-    "node_modules/decode-named-character-reference/index.dom.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/decode-named-character-reference/index.dom.js"() {
       element2 = document.createElement("i");
     }
   });
 
-  // node_modules/micromark-util-chunked/index.js
+  // ../../运营管理系统/node_modules/micromark-util-chunked/index.js
   function splice(list4, start2, remove, items) {
     const end = list4.length;
     let chunkStart = 0;
@@ -17447,11 +17462,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return items;
   }
   var init_micromark_util_chunked = __esm({
-    "node_modules/micromark-util-chunked/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-chunked/index.js"() {
     }
   });
 
-  // node_modules/micromark-util-combine-extensions/index.js
+  // ../../运营管理系统/node_modules/micromark-util-combine-extensions/index.js
   function combineExtensions(extensions) {
     const all2 = {};
     let index2 = -1;
@@ -17491,13 +17506,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var hasOwnProperty;
   var init_micromark_util_combine_extensions = __esm({
-    "node_modules/micromark-util-combine-extensions/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-combine-extensions/index.js"() {
       init_micromark_util_chunked();
       hasOwnProperty = {}.hasOwnProperty;
     }
   });
 
-  // node_modules/micromark-util-decode-numeric-character-reference/index.js
+  // ../../运营管理系统/node_modules/micromark-util-decode-numeric-character-reference/index.js
   function decodeNumericCharacterReference(value, base) {
     const code4 = Number.parseInt(value, base);
     if (
@@ -17515,20 +17530,20 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return String.fromCodePoint(code4);
   }
   var init_micromark_util_decode_numeric_character_reference = __esm({
-    "node_modules/micromark-util-decode-numeric-character-reference/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-decode-numeric-character-reference/index.js"() {
     }
   });
 
-  // node_modules/micromark-util-normalize-identifier/index.js
+  // ../../运营管理系统/node_modules/micromark-util-normalize-identifier/index.js
   function normalizeIdentifier(value) {
     return value.replace(/[\t\n\r ]+/g, " ").replace(/^ | $/g, "").toLowerCase().toUpperCase();
   }
   var init_micromark_util_normalize_identifier = __esm({
-    "node_modules/micromark-util-normalize-identifier/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-normalize-identifier/index.js"() {
     }
   });
 
-  // node_modules/micromark-util-character/index.js
+  // ../../运营管理系统/node_modules/micromark-util-character/index.js
   function asciiControl(code4) {
     return (
       // Special whitespace codes (which have negative values), C0 and Control
@@ -17553,7 +17568,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var asciiAlpha, asciiAlphanumeric, asciiAtext, asciiDigit, asciiHexDigit, asciiPunctuation, unicodePunctuation, unicodeWhitespace;
   var init_micromark_util_character = __esm({
-    "node_modules/micromark-util-character/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-character/index.js"() {
       asciiAlpha = regexCheck(/[A-Za-z]/);
       asciiAlphanumeric = regexCheck(/[\dA-Za-z]/);
       asciiAtext = regexCheck(/[#-'*+\--9=?A-Z^-~]/);
@@ -17565,7 +17580,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-util-sanitize-uri/index.js
+  // ../../运营管理系统/node_modules/micromark-util-sanitize-uri/index.js
   function normalizeUri(value) {
     const result = [];
     let index2 = -1;
@@ -17604,12 +17619,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return result.join("") + value.slice(start2);
   }
   var init_micromark_util_sanitize_uri = __esm({
-    "node_modules/micromark-util-sanitize-uri/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-sanitize-uri/index.js"() {
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark-factory-space/index.js
+  // ../../运营管理系统/node_modules/micromark-factory-space/index.js
   function factorySpace(effects, ok3, type, max) {
     const limit = max ? max - 1 : Number.POSITIVE_INFINITY;
     let size = 0;
@@ -17631,12 +17646,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_micromark_factory_space = __esm({
-    "node_modules/micromark-factory-space/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-factory-space/index.js"() {
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark/lib/initialize/content.js
+  // ../../运营管理系统/node_modules/micromark/lib/initialize/content.js
   function initializeContent(effects) {
     const contentStart = effects.attempt(this.parser.constructs.contentInitial, afterContentStartConstruct, paragraphInitial);
     let previous3;
@@ -17684,7 +17699,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var content;
   var init_content = __esm({
-    "node_modules/micromark/lib/initialize/content.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/initialize/content.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       content = {
@@ -17693,7 +17708,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark/lib/initialize/document.js
+  // ../../运营管理系统/node_modules/micromark/lib/initialize/document.js
   function initializeDocument(effects) {
     const self2 = this;
     const stack = [];
@@ -17870,7 +17885,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var document2, containerConstruct;
   var init_document = __esm({
-    "node_modules/micromark/lib/initialize/document.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/initialize/document.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       init_micromark_util_chunked();
@@ -17883,7 +17898,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-util-classify-character/index.js
+  // ../../运营管理系统/node_modules/micromark-util-classify-character/index.js
   function classifyCharacter(code4) {
     if (code4 === null || markdownLineEndingOrSpace(code4) || unicodeWhitespace(code4)) {
       return 1;
@@ -17893,12 +17908,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_micromark_util_classify_character = __esm({
-    "node_modules/micromark-util-classify-character/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-classify-character/index.js"() {
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark-util-resolve-all/index.js
+  // ../../运营管理系统/node_modules/micromark-util-resolve-all/index.js
   function resolveAll(constructs2, events, context) {
     const called = [];
     let index2 = -1;
@@ -17912,11 +17927,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return events;
   }
   var init_micromark_util_resolve_all = __esm({
-    "node_modules/micromark-util-resolve-all/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-resolve-all/index.js"() {
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/attention.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/attention.js
   function resolveAllAttention(events, context) {
     let index2 = -1;
     let open;
@@ -18043,7 +18058,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var attention;
   var init_attention = __esm({
-    "node_modules/micromark-core-commonmark/lib/attention.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/attention.js"() {
       init_micromark_util_chunked();
       init_micromark_util_classify_character();
       init_micromark_util_resolve_all();
@@ -18055,7 +18070,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/autolink.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/autolink.js
   function tokenizeAutolink(effects, ok3, nok) {
     let size = 0;
     return start2;
@@ -18153,7 +18168,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var autolink;
   var init_autolink = __esm({
-    "node_modules/micromark-core-commonmark/lib/autolink.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/autolink.js"() {
       init_micromark_util_character();
       autolink = {
         name: "autolink",
@@ -18162,7 +18177,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/blank-line.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/blank-line.js
   function tokenizeBlankLine(effects, ok3, nok) {
     return start2;
     function start2(code4) {
@@ -18174,7 +18189,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var blankLine;
   var init_blank_line = __esm({
-    "node_modules/micromark-core-commonmark/lib/blank-line.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/blank-line.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       blankLine = {
@@ -18184,7 +18199,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/block-quote.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/block-quote.js
   function tokenizeBlockQuoteStart(effects, ok3, nok) {
     const self2 = this;
     return start2;
@@ -18235,7 +18250,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var blockQuote;
   var init_block_quote = __esm({
-    "node_modules/micromark-core-commonmark/lib/block-quote.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/block-quote.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       blockQuote = {
@@ -18249,7 +18264,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/character-escape.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/character-escape.js
   function tokenizeCharacterEscape(effects, ok3, nok) {
     return start2;
     function start2(code4) {
@@ -18272,7 +18287,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var characterEscape;
   var init_character_escape = __esm({
-    "node_modules/micromark-core-commonmark/lib/character-escape.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/character-escape.js"() {
       init_micromark_util_character();
       characterEscape = {
         name: "characterEscape",
@@ -18281,7 +18296,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/character-reference.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/character-reference.js
   function tokenizeCharacterReference(effects, ok3, nok) {
     const self2 = this;
     let size = 0;
@@ -18343,7 +18358,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var characterReference;
   var init_character_reference = __esm({
-    "node_modules/micromark-core-commonmark/lib/character-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/character-reference.js"() {
       init_index_dom();
       init_micromark_util_character();
       characterReference = {
@@ -18353,7 +18368,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/code-fenced.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/code-fenced.js
   function tokenizeCodeFenced(effects, ok3, nok) {
     const self2 = this;
     const closeStart = {
@@ -18528,7 +18543,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var nonLazyContinuation, codeFenced;
   var init_code_fenced = __esm({
-    "node_modules/micromark-core-commonmark/lib/code-fenced.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/code-fenced.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       nonLazyContinuation = {
@@ -18543,7 +18558,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/code-indented.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/code-indented.js
   function tokenizeCodeIndented(effects, ok3, nok) {
     const self2 = this;
     return start2;
@@ -18600,7 +18615,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var codeIndented, furtherStart;
   var init_code_indented = __esm({
-    "node_modules/micromark-core-commonmark/lib/code-indented.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/code-indented.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       codeIndented = {
@@ -18614,7 +18629,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/code-text.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/code-text.js
   function resolveCodeText(events) {
     let tailExitIndex = events.length - 4;
     let headEnterIndex = 3;
@@ -18724,7 +18739,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var codeText;
   var init_code_text = __esm({
-    "node_modules/micromark-core-commonmark/lib/code-text.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/code-text.js"() {
       init_micromark_util_character();
       codeText = {
         name: "codeText",
@@ -18735,7 +18750,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-util-subtokenize/lib/splice-buffer.js
+  // ../../运营管理系统/node_modules/micromark-util-subtokenize/lib/splice-buffer.js
   function chunkedPush(list4, right) {
     let chunkStart = 0;
     if (right.length < 1e4) {
@@ -18749,7 +18764,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var SpliceBuffer;
   var init_splice_buffer = __esm({
-    "node_modules/micromark-util-subtokenize/lib/splice-buffer.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-subtokenize/lib/splice-buffer.js"() {
       SpliceBuffer = class {
         /**
          * @param {ReadonlyArray<T> | null | undefined} [initial]
@@ -18933,7 +18948,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-util-subtokenize/index.js
+  // ../../运营管理系统/node_modules/micromark-util-subtokenize/index.js
   function subtokenize(eventsArray) {
     const jumps = {};
     let index2 = -1;
@@ -19086,13 +19101,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return gaps;
   }
   var init_micromark_util_subtokenize = __esm({
-    "node_modules/micromark-util-subtokenize/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-subtokenize/index.js"() {
       init_micromark_util_chunked();
       init_splice_buffer();
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/content.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/content.js
   function resolveContent(events) {
     subtokenize(events);
     return events;
@@ -19156,7 +19171,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var content2, continuationConstruct;
   var init_content2 = __esm({
-    "node_modules/micromark-core-commonmark/lib/content.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/content.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       init_micromark_util_subtokenize();
@@ -19171,7 +19186,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-factory-destination/index.js
+  // ../../运营管理系统/node_modules/micromark-factory-destination/index.js
   function factoryDestination(effects, ok3, nok, type, literalType, literalMarkerType, rawType, stringType, max) {
     const limit = max || Number.POSITIVE_INFINITY;
     let balance = 0;
@@ -19263,12 +19278,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_micromark_factory_destination = __esm({
-    "node_modules/micromark-factory-destination/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-factory-destination/index.js"() {
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark-factory-label/index.js
+  // ../../运营管理系统/node_modules/micromark-factory-label/index.js
   function factoryLabel(effects, ok3, nok, type, markerType, stringType) {
     const self2 = this;
     let size = 0;
@@ -19329,12 +19344,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_micromark_factory_label = __esm({
-    "node_modules/micromark-factory-label/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-factory-label/index.js"() {
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark-factory-title/index.js
+  // ../../运营管理系统/node_modules/micromark-factory-title/index.js
   function factoryTitle(effects, ok3, nok, type, markerType, stringType) {
     let marker;
     return start2;
@@ -19396,13 +19411,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_micromark_factory_title = __esm({
-    "node_modules/micromark-factory-title/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-factory-title/index.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark-factory-whitespace/index.js
+  // ../../运营管理系统/node_modules/micromark-factory-whitespace/index.js
   function factoryWhitespace(effects, ok3) {
     let seen;
     return start2;
@@ -19421,13 +19436,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_micromark_factory_whitespace = __esm({
-    "node_modules/micromark-factory-whitespace/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-factory-whitespace/index.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/definition.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/definition.js
   function tokenizeDefinition(effects, ok3, nok) {
     const self2 = this;
     let identifier;
@@ -19506,7 +19521,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var definition, titleBefore;
   var init_definition = __esm({
-    "node_modules/micromark-core-commonmark/lib/definition.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/definition.js"() {
       init_micromark_factory_destination();
       init_micromark_factory_label();
       init_micromark_factory_space();
@@ -19525,7 +19540,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/hard-break-escape.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/hard-break-escape.js
   function tokenizeHardBreakEscape(effects, ok3, nok) {
     return start2;
     function start2(code4) {
@@ -19543,7 +19558,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var hardBreakEscape;
   var init_hard_break_escape = __esm({
-    "node_modules/micromark-core-commonmark/lib/hard-break-escape.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/hard-break-escape.js"() {
       init_micromark_util_character();
       hardBreakEscape = {
         name: "hardBreakEscape",
@@ -19552,7 +19567,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/heading-atx.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/heading-atx.js
   function resolveHeadingAtx(events, context) {
     let contentEnd = events.length - 2;
     let contentStart = 3;
@@ -19639,7 +19654,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var headingAtx;
   var init_heading_atx = __esm({
-    "node_modules/micromark-core-commonmark/lib/heading-atx.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/heading-atx.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       init_micromark_util_chunked();
@@ -19651,10 +19666,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-util-html-tag-name/index.js
+  // ../../运营管理系统/node_modules/micromark-util-html-tag-name/index.js
   var htmlBlockNames, htmlRawNames;
   var init_micromark_util_html_tag_name = __esm({
-    "node_modules/micromark-util-html-tag-name/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-html-tag-name/index.js"() {
       htmlBlockNames = [
         "address",
         "article",
@@ -19723,7 +19738,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/html-flow.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/html-flow.js
   function resolveToHtmlFlow(events) {
     let index2 = events.length;
     while (index2--) {
@@ -20089,7 +20104,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var htmlFlow, blankLineBefore, nonLazyContinuationStart;
   var init_html_flow = __esm({
-    "node_modules/micromark-core-commonmark/lib/html-flow.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/html-flow.js"() {
       init_micromark_util_character();
       init_micromark_util_html_tag_name();
       init_blank_line();
@@ -20110,7 +20125,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/html-text.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/html-text.js
   function tokenizeHtmlText(effects, ok3, nok) {
     const self2 = this;
     let marker;
@@ -20413,7 +20428,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var htmlText;
   var init_html_text = __esm({
-    "node_modules/micromark-core-commonmark/lib/html-text.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/html-text.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       htmlText = {
@@ -20423,7 +20438,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/label-end.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/label-end.js
   function resolveAllLabelEnd(events) {
     let index2 = -1;
     const newEvents = [];
@@ -20635,7 +20650,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var labelEnd, resourceConstruct, referenceFullConstruct, referenceCollapsedConstruct;
   var init_label_end = __esm({
-    "node_modules/micromark-core-commonmark/lib/label-end.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/label-end.js"() {
       init_micromark_factory_destination();
       init_micromark_factory_label();
       init_micromark_factory_title();
@@ -20662,7 +20677,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/label-start-image.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/label-start-image.js
   function tokenizeLabelStartImage(effects, ok3, nok) {
     const self2 = this;
     return start2;
@@ -20689,7 +20704,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var labelStartImage;
   var init_label_start_image = __esm({
-    "node_modules/micromark-core-commonmark/lib/label-start-image.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/label-start-image.js"() {
       init_label_end();
       labelStartImage = {
         name: "labelStartImage",
@@ -20699,7 +20714,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/label-start-link.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/label-start-link.js
   function tokenizeLabelStartLink(effects, ok3, nok) {
     const self2 = this;
     return start2;
@@ -20717,7 +20732,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var labelStartLink;
   var init_label_start_link = __esm({
-    "node_modules/micromark-core-commonmark/lib/label-start-link.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/label-start-link.js"() {
       init_label_end();
       labelStartLink = {
         name: "labelStartLink",
@@ -20727,7 +20742,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/line-ending.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/line-ending.js
   function tokenizeLineEnding(effects, ok3) {
     return start2;
     function start2(code4) {
@@ -20739,7 +20754,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var lineEnding;
   var init_line_ending = __esm({
-    "node_modules/micromark-core-commonmark/lib/line-ending.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/line-ending.js"() {
       init_micromark_factory_space();
       lineEnding = {
         name: "lineEnding",
@@ -20748,7 +20763,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/thematic-break.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/thematic-break.js
   function tokenizeThematicBreak(effects, ok3, nok) {
     let size = 0;
     let marker;
@@ -20784,7 +20799,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var thematicBreak;
   var init_thematic_break = __esm({
-    "node_modules/micromark-core-commonmark/lib/thematic-break.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/thematic-break.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       thematicBreak = {
@@ -20794,7 +20809,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/list.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/list.js
   function tokenizeListStart(effects, ok3, nok) {
     const self2 = this;
     const tail = self2.events[self2.events.length - 1];
@@ -20909,7 +20924,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var list, listItemPrefixWhitespaceConstruct, indentConstruct;
   var init_list = __esm({
-    "node_modules/micromark-core-commonmark/lib/list.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/list.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       init_blank_line();
@@ -20933,7 +20948,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/lib/setext-underline.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/lib/setext-underline.js
   function resolveToSetextUnderline(events, context) {
     let index2 = events.length;
     let content3;
@@ -21021,7 +21036,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var setextUnderline;
   var init_setext_underline = __esm({
-    "node_modules/micromark-core-commonmark/lib/setext-underline.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/lib/setext-underline.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       setextUnderline = {
@@ -21032,9 +21047,9 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-core-commonmark/index.js
+  // ../../运营管理系统/node_modules/micromark-core-commonmark/index.js
   var init_micromark_core_commonmark = __esm({
-    "node_modules/micromark-core-commonmark/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-core-commonmark/index.js"() {
       init_attention();
       init_autolink();
       init_blank_line();
@@ -21060,7 +21075,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark/lib/initialize/flow.js
+  // ../../运营管理系统/node_modules/micromark/lib/initialize/flow.js
   function initializeFlow(effects) {
     const self2 = this;
     const initial = effects.attempt(
@@ -21096,7 +21111,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var flow;
   var init_flow = __esm({
-    "node_modules/micromark/lib/initialize/flow.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/initialize/flow.js"() {
       init_micromark_core_commonmark();
       init_micromark_factory_space();
       flow = {
@@ -21105,7 +21120,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark/lib/initialize/text.js
+  // ../../运营管理系统/node_modules/micromark/lib/initialize/text.js
   function initializeFactory(field) {
     return {
       resolveAll: createResolver(field === "text" ? resolveAllLineSuffixes : void 0),
@@ -21240,7 +21255,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var resolver, string, text2;
   var init_text = __esm({
-    "node_modules/micromark/lib/initialize/text.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/initialize/text.js"() {
       resolver = {
         resolveAll: createResolver()
       };
@@ -21249,7 +21264,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark/lib/constructs.js
+  // ../../运营管理系统/node_modules/micromark/lib/constructs.js
   var constructs_exports = {};
   __export(constructs_exports, {
     attentionMarkers: () => attentionMarkers,
@@ -21264,7 +21279,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   });
   var document3, contentInitial, flowInitial, flow2, string2, text3, insideSpan, attentionMarkers, disable;
   var init_constructs = __esm({
-    "node_modules/micromark/lib/constructs.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/constructs.js"() {
       init_micromark_core_commonmark();
       init_text();
       document3 = {
@@ -21331,7 +21346,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark/lib/create-tokenizer.js
+  // ../../运营管理系统/node_modules/micromark/lib/create-tokenizer.js
   function createTokenizer(parser, initialize, from) {
     let point4 = {
       _bufferIndex: -1,
@@ -21654,14 +21669,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return result.join("");
   }
   var init_create_tokenizer = __esm({
-    "node_modules/micromark/lib/create-tokenizer.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/create-tokenizer.js"() {
       init_micromark_util_character();
       init_micromark_util_chunked();
       init_micromark_util_resolve_all();
     }
   });
 
-  // node_modules/micromark/lib/parse.js
+  // ../../运营管理系统/node_modules/micromark/lib/parse.js
   function parse(options) {
     const settings = options || {};
     const constructs2 = (
@@ -21687,7 +21702,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_parse = __esm({
-    "node_modules/micromark/lib/parse.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/parse.js"() {
       init_micromark_util_combine_extensions();
       init_content();
       init_document();
@@ -21698,19 +21713,19 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark/lib/postprocess.js
+  // ../../运营管理系统/node_modules/micromark/lib/postprocess.js
   function postprocess(events) {
     while (!subtokenize(events)) {
     }
     return events;
   }
   var init_postprocess = __esm({
-    "node_modules/micromark/lib/postprocess.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/postprocess.js"() {
       init_micromark_util_subtokenize();
     }
   });
 
-  // node_modules/micromark/lib/preprocess.js
+  // ../../运营管理系统/node_modules/micromark/lib/preprocess.js
   function preprocess() {
     let column = 1;
     let buffer = "";
@@ -21789,21 +21804,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var search;
   var init_preprocess = __esm({
-    "node_modules/micromark/lib/preprocess.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/lib/preprocess.js"() {
       search = /[\0\t\n\r]/g;
     }
   });
 
-  // node_modules/micromark/index.js
+  // ../../运营管理系统/node_modules/micromark/index.js
   var init_micromark = __esm({
-    "node_modules/micromark/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark/index.js"() {
       init_parse();
       init_postprocess();
       init_preprocess();
     }
   });
 
-  // node_modules/micromark-util-decode-string/index.js
+  // ../../运营管理系统/node_modules/micromark-util-decode-string/index.js
   function decodeString(value) {
     return value.replace(characterEscapeOrReference, decode);
   }
@@ -21821,14 +21836,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var characterEscapeOrReference;
   var init_micromark_util_decode_string = __esm({
-    "node_modules/micromark-util-decode-string/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-util-decode-string/index.js"() {
       init_index_dom();
       init_micromark_util_decode_numeric_character_reference();
       characterEscapeOrReference = /\\([!-/:-@[-`{-~])|&(#(?:\d{1,7}|x[\da-f]{1,6})|[\da-z]{1,31});/gi;
     }
   });
 
-  // node_modules/mdast-util-from-markdown/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-from-markdown/lib/index.js
   function fromMarkdown(value, encoding, options) {
     if (encoding && typeof encoding === "object") {
       options = encoding;
@@ -22537,7 +22552,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var own2;
   var init_lib9 = __esm({
-    "node_modules/mdast-util-from-markdown/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-from-markdown/lib/index.js"() {
       init_mdast_util_to_string();
       init_micromark();
       init_micromark_util_decode_numeric_character_reference();
@@ -22549,14 +22564,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-from-markdown/index.js
+  // ../../运营管理系统/node_modules/mdast-util-from-markdown/index.js
   var init_mdast_util_from_markdown = __esm({
-    "node_modules/mdast-util-from-markdown/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-from-markdown/index.js"() {
       init_lib9();
     }
   });
 
-  // node_modules/remark-parse/lib/index.js
+  // ../../运营管理系统/node_modules/remark-parse/lib/index.js
   function remarkParse(options) {
     const self2 = this;
     self2.parser = parser;
@@ -22573,19 +22588,19 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_lib10 = __esm({
-    "node_modules/remark-parse/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/remark-parse/lib/index.js"() {
       init_mdast_util_from_markdown();
     }
   });
 
-  // node_modules/remark-parse/index.js
+  // ../../运营管理系统/node_modules/remark-parse/index.js
   var init_remark_parse = __esm({
-    "node_modules/remark-parse/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/remark-parse/index.js"() {
       init_lib10();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/blockquote.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/blockquote.js
   function blockquote(state, node2) {
     const result = {
       type: "element",
@@ -22597,22 +22612,22 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_blockquote = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/blockquote.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/blockquote.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/break.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/break.js
   function hardBreak(state, node2) {
     const result = { type: "element", tagName: "br", properties: {}, children: [] };
     state.patch(node2, result);
     return [state.applyData(node2, result), { type: "text", value: "\n" }];
   }
   var init_break = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/break.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/break.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/code.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/code.js
   function code(state, node2) {
     const value = node2.value ? node2.value + "\n" : "";
     const properties = {};
@@ -22636,11 +22651,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return result;
   }
   var init_code = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/code.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/code.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/delete.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/delete.js
   function strikethrough(state, node2) {
     const result = {
       type: "element",
@@ -22652,11 +22667,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_delete = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/delete.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/delete.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/emphasis.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/emphasis.js
   function emphasis(state, node2) {
     const result = {
       type: "element",
@@ -22668,11 +22683,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_emphasis = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/emphasis.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/emphasis.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/footnote-reference.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/footnote-reference.js
   function footnoteReference(state, node2) {
     const clobberPrefix = typeof state.options.clobberPrefix === "string" ? state.options.clobberPrefix : "user-content-";
     const id = String(node2.identifier).toUpperCase();
@@ -22711,12 +22726,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, sup);
   }
   var init_footnote_reference = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/footnote-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/footnote-reference.js"() {
       init_micromark_util_sanitize_uri();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/heading.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/heading.js
   function heading(state, node2) {
     const result = {
       type: "element",
@@ -22728,11 +22743,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_heading = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/heading.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/heading.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/html.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/html.js
   function html3(state, node2) {
     if (state.options.allowDangerousHtml) {
       const result = { type: "raw", value: node2.value };
@@ -22742,11 +22757,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return void 0;
   }
   var init_html2 = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/html.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/html.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/revert.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/revert.js
   function revert(state, node2) {
     const subtype = node2.referenceType;
     let suffix = "]";
@@ -22774,11 +22789,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return contents;
   }
   var init_revert = __esm({
-    "node_modules/mdast-util-to-hast/lib/revert.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/revert.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/image-reference.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/image-reference.js
   function imageReference(state, node2) {
     const id = String(node2.identifier).toUpperCase();
     const definition3 = state.definitionById.get(id);
@@ -22794,13 +22809,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_image_reference = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/image-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/image-reference.js"() {
       init_micromark_util_sanitize_uri();
       init_revert();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/image.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/image.js
   function image(state, node2) {
     const properties = { src: normalizeUri(node2.url) };
     if (node2.alt !== null && node2.alt !== void 0) {
@@ -22814,12 +22829,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_image = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/image.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/image.js"() {
       init_micromark_util_sanitize_uri();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/inline-code.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/inline-code.js
   function inlineCode(state, node2) {
     const text7 = { type: "text", value: node2.value.replace(/\r?\n|\r/g, " ") };
     state.patch(node2, text7);
@@ -22833,11 +22848,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_inline_code = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/inline-code.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/inline-code.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/link-reference.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/link-reference.js
   function linkReference(state, node2) {
     const id = String(node2.identifier).toUpperCase();
     const definition3 = state.definitionById.get(id);
@@ -22858,13 +22873,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_link_reference = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/link-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/link-reference.js"() {
       init_micromark_util_sanitize_uri();
       init_revert();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/link.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/link.js
   function link(state, node2) {
     const properties = { href: normalizeUri(node2.url) };
     if (node2.title !== null && node2.title !== void 0) {
@@ -22880,12 +22895,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_link = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/link.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/link.js"() {
       init_micromark_util_sanitize_uri();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/list-item.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/list-item.js
   function listItem(state, node2, parent) {
     const results = state.all(node2);
     const loose = parent ? listLoose(parent) : listItemLoose(node2);
@@ -22948,11 +22963,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return spread === null || spread === void 0 ? node2.children.length > 1 : spread;
   }
   var init_list_item = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/list-item.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/list-item.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/list.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/list.js
   function list2(state, node2) {
     const properties = {};
     const results = state.all(node2);
@@ -22977,11 +22992,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_list2 = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/list.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/list.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/paragraph.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/paragraph.js
   function paragraph(state, node2) {
     const result = {
       type: "element",
@@ -22993,22 +23008,22 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_paragraph = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/paragraph.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/paragraph.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/root.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/root.js
   function root2(state, node2) {
     const result = { type: "root", children: state.wrap(state.all(node2)) };
     state.patch(node2, result);
     return state.applyData(node2, result);
   }
   var init_root = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/root.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/root.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/strong.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/strong.js
   function strong(state, node2) {
     const result = {
       type: "element",
@@ -23020,11 +23035,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_strong = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/strong.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/strong.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/table.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/table.js
   function table(state, node2) {
     const rows = state.all(node2);
     const firstRow = rows.shift();
@@ -23061,12 +23076,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_table = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/table.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/table.js"() {
       init_unist_util_position();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/table-row.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/table-row.js
   function tableRow(state, node2, parent) {
     const siblings = parent ? parent.children : void 0;
     const rowIndex = siblings ? siblings.indexOf(node2) : 1;
@@ -23100,11 +23115,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_table_row = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/table-row.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/table-row.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/table-cell.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/table-cell.js
   function tableCell(state, node2) {
     const result = {
       type: "element",
@@ -23117,11 +23132,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_table_cell = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/table-cell.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/table-cell.js"() {
     }
   });
 
-  // node_modules/trim-lines/index.js
+  // ../../运营管理系统/node_modules/trim-lines/index.js
   function trimLines(value) {
     const source = String(value);
     const search2 = /\r?\n|\r/g;
@@ -23160,25 +23175,25 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var tab, space;
   var init_trim_lines = __esm({
-    "node_modules/trim-lines/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/trim-lines/index.js"() {
       tab = 9;
       space = 32;
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/text.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/text.js
   function text4(state, node2) {
     const result = { type: "text", value: trimLines(String(node2.value)) };
     state.patch(node2, result);
     return state.applyData(node2, result);
   }
   var init_text2 = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/text.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/text.js"() {
       init_trim_lines();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/thematic-break.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/thematic-break.js
   function thematicBreak2(state, node2) {
     const result = {
       type: "element",
@@ -23190,17 +23205,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.applyData(node2, result);
   }
   var init_thematic_break2 = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/thematic-break.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/thematic-break.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/handlers/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/handlers/index.js
   function ignore() {
     return void 0;
   }
   var handlers;
   var init_handlers = __esm({
-    "node_modules/mdast-util-to-hast/lib/handlers/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/handlers/index.js"() {
       init_blockquote();
       init_break();
       init_code();
@@ -23257,10 +23272,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/@ungap/structured-clone/esm/types.js
+  // ../../运营管理系统/node_modules/@ungap/structured-clone/esm/types.js
   var VOID, PRIMITIVE, ARRAY, OBJECT, DATE, REGEXP, MAP, SET, ERROR, BIGINT;
   var init_types2 = __esm({
-    "node_modules/@ungap/structured-clone/esm/types.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/@ungap/structured-clone/esm/types.js"() {
       VOID = -1;
       PRIMITIVE = 0;
       ARRAY = 1;
@@ -23274,10 +23289,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/@ungap/structured-clone/esm/deserialize.js
+  // ../../运营管理系统/node_modules/@ungap/structured-clone/esm/deserialize.js
   var defineProperty, env, guard, deserializer, deserialize;
   var init_deserialize = __esm({
-    "node_modules/@ungap/structured-clone/esm/deserialize.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/@ungap/structured-clone/esm/deserialize.js"() {
       init_types2();
       ({ defineProperty } = Object);
       env = typeof self === "object" ? self : globalThis;
@@ -23372,10 +23387,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/@ungap/structured-clone/esm/serialize.js
+  // ../../运营管理系统/node_modules/@ungap/structured-clone/esm/serialize.js
   var EMPTY, toString2, keys, is, typeOf, shouldSkip, serializer, serialize;
   var init_serialize = __esm({
-    "node_modules/@ungap/structured-clone/esm/serialize.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/@ungap/structured-clone/esm/serialize.js"() {
       init_types2();
       EMPTY = "";
       ({ toString: toString2 } = {});
@@ -23515,10 +23530,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/@ungap/structured-clone/esm/index.js
+  // ../../运营管理系统/node_modules/@ungap/structured-clone/esm/index.js
   var esm_default;
   var init_esm = __esm({
-    "node_modules/@ungap/structured-clone/esm/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/@ungap/structured-clone/esm/index.js"() {
       init_deserialize();
       init_serialize();
       esm_default = typeof structuredClone === "function" ? (
@@ -23528,7 +23543,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/footer.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/footer.js
   function defaultFootnoteBackContent(_2, rereferenceIndex) {
     const result = [{ type: "text", value: "\u21A9" }];
     if (rereferenceIndex > 1) {
@@ -23638,13 +23653,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     };
   }
   var init_footer = __esm({
-    "node_modules/mdast-util-to-hast/lib/footer.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/footer.js"() {
       init_esm();
       init_micromark_util_sanitize_uri();
     }
   });
 
-  // node_modules/unist-util-is/lib/index.js
+  // ../../运营管理系统/node_modules/unist-util-is/lib/index.js
   function anyFactory(tests) {
     const checks2 = [];
     let index2 = -1;
@@ -23706,7 +23721,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var convert;
   var init_lib11 = __esm({
-    "node_modules/unist-util-is/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-is/lib/index.js"() {
       convert = // Note: overloads in JSDoc can’t yet use different `@template`s.
       /**
        * @type {(
@@ -23746,23 +23761,23 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/unist-util-is/index.js
+  // ../../运营管理系统/node_modules/unist-util-is/index.js
   var init_unist_util_is = __esm({
-    "node_modules/unist-util-is/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-is/index.js"() {
       init_lib11();
     }
   });
 
-  // node_modules/unist-util-visit-parents/lib/color.js
+  // ../../运营管理系统/node_modules/unist-util-visit-parents/lib/color.js
   function color(d) {
     return d;
   }
   var init_color = __esm({
-    "node_modules/unist-util-visit-parents/lib/color.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-visit-parents/lib/color.js"() {
     }
   });
 
-  // node_modules/unist-util-visit-parents/lib/index.js
+  // ../../运营管理系统/node_modules/unist-util-visit-parents/lib/index.js
   function visitParents(tree, test, visitor, reverse) {
     let check;
     if (typeof test === "function" && typeof visitor !== "function") {
@@ -23836,7 +23851,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var empty2, CONTINUE, EXIT, SKIP;
   var init_lib12 = __esm({
-    "node_modules/unist-util-visit-parents/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-visit-parents/lib/index.js"() {
       init_unist_util_is();
       init_color();
       empty2 = [];
@@ -23846,14 +23861,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/unist-util-visit-parents/index.js
+  // ../../运营管理系统/node_modules/unist-util-visit-parents/index.js
   var init_unist_util_visit_parents = __esm({
-    "node_modules/unist-util-visit-parents/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-visit-parents/index.js"() {
       init_lib12();
     }
   });
 
-  // node_modules/unist-util-visit/lib/index.js
+  // ../../运营管理系统/node_modules/unist-util-visit/lib/index.js
   function visit(tree, testOrVisitor, visitorOrReverse, maybeReverse) {
     let reverse;
     let test;
@@ -23875,20 +23890,20 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_lib13 = __esm({
-    "node_modules/unist-util-visit/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-visit/lib/index.js"() {
       init_unist_util_visit_parents();
       init_unist_util_visit_parents();
     }
   });
 
-  // node_modules/unist-util-visit/index.js
+  // ../../运营管理系统/node_modules/unist-util-visit/index.js
   var init_unist_util_visit = __esm({
-    "node_modules/unist-util-visit/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unist-util-visit/index.js"() {
       init_lib13();
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/state.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/state.js
   function createState(tree, options) {
     const settings = options || emptyOptions3;
     const definitionById = /* @__PURE__ */ new Map();
@@ -24029,7 +24044,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var own3, emptyOptions3;
   var init_state = __esm({
-    "node_modules/mdast-util-to-hast/lib/state.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/state.js"() {
       init_esm();
       init_unist_util_visit();
       init_unist_util_position();
@@ -24039,7 +24054,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-to-hast/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/lib/index.js
   function toHast(tree, options) {
     const state = createState(tree, options);
     const node2 = state.one(tree, void 0);
@@ -24052,21 +24067,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return result;
   }
   var init_lib14 = __esm({
-    "node_modules/mdast-util-to-hast/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/lib/index.js"() {
       init_default();
       init_footer();
       init_state();
     }
   });
 
-  // node_modules/mdast-util-to-hast/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-hast/index.js
   var init_mdast_util_to_hast = __esm({
-    "node_modules/mdast-util-to-hast/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-hast/index.js"() {
       init_lib14();
     }
   });
 
-  // node_modules/remark-rehype/lib/index.js
+  // ../../运营管理系统/node_modules/remark-rehype/lib/index.js
   function remarkRehype(destination, options) {
     if (destination && "run" in destination) {
       return async function(tree, file) {
@@ -24085,32 +24100,32 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     };
   }
   var init_lib15 = __esm({
-    "node_modules/remark-rehype/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/remark-rehype/lib/index.js"() {
       init_mdast_util_to_hast();
     }
   });
 
-  // node_modules/remark-rehype/index.js
+  // ../../运营管理系统/node_modules/remark-rehype/index.js
   var init_remark_rehype = __esm({
-    "node_modules/remark-rehype/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/remark-rehype/index.js"() {
       init_lib15();
     }
   });
 
-  // node_modules/bail/index.js
+  // ../../运营管理系统/node_modules/bail/index.js
   function bail(error) {
     if (error) {
       throw error;
     }
   }
   var init_bail = __esm({
-    "node_modules/bail/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/bail/index.js"() {
     }
   });
 
-  // node_modules/extend/index.js
+  // ../../运营管理系统/node_modules/extend/index.js
   var require_extend = __commonJS({
-    "node_modules/extend/index.js"(exports, module) {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/extend/index.js"(exports, module) {
       "use strict";
       var hasOwn = Object.prototype.hasOwnProperty;
       var toStr = Object.prototype.toString;
@@ -24199,7 +24214,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/is-plain-obj/index.js
+  // ../../运营管理系统/node_modules/is-plain-obj/index.js
   function isPlainObject(value) {
     if (typeof value !== "object" || value === null) {
       return false;
@@ -24208,11 +24223,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return (prototype === null || prototype === Object.prototype || Object.getPrototypeOf(prototype) === null) && !(Symbol.toStringTag in value) && !(Symbol.iterator in value);
   }
   var init_is_plain_obj = __esm({
-    "node_modules/is-plain-obj/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/is-plain-obj/index.js"() {
     }
   });
 
-  // node_modules/trough/lib/index.js
+  // ../../运营管理系统/node_modules/trough/lib/index.js
   function trough() {
     const fns = [];
     const pipeline = { run, use };
@@ -24296,18 +24311,18 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_lib16 = __esm({
-    "node_modules/trough/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/trough/lib/index.js"() {
     }
   });
 
-  // node_modules/trough/index.js
+  // ../../运营管理系统/node_modules/trough/index.js
   var init_trough = __esm({
-    "node_modules/trough/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/trough/index.js"() {
       init_lib16();
     }
   });
 
-  // node_modules/vfile/lib/minpath.browser.js
+  // ../../运营管理系统/node_modules/vfile/lib/minpath.browser.js
   function basename(path2, extname2) {
     if (extname2 !== void 0 && typeof extname2 !== "string") {
       throw new TypeError('"ext" argument must be a string');
@@ -24520,23 +24535,23 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var minpath;
   var init_minpath_browser = __esm({
-    "node_modules/vfile/lib/minpath.browser.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile/lib/minpath.browser.js"() {
       minpath = { basename, dirname, extname, join, sep: "/" };
     }
   });
 
-  // node_modules/vfile/lib/minproc.browser.js
+  // ../../运营管理系统/node_modules/vfile/lib/minproc.browser.js
   function cwd() {
     return "/";
   }
   var minproc;
   var init_minproc_browser = __esm({
-    "node_modules/vfile/lib/minproc.browser.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile/lib/minproc.browser.js"() {
       minproc = { cwd };
     }
   });
 
-  // node_modules/vfile/lib/minurl.shared.js
+  // ../../运营管理系统/node_modules/vfile/lib/minurl.shared.js
   function isUrl(fileUrlOrPath) {
     return Boolean(
       fileUrlOrPath !== null && typeof fileUrlOrPath === "object" && "href" in fileUrlOrPath && fileUrlOrPath.href && "protocol" in fileUrlOrPath && fileUrlOrPath.protocol && // @ts-expect-error: indexing is fine.
@@ -24544,11 +24559,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     );
   }
   var init_minurl_shared = __esm({
-    "node_modules/vfile/lib/minurl.shared.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile/lib/minurl.shared.js"() {
     }
   });
 
-  // node_modules/vfile/lib/minurl.browser.js
+  // ../../运营管理系统/node_modules/vfile/lib/minurl.browser.js
   function urlToPath(path2) {
     if (typeof path2 === "string") {
       path2 = new URL(path2);
@@ -24591,13 +24606,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return decodeURIComponent(pathname);
   }
   var init_minurl_browser = __esm({
-    "node_modules/vfile/lib/minurl.browser.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile/lib/minurl.browser.js"() {
       init_minurl_shared();
       init_minurl_shared();
     }
   });
 
-  // node_modules/vfile/lib/index.js
+  // ../../运营管理系统/node_modules/vfile/lib/index.js
   function assertPart(part, name2) {
     if (part && part.includes(minpath.sep)) {
       throw new Error(
@@ -24622,7 +24637,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var order, VFile;
   var init_lib17 = __esm({
-    "node_modules/vfile/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile/lib/index.js"() {
       init_vfile_message();
       init_minpath_browser();
       init_minproc_browser();
@@ -25060,17 +25075,17 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/vfile/index.js
+  // ../../运营管理系统/node_modules/vfile/index.js
   var init_vfile = __esm({
-    "node_modules/vfile/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/vfile/index.js"() {
       init_lib17();
     }
   });
 
-  // node_modules/unified/lib/callable-instance.js
+  // ../../运营管理系统/node_modules/unified/lib/callable-instance.js
   var CallableInstance;
   var init_callable_instance = __esm({
-    "node_modules/unified/lib/callable-instance.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unified/lib/callable-instance.js"() {
       CallableInstance = /**
        * @type {new <Parameters extends Array<unknown>, Result>(property: string | symbol) => (...parameters: Parameters) => Result}
        */
@@ -25099,7 +25114,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/unified/lib/index.js
+  // ../../运营管理系统/node_modules/unified/lib/index.js
   function assertParser(name2, value) {
     if (typeof value !== "function") {
       throw new TypeError("Cannot `" + name2 + "` without `parser`");
@@ -25147,7 +25162,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_extend, own4, Processor, unified;
   var init_lib18 = __esm({
-    "node_modules/unified/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unified/lib/index.js"() {
       init_bail();
       import_extend = __toESM(require_extend(), 1);
       init_default();
@@ -25747,14 +25762,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/unified/index.js
+  // ../../运营管理系统/node_modules/unified/index.js
   var init_unified = __esm({
-    "node_modules/unified/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/unified/index.js"() {
       init_lib18();
     }
   });
 
-  // node_modules/react-markdown/lib/index.js
+  // ../../运营管理系统/node_modules/react-markdown/lib/index.js
   function Markdown(options) {
     const processor = createProcessor(options);
     const file = createFile(options);
@@ -25863,7 +25878,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_jsx_runtime4, import_react4, changelog, emptyPlugins, emptyRemarkRehypeOptions, safeProtocol, deprecations;
   var init_lib19 = __esm({
-    "node_modules/react-markdown/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react-markdown/lib/index.js"() {
       init_default();
       init_hast_util_to_jsx_runtime();
       init_html_url_attributes();
@@ -25915,14 +25930,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/react-markdown/index.js
+  // ../../运营管理系统/node_modules/react-markdown/index.js
   var init_react_markdown = __esm({
-    "node_modules/react-markdown/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/react-markdown/index.js"() {
       init_lib19();
     }
   });
 
-  // node_modules/ccount/index.js
+  // ../../运营管理系统/node_modules/ccount/index.js
   function ccount(value, character) {
     const source = String(value);
     if (typeof character !== "string") {
@@ -25937,11 +25952,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return count;
   }
   var init_ccount = __esm({
-    "node_modules/ccount/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/ccount/index.js"() {
     }
   });
 
-  // node_modules/mdast-util-find-and-replace/node_modules/escape-string-regexp/index.js
+  // ../../运营管理系统/node_modules/mdast-util-find-and-replace/node_modules/escape-string-regexp/index.js
   function escapeStringRegexp(string3) {
     if (typeof string3 !== "string") {
       throw new TypeError("Expected a string");
@@ -25949,11 +25964,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return string3.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&").replace(/-/g, "\\x2d");
   }
   var init_escape_string_regexp = __esm({
-    "node_modules/mdast-util-find-and-replace/node_modules/escape-string-regexp/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-find-and-replace/node_modules/escape-string-regexp/index.js"() {
     }
   });
 
-  // node_modules/mdast-util-find-and-replace/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-find-and-replace/lib/index.js
   function findAndReplace(tree, list4, options) {
     const settings = options || {};
     const ignored = convert(settings.ignore || []);
@@ -26058,21 +26073,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     };
   }
   var init_lib20 = __esm({
-    "node_modules/mdast-util-find-and-replace/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-find-and-replace/lib/index.js"() {
       init_escape_string_regexp();
       init_unist_util_visit_parents();
       init_unist_util_is();
     }
   });
 
-  // node_modules/mdast-util-find-and-replace/index.js
+  // ../../运营管理系统/node_modules/mdast-util-find-and-replace/index.js
   var init_mdast_util_find_and_replace = __esm({
-    "node_modules/mdast-util-find-and-replace/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-find-and-replace/index.js"() {
       init_lib20();
     }
   });
 
-  // node_modules/mdast-util-gfm-autolink-literal/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-autolink-literal/lib/index.js
   function gfmAutolinkLiteralFromMarkdown() {
     return {
       transforms: [transformGfmAutolinkLiterals],
@@ -26221,7 +26236,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var inConstruct, notInConstruct;
   var init_lib21 = __esm({
-    "node_modules/mdast-util-gfm-autolink-literal/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-autolink-literal/lib/index.js"() {
       init_ccount();
       init_default();
       init_micromark_util_character();
@@ -26231,14 +26246,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-gfm-autolink-literal/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-autolink-literal/index.js
   var init_mdast_util_gfm_autolink_literal = __esm({
-    "node_modules/mdast-util-gfm-autolink-literal/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-autolink-literal/index.js"() {
       init_lib21();
     }
   });
 
-  // node_modules/mdast-util-gfm-footnote/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-footnote/lib/index.js
   function enterFootnoteCallString() {
     this.buffer();
   }
@@ -26350,21 +26365,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return (blank ? "" : "    ") + line;
   }
   var init_lib22 = __esm({
-    "node_modules/mdast-util-gfm-footnote/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-footnote/lib/index.js"() {
       init_default();
       init_micromark_util_normalize_identifier();
       footnoteReference2.peek = footnoteReferencePeek;
     }
   });
 
-  // node_modules/mdast-util-gfm-footnote/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-footnote/index.js
   var init_mdast_util_gfm_footnote = __esm({
-    "node_modules/mdast-util-gfm-footnote/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-footnote/index.js"() {
       init_lib22();
     }
   });
 
-  // node_modules/mdast-util-gfm-strikethrough/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-strikethrough/lib/index.js
   function gfmStrikethroughFromMarkdown() {
     return {
       canContainEols: ["delete"],
@@ -26408,7 +26423,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var constructsWithoutStrikethrough;
   var init_lib23 = __esm({
-    "node_modules/mdast-util-gfm-strikethrough/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-strikethrough/lib/index.js"() {
       constructsWithoutStrikethrough = [
         "autolink",
         "destinationLiteral",
@@ -26421,14 +26436,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-gfm-strikethrough/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-strikethrough/index.js
   var init_mdast_util_gfm_strikethrough = __esm({
-    "node_modules/mdast-util-gfm-strikethrough/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-strikethrough/index.js"() {
       init_lib23();
     }
   });
 
-  // node_modules/markdown-table/index.js
+  // ../../运营管理系统/node_modules/markdown-table/index.js
   function defaultStringLength(value) {
     return value.length;
   }
@@ -26569,11 +26584,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return code4 === 67 || code4 === 99 ? 99 : code4 === 76 || code4 === 108 ? 108 : code4 === 82 || code4 === 114 ? 114 : 0;
   }
   var init_markdown_table = __esm({
-    "node_modules/markdown-table/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/markdown-table/index.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/blockquote.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/blockquote.js
   function blockquote2(node2, _2, state, info) {
     const exit3 = state.enter("blockquote");
     const tracker = state.createTracker(info);
@@ -26590,11 +26605,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return ">" + (blank ? "" : " ") + line;
   }
   var init_blockquote2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/blockquote.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/blockquote.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/pattern-in-scope.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/pattern-in-scope.js
   function patternInScope(stack, pattern) {
     return listInScope(stack, pattern.inConstruct, true) && !listInScope(stack, pattern.notInConstruct, false);
   }
@@ -26614,11 +26629,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return false;
   }
   var init_pattern_in_scope = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/pattern-in-scope.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/pattern-in-scope.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/break.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/break.js
   function hardBreak2(_2, _1, state, info) {
     let index2 = -1;
     while (++index2 < state.unsafe.length) {
@@ -26629,12 +26644,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return "\\\n";
   }
   var init_break2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/break.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/break.js"() {
       init_pattern_in_scope();
     }
   });
 
-  // node_modules/longest-streak/index.js
+  // ../../运营管理系统/node_modules/longest-streak/index.js
   function longestStreak(value, substring) {
     const source = String(value);
     let index2 = source.indexOf(substring);
@@ -26658,11 +26673,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return max;
   }
   var init_longest_streak = __esm({
-    "node_modules/longest-streak/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/longest-streak/index.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/format-code-as-indented.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/format-code-as-indented.js
   function formatCodeAsIndented(node2, state) {
     return Boolean(
       state.options.fences === false && node2.value && // If there’s no info…
@@ -26672,11 +26687,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     );
   }
   var init_format_code_as_indented = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/format-code-as-indented.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/format-code-as-indented.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-fence.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-fence.js
   function checkFence(state) {
     const marker = state.options.fence || "`";
     if (marker !== "`" && marker !== "~") {
@@ -26687,11 +26702,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_fence = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-fence.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-fence.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/code.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/code.js
   function code2(node2, _2, state, info) {
     const marker = checkFence(state);
     const raw = node2.value || "";
@@ -26743,14 +26758,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return (blank ? "" : "    ") + line;
   }
   var init_code2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/code.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/code.js"() {
       init_longest_streak();
       init_format_code_as_indented();
       init_check_fence();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-quote.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-quote.js
   function checkQuote(state) {
     const marker = state.options.quote || '"';
     if (marker !== '"' && marker !== "'") {
@@ -26761,11 +26776,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_quote = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-quote.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-quote.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/definition.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/definition.js
   function definition2(node2, _2, state, info) {
     const quote = checkQuote(state);
     const suffix = quote === '"' ? "Quote" : "Apostrophe";
@@ -26821,12 +26836,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return value;
   }
   var init_definition2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/definition.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/definition.js"() {
       init_check_quote();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-emphasis.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-emphasis.js
   function checkEmphasis(state) {
     const marker = state.options.emphasis || "*";
     if (marker !== "*" && marker !== "_") {
@@ -26837,20 +26852,20 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_emphasis = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-emphasis.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-emphasis.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/encode-character-reference.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/encode-character-reference.js
   function encodeCharacterReference(code4) {
     return "&#x" + code4.toString(16).toUpperCase() + ";";
   }
   var init_encode_character_reference = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/encode-character-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/encode-character-reference.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/encode-info.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/encode-info.js
   function encodeInfo(outside, inside, marker) {
     const outsideKind = classifyCharacter(outside);
     const insideKind = classifyCharacter(inside);
@@ -26892,12 +26907,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     );
   }
   var init_encode_info = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/encode-info.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/encode-info.js"() {
       init_micromark_util_classify_character();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/emphasis.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/emphasis.js
   function emphasis2(node2, _2, state, info) {
     const marker = checkEmphasis(state);
     const exit3 = state.enter("emphasis");
@@ -26936,7 +26951,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.options.emphasis || "*";
   }
   var init_emphasis2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/emphasis.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/emphasis.js"() {
       init_check_emphasis();
       init_encode_character_reference();
       init_encode_info();
@@ -26944,7 +26959,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/format-heading-as-setext.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/format-heading-as-setext.js
   function formatHeadingAsSetext(node2, state) {
     let literalWithBreak = false;
     visit(node2, function(node3) {
@@ -26958,13 +26973,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     );
   }
   var init_format_heading_as_setext = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/format-heading-as-setext.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/format-heading-as-setext.js"() {
       init_unist_util_visit();
       init_mdast_util_to_string();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/heading.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/heading.js
   function heading2(node2, _2, state, info) {
     const rank = Math.max(Math.min(6, node2.depth || 1), 1);
     const tracker = state.createTracker(info);
@@ -27006,13 +27021,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return value;
   }
   var init_heading2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/heading.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/heading.js"() {
       init_encode_character_reference();
       init_format_heading_as_setext();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/html.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/html.js
   function html4(node2) {
     return node2.value || "";
   }
@@ -27020,12 +27035,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return "<";
   }
   var init_html3 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/html.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/html.js"() {
       html4.peek = htmlPeek;
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/image.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/image.js
   function image2(node2, _2, state, info) {
     const quote = checkQuote(state);
     const suffix = quote === '"' ? "Quote" : "Apostrophe";
@@ -27081,13 +27096,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return "!";
   }
   var init_image2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/image.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/image.js"() {
       init_check_quote();
       image2.peek = imagePeek;
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/image-reference.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/image-reference.js
   function imageReference2(node2, _2, state, info) {
     const type = node2.referenceType;
     const exit3 = state.enter("imageReference");
@@ -27125,12 +27140,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return "!";
   }
   var init_image_reference2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/image-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/image-reference.js"() {
       imageReference2.peek = imageReferencePeek;
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/inline-code.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/inline-code.js
   function inlineCode2(node2, _2, state) {
     let value = node2.value || "";
     let sequence = "`";
@@ -27160,12 +27175,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return "`";
   }
   var init_inline_code2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/inline-code.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/inline-code.js"() {
       inlineCode2.peek = inlineCodePeek;
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/format-link-as-autolink.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/format-link-as-autolink.js
   function formatLinkAsAutolink(node2, state) {
     const raw = toString(node2);
     return Boolean(
@@ -27180,12 +27195,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     );
   }
   var init_format_link_as_autolink = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/format-link-as-autolink.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/format-link-as-autolink.js"() {
       init_mdast_util_to_string();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/link.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/link.js
   function link2(node2, _2, state, info) {
     const quote = checkQuote(state);
     const suffix = quote === '"' ? "Quote" : "Apostrophe";
@@ -27264,14 +27279,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return formatLinkAsAutolink(node2, state) ? "<" : "[";
   }
   var init_link2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/link.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/link.js"() {
       init_check_quote();
       init_format_link_as_autolink();
       link2.peek = linkPeek;
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/link-reference.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/link-reference.js
   function linkReference2(node2, _2, state, info) {
     const type = node2.referenceType;
     const exit3 = state.enter("linkReference");
@@ -27309,12 +27324,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return "[";
   }
   var init_link_reference2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/link-reference.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/link-reference.js"() {
       linkReference2.peek = linkReferencePeek;
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-bullet.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-bullet.js
   function checkBullet(state) {
     const marker = state.options.bullet || "*";
     if (marker !== "*" && marker !== "+" && marker !== "-") {
@@ -27325,11 +27340,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_bullet = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-bullet.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-bullet.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-bullet-other.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-bullet-other.js
   function checkBulletOther(state) {
     const bullet = checkBullet(state);
     const bulletOther = state.options.bulletOther;
@@ -27349,12 +27364,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return bulletOther;
   }
   var init_check_bullet_other = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-bullet-other.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-bullet-other.js"() {
       init_check_bullet();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-bullet-ordered.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-bullet-ordered.js
   function checkBulletOrdered(state) {
     const marker = state.options.bulletOrdered || ".";
     if (marker !== "." && marker !== ")") {
@@ -27365,11 +27380,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_bullet_ordered = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-bullet-ordered.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-bullet-ordered.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-rule.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-rule.js
   function checkRule(state) {
     const marker = state.options.rule || "*";
     if (marker !== "*" && marker !== "-" && marker !== "_") {
@@ -27380,11 +27395,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_rule = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-rule.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-rule.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/list.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/list.js
   function list3(node2, parent, state, info) {
     const exit3 = state.enter("list");
     const bulletCurrent = state.bulletCurrent;
@@ -27424,7 +27439,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return value;
   }
   var init_list3 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/list.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/list.js"() {
       init_check_bullet();
       init_check_bullet_other();
       init_check_bullet_ordered();
@@ -27432,7 +27447,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-list-item-indent.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-list-item-indent.js
   function checkListItemIndent(state) {
     const style = state.options.listItemIndent || "one";
     if (style !== "tab" && style !== "one" && style !== "mixed") {
@@ -27443,11 +27458,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return style;
   }
   var init_check_list_item_indent = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-list-item-indent.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-list-item-indent.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/list-item.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/list-item.js
   function listItem2(node2, parent, state, info) {
     const listItemIndent = checkListItemIndent(state);
     let bullet = state.bulletCurrent || checkBullet(state);
@@ -27476,13 +27491,13 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_list_item2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/list-item.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/list-item.js"() {
       init_check_bullet();
       init_check_list_item_indent();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/paragraph.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/paragraph.js
   function paragraph2(node2, _2, state, info) {
     const exit3 = state.enter("paragraph");
     const subexit = state.enter("phrasing");
@@ -27492,14 +27507,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return value;
   }
   var init_paragraph2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/paragraph.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/paragraph.js"() {
     }
   });
 
-  // node_modules/mdast-util-phrasing/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-phrasing/lib/index.js
   var phrasing;
   var init_lib24 = __esm({
-    "node_modules/mdast-util-phrasing/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-phrasing/lib/index.js"() {
       init_unist_util_is();
       phrasing = /** @type {(node?: unknown) => node is Exclude<PhrasingContent, Html>} */
       convert([
@@ -27528,14 +27543,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-phrasing/index.js
+  // ../../运营管理系统/node_modules/mdast-util-phrasing/index.js
   var init_mdast_util_phrasing = __esm({
-    "node_modules/mdast-util-phrasing/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-phrasing/index.js"() {
       init_lib24();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/root.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/root.js
   function root3(node2, _2, state, info) {
     const hasPhrasing = node2.children.some(function(d) {
       return phrasing(d);
@@ -27544,12 +27559,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return container.call(state, node2, info);
   }
   var init_root2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/root.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/root.js"() {
       init_mdast_util_phrasing();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-strong.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-strong.js
   function checkStrong(state) {
     const marker = state.options.strong || "*";
     if (marker !== "*" && marker !== "_") {
@@ -27560,11 +27575,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return marker;
   }
   var init_check_strong = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-strong.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-strong.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/strong.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/strong.js
   function strong2(node2, _2, state, info) {
     const marker = checkStrong(state);
     const exit3 = state.enter("strong");
@@ -27603,7 +27618,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return state.options.strong || "*";
   }
   var init_strong2 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/strong.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/strong.js"() {
       init_check_strong();
       init_encode_character_reference();
       init_encode_info();
@@ -27611,16 +27626,16 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/text.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/text.js
   function text5(node2, _2, state, info) {
     return state.safe(node2.value, info);
   }
   var init_text3 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/text.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/text.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/util/check-rule-repetition.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/util/check-rule-repetition.js
   function checkRuleRepetition(state) {
     const repetition = state.options.ruleRepetition || 3;
     if (repetition < 3) {
@@ -27631,26 +27646,26 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return repetition;
   }
   var init_check_rule_repetition = __esm({
-    "node_modules/mdast-util-to-markdown/lib/util/check-rule-repetition.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/util/check-rule-repetition.js"() {
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/thematic-break.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/thematic-break.js
   function thematicBreak3(_2, _1, state) {
     const value = (checkRule(state) + (state.options.ruleSpaces ? " " : "")).repeat(checkRuleRepetition(state));
     return state.options.ruleSpaces ? value.slice(0, -1) : value;
   }
   var init_thematic_break3 = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/thematic-break.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/thematic-break.js"() {
       init_check_rule_repetition();
       init_check_rule();
     }
   });
 
-  // node_modules/mdast-util-to-markdown/lib/handle/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/lib/handle/index.js
   var handle;
   var init_handle = __esm({
-    "node_modules/mdast-util-to-markdown/lib/handle/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/lib/handle/index.js"() {
       init_blockquote2();
       init_break2();
       init_code2();
@@ -27695,14 +27710,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-to-markdown/index.js
+  // ../../运营管理系统/node_modules/mdast-util-to-markdown/index.js
   var init_mdast_util_to_markdown = __esm({
-    "node_modules/mdast-util-to-markdown/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-to-markdown/index.js"() {
       init_handle();
     }
   });
 
-  // node_modules/mdast-util-gfm-table/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-table/lib/index.js
   function gfmTableFromMarkdown() {
     return {
       enter: {
@@ -27855,21 +27870,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_lib25 = __esm({
-    "node_modules/mdast-util-gfm-table/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-table/lib/index.js"() {
       init_default();
       init_markdown_table();
       init_mdast_util_to_markdown();
     }
   });
 
-  // node_modules/mdast-util-gfm-table/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-table/index.js
   var init_mdast_util_gfm_table = __esm({
-    "node_modules/mdast-util-gfm-table/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-table/index.js"() {
       init_lib25();
     }
   });
 
-  // node_modules/mdast-util-gfm-task-list-item/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-task-list-item/lib/index.js
   function gfmTaskListItemFromMarkdown() {
     return {
       exit: {
@@ -27942,20 +27957,20 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_lib26 = __esm({
-    "node_modules/mdast-util-gfm-task-list-item/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-task-list-item/lib/index.js"() {
       init_default();
       init_mdast_util_to_markdown();
     }
   });
 
-  // node_modules/mdast-util-gfm-task-list-item/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm-task-list-item/index.js
   var init_mdast_util_gfm_task_list_item = __esm({
-    "node_modules/mdast-util-gfm-task-list-item/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm-task-list-item/index.js"() {
       init_lib26();
     }
   });
 
-  // node_modules/mdast-util-gfm/lib/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm/lib/index.js
   function gfmFromMarkdown() {
     return [
       gfmAutolinkLiteralFromMarkdown(),
@@ -27977,7 +27992,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     };
   }
   var init_lib27 = __esm({
-    "node_modules/mdast-util-gfm/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm/lib/index.js"() {
       init_mdast_util_gfm_autolink_literal();
       init_mdast_util_gfm_footnote();
       init_mdast_util_gfm_strikethrough();
@@ -27986,14 +28001,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/mdast-util-gfm/index.js
+  // ../../运营管理系统/node_modules/mdast-util-gfm/index.js
   var init_mdast_util_gfm = __esm({
-    "node_modules/mdast-util-gfm/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/mdast-util-gfm/index.js"() {
       init_lib27();
     }
   });
 
-  // node_modules/micromark-extension-gfm-autolink-literal/lib/syntax.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-autolink-literal/lib/syntax.js
   function gfmAutolinkLiteral() {
     return {
       text: text6
@@ -28285,7 +28300,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var wwwPrefix, domain, path, trail, emailDomainDotTrail, wwwAutolink, protocolAutolink, emailAutolink, text6, code3;
   var init_syntax = __esm({
-    "node_modules/micromark-extension-gfm-autolink-literal/lib/syntax.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-autolink-literal/lib/syntax.js"() {
       init_micromark_util_character();
       wwwPrefix = {
         tokenize: tokenizeWwwPrefix,
@@ -28341,14 +28356,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-extension-gfm-autolink-literal/index.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-autolink-literal/index.js
   var init_micromark_extension_gfm_autolink_literal = __esm({
-    "node_modules/micromark-extension-gfm-autolink-literal/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-autolink-literal/index.js"() {
       init_syntax();
     }
   });
 
-  // node_modules/micromark-extension-gfm-footnote/lib/syntax.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-footnote/lib/syntax.js
   function gfmFootnote() {
     return {
       document: {
@@ -28620,7 +28635,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var indent;
   var init_syntax2 = __esm({
-    "node_modules/micromark-extension-gfm-footnote/lib/syntax.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-footnote/lib/syntax.js"() {
       init_micromark_core_commonmark();
       init_micromark_factory_space();
       init_micromark_util_character();
@@ -28632,14 +28647,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-extension-gfm-footnote/index.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-footnote/index.js
   var init_micromark_extension_gfm_footnote = __esm({
-    "node_modules/micromark-extension-gfm-footnote/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-footnote/index.js"() {
       init_syntax2();
     }
   });
 
-  // node_modules/micromark-extension-gfm-strikethrough/lib/syntax.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-strikethrough/lib/syntax.js
   function gfmStrikethrough(options) {
     const options_ = options || {};
     let single = options_.singleTilde;
@@ -28733,21 +28748,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   }
   var init_syntax3 = __esm({
-    "node_modules/micromark-extension-gfm-strikethrough/lib/syntax.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-strikethrough/lib/syntax.js"() {
       init_micromark_util_chunked();
       init_micromark_util_classify_character();
       init_micromark_util_resolve_all();
     }
   });
 
-  // node_modules/micromark-extension-gfm-strikethrough/index.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-strikethrough/index.js
   var init_micromark_extension_gfm_strikethrough = __esm({
-    "node_modules/micromark-extension-gfm-strikethrough/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-strikethrough/index.js"() {
       init_syntax3();
     }
   });
 
-  // node_modules/micromark-extension-gfm-table/lib/edit-map.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-table/lib/edit-map.js
   function addImplementation(editMap, at2, remove, add) {
     let index2 = 0;
     if (remove === 0 && add.length === 0) {
@@ -28765,7 +28780,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var EditMap;
   var init_edit_map = __esm({
-    "node_modules/micromark-extension-gfm-table/lib/edit-map.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-table/lib/edit-map.js"() {
       EditMap = class {
         /**
          * Create a new edit map.
@@ -28831,7 +28846,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-extension-gfm-table/lib/infer.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-table/lib/infer.js
   function gfmTableAlign(events, index2) {
     let inDelimiterRow = false;
     const align = [];
@@ -28858,11 +28873,11 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return align;
   }
   var init_infer = __esm({
-    "node_modules/micromark-extension-gfm-table/lib/infer.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-table/lib/infer.js"() {
     }
   });
 
-  // node_modules/micromark-extension-gfm-table/lib/syntax.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-table/lib/syntax.js
   function gfmTable() {
     return {
       flow: {
@@ -29248,7 +29263,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return event[1][side];
   }
   var init_syntax4 = __esm({
-    "node_modules/micromark-extension-gfm-table/lib/syntax.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-table/lib/syntax.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       init_edit_map();
@@ -29256,14 +29271,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-extension-gfm-table/index.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-table/index.js
   var init_micromark_extension_gfm_table = __esm({
-    "node_modules/micromark-extension-gfm-table/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-table/index.js"() {
       init_syntax4();
     }
   });
 
-  // node_modules/micromark-extension-gfm-task-list-item/lib/syntax.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-task-list-item/lib/syntax.js
   function gfmTaskListItem() {
     return {
       text: {
@@ -29334,7 +29349,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var tasklistCheck;
   var init_syntax5 = __esm({
-    "node_modules/micromark-extension-gfm-task-list-item/lib/syntax.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-task-list-item/lib/syntax.js"() {
       init_micromark_factory_space();
       init_micromark_util_character();
       tasklistCheck = {
@@ -29344,14 +29359,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/micromark-extension-gfm-task-list-item/index.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm-task-list-item/index.js
   var init_micromark_extension_gfm_task_list_item = __esm({
-    "node_modules/micromark-extension-gfm-task-list-item/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm-task-list-item/index.js"() {
       init_syntax5();
     }
   });
 
-  // node_modules/micromark-extension-gfm/index.js
+  // ../../运营管理系统/node_modules/micromark-extension-gfm/index.js
   function gfm(options) {
     return combineExtensions([
       gfmAutolinkLiteral(),
@@ -29362,7 +29377,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     ]);
   }
   var init_micromark_extension_gfm = __esm({
-    "node_modules/micromark-extension-gfm/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/micromark-extension-gfm/index.js"() {
       init_micromark_util_combine_extensions();
       init_micromark_extension_gfm_autolink_literal();
       init_micromark_extension_gfm_footnote();
@@ -29372,7 +29387,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // node_modules/remark-gfm/lib/index.js
+  // ../../运营管理系统/node_modules/remark-gfm/lib/index.js
   function remarkGfm(options) {
     const self2 = (
       /** @type {Processor<Root>} */
@@ -29389,21 +29404,21 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var emptyOptions4;
   var init_lib28 = __esm({
-    "node_modules/remark-gfm/lib/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/remark-gfm/lib/index.js"() {
       init_mdast_util_gfm();
       init_micromark_extension_gfm();
       emptyOptions4 = {};
     }
   });
 
-  // node_modules/remark-gfm/index.js
+  // ../../运营管理系统/node_modules/remark-gfm/index.js
   var init_remark_gfm = __esm({
-    "node_modules/remark-gfm/index.js"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/remark-gfm/index.js"() {
       init_lib28();
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/stream-markdown.ts
+  // lib/ai/stream-markdown.ts
   function visibleAiMarkdown(source, partial) {
     if (!partial) return source;
     const lines = source.split("\n");
@@ -29422,12 +29437,12 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     return visible;
   }
   var init_stream_markdown = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/stream-markdown.ts"() {
+    "lib/ai/stream-markdown.ts"() {
       "use strict";
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-markdown.tsx
+  // app/ai-markdown.tsx
   var ai_markdown_exports = {};
   __export(ai_markdown_exports, {
     default: () => AiMarkdown
@@ -29445,7 +29460,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_jsx_runtime5;
   var init_ai_markdown = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-markdown.tsx"() {
+    "app/ai-markdown.tsx"() {
       "use strict";
       "use client";
       init_react_markdown();
@@ -29455,7 +29470,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-chat-workbench.tsx
+  // app/ai-chat-workbench.tsx
   function Symbol2({ name: name2 }) {
     const paths = { spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z", plus: "M12 5v14M5 12h14", chat: "M21 11a8 8 0 0 1-8 8H3l2-4A8 8 0 1 1 21 11Z", arrow: "M12 19V5m-6 6 6-6 6 6", stop: "M7 7h10v10H7Z", panel: "M3 4h18v16H3ZM9 4v16", copy: "M9 9h11v12H9ZM15 5V2H2v14h3", refresh: "M20 7A9 9 0 1 0 21 14M20 3v5h-5", search: "m21 21-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0", close: "m6 6 12 12M6 18 18 6", check: "m5 12 4 4L19 6", image: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 11 4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1.2 1.2 0 1 0 0-.01" };
     return /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("svg", { width: "16", height: "16", viewBox: "0 0 24 24", fill: name2 === "stop" ? "currentColor" : "none", stroke: "currentColor", strokeWidth: "1.7", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("path", { d: paths[name2] }) });
@@ -30031,7 +30046,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_react5, import_jsx_runtime6, MarkdownContent;
   var init_ai_chat_workbench = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-chat-workbench.tsx"() {
+    "app/ai-chat-workbench.tsx"() {
       "use strict";
       "use client";
       import_react5 = __toESM(require_react(), 1);
@@ -30045,10 +30060,10 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/model-generation.ts
+  // lib/ai/model-generation.ts
   var MAX_AI_CHAT_SECONDS, MAX_AI_REPLY_CHARACTERS, MAX_AI_STREAM_BYTES, DEFAULT_AI_GENERATION;
   var init_model_generation = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/model-generation.ts"() {
+    "lib/ai/model-generation.ts"() {
       "use strict";
       MAX_AI_CHAT_SECONDS = 1e6;
       MAX_AI_REPLY_CHARACTERS = 524288;
@@ -30067,7 +30082,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/chat-stream.ts
+  // lib/ai/chat-stream.ts
   async function readAiChatStream(response, onEvent, signal) {
     if (!response.ok || !response.headers.get("content-type")?.includes("text/event-stream") || !response.body) {
       throw new AiChatStreamError("\u672A\u80FD\u5EFA\u7ACB\u6D41\u5F0F\u8FDE\u63A5\uFF0C\u8BF7\u6838\u5BF9\u539F\u8BF7\u6C42\u7ED3\u679C\u3002");
@@ -30127,7 +30142,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var AiChatStreamError;
   var init_chat_stream = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/chat-stream.ts"() {
+    "lib/ai/chat-stream.ts"() {
       "use strict";
       init_model_generation();
       AiChatStreamError = class extends Error {
@@ -30139,7 +30154,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-model-generation-fields.tsx
+  // app/ai-model-generation-fields.tsx
   function AiModelGenerationFields({ value, protocol, onChange, temperatureMilli, onTemperatureChange }) {
     function set(key, next) {
       onChange({ ...value, [key]: next });
@@ -30230,14 +30245,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var import_jsx_runtime7;
   var init_ai_model_generation_fields = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-model-generation-fields.tsx"() {
+    "app/ai-model-generation-fields.tsx"() {
       "use strict";
       "use client";
       import_jsx_runtime7 = __toESM(require_jsx_runtime(), 1);
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/channel-callbacks.ts
+  // lib/ai/channel-callbacks.ts
   function toHex(bytes) {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
@@ -30247,14 +30262,14 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--color-bg-app
   }
   var encoder, decoder;
   var init_channel_callbacks = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/channel-callbacks.ts"() {
+    "lib/ai/channel-callbacks.ts"() {
       "use strict";
       encoder = new TextEncoder();
       decoder = new TextDecoder();
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/model-probe-request.ts
+  // lib/ai/model-probe-request.ts
   async function probeAttempt(actor, intent) {
     const storage = window.sessionStorage;
     const identity = await sha256Hex(`${actor.toLowerCase()}
@@ -30266,13 +30281,13 @@ ${intent}`);
     return { clientRequestId, finish: () => storage.removeItem(key) };
   }
   var init_model_probe_request = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/model-probe-request.ts"() {
+    "lib/ai/model-probe-request.ts"() {
       "use strict";
       init_channel_callbacks();
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-assistant-view.tsx
+  // app/ai-assistant-view.tsx
   var ai_assistant_view_exports = {};
   __export(ai_assistant_view_exports, {
     attachPendingAiChatResponse: () => attachPendingAiChatResponse,
@@ -31799,7 +31814,7 @@ ${contextRequestId || contextKey}`;
   }
   var import_react6, import_jsx_runtime8, capabilityProbeLabel, formatDateTime, promotionEvidenceColumns, ai_assistant_view_default;
   var init_ai_assistant_view = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-assistant-view.tsx"() {
+    "app/ai-assistant-view.tsx"() {
       "use strict";
       "use client";
       import_react6 = __toESM(require_react(), 1);
@@ -31852,7 +31867,7 @@ ${contextRequestId || contextKey}`;
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/lib/ai/pi-live-text.ts
+  // lib/ai/pi-live-text.ts
   function piLiveText(events, operationId) {
     if (!operationId) return "";
     let preview = "", runner = "", messageId;
@@ -31878,12 +31893,12 @@ ${contextRequestId || contextKey}`;
     return messageId ? preview : runner;
   }
   var init_pi_live_text = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/lib/ai/pi-live-text.ts"() {
+    "lib/ai/pi-live-text.ts"() {
       "use strict";
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-business-actions.tsx
+  // app/ai-pi-business-actions.tsx
   function safeLink(value) {
     return value.startsWith("/") && !value.startsWith("//") && !/[\\\r\n]/.test(value);
   }
@@ -32054,7 +32069,7 @@ ${contextRequestId || contextKey}`;
   }
   var import_react7, import_jsx_runtime9, piBusinessChoices, states, titles, fields;
   var init_ai_pi_business_actions = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-business-actions.tsx"() {
+    "app/ai-pi-business-actions.tsx"() {
       "use strict";
       "use client";
       import_react7 = __toESM(require_react(), 1);
@@ -32071,7 +32086,7 @@ ${contextRequestId || contextKey}`;
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-native-controls.tsx
+  // app/ai-pi-native-controls.tsx
   function AiPiNativeControls({ native, sessionId, disabled, submit, target, onTarget, onOpenSession, models = [], parentSkills = [], businessIntents = [], files }) {
     const [plan, setPlan] = (0, import_react8.useState)(emptyPlan);
     const [baseRevision, setBaseRevision] = (0, import_react8.useState)(null);
@@ -32419,7 +32434,7 @@ ${contextRequestId || contextKey}`;
   }
   var import_react8, import_jsx_runtime10, emptyPlan, names, piNativeLabel;
   var init_ai_pi_native_controls = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-native-controls.tsx"() {
+    "app/ai-pi-native-controls.tsx"() {
       "use strict";
       "use client";
       import_react8 = __toESM(require_react(), 1);
@@ -32430,7 +32445,7 @@ ${contextRequestId || contextKey}`;
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-questionnaire.tsx
+  // app/ai-pi-questionnaire.tsx
   function AiPiQuestionnaire({ request: request2, disabled, submit }) {
     const [answers, setAnswers] = (0, import_react9.useState)({});
     const [freeform, setFreeform] = (0, import_react9.useState)({});
@@ -32492,7 +32507,7 @@ ${contextRequestId || contextKey}`;
   }
   var import_react9, import_jsx_runtime11;
   var init_ai_pi_questionnaire = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-questionnaire.tsx"() {
+    "app/ai-pi-questionnaire.tsx"() {
       "use strict";
       "use client";
       import_react9 = __toESM(require_react(), 1);
@@ -32500,7 +32515,7 @@ ${contextRequestId || contextKey}`;
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-recovery.tsx
+  // app/ai-pi-recovery.tsx
   function AiPiRecovery({ sessionId, value }) {
     const [page, setPage] = (0, import_react10.useState)(null);
     const [source, setSource] = (0, import_react10.useState)(null);
@@ -32618,7 +32633,7 @@ ${contextRequestId || contextKey}`;
   }
   var import_react10, import_jsx_runtime12;
   var init_ai_pi_recovery = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-recovery.tsx"() {
+    "app/ai-pi-recovery.tsx"() {
       "use strict";
       "use client";
       import_react10 = __toESM(require_react(), 1);
@@ -32626,7 +32641,7 @@ ${contextRequestId || contextKey}`;
     }
   });
 
-  // node_modules/@xterm/xterm/lib/xterm.mjs
+  // ../../运营管理系统/node_modules/@xterm/xterm/lib/xterm.mjs
   var xterm_exports = {};
   __export(xterm_exports, {
     Terminal: () => Dl
@@ -33360,7 +33375,7 @@ WARNING: This link could potentially be dangerous`)) {
   }
   var zs, Rl, Ll, M, S, Gs, mi, $s, _i, er, tr, ir, we, De, rt, q, js, Hn, Fn, F, rr, ge, Zs, xt, nr, H, sr, Js, Be, wt, nt, ae, Dt, ce, Qs, or, Re, lr, Wn, Bl, Un, bi, ar, Rt, cr, ro, so, At, lo, ao, oo, ur, zn, Wl, dt, hr, dr, Ee, D, ye, fe, kt, G, Ct, zl, mr, Gl, fo, $l, $, Mt, $n, po, br, Vn, gi, qn, Yn, Vl, Pt, ql, Yl, _r, v, jn, gr, Si, Eu, Tu, Ot, Ei, Bt, Ti, Sr, Iu, yu, vr, Nt, yr, xr, Ii, Zl, vo, go, Jl, Ql, ea, ta, Tr, Ir, bo, ia, $e, Ve, xe, So, ra, Xn, wr, Te, Zn, Dr, na, xu, Fe, st, sa, oa, Eo, la, wu, Du, Ru, Lu, ot, aa, yi, Jn, To, Io, yo, Qn, Rr, es, ua, ha, da, fa, ft, wo, Lr, qe, xi, Do, ma, ts, Ye, kr, ba, Ar, va, _e, Cr, Bh, be, Nh, Fh, Hh, Oo, Wh, Uh, No, Kh, zh, ss, os, wa, mt, Mr, Di, pt, Gh, Y, Da, ls, Wt, He, Q, Pr, lt, Uo, Or, cs, Ri, Br, Nr, Fr, Ca, Ut, Kt, Wr, Ur, Ma, Ko, zo, us, zr, hs, ds, Kr, zt, Gt, Gr, We, at, Li, bt, b, Ai, fs, $t, ue, he, de, J, ps, j, U, z, ve, $r, Vr, ct, Vt, Yr, ms, _s, Le, jr, jo, ki, Xr, Na, Yt, jt, Zr, bs, vs, Jr, gs, Qr, Xt, en, tn, Mi, Pi, Oi, Ss, Fa, Zo, Zt, Wa, Ua, Es, Bi, Ts, rn, Is, ys, Jt, nn, Qt, xs, on, Ds, Ya, ja, Xa, Za, Ja, ei, Hi, Wi, re2, St, Ki, tl, il, Ui, Qa, ti, Rs, ln, ec, tc, ii, ic, zi, B, X, an, Ls, Ze, un, cn, ne, Je, cl, $i, hn, ks, Cs, ni, si, nc, dn, ul, hl, li, dl, Ps, fl, ai, Os, ac, se, fn, Ae, pn, Vi, uc, ci, qi, mn, pe, Yi, _n, ji, Xi, Fs, ke, hc, bn, dc, fc, mc, ut, _l, vl, gl, vn, Zi, _c, El, bc, gn, ui, Tl, Sn, gc, ee, En, Us, yl, Tn, Ks, Sc, In, xl, wl, Tt, hi, yn, xn, wn, Ji, Dn, Rn, Ln, Ic, Ue, Dl;
   var init_xterm = __esm({
-    "node_modules/@xterm/xterm/lib/xterm.mjs"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/@xterm/xterm/lib/xterm.mjs"() {
       zs = Object.defineProperty;
       Rl = Object.getOwnPropertyDescriptor;
       Ll = (s15, t) => {
@@ -41720,14 +41735,14 @@ ${h2.join(`
     }
   });
 
-  // node_modules/@xterm/addon-fit/lib/addon-fit.mjs
+  // ../../运营管理系统/node_modules/@xterm/addon-fit/lib/addon-fit.mjs
   var addon_fit_exports = {};
   __export(addon_fit_exports, {
     FitAddon: () => o
   });
   var h, _, o;
   var init_addon_fit = __esm({
-    "node_modules/@xterm/addon-fit/lib/addon-fit.mjs"() {
+    "../../\u8FD0\u8425\u7BA1\u7406\u7CFB\u7EDF/node_modules/@xterm/addon-fit/lib/addon-fit.mjs"() {
       h = 2;
       _ = 1;
       o = class {
@@ -41753,7 +41768,7 @@ ${h2.join(`
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-workspace.tsx
+  // app/ai-pi-workspace.tsx
   function reconcileWorkspaceIntents(intents, controls) {
     return intents.filter((intent) => !controls.some((control) => control.clientRequestId === intent.clientRequestId));
   }
@@ -41797,7 +41812,7 @@ ${h2.join(`
   }
   var import_react11, import_jsx_runtime13, settled, label, AiPiWorkspace, ai_pi_workspace_default;
   var init_ai_pi_workspace = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-workspace.tsx"() {
+    "app/ai-pi-workspace.tsx"() {
       "use strict";
       "use client";
       import_react11 = __toESM(require_react(), 1);
@@ -41807,7 +41822,7 @@ ${h2.join(`
       import_jsx_runtime13 = __toESM(require_jsx_runtime(), 1);
       settled = /* @__PURE__ */ new Set(["completed", "handled", "processed", "succeeded", "failed", "canceled", "cancelled", "rejected"]);
       label = (status) => ({ ready: "\u53EF\u7528", paused: "\u5DF2\u6682\u505C", uninitialized: "\u5C1A\u672A\u542F\u52A8", accepted: "\u5DF2\u63A5\u6536", queued: "\u5DF2\u6392\u961F", processed: "\u5DF2\u5904\u7406", handled: "\u5DF2\u5904\u7406", completed: "\u5DF2\u5B8C\u6210", running: "\u6267\u884C\u4E2D", unknown: "\u7ED3\u679C\u5F85\u6838\u5B9E", frozen: "\u5DF2\u51BB\u7ED3", failed: "\u5931\u8D25", canceled: "\u5DF2\u53D6\u6D88", cancelled: "\u5DF2\u53D6\u6D88", exited: "\u5DF2\u9000\u51FA", closed: "\u5DF2\u5173\u95ED" })[status] ?? status;
-      AiPiWorkspace = (0, import_react11.forwardRef)(function AiPiWorkspace2({ sessionId, epoch, generation, ownerKey, writable, active, panel, onPanel, onEditorText, onModelChange, onDraftSettled, onOpenSession, models, files = [], parentSkills = [], businessIntents = [], onStatus }, ref) {
+      AiPiWorkspace = (0, import_react11.forwardRef)(function AiPiWorkspace2({ sessionId, epoch, generation, ownerKey, writable, active, panel, onPanel, onEditorText, onModelChange, onDraftSettled, onOpenSession, models, files = [], parentSkills = [], businessIntents = [], onStatus, hideTopBar = false }, ref) {
         const key = `${ownerKey}:workspace:${sessionId}:${epoch}:${generation}`;
         const [snapshot, setSnapshot] = (0, import_react11.useState)(null);
         const snapshotRef = (0, import_react11.useRef)(null);
@@ -41995,7 +42010,7 @@ ${h2.join(`
         (0, import_react11.useEffect)(() => {
           submitRef.current = submit;
         }, [submit]);
-        (0, import_react11.useImperativeHandle)(ref, () => ({ submit, targetAgentId, get targetAgent() {
+        (0, import_react11.useImperativeHandle)(ref, () => ({ submit, reconnect: () => setRevision((value) => value + 1), targetAgentId, get targetAgent() {
           const current = snapshotRef.current?.native ?? snapshotRef.current?.workspace.native;
           return current?.agents.find((agent) => agent.id === targetAgentId);
         } }), [submit, targetAgentId]);
@@ -42159,11 +42174,14 @@ ${h2.join(`
         const statusEffective = String(thinkingState.effective ?? native?.thinking?.effective ?? snapshot?.workspace.effective?.thinkingLevel ?? "");
         const statusSupported = thinkingSupported.join(",");
         const statusMode = native?.mode, statusTransition = native?.transitionStatus, statusModeRevision = native?.modeRevision, statusTreeVersion = native?.treeVersion;
+        const workspaceStatusText = label(snapshot?.workspace.status ?? "\u8FDE\u63A5\u4E2D");
+        const targetAgentLabel = targetAgentId ? native?.agents.find((agent) => agent.id === targetAgentId)?.title || targetAgentId : "";
+        const hasRunningBash = Array.isArray(state.bashRuns) && state.bashRuns.some((run) => ["accepted", "running"].includes(String(object(run).status)));
         const onStatusRef = (0, import_react11.useRef)(onStatus);
         onStatusRef.current = onStatus;
         (0, import_react11.useEffect)(() => {
-          onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [] });
-        }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported]);
+          onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash });
+        }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash]);
         const forkMessages = (Array.isArray(history.forkMessages) ? history.forkMessages : Array.isArray(state.forkMessages) ? state.forkMessages : []).map(object);
         const effects = Array.isArray(state.uiEffects) ? state.uiEffects.map(object) : [];
         const liveStatuses = /* @__PURE__ */ new Map();
@@ -42183,18 +42201,18 @@ ${h2.join(`
         const extensionTitle = effects.filter((item) => item.method === "setTitle").at(-1)?.title;
         const branches = Array.isArray(history.sessions) ? history.sessions : Array.isArray(state.sessions) ? state.sessions : [];
         return /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)(import_jsx_runtime13.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("div", { className: "ai-pi-workspace-bar", children: [
+          !hideTopBar && /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("div", { className: "ai-pi-workspace-bar", children: [
             /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("nav", { "aria-label": "\u5DE5\u4F5C\u533A\u9762\u677F", className: "subnav", children: [["chat", "\u5BF9\u8BDD"], ["files", "\u6587\u4EF6"], ["terminal", "\u7EC8\u7AEF"]].map(([id, name2]) => /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("button", { type: "button", "aria-current": panel === id ? "page" : void 0, className: panel === id ? "active" : "", onClick: () => onPanel(id), children: name2 }, id)) }),
             /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("span", { role: "status", children: [
               "\u73AF\u5883\uFF1A",
-              label(snapshot?.workspace.status ?? "\u8FDE\u63A5\u4E2D"),
+              workspaceStatusText,
               native ? ` \xB7 ${native.mode === "plan" ? "\u8BA1\u5212" : "\u6267\u884C"}${native.transitionStatus === "stable" ? "" : "\uFF08\u5207\u6362\u4E2D\uFF09"}` : ""
             ] }),
-            targetAgentId && /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("span", { children: [
+            targetAgentLabel && /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("span", { children: [
               "\u6D88\u606F\u76EE\u6807\uFF1A",
-              native?.agents.find((agent) => agent.id === targetAgentId)?.title || targetAgentId
+              targetAgentLabel
             ] }),
-            Array.isArray(state.bashRuns) && state.bashRuns.some((run) => ["accepted", "running"].includes(String(object(run).status))) && /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("button", { type: "button", className: "ai-workbench-text", disabled, onClick: () => {
+            hasRunningBash && /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("button", { type: "button", className: "ai-workbench-text", disabled, onClick: () => {
               void submit("abort_bash");
             }, children: "\u505C\u6B62 bash" }),
             /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("button", { type: "button", className: "ai-workbench-text", onClick: () => setRevision((value) => value + 1), children: "\u91CD\u65B0\u8FDE\u63A5" })
@@ -42615,7 +42633,7 @@ ${selection}`);
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-skill-distillation.tsx
+  // app/ai-pi-skill-distillation.tsx
   function candidateContent(value) {
     const object2 = (item) => !!item && typeof item === "object" && !Array.isArray(item);
     const string3 = (item, maximum) => typeof item === "string" && Array.from(item).length <= maximum;
@@ -43008,7 +43026,7 @@ ${selection}`);
   }
   var import_react12, import_jsx_runtime14, statusLabels, RequestError, post2;
   var init_ai_pi_skill_distillation = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-skill-distillation.tsx"() {
+    "app/ai-pi-skill-distillation.tsx"() {
       "use strict";
       "use client";
       import_react12 = __toESM(require_react(), 1);
@@ -43020,7 +43038,7 @@ ${selection}`);
     }
   });
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-agent-view.tsx
+  // app/ai-pi-agent-view.tsx
   var ai_pi_agent_view_exports = {};
   __export(ai_pi_agent_view_exports, {
     default: () => AiPiAgentView,
@@ -43569,6 +43587,18 @@ ${selection}`);
         }, children: "\u6267\u884C\u6A21\u5F0F\u4E0E\u8BA1\u5212 \u203A" })
       ] })
     ] }) });
+    const headerSlot = detail && !frozen ? /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "ai-pi-header-inline", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("nav", { "aria-label": "\u5DE5\u4F5C\u533A\u9762\u677F", className: "ai-pi-header-tabs", children: [["chat", "\u5BF9\u8BDD"], ["files", "\u6587\u4EF6"], ["terminal", "\u7EC8\u7AEF"]].map(([id, name2]) => /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "button", "aria-current": panel === id ? "page" : void 0, className: panel === id ? "active" : "", onClick: () => setPanel(id), children: name2 }, id)) }),
+      status?.targetAgentLabel && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("span", { className: "ai-pi-header-target", children: [
+        "\u76EE\u6807\uFF1A",
+        status.targetAgentLabel
+      ] }),
+      status?.hasRunningBash && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "button", className: "ai-workbench-text", disabled: !writable || busy, onClick: () => {
+        void workspaceRef.current?.submit("abort_bash");
+      }, children: "\u505C\u6B62 bash" }),
+      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "button", className: "ai-pi-header-reconnect", title: `\u73AF\u5883\uFF1A${status?.workspaceStatus || "\u8FDE\u63A5\u4E2D"}\uFF0C\u70B9\u51FB\u91CD\u65B0\u8FDE\u63A5`, onClick: () => workspaceRef.current?.reconnect(), children: "\u91CD\u65B0\u8FDE\u63A5" })
+    ] }) : void 0;
+    const headerKey = detail && !frozen ? `${panel}:${status?.workspaceStatus ?? ""}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
     const shared = useConversationSurface("agent", {
       title: detail?.session.title || "\u65B0\u5BF9\u8BDD",
       selectedId: sessionId,
@@ -43577,6 +43607,8 @@ ${selection}`);
       busy,
       loading,
       hasMore: hasMoreSessions && listLimit < 100,
+      headerKey,
+      headerSlot,
       onNew: () => {
         void createSession();
       },
@@ -43639,8 +43671,8 @@ ${selection}`);
                   currentScope ? Object.entries(currentScope).map(([key, values]) => `${{ warehouses: "\u4ED3\u5E93", channels: "\u6E20\u9053", platforms: "\u5E73\u53F0" }[key]}\uFF1A${values.join("\u3001") || "\u672A\u9009\u62E9"}`).join("\uFF1B") : "\u5F53\u524D\u8D26\u53F7\u6388\u6743\u8303\u56F4"
                 ] })
               ] }),
-              detail && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "ai-pi-shop-current", children: detail.session.shopSelection ? `\u4EC5\u8BE5\u5E97\uFF1A${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "\u5F53\u524D\u73AF\u5883\u672A\u9650\u5B9A\u5E97\u94FA\uFF0C\u67E5\u8BE2\u4ECD\u53D7\u8D26\u53F7\u6570\u636E\u6743\u9650\u7EA6\u675F" }),
-              !!detail?.operations[0]?.skills?.length && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("p", { className: "ai-workbench-subtitle", role: "status", children: [
+              detail && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: `ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`, children: detail.session.shopSelection ? `\u4EC5\u8BE5\u5E97\uFF1A${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "\u5F53\u524D\u73AF\u5883\u672A\u9650\u5B9A\u5E97\u94FA\uFF0C\u67E5\u8BE2\u4ECD\u53D7\u8D26\u53F7\u6570\u636E\u6743\u9650\u7EA6\u675F" }),
+              !!detail?.operations[0]?.skills?.length && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("p", { className: "ai-workbench-subtitle ai-pi-loaded-skills", role: "status", children: [
                 "\u672C\u8F6E\u6280\u80FD",
                 detail.operations[0].skillsLoaded ? "\u5DF2\u52A0\u8F7D" : "\u7B49\u5F85\u52A0\u8F7D",
                 "\uFF1A",
@@ -43653,17 +43685,11 @@ ${selection}`);
                 detail?.session.status === "unknown" || detail?.operations.some((operation) => operation.status === "unknown") ? "\u8BF7\u5148\u6838\u5B9E\u539F\u64CD\u4F5C\uFF0C\u4E0D\u8981\u91CD\u53D1\u539F\u4EFB\u52A1\u3002" : "\u8BF7\u521B\u5EFA\u65B0\u73AF\u5883\uFF0C\u5E76\u91CD\u65B0\u9009\u62E9\u5F53\u524D\u6388\u6743\u8303\u56F4\u3002"
               ] }),
               currentPending && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "ai-workbench-feedback", role: "status", children: "\u539F\u8BF7\u6C42\u6B63\u5728\u6838\u5B9E\u4E2D\u3002\u8BF7\u4F7F\u7528\u5237\u65B0\u8BB0\u5F55\u67E5\u770B\uFF1B\u540C\u4E00\u73AF\u5883\u6682\u4E0D\u63A5\u6536\u65B0\u6D88\u606F\u3002" }),
-              latest?.status === "succeeded" && !frozen && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "ai-pi-completed", role: "status", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("strong", { children: "\u4E3B\u4EE3\u7406\u672C\u8F6E\u5DF2\u5B8C\u6210" }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: "\u534F\u4F5C\u6811\u72B6\u6001\u89C1\u4EE3\u7406\u9762\u677F" }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "button", className: "ai-workbench-text", disabled: finalAnswerSeq === void 0, onClick: () => lastAnswer.current?.scrollIntoView({ block: "start" }), children: finalAnswerSeq === void 0 ? eventsCaughtUp ? "\u672C\u8F6E\u672A\u8FD4\u56DE\u6B63\u6587" : "\u6B63\u5728\u6062\u590D\u7ED3\u679C\u2026" : "\u67E5\u770B\u5206\u6790\u7ED3\u679C" }),
-                completedFiles.map((file) => /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("a", { href: `/api/ai/pi/files/${encodeURIComponent(file.id)}/content`, download: true, children: file.fileName }, file.id))
-              ] }),
               detail && !frozen && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(AiPiSkillDistillation, { operations: detail.operations, ownerKey: storageKey, writable: canWrite && storageReady && !frozen, models }, `${storageKey}:${sessionId}`),
               detail && !frozen && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(ai_pi_workspace_default, { ref: workspaceRef, sessionId, epoch: detail.session.epoch, generation: detail.session.generation, ownerKey: storageKey, writable: canWrite && storageReady && !frozen, active, panel, onPanel: setPanel, onEditorText: (value) => {
                 setDraft(value);
                 setPanel("chat");
-              }, onModelChange: setModelId, onDraftSettled: clearSubmittedDraft, onStatus: setPiStatus, onOpenSession: selectSession, models, files: detail.files, parentSkills: latest?.skills, businessIntents: latest?.businessIntents }),
+              }, onModelChange: setModelId, onDraftSettled: clearSubmittedDraft, onStatus: setPiStatus, onOpenSession: selectSession, models, files: detail.files, parentSkills: latest?.skills, businessIntents: latest?.businessIntents, hideTopBar: shared }),
               detail && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(AiPiBusinessActions, { sessionId, epoch: detail.session.epoch, generation: detail.session.generation, ownerKey: storageKey, writable: canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status) }),
               /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
                 "div",
@@ -43731,6 +43757,11 @@ ${selection}`);
                         /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(AiMarkdown2, { content: liveText, partial: true }),
                         /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "ai-workbench-cursor" })
                       ] })
+                    ] }),
+                    latest?.status === "succeeded" && !frozen && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "ai-pi-completed", role: "status", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("strong", { children: "\u4E3B\u4EE3\u7406\u672C\u8F6E\u5DF2\u5B8C\u6210" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { type: "button", className: "ai-workbench-text", disabled: finalAnswerSeq === void 0, onClick: () => lastAnswer.current?.scrollIntoView({ block: "start" }), children: finalAnswerSeq === void 0 ? eventsCaughtUp ? "\u672C\u8F6E\u672A\u8FD4\u56DE\u6B63\u6587" : "\u6B63\u5728\u6062\u590D\u7ED3\u679C\u2026" : "\u67E5\u770B\u5206\u6790\u7ED3\u679C" }),
+                      completedFiles.map((file) => /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("a", { href: `/api/ai/pi/files/${encodeURIComponent(file.id)}/content`, download: true, children: file.fileName }, file.id))
                     ] }),
                     !!process2.length && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("details", { className: "ai-workbench-execution", children: [
                       /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("summary", { children: [
@@ -43960,7 +43991,7 @@ ${selection}`);
   }
   var import_react13, import_jsx_runtime15, skillRef, sameSkill, selectableSkill, labels, stateLabel, piFailureLabel, piOperationBlocksSend, piTargetMessageCommand, PiRequestError;
   var init_ai_pi_agent_view = __esm({
-    "../codex-worktrees/ai-chat-ui-20261203/app/ai-pi-agent-view.tsx"() {
+    "app/ai-pi-agent-view.tsx"() {
       "use strict";
       "use client";
       init_pi_live_text();
@@ -44002,7 +44033,7 @@ ${selection}`);
   var import_react15 = __toESM(require_react());
   var import_client = __toESM(require_client());
 
-  // ../codex-worktrees/ai-chat-ui-20261203/app/ai-conversation-workspace.tsx
+  // app/ai-conversation-workspace.tsx
   var import_react14 = __toESM(require_react(), 1);
   init_ai_conversation_shell();
   var import_jsx_runtime16 = __toESM(require_jsx_runtime(), 1);

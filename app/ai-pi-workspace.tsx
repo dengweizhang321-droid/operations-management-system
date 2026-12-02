@@ -8,8 +8,8 @@ import AiPiRecovery, { type PiRecovery } from "./ai-pi-recovery";
 
 export type WorkspacePanel = "chat" | "files" | "terminal";
 /** Read-only mirror of mode/thinking state so the composer can show it; submits still go through `submit`. */
-export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[] };
-export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string) => Promise<boolean>; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
+export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean };
+export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string) => Promise<boolean>; reconnect: () => void; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
 type Control = { id: string; clientRequestId: string; controlSeq: number; command: string; status: string; result?: Record<string, unknown>; errorCode?: string };
 type Entry = { path: string; name?: string; type?: string; kind?: string; sizeBytes?: number; sha256?: string };
 type Pty = { id?: string; terminalId?: string; status: string; exitCode?: number | null; nextInputSeq?: number; inputSeq?: number; output?: { seq: number; data: string }[]; lastOutputSeq?: number; hasGap?: boolean; acks?: { inputId: string; inputSeq: number; status: string }[] };
@@ -38,7 +38,7 @@ function renderHistoryTree(value: unknown, leafId: string, forkMessages: Record<
 function utf8Base64(value: string) { const bytes = new TextEncoder().encode(value); let raw = ""; for (let offset = 0; offset < bytes.length; offset += 8192) raw += String.fromCharCode(...bytes.subarray(offset, offset + 8192)); return btoa(raw); }
 function decodeBase64(value: string) { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(value), char => char.charCodeAt(0))); }
 
-const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: number; generation: number; ownerKey: string; writable: boolean; active: boolean; panel: WorkspacePanel; onPanel: (panel: WorkspacePanel) => void; onEditorText: (text: string) => void; onModelChange: (modelId: string) => void; onDraftSettled: (draft: string) => void; onOpenSession?: (id: string) => void; models: { id: string; name: string; supportedThinkingLevels?: string[] }[]; files?: { id: string; fileName: string }[]; parentSkills?: { id: string }[]; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[]; onStatus?: (status: PiComposerStatus) => void }>(function AiPiWorkspace({ sessionId, epoch, generation, ownerKey, writable, active, panel, onPanel, onEditorText, onModelChange, onDraftSettled, onOpenSession, models, files = [], parentSkills = [], businessIntents = [], onStatus }, ref) {
+const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: number; generation: number; ownerKey: string; writable: boolean; active: boolean; panel: WorkspacePanel; onPanel: (panel: WorkspacePanel) => void; onEditorText: (text: string) => void; onModelChange: (modelId: string) => void; onDraftSettled: (draft: string) => void; onOpenSession?: (id: string) => void; models: { id: string; name: string; supportedThinkingLevels?: string[] }[]; files?: { id: string; fileName: string }[]; parentSkills?: { id: string }[]; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[]; onStatus?: (status: PiComposerStatus) => void; hideTopBar?: boolean }>(function AiPiWorkspace({ sessionId, epoch, generation, ownerKey, writable, active, panel, onPanel, onEditorText, onModelChange, onDraftSettled, onOpenSession, models, files = [], parentSkills = [], businessIntents = [], onStatus, hideTopBar = false }, ref) {
   const key = `${ownerKey}:workspace:${sessionId}:${epoch}:${generation}`;
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
@@ -147,7 +147,7 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
     } finally { busyRef.current = false; if (alive.current === identity) { setBusy(false); setRevision(value => value + 1); } }
   }, [writable, ready, key, persist, sessionId, onPanel, onModelChange]);
   const submitRef = useRef(submit); useEffect(() => { submitRef.current = submit; }, [submit]);
-  useImperativeHandle(ref, () => ({ submit, targetAgentId, get targetAgent() {
+  useImperativeHandle(ref, () => ({ submit, reconnect: () => setRevision(value => value + 1), targetAgentId, get targetAgent() {
     const current = snapshotRef.current?.native ?? snapshotRef.current?.workspace.native;
     return current?.agents.find(agent => agent.id === targetAgentId);
   } }), [submit, targetAgentId]);
@@ -245,11 +245,14 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
   const statusEffective = String(thinkingState.effective ?? native?.thinking?.effective ?? snapshot?.workspace.effective?.thinkingLevel ?? "");
   const statusSupported = thinkingSupported.join(",");
   const statusMode = native?.mode, statusTransition = native?.transitionStatus, statusModeRevision = native?.modeRevision, statusTreeVersion = native?.treeVersion;
+  const workspaceStatusText = label(snapshot?.workspace.status ?? "连接中");
+  const targetAgentLabel = targetAgentId ? (native?.agents.find(agent => agent.id === targetAgentId)?.title || targetAgentId) : "";
+  const hasRunningBash = Array.isArray(state.bashRuns) && state.bashRuns.some(run => ["accepted", "running"].includes(String(object(run).status)));
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   useEffect(() => {
-    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [] });
-  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported]);
+    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash });
+  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash]);
   const forkMessages = (Array.isArray(history.forkMessages) ? history.forkMessages : Array.isArray(state.forkMessages) ? state.forkMessages : []).map(object);
   const effects = Array.isArray(state.uiEffects) ? state.uiEffects.map(object) : [];
   const liveStatuses = new Map<string, string>();
@@ -262,7 +265,7 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
 
   const branches = (Array.isArray(history.sessions) ? history.sessions : Array.isArray(state.sessions) ? state.sessions : []) as { id?: string; sessionId?: string; title?: string; current?: boolean }[];
   return <>
-    <div className="ai-pi-workspace-bar"><nav aria-label="工作区面板" className="subnav">{([["chat", "对话"], ["files", "文件"], ["terminal", "终端"]] as const).map(([id, name]) => <button type="button" key={id} aria-current={panel === id ? "page" : undefined} className={panel === id ? "active" : ""} onClick={() => onPanel(id)}>{name}</button>)}</nav><span role="status">环境：{label(snapshot?.workspace.status ?? "连接中")}{native ? ` · ${native.mode === "plan" ? "计划" : "执行"}${native.transitionStatus === "stable" ? "" : "（切换中）"}` : ""}</span>{targetAgentId && <span>消息目标：{native?.agents.find(agent => agent.id === targetAgentId)?.title || targetAgentId}</span>}{Array.isArray(state.bashRuns) && state.bashRuns.some(run => ["accepted", "running"].includes(String(object(run).status))) && <button type="button" className="ai-workbench-text" disabled={disabled} onClick={() => { void submit("abort_bash"); }}>停止 bash</button>}<button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>重新连接</button></div>
+    {!hideTopBar && <div className="ai-pi-workspace-bar"><nav aria-label="工作区面板" className="subnav">{([["chat", "对话"], ["files", "文件"], ["terminal", "终端"]] as const).map(([id, name]) => <button type="button" key={id} aria-current={panel === id ? "page" : undefined} className={panel === id ? "active" : ""} onClick={() => onPanel(id)}>{name}</button>)}</nav><span role="status">环境：{workspaceStatusText}{native ? ` · ${native.mode === "plan" ? "计划" : "执行"}${native.transitionStatus === "stable" ? "" : "（切换中）"}` : ""}</span>{targetAgentLabel && <span>消息目标：{targetAgentLabel}</span>}{hasRunningBash && <button type="button" className="ai-workbench-text" disabled={disabled} onClick={() => { void submit("abort_bash"); }}>停止 bash</button>}<button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>重新连接</button></div>}
     {capabilities.needsImageUpgrade === true && <div className="ai-workbench-feedback" role="status">当前是保留的一期镜像，原会话与文件仍保留。网页终端、文件面板和用户依赖需要先采用已登记的镜像升级计划；也可明确新建环境使用新镜像。升级不会自动复活旧后台进程。</div>}
     {error && <div className="ai-workbench-feedback is-error" role="alert">{error}</div>}
     {notice && <div className="ai-workbench-feedback" role="status">{notice}</div>}

@@ -10,6 +10,7 @@ export type ConversationSurface = {
   title: string; selectedId: string;
   entries: { id: string; title: string; updatedAt?: string; status?: string }[];
   canNew: boolean; canDelete?: boolean; busy?: boolean; loading?: boolean; hasMore?: boolean;
+  headerKey?: string; headerSlot?: ReactNode;
   onNew: () => void; onOpen: (id: string) => void; onDelete?: (id: string) => void;
   onMore?: () => void; onRefresh: () => void; onDetails?: () => void;
 };
@@ -21,7 +22,7 @@ export function useConversationSurface(mode: ConversationMode, surface: Conversa
   const host = useContext(SurfaceContext);
   const latest = useRef(surface); latest.current = surface;
   const signature = JSON.stringify([surface.title, surface.selectedId, surface.entries, surface.canNew,
-    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails]);
+    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? ""]);
   const publish = host?.publish;
   useEffect(() => { publish?.(mode, signature, () => latest.current); }, [publish, mode, signature]);
   return !!host;
@@ -189,6 +190,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
             <h2 className="ai-unified-title">{surface?.title || "新对话"}</h2>
             <span className="ai-unified-mode-badge">{mode === "chat" ? "Chat" : "Agent"}</span>
           </div>
+          {surface?.headerSlot && <div className="ai-unified-header-center">{surface.headerSlot}</div>}
           <div className="ai-unified-header-right">
             <button type="button" className="ai-workbench-icon" aria-label="刷新" title="刷新" disabled={!surface || surface.loading} onClick={() => surface?.onRefresh()}><Icon name="refresh" /></button>
             {surface?.onDetails && <button type="button" className="ai-workbench-icon" aria-label="对话详情" title="对话详情" onClick={() => surface.onDetails?.()}><Icon name="info" /></button>}
