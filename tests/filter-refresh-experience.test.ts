@@ -71,10 +71,12 @@ test("filter-driven requests keep the last successful layout mounted", async () 
   assert.match(aiAssistant, /\(configurationState === "ready" \|\| configurationLoaded\)/);
   assert.match(aiAssistant, /ai-admin-card data-refresh-region" aria-busy=\{configurationState === "loading"\}/);
   assert.match(aiAssistant, /if \(showChat && chatLoading && !conversationLoaded\)/);
-  const categoryDetailRefresh = between(salesCategory, "if (!detailCategory) return;", "const filterOptions = data?.filterOptions");
-  assert.doesNotMatch(categoryDetailRefresh, /setDetailData\(null\)/);
-  assert.match(salesCategory, /const visibleDetailData = detailDataKey === detailKey \? detailData : null/);
-  assert.match(salesCategory, /const detailKey = JSON\.stringify\(\[detailCategory, startDate, endDate, filters\.channels, filters\.outletKeys, filters\.platforms, filters\.productQuery\]\)/);
+  const salesDetail = await readSource("../app/sales-detail-drawer.tsx");
+  const detailRefresh = between(salesDetail, "const controller = new AbortController(), attempt", "const value = result?.key === requestKey");
+  assert.doesNotMatch(detailRefresh, /setResult\(null\)/);
+  assert.match(salesDetail, /const value = result\?\.key === requestKey \? result\.value : null/);
+  assert.match(salesDetail, /const requestKey = JSON\.stringify\(\[identity, url\]\)/);
+  assert.match(salesCategory, /<SalesDetailDrawer target=\{\{ kind: "category", category: detailCategory \}\}/);
 
   assert.match(finance, /finance-target-list-panel data-refresh-region" aria-busy=\{loading\}/);
   assert.match(finance, /const targetsLoaded = storedTargetsLoaded && itemsKey === listKey/);

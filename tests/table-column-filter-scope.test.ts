@@ -63,7 +63,10 @@ test("known bounded result tables declare an explicit safe column-filter scope",
   assert.match(market, /data-column-filter-scope=\{data\.items\.length >= 60 \? "none" : "full"\} data-column-filter-total=\{data\.items\.length\}/, "a full 60-row raw window cannot claim complete page-local filtering even when the legacy month-based flag is false");
   assert.match(market, /展示 \$\{count\(data\.items\.length\)\} 条趋势记录 · 完整历史 \$\{count\(data\.totalMonths\)\} 个月/);
   assert.ok((marketAdmin.match(/data-column-filter-scope="none"/g) ?? []).length >= 4);
-  assert.match(salesCategory, /data-column-filter-scope=\{data\.pagination\.truncated \? "none" : "full"\}/);
+  assert.match(salesCategory, /SalesDetailDrawer/);
+  const salesDetail = await readFile(new URL("../app/sales-detail-drawer.tsx", import.meta.url), "utf8");
+  assert.match(salesDetail, /data-column-filter-scope=\{category\.pagination\.truncated \? "none" : "full"\}/);
+  assert.match(salesDetail, /data-column-filter-scope=\{shop\.pagination\.truncated \? "none" : "full"\}/);
   assert.match(sales, /dimensionPagination\?\.truncated === false \? "full" : "none"/);
   assert.match(finance, /data\.expensePagination\?\.truncated === false \? "full" : "none"/);
   const annual = await readFile(new URL("../app/finance-annual-progress-view.tsx", import.meta.url), "utf8");

@@ -12,6 +12,8 @@ import { validSalesSummary, type SalesSummaryProjection } from "@/lib/sales/summ
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import type { FinanceAnalysisView as FinanceAnalysisComponent, FinanceTargetSettingsView as FinanceTargetComponent } from "./sales-finance-views";
 import { ProductSalesTrend, ShopSalesDistribution } from "./module-view-business-ui";
+import SalesDetailDrawer, { detailRowProps, SalesSparkline } from "./sales-detail-drawer";
+import type { DetailTarget } from "@/lib/sales/detail-response";
 import { InteractiveDonutChart } from "./ui/charts/InteractiveDonutChart";
 import { createReloadableLazy } from "./shell/reloadable-lazy";
 import SalesFilterBar, { readSalesSharedFilters, writeSalesSharedFilters,
@@ -26,7 +28,7 @@ const { Component: FinanceTargetSettingsView } = createReloadableLazy<Parameters
 const { Component: SalesCategoryView } = createReloadableLazy("sales", () => import("./sales-category-view"));
 
 type SalesTab = ModuleViewKey<"sales">;
-type ChannelDimension = "channel" | "platform";
+type ChannelDimension = "shop" | "channel" | "platform";
 
 function SalesSubnav({ active, onChange }: { active: SalesTab; onChange: (tab: SalesTab) => void }) {
   return (
@@ -41,23 +43,27 @@ function SalesSubnav({ active, onChange }: { active: SalesTab; onChange: (tab: S
 }
 
 function ChannelAnalysisView({
+  shops, onOpenShop,
   channels,
   platforms,
   current,
   pagination,
 }: {
+  shops: SalesChannel[];
+  onOpenShop: (item: SalesChannel) => void;
   channels: SalesChannel[];
   platforms: SalesChannel[];
   current: SalesStats;
   pagination?: {
+    shop?: { total: number; returned: number; truncated: boolean };
     channel?: { total: number; returned: number; truncated: boolean };
     platform?: { total: number; returned: number; truncated: boolean };
   };
 }) {
-  const [dimension, setDimension] = useState<ChannelDimension>("channel");
+  const [dimension, setDimension] = useState<ChannelDimension>("shop");
   const rows = useMemo(
-    () => [...(dimension === "channel" ? channels : platforms)].sort((a, b) => b.netSalesCents - a.netSalesCents),
-    [channels, dimension, platforms],
+    () => [...(dimension === "shop" ? shops : dimension === "channel" ? channels : platforms)].sort((a, b) => b.netSalesCents - a.netSalesCents),
+    [shops, channels, dimension, platforms],
   );
 
   if (!rows.length) {
@@ -80,8 +86,8 @@ function ChannelAnalysisView({
   const topThreeShare = Math.min(1, Math.max(0, rows.slice(0, 3).reduce((sum, item) => sum + item.shareRate, 0)));
   const concentrationLabel = topThreeShare >= .75 ? "集中度较高" : topThreeShare >= .5 ? "集中度适中" : "渠道较均衡";
   const maxSales = Math.max(1, ...rows.map((item) => Math.max(0, item.netSalesCents)));
-  const dimensionLabel = dimension === "channel" ? "销售渠道" : "平台";
-  const dimensionPagination = dimension === "channel" ? pagination?.channel : pagination?.platform;
+  const dimensionLabel = dimension === "shop" ? "店铺" : dimension === "channel" ? "销售渠道" : "平台";
+  const dimensionPagination = dimension === "shop" ? pagination?.shop : dimension === "channel" ? pagination?.channel : pagination?.platform;
   const refundLeaderRate = refundLeader.grossSalesCents === 0 ? 0 : refundLeader.refundAmountCents / refundLeader.grossSalesCents;
 
   return (
@@ -93,6 +99,7 @@ function ChannelAnalysisView({
           <p>从销售规模、利润质量和退货风险三个角度，识别核心渠道与改善机会。</p>
         </div>
         <div className="segmented" role="group" aria-label="渠道分析口径">
+          <button type="button" className={dimension === "shop" ? "active" : ""} aria-pressed={dimension === "shop"} onClick={() => setDimension("shop")}>店铺明细</button>
           <button type="button" className={dimension === "channel" ? "active" : ""} aria-pressed={dimension === "channel"} onClick={() => setDimension("channel")}>销售渠道</button>
           <button type="button" className={dimension === "platform" ? "active" : ""} aria-pressed={dimension === "platform"} onClick={() => setDimension("platform")}>平台汇总</button>
         </div>
@@ -169,16 +176,16 @@ function ChannelAnalysisView({
         </div>
         <div className="data-table-wrap">
           <table className="data-table channel-data-table" data-column-filter-scope={dimensionPagination?.truncated === false ? "full" : "none"}>
-            <thead><tr><th>排名</th><th>{dimensionLabel}</th><th>销售额（GMV）</th><th>销售净额</th><th>净额占比</th><th>净销售同比</th><th>订单毛利</th><th>毛利率</th><th>订单量</th><th>退货率</th><th>经营状态</th></tr></thead>
+            <thead><tr><th>排名</th><th>{dimensionLabel}</th><th>销售额（GMV）</th><th>销售净额</th><th>净额占比</th><th>净销售同比</th><th>订单毛利</th><th>毛利率</th><th>订单量</th><th>退货率</th><th>经营状态</th>{dimension === "shop" && <th>走势（近30天）</th>}</tr></thead>
             <tbody>{rows.map((item, index) => {
               const refundRate = item.grossSalesCents === 0 ? 0 : item.refundAmountCents / item.grossSalesCents;
               const needsAttention = item.grossMarginRate < current.grossMarginRate - .05 || refundRate > current.refundRate + .03;
               const isCore = index < 3 && item.shareRate >= .1;
               const statusText = needsAttention ? "需要关注" : isCore ? "核心渠道" : "经营稳健";
               const statusTone = needsAttention ? "warning" : "success";
-              return <tr key={item.groupKey || item.name || index}>
+              return <tr key={item.groupKey || item.name || index} {...(dimension === "shop" ? detailRowProps(() => onOpenShop(item)) : {})}>
                 <td><span className={`table-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{index + 1}</span></td>
-                <td><div className="channel-name-cell"><span>{(item.name || "未").slice(0, 1)}</span><strong title={item.name}>{item.name || "未分类"}</strong></div></td>
+                <td>{dimension === "shop" && <span className="sales-detail-chevron" aria-hidden="true">›</span>}<div className="channel-name-cell"><span>{(item.name || "未").slice(0, 1)}</span><strong title={dimension === "shop" ? `${item.platform} · ${item.name}` : item.name}>{item.name || "未分类"}</strong>{dimension === "shop" && item.platform && <small>{item.platform}</small>}</div></td>
                 <td>{formatCurrencyFromCents(item.grossSalesCents)}</td>
                  <td><strong>{formatCurrencyFromCents(item.netSalesCents)}</strong></td>
                  <td><div className="share-cell"><strong>{formatRate(item.shareRate)}</strong><span><i style={{ width: `${Math.max(0, Math.min(100, rateAsPercent(item.shareRate)))}%` }} /></span></div></td>
@@ -188,6 +195,7 @@ function ChannelAnalysisView({
                 <td>{formatCount(item.orderCount)}</td>
                 <td className={refundRate > current.refundRate ? "orange-text" : ""}>{formatRate(refundRate)}</td>
                 <td><span className={`status status-${statusTone}`}><Dot tone={statusTone === "warning" ? "orange" : "green"} />{statusText}</span></td>
+                {dimension === "shop" && <td><SalesSparkline points={item.daily} label="本期最近30天净销售走势" /></td>}
               </tr>;
             })}</tbody>
           </table>
@@ -199,6 +207,7 @@ function ChannelAnalysisView({
 
 export default function SalesView({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange }: { range: SalesRangeLabel; customStartDate: string; customEndDate: string; currentUser: CurrentUser | null; moduleView: SalesTab; onModuleViewChange: (view: SalesTab) => void }) {
   const apiRange = salesRangeMap[range];
+  const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
   const activeTab = moduleView;
   const usesSalesSummary = activeTab === "overview" || activeTab === "channel";
   const canManageTargets = canManageFinanceTargets(currentUser);
@@ -371,6 +380,14 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
   }, [summaryKey, retryKey, usesSalesSummary, apiRange, customStartDate, customEndDate,
     debouncedProductQuery, filters.productQuery, filters.platforms, filters.outletKeys, filters.categories]);
 
+  const detailQuery = new URLSearchParams({ startDate: coreSummary?.startDate ?? "", endDate: coreSummary?.endDate ?? "", identityMode: "summary" });
+  if (coreSummary?.previousStartDate && coreSummary.previousEndDate) {
+    detailQuery.set("previousStartDate", coreSummary.previousStartDate); detailQuery.set("previousEndDate", coreSummary.previousEndDate);
+  }
+  filters.platforms.forEach(value => detailQuery.append("platform", value));
+  filters.outletKeys.forEach(value => detailQuery.append("outlet", value));
+  filters.categories.forEach(value => detailQuery.append("scopeCategory", value));
+  if (filters.productQuery.trim()) detailQuery.set("productQuery", filters.productQuery.trim());
   const current = coreSummary?.current;
   const previous = coreSummary?.previous;
   const yearAgo = coreSummary?.yearAgo;
@@ -491,7 +508,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
       </>}
     </>;
     detailContent = activeTab === "channel" ? (
-      <div className="data-refresh-region" aria-busy={loading}>{detailSummary ? <ChannelAnalysisView channels={salesChannels} platforms={platforms} current={current} pagination={{ channel: detailSummary.groupPagination?.shops, platform: detailSummary.groupPagination?.platforms }} /> : <DashboardGridSkeleton title="核心指标已就绪，正在读取渠道明细…" kpiCount={0} tableRows={6} showChart={false} />}</div>
+      <div className="data-refresh-region" aria-busy={loading}>{detailSummary ? <ChannelAnalysisView shops={detailSummary.outlets ?? []} onOpenShop={item => { const [platform, shop] = item.groupKey.split("\u001f"); if (platform && shop) setDetailTarget({ kind: "shop", platform, shop }); }} channels={salesChannels} platforms={platforms} current={current} pagination={{ shop: detailSummary.groupPagination?.outlets, channel: detailSummary.groupPagination?.shops, platform: detailSummary.groupPagination?.platforms }} /> : <DashboardGridSkeleton title="核心指标已就绪，正在读取渠道明细…" kpiCount={0} tableRows={6} showChart={false} />}</div>
     ) : detailSummary ? <><section className="split-panels data-refresh-region" aria-busy={loading}>
       <article className="panel">
         <SectionHeader title="渠道销售构成" note="按销售净额统计渠道占比，并展示各渠道净销售同比" />
@@ -562,6 +579,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
       >
         {coreContent}
       </StableReadContent>
+      {detailTarget && activeTab === "channel" && coreSummary && <SalesDetailDrawer target={detailTarget} query={detailQuery.toString()} identity={currentUser} onClose={() => setDetailTarget(null)} />}
       {showDetailRegion && <StableReadContent
         owner={`${stableOwner}:detail`}
         identity={currentUser}
