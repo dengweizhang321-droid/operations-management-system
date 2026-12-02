@@ -47,8 +47,20 @@ class SalesDetailDrilldownTests(TransactionTestCase):
         self.assertEqual([row["netSalesCents"] for row in shop["daily"]], [10_000, -2_000])
         self.assertFalse(payload["shopTrendMeta"]["truncated"])
 
+    def test_named_range_uses_the_page_comparison_rule(self) -> None:
+        url = "/api/sales/shop-detail?range=last7&startDate=2026-08-10&endDate=2026-08-16&targetPlatform=京东&targetShop=京东一店"
+        payload = self.get(url).json()
+        self.assertEqual(payload["comparisonPeriods"]["previous"], {"startDate": "2026-08-03", "endDate": "2026-08-09"})
+        custom = self.get(url.replace("range=last7&", "")).json()
+        self.assertNotEqual(custom["comparisonPeriods"]["previous"]["startDate"], "2026-08-03")
+
+    def test_summary_mini_trend_is_opt_in(self) -> None:
+        plain = self.get("/api/sales/summary?range=custom&startDate=2026-08-01&endDate=2026-08-02").json()
+        self.assertNotIn("daily", plain["outlets"][0])
+        self.assertNotIn("outletTrend", plain)
+
     def test_summary_outlets_carry_bounded_mini_trend(self) -> None:
-        payload = self.get("/api/sales/summary?range=custom&startDate=2026-08-01&endDate=2026-08-02").json()
+        payload = self.get("/api/sales/summary?range=custom&startDate=2026-08-01&endDate=2026-08-02&includeOutletTrend=1").json()
         first = payload["outlets"][0]
         self.assertEqual([row["netSalesCents"] for row in first["daily"]], [10_000, 3_000])
         self.assertEqual(payload["outletTrend"]["returned"], len(payload["outlets"]))

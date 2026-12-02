@@ -9,7 +9,7 @@ from django.db.models.functions import Coalesce
 
 from .query import (SalesRequestError, add_days, add_years, binary_order,
                     metric_aggregates, sales_queryset, serialize_metric)
-from .summary import _custom_period, _period_filter
+from .summary import _custom_period, _period_filter, _period_for
 
 MAX_DAYS = 366
 MAX_GROUPS = 500
@@ -30,6 +30,13 @@ def window(start, end):
 def periods(params):
     current = window(params["startDate"], params["endDate"])
     default = _custom_period(current["startDate"], current["endDate"])
+    range_name = params.get("rangeName")
+    if range_name and range_name != "custom":
+        # Same comparison rule as the page's own range (e.g. last N days -> the N days before);
+        # fall back to the custom rule when the requested dates are not that range's window.
+        named = _period_for(range_name, current["endDate"])
+        if named["startDate"] == current["startDate"] and named["endDate"] == current["endDate"]:
+            default = named
     if bool(params.get("previousStartDate")) != bool(params.get("previousEndDate")):
         raise SalesRequestError("上期开始与结束日期须同时提供")
     previous = window(params.get("previousStartDate") or default["previousStartDate"],

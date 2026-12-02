@@ -233,6 +233,7 @@ def summary(request: HttpRequest) -> JsonResponse:
                 outlets=outlets,
                 categories=categories,
                 principal=principal,
+                include_shop_trend=_first(inner.GET, "includeOutletTrend") == "1",
             ), lambda: _cache_identity(inner, principal))
         if revisions and stable_revision != revisions[0]:
             return _json({"error": "销售版本已变化，请重新读取核心指标。", "code": "sales_revision_changed"}, 409)
@@ -308,7 +309,10 @@ def _detail_options(request):
     mode = _first(request.GET, "identityMode", "category")
     if mode not in {"category", "summary"}:
         raise SalesRequestError("identityMode 无效")
-    return {"identityMode": mode,
+    range_name = _first(request.GET, "range")
+    if range_name and range_name not in {"today", "yesterday", "last7", "last15", "last30", "month", "quarter", "custom"}:
+        raise SalesRequestError("range 无效")
+    return {"identityMode": mode, "rangeName": range_name,
             "previousStartDate": _first(request.GET, "previousStartDate"),
             "previousEndDate": _first(request.GET, "previousEndDate"),
             "categories": selected_values(request.GET, "scopeCategory", label="scopeCategory")}

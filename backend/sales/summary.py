@@ -324,7 +324,7 @@ def _filter_options(period: dict[str, str], product_codes: list[str], principal:
     }
 
 
-def get_sales_summary(*, range_name: str, projection: str, start_date: str | None, end_date: str | None, product_queries: list[str], product_codes: list[str], platforms: list[str], shop: str | None, outlets: list[dict[str, str]], categories: list[str], principal: Principal | None = None, include_metadata: bool = True) -> dict[str, object]:
+def get_sales_summary(*, range_name: str, projection: str, start_date: str | None, end_date: str | None, product_queries: list[str], product_codes: list[str], platforms: list[str], shop: str | None, outlets: list[dict[str, str]], categories: list[str], principal: Principal | None = None, include_metadata: bool = True, include_shop_trend: bool = False) -> dict[str, object]:
     if range_name not in SALES_RANGES:
         raise SalesRequestError(f"range 必须是 {', '.join(['today', 'yesterday', 'last7', 'last15', 'last30', 'month', 'quarter', 'custom', 'all'])} 之一")
     if projection not in {"full", "dashboard", "core"}:
@@ -400,8 +400,8 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
         year_ago_daily = []
         options = {"shops": [], "platforms": [], "categories": []}
     outlet_trend_meta = None
-    if projection == "full":
-        # Mini trend per returned shop: one grouped read over the last <=30 days of the period.
+    if projection == "full" and include_shop_trend:
+        # Opt-in (sales channel/shop table only). Mini trend per returned shop: one grouped read over the last <=30 days of the period.
         from .detail import shop_trends
         spark_params = {"startDate": max(period["startDate"], add_days(period["endDate"], -29)),
                         "endDate": period["endDate"], **filters, "identityMode": "summary"}
@@ -443,7 +443,6 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
             "shops": channel_result["pagination"],
             "platforms": platform_result["pagination"],
         },
-        "outletTrend": outlet_trend_meta,
         "daily": daily,
         "previousDaily": previous_daily,
         "yearAgoDaily": year_ago_daily,
@@ -455,6 +454,8 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
     }
     if previous:
         payload["previous"] = metrics["previous"]
+    if outlet_trend_meta:
+        payload["outletTrend"] = outlet_trend_meta
     return payload
 
 
