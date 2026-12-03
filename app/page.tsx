@@ -689,7 +689,7 @@ export default function Home() {
           onOpenMobile={() => setMobileMenu(true)}
           actions={<>
             {active !== "ai" && <button type="button" className="secondary-button ai-context-button" onClick={askAiAboutCurrentPage} aria-label={`让 AI 分析当前${current.label}页面`}>问当前页面</button>}
-            {active !== "n8n_workflows" && <div title={`${globalPeriod.startDate} 至 ${globalPeriod.endDate}`} className={`date-selector ${range === "月度" || statPeriodPickerOpen ? "date-selector-expanded" : ""}`}>
+            {active !== "n8n_workflows" && active !== "ai" && <div title={`${globalPeriod.startDate} 至 ${globalPeriod.endDate}`} className={`date-selector ${range === "月度" || statPeriodPickerOpen ? "date-selector-expanded" : ""}`}>
               <span>统计周期</span>
               <SearchableSelect value={statPeriodPickerOpen ? "自定义" : range} onChange={(value) => selectRange(value as SalesRangeLabel)} ariaLabel="统计周期" searchPlaceholder="搜索统计周期" options={["今日", "昨天", "近7天", "近15天", "近30天", "本月", "月度", "去年同期", "自定义"].map((value) => ({ value, label: value }))} />
               {range === "月度" && !statPeriodPickerOpen && <label className="month-selector"><span>选择月份</span><input type="month" value={selectedMonth} max={customMaxDate.slice(0, 7)} onChange={(event) => updateSelectedMonth(event.target.value)} aria-label="选择统计月份" /></label>}

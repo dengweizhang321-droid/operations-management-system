@@ -875,6 +875,8 @@ def mutate(parts, params, payload, principal, request_id, method):
         if method == "PATCH" and payload.get("action") == "activate":
             from .conversation_workspace import activate
             return activate(payload, principal), 200
+        if method == "PATCH" and payload.get("action") == "rename":
+            return chat.rename(payload, principal), 200
         if method == "DELETE":
             fields(params, {"id"}, {"id"})
             return chat.delete(params["id"], principal), 200

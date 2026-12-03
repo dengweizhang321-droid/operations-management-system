@@ -1452,8 +1452,15 @@ def effective_model(model, level):
     else:
         if result.reasoning_mode == "disabled":
             raise AiError("当前模型配置禁用了思考", "pi_thinking_unsupported", 409)
-        if cfg["reasoningFormat"] not in {"thinking", "reasoning_effort", "anthropic_adaptive"}:
+        if cfg["reasoningFormat"] == "anthropic_budget":
+            budget_map = {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384, "xhigh": 24576, "max": 32768}
+            budget = budget_map.get(level)
+            if budget is None or budget >= result.max_tokens:
+                raise AiError("当前模型输出额度不足以支持该思考档位", "pi_thinking_unsupported", 409)
+            cfg["thinkingBudgetTokens"] = budget
+        elif cfg["reasoningFormat"] in {"thinking", "reasoning_effort", "anthropic_adaptive"}:
+            cfg["reasoningEffort"] = level
+        else:
             raise AiError("当前模型配置没有可调思考强度参数", "pi_thinking_unsupported", 409)
-        cfg["reasoningEffort"] = level
     result.generation_options_json = canonical(validate(cfg, protocol=result.protocol, max_tokens=result.max_tokens, reasoning_mode=result.reasoning_mode))
     return result

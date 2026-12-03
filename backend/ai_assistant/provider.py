@@ -71,14 +71,14 @@ def system_prompt(model, system):
     return system
 
 
-def turn(model, transcript, system, tools, *, retain_reasoning=False, on_text=None, preserve_context=False,
-         tool_argument_limits=None, structured_output=None):
+def turn(model, transcript, system, tools, *, retain_reasoning=False, on_text=None, on_thinking=None,
+         preserve_context=False, tool_argument_limits=None, structured_output=None):
     timer = PhaseTimer("admission")
     failure = None
     try:
         with capture_timings() as timings:
             return _turn(model, transcript, system, tools, timer, retain_reasoning=retain_reasoning,
-                         on_text=on_text, preserve_context=preserve_context,
+                         on_text=on_text, on_thinking=on_thinking, preserve_context=preserve_context,
                          tool_argument_limits=tool_argument_limits, structured_output=structured_output)
     except (InvalidProviderResponse, ProviderTransportError, ProviderHttpError,
             ProviderCredentialError, EmptyProviderResponse) as error:
@@ -99,7 +99,7 @@ def turn(model, transcript, system, tools, *, retain_reasoning=False, on_text=No
                     failure.diagnostics.setdefault("requestStarted", timer.stage != "admission")
 
 
-def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text, preserve_context,
+def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text, on_thinking, preserve_context,
           tool_argument_limits, structured_output):
     cfg = options(model)
     system = system_prompt(model, system)
@@ -147,7 +147,7 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
                 if not use_responses and model.protocol == "openai_compatible" and cfg["includeStreamUsage"]:
                     body = {**body, "stream_options": {"include_usage": True}}
                 result = bounded_sse(url, body, headers, timeout=timeout,
-                                     collector=ProviderStream(wire_protocol, on_text))
+                                     collector=ProviderStream(wire_protocol, on_text, on_thinking=on_thinking))
         except (InvalidProviderResponse, ProviderTransportError, ProviderHttpError) as error:
             error.diagnostics.update(protocol=model.protocol, responseMode=mode)
             raise
@@ -159,14 +159,19 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
             # Merge with provider_parameters' own output_config (adaptive effort);
             # a missing key on one side is a no-op union, never a silent drop.
             params = {**params, "output_config": {**params.get("output_config", {}), **extra_params["output_config"]}}
+        system_payload = (
+            [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+            if isinstance(system, str) and len(system) >= 512
+            else system
+        )
         body = {
             "model": model.model_name,
             **params,
-            "system": system,
+            "system": system_payload,
             "messages": transcript,
         }
         if tools:
-            body["tools"] = [
+            anthropic_tools = [
                 {
                     "name": t["name"],
                     "description": t["description"],
@@ -174,6 +179,9 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
                 }
                 for t in tools
             ]
+            if len(system) >= 512 and anthropic_tools:
+                anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
+            body["tools"] = anthropic_tools
         result = request(
             base + "/messages",
             body,

@@ -233,35 +233,108 @@ def archive(memory_id, body, principal, request_id):
 #: the model has no shop column, and scope_json carries no shop dimension.
 SHOP_UNPROVABLE_KINDS = ("business_context",)
 
+# 过滤极高频对话虚词，防止与记忆内容产生误匹配（保持对无关查询返回 0 条）。
+_MEMORY_STOP_TERMS = frozenset({
+    "帮我", "请问", "一下", "查看", "分析", "怎么", "什么", "如何", "是否",
+    "可以", "需要", "当前", "这个", "那个", "哪些", "以及", "关于", "数据",
+    "情况", "问题", "结果", "相关", "进行", "提供", "给我", "看看", "谢谢",
+})
+_MEMORY_CANDIDATE_CEILING = 500
+_PREFERENCE_LIMIT = 5
+_PREFERENCE_CHAR_BUDGET = 1200
 
-def recall(prompt, principal, *, single_shop=False):
+
+def _memory_terms(query_lower: str) -> list[str]:
+    normalized = re.sub(r"\s+", " ", query_lower).strip()
+    segments = [
+        seg for seg in re.split(r"[\s,，。；;：:、/|()（）\[\]{}?!？！\"'“”‘’]+", normalized)
+        if len(seg) >= 2
+    ]
+    terms: list[str] = []
+    for seg in segments:
+        if seg not in _MEMORY_STOP_TERMS:
+            terms.append(seg)
+        if len(seg) > 2:
+            for idx in range(len(seg) - 1):
+                gram = seg[idx : idx + 2]
+                if gram not in _MEMORY_STOP_TERMS and any("\u4e00" <= ch <= "\u9fff" for ch in gram):
+                    terms.append(gram)
+    return list(dict.fromkeys(terms))[:28]
+
+
+def _memory_match_score(row, query_lower: str, terms: list[str]) -> int:
+    key_lower = row.memory_key.lower()
+    content_lower = row.content.lower()
+    score = 0
+    if query_lower and (query_lower in key_lower or query_lower in content_lower):
+        score += 30
+    if len(key_lower) >= 2 and key_lower in query_lower:
+        score += 24
+    # 拆出记忆键中的词元做正向命中（如键“刷刷仓定义”中的“刷刷仓”出现在提问中）
+    for key_part in _memory_terms(key_lower):
+        if len(key_part) >= 2 and key_part in query_lower:
+            score += 8
+    for term in terms:
+        if term in key_lower:
+            score += 6
+        elif term in content_lower:
+            score += 2
+    return score
+
+
+def recall(prompt, principal, *, single_shop=False, include_preferences=False):
     """Recall for automatic injection and for the model's own search.
 
     Both paths come through here, so the single-shop restriction lives in one
     place. `single_shop` is set by the trusted caller from the Pi operation's
     own selection; it is never taken from model input.
+    `include_preferences` is set only by the web chat context builder so the
+    owner's stable formatting/style preferences apply even when a prompt does
+    not literally mention the preference keywords.
     """
     # Bound both candidates and context. This is user data, never system instructions.
     query = text(prompt, "query", 200, empty=True) if prompt is not None else ""
-    matched = (
-        visible(principal).filter(
-            Q(memory_key__icontains=query) | Q(content__icontains=query)
-        )
-        if query
-        else visible(principal).none()
-    )
+    base = visible(principal)
+    all_rows = list(base.order_by("-updated_at", "id")[:_MEMORY_CANDIDATE_CEILING])
+    query_lower = query.lower().strip()
+    terms = _memory_terms(query_lower) if query_lower else []
+
+    scored = []
+    if query_lower:
+        for row in all_rows:
+            score = _memory_match_score(row, query_lower, terms)
+            if score > 0:
+                scored.append((score, row))
+        scored.sort(key=lambda pair: (-pair[0], -pair[1].updated_at.timestamp(), pair[1].id))
+
+    matched_rows = [row for _, row in scored]
+    if include_preferences:
+        seen_ids = {row.id for row in matched_rows}
+        pref_rows = []
+        pref_chars = 0
+        for row in all_rows:
+            if row.kind != "preference" or row.id in seen_ids:
+                continue
+            length = len(row.memory_key) + len(row.content)
+            if len(pref_rows) >= _PREFERENCE_LIMIT or pref_chars + length > _PREFERENCE_CHAR_BUDGET:
+                break
+            pref_rows.append(row)
+            seen_ids.add(row.id)
+            pref_chars += length
+        matched_rows = [*matched_rows, *pref_rows]
+
     withheld = []
     if single_shop:
         # Reported, not silently dropped: the caller can see that a kind was
         # excluded by this environment rather than simply absent.
         withheld = [kind for kind in SHOP_UNPROVABLE_KINDS
-                    if matched.filter(kind=kind).exists()]
-        matched = matched.exclude(kind__in=SHOP_UNPROVABLE_KINDS)
-    total = matched.count()
-    rows = list(matched.order_by("-updated_at", "id")[:8])
+                    if any(row.kind == kind for row in matched_rows)]
+        matched_rows = [row for row in matched_rows if row.kind not in SHOP_UNPROVABLE_KINDS]
+
+    total = len(matched_rows)
     items = []
     size = 0
-    for row in rows[:8]:
+    for row in matched_rows[:8]:
         item = {
             k: v
             for k, v in mapping(row).items()

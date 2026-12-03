@@ -14,14 +14,14 @@ def dispatch(request, path, principal):
         raise AiError("Pi 接口仅属于 AI writer", "access_denied", 403)
     authority()
     current_principal(principal, write=request.method != "GET")
-    if path != path.strip("/") or request.method not in {"GET", "POST"}:
+    if path != path.strip("/") or request.method not in {"GET", "POST", "PATCH"}:
         raise AiError("Pi 接口不存在", "not_found", 404)
     if any(len(request.GET.getlist(k)) != 1 for k in request.GET):
         raise AiError("查询参数不能重复")
     params = request.GET.dict()
     parts = path.split("/")
-    payload = body(request) if request.method == "POST" else {}
-    if request.method == "POST" and params:
+    payload = body(request) if request.method in {"POST", "PATCH"} else {}
+    if request.method in {"POST", "PATCH"} and params:
         raise AiError("Pi 写接口不接受查询参数")
     if parts == ["pi", "task-connectors"] and request.method == "GET":
         from . import task_connectors
@@ -61,6 +61,8 @@ def dispatch(request, path, principal):
         if len(parts) == 3 and request.method == "GET":
             fields(params, set())
             return response(service.detail(parts[2], principal))
+        if len(parts) == 3 and request.method == "PATCH":
+            return response(service.rename_session(parts[2], payload, principal))
         if len(parts) == 4:
             name = parts[3]
             if name == "business-actions":

@@ -258,6 +258,16 @@ def usage_numbers(usage):
     usage = usage if isinstance(usage, dict) else {}
     def number(value): return value if type(value) is int and 0 <= value <= 100000000 else None
     detail = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
-    return {"inputTokens": number(usage.get("prompt_tokens", usage.get("input_tokens"))),
-            "outputTokens": number(usage.get("completion_tokens", usage.get("output_tokens"))),
-            "reasoningTokens": number(detail.get("reasoning_tokens", detail.get("thinking_tokens"))) if isinstance(detail, dict) else None}
+    prompt_detail = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    result = {"inputTokens": number(usage.get("prompt_tokens", usage.get("input_tokens"))),
+              "outputTokens": number(usage.get("completion_tokens", usage.get("output_tokens"))),
+              "reasoningTokens": number(detail.get("reasoning_tokens", detail.get("thinking_tokens"))) if isinstance(detail, dict) else None}
+    cached = number(usage.get("cache_read_input_tokens"))
+    if cached is None and isinstance(prompt_detail, dict):
+        cached = number(prompt_detail.get("cached_tokens"))
+    cache_write = number(usage.get("cache_creation_input_tokens"))
+    if cached is not None:
+        result["cachedInputTokens"] = cached
+    if cache_write is not None:
+        result["cacheWriteTokens"] = cache_write
+    return result

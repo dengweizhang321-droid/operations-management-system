@@ -1,13 +1,98 @@
 "use client";
 
+import { useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { visibleAiMarkdown } from "@/lib/ai/stream-markdown";
 
+function extractText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractText).join("");
+  if (node && typeof node === "object" && "props" in node) {
+    const props = (node as { props?: { children?: ReactNode } }).props;
+    return extractText(props?.children);
+  }
+  return "";
+}
+
+function CodeBlock({ className, children }: { className?: string; children?: ReactNode }) {
+  const [copied, setCopied] = useState(false);
+  const langMatch = /language-([a-zA-Z0-9_+-]+)/.exec(className || "");
+  const language = langMatch ? langMatch[1]!.toLowerCase() : "";
+  const raw = extractText(children).replace(/\n$/, "");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(raw);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch { /* Clipboard unavailable in headless or restricted contexts. */ }
+  };
+  return (
+    <div className="ai-code-block">
+      <div className="ai-code-block-head">
+        <span>{language || "代码"}</span>
+        <button type="button" className="ai-code-copy-btn" onClick={() => void copy()}>
+          {copied ? "已复制" : "复制代码"}
+        </button>
+      </div>
+      <pre><code className={className}>{children}</code></pre>
+    </div>
+  );
+}
+
+function TableBlock({ children }: { children?: ReactNode }) {
+  const tableRef = useRef<HTMLTableElement>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTsv = async () => {
+    const table = tableRef.current;
+    if (!table) return;
+    const rows = Array.from(table.querySelectorAll("tr")).map((tr) =>
+      Array.from(tr.querySelectorAll("th,td"))
+        .map((cell) => (cell.textContent ?? "").replace(/\s+/g, " ").trim().replace(/\t/g, " "))
+        .join("\t"),
+    );
+    try {
+      await navigator.clipboard.writeText(rows.join("\n"));
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch { /* Clipboard unavailable. */ }
+  };
+  return (
+    <div className="ai-workbench-table-wrap">
+      <div className="ai-workbench-table-tools">
+        <button type="button" className="ai-table-copy-btn" onClick={() => void copyTsv()}>
+          {copied ? "已复制表格（可粘贴 Excel）" : "复制表格"}
+        </button>
+      </div>
+      <div className="ai-workbench-table">
+        <table ref={tableRef} data-column-filter-scope="none">{children}</table>
+      </div>
+    </div>
+  );
+}
+
 export default function AiMarkdown({ content, partial = false }: { content: string; partial?: boolean }) {
-  return <div className="ai-workbench-markdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
-    table: ({ children }) => <div className="ai-workbench-table"><table data-column-filter-scope="none">{children}</table></div>,
-    a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
-    img: ({ alt }) => <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
-  }}>{visibleAiMarkdown(content, partial)}</Markdown></div>;
+  return (
+    <div className="ai-workbench-markdown">
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        skipHtml
+        components={{
+          table: ({ children }) => <TableBlock>{children}</TableBlock>,
+          pre: ({ children }) => {
+            const first = Array.isArray(children) ? children[0] : children;
+            if (first && typeof first === "object" && "props" in first) {
+              const codeProps = (first as { props?: { className?: string; children?: ReactNode } }).props;
+              return <CodeBlock className={codeProps?.className}>{codeProps?.children}</CodeBlock>;
+            }
+            return <pre>{children}</pre>;
+          },
+          a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+          img: ({ alt }) => <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
+        }}
+      >
+        {visibleAiMarkdown(content, partial)}
+      </Markdown>
+    </div>
+  );
 }

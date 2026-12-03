@@ -1,9 +1,11 @@
 from __future__ import annotations
 import base64
+import contextvars
 import hashlib
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 from django.db.models import Max, F, Func, IntegerField
@@ -133,6 +135,87 @@ def _thinking_levels(row):
     return thinking_levels_for_model(row)
 
 
+_SAFE_TOOL_ARG_LABELS = (
+    ("startDate", "开始"),
+    ("endDate", "结束"),
+    ("range", "周期"),
+    ("shopName", "店铺"),
+    ("shop", "店铺"),
+    ("platform", "平台"),
+    ("platforms", "平台"),
+    ("category", "类目"),
+    ("brand", "品牌"),
+    ("dataset", "数据集"),
+    ("domain", "域"),
+    ("mode", "模式"),
+    ("sku", "SKU"),
+    ("spu", "SPU"),
+    ("query", "检索"),
+    ("page", "页"),
+    ("limit", "条数"),
+)
+_MAX_TOOL_STEPS = 12
+
+
+def _summarize_tool_args(raw_args) -> str:
+    """提取脱敏后的常用业务查询筛选摘要，严禁泄露密钥或大段正文。"""
+    parsed = raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except (TypeError, ValueError):
+            return ""
+    if not isinstance(parsed, dict):
+        return ""
+    parts = []
+    start = parsed.get("startDate")
+    end = parsed.get("endDate")
+    if isinstance(start, str) and isinstance(end, str) and start and end:
+        parts.append(f"{start[:16]}~{end[:16]}")
+    for key, label in _SAFE_TOOL_ARG_LABELS:
+        if key in {"startDate", "endDate"} and parts:
+            continue
+        val = parsed.get(key)
+        if val is None or val == "" or val == []:
+            continue
+        if isinstance(val, list):
+            rendered = ",".join(str(v)[:20] for v in val[:3] if isinstance(v, (str, int, float)))
+            if len(val) > 3:
+                rendered += "…"
+        elif isinstance(val, (str, int, float, bool)):
+            rendered = str(val)[:32]
+        else:
+            continue
+        if rendered:
+            parts.append(f"{label}:{rendered}")
+        if len(parts) >= 4:
+            break
+    summary = " · ".join(parts)
+    return summary[:140]
+
+
+def _extract_tool_row_stats(result) -> tuple[int | None, bool]:
+    if not isinstance(result, dict):
+        return None, False
+    data = result.get("data", result)
+    if not isinstance(data, dict):
+        return None, False
+    row_count = None
+    for key in ("returned", "rowCount", "totalRows", "total"):
+        val = data.get(key)
+        if type(val) is int and val >= 0:
+            row_count = val
+            break
+    if row_count is None:
+        for key in ("rows", "items", "records"):
+            val = data.get(key)
+            if isinstance(val, list):
+                row_count = len(val)
+                break
+    truncated = bool(data.get("truncated") or data.get("hasMore"))
+    return row_count, truncated
+
+
 def _fit_execution(execution):
     """Fit execution inside ai_conversation_messages.execution_json's CHECK.
 
@@ -153,15 +236,22 @@ def _fit_execution(execution):
     value. Returning the pre-fit dict while storing the fitted one would show
     the asker a list that silently shrinks when the page is reloaded.
     """
-    encoded = canonical(execution)
+    working = dict(execution)
+    encoded = canonical(working)
     if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
-        return encoded, execution
-    without = {k: v for k, v in execution.items() if k != "guidance"}
+        return encoded, working
+    # 可选的 toolSteps 优先退让，避免挤压必须记录的业务口径与推广依据
+    if "toolSteps" in working:
+        working.pop("toolSteps", None)
+        encoded = canonical(working)
+        if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
+            return encoded, working
+    without = {k: v for k, v in working.items() if k != "guidance"}
     # canonical(without) omits the key itself, so reserve '"guidance":' plus the
     # separating comma before handing the remainder to the fitter.
     headroom = EXECUTION_MAX_BYTES - len(canonical(without).encode()) - len('"guidance":,')
     from . import prompt_settings
-    fitted = dict(execution, guidance=prompt_settings.fit_evidence(execution.get("guidance"), max(headroom, 0)))
+    fitted = dict(working, guidance=prompt_settings.fit_evidence(working.get("guidance"), max(headroom, 0)))
     encoded = canonical(fitted)
     if len(encoded.encode()) > EXECUTION_MAX_BYTES:
         # Nothing left to give up: refuse rather than hand PostgreSQL a row its
@@ -436,11 +526,22 @@ def conversation_record(row):
 
 
 def listing(params, principal):
-    fields(params, {"page", "pageSize", "workspaceModule"})
+    fields(params, {"page", "pageSize", "workspaceModule", "q", "includeDingtalk"})
     query = conversations(principal).select_related("workspace")
+    include_dingtalk = params.get("includeDingtalk") == "1"
+    if not include_dingtalk:
+        query = query.filter(dingtalk_session__isnull=True)
     if "workspaceModule" in params:
         from .conversation_workspace import select
         query = select(query, principal, params["workspaceModule"])
+    q = params.get("q")
+    if isinstance(q, str) and q.strip():
+        keyword = text(q, "q", 100)
+        from django.db.models import Q
+        msg_hits = m.AiConversationMessages.objects.filter(
+            content__icontains=keyword
+        ).values("conversation_id")
+        query = query.filter(Q(title__icontains=keyword) | Q(id__in=msg_hits))
     from django.db.models.functions import Coalesce
     query = query.annotate(_recent=Coalesce("workspace__last_opened_at", "updated_at"))
     result = page(
@@ -722,6 +823,17 @@ def change_model(body, principal):
     return {"item": conversation_record(row)}
 
 
+def rename(body, principal):
+    fields(body, {"action", "conversationId", "title"}, {"conversationId", "title"})
+    row = conversation(body["conversationId"], principal)
+    if m.AiDingTalkSession.objects.filter(conversation=row).exists():
+        raise AiError("钉钉会话标题由渠道维护，不可在网页重命名", "conflict", 409)
+    row.title = text(body["title"], "标题", 120)
+    row.updated_at = timezone.now()
+    row.save(update_fields=["title", "updated_at"])
+    return {"item": conversation_record(row)}
+
+
 def _day():
     return (
         timezone.now()
@@ -881,7 +993,7 @@ def _context(conv, principal, prompt, *, private_context=True, promotion_locator
         return frames
     if frames:
         frames[-1]["content"] += knowledge.context(prompt, principal)
-    memories = memory.recall(prompt[:200], principal)
+    memories = memory.recall(prompt[:200], principal, include_preferences=True)
     if memories["items"] and frames:
         frames[-1]["content"] += (
             "\n<personal_memory>"
@@ -1406,6 +1518,9 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             # deadline, model rounds and every registry tool's per-request cap
             # remain bounded. Web and scheduled surfaces keep the model budget.
             total_limit = None if dingtalk_unbounded_total else model.max_total_tool_calls
+            streamed_any_text = False
+            lead_segments = []
+            tool_steps = []
             for ordinal in range(1, model.max_tool_rounds + 1):
                 guidance, guidance_evidence = ("", {}) if scheduled_analysis is not None else prompt_settings.compose(guidance_snapshot, prompt, effective_context, eligible_tools, used_guidance_domains)
                 system = base_system + guidance + chat_settings_prompt
@@ -1483,8 +1598,25 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     # A model name does not identify the serving endpoint's
                     # capabilities. Finalization changes tools/instructions only;
                     # every dispatch preserves the saved provider parameters.
-                    emit("reset", {"stage": "正在生成回答" if final_turn else "正在分析问题", "ordinal": ordinal})
-                    stream_options = {"on_text": lambda content: emit("delta", {"content": content})} if on_event else {}
+                    turn_stage = "正在整理回答" if (final_turn or ordinal > 1) else "正在分析问题"
+                    emit("status", {"stage": turn_stage, "ordinal": ordinal, "phase": "final" if final_turn else "query"})
+                    turn_emitted_text = False
+                    def emit_text_delta(content):
+                        nonlocal streamed_any_text, turn_emitted_text
+                        if not content:
+                            return
+                        if streamed_any_text and not turn_emitted_text:
+                            emit("delta", {"content": "\n\n"})
+                        turn_emitted_text = True
+                        streamed_any_text = True
+                        emit("delta", {"content": content})
+                    stream_options = (
+                        {
+                            "on_text": emit_text_delta,
+                            "on_thinking": lambda: emit("status", {"stage": "正在深度思考…", "ordinal": ordinal, "phase": "thinking"}),
+                        }
+                        if on_event else {}
+                    )
                     if not stream_options and scheduled_analysis is not None:
                         # Non-streaming calls leave the connection idle while the model reasons; middleboxes then drop it.
                         stream_options = {"on_text": lambda content: None}
@@ -1500,7 +1632,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     if reported_usage["inputTokens"] is not None and reported_usage["outputTokens"] is not None:
                         execution["usageReportedCalls"] += 1
                     for key, value in reported_usage.items():
-                        if value is not None: execution[key] = (execution[key] or 0) + value
+                        if value is not None:
+                            execution[key] = (execution.get(key) or 0) + value
                     execution["stopReason"] = response.get("stopReason") or ("output_limit" if response.get("truncated") else "completed")
                     execution["outputTruncated"] = bool(response.get("truncated"))
                 except Exception as error:
@@ -1517,6 +1650,15 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                                         else "provider_timeout" if isinstance(error, TimeoutError)
                                         else "provider_unavailable"),
                         )
+                    if (isinstance(error, transport.ProviderHttpError) and chat_images
+                            and model.model_type != "vision"
+                            and getattr(error, "diagnostics", {}).get("providerStatus") in {400, 422}):
+                        last_confirmed_dispatch = ordinal
+                        raise AiError(
+                            "当前所选模型为纯文本配置，供应商拒绝了图片输入；请切换带“视觉”标记的模型后重试",
+                            "invalid_request",
+                            400,
+                        ) from error
                     if (scheduled_analysis is None and isinstance(error, provider.EmptyProviderResponse) and error.can_finalize
                             and not empty_finalization_used
                             and not final_turn and ordinal < model.max_tool_rounds
@@ -1560,15 +1702,24 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 live(receipt.id)
                 frames.append(response["frame"])
                 if not response["calls"]:
-                    reply = text(response["text"], "模型回复", MAX_REPLY_CHARACTERS)
+                    final_text = response["text"].strip()
+                    if lead_segments and dingtalk_session is None:
+                        combined = "\n\n".join([*lead_segments, final_text]) if final_text else "\n\n".join(lead_segments)
+                        reply = text(combined, "模型回复", MAX_REPLY_CHARACTERS)
+                    else:
+                        reply = text(response["text"], "模型回复", MAX_REPLY_CHARACTERS)
                     if dingtalk_session is not None and len(reply) > 48000:
                         reply = reply[:47900] + "\n（达到渠道正文上限，请缩小范围继续提问。）"
                         execution["outputTruncated"] = True
                         execution["stopReason"] = "channel_limit"
                     break
-                emit("reset", {"stage": "正在查询系统数据", "ordinal": ordinal})
-                outputs = []
-                for call in response["calls"]:
+                if response["text"].strip() and dingtalk_session is None and len(lead_segments) < 4:
+                    lead_segments.append(response["text"].strip()[:2000])
+                emit("status", {"stage": f"正在查询系统数据（{len(response['calls'])} 项）", "ordinal": ordinal, "phase": "tool"})
+                outputs = [None] * len(response["calls"])
+                runnable_calls = []
+                policy_digest_value = digest(tools)
+                for idx, call in enumerate(response["calls"]):
                     live(receipt.id)
                     if promotion_mode and call["name"] != PROMOTION_TOOL:
                         raise AiError("推广诊断对话只允许使用已核验的推广对象工具", "access_denied", 403)
@@ -1582,7 +1733,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                             raise AiError("模型请求的推广店铺或日期与本次已核验范围不一致", "access_denied", 403)
                         mode = requested.get("mode", "overview")
                         if mode in (None, "overview"):
-                            outputs.append(promotion_overview_result)
+                            outputs[idx] = promotion_overview_result
                             continue  # Reuse the already audited overview without another read.
                         expected_revision = promotion_data.get("reportLocator", {}).get("sourceRevision")
                         if mode not in {"table", "relations"} or requested.get("sourceRevision") != expected_revision:
@@ -1602,30 +1753,76 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         with mutation(principal):
                             audit(principal, request_id, call["name"], "denied",
                                   provider_call_id=call["id"], result=result, error_code="tool_limit_exceeded")
-                        outputs.append(result)
+                        outputs[idx] = result
                         finish_only = True
                         continue
                     total += 1
                     per_tool[call["name"]] = per_tool.get(call["name"], 0) + 1
-                    result = transport.execute_tool(
-                        call["name"],
-                        call["arguments"],
+                    summary = _summarize_tool_args(call["arguments"])
+                    runnable_calls.append((idx, call, entry, summary))
+                    emit("tool", {
+                        "id": call["id"],
+                        "name": call["name"],
+                        "title": entry["title"],
+                        "status": "running",
+                        "ok": False,
+                        "summary": summary,
+                    })
+
+                def _invoke_readonly_tool(call_item):
+                    t0 = time.monotonic()
+                    res = transport.execute_tool(
+                        call_item["name"],
+                        call_item["arguments"],
                         principal,
                         surface=surface,
                         request_id=request_id,
-                        provider_call_id=call["id"],
-                        policy_digest=digest(tools),
+                        provider_call_id=call_item["id"],
+                        policy_digest=policy_digest_value,
                     )
+                    return res, int((time.monotonic() - t0) * 1000)
+
+                if len(runnable_calls) > 1 and not promotion_mode:
+                    executed = {}
+                    with ThreadPoolExecutor(max_workers=min(4, len(runnable_calls))) as pool:
+                        futures = [
+                            (idx, pool.submit(contextvars.copy_context().run, _invoke_readonly_tool, call))
+                            for idx, call, _, _ in runnable_calls
+                        ]
+                        for idx, future in futures:
+                            executed[idx] = future.result()
+                else:
+                    executed = {idx: _invoke_readonly_tool(call) for idx, call, _, _ in runnable_calls}
+
+                for idx, call, entry, summary in runnable_calls:
+                    result, tool_ms = executed[idx]
                     if result.get("auditStatus") == "unavailable":
                         raise AiError("工具审计不可用", "service_unavailable", 503)
-                    emit("tool", {"title": entry["title"], "ok": result.get("ok") is True})
+                    ok = result.get("ok") is True
+                    row_count, truncated = _extract_tool_row_stats(result)
+                    step_info = {
+                        "id": call["id"],
+                        "name": call["name"],
+                        "title": entry["title"],
+                        "status": "succeeded" if ok else "failed",
+                        "ok": ok,
+                        "durationMs": tool_ms,
+                        **({"summary": summary} if summary else {}),
+                        **({"rowCount": row_count} if row_count is not None else {}),
+                        **({"truncated": True} if truncated else {}),
+                    }
+                    emit("tool", step_info)
+                    if len(tool_steps) < _MAX_TOOL_STEPS:
+                        tool_steps.append({k: v for k, v in step_info.items() if k != "id"})
                     results.append((call["name"], result))
                     execution["toolCalls"] += 1
                     used_guidance_domains.update(prompt_settings.tool_domains([entry]))
-                    outputs.append(result)
+                    outputs[idx] = result
                 frames += provider.tool_frames(model, response["calls"], outputs)
             else:
                 raise AiError("模型工具轮数超限", "tool_limit_exceeded", 409)
+            if tool_steps:
+                execution["toolSteps"] = tool_steps
         if dingtalk_session is not None:
             live(receipt.id)
         with mutation(principal):
