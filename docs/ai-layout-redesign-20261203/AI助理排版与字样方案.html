@@ -1776,11 +1776,14 @@ svg { flex-shrink: 0; display: block; }
   background: #233329;
 }
 
-.ai-composer-disclaimer {
-  margin-top: 5px;
-  text-align: center;
-  font-size: 11px;
-  color: #8b9a90;
+/* 左侧添加图片 / 添加文件：宽屏双图标，窄屏合并为单个 + 符号 */
+.ai-attach-split {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ai-attach-merged {
+  display: none;
 }
 
 /* ===================== 通用 Popover 浮层 ===================== */
@@ -2242,9 +2245,8 @@ body[data-layout="chatgpt"] .ai-composer-card {
   padding: 10px 14px 9px;
 }
 body[data-layout="chatgpt"] #composerModeWrap,
-body[data-layout="chatgpt"] #composerModelWrap,
 body[data-layout="chatgpt"] .ai-ctx-ring {
-  display: none; /* 模型与模式移至左上顶栏，底部极简仅留 + / Thinking / 权限 / 发送 */
+  display: none; /* 方案 B 顶栏切模式，对话框右侧仍清晰保留模型与思考强度 */
 }
 body[data-layout="chatgpt"] .ai-empty-hero h1 {
   font-size: 25px;
@@ -2328,6 +2330,10 @@ body[data-layout="codex"] .ai-ctx-ring {
   .ai-composer-shell { padding-left: 14px; padding-right: 14px; }
   .ai-empty-hero h1 { font-size: 22px; }
   .ai-canvas-toggle-btn span { display: none; }
+}
+@media (max-width: 640px) {
+  .ai-attach-split { display: none; }
+  .ai-attach-merged { display: inline-flex; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
@@ -2488,13 +2494,8 @@ body[data-layout="codex"] .ai-ctx-ring {
           </div>
         </div>
 
-        <!-- 中间槽：智能体模式显示 对话/文件/终端 与连接状态 -->
+        <!-- 中间槽：智能体模式仅显示轻量连接状态（已删除对话/文件/终端切页） -->
         <div class="ai-header-center" id="agentHeaderSlot" hidden>
-          <div class="ai-seg-tabs" role="tablist" aria-label="智能体工作区面板">
-            <button type="button" role="tab" data-agent-panel="chat" class="is-active">对话</button>
-            <button type="button" role="tab" data-agent-panel="files">文件</button>
-            <button type="button" role="tab" data-agent-panel="terminal">终端</button>
-          </div>
           <button type="button" class="ai-conn-pill" id="reconnectBtn" title="点击重新连接执行环境">
             <i aria-hidden="true"></i>
             <span data-copy-key="connStatus">已连接</span>
@@ -2523,58 +2524,6 @@ body[data-layout="codex"] .ai-ctx-ring {
       <div class="ai-workspace-body">
         <div class="ai-conversation-col" id="conversationCol">
 
-          <!-- 智能体 · 文件视图 -->
-          <div class="ai-alt-panel" id="agentFilesPanel">
-            <div class="ai-alt-card">
-              <div class="ai-alt-card-head">
-                <span>工作区文件（合成演示数据）</span>
-                <small style="color:var(--muted);font-weight:400;">共 3 个文件 · 支持一键下载</small>
-              </div>
-              <div class="ai-file-list">
-                <div class="ai-file-row">
-                  <span class="ai-file-icon is-xlsx">XLSX</span>
-                  <div class="ai-file-meta">
-                    <strong>11月重点品类毛利复盘表.xlsx</strong>
-                    <small>产物 · 42.8 KB · 刚生成</small>
-                  </div>
-                  <button type="button" class="ai-mini-copy-btn" data-toast="离线样稿模式：不执行真实下载">预览 / 下载</button>
-                </div>
-                <div class="ai-file-row">
-                  <span class="ai-file-icon is-md">MD</span>
-                  <div class="ai-file-meta">
-                    <strong>广东仓补货预警核对报告.md</strong>
-                    <small>产物 · 11.4 KB · 5 分钟前</small>
-                  </div>
-                  <button type="button" class="ai-mini-copy-btn" id="openReportFromFilesBtn">在画布打开</button>
-                </div>
-                <div class="ai-file-row">
-                  <span class="ai-file-icon is-csv">CSV</span>
-                  <div class="ai-file-meta">
-                    <strong>京东志高旗舰店近7日推广导出.csv</strong>
-                    <small>上传输入 · 128.5 KB · 10 分钟前</small>
-                  </div>
-                  <button type="button" class="ai-mini-copy-btn" data-toast="已勾选为本轮参考附件">本轮使用 ✓</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 智能体 · 终端视图 -->
-          <div class="ai-alt-panel" id="agentTerminalPanel">
-            <div class="ai-alt-card">
-              <div class="ai-alt-card-head">
-                <span>受控沙箱执行终端（合成演示输出）</span>
-                <small style="color:var(--ok);font-weight:500;">● 无外网 · 隔离运行</small>
-              </div>
-              <div class="ai-terminal-box"><span class="t-dim">[17:18:02]</span> <span class="t-cmd">$ python analyze_category_margin.py --month 2026-11 --exclude shuashua</span>
-<span class="t-dim">[17:18:03]</span> 正在校验数据集快照版本与账号授权范围…
-<span class="t-ok">✓</span> 销售品类数据载入完成（5 个重点品类，净销售额合计 1,531,500.00 元）
-<span class="t-ok">✓</span> 库存健康度交叉核对完成（京东仓 / 天猫履约仓 / 广东仓 / 自营仓）
-<span class="t-dim">[17:18:04]</span> 正在生成结构化 Excel 与汇总图表…
-<span class="t-ok">✓</span> 已写入工作区产物：11月重点品类毛利复盘表.xlsx（SHA-256 校验通过）</div>
-            </div>
-          </div>
-
           <!-- 消息流滚动区 -->
           <div class="ai-scroll" id="chatScroll">
             <div class="ai-messages-inner" id="messagesContainer"></div>
@@ -2599,27 +2548,37 @@ body[data-layout="codex"] .ai-ctx-ring {
                 id="composerInput"
                 class="ai-composer-textarea"
                 rows="1"
-                placeholder="给小特发消息…  输入 / 调指令，@ 引用数据"
+                placeholder="给小特发消息…  输入 /技能 调用技能，@ 引用数据"
                 aria-label="输入消息"
               ></textarea>
 
               <div class="ai-composer-foot">
                 <div class="ai-composer-left">
-                  <!-- + 添加图片/附件 -->
-                  <div class="ai-ctl-wrap">
-                    <button type="button" class="ai-ctl-btn is-icon-only" id="addAttachBtn" title="添加图片或附件（演示）" aria-label="添加图片或附件">
+                  <!-- 宽屏：添加图片 + 添加文件独立图标按钮 -->
+                  <div class="ai-attach-split">
+                    <button type="button" class="ai-ctl-btn is-icon-only" id="quickAddImageBtn" title="添加图片（演示）" aria-label="添加图片">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-4 4-2.5-2.5L3 19"/></svg>
+                    </button>
+                    <button type="button" class="ai-ctl-btn is-icon-only" id="quickAddFileBtn" title="添加文件（演示）" aria-label="添加文件">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                  </div>
+
+                  <!-- 窄屏位置不足时：合并为单个 + 符号，同时包含添加图片与添加文件 -->
+                  <div class="ai-ctl-wrap ai-attach-merged">
+                    <button type="button" class="ai-ctl-btn is-icon-only" id="addAttachBtn" title="添加图片或文件" aria-label="添加图片或文件">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                     </button>
                     <div class="ai-popover" id="attachPopover">
-                      <h4>添加内容到本轮对话</h4>
-                      <button type="button" class="ai-pop-option" id="demoAddImageBtn"><span><strong>添加商品/截图图片（演示）</strong><small>支持拖拽、Ctrl+V 粘贴，触发视觉模型检测</small></span></button>
+                      <h4>添加图片或文件</h4>
+                      <button type="button" class="ai-pop-option" id="demoAddImageBtn"><span><strong>添加图片（演示）</strong><small>支持商品主图与报表截图，自动触发视觉检测</small></span></button>
+                      <button type="button" class="ai-pop-option" id="demoAddFileBtn"><span><strong>添加文件（演示）</strong><small>支持 Excel、CSV、PDF 或文档附件</small></span></button>
                       <button type="button" class="ai-pop-option" id="demoAddPageCtxBtn"><span><strong>附加当前页面筛选条件</strong><small>例如：销售分析 · 2026-11-01 至 2026-11-30</small></span></button>
-                      <button type="button" class="ai-pop-option" id="demoInsertSlashBtn"><span><strong>浏览快捷指令 (/)</strong><small>开启新话题、查看可用工具或调用技能包</small></span></button>
                       <button type="button" class="ai-pop-option" id="demoInsertAtBtn"><span><strong>引用系统业务模块 (@)</strong><small>精准锁定销售、库存、网店或指定店铺</small></span></button>
                     </div>
                   </div>
 
-                  <!-- 对话 / 智能体模式切换（方案 A / C 显示于输入卡内） -->
+                  <!-- 对话 / 智能体模式切换 -->
                   <div class="ai-ctl-wrap" id="composerModeWrap">
                     <div class="ai-mode-switch" role="group" aria-label="对话模式">
                       <button type="button" data-switch-mode="chat" class="is-active" data-copy-key="modeChat">对话</button>
@@ -2627,25 +2586,12 @@ body[data-layout="codex"] .ai-ctx-ring {
                     </div>
                   </div>
 
-                  <!-- 智能体模式专属：技能与范围（允许操作默认全部隐藏） -->
-                  <div class="ai-ctl-wrap" id="agentSkillWrap" hidden>
-                    <button type="button" class="ai-ctl-btn" id="agentSkillTrigger" aria-expanded="false">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>
-                      <span id="agentSkillText">技能与范围</span>
-                    </button>
-                    <div class="ai-popover" id="agentSkillPopover"></div>
-                  </div>
+                  <!-- /技能 快捷触发（原「技能与范围」已删除） -->
+                  <button type="button" class="ai-ctl-btn" id="slashSkillBtn" title="输入 /技能 快速调用受管技能">
+                    <span>/技能</span>
+                  </button>
 
-                  <!-- 思考强度（沿用 Claude / Codex 英文：Auto / Off / Low / Medium / High / Extra High） -->
-                  <div class="ai-ctl-wrap">
-                    <button type="button" class="ai-ctl-btn is-on" id="thinkTrigger" aria-expanded="false" title="Thinking effort">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z"/></svg>
-                      <span id="thinkBtnText">Medium</span>
-                    </button>
-                    <div class="ai-popover" id="thinkPopover"></div>
-                  </div>
-
-                  <!-- 权限轻量胶囊 -->
+                  <!-- 执行权限（智能体增加「完全访问权限」） -->
                   <div class="ai-ctl-wrap">
                     <button type="button" class="ai-ctl-btn" id="permTrigger" aria-expanded="false">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5Z"/></svg>
@@ -2655,16 +2601,26 @@ body[data-layout="codex"] .ai-ctx-ring {
                   </div>
                 </div>
 
+                <!-- 对话框右侧：模型种类 + 思考强度 + 发送 -->
                 <div class="ai-composer-right">
                   <span class="ai-ctx-ring" id="ctxRing" title="本对话估算上下文占用比例">上下文 15%</span>
 
-                  <!-- 模型下拉（方案 A / C 显示于输入卡右下） -->
+                  <!-- 模型种类 -->
                   <div class="ai-ctl-wrap" id="composerModelWrap">
-                    <button type="button" class="ai-ctl-btn" id="modelTrigger" aria-expanded="false">
+                    <button type="button" class="ai-ctl-btn" id="modelTrigger" aria-expanded="false" title="切换模型">
                       <span id="modelBtnText">Sonnet 4.5</span>
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
                     </button>
                     <div class="ai-popover is-right" id="modelPopover"></div>
+                  </div>
+
+                  <!-- 思考强度（放在右侧，已删除 Off） -->
+                  <div class="ai-ctl-wrap" id="composerThinkWrap">
+                    <button type="button" class="ai-ctl-btn is-on" id="thinkTrigger" aria-expanded="false" title="Thinking effort">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z"/></svg>
+                      <span id="thinkBtnText">Medium</span>
+                    </button>
+                    <div class="ai-popover is-right" id="thinkPopover"></div>
                   </div>
 
                   <button type="button" class="ai-send-btn" id="sendBtn" aria-label="发送消息" title="发送消息（Enter）">
@@ -2676,10 +2632,6 @@ body[data-layout="codex"] .ai-ctx-ring {
 
             <!-- 空态下方快捷业务芯片（仅空态显示） -->
             <div class="ai-starter-chips" id="starterChips" hidden></div>
-
-            <div class="ai-composer-disclaimer" data-copy-key="disclaimer">
-              内容由 AI 基于系统数据生成，关键决策请核对来源与口径
-            </div>
           </div>
         </div>
 
@@ -2839,16 +2791,13 @@ body[data-layout="codex"] .ai-ctx-ring {
       agentHeroTitle: "交给我来分步完成",
       agentHeroDesc: "描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。",
       agentManualEnv: "或先创建一个空白任务环境",
-      placeholderChat: "给小特发消息…  输入 / 调指令，@ 引用数据",
-      placeholderAgent: "描述需要分步执行的任务…  输入 / 选技能，@ 引用数据",
-      stylePrefix: "风格",
-      thinkLabel: "深度思考",
+      placeholderChat: "给小特发消息…  输入 /技能 调用技能，@ 引用数据",
+      placeholderAgent: "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据",
+      thinkLabel: "思考",
       permRead: "仅查数",
       permPlan: "先计划后执行",
       permExec: "授权内自动执行",
-      skillBtn: "技能与范围",
-      actionBtn: "允许操作",
-      disclaimer: "内容由 AI 基于系统数据生成，关键决策请核对来源与口径",
+      permFull: "完全访问权限",
       stepSummary: "已查阅 2 项系统数据 · 0.21s",
       copyAction: "复制",
       canvasAction: "右侧展开",
@@ -2899,9 +2848,7 @@ body[data-layout="codex"] .ai-ctx-ring {
       permRead: "权限：只读查询",
       permPlan: "计划后确认",
       permExec: "授权内执行",
-      skillBtn: "技能与上下文",
-      actionBtn: "本轮动作",
-      disclaimer: "回答请结合数据来源与统计口径复核 · 输入 / 快捷命令 · @ 引用模块 · 支持拖拽/粘贴图片",
+      permFull: "完全访问权限",
       stepSummary: "本次查询依据 · 2 项工具",
       copyAction: "复制",
       canvasAction: "画布阅读",
@@ -2931,19 +2878,21 @@ body[data-layout="codex"] .ai-ctx-ring {
   const COPY_DIFF_ROWS = [
     ["顶栏与模式", "Chat / Agent", "对话 / 智能体", "消除生硬中英混排，运营同事一眼区分问答与多步执行"],
     ["顶栏与模式", "重新连接 / 环境代际 1/2", "绿点 已连接（代际收进详情）", "释放顶栏横向空间，避免后端概念干扰日常使用"],
+    ["顶栏与模式", "对话 / 文件 / 终端 三段切页", "已删除（仅保留轻量连接状态）", "聚焦主对话流与右侧画布，消除多余页签干扰"],
     ["侧边栏", "＋ 新对话 / 搜索会话…", "新建对话 / 搜索历史对话", "全站统一称「对话」，对齐 Claude / ChatGPT / DeepSeek"],
     ["侧边栏", "工作区 + 刺眼「管」方块字", "扩展工具 + 管理配置 分组", "普通工具与管理员能力自然分层，显著降低视觉杂乱度"],
     ["侧边栏", "全局记忆 / Skill 管理 / AI定时任务", "个人记忆 / 技能库 / 定时任务", "去除冗余 AI 前缀与中英夹杂，贴近成熟中文客户端"],
     ["侧边栏", "双行标题（Chat · 12/03）+ 文本符号 ✎★×", "单行清爽标题 + 悬停 SVG 图标", "减少列表噪声，仅运行中/异常会话展示状态微点"],
     ["空态引导", "有什么需要一起解决？+ 3 张说明卡片", "下午好，今天想分析什么？+ 居中大输入卡 + 4 枚意图芯片", "参考 Claude / DeepSeek 垂直居中空态，聚焦真实经营场景"],
     ["空态引导", "随时开始 Agent 任务 + 手动新建空闲环境", "交给我来分步完成（次要链接弱化建环境）", "避免暴露“隔离执行环境”等后端术语"],
-    ["输入与控件", "38 字长占位符", "给小特发消息… 输入 / 调指令，@ 引用数据", "长度减半，输入区清爽利落"],
+    ["输入与控件", "38 字长占位符", "给小特发消息… 输入 /技能 调用技能，@ 引用数据", "长度减半，输入区清爽利落"],
+    ["输入与控件", "添加图片/附件混在杂乱栏位", "左侧放置添加图片 + 添加文件图标（窄屏自动合为 +）", "直观高频操作在左，空间不足时单符号收拢不拥挤"],
     ["输入与控件", "提示词：通用助理 / 风格预设", "已删除（移除冗余风格选项）", "避免不必要的角色风格干扰，直接提问即可"],
-    ["输入与控件", "思考：默认（关/极简/低/中/高/很高/最高）", "Thinking：Auto / Off / Low / Medium / High / Extra High", "遵循 Claude / Codex 英文思考强度命名，更简短直观"],
-    ["输入与控件", "权限：只读查询 / 计划后确认 / 授权内执行", "仅查数 / 先计划后执行 / 授权内自动执行", "简明传递执行边界，详细说明收入弹层"],
-    ["输入与控件", "技能与上下文 / 本轮动作（允许操作）", "技能与范围（允许操作默认全部隐藏）", "默认隐藏写入动作入口，界面极致精简"],
+    ["输入与控件", "思考：默认（含 Off 关档位）", "移至对话框右侧（与模型并列）：Auto / Low / Medium / High / Extra High（已删 Off）", "遵循 Claude / Codex 英文思考强度与右侧排布习惯"],
+    ["输入与控件", "权限：只读查询 / 计划后确认 / 授权内执行", "仅查数 / 先计划后执行 / 授权内自动执行 / 完全访问权限", "智能体新增完全访问权限，满足连续自动执行需求"],
+    ["输入与控件", "技能与上下文 / 本轮动作（允许操作）", "改为 /技能 快捷触发（原「技能与范围」删除，允许操作默认全部隐藏）", "以 /技能 指令替代笨重菜单，工具栏极致精简"],
     ["输入与控件", "对话框正文 14.5~15px + 宽松段距", "正文与输入框 13px 紧凑排布 + 宽阅读栏（840~920px）", "单屏呈现更多沟通记录、数据表格与代码信息"],
-    ["输入与控件", "40+ 字底部功能罗列", "内容由 AI 基于系统数据生成，关键决策请核对来源与口径", "对齐 ChatGPT / Claude / DeepSeek 居中一行极简免责提示"],
+    ["输入与控件", "底部免责声明小字", "已删除（彻底移除底部提示行）", "进一步释放对话区域垂直可视高度"],
     ["消息与执行", "本次查询依据 · 2 项工具", "已查阅 2 项系统数据 · 0.21s", "类似 Claude / Perplexity 检索折叠条，顺滑不跳戏"],
     ["消息与执行", "每条底常驻 2.4 秒 · 正常完成 · 执行详情", "消息底栏轻量 ⓘ 2.4s 浮层", "正文底部零技术参数堆砌，需要时一键查看 Token 与口径"],
     ["消息与执行", "画布阅读 / 记入记忆", "右侧展开 / 记住这条", "更口语自然，配合图标悬停淡现"],
@@ -2951,24 +2900,17 @@ body[data-layout="codex"] .ai-ctx-ring {
   ];
 
   const MODELS = [
-    { id: "m-sonnet", name: "Sonnet 4.5", type: "vision", desc: "综合分析与识图推荐（默认）", isDefault: true, thinking: ["off", "low", "medium", "high"] },
-    { id: "m-pro", name: "Gemini Pro", type: "vision", desc: "长文档复盘与多表归纳", isDefault: false, thinking: ["off", "medium", "high", "xhigh"] },
-    { id: "m-text", name: "特能志 · 文本分析", type: "text", desc: "纯文本轻量快答（不支持识图）", isDefault: false, thinking: ["off"] },
+    { id: "m-sonnet", name: "Sonnet 4.5", type: "vision", desc: "综合分析与识图推荐（默认）", isDefault: true, thinking: ["low", "medium", "high"] },
+    { id: "m-pro", name: "Gemini Pro", type: "vision", desc: "长文档复盘与多表归纳", isDefault: false, thinking: ["medium", "high", "xhigh"] },
+    { id: "m-text", name: "特能志 · 文本分析", type: "text", desc: "纯文本轻量快答（不支持识图）", isDefault: false, thinking: [] },
   ];
 
   const THINK_LEVELS = [
     { id: "auto", label: "Auto", short: "Auto", oldLabel: "默认", hint: "沿用所选模型的默认思考配置" },
-    { id: "off", label: "Off", short: "Off", oldLabel: "关", hint: "关闭扩展思考，快速直出" },
     { id: "low", label: "Low", short: "Low", oldLabel: "低", hint: "轻量推理，适合简单查数" },
     { id: "medium", label: "Medium", short: "Medium", oldLabel: "中", hint: "均衡推理，适合日常分析（推荐）" },
     { id: "high", label: "High", short: "High", oldLabel: "高", hint: "深度推理，适合复杂经营诊断" },
     { id: "xhigh", label: "Extra High", short: "XHigh", oldLabel: "很高", hint: "最高强度推理（需模型支持）" },
-  ];
-
-  const AGENT_SKILLS = [
-    { id: "category-review", name: "月度品类经营复盘", desc: "按 ERP 品牌与品类汇总净销售、销量与大毛利率" },
-    { id: "stockout-check", name: "多仓缺货补货预警", desc: "核对京东仓、天猫履约仓、广东仓与自营仓健康分布" },
-    { id: "jd-promo", name: "京东 7 日推广诊断", desc: "分 SKU 核验花费、投产比与转化异常" },
   ];
 
   const ARTIFACT_DATA = [
@@ -2980,10 +2922,11 @@ body[data-layout="codex"] .ai-ctx-ring {
   ];
 
   const SLASH_ITEMS = [
-    { id: "s1", label: "/new 开启新话题", hint: "插入上下文断点，保留历史但不带入后续推理", tag: "快捷", kind: "replace", val: "新话题" },
-    { id: "s2", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读查询工具", tag: "快捷", kind: "replace", val: "帮助" },
-    { id: "s3", label: "/skill:category-review", hint: "调用月度品类经营复盘技能包", tag: "技能", kind: "replace", val: "/skill:category-review 帮我复盘 11 月核心品类毛利" },
-    { id: "s4", label: "/skill:stockout-check", hint: "调用多仓缺货补货预警技能包", tag: "技能", kind: "replace", val: "/skill:stockout-check 排查广东仓紧急补货 SKU" },
+    { id: "s1", label: "/技能:月度品类经营复盘", hint: "按 ERP 品牌与品类汇总净销售、销量与大毛利率", tag: "技能", kind: "replace", val: "/技能:月度品类经营复盘 帮我复盘 11 月核心品类毛利" },
+    { id: "s2", label: "/技能:多仓缺货补货预警", hint: "核对京东仓、天猫履约仓、广东仓与自营仓健康分布", tag: "技能", kind: "replace", val: "/技能:多仓缺货补货预警 排查广东仓紧急补货 SKU" },
+    { id: "s3", label: "/技能:京东7日推广诊断", hint: "分 SKU 核验花费、投产比与转化异常", tag: "技能", kind: "replace", val: "/技能:京东7日推广诊断 诊断旗舰店近 7 日投产比" },
+    { id: "s4", label: "/new 开启新话题", hint: "插入上下文断点，保留历史但不带入后续推理", tag: "快捷", kind: "replace", val: "新话题" },
+    { id: "s5", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读查询工具", tag: "快捷", kind: "replace", val: "帮助" },
   ];
 
   const AT_ITEMS = [
@@ -2997,7 +2940,6 @@ body[data-layout="codex"] .ai-ctx-ring {
     layout: "claude",
     copyMode: "new",
     mode: "chat",
-    agentPanel: "chat",
     sideCollapsed: false,
     mobileSideOpen: false,
     toolsCollapsed: false,
@@ -3008,9 +2950,9 @@ body[data-layout="codex"] .ai-ctx-ring {
     modelId: "m-sonnet",
     thinkLevel: "medium",
     agentPerm: "plan",
-    selectedSkills: ["category-review"],
     pageContext: false,
     pendingImages: [],
+    pendingFiles: [],
     canvasOpen: true,
     canvasView: "bar",
     canvasMetric: "sales",
@@ -3339,17 +3281,14 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     const conv = activeConv();
     const msgs = conv ? conv.messages : [];
     const isEmpty = msgs.length === 0;
-    const isAgentChatPanel = state.mode === "chat" || state.agentPanel === "chat";
 
     $("aiMain").classList.toggle("has-messages", !isEmpty);
-    $("conversationCol").classList.toggle("is-empty-centered", isEmpty && isAgentChatPanel);
-    $("chatScroll").hidden = !isAgentChatPanel;
-    $("composerShell").hidden = !isAgentChatPanel;
-    $("agentFilesPanel").classList.toggle("is-open", state.mode === "agent" && state.agentPanel === "files");
-    $("agentTerminalPanel").classList.toggle("is-open", state.mode === "agent" && state.agentPanel === "terminal");
+    $("conversationCol").classList.toggle("is-empty-centered", isEmpty);
+    $("chatScroll").hidden = false;
+    $("composerShell").hidden = false;
 
     const starterEl = $("starterChips");
-    if (isEmpty && isAgentChatPanel) {
+    if (isEmpty) {
       const isAgent = state.mode === "agent";
       $("messagesContainer").innerHTML = `
         <div class="ai-empty-hero">
@@ -3427,7 +3366,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       const agentDoneBar = m.agentDone ? `
         <div class="ai-agent-done-bar" role="status">
           <strong>${esc(dict.agentDone)}</strong>
-          <button type="button" data-open-agent-files="true">11月重点品类毛利复盘表.xlsx</button>
+          <button type="button" data-open-canvas="table">11月重点品类毛利复盘表.xlsx</button>
           <button type="button" data-toast="共记录 6 条受控沙箱执行步骤（合成演示）">${esc(dict.agentSteps)}</button>
         </div>
       ` : "";
@@ -3517,38 +3456,36 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     document.querySelectorAll("[data-switch-mode]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.getAttribute("data-switch-mode") === state.mode);
     });
-    document.querySelectorAll("[data-agent-panel]").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.getAttribute("data-agent-panel") === state.agentPanel);
-    });
 
-    // 对话 / 智能体专属控件显隐（风格已删除；允许操作默认全部隐藏）
+    // 对话 / 智能体专属控件显隐（风格已删除；技能改为 /技能；允许操作默认全部隐藏）
     const isAgent = state.mode === "agent";
-    $("agentSkillWrap").hidden = !isAgent;
 
     $("thinkBtnText").textContent = state.copyMode === "old"
       ? `${dict.thinkLabel}：${think.oldLabel}`
       : think.short;
-    $("thinkTrigger").classList.toggle("is-on", state.thinkLevel !== "off");
+    $("thinkTrigger").classList.add("is-on");
 
-    const permText = !isAgent
-      ? dict.permRead
-      : (state.agentPerm === "plan" ? dict.permPlan : dict.permExec);
+    const agentPermMap = {
+      plan: dict.permPlan,
+      execute: dict.permExec,
+      full_access: dict.permFull,
+    };
+    const permText = !isAgent ? dict.permRead : (agentPermMap[state.agentPerm] || dict.permPlan);
     $("permBtnText").textContent = permText;
-
-    $("agentSkillText").textContent = state.selectedSkills.length
-      ? `${dict.skillBtn} (${state.selectedSkills.length})`
-      : dict.skillBtn;
-    $("agentSkillTrigger").classList.toggle("is-on", state.selectedSkills.length > 0);
+    $("permTrigger").classList.toggle("is-on", isAgent && state.agentPerm === "full_access");
 
     $("modelBtnText").textContent = `${model.name}${model.type === "vision" ? "" : " · 纯文本"}`;
 
-    // 托盘与视觉防呆
+    // 托盘与视觉防呆（支持图片与文件附件）
     const trayItems = [];
     if (state.pageContext) {
       trayItems.push(`<span class="ai-tray-chip"><span>页面条件：销售分析 · 2026-11-01 至 2026-11-30</span><button type="button" id="removePageCtxBtn" aria-label="移除页面上下文">×</button></span>`);
     }
     for (const img of state.pendingImages) {
       trayItems.push(`<span class="ai-tray-chip">${iconSvg("image")}<span>${esc(img.name)} (${esc(img.size)})</span><button type="button" data-remove-img="${img.id}" aria-label="移除图片">×</button></span>`);
+    }
+    for (const file of state.pendingFiles) {
+      trayItems.push(`<span class="ai-tray-chip">${iconSvg("doc")}<span>${esc(file.name)} (${esc(file.size)})</span><button type="button" data-remove-file="${file.id}" aria-label="移除文件">×</button></span>`);
     }
     $("trayChips").innerHTML = trayItems.join("");
     const needVisionGuard = state.pendingImages.length > 0 && model.type !== "vision";
@@ -3561,7 +3498,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     $("detailContextSummary").textContent = state.pageContext ? "销售分析 · 2026-11-01 至 2026-11-30（全平台）" : "未附加页面筛选条件";
 
     // 发送按钮可用状态
-    const hasDraft = $("composerInput").value.trim().length > 0 || state.pendingImages.length > 0;
+    const hasDraft = $("composerInput").value.trim().length > 0 || state.pendingImages.length > 0 || state.pendingFiles.length > 0;
     $("sendBtn").disabled = !state.sending && !hasDraft;
 
     renderPopovers();
@@ -3614,7 +3551,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       }).join("")}
     `;
 
-    // 权限 Popover
+    // 权限 Popover（智能体新增「完全访问权限」）
     if (state.mode === "chat") {
       $("permPopover").innerHTML = `
         <h4>本对话执行权限</h4>
@@ -3634,19 +3571,12 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
           <span class="ai-pop-radio"></span>
           <span><strong>${esc(dict.permExec)}</strong><small>在账号授权范围内执行已批准步骤</small></span>
         </button>
+        <button type="button" class="ai-pop-option${state.agentPerm === "full_access" ? " is-selected" : ""}" data-pick-perm="full_access">
+          <span class="ai-pop-radio"></span>
+          <span><strong>${esc(dict.permFull)}</strong><small>自动规划并连续执行文件、分析与多步工具调用，无需逐步确认</small></span>
+        </button>
       `;
     }
-
-    // Agent 技能与范围（允许操作默认全部隐藏）
-    $("agentSkillPopover").innerHTML = `
-      <h4>受管分析技能（最多选 3 项）</h4>
-      ${AGENT_SKILLS.map((sk) => `
-        <label class="ai-pop-check">
-          <input type="checkbox" data-toggle-skill="${sk.id}" ${state.selectedSkills.includes(sk.id) ? "checked" : ""}>
-          <span><strong>${esc(sk.name)}</strong><small>${esc(sk.desc)}</small></span>
-        </label>
-      `).join("")}
-    `;
   }
 
   function renderCanvas() {
@@ -3880,7 +3810,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
   function sendDemoMessage(overrideText) {
     const inp = $("composerInput");
     const text = (overrideText !== undefined ? overrideText : inp.value).trim();
-    if (!text && !state.pendingImages.length) return;
+    if (!text && !state.pendingImages.length && !state.pendingFiles.length) return;
     if (state.sending) return;
 
     let conv = activeConv();
@@ -3906,12 +3836,16 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       id: `u-${Date.now()}`,
       role: "user",
       time: "刚刚",
-      attachments: state.pendingImages.map((img) => ({ name: img.name, size: img.size })),
-      content: text || "请帮我分析这张图片的内容与重点。",
+      attachments: [
+        ...state.pendingImages.map((img) => ({ name: img.name, size: img.size })),
+        ...state.pendingFiles.map((f) => ({ name: f.name, size: f.size })),
+      ],
+      content: text || "请帮我分析这份附件的内容与重点。",
     };
     conv.messages.push(userMsg);
     inp.value = "";
     state.pendingImages = [];
+    state.pendingFiles = [];
     autoResizeInput();
 
     const liveId = `a-${Date.now()}`;
@@ -4006,7 +3940,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     if (sceneBtn) {
       const scene = sceneBtn.getAttribute("data-set-scene");
       state.activeSubview = "";
-      state.agentPanel = "chat";
       if (scene === "empty") {
         state.activeConvId = "";
         state.mode = "chat";
@@ -4054,7 +3987,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       if (conv) {
         state.activeConvId = conv.id;
         state.mode = conv.mode;
-        state.agentPanel = "chat";
         state.activeSubview = "";
         state.mobileSideOpen = false;
         state.canvasOpen = conv.id === "c-1";
@@ -4097,15 +4029,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     const modeBtn = target.closest("[data-switch-mode]");
     if (modeBtn) {
       state.mode = modeBtn.getAttribute("data-switch-mode");
-      state.agentPanel = "chat";
       closeAllPopovers();
-      renderAll();
-      return;
-    }
-
-    const agentPanelBtn = target.closest("[data-agent-panel]");
-    if (agentPanelBtn) {
-      state.agentPanel = agentPanelBtn.getAttribute("data-agent-panel");
       renderAll();
       return;
     }
@@ -4157,12 +4081,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       state.canvasView = openCanvasBtn.getAttribute("data-open-canvas") || "bar";
       state.canvasOpen = true;
       state.detailsOpen = false;
-      renderAll();
-      return;
-    }
-
-    if (target.closest("[data-open-agent-files]")) {
-      state.agentPanel = "files";
       renderAll();
       return;
     }
@@ -4220,6 +4138,14 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       return;
     }
 
+    const rmFileBtn = target.closest("[data-remove-file]");
+    if (rmFileBtn) {
+      const id = rmFileBtn.getAttribute("data-remove-file");
+      state.pendingFiles = state.pendingFiles.filter((f) => f.id !== id);
+      renderHeaderAndComposer();
+      return;
+    }
+
     if (target.closest("#removePageCtxBtn")) {
       state.pageContext = false;
       renderHeaderAndComposer();
@@ -4233,20 +4159,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     if (!target.closest("[data-toggle-exec], .ai-exec-pop") && state.openExecId) {
       state.openExecId = "";
       renderMessages();
-    }
-  });
-
-  document.addEventListener("change", (event) => {
-    const target = event.target instanceof HTMLElement ? event.target : null;
-    if (!target) return;
-    if (target.matches("[data-toggle-skill]")) {
-      const id = target.getAttribute("data-toggle-skill");
-      if (target.checked) {
-        if (!state.selectedSkills.includes(id)) state.selectedSkills.push(id);
-      } else {
-        state.selectedSkills = state.selectedSkills.filter((x) => x !== id);
-      }
-      renderHeaderAndComposer();
     }
   });
 
@@ -4324,7 +4236,32 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
   $("thinkTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("thinkPopover", e.currentTarget); });
   $("permTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("permPopover", e.currentTarget); });
   $("modelTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("modelPopover", e.currentTarget); });
-  $("agentSkillTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("agentSkillPopover", e.currentTarget); });
+
+  const addDemoImage = () => {
+    state.pendingImages.push({ id: `img-${Date.now()}`, name: "商用切片机主图.png", size: "214 KB" });
+    closeAllPopovers();
+    renderHeaderAndComposer();
+    showToast("已添加演示图片；切至「特能志 · 文本分析」可测试视觉防呆提示");
+  };
+  const addDemoFile = () => {
+    state.pendingFiles.push({ id: `file-${Date.now()}`, name: "11月推广明细表.xlsx", size: "128 KB" });
+    closeAllPopovers();
+    renderHeaderAndComposer();
+    showToast("已添加演示文件：11月推广明细表.xlsx");
+  };
+
+  $("quickAddImageBtn").addEventListener("click", addDemoImage);
+  $("quickAddFileBtn").addEventListener("click", addDemoFile);
+  $("slashSkillBtn").addEventListener("click", () => {
+    closeAllPopovers();
+    const inp = $("composerInput");
+    inp.value = "/技能";
+    state.mentionDismissed = false;
+    state.mentionActiveIdx = 0;
+    renderMentions();
+    renderHeaderAndComposer();
+    inp.focus();
+  });
 
   $("titleActionRename").addEventListener("click", () => {
     closeAllPopovers();
@@ -4346,26 +4283,12 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     renderAll();
   });
 
-  $("demoAddImageBtn").addEventListener("click", () => {
-    state.pendingImages.push({ id: `img-${Date.now()}`, name: "商用切片机主图.png", size: "214 KB" });
-    closeAllPopovers();
-    renderHeaderAndComposer();
-    showToast("已添加演示图片；切至「特能志 · 文本分析」可测试视觉防呆提示");
-  });
+  $("demoAddImageBtn").addEventListener("click", addDemoImage);
+  $("demoAddFileBtn").addEventListener("click", addDemoFile);
   $("demoAddPageCtxBtn").addEventListener("click", () => {
     state.pageContext = true;
     closeAllPopovers();
     renderHeaderAndComposer();
-  });
-  $("demoInsertSlashBtn").addEventListener("click", () => {
-    closeAllPopovers();
-    const inp = $("composerInput");
-    inp.value = "/";
-    state.mentionDismissed = false;
-    state.mentionActiveIdx = 0;
-    renderMentions();
-    renderHeaderAndComposer();
-    inp.focus();
   });
   $("demoInsertAtBtn").addEventListener("click", () => {
     closeAllPopovers();
@@ -4397,11 +4320,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     renderCanvas();
   });
   $("canvasExportBtn").addEventListener("click", () => showToast("已复制画布明细数据（演示）"));
-  $("openReportFromFilesBtn").addEventListener("click", () => {
-    state.canvasView = "report";
-    state.canvasOpen = true;
-    renderCanvas();
-  });
 
   $("detailsBtn").addEventListener("click", () => {
     state.detailsOpen = !state.detailsOpen;
