@@ -147,9 +147,17 @@ def verify_tables(cursor, *, installed=True, permissions=True):
         raise ValueError("AI158 exact table/function/index/constraint/owner/ACL catalog differs")
 
 
-def verify_catalog(cursor, *, installed=True, permissions=True):
+def verify_catalog(cursor, *, installed=True, permissions=True, parent_permissions=True):
+    """``parent_permissions`` is independent of this generation's own ``permissions``.
+
+    AI158's own two tables are schema-only (no grant either), so the two
+    knobs usually move together; but the 2026-12-03 jd-logistics unit gave
+    its *parent* (workflow_automation / 156) its own real grant, so a caller
+    that already knows whether that grant has been provisioned yet must be
+    able to say so without changing anything about AI158's own expectation.
+    """
     import workflow_automation_catalog as parent
-    parent.verify_catalog(cursor, installed=True, permissions=True)
+    parent.verify_catalog(cursor, installed=True, permissions=parent_permissions)
     verify_tables(cursor, installed=installed, permissions=permissions)
 
 

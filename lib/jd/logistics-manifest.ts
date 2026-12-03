@@ -118,5 +118,8 @@ export function jdLogisticsHelperRequestError(stage: string, busy: boolean, rout
   if (route === "/jd-logistics/run" && ["planned", "executed"].includes(stage)) return null;
   if (route === "/jd-logistics/verify" && ["executed", "verified", "completed"].includes(stage)) return null;
   if (route === "/jd-logistics/notify" && ["verified", "completed"].includes(stage)) return null;
+  // Single self-contained call (plan B autoimport task): no plan/run/verify/notify sequence,
+  // so it only admits a fresh claim that has not started any of the legacy n8n steps.
+  if (route === "/jd-logistics/autoimport-run" && stage === "ready") return null;
   return { error: "jd_logistics_stage_mismatch" };
 }

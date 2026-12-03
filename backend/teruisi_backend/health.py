@@ -751,7 +751,20 @@ WORKFLOW_WRITER_TABLE_PRIVILEGES = {
     "sales_order_lines": ("SELECT",),
     "sales_import_batches": ("SELECT",),
     "erp_product_master": ("SELECT",),
+    # 2026-12-03 jd-logistics task-queue unit (方案 B): the writer claims/
+    # heartbeats/reports autoimport tasks into these three tables.
+    # automation_modules deliberately gets SELECT only -- the writer never
+    # inserts/updates module registry rows (docs/jd-logistics-task-queue-20261203/方案.md
+    # "不写 automation_modules 行").
+    "automation_logical_runs": ("SELECT", "INSERT", "UPDATE"),
+    "automation_attempts": ("SELECT", "INSERT", "UPDATE"),
+    "automation_module_results": ("SELECT", "INSERT", "UPDATE"),
+    "automation_modules": ("SELECT",),
 }
+# Only automation_module_results has a BigAutoField id; the other three key on
+# UUID or CharField (see backend/workflow/automation_models.py), matching the
+# "Only this table has a BigAutoField" comment in tools/workflow_automation_catalog.py.
+WORKFLOW_WRITER_AUTO_ID_TABLES = ("automation_module_results",)
 REQUIRED_CUSTOMER_SERVICE_COLUMNS = {
     "customer_service_import_batches": {
         "id", "shop_name", "status", "raw_file_hash", "import_hash", "content_hash",
@@ -2101,6 +2114,16 @@ def _validate_workflow_writer_permissions(cursor) -> None:
         )
         if any(granted and privilege not in allowed for privilege, granted in actual.items()):
             raise ReadinessError("workflow_writer_database_privilege_excessive")
+    for table in WORKFLOW_WRITER_AUTO_ID_TABLES:
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [table])
+        sequence = cursor.fetchone()[0]
+        if sequence:
+            cursor.execute(
+                "SELECT has_sequence_privilege(current_user, %s, 'USAGE')",
+                [sequence],
+            )
+            if cursor.fetchone()[0] is not True:
+                raise ReadinessError("workflow_writer_database_privilege_missing")
 
 
 def _validate_erp_reference_schema(cursor, *, writer: bool) -> None:

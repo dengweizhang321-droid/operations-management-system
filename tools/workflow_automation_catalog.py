@@ -1,13 +1,32 @@
-"""Exact PostgreSQL17 workflow automation projection schema; owner-only tables.
+"""Exact PostgreSQL17 workflow automation projection schema; two frozen ACL states.
 
 This generation adopts two migrations that were already merged to main by the
 京准通 B1 / 京东客服链 B4 feature work. It freezes their resulting structure as
-an expectation; it does not design new structure. No role grant is issued here
-because neither migration issues one and neither
-teruisi_backend.health.WORKFLOW_WRITER_TABLE_PRIVILEGES nor
-tools/django-workflow-service.ps1 lists any automation_* table, so the adopted
-tables stay owner-only. That owner-only state is the expectation this catalogue
-asserts, not an omission.
+an expectation; it does not design new structure.
+
+ACL has two reviewed states, both exact (never a subset/superset match):
+
+* owner-only (``permissions=False``): neither migration issues a role grant,
+  so immediately after schema install the adopted tables are owner-only. This
+  is also every historical backup's state before the 2026-12-03 jd-logistics
+  task-queue unit, since no role grant had been issued until then.
+* provisioned (``permissions=True``, the default): the 2026-12-03 unit grants
+  ``teruisi_workflow_writer`` SELECT/INSERT/UPDATE on the three row-bearing
+  tables (SELECT-only on the code-side ``automation_modules`` registry — it
+  is never written by the writer role, matching the "no automation_modules
+  row" decision in docs/jd-logistics-task-queue-20261203/方案.md) plus SEQUENCE
+  USAGE on ``automation_module_results_id_seq``, and grants
+  ``teruisi_workflow_reader`` SELECT on all four tables so the existing
+  read-only ``automation-runs`` endpoints (backend/workflow/automation_run_views.py)
+  can actually read them. Both grants are embedded in
+  tools/django-workflow-service.ps1's ProvisionRoles here-string, and
+  teruisi_backend.health.WORKFLOW_WRITER_TABLE_PRIVILEGES carries the same
+  writer expectation for runtime readiness.
+
+Callers choose which of the two exact states to expect; there is no partial
+or "at least" comparison. See tools/postgres_no_key_backup.py's
+``workflow_automation_permissions`` parameter for how the nightly backup
+chooses between them without being retried or defaulted silently.
 """
 import importlib
 import json
@@ -28,6 +47,26 @@ TABLES = tuple(sorted(("automation_logical_runs", "automation_modules",
 SEQUENCE_TABLE = "automation_module_results"
 REGISTRY_TABLE = "automation_modules"
 EMPTY_TABLES = tuple(name for name in TABLES if name != REGISTRY_TABLE)
+# Rows granted to the two workflow roles once ProvisionRoles has run; absent
+# entirely from the owner-only state. Kept as an explicit allow-list (rather
+# than "any extra grantee") so an unreviewed third grantee still fails closed.
+_PROVISIONED_TABLE_GRANTS = {
+    "automation_modules": (("teruisi_workflow_reader", "SELECT", False),
+                            ("teruisi_workflow_writer", "SELECT", False)),
+    "automation_logical_runs": (("teruisi_workflow_reader", "SELECT", False),
+                                 ("teruisi_workflow_writer", "INSERT", False),
+                                 ("teruisi_workflow_writer", "SELECT", False),
+                                 ("teruisi_workflow_writer", "UPDATE", False)),
+    "automation_attempts": (("teruisi_workflow_reader", "SELECT", False),
+                             ("teruisi_workflow_writer", "INSERT", False),
+                             ("teruisi_workflow_writer", "SELECT", False),
+                             ("teruisi_workflow_writer", "UPDATE", False)),
+    "automation_module_results": (("teruisi_workflow_reader", "SELECT", False),
+                                   ("teruisi_workflow_writer", "INSERT", False),
+                                   ("teruisi_workflow_writer", "SELECT", False),
+                                   ("teruisi_workflow_writer", "UPDATE", False)),
+}
+_PROVISIONED_SEQUENCE_GRANT = ("teruisi_sales_owner", "S", "p", "USAGE", False, "teruisi_workflow_writer")
 
 
 def registry_rows():
@@ -112,12 +151,35 @@ def sequence_catalog(cursor):
     return {"name": sequence, "acl": cursor.fetchall()}
 
 
+def _owner_only_table_acl(table, wanted_acl):
+    """The exact pre-provisioning ACL: wanted_acl minus the reviewed grant rows.
+
+    Not "drop ACL from the comparison" -- the owner-only state is itself a
+    reviewed expectation and must be matched exactly, including rejecting any
+    unreviewed grantee that is neither OWNER nor one of the two workflow roles.
+    """
+    granted = set(_PROVISIONED_TABLE_GRANTS.get(table, ()))
+    owner_rows = [row for row in wanted_acl if tuple(row) not in granted]
+    if any(tuple(row) in granted for row in owner_rows):  # pragma: no cover - defensive
+        raise ValueError("Workflow156 owner-only baseline overlaps provisioned grant rows")
+    return owner_rows
+
+
+def _owner_only_sequence_acl(wanted_acl):
+    granted = _PROVISIONED_SEQUENCE_GRANT
+    return [row for row in wanted_acl if tuple(row) != granted]
+
+
 def verify_tables(cursor, *, installed=True, permissions=True):
     """This generation's own four tables only; no parent recursion.
 
     verify_receipt_generation already walks every ancestor catalogue itself, so
     it calls this narrow form -- the same split sales_preflight_catalog uses
     between verify_index and verify_catalog.
+
+    ``permissions`` selects which of the two reviewed ACL states (see the
+    module docstring) the actual database must match exactly; it is never a
+    "skip ACL" switch -- both states are precise allow-lists.
     """
     cursor.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         "WHERE n.nspname='public' AND relname LIKE 'automation\\_%%' "
@@ -131,17 +193,13 @@ def verify_tables(cursor, *, installed=True, permissions=True):
     for table in TABLES:
         wanted = reference[table]
         if not permissions:
-            actual[table].pop("acl")
-            wanted = {key: value for key, value in wanted.items() if key != "acl"}
+            wanted = {**wanted, "acl": _owner_only_table_acl(table, wanted["acl"])}
         if actual[table] != wanted:
             raise ValueError("Workflow156 schema/owner/index/constraint/ACL differs: " + table)
     actual_sequence = json.loads(json.dumps(sequence_catalog(cursor)))
     wanted_sequence = reference["sequence"]
     if not permissions:
-        actual_sequence = {"name": actual_sequence["name"],
-                           "identity": sorted({tuple(row[:3]) for row in actual_sequence["acl"] if row[-1] == "OWNER"})}
-        wanted_sequence = {"name": wanted_sequence["name"],
-                           "identity": sorted({tuple(row[:3]) for row in wanted_sequence["acl"] if row[-1] == "OWNER"})}
+        wanted_sequence = {**wanted_sequence, "acl": _owner_only_sequence_acl(wanted_sequence["acl"])}
     if actual_sequence != wanted_sequence:
         raise ValueError("Workflow156 sequence ownership or exact privileges differ")
 

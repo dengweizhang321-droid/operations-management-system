@@ -11,7 +11,7 @@ import { JD_LOGISTICS_PATH } from "../lib/inventory/jd-logistics-contract";
 import { assertLogisticsEnabledProducts, assertLogisticsExport, assertLogisticsManifest, assertLogisticsReceipt, logisticsContentHash, logisticsPlanHash, logisticsRawHash,
   type JdLogisticsManifest, type JdLogisticsNotificationResult, type JdLogisticsOperation, type JdLogisticsReceipt } from "../lib/jd/logistics-manifest";
 import { canonicalLogisticsJson, jdLogisticsProtocol, logisticsHash, parseJdLogisticsConfig, parseJdLogisticsSettings, planJdLogisticsNotifications, selectJdLogisticsOperations, validLogisticsDate,
-  type JdLogisticsConfig, type JdLogisticsExportOptions, type JdLogisticsExportResult } from "../lib/jd/logistics-policy";
+  type JdLogisticsConfig, type JdLogisticsExportOptions, type JdLogisticsExportResult, type JdLogisticsSettings } from "../lib/jd/logistics-policy";
 
 import { closeJdLogisticsZeroEffectPlan, reconcileJdLogisticsZeroEffectClosures, ZeroEffectRefusal } from "./jd-logistics-zero-effect-closure";
 
@@ -183,8 +183,74 @@ export function publicJdLogisticsPlan(plan: JdLogisticsManifest) {
       ...(plan.notification.result?.reason ? { reason: plan.notification.result.reason } : {}) },
     businessUnitCount: new Set(plan.operations.map(op => op.businessUnitCode)).size };
 }
+type Exporter = (options: JdLogisticsExportOptions) => Promise<JdLogisticsExportResult>;
+type Persist = (plan: JdLogisticsManifest) => Promise<void>;
+/** Single-source export → download-evidence check → parse. Mutates `operation` through
+ * stages `exporting` → `downloaded` → `validated`, persisting at each transition exactly as
+ * the historical inline loop did. Shared verbatim by the n8n run path and the autoimport runner;
+ * `persist` and `downloadDirectory` let a caller keep its own manifest and download tree instead
+ * of the legacy `outputs/jd-logistics-pipeline/` location. */
+export async function exportAndValidateLogisticsOperation(
+  plan: JdLogisticsManifest, operation: JdLogisticsOperation, options: Dependencies,
+  current: { stores: JdStore[] }, assertOwner: () => Promise<void>, exporter?: Exporter,
+  persistPlan: Persist = plan => persist(options.root, plan), downloadDirectory?: string,
+) {
+  operation.stage = "exporting"; await persistPlan(plan);
+  const directory = downloadDirectory ?? path.join(paths(options.root).directory, "downloads", plan.runId, operation.operationId);
+  await mkdir(directory, { recursive: true });
+  const exportFn = exporter ?? (await import("./jd-logistics-export")).exportJdLogistics;
+  const result = await exportFn({ ...collectionDateContext(plan), root: options.root, runId: plan.runId, executionId: options.executionId,
+    operationId: operation.operationId, store: current.stores.find(store => store.storeKey === operation.collectorStoreKey)!,
+    sourceKind: operation.sourceKind, departmentId: operation.departmentId, businessUnitCode: operation.businessUnitCode,
+    rangeStart: operation.rangeStart, rangeEnd: operation.rangeEnd, warehouseCode: operation.warehouseCode,
+    ...(operation.sourceStatus === "enabled" ? { sourceStatus: "enabled" as const } : {}),
+    contractVersion: operation.contractVersion, downloadDirectory: directory, assertOwner });
+  await assertOwner(); assertLogisticsExport(operation, result, options.now ?? new Date(), plan);
+  const { bytes, relativePath } = await controlledBytes(options.root, plan, operation, result.filePath);
+  const evidence = { taskIdentity: result.taskIdentity, complete: result.complete, browserClosed: result.browserClosed, collectedAt: result.collectedAt,
+    ...(result.sourceAsOf ? { sourceAsOf: result.sourceAsOf } : {}), ...(result.sourceStatus ? { sourceStatus: result.sourceStatus } : {}),
+    identityEvidence: result.identityEvidence, scope: result.scope, contractVersion: result.contractVersion };
+  operation.export = { ...evidence, relativePath, rawFileHash: logisticsRawHash(bytes), bytes: bytes.length };
+  operation.stage = "downloaded"; await persistPlan(plan);
+  const rows = parseJdLogisticsSourceFile(bytes, operation.sourceKind, operation.businessUnitCode,
+    { ...collectionDateContext(plan), collectedAt: result.collectedAt, allowDeclaredBusinessUnit: true });
+  if (operation.sourceKind === "shop_products") assertLogisticsEnabledProducts(rows);
+  operation.contentHash = logisticsContentHash(rows); operation.rowCount = rows.length; operation.parserVersion = parserVersion;
+  operation.stage = "validated"; await persistPlan(plan);
+  return rows;
+}
+/** Full-file reread + hash recheck → import → receipt assertion for one already-validated
+ * source. `precedingReceipt` is the most recent receipt among earlier operations in this plan
+ * sharing the same department/sourceKind (there is at most one such operation per plan today,
+ * since each run selects one scope per department+sourceKind); callers with only one operation
+ * for a given department/sourceKind pass `undefined`. Mutates `operation` through `importing` →
+ * `imported`, persisting at each transition exactly as the historical inline loop did. */
+export async function importValidatedLogisticsOperation(
+  plan: JdLogisticsManifest, operation: JdLogisticsOperation, options: Dependencies,
+  rows: ReturnType<typeof parseJdLogisticsSourceFile>, assertOwner: () => Promise<void>, precedingReceipt?: JdLogisticsReceipt,
+  persistPlan: Persist = plan => persist(options.root, plan),
+) {
+  const bytes = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation));
+  if (logisticsRawHash(bytes.bytes) !== operation.export!.rawFileHash) throw new Error("JD_LOGISTICS_DOWNLOAD_CHANGED");
+  if (logisticsContentHash(rows) !== operation.contentHash) throw new Error("JD_LOGISTICS_PARSED_CONTENT_CHANGED");
+  operation.stage = "importing"; await persistPlan(plan);
+  const payload = await api(options, plan.baseUrl, new URLSearchParams(), { operation: "import", departmentId: operation.departmentId,
+    businessUnitCode: operation.businessUnitCode, sourceKind: operation.sourceKind, rangeStart: operation.rangeStart, rangeEnd: operation.rangeEnd,
+    warehouseCode: operation.warehouseCode, rawFileHash: operation.export!.rawFileHash, fileName: path.basename(fileFor(options.root, operation)),
+    complete: true, expectedScopeRevision: precedingReceipt?.scopeRevision ?? operation.initialScopeRevision, origin: "workflow", storeKey: operation.collectorStoreKey,
+    identityEvidence: operation.export!.identityEvidence, collectedAt: operation.export!.collectedAt,
+    ...(operation.export!.sourceAsOf ? { sourceAsOf: operation.export!.sourceAsOf } : {}),
+    collectorEvidence: { ...collectionDateContext(plan), runId: plan.runId, executionId: plan.executionId, protocol: jdLogisticsProtocol }, rows });
+  const receipt = stableReceipt(payload);
+  assertLogisticsReceipt(operation, receipt); await assertOwner();
+  if (receipt.collectedAt === undefined || Date.parse(receipt.collectedAt) !== Date.parse(operation.export!.collectedAt)
+    || canonicalLogisticsJson(receipt.collectorEvidence) !== canonicalLogisticsJson({ ...collectionDateContext(plan), runId: plan.runId, executionId: plan.executionId, protocol: jdLogisticsProtocol })
+    || operation.export!.sourceAsOf !== undefined && receipt.sourceAsOf !== operation.export!.sourceAsOf) throw new Error("JD_LOGISTICS_COLLECTOR_RECEIPT_MISMATCH");
+  operation.receipt = receipt; operation.stage = "imported"; await persistPlan(plan);
+  return receipt;
+}
 export async function runJdLogisticsN8nPlan(reference: Pick<JdLogisticsManifest, "runId" | "planHash">, options: Dependencies & {
-  exporter?: (options: JdLogisticsExportOptions) => Promise<JdLogisticsExportResult>;
+  exporter?: Exporter;
 }) {
   return withJackyunRunLock({ runId: reference.runId, purpose: "jd-logistics-run", lockDirectory: paths(options.root).lock }, async lock => {
     const plan = await loadOwned(options, reference);
@@ -198,53 +264,15 @@ export async function runJdLogisticsN8nPlan(reference: Pick<JdLogisticsManifest,
       for (const operation of plan.operations) {
         activeOperation = operation;
         const current = await assertPolicy(options, plan); await assertOwner();
-        operation.stage = "exporting"; await persist(options.root, plan);
-        const downloadDirectory = path.join(paths(options.root).directory, "downloads", plan.runId, operation.operationId);
-        await mkdir(downloadDirectory, { recursive: true });
-        const exporter = options.exporter ?? (await import("./jd-logistics-export")).exportJdLogistics;
-        const result = await exporter({ ...collectionDateContext(plan), root: options.root, runId: plan.runId, executionId: options.executionId,
-          operationId: operation.operationId, store: current.stores.find(store => store.storeKey === operation.collectorStoreKey)!,
-          sourceKind: operation.sourceKind, departmentId: operation.departmentId, businessUnitCode: operation.businessUnitCode,
-          rangeStart: operation.rangeStart, rangeEnd: operation.rangeEnd, warehouseCode: operation.warehouseCode,
-          ...(operation.sourceStatus === "enabled" ? { sourceStatus: "enabled" as const } : {}),
-          contractVersion: operation.contractVersion, downloadDirectory, assertOwner });
-        await assertOwner(); assertLogisticsExport(operation, result, options.now ?? new Date(), plan);
-        const { bytes, relativePath } = await controlledBytes(options.root, plan, operation, result.filePath);
-        const evidence = { taskIdentity: result.taskIdentity, complete: result.complete, browserClosed: result.browserClosed, collectedAt: result.collectedAt,
-          ...(result.sourceAsOf ? { sourceAsOf: result.sourceAsOf } : {}), ...(result.sourceStatus ? { sourceStatus: result.sourceStatus } : {}),
-          identityEvidence: result.identityEvidence, scope: result.scope, contractVersion: result.contractVersion };
-        operation.export = { ...evidence, relativePath, rawFileHash: logisticsRawHash(bytes), bytes: bytes.length };
-        operation.stage = "downloaded"; await persist(options.root, plan);
-        const rows = parseJdLogisticsSourceFile(bytes, operation.sourceKind, operation.businessUnitCode,
-          { ...collectionDateContext(plan), collectedAt: result.collectedAt, allowDeclaredBusinessUnit: true });
-        if (operation.sourceKind === "shop_products") assertLogisticsEnabledProducts(rows);
+        const rows = await exportAndValidateLogisticsOperation(plan, operation, options, current, assertOwner, options.exporter);
         rowsByOperation.set(operation.operationId, rows);
-        operation.contentHash = logisticsContentHash(rows); operation.rowCount = rows.length; operation.parserVersion = parserVersion;
-        operation.stage = "validated"; await persist(options.root, plan);
       }
       // No import begins until every required source has crossed the full-file barrier.
       for (const operation of plan.operations) {
         activeOperation = operation;
         await assertOwner();
-        const bytes = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation));
-        if (logisticsRawHash(bytes.bytes) !== operation.export!.rawFileHash) throw new Error("JD_LOGISTICS_DOWNLOAD_CHANGED");
-        const rows = rowsByOperation.get(operation.operationId)!;
-        if (logisticsContentHash(rows) !== operation.contentHash) throw new Error("JD_LOGISTICS_PARSED_CONTENT_CHANGED");
-        operation.stage = "importing"; await persist(options.root, plan);
         const preceding = plan.operations.slice(0, plan.operations.indexOf(operation)).filter(op => op.departmentId === operation.departmentId && op.sourceKind === operation.sourceKind && op.receipt).at(-1);
-        const payload = await api(options, plan.baseUrl, new URLSearchParams(), { operation: "import", departmentId: operation.departmentId,
-          businessUnitCode: operation.businessUnitCode, sourceKind: operation.sourceKind, rangeStart: operation.rangeStart, rangeEnd: operation.rangeEnd,
-          warehouseCode: operation.warehouseCode, rawFileHash: operation.export!.rawFileHash, fileName: path.basename(fileFor(options.root, operation)),
-          complete: true, expectedScopeRevision: preceding?.receipt?.scopeRevision ?? operation.initialScopeRevision, origin: "workflow", storeKey: operation.collectorStoreKey,
-          identityEvidence: operation.export!.identityEvidence, collectedAt: operation.export!.collectedAt,
-          ...(operation.export!.sourceAsOf ? { sourceAsOf: operation.export!.sourceAsOf } : {}),
-          collectorEvidence: { ...collectionDateContext(plan), runId: plan.runId, executionId: plan.executionId, protocol: jdLogisticsProtocol }, rows });
-        const receipt = stableReceipt(payload);
-        assertLogisticsReceipt(operation, receipt); await assertOwner();
-        if (receipt.collectedAt === undefined || Date.parse(receipt.collectedAt) !== Date.parse(operation.export!.collectedAt)
-          || canonicalLogisticsJson(receipt.collectorEvidence) !== canonicalLogisticsJson({ ...collectionDateContext(plan), runId: plan.runId, executionId: plan.executionId, protocol: jdLogisticsProtocol })
-          || operation.export!.sourceAsOf !== undefined && receipt.sourceAsOf !== operation.export!.sourceAsOf) throw new Error("JD_LOGISTICS_COLLECTOR_RECEIPT_MISMATCH");
-        operation.receipt = receipt; operation.stage = "imported"; await persist(options.root, plan);
+        await importValidatedLogisticsOperation(plan, operation, options, rowsByOperation.get(operation.operationId)!, assertOwner, preceding?.receipt);
       }
       activeOperation = undefined;
       plan.stage = "executed";
@@ -257,6 +285,50 @@ export async function runJdLogisticsN8nPlan(reference: Pick<JdLogisticsManifest,
     }
   });
 }
+/** Independent re-read, re-parse and batch re-fetch for one already-imported source.
+ * `settings` is the currently policy-checked backend settings (same object `assertPolicy`
+ * returned), used only for the final scope-revision cross-check. Mutates `operation` to
+ * `verified`, persisting exactly as the historical inline loop did. */
+export async function verifyLogisticsOperation(
+  plan: JdLogisticsManifest, operation: JdLogisticsOperation, options: Dependencies, settings: Pick<JdLogisticsSettings, "scopeRevisions">,
+  persistPlan: Persist = plan => persist(options.root, plan),
+) {
+  if (!operation.receipt || !["imported", "verified"].includes(operation.stage) || operation.parserVersion !== parserVersion) throw new Error("JD_LOGISTICS_EXACT_RECEIPT_MISSING");
+  assertLogisticsExport(operation, { ...operation.export!, filePath: fileFor(options.root, operation) }, new Date(operation.export!.collectedAt), plan);
+  const file = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation));
+  const rows = parseJdLogisticsSourceFile(file.bytes, operation.sourceKind, operation.businessUnitCode,
+    { ...collectionDateContext(plan), collectedAt: operation.export!.collectedAt, allowDeclaredBusinessUnit: true });
+  if (operation.sourceKind === "shop_products") assertLogisticsEnabledProducts(rows);
+  if (file.bytes.length !== operation.export!.bytes || logisticsRawHash(file.bytes) !== operation.export!.rawFileHash
+    || rows.length !== operation.rowCount || logisticsContentHash(rows) !== operation.contentHash) throw new Error("JD_LOGISTICS_INDEPENDENT_FILE_CHECK_FAILED");
+  const payload = await api(options, plan.baseUrl, new URLSearchParams({ operation: "batches", batchId: operation.receipt.batchId,
+    departmentId: operation.departmentId, sourceKind: operation.sourceKind, pageSize: "1" }));
+  const items = payload.items;
+  if (!Array.isArray(items) || items.length !== 1 || payload.total !== 1 || payload.truncated === true) throw new Error("JD_LOGISTICS_EXACT_BATCH_MISSING");
+  const batch = items[0] as Record<string, unknown> & { currentSelection?: { current: boolean; verifiedRowCount: number; contentHash: string; scopeRevision: number } };
+  const receipt = stableReceipt(batch);
+  assertLogisticsReceipt(operation, receipt);
+  const selected = batch.currentSelection;
+  if (canonicalLogisticsJson(operation.receipt) !== canonicalLogisticsJson(receipt)) throw new Error("JD_LOGISTICS_BATCH_RECEIPT_CHANGED");
+  const expectedRevision = plan.operations.filter(op => op.departmentId === operation.departmentId && op.sourceKind === operation.sourceKind && op.receipt).at(-1)!.receipt!.scopeRevision;
+  if (!selected || selected.current !== true || selected.verifiedRowCount !== operation.rowCount || selected.contentHash !== operation.contentHash
+    || selected.scopeRevision !== expectedRevision
+    || (settings.scopeRevisions.find(s => s.departmentId === operation.departmentId && s.sourceKind === operation.sourceKind)?.revision ?? 0) !== expectedRevision) throw new Error("JD_LOGISTICS_BATCH_NO_LONGER_CURRENT");
+  if (receipt.status === "duplicate") {
+    const referencePayload = await api(options, plan.baseUrl, new URLSearchParams({ operation: "batches", batchId: receipt.referenceBatchId,
+      departmentId: operation.departmentId, sourceKind: operation.sourceKind, pageSize: "1" }));
+    const referenceItems = referencePayload.items;
+    if (!Array.isArray(referenceItems) || referenceItems.length !== 1 || referencePayload.total !== 1 || referencePayload.truncated === true) throw new Error("JD_LOGISTICS_DUPLICATE_REFERENCE_MISSING");
+    const reference = referenceItems[0] as JdLogisticsReceipt & { currentSelection?: { current: boolean; verifiedRowCount: number; contentHash: string; scopeRevision: number } };
+    if (reference.batchId !== receipt.referenceBatchId || reference.status !== "imported" || reference.sourceKind !== operation.sourceKind
+      || reference.departmentId !== operation.departmentId || reference.businessUnitCode !== operation.businessUnitCode
+      || reference.rangeStart !== operation.rangeStart || reference.rangeEnd !== operation.rangeEnd || reference.warehouseCode !== operation.warehouseCode
+      || reference.contentHash !== operation.contentHash || reference.rowCount !== operation.rowCount || reference.currentSelection?.current !== true
+      || reference.currentSelection.verifiedRowCount !== operation.rowCount || reference.currentSelection.contentHash !== operation.contentHash
+      || reference.currentSelection.scopeRevision !== expectedRevision) throw new Error("JD_LOGISTICS_DUPLICATE_REFERENCE_MISMATCH");
+  }
+  operation.stage = "verified"; await persistPlan(plan);
+}
 export async function verifyJdLogisticsN8nPlan(reference: Pick<JdLogisticsManifest, "runId" | "planHash">, options: Dependencies) {
   return withJackyunRunLock({ runId: reference.runId, purpose: "jd-logistics-verify", lockDirectory: paths(options.root).lock }, async lock => {
     const plan = await loadOwned(options, reference);
@@ -267,41 +339,7 @@ export async function verifyJdLogisticsN8nPlan(reference: Pick<JdLogisticsManife
       for (const operation of plan.operations) {
         activeOperation = operation;
         await lock.assertOwned(); await loadOwned(options, plan);
-        if (!operation.receipt || !["imported", "verified"].includes(operation.stage) || operation.parserVersion !== parserVersion) throw new Error("JD_LOGISTICS_EXACT_RECEIPT_MISSING");
-        assertLogisticsExport(operation, { ...operation.export!, filePath: fileFor(options.root, operation) }, new Date(operation.export!.collectedAt), plan);
-        const file = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation));
-        const rows = parseJdLogisticsSourceFile(file.bytes, operation.sourceKind, operation.businessUnitCode,
-          { ...collectionDateContext(plan), collectedAt: operation.export!.collectedAt, allowDeclaredBusinessUnit: true });
-        if (operation.sourceKind === "shop_products") assertLogisticsEnabledProducts(rows);
-        if (file.bytes.length !== operation.export!.bytes || logisticsRawHash(file.bytes) !== operation.export!.rawFileHash
-          || rows.length !== operation.rowCount || logisticsContentHash(rows) !== operation.contentHash) throw new Error("JD_LOGISTICS_INDEPENDENT_FILE_CHECK_FAILED");
-        const payload = await api(options, plan.baseUrl, new URLSearchParams({ operation: "batches", batchId: operation.receipt.batchId,
-          departmentId: operation.departmentId, sourceKind: operation.sourceKind, pageSize: "1" }));
-        const items = payload.items;
-        if (!Array.isArray(items) || items.length !== 1 || payload.total !== 1 || payload.truncated === true) throw new Error("JD_LOGISTICS_EXACT_BATCH_MISSING");
-        const batch = items[0] as Record<string, unknown> & { currentSelection?: { current: boolean; verifiedRowCount: number; contentHash: string; scopeRevision: number } };
-        const receipt = stableReceipt(batch);
-        assertLogisticsReceipt(operation, receipt);
-        const selected = batch.currentSelection;
-        if (canonicalLogisticsJson(operation.receipt) !== canonicalLogisticsJson(receipt)) throw new Error("JD_LOGISTICS_BATCH_RECEIPT_CHANGED");
-        const expectedRevision = plan.operations.filter(op => op.departmentId === operation.departmentId && op.sourceKind === operation.sourceKind && op.receipt).at(-1)!.receipt!.scopeRevision;
-        if (!selected || selected.current !== true || selected.verifiedRowCount !== operation.rowCount || selected.contentHash !== operation.contentHash
-          || selected.scopeRevision !== expectedRevision
-          || (current.settings.scopeRevisions.find(s => s.departmentId === operation.departmentId && s.sourceKind === operation.sourceKind)?.revision ?? 0) !== expectedRevision) throw new Error("JD_LOGISTICS_BATCH_NO_LONGER_CURRENT");
-        if (receipt.status === "duplicate") {
-          const referencePayload = await api(options, plan.baseUrl, new URLSearchParams({ operation: "batches", batchId: receipt.referenceBatchId,
-            departmentId: operation.departmentId, sourceKind: operation.sourceKind, pageSize: "1" }));
-          const referenceItems = referencePayload.items;
-          if (!Array.isArray(referenceItems) || referenceItems.length !== 1 || referencePayload.total !== 1 || referencePayload.truncated === true) throw new Error("JD_LOGISTICS_DUPLICATE_REFERENCE_MISSING");
-          const reference = referenceItems[0] as JdLogisticsReceipt & { currentSelection?: { current: boolean; verifiedRowCount: number; contentHash: string; scopeRevision: number } };
-          if (reference.batchId !== receipt.referenceBatchId || reference.status !== "imported" || reference.sourceKind !== operation.sourceKind
-            || reference.departmentId !== operation.departmentId || reference.businessUnitCode !== operation.businessUnitCode
-            || reference.rangeStart !== operation.rangeStart || reference.rangeEnd !== operation.rangeEnd || reference.warehouseCode !== operation.warehouseCode
-            || reference.contentHash !== operation.contentHash || reference.rowCount !== operation.rowCount || reference.currentSelection?.current !== true
-            || reference.currentSelection.verifiedRowCount !== operation.rowCount || reference.currentSelection.contentHash !== operation.contentHash
-            || reference.currentSelection.scopeRevision !== expectedRevision) throw new Error("JD_LOGISTICS_DUPLICATE_REFERENCE_MISMATCH");
-        }
-        operation.stage = "verified"; await persist(options.root, plan);
+        await verifyLogisticsOperation(plan, operation, options, current.settings);
       }
       activeOperation = undefined;
       await lock.assertOwned(); await loadOwned(options, plan); await assertPolicy(options, plan);

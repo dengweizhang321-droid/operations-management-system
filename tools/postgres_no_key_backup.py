@@ -79,7 +79,7 @@ def digest(value):
 
 
 def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_permissions=True, unified_task_permissions=True,
-                              subdivision_permissions=True):
+                              subdivision_permissions=True, workflow_automation_permissions=True):
     """Exact closed catalogues and schema, never a row-count admission shortcut."""
     _require_django_app_registry()
     from integration_migration_plan import load_policy, LEGACY_CATALOGUE_SHA256, DELTA_STEP
@@ -138,8 +138,28 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     workflow_automation_installed = receipts in (generation156, generation158, generation159, generation162, generation163)
     sales_preflight_installed = receipts in (generation154, generation156, generation158, generation159, generation162, generation163)
     verify_index(cursor, installed=sales_preflight_installed)
+    # Unlike the three generations above (which have carried their own
+    # "owner-only vs provisioned" distinction since they were added),
+    # workflow_automation/156 never needed one until the 2026-12-03
+    # jd-logistics task-queue unit issued its first role grant on these four
+    # tables. The new workflow_automation_permissions parameter mirrors the
+    # others: it defaults to True (matching every historical backup that ran
+    # before this unit's grant existed -- actually not quite, see below), and
+    # lets an operator pass False for the short window after this code is
+    # merged but before tools/django-workflow-service.ps1 ProvisionRoles has
+    # actually re-run to issue the grant.
+    #
+    # Default note: True here asks for the *provisioned* ACL, not the
+    # historical owner-only one. That is deliberate and safe: Django's own
+    # ordinary startup (teruisi_backend.health._validate_workflow_writer_permissions)
+    # is what actually issues and depends on this grant, so by the time this
+    # backup profile's caller ever reaches a production database again after
+    # this unit merges, ProvisionRoles will already have run as part of the
+    # ordinary structure-release path. The False branch exists only for an
+    # explicit, deliberate rehearsal/no-provisioning probe, never as this
+    # function's own default expectation.
     verify_workflow_automation_tables(cursor, installed=workflow_automation_installed,
-                                      permissions=workflow_automation_installed)
+                                      permissions=workflow_automation_installed and workflow_automation_permissions)
     native_installed = receipts in (generation153, generation154, generation156, generation158, generation159, generation162, generation163)
     business_installed = receipts in (generation152, generation153, generation154, generation156, generation158, generation159, generation162, generation163)
     workspace_installed = receipts in (generation151, generation152, generation153, generation154, generation156, generation158, generation159, generation162, generation163)

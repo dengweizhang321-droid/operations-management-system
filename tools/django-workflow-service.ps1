@@ -164,6 +164,13 @@ reader_tables = (
     "sales_order_lines",
     "sales_import_batches",
     "erp_product_master",
+    # 2026-12-03 jd-logistics task-queue unit (方案 B): existing read-only
+    # automation-runs endpoints (backend/workflow/automation_run_views.py) run
+    # on this reader process and need to actually read these four tables.
+    "automation_logical_runs",
+    "automation_attempts",
+    "automation_module_results",
+    "automation_modules",
 )
 writer_privileges = {
     "workflow_data_revisions": ("SELECT", "UPDATE"),
@@ -191,7 +198,19 @@ writer_privileges = {
     "sales_order_lines": ("SELECT",),
     "sales_import_batches": ("SELECT",),
     "erp_product_master": ("SELECT",),
+    # 2026-12-03 jd-logistics task-queue unit (方案 B). automation_modules is
+    # SELECT-only: the writer claims/heartbeats/reports into the other three
+    # tables but never inserts/updates the code-side module registry
+    # (docs/jd-logistics-task-queue-20261203/方案.md "不写 automation_modules 行").
+    "automation_logical_runs": ("SELECT", "INSERT", "UPDATE"),
+    "automation_attempts": ("SELECT", "INSERT", "UPDATE"),
+    "automation_module_results": ("SELECT", "INSERT", "UPDATE"),
+    "automation_modules": ("SELECT",),
 }
+# Only automation_module_results has a BigAutoField id (see
+# backend/workflow/automation_models.py); the other three key on UUID or
+# CharField and need no sequence grant.
+writer_auto_id_tables = ("automation_module_results",)
 
 connection = psycopg.connect(os.environ["TERUISI_PROVISION_DATABASE_URL"])
 connection.autocommit = True
@@ -245,6 +264,13 @@ with connection.cursor() as cursor:
             sql.SQL(",").join(sql.SQL(value) for value in privileges),
             sql.Identifier(table),
         ))
+    for table in writer_auto_id_tables:
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", (table,))
+        sequence = cursor.fetchone()[0]
+        if sequence:
+            cursor.execute(sql.SQL("GRANT USAGE ON SEQUENCE {} TO teruisi_workflow_writer").format(
+                sql.Identifier(sequence.split(".", 1)[-1])
+            ))
 
     from system_datasets.permissions import grant_columns
     grant_columns(cursor, "workflow")
