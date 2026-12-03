@@ -47,17 +47,17 @@
   --shadow-lg: 0 18px 48px rgba(16, 30, 22, 0.18);
   --focus-ring: 0 0 0 3px rgba(57, 97, 73, 0.16);
 
-  --sidebar-w: 256px;
-  --reading-w: 756px;
-  --composer-radius: 20px;
+  --sidebar-w: 248px;
+  --reading-w: 840px;
+  --composer-radius: 18px;
 }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; }
 body {
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.55;
   color: var(--ink);
   background: var(--bg-app);
   display: flex;
@@ -518,14 +518,14 @@ svg { flex-shrink: 0; display: block; }
 .ai-feature-btn {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: 100%;
   border: 0;
   background: transparent;
-  padding: 6px 9px;
-  border-radius: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
   text-align: left;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--ink-2);
   transition: background 0.12s ease, color 0.12s ease;
 }
@@ -576,7 +576,7 @@ svg { flex-shrink: 0; display: block; }
   border: 0;
   background: transparent;
   text-align: left;
-  padding: 8px 9px;
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -584,11 +584,11 @@ svg { flex-shrink: 0; display: block; }
 .ai-history-title-line {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
 }
 .ai-history-title-line strong {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--ink);
   overflow: hidden;
@@ -1027,7 +1027,7 @@ svg { flex-shrink: 0; display: block; }
 .ai-messages-inner {
   width: min(100%, var(--reading-w));
   margin: 0 auto;
-  padding: 20px 24px 28px;
+  padding: 12px 20px 18px;
 }
 
 /* 空态欢迎屏 */
@@ -1036,30 +1036,30 @@ svg { flex-shrink: 0; display: block; }
   flex-direction: column;
   align-items: center;
   text-align: center;
-  padding: 40px 16px 24px;
+  padding: 28px 16px 16px;
 }
 .ai-hero-mark {
-  width: 44px;
-  height: 44px;
-  border-radius: 14px;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
   background: linear-gradient(145deg, #2d4c3a, #3e6c51);
   color: #d6f2e2;
   display: grid;
   place-items: center;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
   box-shadow: 0 8px 20px rgba(41, 63, 50, 0.16);
 }
 .ai-empty-hero h1 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 27px;
+  font-size: 23px;
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--ink);
 }
 .ai-empty-hero p {
-  margin: 8px 0 0;
-  font-size: 14px;
+  margin: 6px 0 0;
+  font-size: 13px;
   color: var(--muted);
   max-width: 520px;
 }
@@ -1067,23 +1067,23 @@ svg { flex-shrink: 0; display: block; }
 /* 快捷意图芯片（放在居中输入框下方，Claude 风格） */
 .ai-starter-chips {
   width: min(100%, var(--reading-w));
-  margin: 14px auto 0;
-  padding: 0 24px;
+  margin: 10px auto 0;
+  padding: 0 20px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px;
+  gap: 7px;
 }
 .ai-starter-chip {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 8px 13px;
+  gap: 6px;
+  padding: 6px 11px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: #ffffff;
   color: var(--ink-2);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   box-shadow: var(--shadow-xs);
   transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease, color 0.14s ease;
@@ -1096,34 +1096,34 @@ svg { flex-shrink: 0; display: block; }
 }
 .ai-starter-chip svg { color: var(--brand); opacity: 0.85; }
 .ai-secondary-link {
-  margin-top: 12px;
+  margin-top: 10px;
   border: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11.5px;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 .ai-secondary-link:hover { color: var(--brand); }
 
-/* 单条消息排版 */
+/* 单条消息排版（紧凑高密度，一屏呈现更多沟通内容） */
 .ai-msg {
-  margin-bottom: 28px;
+  margin-bottom: 16px;
 }
 .ai-msg-user {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 6px;
+  gap: 5px;
 }
 .ai-msg-user-bubble {
-  max-width: 80%;
-  padding: 11px 16px;
-  border-radius: 20px 20px 6px 20px;
+  max-width: 82%;
+  padding: 8px 13px;
+  border-radius: 16px 16px 5px 16px;
   background: #eff4f1;
   color: var(--ink);
-  font-size: 14.5px;
-  line-height: 1.68;
+  font-size: 13px;
+  line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1166,17 +1166,17 @@ svg { flex-shrink: 0; display: block; }
 .ai-msg-assistant {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
 }
 .ai-assistant-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 .ai-mini-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   background: var(--brand-dark);
   color: var(--brand-tint);
   display: inline-flex;
@@ -1184,7 +1184,7 @@ svg { flex-shrink: 0; display: block; }
   justify-content: center;
 }
 .ai-assistant-head strong {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
 }
@@ -1219,9 +1219,9 @@ svg { flex-shrink: 0; display: block; }
   cursor: pointer;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  font-size: 12.5px;
+  gap: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ink-2);
   user-select: none;
@@ -1276,49 +1276,49 @@ svg { flex-shrink: 0; display: block; }
 .ai-step-meta { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ai-step-args { display: block; font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
 
-/* 阅读级 Markdown 正文 */
+/* 紧凑高密度 Markdown 正文（一屏展示更多沟通与数据内容） */
 .ai-prose {
-  font-size: 15px;
-  line-height: 1.78;
+  font-size: 13px;
+  line-height: 1.62;
   color: var(--ink);
 }
-.ai-prose p { margin: 0 0 12px; }
+.ai-prose p { margin: 0 0 8px; }
 .ai-prose p:last-child { margin-bottom: 0; }
 .ai-prose h3 {
-  margin: 18px 0 8px;
-  font-size: 16px;
+  margin: 12px 0 6px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--ink);
 }
 .ai-prose ul, .ai-prose ol {
-  margin: 6px 0 14px;
-  padding-left: 22px;
+  margin: 4px 0 9px;
+  padding-left: 19px;
 }
-.ai-prose li { margin: 5px 0; }
+.ai-prose li { margin: 3px 0; }
 .ai-prose li::marker { color: var(--brand); }
 .ai-prose code {
   font-family: var(--font-mono);
-  font-size: 0.88em;
+  font-size: 0.9em;
   background: #eef4f0;
   color: var(--brand-hover);
-  padding: 1px 5px;
-  border-radius: 5px;
+  padding: 1px 4px;
+  border-radius: 4px;
 }
 .ai-prose blockquote {
-  margin: 12px 0;
-  padding: 8px 14px;
+  margin: 8px 0;
+  padding: 6px 11px;
   border-left: 3px solid var(--brand-border);
   background: #f8fbf9;
-  border-radius: 0 8px 8px 0;
-  font-size: 13px;
+  border-radius: 0 7px 7px 0;
+  font-size: 12px;
   color: var(--ink-2);
 }
 
 /* 表格与代码块 */
 .ai-md-table-wrap {
-  margin: 14px 0;
+  margin: 9px 0;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   overflow: hidden;
   background: #ffffff;
 }
@@ -1326,10 +1326,10 @@ svg { flex-shrink: 0; display: block; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 12px;
+  padding: 5px 10px;
   background: #f8faf9;
   border-bottom: 1px solid var(--line);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
 }
 .ai-mini-copy-btn {
@@ -1337,8 +1337,8 @@ svg { flex-shrink: 0; display: block; }
   background: #ffffff;
   color: var(--ink-2);
   border-radius: 6px;
-  padding: 2px 8px;
-  font-size: 11.5px;
+  padding: 2px 7px;
+  font-size: 11px;
 }
 .ai-mini-copy-btn:hover {
   border-color: var(--brand);
@@ -1348,12 +1348,12 @@ svg { flex-shrink: 0; display: block; }
 .ai-md-table-wrap table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .ai-md-table-wrap th,
 .ai-md-table-wrap td {
-  padding: 9px 12px;
+  padding: 6px 10px;
   border-bottom: 1px solid #eef2ef;
   text-align: left;
   white-space: nowrap;
@@ -1368,9 +1368,9 @@ svg { flex-shrink: 0; display: block; }
 .ai-md-table-wrap th.num { text-align: right; }
 
 .ai-code-card {
-  margin: 14px 0;
+  margin: 9px 0;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 10px;
   overflow: hidden;
   background: #f7faf8;
 }
@@ -1378,19 +1378,19 @@ svg { flex-shrink: 0; display: block; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 12px;
+  padding: 5px 10px;
   background: #edf3ef;
   border-bottom: 1px solid var(--line);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ink-2);
 }
 .ai-code-card pre {
   margin: 0;
-  padding: 12px 14px;
+  padding: 9px 12px;
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 1.5;
   color: #20372a;
 }
 
@@ -1398,11 +1398,11 @@ svg { flex-shrink: 0; display: block; }
 .ai-artifact-entry {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  margin-top: 8px;
+  gap: 10px;
+  padding: 9px 12px;
+  margin-top: 6px;
   border: 1px solid #d9e5dd;
-  border-radius: 13px;
+  border-radius: 11px;
   background: linear-gradient(180deg, #ffffff 0%, #f8fbf9 100%);
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
@@ -1411,9 +1411,9 @@ svg { flex-shrink: 0; display: block; }
   box-shadow: var(--shadow-sm);
 }
 .ai-artifact-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
   background: var(--brand-soft);
   color: var(--brand);
   display: grid;
@@ -1423,7 +1423,7 @@ svg { flex-shrink: 0; display: block; }
 .ai-artifact-info { flex: 1; min-width: 0; }
 .ai-artifact-info strong {
   display: block;
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -1432,19 +1432,19 @@ svg { flex-shrink: 0; display: block; }
 }
 .ai-artifact-info small {
   display: block;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--muted);
 }
 .ai-artifact-open-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 6px 12px;
-  border-radius: 8px;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 7px;
   border: 1px solid var(--brand);
   background: var(--brand);
   color: #ffffff;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -1560,7 +1560,7 @@ svg { flex-shrink: 0; display: block; }
 .ai-composer-shell {
   width: min(100%, var(--reading-w));
   margin: 0 auto;
-  padding: 6px 24px 14px;
+  padding: 4px 20px 10px;
   flex-shrink: 0;
   position: relative;
 }
@@ -1568,8 +1568,8 @@ svg { flex-shrink: 0; display: block; }
   border: 1px solid var(--line-strong);
   border-radius: var(--composer-radius);
   background: #ffffff;
-  box-shadow: 0 4px 22px rgba(24, 41, 31, 0.06);
-  padding: 12px 14px 10px;
+  box-shadow: 0 4px 20px rgba(24, 41, 31, 0.06);
+  padding: 9px 12px 8px;
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 .ai-composer-card:focus-within {
@@ -1639,15 +1639,15 @@ svg { flex-shrink: 0; display: block; }
 .ai-composer-textarea {
   display: block;
   width: 100%;
-  min-height: 44px;
-  max-height: 180px;
+  min-height: 36px;
+  max-height: 160px;
   border: 0;
   background: transparent;
   resize: none;
   outline: none;
-  padding: 2px 2px 6px;
-  font-size: 14.5px;
-  line-height: 1.6;
+  padding: 1px 2px 4px;
+  font-size: 13px;
+  line-height: 1.55;
   color: var(--ink);
 }
 .ai-composer-textarea::placeholder { color: #8c9c92; }
@@ -1657,8 +1657,8 @@ svg { flex-shrink: 0; display: block; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding-top: 6px;
+  gap: 6px;
+  padding-top: 4px;
   flex-wrap: wrap;
 }
 .ai-composer-left,
@@ -1674,13 +1674,13 @@ svg { flex-shrink: 0; display: block; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 9px;
-  border-radius: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-2);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
@@ -1695,10 +1695,10 @@ svg { flex-shrink: 0; display: block; }
   color: var(--brand);
 }
 .ai-ctl-btn.is-icon-only {
-  width: 30px;
+  width: 28px;
   padding: 0;
   justify-content: center;
-  border-radius: 9px;
+  border-radius: 8px;
   border-color: var(--line);
 }
 .ai-ctl-btn.is-icon-only:hover {
@@ -1717,18 +1717,18 @@ svg { flex-shrink: 0; display: block; }
   align-items: center;
   gap: 2px;
   padding: 2px;
-  height: 30px;
-  border-radius: 9px;
+  height: 28px;
+  border-radius: 8px;
   background: var(--bg-subtle);
   border: 1px solid var(--line);
 }
 .ai-mode-switch button {
   border: 0;
   background: transparent;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 7px;
-  font-size: 12px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--ink-2);
 }
@@ -1743,17 +1743,17 @@ svg { flex-shrink: 0; display: block; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  padding: 2px 7px;
   border-radius: 999px;
   background: var(--bg-subtle);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
 .ai-send-btn {
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
   border: 0;
   background: var(--brand);
@@ -1777,9 +1777,9 @@ svg { flex-shrink: 0; display: block; }
 }
 
 .ai-composer-disclaimer {
-  margin-top: 8px;
+  margin-top: 5px;
   text-align: center;
-  font-size: 11.5px;
+  font-size: 11px;
   color: #8b9a90;
 }
 
@@ -2212,8 +2212,8 @@ svg { flex-shrink: 0; display: block; }
 body[data-layout="claude"] {
   --bg-sidebar: #f6f6f3;
   --bg-hover: #eaeae4;
-  --composer-radius: 20px;
-  --reading-w: 756px;
+  --composer-radius: 18px;
+  --reading-w: 840px;
 }
 body[data-layout="claude"] .ai-msg-user-bubble {
   background: #f0f3ef;
@@ -2224,11 +2224,11 @@ body[data-layout="claude"] .ai-ctx-ring {
 
 /* 方案 B：ChatGPT / DeepSeek 风格 · 极简纯白顶置选模型 */
 body[data-layout="chatgpt"] {
-  --sidebar-w: 246px;
+  --sidebar-w: 240px;
   --bg-sidebar: #f9faf9;
   --bg-hover: #eef2ef;
-  --composer-radius: 24px;
-  --reading-w: 740px;
+  --composer-radius: 22px;
+  --reading-w: 820px;
 }
 body[data-layout="chatgpt"] .ai-title-menu-wrap,
 body[data-layout="chatgpt"] .ai-mode-pill {
@@ -2238,29 +2238,28 @@ body[data-layout="chatgpt"] .ai-top-model-wrap {
   display: block;
 }
 body[data-layout="chatgpt"] .ai-composer-card {
-  box-shadow: 0 4px 24px rgba(18, 32, 23, 0.08);
-  padding: 13px 16px 11px;
+  box-shadow: 0 4px 22px rgba(18, 32, 23, 0.08);
+  padding: 10px 14px 9px;
 }
 body[data-layout="chatgpt"] #composerModeWrap,
 body[data-layout="chatgpt"] #composerModelWrap,
-body[data-layout="chatgpt"] #composerStyleWrap,
 body[data-layout="chatgpt"] .ai-ctx-ring {
-  display: none; /* 模型与模式移至左上顶栏，底部极简仅留 + / 深度思考 / 权限 / 发送 */
+  display: none; /* 模型与模式移至左上顶栏，底部极简仅留 + / Thinking / 权限 / 发送 */
 }
 body[data-layout="chatgpt"] .ai-empty-hero h1 {
-  font-size: 30px;
+  font-size: 25px;
 }
 body[data-layout="chatgpt"] .ai-msg-user-bubble {
   background: #f3f5f4;
-  border-radius: 22px;
+  border-radius: 18px;
 }
 
 /* 方案 C：Codex / Cursor 风格 · 高密度效率工作台 */
 body[data-layout="codex"] {
-  --sidebar-w: 268px;
+  --sidebar-w: 256px;
   --bg-sidebar: #f3f6f4;
-  --composer-radius: 14px;
-  --reading-w: 840px;
+  --composer-radius: 13px;
+  --reading-w: 920px;
 }
 body[data-layout="codex"] .ai-side-filter {
   display: flex;
@@ -2615,7 +2614,7 @@ body[data-layout="codex"] .ai-ctx-ring {
                       <h4>添加内容到本轮对话</h4>
                       <button type="button" class="ai-pop-option" id="demoAddImageBtn"><span><strong>添加商品/截图图片（演示）</strong><small>支持拖拽、Ctrl+V 粘贴，触发视觉模型检测</small></span></button>
                       <button type="button" class="ai-pop-option" id="demoAddPageCtxBtn"><span><strong>附加当前页面筛选条件</strong><small>例如：销售分析 · 2026-11-01 至 2026-11-30</small></span></button>
-                      <button type="button" class="ai-pop-option" id="demoInsertSlashBtn"><span><strong>浏览快捷指令 (/)</strong><small>快速切换复盘/报告/核对模式或调用技能</small></span></button>
+                      <button type="button" class="ai-pop-option" id="demoInsertSlashBtn"><span><strong>浏览快捷指令 (/)</strong><small>开启新话题、查看可用工具或调用技能包</small></span></button>
                       <button type="button" class="ai-pop-option" id="demoInsertAtBtn"><span><strong>引用系统业务模块 (@)</strong><small>精准锁定销售、库存、网店或指定店铺</small></span></button>
                     </div>
                   </div>
@@ -2628,16 +2627,7 @@ body[data-layout="codex"] .ai-ctx-ring {
                     </div>
                   </div>
 
-                  <!-- 对话模式专属：风格/提示词 -->
-                  <div class="ai-ctl-wrap" id="composerStyleWrap">
-                    <button type="button" class="ai-ctl-btn" id="styleTrigger" aria-expanded="false">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
-                      <span id="styleBtnText">风格 · 通用助理</span>
-                    </button>
-                    <div class="ai-popover" id="stylePopover"></div>
-                  </div>
-
-                  <!-- 智能体模式专属：技能与范围 / 允许操作 -->
+                  <!-- 智能体模式专属：技能与范围（允许操作默认全部隐藏） -->
                   <div class="ai-ctl-wrap" id="agentSkillWrap" hidden>
                     <button type="button" class="ai-ctl-btn" id="agentSkillTrigger" aria-expanded="false">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>
@@ -2645,19 +2635,12 @@ body[data-layout="codex"] .ai-ctx-ring {
                     </button>
                     <div class="ai-popover" id="agentSkillPopover"></div>
                   </div>
-                  <div class="ai-ctl-wrap" id="agentActionWrap" hidden>
-                    <button type="button" class="ai-ctl-btn" id="agentActionTrigger" aria-expanded="false">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8z"/></svg>
-                      <span id="agentActionText">允许操作</span>
-                    </button>
-                    <div class="ai-popover" id="agentActionPopover"></div>
-                  </div>
 
-                  <!-- 深度思考开关/档位 -->
+                  <!-- 思考强度（沿用 Claude / Codex 英文：Auto / Off / Low / Medium / High / Extra High） -->
                   <div class="ai-ctl-wrap">
-                    <button type="button" class="ai-ctl-btn is-on" id="thinkTrigger" aria-expanded="false">
+                    <button type="button" class="ai-ctl-btn is-on" id="thinkTrigger" aria-expanded="false" title="Thinking effort">
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z"/></svg>
-                      <span id="thinkBtnText">深度思考</span>
+                      <span id="thinkBtnText">Medium</span>
                     </button>
                     <div class="ai-popover" id="thinkPopover"></div>
                   </div>
@@ -2744,9 +2727,9 @@ body[data-layout="codex"] .ai-ctx-ring {
           <h4>当前模型</h4>
           <p id="detailModelName">Sonnet 4.5 · 视觉</p>
           <small>切换模型后从下一条消息起生效。</small>
-          <h4>回答风格与思考</h4>
-          <p id="detailStyleSummary">风格：通用助理 · 深度思考：均衡</p>
-          <small>仅作用于当前对话，可随时调整。</small>
+          <h4>思考强度（Thinking）</h4>
+          <p id="detailStyleSummary">Thinking：Medium</p>
+          <small>档位按 Claude / Codex 英文规范显示，不暴露私有推理正文。</small>
           <h4>已附加页面上下文</h4>
           <p id="detailContextSummary">未附加页面筛选条件</p>
           <small>页面筛选仅作为提问线索，回复以系统实际查询结果为准。</small>
@@ -2955,10 +2938,11 @@ body[data-layout="codex"] .ai-ctx-ring {
     ["空态引导", "有什么需要一起解决？+ 3 张说明卡片", "下午好，今天想分析什么？+ 居中大输入卡 + 4 枚意图芯片", "参考 Claude / DeepSeek 垂直居中空态，聚焦真实经营场景"],
     ["空态引导", "随时开始 Agent 任务 + 手动新建空闲环境", "交给我来分步完成（次要链接弱化建环境）", "避免暴露“隔离执行环境”等后端术语"],
     ["输入与控件", "38 字长占位符", "给小特发消息… 输入 / 调指令，@ 引用数据", "长度减半，输入区清爽利落"],
-    ["输入与控件", "提示词：通用助理", "风格 · 通用助理", "参考 Claude Styles，对非研发用户更直观"],
-    ["输入与控件", "思考：默认（关/极简/低/中/高/很高/最高）", "深度思考（自动/关闭/轻度/均衡/深度/极致）", "对齐 DeepSeek「深度思考」与主流中文习惯"],
+    ["输入与控件", "提示词：通用助理 / 风格预设", "已删除（移除冗余风格选项）", "避免不必要的角色风格干扰，直接提问即可"],
+    ["输入与控件", "思考：默认（关/极简/低/中/高/很高/最高）", "Thinking：Auto / Off / Low / Medium / High / Extra High", "遵循 Claude / Codex 英文思考强度命名，更简短直观"],
     ["输入与控件", "权限：只读查询 / 计划后确认 / 授权内执行", "仅查数 / 先计划后执行 / 授权内自动执行", "简明传递执行边界，详细说明收入弹层"],
-    ["输入与控件", "技能与上下文 / 本轮动作 / 会话与运行", "技能与范围 / 允许操作 / 运行详情", "去掉高频重复的“本轮”与技术词"],
+    ["输入与控件", "技能与上下文 / 本轮动作（允许操作）", "技能与范围（允许操作默认全部隐藏）", "默认隐藏写入动作入口，界面极致精简"],
+    ["输入与控件", "对话框正文 14.5~15px + 宽松段距", "正文与输入框 13px 紧凑排布 + 宽阅读栏（840~920px）", "单屏呈现更多沟通记录、数据表格与代码信息"],
     ["输入与控件", "40+ 字底部功能罗列", "内容由 AI 基于系统数据生成，关键决策请核对来源与口径", "对齐 ChatGPT / Claude / DeepSeek 居中一行极简免责提示"],
     ["消息与执行", "本次查询依据 · 2 项工具", "已查阅 2 项系统数据 · 0.21s", "类似 Claude / Perplexity 检索折叠条，顺滑不跳戏"],
     ["消息与执行", "每条底常驻 2.4 秒 · 正常完成 · 执行详情", "消息底栏轻量 ⓘ 2.4s 浮层", "正文底部零技术参数堆砌，需要时一键查看 Token 与口径"],
@@ -2972,31 +2956,19 @@ body[data-layout="codex"] .ai-ctx-ring {
     { id: "m-text", name: "特能志 · 文本分析", type: "text", desc: "纯文本轻量快答（不支持识图）", isDefault: false, thinking: ["off"] },
   ];
 
-  const STYLES = [
-    { id: "general", label: "通用助理", hint: "默认角色，按问题灵活回答" },
-    { id: "review", label: "经营复盘", hint: "结论先行，突出变化原因与行动建议" },
-    { id: "report", label: "报告撰写", hint: "按概述、数据、分析、建议结构化输出" },
-    { id: "data", label: "数据核对", hint: "严谨列出口径、来源与差异缺口" },
-  ];
-
   const THINK_LEVELS = [
-    { id: "auto", label: "自动（模型默认）", short: "深度思考", hint: "由所选模型自行平衡推理深度" },
-    { id: "off", label: "关闭", short: "思考 · 关", hint: "快速直出，适合常规查数" },
-    { id: "low", label: "轻度思考", short: "深度思考 · 轻", hint: "简短核验口径与步骤" },
-    { id: "medium", label: "均衡思考", short: "深度思考 · 中", hint: "适合多维归因与复盘（推荐）" },
-    { id: "high", label: "深度推理", short: "深度思考 · 高", hint: "复杂经营诊断与跨表交叉验证" },
+    { id: "auto", label: "Auto", short: "Auto", oldLabel: "默认", hint: "沿用所选模型的默认思考配置" },
+    { id: "off", label: "Off", short: "Off", oldLabel: "关", hint: "关闭扩展思考，快速直出" },
+    { id: "low", label: "Low", short: "Low", oldLabel: "低", hint: "轻量推理，适合简单查数" },
+    { id: "medium", label: "Medium", short: "Medium", oldLabel: "中", hint: "均衡推理，适合日常分析（推荐）" },
+    { id: "high", label: "High", short: "High", oldLabel: "高", hint: "深度推理，适合复杂经营诊断" },
+    { id: "xhigh", label: "Extra High", short: "XHigh", oldLabel: "很高", hint: "最高强度推理（需模型支持）" },
   ];
 
   const AGENT_SKILLS = [
     { id: "category-review", name: "月度品类经营复盘", desc: "按 ERP 品牌与品类汇总净销售、销量与大毛利率" },
     { id: "stockout-check", name: "多仓缺货补货预警", desc: "核对京东仓、天猫履约仓、广东仓与自营仓健康分布" },
     { id: "jd-promo", name: "京东 7 日推广诊断", desc: "分 SKU 核验花费、投产比与转化异常" },
-  ];
-
-  const AGENT_ACTIONS = [
-    { id: "work_plan", label: "创建运营工作计划", desc: "参数完整后直接保存草稿" },
-    { id: "replenish_draft", label: "生成补货建议草稿", desc: "写入草稿表，不直接下单" },
-    { id: "dingtalk_preview", label: "生成钉钉汇报预览", desc: "仅展示预览，确认后才投递" },
   ];
 
   const ARTIFACT_DATA = [
@@ -3008,10 +2980,10 @@ body[data-layout="codex"] .ai-ctx-ring {
   ];
 
   const SLASH_ITEMS = [
-    { id: "s1", label: "/review 经营复盘风格", hint: "切换为结论先行、突出归因与行动建议", tag: "风格", kind: "style", val: "review" },
-    { id: "s2", label: "/report 报告撰写风格", hint: "按概述、关键数据、分析、建议结构化输出", tag: "风格", kind: "style", val: "report" },
-    { id: "s3", label: "/data 数据核对风格", hint: "只列口径、数据事实与缺口", tag: "风格", kind: "style", val: "data" },
-    { id: "s4", label: "/skill:category-review", hint: "调用月度品类经营复盘技能包", tag: "技能", kind: "replace", val: "/skill:category-review 帮我复盘 11 月核心品类毛利" },
+    { id: "s1", label: "/new 开启新话题", hint: "插入上下文断点，保留历史但不带入后续推理", tag: "快捷", kind: "replace", val: "新话题" },
+    { id: "s2", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读查询工具", tag: "快捷", kind: "replace", val: "帮助" },
+    { id: "s3", label: "/skill:category-review", hint: "调用月度品类经营复盘技能包", tag: "技能", kind: "replace", val: "/skill:category-review 帮我复盘 11 月核心品类毛利" },
+    { id: "s4", label: "/skill:stockout-check", hint: "调用多仓缺货补货预警技能包", tag: "技能", kind: "replace", val: "/skill:stockout-check 排查广东仓紧急补货 SKU" },
   ];
 
   const AT_ITEMS = [
@@ -3034,12 +3006,9 @@ body[data-layout="codex"] .ai-ctx-ring {
     renamingId: "",
     activeConvId: "c-1",
     modelId: "m-sonnet",
-    styleId: "general",
-    extraInstructions: "",
     thinkLevel: "medium",
     agentPerm: "plan",
     selectedSkills: ["category-review"],
-    selectedActions: [],
     pageContext: false,
     pendingImages: [],
     canvasOpen: true,
@@ -3223,7 +3192,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
   function c() { return COPY[state.copyMode]; }
   function activeConv() { return state.conversations.find((item) => item.id === state.activeConvId) || null; }
   function currentModel() { return MODELS.find((m) => m.id === state.modelId) || MODELS[0]; }
-  function currentStyle() { return STYLES.find((s) => s.id === state.styleId) || STYLES[0]; }
   function currentThink() { return THINK_LEVELS.find((t) => t.id === state.thinkLevel) || THINK_LEVELS[0]; }
 
   function closeAllPopovers() {
@@ -3513,7 +3481,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     const dict = c();
     const conv = activeConv();
     const model = currentModel();
-    const style = currentStyle();
     const think = currentThink();
 
     // 全局静态字样更新
@@ -3554,17 +3521,12 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       btn.classList.toggle("is-active", btn.getAttribute("data-agent-panel") === state.agentPanel);
     });
 
-    // 对话 / 智能体专属控件显隐
+    // 对话 / 智能体专属控件显隐（风格已删除；允许操作默认全部隐藏）
     const isAgent = state.mode === "agent";
-    $("composerStyleWrap").hidden = isAgent;
     $("agentSkillWrap").hidden = !isAgent;
-    $("agentActionWrap").hidden = !isAgent;
-
-    $("styleBtnText").textContent = `${dict.stylePrefix} · ${style.label}`;
-    $("styleTrigger").classList.toggle("is-on", state.styleId !== "general" || !!state.extraInstructions.trim());
 
     $("thinkBtnText").textContent = state.copyMode === "old"
-      ? `${dict.thinkLabel}：${think.id === "auto" ? "默认" : think.label}`
+      ? `${dict.thinkLabel}：${think.oldLabel}`
       : think.short;
     $("thinkTrigger").classList.toggle("is-on", state.thinkLevel !== "off");
 
@@ -3577,10 +3539,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       ? `${dict.skillBtn} (${state.selectedSkills.length})`
       : dict.skillBtn;
     $("agentSkillTrigger").classList.toggle("is-on", state.selectedSkills.length > 0);
-    $("agentActionText").textContent = state.selectedActions.length
-      ? `${dict.actionBtn} (${state.selectedActions.length})`
-      : dict.actionBtn;
-    $("agentActionTrigger").classList.toggle("is-on", state.selectedActions.length > 0);
 
     $("modelBtnText").textContent = `${model.name}${model.type === "vision" ? "" : " · 纯文本"}`;
 
@@ -3588,9 +3546,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     const trayItems = [];
     if (state.pageContext) {
       trayItems.push(`<span class="ai-tray-chip"><span>页面条件：销售分析 · 2026-11-01 至 2026-11-30</span><button type="button" id="removePageCtxBtn" aria-label="移除页面上下文">×</button></span>`);
-    }
-    if (state.extraInstructions.trim()) {
-      trayItems.push(`<span class="ai-tray-chip"><span>附加要求：${esc(state.extraInstructions.trim().slice(0, 18))}${state.extraInstructions.trim().length > 18 ? "…" : ""}</span><button type="button" id="removeExtraBtn" aria-label="移除附加要求">×</button></span>`);
     }
     for (const img of state.pendingImages) {
       trayItems.push(`<span class="ai-tray-chip">${iconSvg("image")}<span>${esc(img.name)} (${esc(img.size)})</span><button type="button" data-remove-img="${img.id}" aria-label="移除图片">×</button></span>`);
@@ -3602,7 +3557,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
 
     // 详情抽屉同步
     $("detailModelName").textContent = `${model.name} · ${model.type === "vision" ? "支持视觉识图" : "纯文本模型"}`;
-    $("detailStyleSummary").textContent = `风格：${style.label} · 深度思考：${think.label}${state.extraInstructions.trim() ? " · 含补充要求" : ""}`;
+    $("detailStyleSummary").textContent = `Thinking：${think.label}`;
     $("detailContextSummary").textContent = state.pageContext ? "销售分析 · 2026-11-01 至 2026-11-30（全平台）" : "未附加页面筛选条件";
 
     // 发送按钮可用状态
@@ -3645,34 +3600,15 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       ${modelOptionsHtml}
     `;
 
-    // 风格 Popover
-    $("stylePopover").innerHTML = `
-      <h4>回答风格与要求</h4>
-      ${STYLES.map((s) => `
-        <button type="button" class="ai-pop-option${s.id === state.styleId ? " is-selected" : ""}" data-pick-style="${s.id}">
-          <span class="ai-pop-radio"></span>
-          <span><strong>${esc(s.label)}</strong><small>${esc(s.hint)}</small></span>
-        </button>
-      `).join("")}
-      <label class="ai-pop-field">
-        <span>本对话补充要求（可选）</span>
-        <textarea id="extraInstrInput" rows="2" placeholder="例如：金额统一用万元，结论先行">${esc(state.extraInstructions)}</textarea>
-      </label>
-      <div class="ai-pop-actions">
-        <button type="button" id="clearExtraBtn">清空</button>
-        <button type="button" class="is-primary" id="applyStyleBtn">应用</button>
-      </div>
-    `;
-
-    // 深度思考 Popover
+    // 思考强度 Popover（按 Claude / Codex 英文档位）
     $("thinkPopover").innerHTML = `
-      <h4>深度思考强度</h4>
+      <h4>${state.copyMode === "old" ? "思考强度" : "Thinking"}</h4>
       ${THINK_LEVELS.map((t) => {
-        const disabled = model.type === "text" && t.id !== "off" && t.id !== "auto";
+        const supported = t.id === "auto" || (model.thinking || []).includes(t.id);
         return `
-          <button type="button" class="ai-pop-option${t.id === state.thinkLevel ? " is-selected" : ""}" data-pick-think="${t.id}" ${disabled ? "disabled" : ""}>
+          <button type="button" class="ai-pop-option${t.id === state.thinkLevel ? " is-selected" : ""}" data-pick-think="${t.id}" ${!supported ? "disabled" : ""}>
             <span class="ai-pop-radio"></span>
-            <span><strong>${esc(t.label)}</strong><small>${esc(disabled ? "当前纯文本模型不支持此档位" : t.hint)}</small></span>
+            <span><strong>${esc(state.copyMode === "old" ? t.oldLabel : t.label)}</strong><small>${esc(!supported ? "当前所选模型不支持此档位" : t.hint)}</small></span>
           </button>
         `;
       }).join("")}
@@ -3701,24 +3637,13 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       `;
     }
 
-    // Agent 技能与范围
+    // Agent 技能与范围（允许操作默认全部隐藏）
     $("agentSkillPopover").innerHTML = `
       <h4>受管分析技能（最多选 3 项）</h4>
       ${AGENT_SKILLS.map((sk) => `
         <label class="ai-pop-check">
           <input type="checkbox" data-toggle-skill="${sk.id}" ${state.selectedSkills.includes(sk.id) ? "checked" : ""}>
           <span><strong>${esc(sk.name)}</strong><small>${esc(sk.desc)}</small></span>
-        </label>
-      `).join("")}
-    `;
-
-    // Agent 允许操作
-    $("agentActionPopover").innerHTML = `
-      <h4>本轮允许执行的业务动作</h4>
-      ${AGENT_ACTIONS.map((ac) => `
-        <label class="ai-pop-check">
-          <input type="checkbox" data-toggle-action="${ac.id}" ${state.selectedActions.includes(ac.id) ? "checked" : ""}>
-          <span><strong>${esc(ac.label)}</strong><small>${esc(ac.desc)}</small></span>
         </label>
       `).join("")}
     `;
@@ -3819,7 +3744,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       `;
     } else {
       body.innerHTML = `
-        <div class="ai-prose" style="font-size:14px;">
+        <div class="ai-prose" style="font-size:13px;">
           <h3 style="margin-top:0;">11 月核心品类经营复盘简报（合成演示）</h3>
           <p><strong>一、整体结构：</strong>前五大重点品类合计实现净销售额 <code>153.15 万元</code>，整体加权大毛利率表现稳健。</p>
           <p><strong>二、核心亮点：</strong>直饮净水器大毛利率达 <code>41.2%</code> 居各品类首位；切肉机、切片机稳居成交规模前二。</p>
@@ -3891,13 +3816,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     if (!item || !trigger) return;
     const inp = $("composerInput");
     if (trigger.ch === "/") {
-      if (item.kind === "style") {
-        state.styleId = item.val;
-        inp.value = "";
-        showToast(`已切换为「${currentStyle().label}」风格`);
-      } else {
-        inp.value = item.val + " ";
-      }
+      inp.value = item.val + " ";
     } else {
       inp.value = `${inp.value.slice(0, trigger.start)}${item.text} `;
     }
@@ -4015,7 +3934,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       liveMsg.live = false;
       liveMsg.steps = [
         { title: "核对数据新鲜度与权限范围", status: "done", duration: "54ms", rows: "全店授权", args: "已完成权限与口径版本检查" },
-        { title: "聚合业务指标（合成演示）", status: "done", duration: "136ms", rows: "5 行", args: `风格：${currentStyle().label} · 深度思考：${currentThink().label}` },
+        { title: "聚合业务指标（合成演示）", status: "done", duration: "136ms", rows: "5 行", args: `Thinking：${currentThink().label}` },
       ];
       liveMsg.exec = { duration: "1.3s", input: "8,640", output: "290", cached: "6,200 (72%)", calls: "1 / 2", version: "v6 · 通用口径" };
       liveMsg.hasArtifact = true;
@@ -4023,7 +3942,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
         <p>已收到您的问题：<strong>「${esc(userMsg.content)}」</strong>（以下为离线排版方案的合成演示回复，未调用真实后端或付费模型）：</p>
         <ul>
           <li>当前预览排版：<strong>${esc($("styleTagLabel").textContent.replace("当前预览：", ""))}</strong></li>
-          <li>当前模式与配置：<strong>${esc(state.mode === "agent" ? c().modeAgent : c().modeChat)}</strong> · 模型 <code>${esc(currentModel().name)}</code> · 风格 <code>${esc(currentStyle().label)}</code> · <code>${esc(currentThink().label)}</code></li>
+          <li>当前模式与配置：<strong>${esc(state.mode === "agent" ? c().modeAgent : c().modeChat)}</strong> · 模型 <code>${esc(currentModel().name)}</code> · Thinking <code>${esc(currentThink().label)}</code></li>
           <li>您可以继续点击上方方案对比条切换 <strong>方案 A / B / C</strong> 或切换 <strong>新旧字样</strong>，直观比较每处细节。</li>
         </ul>
       `;
@@ -4200,14 +4119,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       return;
     }
 
-    const pickStyleBtn = target.closest("[data-pick-style]");
-    if (pickStyleBtn) {
-      state.styleId = pickStyleBtn.getAttribute("data-pick-style");
-      renderPopovers();
-      renderHeaderAndComposer();
-      return;
-    }
-
     const pickThinkBtn = target.closest("[data-pick-think]");
     if (pickThinkBtn) {
       state.thinkLevel = pickThinkBtn.getAttribute("data-pick-think");
@@ -4314,24 +4225,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
       renderHeaderAndComposer();
       return;
     }
-    if (target.closest("#removeExtraBtn")) {
-      state.extraInstructions = "";
-      renderHeaderAndComposer();
-      return;
-    }
-    if (target.closest("#clearExtraBtn")) {
-      state.extraInstructions = "";
-      closeAllPopovers();
-      renderHeaderAndComposer();
-      return;
-    }
-    if (target.closest("#applyStyleBtn")) {
-      state.extraInstructions = $("extraInstrInput")?.value || "";
-      closeAllPopovers();
-      renderHeaderAndComposer();
-      showToast("已应用本对话风格设置");
-      return;
-    }
 
     // 点外部自动关闭 Popover 和 Exec 气泡
     if (!target.closest(".ai-ctl-wrap, .ai-title-menu-wrap, .ai-top-model-wrap")) {
@@ -4352,14 +4245,6 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
         if (!state.selectedSkills.includes(id)) state.selectedSkills.push(id);
       } else {
         state.selectedSkills = state.selectedSkills.filter((x) => x !== id);
-      }
-      renderHeaderAndComposer();
-    } else if (target.matches("[data-toggle-action]")) {
-      const id = target.getAttribute("data-toggle-action");
-      if (target.checked) {
-        if (!state.selectedActions.includes(id)) state.selectedActions.push(id);
-      } else {
-        state.selectedActions = state.selectedActions.filter((x) => x !== id);
       }
       renderHeaderAndComposer();
     }
@@ -4436,12 +4321,10 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
   $("titleMenuTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("titlePopover", e.currentTarget); });
   $("topModelTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("topModelPopover", e.currentTarget); });
   $("addAttachBtn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("attachPopover", e.currentTarget); });
-  $("styleTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("stylePopover", e.currentTarget); });
   $("thinkTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("thinkPopover", e.currentTarget); });
   $("permTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("permPopover", e.currentTarget); });
   $("modelTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("modelPopover", e.currentTarget); });
   $("agentSkillTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("agentSkillPopover", e.currentTarget); });
-  $("agentActionTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("agentActionPopover", e.currentTarget); });
 
   $("titleActionRename").addEventListener("click", () => {
     closeAllPopovers();
