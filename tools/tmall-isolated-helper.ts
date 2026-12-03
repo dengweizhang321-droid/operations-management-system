@@ -587,7 +587,10 @@ export async function serveIsolatedHelper(options: {
       // This caller has no second request to carry that wait, so it must await
       // readiness itself before calling `admitBusiness` -- otherwise a slot still
       // in `starting` would make `admitBusiness` report a false "not claimed".
-      await decision.slot!.ready;
+      // Anything that fails before the business route is forwarded means the
+      // task never started: report it as a rejection so the scheduler abandons
+      // (5-minute backoff) instead of leaving the backend to a 15-minute reclaim.
+      try { await decision.slot!.ready; } catch { return { status: "rejected", reason: "helper_slot_not_ready" }; }
       // The pool-level claim above only reserves the slot and starts the worker;
       // it never talks to the worker's own HTTP server. A real n8n client reaches
       // that worker-side state (`claimedJdLogisticsExecutionId` etc., set by the
@@ -597,14 +600,25 @@ export async function serveIsolatedHelper(options: {
       // call -- skipping it would leave the worker's own stage machine thinking
       // no execution ever claimed it, and the business route would 409
       // `execution_not_claimed`.
-      const claimResponse = await forwardInternal("/coordination/claim", { ...headers, [workflowHeader]: identity.workflow, "x-teruisi-coordination-attempt": "0" }, decision.slot!);
+      let claimResponse: { status: number; body: unknown };
+      try { claimResponse = await forwardInternal("/coordination/claim", { ...headers, [workflowHeader]: identity.workflow, "x-teruisi-coordination-attempt": "0" }, decision.slot!); }
+      catch { return { status: "rejected", reason: "worker_coordination_claim_failed" }; }
       const claimBody = claimResponse.body as { ok?: boolean; coordinationStatus?: string } | null;
       if (claimResponse.status < 200 || claimResponse.status >= 300 || !claimBody?.ok || claimBody.coordinationStatus !== "granted") {
         return { status: "rejected", reason: "worker_coordination_claim_failed" };
       }
       const slot = pool.admitBusiness(fullIdentity);
       if (!slot) return { status: "rejected", reason: "execution_not_claimed_or_store_mismatch" };
-      const response = await forwardInternal(route, headers, slot);
+      // Bounded like the legacy n8n run call (30 min) plus headroom, so a hung
+      // runner cannot hold the shared slot and the scheduler forever.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const response = await Promise.race([
+        forwardInternal(route, headers, slot),
+        new Promise<{ status: number; body: unknown }>(resolve => { timer = setTimeout(() => resolve({ status: 504, body: { ok: false, error: "autoimport_internal_run_timeout" } }), 40 * 60_000); }),
+      ]).finally(() => clearTimeout(timer));
+      // Release the slot right away (same route n8n calls last) instead of
+      // waiting for the 2-minute inactivity reaper. Best effort.
+      if (identity.workflow === "jd-logistics") await forwardInternal("/jd-logistics/release", headers, slot).catch(() => undefined);
       return { status: "granted", response };
     }) satisfies RunInternalTask,
   };

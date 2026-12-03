@@ -99,7 +99,6 @@ async function reportAbandon(deps: SchedulerDependencies, backendBaseUrl: string
  * parsed JSON body of that route's response, or `{ started: false }` if the slot
  * claim itself was refused/waiting (meaning: never started, safe to abandon). */
 async function claimAndRun(deps: SchedulerDependencies, executionId: string, task: AutoimportJdLogisticsTask) {
-  if (!deps.runInternalTask) throw new Error("AUTOIMPORT_SCHEDULER_RUN_INTERNAL_TASK_MISSING");
   const headers: Record<string, string> = {
     [n8nExecutionIdHeader]: executionId,
     [jdLogisticsAutoimportLogicalRunIdHeader]: task.logicalRunId, [jdLogisticsAutoimportAttemptIdHeader]: task.attemptId,
@@ -108,7 +107,7 @@ async function claimAndRun(deps: SchedulerDependencies, executionId: string, tas
     [jdLogisticsAutoimportSourcesHeader]: task.sources.join(","),
     [jdLogisticsAutoimportCompletedSourcesHeader]: task.completedSources.join(","),
   };
-  const result = await deps.runInternalTask({ workflow: workflowKey, executionId }, jdLogisticsAutoimportRoute, headers);
+  const result = await deps.runInternalTask!({ workflow: workflowKey, executionId }, jdLogisticsAutoimportRoute, headers);
   if (result.status !== "granted") return { started: false as const };
   // Once the internal claim was granted, the attempt has started: a non-ok response here
   // (worker crash, invalid headers, helper_slot_unavailable) is a real failure already reported
@@ -185,6 +184,8 @@ export type AutoimportScheduler = { stop: () => void };
  * after `serveIsolatedHelper` is already listening on `deps.helperPort`. */
 export function startJdLogisticsAutoimportScheduler(deps: SchedulerDependencies): AutoimportScheduler {
   if (process.env.TERUISI_AUTOIMPORT_POLLER === "off") return { stop: () => undefined };
+  // Without the in-process slot entry nothing could ever run; do not claim tasks that would only time out.
+  if (!deps.runInternalTask) { console.error("[autoimport] scheduler not started: AUTOIMPORT_SCHEDULER_RUN_INTERNAL_TASK_MISSING"); return { stop: () => undefined }; }
   const backendBaseUrl = deps.backendBaseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
   const backoff = newClaimBackoffState();
   let running = false;
