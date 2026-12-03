@@ -157,13 +157,19 @@ function GlobalSearchLoadingDialog({ onClose, returnFocusRef }: { onClose: () =>
   </Dialog>;
 }
 
+type NavigationIntentOptions = {
+  salesChannelDimension?: "shop" | "channel" | "platform";
+  shopScope?: ShopDrillScope;
+};
+
 type ShellViewProps = {
   range: SalesRangeLabel;
   customStartDate: string;
   customEndDate: string;
   importSource?: ImportSourceKey;
   moduleView: ModuleViewKey;
-  onNavigate: (key: ModuleKey, importSource?: ImportSourceKey, requestedView?: ModuleViewKey) => void;
+  onNavigate: (key: ModuleKey, importSource?: ImportSourceKey, requestedView?: ModuleViewKey, options?: NavigationIntentOptions) => void;
+  salesChannelIntent?: { id: number; dimension: "shop" | "channel" | "platform" } | null;
   onAskAi: (prompt: string) => void;
   aiContextPrompt: string;
   aiPageContext: AiPageContext | null;
@@ -186,7 +192,7 @@ const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
   shop: ({ range, customStartDate, customEndDate, onNavigate, moduleView, onModuleViewChange, overview, onOverviewChange, onApplyPeriod, currentUser, periodKind, shopContext, onShopContextChange, onShopDrill, onShopReturn }) => <ShopView context={shopContext} onContextChange={onShopContextChange} onDrill={onShopDrill} onReturn={onShopReturn} periodKind={periodKind} overview={overview} onOverviewChange={onOverviewChange} onApplyPeriod={onApplyPeriod} currentUser={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} onNavigate={onNavigate} moduleView={normalizeModuleView("shop", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   market: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onApplyPeriod }) => <MarketView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("market", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onApplyPeriod={onApplyPeriod} />,
   customer_service: ({ customStartDate, customEndDate, currentUser, onNavigate }) => <CustomerServiceView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />,
-  sales: ({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange }) => <SalesView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("sales", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
+  sales: ({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, salesChannelIntent }) => <SalesView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("sales", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} channelDimensionIntent={salesChannelIntent} />,
   inventory: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onAskAi }) => <InventoryView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("inventory", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onAskAi={onAskAi} />,
   product: ({ range, customStartDate, customEndDate, moduleView, onModuleViewChange, currentUser, authReady }) => authReady ? <ProductView key={JSON.stringify(currentUser)} identity={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} moduleView={normalizeModuleView("product", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} /> : <ModuleLoadingState title="正在加载货品管理">正在确认登录身份与数据范围…</ModuleLoadingState>,
   workflow: ({ currentUser, moduleView, onModuleViewChange }) => <OperationsView currentUser={currentUser} moduleView={normalizeModuleView("workflow", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
@@ -244,6 +250,7 @@ export default function Home() {
   const [customIntent, setCustomIntent] = useState<"rolling" | "quarter" | undefined>();
   const [overview, setOverview] = useState<StoreOverviewLocation>(defaultStoreOverviewLocation);
   const [shopContext, setShopContext] = useState<ShopLocationContext>(defaultShopLocationContext);
+  const [salesChannelIntent, setSalesChannelIntent] = useState<{ id: number; dimension: "shop" | "channel" | "platform" } | null>(null);
   const globalPeriod = useMemo(
     () => skuSalesPeriod(range, customStartDate, customEndDate),
     [customEndDate, customStartDate, range],
@@ -471,18 +478,25 @@ export default function Home() {
     return serializeShellLocation({ module: key, view: requestedView ?? getDefaultModuleView(key), period: shellPeriod }, currentUrl);
   }, [shellPeriod]);
 
-  const selectModule = useCallback((key: ModuleKey, nextImportSource?: ImportSourceKey, requestedView?: ModuleViewKey) => {
+  const selectModule = useCallback((key: ModuleKey, nextImportSource?: ImportSourceKey, requestedView?: ModuleViewKey, options?: NavigationIntentOptions) => {
     const nextSource = key === "import" ? nextImportSource : undefined;
     const nextView = requestedView ? normalizeModuleView(key, requestedView) : getDefaultModuleView(key);
+    const nextShop = key === "shop" && options?.shopScope
+      ? { ...defaultShopLocationContext, platforms: options.shopScope.platforms, outlets: options.shopScope.outlets }
+      : undefined;
     const nextUrl = serializeShellLocation({
       module: key,
       view: nextView,
       ...(nextSource ? { source: nextSource } : {}),
+      ...(nextShop ? { shop: nextShop } : {}),
       period: shellPeriod,
     }, currentShopLocation());
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (nextUrl !== currentUrl) window.history.pushState(bindShopPresentationHistory(window.history.state, nextUrl, shopPresentationPrincipal), "", nextUrl);
     startModuleTransition(() => {
+      if (key === "sales" && options?.salesChannelDimension) {
+        setSalesChannelIntent((prev) => ({ id: (prev?.id ?? 0) + 1, dimension: options.salesChannelDimension! }));
+      }
       setModuleViewSelection(key, nextView);
       setImportSource(nextSource ?? null);
       setActive(key);
@@ -714,7 +728,7 @@ export default function Home() {
               onOpenDashboard={() => selectModule("dashboard")}
             >
               {shellLocationReady ? <Suspense fallback={<ModuleLoadingState title={`正在加载${current.label}`}>正在按需载入当前业务工作区…</ModuleLoadingState>}>
-                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
+                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} salesChannelIntent={salesChannelIntent} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
               </Suspense> : <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>}
             </ModuleErrorBoundary>
           </div>

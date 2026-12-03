@@ -1,0 +1,1604 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>全系统动态效果借鉴 · 侧面树状详情扩展 · BI子版块跳转修复样稿</title>
+<style>
+:root {
+  --color-brand: #396149;
+  --color-brand-hover: #293f32;
+  --color-brand-soft: #f3f7f4;
+  --color-brand-tint: #cce8d9;
+  --color-brand-border: #abc4b4;
+  --color-teal: #2d8a7e;
+  --color-sage: #6c9a5e;
+  --color-bg-app: #f5f7f6;
+  --color-bg-surface: #ffffff;
+  --color-bg-subtle: #f3f7f4;
+  --color-text-primary: #233329;
+  --color-text-secondary: #4e6456;
+  --color-text-muted: #6e7e74;
+  --color-border-default: #e4eae6;
+  --color-border-strong: #c5d3ca;
+  --color-focus-ring: rgba(57, 97, 73, 0.28);
+  --color-up: #c83e4d;
+  --color-down: #16825d;
+  --color-warning: #a96518;
+  --color-warning-soft: #fff6eb;
+  --color-compare: #c9a26b;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --shadow-sm: 0 2px 10px rgba(31, 51, 39, 0.04), 0 1px 2px rgba(31, 51, 39, 0.025);
+  --shadow-hover: 0 10px 24px rgba(24, 41, 31, 0.09);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: "Segoe UI Variable Text", -apple-system, "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", sans-serif;
+  color: var(--color-text-primary);
+  background: var(--color-bg-app);
+  font-size: 13.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+button, select, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, tr[tabindex]:focus-visible {
+  outline: 3px solid var(--color-focus-ring);
+  outline-offset: -2px;
+}
+
+/* 顶部壳层导航 */
+.masthead {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 24px;
+  height: 56px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--color-border-default);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  color: var(--color-brand);
+  font-size: 15px;
+  white-space: nowrap;
+}
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: linear-gradient(135deg, var(--color-brand), var(--color-teal));
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+}
+.main-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+}
+.main-tabs button {
+  border: 0;
+  background: transparent;
+  padding: 16px 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  border-bottom: 2.5px solid transparent;
+  white-space: nowrap;
+  transition: color 160ms ease, border-color 160ms ease;
+}
+.main-tabs button:hover { color: var(--color-brand); }
+.main-tabs button.active {
+  color: var(--color-brand);
+  border-bottom-color: var(--color-brand);
+  font-weight: 700;
+}
+.period-pill {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border-default);
+  border-radius: 999px;
+  padding: 4px 12px;
+  white-space: nowrap;
+}
+
+.top-progress {
+  position: fixed;
+  top: 56px;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  z-index: 35;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+.top-progress.active { opacity: 1; }
+.top-progress i {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--color-brand), var(--color-teal), var(--color-sage));
+  animation: progress-sweep 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.demo-banner {
+  max-width: 1440px;
+  margin: 14px auto 0;
+  padding: 9px 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed #d9a566;
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.container {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 16px 24px 56px;
+}
+
+/* 通用动效（与系统 perceived-speed.css & charts.css 同构） */
+@keyframes progress-sweep {
+  0% { transform: scaleX(0.08); }
+  65% { transform: scaleX(0.82); }
+  100% { transform: scaleX(1); }
+}
+@keyframes ui-reveal-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes ui-hbar-grow {
+  from { transform: scaleX(0); opacity: 0.4; }
+  to { transform: scaleX(1); opacity: 1; }
+}
+@keyframes ui-bar-rise {
+  from { transform: scaleY(0); opacity: 0.35; }
+  to { transform: scaleY(1); opacity: 1; }
+}
+@keyframes ui-line-draw {
+  from { stroke-dashoffset: 100; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes ui-donut-sweep {
+  from { opacity: 0; transform: rotate(-22deg) scale(0.94); }
+  to { opacity: 1; transform: rotate(0deg) scale(1); }
+}
+@keyframes ui-skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.reveal {
+  animation: ui-reveal-up 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.card {
+  position: relative;
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  transition: border-color 200ms ease, box-shadow 240ms cubic-bezier(0.22, 1, 0.36, 1), transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.card::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(57, 97, 73, 0.5), rgba(45, 138, 126, 0.42), transparent);
+  opacity: 0;
+  transition: opacity 220ms ease;
+  pointer-events: none;
+}
+.card.hover-lift:hover {
+  border-color: var(--color-brand-border);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-2px);
+}
+.card.hover-lift:hover::after { opacity: 1; }
+
+.section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.section-bar h1 { margin: 0; font-size: 19px; font-weight: 650; }
+.section-bar p { margin: 3px 0 0; color: var(--color-text-muted); font-size: 12.5px; }
+.btn-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.btn {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+  background: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 160ms ease;
+}
+.btn:hover { border-color: var(--color-brand); color: var(--color-brand); background: var(--color-brand-soft); }
+.btn.primary {
+  background: var(--color-brand);
+  border-color: var(--color-brand);
+  color: #fff;
+}
+.btn.primary:hover { background: var(--color-brand-hover); color: #fff; }
+
+/* KPI 网格 */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.kpi-card span { display: block; color: var(--color-text-muted); font-size: 12.5px; }
+.kpi-card strong { display: block; font-size: 24px; font-weight: 700; margin: 6px 0 4px; letter-spacing: -0.02em; }
+.kpi-card small { color: var(--color-text-muted); font-size: 12px; }
+.up { color: var(--color-up); font-weight: 600; }
+.down { color: var(--color-down); font-weight: 600; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.badge.green { background: var(--color-brand-tint); color: var(--color-brand-hover); }
+.badge.amber { background: #fff1dc; color: #9a5b13; }
+.badge.blue { background: #e3f3f0; color: #1f685f; }
+.badge.gray { background: #edf1ee; color: var(--color-text-secondary); }
+
+/* 拆解两栏 */
+.split-grid {
+  display: grid;
+  grid-template-columns: 1.12fr 1fr;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.card-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.card-head small { color: var(--color-text-muted); font-size: 12px; }
+
+/* 环形图联动 */
+.donut-box {
+  display: grid;
+  grid-template-columns: 184px 1fr;
+  gap: 18px;
+  align-items: center;
+}
+.donut-wrap {
+  position: relative;
+  width: 184px;
+  height: 184px;
+  display: grid;
+  place-items: center;
+}
+.donut-svg {
+  width: 184px;
+  height: 184px;
+  animation: ui-donut-sweep 580ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.donut-arc {
+  fill: none;
+  cursor: pointer;
+  transition: stroke-width 180ms ease, opacity 180ms ease, filter 180ms ease;
+}
+.donut-arc.dim { opacity: 0.3; }
+.donut-arc.active { filter: drop-shadow(0 3px 8px rgba(36, 56, 44, 0.24)); }
+.donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+}
+.donut-center strong { font-size: 20px; color: var(--color-brand-hover); }
+.donut-center small { font-size: 12px; color: var(--color-text-muted); }
+.donut-center em { font-style: normal; font-size: 11.5px; color: var(--color-brand); font-weight: 600; margin-top: 2px; }
+
+.sync-list { display: grid; gap: 6px; }
+.sync-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 12px;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 140ms ease, opacity 140ms ease;
+}
+.sync-row.active { background: var(--color-brand-soft); }
+.sync-row.dim { opacity: 0.45; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; }
+
+/* 横向生长进度条 */
+.hbar-list { display: grid; gap: 12px; }
+.hbar-item-top { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 5px; }
+.hbar-track {
+  height: 8px;
+  background: var(--color-bg-app);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.hbar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transform-origin: left center;
+  animation: ui-hbar-grow 620ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 骨架屏 */
+.skeleton-wrap { display: grid; gap: 14px; }
+.sk-line {
+  height: 16px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, #e8eeea 25%, #f3f7f4 50%, #e8eeea 75%);
+  background-size: 220% 100%;
+  animation: ui-skeleton-shimmer 1.2s ease-in-out infinite;
+}
+
+/* 表格 */
+.subtabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+.subtabs button {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-default);
+  background: #fff;
+  color: var(--color-text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: all 150ms ease;
+}
+.subtabs button.active {
+  background: var(--color-brand);
+  border-color: var(--color-brand);
+  color: #fff;
+}
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th {
+  text-align: left;
+  padding: 10px 12px;
+  background: var(--color-bg-subtle);
+  color: var(--color-text-muted);
+  font-weight: 600;
+  font-size: 12px;
+  border-bottom: 1px solid var(--color-border-default);
+  white-space: nowrap;
+}
+td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-border-default);
+  white-space: nowrap;
+}
+th.num, td.num { text-align: right; }
+tr.drill-row { cursor: pointer; transition: background 140ms ease; }
+tr.drill-row:hover, tr.drill-row.selected { background: var(--color-brand-soft); }
+tr.drill-row td:first-child strong { color: var(--color-brand); }
+.chev {
+  display: inline-block;
+  margin-left: 6px;
+  color: var(--color-brand);
+  font-weight: 700;
+  opacity: 0.45;
+  transition: transform 150ms ease, opacity 150ms ease;
+}
+tr.drill-row:hover .chev { opacity: 1; transform: translateX(2px); }
+
+/* 右侧滑出树状详情抽屉（完美承接截图风格并升级多级树状折叠） */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(24, 39, 30, 0.32);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease;
+  z-index: 60;
+}
+.drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(780px, 100vw);
+  background: #fff;
+  z-index: 70;
+  box-shadow: -12px 0 36px rgba(24, 41, 31, 0.16);
+  transform: translateX(102%);
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  display: flex;
+  flex-direction: column;
+}
+.drawer.open { transform: translateX(0); }
+.drawer-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px 22px 14px;
+  border-bottom: 1px solid var(--color-border-default);
+}
+.drawer-close {
+  border: 0;
+  background: transparent;
+  font-size: 22px;
+  line-height: 1;
+  color: var(--color-text-muted);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.drawer-close:hover { background: var(--color-bg-subtle); color: var(--color-text-primary); }
+.drawer-head-main { flex: 1; min-width: 0; }
+.drawer-head-main h2 { margin: 0; font-size: 17.5px; font-weight: 700; }
+.drawer-head-main p { margin: 3px 0 0; font-size: 12px; color: var(--color-text-muted); }
+.drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 22px 28px;
+}
+.drawer-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.drawer-kpis > div span { display: block; font-size: 12px; color: var(--color-text-muted); }
+.drawer-kpis > div strong { display: block; font-size: 21px; font-weight: 700; margin: 2px 0; }
+.drawer-kpis > div small { display: block; font-size: 11.5px; color: var(--color-text-muted); }
+.drawer-share-strip {
+  background: var(--color-bg-subtle);
+  border-radius: 7px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  color: var(--color-text-secondary);
+  margin-bottom: 14px;
+}
+.chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.legend { display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--color-text-secondary); }
+.legend i.bar-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--color-brand); margin-right: 5px; vertical-align: -1px; }
+.legend i.line-dot { display: inline-block; width: 16px; height: 0; border-top: 2px dashed var(--color-compare); margin-right: 5px; vertical-align: 3px; }
+.segmented {
+  display: inline-flex;
+  border: 1px solid var(--color-border-default);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.segmented button {
+  border: 0;
+  background: #fff;
+  padding: 4px 11px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.segmented button.active {
+  background: var(--color-brand-soft);
+  color: var(--color-brand);
+  font-weight: 700;
+}
+
+/* 侧面树状层级表核心样式 */
+.tree-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 16px 0 10px;
+}
+.tree-head-bar h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.tree-table {
+  border: 1px solid var(--color-border-default);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.tree-row-lv1 {
+  background: #f7faf8;
+  font-weight: 650;
+  cursor: pointer;
+}
+.tree-row-lv1:hover { background: #edf4f0; }
+.tree-row-lv2 { background: #ffffff; cursor: pointer; }
+.tree-row-lv2:hover { background: var(--color-brand-soft); }
+.tree-row-lv3 { background: #fbfcfb; color: var(--color-text-secondary); font-size: 12px; }
+.tree-indent-1 { display: inline-flex; align-items: center; gap: 6px; }
+.tree-indent-2 { display: inline-flex; align-items: center; gap: 6px; padding-left: 22px; position: relative; }
+.tree-indent-2::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: -12px;
+  bottom: 50%;
+  width: 9px;
+  border-left: 1.5px solid var(--color-border-strong);
+  border-bottom: 1.5px solid var(--color-border-strong);
+  border-bottom-left-radius: 4px;
+}
+.tree-indent-3 { display: inline-flex; align-items: center; gap: 6px; padding-left: 44px; position: relative; }
+.tree-indent-3::before {
+  content: "";
+  position: absolute;
+  left: 31px;
+  top: -12px;
+  bottom: 50%;
+  width: 9px;
+  border-left: 1.5px solid #d5e0d9;
+  border-bottom: 1.5px solid #d5e0d9;
+  border-bottom-left-radius: 4px;
+}
+.tree-caret {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(57, 97, 73, 0.1);
+  color: var(--color-brand);
+  font-size: 10px;
+  transition: transform 160ms ease;
+}
+.tree-caret.open { transform: rotate(90deg); }
+.drawer-foot {
+  padding: 10px 22px;
+  border-top: 1px solid var(--color-border-default);
+  background: var(--color-bg-subtle);
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+/* BI 修复跳转路由浮层提示 */
+.route-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%) translateY(20px);
+  background: #18271e;
+  color: #f3f7f4;
+  padding: 10px 18px;
+  border-radius: 999px;
+  font-size: 13px;
+  box-shadow: 0 12px 28px rgba(20, 34, 26, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease, transform 180ms ease;
+  z-index: 90;
+}
+.route-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.route-toast code { color: #9ce2b8; font-family: Consolas, monospace; margin-left: 6px; }
+
+@media (max-width: 980px) {
+  .kpi-grid, .drawer-kpis { grid-template-columns: repeat(2, 1fr); }
+  .split-grid, .donut-box { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="brand">
+    <span class="brand-mark">T</span>
+    <span>TERUISI 运营中台 · 动态效果与侧面树状图方案样稿</span>
+  </div>
+  <nav class="main-tabs" role="tablist" aria-label="方案视图切换">
+    <button type="button" role="tab" id="tab-btn-motion" class="active" aria-selected="true" onclick="switchMainTab('motion')">① 销售总览动态效果拆解与各模块借鉴</button>
+    <button type="button" role="tab" id="tab-btn-tree" aria-selected="false" onclick="switchMainTab('tree')">② 多子版块“侧面树状详情抽屉”交互样稿</button>
+    <button type="button" role="tab" id="tab-btn-bi" aria-selected="false" onclick="switchMainTab('bi')">③ BI 看板子版块跳转排查与修复对照</button>
+  </nav>
+  <span class="period-pill">统计周期 · 2026-12-01 至 2026-12-04</span>
+</header>
+
+<div id="top-progress" class="top-progress"><i></i></div>
+
+<div class="demo-banner">
+  <span><strong>合成演示说明：</strong>本文件为单文件离线交互样稿（支持 <code>file:///D:/...</code> 直接双击打开），全部金额与明细均为合成演示数据，不发起网络请求、不执行导入或外部发送。</span>
+  <span>需求 3（BI 看板子版块跳转）已在独立工作树源码中完成修复并通过构建检查。</span>
+</div>
+
+<main class="container">
+  <!-- ==================== 页签 1：全系统动态效果排查与借鉴 ==================== -->
+  <section id="panel-motion" role="tabpanel" aria-labelledby="tab-btn-motion">
+    <div class="section-bar">
+      <div>
+        <h1>“销售分析 - 销售总览”五层动态效果拆解与全模块借鉴排查</h1>
+        <p>全部采用 GPU 合成层（<code>transform / opacity / stroke-dashoffset / RAF</code>），零布局重排、不拖慢首屏，且遵守系统无障碍减弱动画契约。</p>
+      </div>
+      <div class="btn-group">
+        <button type="button" class="btn" onclick="replayWithSkeleton()">⏳ 模拟首屏骨架屏 → 动态入场 (0.7s)</button>
+        <button type="button" class="btn primary" onclick="replayMotionOnly()">↻ 立即重播图表与卡片动态效果</button>
+      </div>
+    </div>
+
+    <div id="motion-skeleton" class="skeleton-wrap" style="display:none; margin-bottom:18px">
+      <div class="card"><div class="sk-line" style="width:32%; height:18px; margin-bottom:10px"></div><div class="sk-line" style="width:58%; height:13px"></div></div>
+      <div class="kpi-grid">
+        <div class="card"><div class="sk-line" style="width:45%"></div><div class="sk-line" style="width:72%; height:26px; margin:10px 0"></div><div class="sk-line" style="width:60%"></div></div>
+        <div class="card"><div class="sk-line" style="width:45%"></div><div class="sk-line" style="width:72%; height:26px; margin:10px 0"></div><div class="sk-line" style="width:60%"></div></div>
+        <div class="card"><div class="sk-line" style="width:45%"></div><div class="sk-line" style="width:72%; height:26px; margin:10px 0"></div><div class="sk-line" style="width:60%"></div></div>
+        <div class="card"><div class="sk-line" style="width:45%"></div><div class="sk-line" style="width:72%; height:26px; margin:10px 0"></div><div class="sk-line" style="width:60%"></div></div>
+      </div>
+    </div>
+
+    <div id="motion-stage">
+      <div class="kpi-grid">
+        <article class="card kpi-card hover-lift reveal" style="animation-delay:0ms">
+          <span>① 同构骨架屏 + KPI 悬停微抬</span>
+          <strong data-countup="1124580.40">1,124,580.40</strong>
+          <small><span class="up">+14.2%</span> · 环比上期 984,746.00 元</small>
+        </article>
+        <article class="card kpi-card hover-lift reveal" style="animation-delay:55ms">
+          <span>② 环形图扫入 + 悬停双向聚焦</span>
+          <strong data-countup="42.8" data-suffix="%">42.8%</strong>
+          <small><span class="up">+1.6%</span> · 扇区与行列表实时联动</small>
+        </article>
+        <article class="card kpi-card hover-lift reveal" style="animation-delay:110ms">
+          <span>③ 横向占比条阶梯错峰生长</span>
+          <strong data-countup="486210.00">486,210.00</strong>
+          <small>每行错峰 <code>60ms</code> 从左向右柔滑展开</small>
+        </article>
+        <article class="card kpi-card hover-lift reveal" style="animation-delay:165ms">
+          <span>④ 柱体上升 + 上期对比虚线绘制</span>
+          <strong data-countup="18">18</strong>
+          <small>支持 12 个业务模块按需低成本复用</small>
+        </article>
+      </div>
+
+      <div class="split-grid">
+        <article class="card hover-lift reveal" style="animation-delay:120ms">
+          <div class="card-head">
+            <h2>借鉴样板 A：环形图旋转扫入 + 列表双向联动（适用：市场品牌份额 / 客服问题分布 / 商品平台占比）</h2>
+            <small>鼠标悬停扇区或右侧行体验聚焦联动</small>
+          </div>
+          <div class="donut-box" id="demo-donut-box"></div>
+        </article>
+
+        <article class="card hover-lift reveal" style="animation-delay:180ms">
+          <div class="card-head">
+            <h2>借鉴样板 B：错峰横向生长条 + 毛利/风险色阶（适用：渠道排行 / 品类结构 / BI库存6桶 / 市场价格带）</h2>
+            <small><code>scaleX(0 → 1)</code> 620ms 阶梯展开</small>
+          </div>
+          <div class="hbar-list" id="demo-hbar-list"></div>
+        </article>
+      </div>
+
+      <article class="card reveal" style="animation-delay:220ms">
+        <div class="card-head">
+          <h2>全系统 12 个模块动态效果排查矩阵与借鉴建议</h2>
+          <small>基于最新 <code>origin/main</code> 真实代码逐模块核查</small>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>系统模块</th>
+                <th>当前首屏与图表动态现状</th>
+                <th>评级</th>
+                <th>可直接借鉴“销售总览”的具体改造点</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>销售分析 · 销售总览</strong></td>
+                <td>两段式骨架屏 + KPI 微抬 + 联动环形图 + 错峰横向条 + 480ms Canvas 柱线缓动</td>
+                <td><span class="badge green">标杆基线</span></td>
+                <td>外层容器可补齐 <code>.ui-reveal-section</code> 错峰上浮，底部店铺排行可直连右侧树状抽屉</td>
+              </tr>
+              <tr>
+                <td><strong>销售分析 · 渠道 / 品类 / 财报</strong></td>
+                <td>财报已有平滑双线动画；但<strong>渠道分析、品类分析</strong>的 KPI 卡片未命中微抬选择器，品类占比条无生长动画，品类首屏仍为文字等待</td>
+                <td><span class="badge amber">高优借鉴</span></td>
+                <td>补齐 <code>.channel-kpi-card / .category-kpi-grid</code> 悬停微抬、占比条 <code>ui-hbar-grow</code> 错峰生长与同构骨架屏</td>
+              </tr>
+              <tr>
+                <td><strong>BI 看板</strong></td>
+                <td>已有同构骨架屏、大纲闪烁定位、每日净销售动态柱图与卡片顶部森林绿极光条</td>
+                <td><span class="badge blue">体验良好</span></td>
+                <td>「库存健康」6 个覆盖天数分桶可由纯文字升级为错峰横向进度条；「待处理」展开任务列表增加柔滑入场</td>
+              </tr>
+              <tr>
+                <td><strong>商品经营 · 商品经营 / 毛利测算</strong></td>
+                <td>单品详情内已有动态趋势，但<strong>主列表首屏</strong>缺少同构骨架屏，毛利率分段筛选卡与表格净额占比条偏静态</td>
+                <td><span class="badge amber">高优借鉴</span></td>
+                <td>主列表首屏接入 <code>DashboardGridSkeleton</code>，毛利率四档卡片接入微抬与选中脉冲，表格占比条错峰生长</td>
+              </tr>
+              <tr>
+                <td><strong>市场分析 · 商品榜单 / 行业汇报</strong></td>
+                <td>榜单有基础骨架屏；<strong>行业汇报</strong>中的品牌集中度、价格带分布、子类目结构均为静态块</td>
+                <td><span class="badge amber">高优借鉴</span></td>
+                <td>行业汇报引入 <code>InteractiveDonutChart</code>（价格带/品牌联动环图）+ 横向份额错峰条 + 柱线动态图</td>
+              </tr>
+              <tr>
+                <td><strong>网店分析 · 5 个子版块</strong></td>
+                <td><code>店铺分析(全景)</code>与<code>推广分析</code>已有动态曲线；但<code>网店总览(旧视图)</code>与<code>平台对比</code>首屏仍为旋转圈文字态</td>
+                <td><span class="badge blue">局部覆盖</span></td>
+                <td>网店总览与平台对比统一替换为同构骨架屏 + 平台对比双柱动态图 + 份额条生长动画</td>
+              </tr>
+              <tr>
+                <td><strong>库存管理 · 7 个子版块</strong></td>
+                <td>库存总览 6 态健康条脉冲联动、库龄双轴动态图已就绪；入仓监控（京东/天猫/广东）切换时偏静态</td>
+                <td><span class="badge blue">局部覆盖</span></td>
+                <td>三大入仓监控子页统一接入 <code>SectionKpiSkeleton</code> 与风险等级卡片微抬呼吸提示</td>
+              </tr>
+              <tr>
+                <td><strong>客服分析</strong></td>
+                <td>首次加载为表格内文字等待，顶部 4 张匹配统计卡与问题类型分布无动态反馈</td>
+                <td><span class="badge amber">建议借鉴</span></td>
+                <td>顶部会话统计卡微抬 + 新增“9大咨询问题类型”联动环形图/横向生长条，直观暴露售后与发货痛点</td>
+              </tr>
+              <tr>
+                <td><strong>运营事务 / 自动化 / 导入 / 设置</strong></td>
+                <td>工作计划已有环形图与负责人负载生长条；新品上架七阶段漏斗、导入运行记录可适度增强状态过渡</td>
+                <td><span class="badge gray">按需轻量</span></td>
+                <td>新品七阶段进度条增加横向平滑推进过渡；工具型设置页保持克制快速响应即可</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ==================== 页签 2：多子版块“侧面树状详情抽屉”交互样稿 ==================== -->
+  <section id="panel-tree" role="tabpanel" aria-labelledby="tab-btn-tree" style="display:none">
+    <div class="section-bar">
+      <div>
+        <h1>各子版块引入“侧面树状详情抽屉”交互原型（点击下方任意表格行右侧滑出）</h1>
+        <p>延续截图中「品类详情 · 普通直饮机」的右侧抽屉骨架（KPI + 日/周上期同位对比柱线图），并将底部升级为<strong>可逐级展开/收起的树状下钻表 + 迷你走势线</strong>。</p>
+      </div>
+    </div>
+
+    <div class="subtabs" role="tablist" aria-label="子版块场景选择">
+      <button type="button" class="active" data-scene="platform" onclick="selectTreeScene('platform', this)">场景 1：销售分析 · 平台/渠道汇总（平台▸渠道▸店铺）</button>
+      <button type="button" data-scene="subdivision" onclick="selectTreeScene('subdivision', this)">场景 2：销售分析 · 品类细分（细分▸平台▸店铺▸SKU）</button>
+      <button type="button" data-scene="product" onclick="selectTreeScene('product', this)">场景 3：商品经营 · 单品与组合装（免整页跳走）</button>
+      <button type="button" data-scene="inventory" onclick="selectTreeScene('inventory', this)">场景 4：BI / 库存管理 · 货品多仓与库龄树</button>
+      <button type="button" data-scene="netshop" onclick="selectTreeScene('netshop', this)">场景 5：网店 / 市场分析 · 流量来源与 SPU 转化树</button>
+    </div>
+
+    <article class="card reveal">
+      <div class="card-head">
+        <h2 id="scene-title">销售分析 · 平台与渠道经营明细</h2>
+        <small id="scene-hint">点击任意一行，从右侧滑出多级可折叠树状详情抽屉（支持键盘 Enter / Space 与 Esc 关闭）</small>
+      </div>
+      <div class="table-wrap" id="scene-table-wrap"></div>
+    </article>
+  </section>
+
+  <!-- ==================== 页签 3：BI 看板子版块跳转修复对照 ==================== -->
+  <section id="panel-bi" role="tabpanel" aria-labelledby="tab-btn-bi" style="display:none">
+    <div class="section-bar">
+      <div>
+        <h1>BI 看板子版块跳转失效根因排查与源码修复清单</h1>
+        <p>根因：<code>app/page.tsx</code> 的 <code>selectModule</code> 在未收到第 3 参数 <code>requestedView</code> 时一律回退各模块 <code>defaultView</code>，而 <code>bi-cockpit-view.tsx</code> 多处漏传或误传了子版块键。</p>
+      </div>
+    </div>
+
+    <article class="card reveal">
+      <div class="card-head">
+        <h2>已完成修复的 8 张驾驶舱卡片跳转映射（点击右侧按钮可模拟验证目标 URL）</h2>
+        <small>对应源码：<code>app/bi-cockpit-view.tsx</code> · <code>app/page.tsx</code> · <code>app/sales-module-view.tsx</code></small>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>BI 看板卡片与大纲锚点</th>
+              <th>修复前问题表现</th>
+              <th>修复后精准跳转子版块与上下文联动</th>
+              <th>模拟触发验证</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. 目标进度</strong><br><small><code>#bi-sec-goals</code></small></td>
+              <td>普通角色无跳转入口，无法从目标卡片进入销售目标进度子版块</td>
+              <td>保留管理员「设置ERP目标」弹窗，新增直达 <code>销售分析 → 目标进度情况</code>（<code>view="targets"</code>）</td>
+              <td><button type="button" class="btn" onclick="simRoute('目标进度情况', '/?module=sales&view=targets')">目标进度情况 ›</button></td>
+            </tr>
+            <tr>
+              <td><strong>2. 待处理（工作计划·新品上架）</strong><br><small><code>#bi-sec-ops</code></small></td>
+              <td><code>action("workflow", "进入运营事务")</code> 未传 <code>view</code>，即使点开「新品上架」待办组也只能跳到默认「工作计划」</td>
+              <td>联动当前展开的 <code>activeGroup.kind</code>：选新品组主跳 <code>view="launch"</code>（新品上架），选计划组主跳 <code>view="plan"</code>，并双列直达入口</td>
+              <td>
+                <button type="button" class="btn" onclick="simRoute('运营事务 · 新品上架', '/?module=workflow&view=launch')">进入新品上架 ›</button>
+                <button type="button" class="btn" onclick="simRoute('运营事务 · 工作计划', '/?module=workflow')">进入工作计划 ›</button>
+              </td>
+            </tr>
+            <tr>
+              <td><strong>3. 本月经营 / 本期经营</strong><br><small><code>#bi-sec-sales</code></small></td>
+              <td>未显式传 <code>view</code>，且缺少同卡片关联的财报子版块快捷入口</td>
+              <td>显式绑定 <code>view="overview"</code>（销售总览），并补充 <code>财报分析</code>（<code>view="finance"</code>）快捷入口</td>
+              <td>
+                <button type="button" class="btn" onclick="simRoute('销售分析 · 销售总览', '/?module=sales')">查看销售明细 ›</button>
+                <button type="button" class="btn" onclick="simRoute('销售分析 · 财报分析', '/?module=sales&view=finance')">财报分析 ›</button>
+              </td>
+            </tr>
+            <tr>
+              <td><strong>4. 店铺净销售同比下滑</strong><br><small><code>#bi-sec-shops</code></small></td>
+              <td><span class="up">典型错位：</span><code>action("sales", "查看店铺经营")</code> 漏传 <code>view</code>，点入后停在「销售总览」而非店铺渠道明细</td>
+              <td>绑定 <code>view="channel"</code> 并携带 <code>salesChannelDimension: "shop"</code> 意图，直达 <code>销售分析 → 渠道分析 → 店铺明细</code></td>
+              <td><button type="button" class="btn primary" onclick="simRoute('销售分析 · 渠道分析（自动切至店铺明细）', '/?module=sales&view=channel')">查看店铺经营 ›</button></td>
+            </tr>
+            <tr>
+              <td><strong>5. 类目经营表现</strong><br><small><code>#bi-sec-categories</code></small></td>
+              <td><span class="up">入口缺失：</span>卡片右上角完全漏掉了跳转按钮，顶部大纲也未设独立定位 <code>id</code></td>
+              <td>补齐右上角 <code>查看品类分析 ›</code> 直达 <code>销售分析 → 品类分析</code>（<code>view="category"</code>），并补齐大纲独立锚点</td>
+              <td><button type="button" class="btn primary" onclick="simRoute('销售分析 · 品类分析', '/?module=sales&view=category')">查看品类分析 ›</button></td>
+            </tr>
+            <tr>
+              <td><strong>6. 库存健康</strong><br><small><code>#bi-sec-inventory</code></small></td>
+              <td><span class="up">语义断层：</span>卡片展示 <code>&gt;90天/无销量货值占比</code> 与覆盖天数桶，未传 <code>view</code> 无法直达库龄分析或滞销清理</td>
+              <td>明确绑定 <code>查看库存预警(overview)</code> + <code>库龄分析(age)</code> + <code>滞销清理(stale)</code> 三个子版块直达入口</td>
+              <td>
+                <button type="button" class="btn" onclick="simRoute('库存管理 · 库龄分析', '/?module=inventory&view=age')">库龄分析 ›</button>
+                <button type="button" class="btn" onclick="simRoute('库存管理 · 滞销清理', '/?module=inventory&view=stale')">滞销清理 ›</button>
+              </td>
+            </tr>
+            <tr>
+              <td><strong>7. 广东仓异常</strong><br><small><code>#bi-sec-guangdong</code></small></td>
+              <td>跨模块跳转已传 <code>guangdong</code>，但卡片缺少独立 <code>id</code>，顶部大纲无法单独定位到广东仓卡片</td>
+              <td>保留 <code>进入广东仓监控(guangdong)</code>，补齐独立锚点 <code>#bi-sec-guangdong</code> 与大纲实时状态灯</td>
+              <td><button type="button" class="btn" onclick="simRoute('库存管理 · 广东入仓监控', '/?module=inventory&view=guangdong')">进入广东仓监控 ›</button></td>
+            </tr>
+            <tr>
+              <td><strong>8. 网店流量与转化</strong><br><small><code>#bi-sec-flow</code></small></td>
+              <td><span class="up">严重错位：</span>原代码传 <code>view="outlets"</code>，跳到了<strong>无访客/无转化/无ROI</strong>的旧版 ERP 网店总览表</td>
+              <td>主入口改为承载完整流量与投产全景的 <code>店铺分析(analysis)</code>，附上 <code>平台对比/商品表现/推广分析</code>，并支持点击表格行带入平台/店铺范围！</td>
+              <td>
+                <button type="button" class="btn primary" onclick="simRoute('网店分析 · 店铺分析全景（自动带入所选平台/店铺）', '/?module=shop&shopPlatform=京东')">进入店铺分析 ›</button>
+                <button type="button" class="btn" onclick="simRoute('网店分析 · 推广分析', '/?module=shop&view=promotion')">推广分析 ›</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  </section>
+</main>
+
+<!-- ==================== 右侧滑出多级侧面树状详情抽屉 ==================== -->
+<div id="drawer-backdrop" class="drawer-backdrop" onclick="closeTreeDrawer()"></div>
+<aside id="tree-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+  <header class="drawer-head">
+    <button type="button" class="drawer-close" aria-label="关闭详情" onclick="closeTreeDrawer()">×</button>
+    <div class="drawer-head-main">
+      <h2 id="drawer-title">详情标题</h2>
+      <p id="drawer-subtitle">副标题</p>
+    </div>
+    <button type="button" class="btn" onclick="refreshDrawerAnim()">刷新详情</button>
+  </header>
+  <div class="drawer-body" id="drawer-body"></div>
+  <footer class="drawer-foot" id="drawer-foot">合成演示口径：支持点击任意父级节点展开或收起子级明细；正式接线将复用各业务域只读 Django consumer。</footer>
+</aside>
+
+<div id="route-toast" class="route-toast" role="status" aria-live="polite"></div>
+
+<script>
+const DONUT_DATA = [
+  { label: "天猫官旗与专卖", value: 52.4, amount: "589,320.00 元", yoy: "+16.8%", color: "#396149" },
+  { label: "京东自营与POP", value: 28.6, amount: "321,630.00 元", yoy: "+9.4%", color: "#2d8a7e" },
+  { label: "抖音内容电商", value: 12.5, amount: "140,572.50 元", yoy: "+34.2%", color: "#6c9a5e" },
+  { label: "企业购与分销", value: 6.5, amount: "73,057.90 元", yoy: "-3.1%", color: "#9ab5a3" }
+];
+
+const HBAR_DATA = [
+  { label: "普通直饮机（贡献 28.4% · 大毛利率 43.8%）", val: "319,380.80 元", pct: 92, color: "#396149" },
+  { label: "即热台式饮水机（贡献 22.1% · 大毛利率 46.2%）", val: "248,532.20 元", pct: 74, color: "#2d8a7e" },
+  { label: "商用开水器（贡献 18.5% · 大毛利率 39.5%）", val: "208,047.30 元", pct: 62, color: "#527d62" },
+  { label: "RO反渗透净水机（贡献 16.2% · 大毛利率 44.9%）", val: "182,182.00 元", pct: 54, color: "#6c9a5e" },
+  { label: "原装滤芯与配件（贡献 14.8% · 大毛利率 58.1%）", val: "166,438.10 元", pct: 49, color: "#88ab95" }
+];
+
+let activeDonutIdx = null;
+
+function renderDonut(resetAnim) {
+  const box = document.getElementById("demo-donut-box");
+  const r = 68, cx = 92, cy = 92, c = 2 * Math.PI * r;
+  let offset = 0;
+  const circles = DONUT_DATA.map((d, idx) => {
+    const len = (d.value / 100) * c;
+    const dash = `${Math.max(0, len - 2.5)} ${c}`;
+    const strokeOff = -offset;
+    offset += len;
+    const cls = activeDonutIdx === null ? "" : (activeDonutIdx === idx ? "active" : "dim");
+    const sw = activeDonutIdx === idx ? 26 : 22;
+    return `<circle class="donut-arc ${cls}" cx="${cx}" cy="${cy}" r="${r}" stroke="${d.color}" stroke-width="${sw}" stroke-dasharray="${dash}" stroke-dashoffset="${strokeOff}" transform="rotate(-90 ${cx} ${cy})" onmouseenter="hoverDonut(${idx})" />`;
+  }).join("");
+  const cur = activeDonutIdx !== null ? DONUT_DATA[activeDonutIdx] : null;
+  const centerTitle = cur ? `${cur.value.toFixed(1)}%` : "112.5万";
+  const centerSub = cur ? cur.label : "本期净销售额";
+  const centerEm = cur ? cur.amount : "悬停查看各渠道";
+
+  const rows = DONUT_DATA.map((d, idx) => {
+    const cls = activeDonutIdx === null ? "" : (activeDonutIdx === idx ? "active" : "dim");
+    const tone = d.yoy.startsWith("-") ? "down" : "up";
+    return `<div class="sync-row ${cls}" onmouseenter="hoverDonut(${idx})">
+      <span><i class="dot" style="background:${d.color}"></i>${d.label}</span>
+      <strong>${d.amount}</strong>
+      <small class="${tone}">${d.yoy}</small>
+    </div>`;
+  }).join("");
+
+  box.innerHTML = `
+    <div class="donut-wrap" onmouseleave="hoverDonut(null)">
+      <svg class="donut-svg" style="${resetAnim ? "" : "animation:none"}" viewBox="0 0 184 184" role="img" aria-label="渠道构成联动环形图">
+        <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#edf2ef" stroke-width="22" />
+        ${circles}
+      </svg>
+      <div class="donut-center">
+        <strong>${centerTitle}</strong>
+        <small>${centerSub}</small>
+        <em>${centerEm}</em>
+      </div>
+    </div>
+    <div class="sync-list" onmouseleave="hoverDonut(null)">${rows}</div>
+  `;
+}
+
+function hoverDonut(idx) {
+  activeDonutIdx = idx;
+  renderDonut(false);
+}
+
+function renderHBars() {
+  const list = document.getElementById("demo-hbar-list");
+  list.innerHTML = HBAR_DATA.map((item, i) => `
+    <div>
+      <div class="hbar-item-top"><span>${item.label}</span><strong>${item.val}</strong></div>
+      <div class="hbar-track"><i class="hbar-fill" style="width:${item.pct}%; background:${item.color}; animation-delay:${i * 65}ms"></i></div>
+    </div>
+  `).join("");
+}
+
+function animateCountUps() {
+  document.querySelectorAll("[data-countup]").forEach((el) => {
+    const target = parseFloat(el.getAttribute("data-countup") || "0");
+    const suffix = el.getAttribute("data-suffix") || "";
+    const decimals = (el.getAttribute("data-countup") || "").includes(".") ? ((el.getAttribute("data-countup").split(".")[1] || "").length) : 0;
+    const start = performance.now();
+    const dur = 520;
+    function tick(now) {
+      const p = Math.min(1, (now - start) / dur);
+      const eased = 1 - Math.pow(1 - p, 3);
+      const val = target * eased;
+      el.textContent = val.toLocaleString("zh-CN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) + suffix;
+      if (p < 1) requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  });
+}
+
+function flashTopBar() {
+  const bar = document.getElementById("top-progress");
+  bar.classList.remove("active");
+  void bar.offsetWidth;
+  bar.classList.add("active");
+  setTimeout(() => bar.classList.remove("active"), 820);
+}
+
+function replayMotionOnly() {
+  flashTopBar();
+  const stage = document.getElementById("motion-stage");
+  stage.querySelectorAll(".reveal").forEach((el) => {
+    el.style.animation = "none";
+    void el.offsetWidth;
+    el.style.animation = "";
+  });
+  activeDonutIdx = null;
+  renderDonut(true);
+  renderHBars();
+  animateCountUps();
+}
+
+function replayWithSkeleton() {
+  flashTopBar();
+  const sk = document.getElementById("motion-skeleton");
+  const stage = document.getElementById("motion-stage");
+  stage.style.display = "none";
+  sk.style.display = "grid";
+  setTimeout(() => {
+    sk.style.display = "none";
+    stage.style.display = "block";
+    replayMotionOnly();
+  }, 680);
+}
+
+/* ==================== 页签 2：侧面树状详情抽屉场景数据 ==================== */
+const TREE_SCENES = {
+  platform: {
+    title: "销售分析 · 渠道分析（平台汇总 / 销售渠道维度新增右侧树状抽屉）",
+    hint: "补齐原先仅“店铺明细”能点开抽屉的缺口：点击任意平台，右侧展开「平台 ▸ 销售渠道 ▸ 店铺 ▸ 主力品类」多级树状明细",
+    columns: ["排名", "平台", "净销售额", "净额占比", "同比", "大毛利率", "退货率", "近4日走势"],
+    rows: [
+      {
+        id: "tmall",
+        cells: ["1", "天猫", "589,320.00", "52.4%", "+16.8%", "44.2%", "4.1%", [138, 146, 162, 143]],
+        drawer: {
+          title: "平台详情 · 天猫",
+          subtitle: "2026-12-01 至 2026-12-04 · 平台 → 渠道 → 店铺三级树状拆解 · ERP日销售口径",
+          kpis: [
+            { label: "净销售额", main: "589,320.00", delta: "+12.4%", up: true, sub: "上期 524,306.00" },
+            { label: "同比", main: "+16.8%", sub: "去年同期 504,554.80" },
+            { label: "大毛利率", main: "44.2%", delta: "+1.3%", up: true, sub: "综合毛利 260,479.44" },
+            { label: "活跃渠道 / 店铺", main: "3 渠 · 9 店", sub: "客单价 318.50 元" }
+          ],
+          shareNote: "占当前全公司净销售额 52.4% · 退款已按负值计入 · 点击任意行可折叠/展开下级树节点",
+          daily: [
+            { label: "12-01", cur: 138400, prev: 119200 },
+            { label: "12-02", cur: 146200, prev: 128500 },
+            { label: "12-03", cur: 162500, prev: 149000 },
+            { label: "12-04", cur: 142220, prev: 127606 }
+          ],
+          treeTitle: "渠道 → 店铺 → 核心品类树状分布 · 同一时间窗",
+          treeCols: ["层级节点（渠道 / 店铺 / 品类）", "净销售额", "占本平台", "净销量", "退货率", "毛利率", "走势"],
+          tree: [
+            {
+              id: "ch-flagship", name: "天猫官方旗舰渠道 · 3 个店铺", col1: "342,800.00", col2: "58.2%", col3: "1,042", col4: "3.8%", col5: "46.1%", spark: [82, 86, 95, 79],
+              children: [
+                {
+                  id: "sh-zy", name: "志高净水官方旗舰店", col1: "198,450.00", col2: "33.7%", col3: "596", col4: "3.5%", col5: "47.2%", spark: [46, 49, 56, 47],
+                  children: [
+                    { id: "c1", name: "主力品类：即热台式直饮机", col1: "112,300.00", col2: "19.1%", col3: "312", col4: "3.1%", col5: "48.5%", spark: [26, 28, 32, 26] },
+                    { id: "c2", name: "主力品类：普通直饮机", col1: "86,150.00", col2: "14.6%", col3: "284", col4: "4.0%", col5: "45.5%", spark: [20, 21, 24, 21] }
+                  ]
+                },
+                {
+                  id: "sh-yy", name: "志高亿用专卖店", col1: "144,350.00", col2: "24.5%", col3: "446", col4: "4.2%", col5: "44.6%", spark: [36, 37, 39, 32],
+                  children: [
+                    { id: "c3", name: "主力品类：普通直饮机", col1: "92,100.00", col2: "15.6%", col3: "295", col4: "4.1%", col5: "43.8%", spark: [23, 24, 25, 20] },
+                    { id: "c4", name: "主力品类：商用开水器", col1: "52,250.00", col2: "8.9%", col3: "151", col4: "4.4%", col5: "46.0%", spark: [13, 13, 14, 12] }
+                  ]
+                }
+              ]
+            },
+            {
+              id: "ch-dist", name: "天猫专卖分销渠道 · 6 个店铺", col1: "246,520.00", col2: "41.8%", col3: "808", col4: "4.5%", col5: "41.6%", spark: [56, 60, 67, 63],
+              children: [
+                {
+                  id: "sh-czw", name: "志高炊之王专卖店", col1: "138,200.00", col2: "23.5%", col3: "452", col4: "4.3%", col5: "42.2%", spark: [31, 34, 38, 35],
+                  children: [
+                    { id: "c5", name: "主力品类：普通直饮机", col1: "88,400.00", col2: "15.0%", col3: "298", col4: "4.2%", col5: "42.5%", spark: [20, 22, 24, 22] }
+                  ]
+                },
+                {
+                  id: "sh-tf", name: "志高拓丰专卖店", col1: "108,320.00", col2: "18.4%", col3: "356", col4: "4.8%", col5: "40.8%", spark: [25, 26, 29, 28]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        id: "jd",
+        cells: ["2", "京东", "321,630.00", "28.6%", "+9.4%", "41.5%", "3.6%", [78, 82, 85, 76]],
+        drawer: {
+          title: "平台详情 · 京东",
+          subtitle: "2026-12-01 至 2026-12-04 · 平台 → 渠道 → 店铺三级树状拆解 · ERP日销售口径",
+          kpis: [
+            { label: "净销售额", main: "321,630.00", delta: "+6.8%", up: true, sub: "上期 301,150.00" },
+            { label: "同比", main: "+9.4%", sub: "去年同期 293,994.50" },
+            { label: "大毛利率", main: "41.5%", sub: "综合毛利 133,476.45" },
+            { label: "活跃渠道 / 店铺", main: "2 渠 · 5 店", sub: "客单价 356.20 元" }
+          ],
+          shareNote: "占当前全公司净销售额 28.6% · 自营入仓与 POP 店铺已分开归集",
+          daily: [
+            { label: "12-01", cur: 78200, prev: 72100 },
+            { label: "12-02", cur: 82400, prev: 75800 },
+            { label: "12-03", cur: 85100, prev: 79400 },
+            { label: "12-04", cur: 75930, prev: 73850 }
+          ],
+          treeTitle: "渠道 → 店铺 → 核心品类树状分布 · 同一时间窗",
+          treeCols: ["层级节点（渠道 / 店铺 / 品类）", "净销售额", "占本平台", "净销量", "退货率", "毛利率", "走势"],
+          tree: [
+            {
+              id: "jd-self", name: "京东自营与入仓 · 2 个店铺", col1: "210,400.00", col2: "65.4%", col3: "580", col4: "3.1%", col5: "42.8%", spark: [50, 54, 56, 50],
+              children: [
+                { id: "jd-zy-1", name: "志高京东自营旗舰店", col1: "210,400.00", col2: "65.4%", col3: "580", col4: "3.1%", col5: "42.8%", spark: [50, 54, 56, 50] }
+              ]
+            },
+            {
+              id: "jd-pop", name: "京东 POP 专卖 · 3 个店铺", col1: "111,230.00", col2: "34.6%", col3: "323", col4: "4.4%", col5: "39.0%", spark: [28, 28, 29, 26],
+              children: [
+                { id: "jd-pop-1", name: "志高商用电器京东旗舰店", col1: "111,230.00", col2: "34.6%", col3: "323", col4: "4.4%", col5: "39.0%", spark: [28, 28, 29, 26] }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  subdivision: {
+    title: "销售分析 · 品类细分（一级 ▸ 二级 ▸ 三级细分点击滑出树状详情）",
+    hint: "点击细分品类行，右侧直接下钻到「平台 ▸ 店铺 ▸ 具体规格编码 SKU」",
+    columns: ["一级品类", "二级细分", "三级细分", "净销售额", "净销量", "同比", "大毛利率", "走势"],
+    rows: [
+      {
+        id: "sub-1",
+        cells: ["净水设备", "直饮机", "普通立式直饮机", "251,486.36", "742", "+6.3%", "43.8%", [88, 79, 86, 48]],
+        drawer: {
+          title: "细分详情 · 普通立式直饮机",
+          subtitle: "2026-12-01 至 2026-12-04 · 净水设备 / 直饮机 / 普通立式直饮机 · 含组合装拆分归因",
+          kpis: [
+            { label: "净销售额", main: "251,486.36", delta: "-5.7%", up: false, sub: "上期 266,626.88" },
+            { label: "同比", main: "+6.3%", sub: "去年同期 236,482.44" },
+            { label: "覆盖平台 / 店铺", main: "5 平台 · 15 店", sub: "活跃 SKU 12 个" },
+            { label: "综合大毛利率", main: "43.8%", sub: "退货率 2.9%" }
+          ],
+          shareNote: "占当前筛选范围净销售 22.4% · 已升级支持从店铺继续展开到具体规格编码 SKU",
+          daily: [
+            { label: "12-01", cur: 88200, prev: 18500 },
+            { label: "12-02", cur: 78600, prev: 56200 },
+            { label: "12-03", cur: 84686, prev: 134596 },
+            { label: "12-04", cur: 21500, prev: 57330 }
+          ],
+          treeTitle: "平台 → 店铺 → 规格编码（SKU）三级树状分布",
+          treeCols: ["平台 / 店铺 / 规格编码", "净销售额", "贡献率", "净销量", "退货率", "毛利率", "走势"],
+          tree: [
+            {
+              id: "p-tm", name: "天猫 · 5 个店铺", col1: "141,578.34", col2: "56.3%", col3: "418", col4: "1.8%", col5: "43.8%", spark: [48, 42, 46, 18],
+              children: [
+                {
+                  id: "s-yy", name: "志高亿用专卖店", col1: "59,707.33", col2: "23.7%", col3: "175", col4: "0.0%", col5: "43.2%", spark: [22, 18, 19, 12],
+                  children: [
+                    { id: "sku-1", name: "ZG-ZY801-UF（五级超滤立式温热）", col1: "38,420.00", col2: "15.3%", col3: "112", col4: "0.0%", col5: "44.1%", spark: [14, 11, 12, 8] },
+                    { id: "sku-2", name: "ZG-ZY802-RO（反渗透立式冰热）", col1: "21,287.33", col2: "8.5%", col3: "63", col4: "0.0%", col5: "41.6%", spark: [8, 7, 7, 4] }
+                  ]
+                },
+                {
+                  id: "s-czw", name: "志高炊之王专卖店", col1: "42,237.01", col2: "16.8%", col3: "128", col4: "0.0%", col5: "42.2%", spark: [15, 13, 17, 9]
+                }
+              ]
+            },
+            {
+              id: "p-jd", name: "京东 · 4 个店铺", col1: "76,420.00", col2: "30.4%", col3: "224", col4: "3.2%", col5: "44.5%", spark: [26, 24, 25, 15],
+              children: [
+                { id: "s-jd1", name: "志高京东自营旗舰店", col1: "54,120.00", col2: "21.5%", col3: "158", col4: "2.8%", col5: "45.1%", spark: [19, 17, 18, 11] }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  product: {
+    title: "商品经营 · 单品与组合装总览（免整页跳走，右侧滑出商品多维树状详情）",
+    hint: "解决当前点商品必须整页替换、返回丢失筛选与滚动位置的问题：右侧即开即看「平台 ▸ 店铺 ▸ 子件成本构成」",
+    columns: ["货品编码", "货品名称", "分类", "销售净额", "净销量", "实际毛利率", "库存货值", "走势"],
+    rows: [
+      {
+        id: "prod-a8",
+        cells: ["ZG-A8-PRO", "志高即热台式富锶直饮机 A8 Pro（含双芯套装）", "即热饮水机", "186,420.00", "518", "46.4%", "94,200.00", [42, 48, 52, 44]],
+        drawer: {
+          title: "商品经营详情 · ZG-A8-PRO 即热直饮机",
+          subtitle: "规格代码：ZG-A8-PRO · 包含单品直售与作为组合装子件分摊销量",
+          kpis: [
+            { label: "销售净额", main: "186,420.00", delta: "+19.2%", up: true, sub: "GMV 194,800.00" },
+            { label: "净销量", main: "518 件", sub: "退货 21 件（4.3%）" },
+            { label: "实际大毛利率", main: "46.4%", delta: "+2.1%", up: true, sub: "订单毛利 86,498.88" },
+            { label: "可用库存 / 周转", main: "612 件", sub: "预计覆盖 14.2 天（健康）" }
+          ],
+          shareNote: "单位核算成本 192.80 元（主机 168.00 + 复合滤芯 24.80）· 快递费率已按 SKU 规则匹配",
+          daily: [
+            { label: "12-01", cur: 42100, prev: 35800 },
+            { label: "12-02", cur: 48300, prev: 39200 },
+            { label: "12-03", cur: 51800, prev: 44100 },
+            { label: "12-04", cur: 44220, prev: 37300 }
+          ],
+          treeTitle: "平台 → 店铺 → 售卖形态（单机 / 组合套装）树状分布",
+          treeCols: ["平台 / 店铺 / 售卖形态", "销售净额", "销量占比", "净销量", "退货率", "实际毛利率", "走势"],
+          tree: [
+            {
+              id: "pr-tm", name: "天猫 · 3 个在售店铺", col1: "118,500.00", col2: "63.6%", col3: "326", col4: "4.0%", col5: "47.2%", spark: [27, 31, 33, 27],
+              children: [
+                {
+                  id: "pr-tm-1", name: "志高净水官方旗舰店", col1: "84,200.00", col2: "45.2%", col3: "230", col4: "3.6%", col5: "48.0%", spark: [19, 22, 24, 19],
+                  children: [
+                    { id: "pr-b1", name: "单机标配装（ZG-A8-PRO）", col1: "52,400.00", col2: "28.1%", col3: "148", col4: "3.9%", col5: "45.8%", spark: [12, 14, 15, 11] },
+                    { id: "pr-b2", name: "一机三芯囤货组合装（按配比分摊）", col1: "31,800.00", col2: "17.1%", col3: "82", col4: "3.1%", col5: "51.6%", spark: [7, 8, 9, 8] }
+                  ]
+                }
+              ]
+            },
+            {
+              id: "pr-jd", name: "京东 · 2 个在售店铺", col1: "67,920.00", col2: "36.4%", col3: "192", col4: "4.8%", col5: "45.0%", spark: [15, 17, 19, 17],
+              children: [
+                { id: "pr-jd-1", name: "志高京东自营旗舰店", col1: "67,920.00", col2: "36.4%", col3: "192", col4: "4.8%", col5: "45.0%", spark: [15, 17, 19, 17] }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  inventory: {
+    title: "库存管理 & BI 广东仓异常 · 多仓分布与库龄树状抽屉",
+    hint: "点击任意预警货品，右侧按「仓别（广东仓/京东仓/天猫仓/自营仓） ▸ 物理仓 ▸ 库龄桶与在途备货」树状展开",
+    columns: ["货品编码", "货品名称", "总可用库存", "覆盖天数", "生产周期", "风险等级", "已知库存货值", "30日出库走势"],
+    rows: [
+      {
+        id: "inv-gd1",
+        cells: ["ZG-KW30L", "志高商用步进式开水器 30L 不锈钢款", "86", "6.8 天", "12 天", "紧急补货", "41,280.00", [11, 13, 15, 14]],
+        drawer: {
+          title: "多仓库存与补货详情 · ZG-KW30L 开水器",
+          subtitle: "最新库存快照 2026-12-03 · 仅统计四大纳入健康分布仓别（广东仓/京东仓/天猫履约仓/自营仓）",
+          kpis: [
+            { label: "纳入可用总库存", main: "86 台", delta: "-38.6%", up: false, sub: "日均正向出库 12.6 台" },
+            { label: "综合覆盖天数", main: "6.8 天", sub: "低于生产周期 12 天（紧急）" },
+            { label: "已知成本货值", main: "41,280.00", sub: "单位成本 480.00 元" },
+            { label: "在途已确认备货", main: "150 台", sub: "预计 12-09 到达广东总仓" }
+          ],
+          shareNote: "广东仓余量仅够 4.2 天周转，京东华南仓存在断货风险，建议优先从自营缓冲仓调拨 30 台",
+          daily: [
+            { label: "12-01", cur: 5280, prev: 4320 },
+            { label: "12-02", cur: 6240, prev: 4800 },
+            { label: "12-03", cur: 7200, prev: 5280 },
+            { label: "12-04", cur: 6720, prev: 4800 }
+          ],
+          treeTitle: "四大仓别 → 物理仓库 → 库龄分段树状明细",
+          treeCols: ["仓别 / 物理仓库 / 库龄与在途", "库存货值", "库存占比", "可用数量", "积压>90天", "覆盖天数", "出库走势"],
+          tree: [
+            {
+              id: "wh-gd", name: "精确广东仓 · 1 个主仓（紧急补货）", col1: "16,320.00", col2: "39.5%", col3: "34 台", col4: "0.0%", col5: "4.2 天", spark: [5, 6, 7, 7],
+              children: [
+                {
+                  id: "wh-gd-main", name: "佛山广东成品中心仓", col1: "16,320.00", col2: "39.5%", col3: "34 台", col4: "0.0%", col5: "4.2 天", spark: [5, 6, 7, 7],
+                  children: [
+                    { id: "age-1", name: "库龄 ≤30天：34 台 · 已建备货单 #RP-1202（+150台 在途）", col1: "16,320.00", col2: "39.5%", col3: "34 台", col4: "0 台", col5: "新鲜批次", spark: [5, 6, 7, 7] }
+                  ]
+                }
+              ]
+            },
+            {
+              id: "wh-jd", name: "京东入仓（全国八大仓） · 3 个分仓", col1: "14,400.00", col2: "34.9%", col3: "30 台", col4: "0.0%", col5: "5.5 天", spark: [4, 5, 5, 5],
+              children: [
+                { id: "wh-jd-gz", name: "京东广州麻涌一号仓（断货预警）", col1: "2,880.00", col2: "7.0%", col3: "6 台", col4: "0.0%", col5: "2.1 天", spark: [2, 2, 2, 2] },
+                { id: "wh-jd-sh", name: "京东上海亚洲一号仓", col1: "11,520.00", col2: "27.9%", col3: "24 台", col4: "0.0%", col5: "8.4 天", spark: [2, 3, 3, 3] }
+              ]
+            },
+            {
+              id: "wh-self", name: "天猫履约仓与自营仓 · 2 个仓", col1: "10,560.00", col2: "25.6%", col3: "22 台", col4: "9.1%", col5: "11.0 天", spark: [2, 2, 3, 2]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  netshop: {
+    title: "网店分析 · 流量转化与推广投产树状抽屉",
+    hint: "点击店铺行，右侧按「流量渠道（自然搜索 / 付费推广 / 推荐场域） ▸ 计划类型 ▸ 核心 SPU」树状拆解",
+    columns: ["平台", "店铺", "商品访客累计", "成交转化率", "平台成交额", "推广占比", "推广 ROAS", "访客走势"],
+    rows: [
+      {
+        id: "ns-jd1",
+        cells: ["京东", "志高京东自营旗舰店", "48,620", "4.85%", "218,900.00", "9.2%", "6.42", [112, 121, 134, 119]],
+        drawer: {
+          title: "流量与投产详情 · 志高京东自营旗舰店",
+          subtitle: "2026-12-01 至 2026-12-04 · SPU商品日与京准通归因口径 · 不跨平台混合 ROI",
+          kpis: [
+            { label: "平台成交额", main: "218,900.00", delta: "+11.5%", up: true, sub: "上期 196,320.00" },
+            { label: "商品访客累计", main: "48,620", delta: "+8.2%", up: true, sub: "商品×日累计" },
+            { label: "累计成交转化率", main: "4.85%", delta: "+0.4pp", up: true, sub: "成交单量 2,358" },
+            { label: "推广花费 / ROAS", main: "6.42 倍", sub: "花费 20,138.80 元（费率 9.2%）" }
+          ],
+          shareNote: "付费流量拉动明显，其中搜索快车核心词转化率达 6.2%，全站营销可适度控费提效",
+          daily: [
+            { label: "12-01", cur: 51200, prev: 46800 },
+            { label: "12-02", cur: 54600, prev: 48900 },
+            { label: "12-03", cur: 61400, prev: 52100 },
+            { label: "12-04", cur: 51700, prev: 48520 }
+          ],
+          treeTitle: "流量场域 → 推广工具 → TOP 承接 SPU 树状拆解",
+          treeCols: ["流量场域 / 工具 / 承接 SPU", "成交/归因额", "成交占比", "访客/点击", "退货率", "转化率/ROAS", "走势"],
+          tree: [
+            {
+              id: "fl-paid", name: "京准通付费广告归因 · 2 类计划", col1: "129,280.00", col2: "59.1%", col3: "14,260 点击", col4: "3.1%", col5: "ROAS 6.42", spark: [30, 32, 36, 31],
+              children: [
+                {
+                  id: "fl-kc", name: "京东快车（精准关键词搜索）", col1: "82,400.00", col2: "37.6%", col3: "8,420 点击", col4: "2.8%", col5: "ROAS 7.15", spark: [19, 20, 23, 20],
+                  children: [
+                    { id: "spu-1", name: "SPU 10089231 · 立式直饮机 ZY801", col1: "54,120.00", col2: "24.7%", col3: "5,110 点击", col4: "2.6%", col5: "转化 6.4%", spark: [12, 13, 15, 14] }
+                  ]
+                },
+                { id: "fl-qz", name: "京东全站营销（智能投产比）", col1: "46,880.00", col2: "21.4%", col3: "5,840 点击", col4: "3.5%", col5: "ROAS 5.44", spark: [11, 12, 13, 11] }
+              ]
+            },
+            {
+              id: "fl-free", name: "自然搜索与类目榜单场域", col1: "89,620.00", col2: "40.9%", col3: "34,360 访客", col4: "3.0%", col5: "转化 4.12%", spark: [21, 22, 25, 21]
+            }
+          ]
+        }
+      }
+    ]
+  }
+};
+
+let currentSceneKey = "platform";
+let activeDrawerData = null;
+let drawerGranularity = "day";
+let expandedNodeIds = new Set();
+
+function sparkSvg(vals) {
+  if (!vals || !vals.length) return "—";
+  const min = Math.min(...vals), max = Math.max(...vals), span = (max - min) || 1;
+  const pts = vals.map((v, i) => `${2 + (i / Math.max(1, vals.length - 1)) * 84},${21 - ((v - min) / span) * 16}`).join(" ");
+  const color = vals[vals.length - 1] >= vals[0] ? "#396149" : "#c83e4d";
+  return `<svg width="88" height="24" viewBox="0 0 88 24" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+}
+
+function selectTreeScene(key, btn) {
+  currentSceneKey = key;
+  document.querySelectorAll("#panel-tree .subtabs button").forEach((b) => b.classList.remove("active"));
+  if (btn) btn.classList.add("active");
+  renderSceneTable();
+}
+
+function renderSceneTable() {
+  const scene = TREE_SCENES[currentSceneKey];
+  document.getElementById("scene-title").textContent = scene.title;
+  document.getElementById("scene-hint").textContent = scene.hint;
+  const ths = scene.columns.map((c, idx) => `<th class="${idx >= 2 && idx < scene.columns.length - 1 ? "num" : ""}">${c}</th>`).join("");
+  const trs = scene.rows.map((r) => {
+    const tds = r.cells.map((cell, idx) => {
+      if (Array.isArray(cell)) return `<td>${sparkSvg(cell)}</td>`;
+      if (idx === 1) return `<td><strong>${cell}</strong><span class="chev">›</span></td>`;
+      const isDelta = typeof cell === "string" && (cell.startsWith("+") || cell.startsWith("-"));
+      const cls = [idx >= 2 ? "num" : "", isDelta ? (cell.startsWith("-") ? "down" : "up") : ""].filter(Boolean).join(" ");
+      return `<td class="${cls}">${cell}</td>`;
+    }).join("");
+    return `<tr class="drill-row" tabindex="0" onclick="openTreeDrawer('${r.id}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openTreeDrawer('${r.id}')}">${tds}</tr>`;
+  }).join("");
+  document.getElementById("scene-table-wrap").innerHTML = `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+}
+
+function collectAllIds(nodes, out) {
+  (nodes || []).forEach((n) => {
+    if (n.children && n.children.length) {
+      out.add(n.id);
+      collectAllIds(n.children, out);
+    }
+  });
+}
+
+function openTreeDrawer(rowId) {
+  const scene = TREE_SCENES[currentSceneKey];
+  const row = scene.rows.find((r) => r.id === rowId) || scene.rows[0];
+  activeDrawerData = row.drawer;
+  drawerGranularity = "day";
+  expandedNodeIds = new Set();
+  collectAllIds(activeDrawerData.tree, expandedNodeIds);
+  renderDrawerContent(true);
+  document.getElementById("drawer-backdrop").classList.add("open");
+  document.getElementById("tree-drawer").classList.add("open");
+}
+
+function closeTreeDrawer() {
+  document.getElementById("drawer-backdrop").classList.remove("open");
+  document.getElementById("tree-drawer").classList.remove("open");
+}
+
+function toggleTreeNode(id) {
+  if (expandedNodeIds.has(id)) expandedNodeIds.delete(id);
+  else expandedNodeIds.add(id);
+  renderDrawerContent(false);
+}
+
+function expandAllTree(open) {
+  expandedNodeIds = new Set();
+  if (open && activeDrawerData) collectAllIds(activeDrawerData.tree, expandedNodeIds);
+  renderDrawerContent(false);
+}
+
+function setGranularity(g) {
+  drawerGranularity = g;
+  renderDrawerContent(true);
+}
+
+function refreshDrawerAnim() {
+  renderDrawerContent(true);
+}
+
+function buildTrendSvg(daily, animate) {
+  const pts = drawerGranularity === "week"
+    ? [{ label: "本周汇总(12/01-12/04)", cur: daily.reduce((s, d) => s + d.cur, 0), prev: daily.reduce((s, d) => s + d.prev, 0) }]
+    : daily;
+  const maxV = Math.max(1, ...pts.flatMap((p) => [p.cur, p.prev])) * 1.12;
+  const W = 700, H = 200, L = 66, R = 682, T = 18, B = 168;
+  const plotW = R - L, plotH = B - T;
+  const slot = plotW / pts.length;
+  const yFor = (v) => B - (v / maxV) * plotH;
+
+  const grids = [0, 1, 2, 3].map((i) => {
+    const val = (maxV * (3 - i)) / 3;
+    const y = T + (plotH * i) / 3;
+    return `<line x1="${L}" x2="${R}" y1="${y}" y2="${y}" stroke="${i === 3 ? "#c5d3ca" : "#e4eae6"}" stroke-dasharray="${i === 3 ? "" : "3 4"}"/>
+      <text x="${L - 8}" y="${y + 4}" text-anchor="end" fill="#6e7e74" font-size="11">${val.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</text>`;
+  }).join("");
+
+  const bars = pts.map((p, idx) => {
+    const cx = L + slot * (idx + 0.5);
+    const bw = Math.min(34, slot * 0.36);
+    const y = yFor(p.cur);
+    const h = Math.max(2, B - y);
+    const animStyle = animate ? `transform-box:fill-box;transform-origin:center bottom;animation:ui-bar-rise 520ms cubic-bezier(0.22,1,0.36,1) ${idx * 55}ms both` : "";
+    return `<g>
+      <rect x="${cx - bw / 2}" y="${y}" width="${bw}" height="${h}" rx="5" fill="#396149" style="${animStyle}">
+        <title>${p.label} 本期：${p.cur.toLocaleString("zh-CN")} 元 | 上期同位：${p.prev.toLocaleString("zh-CN")} 元</title>
+      </rect>
+      <text x="${cx}" y="${B + 20}" text-anchor="middle" fill="#6e7e74" font-size="11.5">${p.label}</text>
+    </g>`;
+  }).join("");
+
+  const lineD = pts.map((p, idx) => `${idx === 0 ? "M" : "L"}${L + slot * (idx + 0.5)},${yFor(p.prev)}`).join(" ");
+  const lineAnim = animate ? `stroke-dasharray:5 4;` : `stroke-dasharray:5 4;`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="本期与上期同位对比趋势图">
+    ${grids}
+    ${bars}
+    <path d="${lineD}" fill="none" stroke="var(--color-compare)" stroke-width="2.2" style="${lineAnim}" />
+    ${pts.map((p, idx) => `<circle cx="${L + slot * (idx + 0.5)}" cy="${yFor(p.prev)}" r="3.2" fill="#fff" stroke="var(--color-compare)" stroke-width="2"/>`).join("")}
+  </svg>`;
+}
+
+function renderTreeRows(nodes, level) {
+  let html = "";
+  (nodes || []).forEach((n) => {
+    const hasKids = Boolean(n.children && n.children.length);
+    const isOpen = expandedNodeIds.has(n.id);
+    const rowCls = level === 1 ? "tree-row-lv1" : level === 2 ? "tree-row-lv2" : "tree-row-lv3";
+    const indentCls = level === 1 ? "tree-indent-1" : level === 2 ? "tree-indent-2" : "tree-indent-3";
+    const clickAttr = hasKids ? `onclick="toggleTreeNode('${n.id}')"` : "";
+    const caret = hasKids ? `<span class="tree-caret ${isOpen ? "open" : ""}">▸</span>` : `<span style="display:inline-block;width:16px;text-align:center;color:#9ab5a3">•</span>`;
+    html += `<tr class="${rowCls}" ${clickAttr}>
+      <td><span class="${indentCls}">${caret}<span>${n.name}</span></span></td>
+      <td class="num">${n.col1}</td>
+      <td class="num">${n.col2}</td>
+      <td class="num">${n.col3}</td>
+      <td class="num">${n.col4}</td>
+      <td class="num">${n.col5}</td>
+      <td>${sparkSvg(n.spark)}</td>
+    </tr>`;
+    if (hasKids && isOpen) {
+      html += renderTreeRows(n.children, level + 1);
+    }
+  });
+  return html;
+}
+
+function renderDrawerContent(animateChart) {
+  if (!activeDrawerData) return;
+  const d = activeDrawerData;
+  document.getElementById("drawer-title").textContent = d.title;
+  document.getElementById("drawer-subtitle").textContent = d.subtitle;
+
+  const kpisHtml = d.kpis.map((k) => `
+    <div>
+      <span>${k.label}</span>
+      <strong>${k.main}</strong>
+      ${k.delta ? `<em class="${k.up ? "up" : "down"}" style="font-style:normal;font-size:12px">${k.delta}</em> ` : ""}
+      <small>${k.sub}</small>
+    </div>
+  `).join("");
+
+  const ths = d.treeCols.map((c, idx) => `<th class="${idx >= 1 && idx <= 5 ? "num" : ""}">${c}</th>`).join("");
+  const treeBody = renderTreeRows(d.tree, 1);
+
+  document.getElementById("drawer-body").innerHTML = `
+    <section class="drawer-kpis">${kpisHtml}</section>
+    <div class="drawer-share-strip">${d.shareNote}</div>
+    <div class="chart-toolbar">
+      <div class="legend">
+        <span><i class="bar-dot"></i>本期核心指标</span>
+        <span><i class="line-dot"></i>上期同位（11/01—11/04）</span>
+      </div>
+      <div class="segmented" role="group" aria-label="趋势粒度">
+        <button type="button" class="${drawerGranularity === "day" ? "active" : ""}" onclick="setGranularity('day')">日</button>
+        <button type="button" class="${drawerGranularity === "week" ? "active" : ""}" onclick="setGranularity('week')">周</button>
+      </div>
+    </div>
+    ${buildTrendSvg(d.daily, animateChart)}
+    <div class="tree-head-bar">
+      <h3>${d.treeTitle}</h3>
+      <div class="btn-group">
+        <button type="button" class="btn" style="height:28px;padding:0 10px;font-size:12px" onclick="expandAllTree(true)">展开全部层级</button>
+        <button type="button" class="btn" style="height:28px;padding:0 10px;font-size:12px" onclick="expandAllTree(false)">折叠至顶层</button>
+      </div>
+    </div>
+    <div class="tree-table table-wrap">
+      <table>
+        <thead><tr>${ths}</tr></thead>
+        <tbody>${treeBody}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function switchMainTab(tab) {
+  ["motion", "tree", "bi"].forEach((k) => {
+    document.getElementById("panel-" + k).style.display = k === tab ? "block" : "none";
+    const btn = document.getElementById("tab-btn-" + k);
+    btn.classList.toggle("active", k === tab);
+    btn.setAttribute("aria-selected", k === tab ? "true" : "false");
+  });
+  flashTopBar();
+  if (tab === "motion") replayMotionOnly();
+  if (tab === "tree") renderSceneTable();
+}
+
+let toastTimer = null;
+function simRoute(label, url) {
+  const el = document.getElementById("route-toast");
+  el.innerHTML = `已精准导航至：<strong>${label}</strong> <code>${url}</code>`;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeTreeDrawer();
+});
+
+// 初始化首屏
+renderDonut(true);
+renderHBars();
+renderSceneTable();
+</script>
+</body>
+</html>

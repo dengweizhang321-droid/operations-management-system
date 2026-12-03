@@ -206,10 +206,17 @@ function ChannelAnalysisView({
   );
 }
 
-export default function SalesView({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange }: { range: SalesRangeLabel; customStartDate: string; customEndDate: string; currentUser: CurrentUser | null; moduleView: SalesTab; onModuleViewChange: (view: SalesTab) => void }) {
+export default function SalesView({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, channelDimensionIntent }: { range: SalesRangeLabel; customStartDate: string; customEndDate: string; currentUser: CurrentUser | null; moduleView: SalesTab; onModuleViewChange: (view: SalesTab) => void; channelDimensionIntent?: { id: number; dimension: ChannelDimension } | null }) {
   const apiRange = salesRangeMap[range];
   const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
-  const [channelDimension, setChannelDimension] = useState<ChannelDimension>("channel");
+  const [channelDimension, setChannelDimension] = useState<ChannelDimension>(() => channelDimensionIntent?.dimension ?? "channel");
+  const appliedChannelIntentRef = useRef<number>(channelDimensionIntent?.id ?? 0);
+  useEffect(() => {
+    if (channelDimensionIntent && channelDimensionIntent.id !== appliedChannelIntentRef.current) {
+      appliedChannelIntentRef.current = channelDimensionIntent.id;
+      setChannelDimension(channelDimensionIntent.dimension);
+    }
+  }, [channelDimensionIntent]);
   useEffect(() => { if (moduleView !== "channel") setDetailTarget(null); }, [moduleView]);
   const activeTab = moduleView;
   const usesSalesSummary = activeTab === "overview" || activeTab === "channel";
