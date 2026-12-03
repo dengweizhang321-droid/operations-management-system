@@ -58,9 +58,18 @@ HEARTBEAT_STALE_AFTER = timedelta(minutes=15)
 # 阻断2 (方案.md §5.3): a rule without an explicit retry.maxAttempts in
 # config/autoimport-rules.json gets this default. Counts every AutomationAttempt
 # row ever created under the logical run (claims, heartbeat-stale reclaims and
-# ordinary failures all create one), so a task that keeps failing or keeps
-# losing its heartbeat cannot retry forever within a single day.
+# ordinary failures all create one) *except* an abandoned one (阻断2 第二轮反审:
+# report_abandon's attempt, error_class="ABANDONED_*", never counts -- see
+# _counted_attempts), so a task that keeps failing or keeps losing its
+# heartbeat cannot retry forever within a single day.
 DEFAULT_RETRY_MAX_ATTEMPTS = 6
+# 阻断2 第二轮反审: report_abandon (lock-busy, not a failure) used to return the
+# task straight to pending_claim with no delay, so a worker whose poll
+# interval is far shorter than this would reclaim it, abandon it again, and
+# create a fresh AutomationAttempt + helper manifest every poll -- effectively
+# a busy-loop once the shared Chromium lock is held for a while. Abandoned
+# tasks now wait at least this long before they become claimable again.
+ABANDON_RETRY_DELAY = timedelta(minutes=5)
 
 # Error classes that must never be auto-retried even once the normal 60-minute
 # retry window would otherwise re-queue the task (方案.md §5.3 "凭据风险").
@@ -175,19 +184,47 @@ def _heartbeat_at(run: AutomationLogicalRun) -> datetime | None:
     return value
 
 
+def _not_before_at(run: AutomationLogicalRun) -> datetime | None:
+    """阻断2 第二轮反审: report_abandon's delay (see ABANDON_RETRY_DELAY),
+    read the same tolerant way _heartbeat_at reads its own plan_summary
+    timestamp -- a missing or malformed value never blocks a claim."""
+    raw = run.plan_summary.get("notBeforeAt") if isinstance(run.plan_summary, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        return None
+    return value
+
+
+def _counted_attempts(logical_run_id):
+    """Every AutomationAttempt under this run that counts against the daily
+    retry.maxAttempts budget -- every stage/recovery_reason except an
+    abandoned one (阻断2 第二轮反审: report_abandon's error_class is always
+    "ABANDONED_<reason>"; lock-busy and similar non-failures must not consume
+    the budget meant for actual failures/stale heartbeats)."""
+    return AutomationAttempt.objects.filter(logical_run_id=logical_run_id).exclude(
+        error_class__startswith="ABANDONED_"
+    )
+
+
 def _retry_budget_exhausted(run: AutomationLogicalRun, rules_by_key: dict[str, dict[str, object]], now: datetime) -> bool:
     """阻断2 (方案.md §5.3): a heartbeat-stale reclaim or an ordinary failure
     both consume this logical run's daily retry budget the same way. Returns
     True when the configured retry.maxAttempts has already been reached (by
-    AutomationAttempt row count under this run) or local time is already past
-    retry.until -- either means the task must land on `failed` instead of
-    going back to pending_claim."""
+    non-abandoned AutomationAttempt row count under this run, see
+    _counted_attempts) or local time is already past retry.until -- either
+    means the task must land on `failed` instead of going back to
+    pending_claim."""
     rule = rules_by_key.get(run.plan_summary.get("ruleKey") if isinstance(run.plan_summary, dict) else None)
     if rule is None:
         return True
     if now.astimezone(BEIJING).time() >= _parse_hhmm(rule["retry"]["until"]):
         return True
-    attempt_count = AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id).count()
+    attempt_count = _counted_attempts(run.logical_run_id).count()
     return attempt_count >= rule["retry"]["maxAttempts"]
 
 
@@ -306,7 +343,7 @@ def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, objec
             continue
         if current_time >= _parse_hhmm(rule["retry"]["until"]):
             continue
-        attempt_count = AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id).count()
+        attempt_count = _counted_attempts(run.logical_run_id).count()
         if attempt_count >= rule["retry"]["maxAttempts"]:
             if run.overall_status == "failed" and run.plan_summary.get("finalOutcome") != "failed":
                 run.plan_summary = {**run.plan_summary, "finalOutcome": "failed"}
@@ -392,13 +429,25 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         # _expire_stale_pending_tasks above in this same tick, so this filter
         # is a second, independent guarantee against ever claiming it -- not
         # the only thing standing between it and being claimed.
-        candidate = (
+        #
+        # 阻断2 第二轮反审: plan_summary.notBeforeAt (set by report_abandon) is
+        # a JSON field, not a real column, so it cannot be pushed into this
+        # queryset's WHERE/ORDER BY -- it is checked in Python against each
+        # row in creation order instead, the same tolerant parse
+        # _not_before_at uses elsewhere. The candidate list is bounded by how
+        # many *distinct* subject_keys this chain has, never unbounded.
+        candidate = None
+        for row in (
             AutomationLogicalRun.objects.select_for_update(skip_locked=True)
             .filter(chain_key__in=chains, overall_status="pending_claim", plan_date=today)
             .exclude(subject_key__in=running_subjects)
             .order_by("created_at")
-            .first()
-        )
+        ):
+            not_before = _not_before_at(row)
+            if not_before is not None and not_before > now:
+                continue
+            candidate = row
+            break
         if candidate is None:
             return None
         rule = next((r for r in rules if r["ruleKey"] == candidate.plan_summary.get("ruleKey")), None)
@@ -425,12 +474,25 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         # (or "" if none ever heartbeat), so a newly claimed attempt could be
         # rejected as "not current" by _current_attempt on its very first
         # heartbeat/report call -- the actual deadlock this unit fixes.
-        candidate.plan_summary = {**candidate.plan_summary, "heartbeatAt": now.isoformat(), "currentAttemptId": str(attempt.attempt_id)}
+        candidate.plan_summary = {**candidate.plan_summary, "heartbeatAt": now.isoformat(),
+                                  "currentAttemptId": str(attempt.attempt_id), "notBeforeAt": None}
         candidate.save(update_fields=["overall_status", "plan_summary", "updated_at"])
         pending_sources = list(
             AutomationModuleResult.objects.filter(logical_run_id=candidate.logical_run_id)
             .exclude(import_status__in=["succeeded"])
             .exclude(business_state="verified")
+            .values_list("dataset", flat=True)
+        )
+        # 建议修3 (任务指令): the complement of pending_sources -- every source
+        # under this logical run that some *earlier* attempt (not necessarily
+        # this one) already drove to succeeded/verified today. The runner
+        # needs this to decide whether today's rule is now fully covered
+        # (completedSources this attempt succeeds ∪ completedSources already
+        # true), since a single claim only ever offers the sources still
+        # outstanding, never the whole rule.
+        completed_sources = list(
+            AutomationModuleResult.objects.filter(logical_run_id=candidate.logical_run_id)
+            .filter(Q(import_status="succeeded") | Q(business_state="verified"))
             .values_list("dataset", flat=True)
         )
         return {
@@ -441,6 +503,7 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
             "accountKey": candidate.subject_key,
             "planDate": candidate.plan_date.isoformat(),
             "sources": pending_sources,
+            "completedSources": completed_sources,
         }
 
 
@@ -632,17 +695,28 @@ def report_abandon(logical_run_id: str, attempt_id: str, payload: dict[str, obje
     without counting as a failure (e.g. the shared Chromium-ownership lock was
     busy), and the task returns to pending_claim for the next tick to retry --
     not recorded as `failed`, so it does not consume the ordinary 60-minute
-    retry budget."""
+    retry budget (阻断2 第二轮反审: see _counted_attempts, which this attempt's
+    error_class now makes the count exclude).
+
+    plan_summary.notBeforeAt is stamped ABANDON_RETRY_DELAY into the future
+    and tick_and_claim's own claim query (阻断2 第二轮反审) will not offer this
+    task again before then. Without this, a worker whose poll interval is
+    far shorter than the time the shared Chromium lock usually stays busy
+    would reclaim, abandon and reclaim again every poll -- a new
+    AutomationAttempt row (and a new helper manifest.json) each time, even
+    though nothing about the lock has changed."""
     reason = payload.get("reason")
     if not isinstance(reason, str) or not reason:
         raise WorkflowApiError("reason 无效", code="invalid_request", status=400)
     with transaction.atomic():
         run, attempt = _current_attempt(logical_run_id, attempt_id)
-        attempt.finished_at = django_timezone.now()
+        now = django_timezone.now()
+        attempt.finished_at = now
         attempt.error_class = f"ABANDONED_{reason.upper()}"
         attempt.save(update_fields=["finished_at", "error_class"])
         run.overall_status = "pending_claim"
-        run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "currentAttemptId": ""}
+        run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "currentAttemptId": "",
+                            "notBeforeAt": (now + ABANDON_RETRY_DELAY).isoformat()}
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
         return {"status": "pending_claim"}
 

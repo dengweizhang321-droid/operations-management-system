@@ -125,7 +125,10 @@ def expected():
 
 
 def verify_tables(cursor, *, installed=True, permissions=True):
-    """This generation only. Install requires owner-only; final checks require provisioned ACL."""
+    """AI158's own two tables only; this generation issues no grant of its
+    own either state, so unlike workflow_automation_catalog this parameter
+    keeps its fixed True default -- only ``parent_permissions`` below needs
+    the None auto-detect, since only the root grant can lag."""
     cursor.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         "WHERE n.nspname='public' AND relname=ANY(%s) "
         "AND relkind IN ('r','p','v','m','f') ORDER BY relname", [list(TABLES)])
@@ -147,7 +150,7 @@ def verify_tables(cursor, *, installed=True, permissions=True):
         raise ValueError("AI158 exact table/function/index/constraint/owner/ACL catalog differs")
 
 
-def verify_catalog(cursor, *, installed=True, permissions=True, parent_permissions=True):
+def verify_catalog(cursor, *, installed=True, permissions=True, parent_permissions=None):
     """``parent_permissions`` is independent of this generation's own ``permissions``.
 
     AI158's own two tables are schema-only (no grant either), so the two
@@ -155,6 +158,12 @@ def verify_catalog(cursor, *, installed=True, permissions=True, parent_permissio
     its *parent* (workflow_automation / 156) its own real grant, so a caller
     that already knows whether that grant has been provisioned yet must be
     able to say so without changing anything about AI158's own expectation.
+    The default ``None`` passes straight through to
+    workflow_automation_catalog.verify_catalog, which auto-detects the live
+    ACL -- a fixed True default here would make every caller that reaches
+    this function without naming ``parent_permissions`` explicitly (which is
+    every ordinary one; only migration/rehearsal/candidate scripts pass it)
+    fail during the window between release and ProvisionRoles running.
     """
     import workflow_automation_catalog as parent
     parent.verify_catalog(cursor, installed=True, permissions=parent_permissions)

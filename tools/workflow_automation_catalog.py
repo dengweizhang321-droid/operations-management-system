@@ -69,6 +69,26 @@ _PROVISIONED_TABLE_GRANTS = {
 _PROVISIONED_SEQUENCE_GRANT = ("teruisi_sales_owner", "S", "p", "USAGE", False, "teruisi_workflow_writer")
 
 
+def grant_installed(cursor):
+    """Decide, from the live ACL alone, which of the two reviewed states
+    (see the module docstring) the four automation_* tables are actually in.
+
+    This is the single canonical discriminator for "has ProvisionRoles run
+    yet" -- the same probe backend/teruisi_backend/health.py's
+    ``_workflow_writer_autoimport_provisioned`` performs at runtime
+    readiness, and the one tools/postgres_no_key_backup.py's nightly backup
+    calls through this function (rather than keeping its own duplicate) so
+    both call sites can never drift apart. It is never retried or defaulted
+    silently: a straddling table still fails the exact-ACL comparison in
+    ``verify_tables`` below, which checks every privilege on every table,
+    not just this one discriminating cell.
+    """
+    cursor.execute(
+        "SELECT has_table_privilege('teruisi_workflow_writer','automation_logical_runs','INSERT')"
+    )
+    return cursor.fetchone()[0] is True
+
+
 def registry_rows():
     """The exact rows 0010 seeds, read from the migration rather than copied.
 
@@ -170,7 +190,7 @@ def _owner_only_sequence_acl(wanted_acl):
     return [row for row in wanted_acl if tuple(row) != granted]
 
 
-def verify_tables(cursor, *, installed=True, permissions=True):
+def verify_tables(cursor, *, installed=True, permissions=None):
     """This generation's own four tables only; no parent recursion.
 
     verify_receipt_generation already walks every ancestor catalogue itself, so
@@ -179,7 +199,17 @@ def verify_tables(cursor, *, installed=True, permissions=True):
 
     ``permissions`` selects which of the two reviewed ACL states (see the
     module docstring) the actual database must match exactly; it is never a
-    "skip ACL" switch -- both states are precise allow-lists.
+    "skip ACL" switch -- both states are precise allow-lists. The default
+    ``None`` auto-detects the live state via ``grant_installed`` instead of
+    assuming either fixed state: a fixed default would make every ordinary
+    caller that does not pass this kwarg explicitly (chiefly the addition
+    modules' ``check_database``/``complete_database``, reached through the
+    whole ops_query_index/ai_unified_tasks/ai_task_feedback_candidates chain)
+    fail exactly across the window between this unit's release (schema and
+    code merged) and ProvisionRoles actually running. Passing an explicit
+    True/False keeps asserting that one specific state regardless of the
+    live ACL, for a caller that deliberately wants the stricter check (e.g. a
+    rehearsal proving the pre- or post-provisioning state is exactly right).
     """
     cursor.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
         "WHERE n.nspname='public' AND relname LIKE 'automation\\_%%' "
@@ -188,23 +218,24 @@ def verify_tables(cursor, *, installed=True, permissions=True):
         raise ValueError("Workflow156 automation tables absent, partial, extra or unrecorded")
     if not installed:
         return
+    resolved_permissions = grant_installed(cursor) if permissions is None else permissions
     reference = json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf8"))
     actual = json.loads(json.dumps(inspect_tables(cursor)))
     for table in TABLES:
         wanted = reference[table]
-        if not permissions:
+        if not resolved_permissions:
             wanted = {**wanted, "acl": _owner_only_table_acl(table, wanted["acl"])}
         if actual[table] != wanted:
             raise ValueError("Workflow156 schema/owner/index/constraint/ACL differs: " + table)
     actual_sequence = json.loads(json.dumps(sequence_catalog(cursor)))
     wanted_sequence = reference["sequence"]
-    if not permissions:
+    if not resolved_permissions:
         wanted_sequence = {**wanted_sequence, "acl": _owner_only_sequence_acl(wanted_sequence["acl"])}
     if actual_sequence != wanted_sequence:
         raise ValueError("Workflow156 sequence ownership or exact privileges differ")
 
 
-def verify_catalog(cursor, *, installed=True, permissions=True):
+def verify_catalog(cursor, *, installed=True, permissions=None):
     import sales_preflight_catalog as parent
     # No new role is introduced;154's existing grants stay mandatory.
     parent.verify_catalog(cursor, installed=True, permissions=True)

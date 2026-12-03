@@ -1,7 +1,7 @@
 import { readAutomationDrain } from "../automation-drain";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
-  jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader, jdLogisticsAutoimportSourcesHeader,
-  type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
+  jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
+  jdLogisticsAutoimportSourcesHeader, type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
@@ -104,6 +104,7 @@ async function claimAndRun(deps: SchedulerDependencies, executionId: string, tas
       [jdLogisticsAutoimportRuleKeyHeader]: task.ruleKey, [jdLogisticsAutoimportChainHeader]: task.chain,
       [jdLogisticsAutoimportAccountKeyHeader]: task.accountKey, [jdLogisticsAutoimportPlanDateHeader]: task.planDate,
       [jdLogisticsAutoimportSourcesHeader]: task.sources.join(","),
+      [jdLogisticsAutoimportCompletedSourcesHeader]: task.completedSources.join(","),
     },
   });
   // Once the coordination claim was granted, the attempt has started: a non-ok response here

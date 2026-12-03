@@ -414,6 +414,7 @@ export async function computeJdLogisticsNotification(
   options: Dependencies, plan: Pick<JdLogisticsManifest, "runId" | "executionId" | "planHash" | "baseUrl" | "notificationPlan">,
   verifiedOperations: JdLogisticsOperation[],
   onAttempt?: (requestHash: string) => Promise<void>,
+  onResult?: (result: JdLogisticsNotificationResult) => Promise<void>,
 ): Promise<{ result: JdLogisticsNotificationResult; attempted: boolean }> {
   const policy = plan.notificationPlan;
   if (!verifiedOperations.length || !policy.enabled || !policy.configured || !policy.departmentIds.length) {
@@ -438,6 +439,18 @@ export async function computeJdLogisticsNotification(
   if (onAttempt) await onAttempt(logisticsHash(body));
   const payload = await api(options, plan.baseUrl, new URLSearchParams(), body);
   const result = notificationResult(payload, plan);
+  // 建议修2 (任务指令): persist the raw response *before* any of the checks
+  // below can throw -- restoring the original inline order (`result =
+  // notificationResult(...); plan.notification.response = result; await
+  // persist(...); if (result.status === "unknown") throw ...`), which this
+  // shared helper's first extraction accidentally inverted (the caller could
+  // only record `response` after a successful return, never on throw). The
+  // legacy n8n path's `catch` block reads `plan.notification.response` to
+  // decide the unknown/台账 reconciliation outcome; without this callback
+  // firing here, that field stayed stale on every one of the three throws
+  // below, exactly the regression 第二轮反审 found. The autoimport runner has
+  // no such state and passes no callback.
+  if (onResult) await onResult(result);
   if (result.status === "unknown") throw new Error("JD_LOGISTICS_NOTIFICATION_RESULT_UNKNOWN");
   if (["disabled", "not_configured"].includes(result.status)) throw new Error("JD_LOGISTICS_NOTIFICATION_NOT_DELIVERED");
   if (result.status === "empty" && result.unknownCount !== 0) throw new Error("JD_LOGISTICS_NOTIFICATION_COVERAGE_UNCONFIRMED");
@@ -463,8 +476,7 @@ export async function notifyJdLogisticsN8nPlan(reference: Pick<JdLogisticsManife
         plan.notification.stage = "notifying"; plan.notification.requestHash = requestHash; await persist(options.root, plan);
         await lock.assertOwned(); await loadOwned(options, plan); await assertPolicy(options, plan, true);
         attempted = true;
-      });
-      if (attempted) { plan.notification.response = result; await persist(options.root, plan); }
+      }, async result => { plan.notification.response = result; await persist(options.root, plan); });
       await lock.assertOwned(); await loadOwned(options, plan);
       plan.notification.result = result; plan.notification.stage = "notified"; plan.stage = "completed";
       await persist(options.root, plan); return publicJdLogisticsPlan(plan);

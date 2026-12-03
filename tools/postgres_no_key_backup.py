@@ -78,26 +78,6 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def _workflow_automation_grant_installed(cursor):
-    """阻断1 (任务指令): the real nightly backup (postgres-consistent-backup.py
-    -> collect()/release_catalog()/verify_closed_profile()) never passes
-    ``workflow_automation_permissions`` -- every call site that does pass it
-    is a one-shot migration/rehearsal/candidate script, never the thing that
-    actually runs every night. A fixed default (True or False) would make the
-    real nightly backup fail across exactly the window this unit's release
-    creates: merged (so the four automation_* tables and this code both
-    exist) but not yet provisioned (docs/jd-logistics-task-queue-20261203/
-    授权下发步骤.md not yet run). Detecting the live ACL directly -- the same
-    single discriminator teruisi_backend.health._workflow_writer_autoimport_provisioned
-    probes -- means the real nightly backup auto-adapts to whichever of the
-    two reviewed states production is actually in, right now, without an
-    operator having to remember to flip a flag in between."""
-    cursor.execute(
-        "SELECT has_table_privilege('teruisi_workflow_writer','automation_logical_runs','INSERT')"
-    )
-    return cursor.fetchone()[0] is True
-
-
 def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_permissions=True, unified_task_permissions=True,
                               subdivision_permissions=True, workflow_automation_permissions=None):
     """Exact closed catalogues and schema, never a row-count admission shortcut.
@@ -105,8 +85,10 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     ``workflow_automation_permissions=None`` (the default) auto-detects which
     of the two reviewed ACL states (owner-only "before" vs fully-provisioned
     "after", see tools/workflow_automation_catalog.py's module docstring) the
-    four automation_* tables are actually in, via ``_workflow_automation_grant_installed``,
-    and verifies an exact match against that detected state -- never a
+    four automation_* tables are actually in, via
+    ``workflow_automation_catalog.grant_installed`` (the single canonical
+    probe; this module no longer keeps its own duplicate of it), and verifies
+    an exact match against that detected state -- never a
     relaxed "accept either" comparison. Passing an explicit True/False instead
     (as every existing migration/rehearsal/candidate call site for the other
     four `*_permissions` parameters already does for its own generation) keeps
@@ -144,7 +126,8 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     generation153 = sorted([*generation152, *native_steps])
     from sales_preflight_catalog import STEPS as sales_preflight_steps, verify_index
     generation154 = sorted([*generation153, *sales_preflight_steps])
-    from workflow_automation_catalog import STEPS as workflow_automation_steps, verify_tables as verify_workflow_automation_tables
+    from workflow_automation_catalog import (STEPS as workflow_automation_steps,
+        verify_tables as verify_workflow_automation_tables, grant_installed as workflow_automation_grant_installed)
     # Two steps in one generation: 0010's RunPython seeds the registry rows into
     # the table 0009 creates, so 155 is not a separately installable state.
     generation156 = sorted([*generation154, *workflow_automation_steps])
@@ -175,10 +158,11 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     # workflow_automation/156 never needed one until the 2026-12-03
     # jd-logistics task-queue unit issued its first role grant on these four
     # tables. See verify_receipt_generation's own docstring and
-    # _workflow_automation_grant_installed for why this one detects the live
-    # ACL by default instead of assuming a fixed state like the other four.
+    # workflow_automation_catalog.grant_installed for why this one detects
+    # the live ACL by default instead of assuming a fixed state like the
+    # other four.
     resolved_workflow_automation_permissions = (
-        _workflow_automation_grant_installed(cursor) if workflow_automation_permissions is None
+        workflow_automation_grant_installed(cursor) if workflow_automation_permissions is None
         else workflow_automation_permissions
     )
     verify_workflow_automation_tables(cursor, installed=workflow_automation_installed,

@@ -79,13 +79,18 @@ def verify_indexes(cursor, *, installed=True):
             raise ValueError("Operations query index identity or predicate differs: " + name)
 
 
-def verify_catalog(cursor, *, installed=True, permissions=True, root_permissions=True):
+def verify_catalog(cursor, *, installed=True, permissions=True, root_permissions=None):
     """``root_permissions`` reaches all the way down to workflow_automation/156.
 
     162 introduces no table, function or role of its own, so its own
     ``permissions`` stays meaningless to this generation; ``root_permissions``
     is kept separate and distinct so a caller does not have to pretend 162
     itself has a provisioning gap merely to describe its root ancestor's.
+    The default ``None`` passes through to the root's auto-detect instead of
+    assuming the grant is already provisioned -- a fixed True default would
+    make every ordinary caller that does not name this kwarg (chiefly every
+    addition module below 162 in the chain) fail during the window between
+    release and ProvisionRoles running.
     """
     import ai_unified_tasks_catalog as parent
     # No new table, function or role is introduced; 159's closed catalogue and

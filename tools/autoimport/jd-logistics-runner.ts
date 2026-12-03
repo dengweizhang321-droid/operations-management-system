@@ -22,6 +22,13 @@ export const jdLogisticsAutoimportChainHeader = "x-teruisi-autoimport-chain";
 export const jdLogisticsAutoimportAccountKeyHeader = "x-teruisi-autoimport-account-key";
 export const jdLogisticsAutoimportPlanDateHeader = "x-teruisi-autoimport-plan-date";
 export const jdLogisticsAutoimportSourcesHeader = "x-teruisi-autoimport-sources";
+// 建议修3 (任务指令): sources some *earlier* attempt today already drove to
+// succeeded/verified (claim's own completedSources field) -- see
+// AutoimportJdLogisticsTask.completedSources and the notify condition below.
+// Empty is the common case and carries no sources, matching the sources
+// header's own "comma-joined, non-empty" convention would otherwise require
+// a reserved placeholder for; absent-or-empty both parse as [].
+export const jdLogisticsAutoimportCompletedSourcesHeader = "x-teruisi-autoimport-completed-sources";
 function headerString(value: string | string[] | undefined, pattern: RegExp) {
   return typeof value === "string" && pattern.test(value) ? value : null;
 }
@@ -40,7 +47,13 @@ export function parseAutoimportTaskHeaders(headers: Record<string, string | stri
   const sources = rawSources.split(",");
   if (!sources.length || sources.length > jdLogisticsSources.length || new Set(sources).size !== sources.length
     || sources.some(source => !jdLogisticsSources.includes(source as JdLogisticsSource))) return null;
-  return { logicalRunId, attemptId, ruleKey, chain, accountKey, planDate, sources: sources as JdLogisticsSource[] };
+  const rawCompletedSources = headers[jdLogisticsAutoimportCompletedSourcesHeader];
+  const completedSources = rawCompletedSources === undefined || rawCompletedSources === "" ? [] : typeof rawCompletedSources === "string" ? rawCompletedSources.split(",") : null;
+  if (completedSources === null || completedSources.length > jdLogisticsSources.length || new Set(completedSources).size !== completedSources.length
+    || completedSources.some(source => !jdLogisticsSources.includes(source as JdLogisticsSource))
+    || completedSources.some(source => sources.includes(source))) return null;
+  return { logicalRunId, attemptId, ruleKey, chain, accountKey, planDate, sources: sources as JdLogisticsSource[],
+    completedSources: completedSources as JdLogisticsSource[] };
 }
 
 /**
@@ -68,6 +81,10 @@ export type AutoimportJdLogisticsSource = JdLogisticsSource;
 export type AutoimportJdLogisticsTask = {
   logicalRunId: string; attemptId: string; ruleKey: string; chain: string; accountKey: string; planDate: string;
   sources: AutoimportJdLogisticsSource[];
+  // 建议修3 (任务指令): sources some earlier attempt today already completed;
+  // see jdLogisticsAutoimportCompletedSourcesHeader. Empty when nothing has
+  // completed yet (the common case: the first attempt of the day).
+  completedSources: AutoimportJdLogisticsSource[];
 };
 export type SourceReportStatus = "imported" | "duplicate" | "failed";
 export type FinalOutcome = "finished" | "failed" | "needs_human";
@@ -249,8 +266,23 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
   // risk/target, not of this attempt's runId) is what prevents that retry from
   // ever sending the same notification twice, exactly as the docstring on
   // `computeJdLogisticsNotification` explains.
+  //
+  // 建议修3 (任务指令): a single claim only ever offers task.sources (the
+  // sources still outstanding for today's logical run at claim time -- see
+  // tick_and_claim's own pending_sources filter), never the whole rule, so
+  // "this attempt's own sources all verified" is not the same thing as
+  // "today's rule is now fully covered". task.completedSources (claim's
+  // complement field) carries every source an *earlier* attempt today
+  // already drove to succeeded/verified; the rule is fully covered exactly
+  // when this attempt's own verified sources, union'd with completedSources,
+  // covers every source task.sources+task.completedSources ever named for
+  // this logical run -- never notifying on a merely partial attempt, per
+  // the legacy n8n path's "all sources or nothing" behaviour.
+  const ruleSources = new Set([...task.sources, ...task.completedSources]);
+  const coveredSources = new Set([...verified.map(operation => operation.sourceKind), ...task.completedSources]);
+  const ruleFullyCovered = [...ruleSources].every(source => coveredSources.has(source));
   let notifyResult: unknown;
-  if (!verifyFailure && verified.length) {
+  if (!verifyFailure && verified.length && ruleFullyCovered) {
     try { notifyResult = (await computeJdLogisticsNotification(pipelineOptions, plan, verified)).result; }
     catch (error) { notifyResult = { failure: errorCode(error) }; }
   }

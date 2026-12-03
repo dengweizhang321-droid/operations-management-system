@@ -142,7 +142,7 @@ def verify_tables(cursor, *, installed=True, permissions=True):
         raise ValueError("AI159 exact table/function/index/constraint/owner/ACL catalog differs")
 
 
-def verify_catalog(cursor, *, installed=True, permissions=True, grandparent_permissions=True):
+def verify_catalog(cursor, *, installed=True, permissions=True, grandparent_permissions=None):
     """``grandparent_permissions`` reaches past AI158 to workflow_automation/156.
 
     AI158 itself issues no grant for its own two tables (``permissions`` here
@@ -151,7 +151,11 @@ def verify_catalog(cursor, *, installed=True, permissions=True, grandparent_perm
     this generation has never had its own provisioning gap. Only the root
     workflow_automation grant (the 2026-12-03 jd-logistics unit) can lag
     behind an otherwise-fully-migrated database, so that is the only knob
-    threaded all the way down.
+    threaded all the way down. The default ``None`` passes through to the
+    root's auto-detect instead of assuming the grant is already provisioned
+    -- a fixed True default would make every ordinary caller that does not
+    name this kwarg fail during the window between release and
+    ProvisionRoles running.
     """
     import ai_task_feedback_candidates_catalog as parent
     parent.verify_catalog(cursor, installed=True, permissions=True, parent_permissions=grandparent_permissions)
