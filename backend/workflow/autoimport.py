@@ -55,6 +55,12 @@ BEIJING = ZoneInfo("Asia/Shanghai")
 CHAIN_KEY = "jd_logistics"
 NATIVE_WORKFLOW_ID = "autoimport"
 HEARTBEAT_STALE_AFTER = timedelta(minutes=15)
+# 阻断2 (方案.md §5.3): a rule without an explicit retry.maxAttempts in
+# config/autoimport-rules.json gets this default. Counts every AutomationAttempt
+# row ever created under the logical run (claims, heartbeat-stale reclaims and
+# ordinary failures all create one), so a task that keeps failing or keeps
+# losing its heartbeat cannot retry forever within a single day.
+DEFAULT_RETRY_MAX_ATTEMPTS = 6
 
 # Error classes that must never be auto-retried even once the normal 60-minute
 # retry window would otherwise re-queue the task (方案.md §5.3 "凭据风险").
@@ -121,13 +127,20 @@ def _validate_rule(entry: object) -> dict[str, object]:
         or not isinstance(retry, dict)
         or not isinstance(retry.get("intervalMinutes"), int) or retry["intervalMinutes"] <= 0
         or not isinstance(retry.get("until"), str) or not re.fullmatch(r"^([01]\d|2[0-3]):[0-5]\d$", retry["until"])
+        or "maxAttempts" in retry and (
+            not isinstance(retry.get("maxAttempts"), int) or isinstance(retry.get("maxAttempts"), bool)
+            or not 1 <= retry["maxAttempts"] <= 1000
+        )
         or not isinstance(enabled, bool)
     ):
         raise WorkflowApiError("自动导入规则条目字段无效", code="autoimport_rules_invalid", status=503)
     return {
         "ruleKey": rule_key, "chain": chain, "accountKey": account_key,
         "sources": list(sources), "schedule": {"kind": "daily", "at": schedule["at"]},
-        "retry": {"intervalMinutes": retry["intervalMinutes"], "until": retry["until"]},
+        "retry": {
+            "intervalMinutes": retry["intervalMinutes"], "until": retry["until"],
+            "maxAttempts": retry.get("maxAttempts", DEFAULT_RETRY_MAX_ATTEMPTS),
+        },
         "enabled": enabled,
     }
 
@@ -162,11 +175,34 @@ def _heartbeat_at(run: AutomationLogicalRun) -> datetime | None:
     return value
 
 
-def _reclaim_stale_running(now: datetime) -> None:
+def _retry_budget_exhausted(run: AutomationLogicalRun, rules_by_key: dict[str, dict[str, object]], now: datetime) -> bool:
+    """阻断2 (方案.md §5.3): a heartbeat-stale reclaim or an ordinary failure
+    both consume this logical run's daily retry budget the same way. Returns
+    True when the configured retry.maxAttempts has already been reached (by
+    AutomationAttempt row count under this run) or local time is already past
+    retry.until -- either means the task must land on `failed` instead of
+    going back to pending_claim."""
+    rule = rules_by_key.get(run.plan_summary.get("ruleKey") if isinstance(run.plan_summary, dict) else None)
+    if rule is None:
+        return True
+    if now.astimezone(BEIJING).time() >= _parse_hhmm(rule["retry"]["until"]):
+        return True
+    attempt_count = AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id).count()
+    return attempt_count >= rule["retry"]["maxAttempts"]
+
+
+def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, object]]) -> None:
     """Recovery step (方案.md §5.2 item 5): a running task whose heartbeat is
     stale for >15 minutes has its current attempt marked result_unknown and the
     task returns to pending_claim. Re-running is safe because import is
-    idempotent."""
+    idempotent. 阻断2: ``currentAttemptId`` is cleared here (not left pointing
+    at the reclaimed attempt) so the next claim's heartbeat/report calls are
+    judged against the *new* attempt, never silently rejected as stale by a
+    leftover id from the attempt that just got reclaimed -- that mismatch was
+    the actual deadlock (an attempt that can never successfully heartbeat or
+    report once reclaimed once). This reclaim itself also counts against the
+    rule's daily retry budget: a task whose heartbeat keeps going stale must
+    eventually land on ``failed``, not retry forever."""
     stale_cutoff = now - HEARTBEAT_STALE_AFTER
     candidates = list(
         AutomationLogicalRun.objects.select_for_update()
@@ -186,8 +222,15 @@ def _reclaim_stale_running(now: datetime) -> None:
             attempt.finished_at = now
             attempt.error_class = "AUTOIMPORT_HEARTBEAT_STALE"
             attempt.save(update_fields=["finished_at", "error_class"])
-        run.overall_status = "pending_claim"
-        run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "lastRecovery": "result_unknown"}
+        exhausted = _retry_budget_exhausted(run, rules_by_key, now)
+        plan_summary = {**run.plan_summary, "heartbeatAt": None, "currentAttemptId": "", "lastRecovery": "result_unknown"}
+        if exhausted:
+            plan_summary["finalOutcome"] = "failed"
+            plan_summary["lastErrorClass"] = "AUTOIMPORT_HEARTBEAT_STALE"
+            run.overall_status = "failed"
+        else:
+            run.overall_status = "pending_claim"
+        run.plan_summary = plan_summary
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
 
 
@@ -236,22 +279,38 @@ def _create_due_tasks(now: datetime, today: date, rules: list[dict[str, object]]
 
 
 def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
-    """失败重试 (方案.md §5.3): a `failed` (ordinary failure, not needs_human)
-    task whose most recent finished attempt is at least retry.intervalMinutes
-    old, and whose local time is still before retry.until, returns to
-    pending_claim. needs_human never auto-requeues here."""
+    """失败重试 (方案.md §5.3 / 阻断2 / 建议修1): a `failed` task, or a
+    `finished` task whose plan_summary.finalOutcome is `partial` (建议修1:
+    "finished+partial 仍会重试" -- it is a terminal *attempt* state but not a
+    terminal *task* state), is returned to pending_claim once its most recent
+    finished attempt is at least retry.intervalMinutes old, local time is
+    still before retry.until, and this logical run's AutomationAttempt count
+    has not yet reached retry.maxAttempts. needs_human never auto-requeues
+    here. A task that has exhausted its daily retry budget simply stays in
+    its current overall_status (failed stays failed; partial stays finished/
+    partial) -- only failed gets its finalOutcome re-stamped, since partial's
+    is already correct. Re-claiming a partial task only ever offers its
+    not-yet-succeeded sources: tick_and_claim's own pending_sources filter
+    (import_status != succeeded, business_state != verified) already excludes
+    every source this function's caller leaves untouched."""
     by_key = {rule["ruleKey"]: rule for rule in rules}
     current_time = now.astimezone(BEIJING).time()
+    chains = {rule["chain"] for rule in rules}
     candidates = AutomationLogicalRun.objects.select_for_update().filter(
-        chain_key__in={rule["chain"] for rule in rules},
-        plan_date=today, overall_status="failed", trigger_source="schedule",
-    )
+        chain_key__in=chains, plan_date=today, trigger_source="schedule",
+    ).filter(Q(overall_status="failed") | Q(overall_status="finished", plan_summary__finalOutcome="partial"))
     for run in candidates:
         rule_key = run.plan_summary.get("ruleKey") if isinstance(run.plan_summary, dict) else None
         rule = by_key.get(rule_key)
         if rule is None or rule["chain"] != run.chain_key:
             continue
         if current_time >= _parse_hhmm(rule["retry"]["until"]):
+            continue
+        attempt_count = AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id).count()
+        if attempt_count >= rule["retry"]["maxAttempts"]:
+            if run.overall_status == "failed" and run.plan_summary.get("finalOutcome") != "failed":
+                run.plan_summary = {**run.plan_summary, "finalOutcome": "failed"}
+                run.save(update_fields=["plan_summary", "updated_at"])
             continue
         last_attempt = (
             AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id, finished_at__isnull=False)
@@ -264,6 +323,34 @@ def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, objec
             continue
         run.overall_status = "pending_claim"
         run.save(update_fields=["overall_status", "updated_at"])
+
+
+def _expire_stale_pending_tasks(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
+    """阻断2 (任务指令): a pending_claim/failed task whose plan_date is before
+    today's Beijing calendar day must never be claimed again -- claim()'s own
+    query already filters to plan_date=today (see tick_and_claim), so this is
+    the other half: any earlier day's unfinished task -- including a
+    `finished`+partial one still eligible for retry under 建议修1 -- is
+    explicitly retired as `failed`/`expired` rather than silently sitting
+    there forever eligible for nothing. needs_human/running are left alone:
+    running is reclaimed by _reclaim_stale_running on its own schedule, and
+    needs_human is a human decision this tick must not overwrite."""
+    chains = {rule["chain"] for rule in rules}
+    stale = AutomationLogicalRun.objects.select_for_update().filter(
+        chain_key__in=chains, plan_date__lt=today,
+    ).filter(
+        Q(overall_status__in=["pending_claim", "failed"])
+        | Q(overall_status="finished", plan_summary__finalOutcome="partial")
+    )
+    for run in stale:
+        if run.overall_status == "failed" and run.plan_summary.get("lastErrorClass") == "expired":
+            continue
+        run.overall_status = "failed"
+        run.plan_summary = {
+            **run.plan_summary, "finalOutcome": "failed", "lastErrorClass": "expired",
+            "heartbeatAt": None, "currentAttemptId": "",
+        }
+        run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
 
 
 def _active_maintenance_blocks_claim() -> bool:
@@ -287,20 +374,27 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
     if _active_maintenance_blocks_claim():  # pragma: no cover - see docstring
         return None
     rules = load_rules()
+    rules_by_key = {rule["ruleKey"]: rule for rule in rules}
     now = django_timezone.now()
     today = _local_today()
     with transaction.atomic():
-        _reclaim_stale_running(now)
+        _reclaim_stale_running(now, rules_by_key)
         _create_due_tasks(now, today, rules)
         _requeue_due_retries(now, today, rules)
+        _expire_stale_pending_tasks(now, today, rules)
         chains = {rule["chain"] for rule in rules}
         running_subjects = set(
             AutomationLogicalRun.objects.filter(chain_key__in=chains, overall_status="running")
             .values_list("subject_key", flat=True)
         )
+        # 阻断2 (任务指令 "领取只发 plan_date == 北京时间今天的任务"): an
+        # earlier day's unfinished task was already retired to `failed` by
+        # _expire_stale_pending_tasks above in this same tick, so this filter
+        # is a second, independent guarantee against ever claiming it -- not
+        # the only thing standing between it and being claimed.
         candidate = (
             AutomationLogicalRun.objects.select_for_update(skip_locked=True)
-            .filter(chain_key__in=chains, overall_status="pending_claim")
+            .filter(chain_key__in=chains, overall_status="pending_claim", plan_date=today)
             .exclude(subject_key__in=running_subjects)
             .order_by("created_at")
             .first()
@@ -325,7 +419,13 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
             started_at=now,
         )
         candidate.overall_status = "running"
-        candidate.plan_summary = {**candidate.plan_summary, "heartbeatAt": now.isoformat()}
+        # 阻断2: stamp the *new* attempt as current immediately on claim, not
+        # only on its first heartbeat. Before this, plan_summary carried
+        # whatever currentAttemptId a previous attempt's heartbeat last wrote
+        # (or "" if none ever heartbeat), so a newly claimed attempt could be
+        # rejected as "not current" by _current_attempt on its very first
+        # heartbeat/report call -- the actual deadlock this unit fixes.
+        candidate.plan_summary = {**candidate.plan_summary, "heartbeatAt": now.isoformat(), "currentAttemptId": str(attempt.attempt_id)}
         candidate.save(update_fields=["overall_status", "plan_summary", "updated_at"])
         pending_sources = list(
             AutomationModuleResult.objects.filter(logical_run_id=candidate.logical_run_id)
@@ -344,7 +444,17 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         }
 
 
-def _current_attempt(logical_run_id: str, attempt_id: str) -> tuple[AutomationLogicalRun, AutomationAttempt]:
+def _current_attempt(
+    logical_run_id: str, attempt_id: str, *, allow_finished: bool = False,
+) -> tuple[AutomationLogicalRun, AutomationAttempt]:
+    """``allow_finished`` (阻断3 任务指令 "后端 report 对已结束的 attempt 重复
+    final 要幂等"): report_final alone passes True so a retried call against
+    an attempt that this handler itself already closed returns that attempt
+    instead of 409 -- the caller is responsible for treating a returned
+    already-finished attempt as "nothing to do, return the recorded outcome"
+    rather than re-running any state transition against it. Every other
+    caller (heartbeat/report_source/report_abandon) keeps the strict
+    "currently running" requirement unchanged."""
     try:
         run = AutomationLogicalRun.objects.select_for_update().get(
             logical_run_id=logical_run_id, chain_key=CHAIN_KEY,
@@ -357,6 +467,8 @@ def _current_attempt(logical_run_id: str, attempt_id: str) -> tuple[AutomationLo
         )
     except AutomationAttempt.DoesNotExist as error:
         raise WorkflowApiError("自动导入执行尝试不存在", code="not_found", status=404) from error
+    if allow_finished and attempt.finished_at is not None:
+        return run, attempt
     is_current = (
         run.overall_status == "running"
         and attempt.finished_at is None
@@ -421,7 +533,11 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         result.download_status = "succeeded" if status != "failed" else result.download_status
         result.validate_status = "succeeded" if status != "failed" else result.validate_status
         result.import_status = "succeeded" if status in {"imported", "duplicate"} else "failed"
-        result.business_state = "verified" if status in {"imported", "duplicate"} else result.business_state
+        # 建议修1 (方案.md 补充): a failing source is stamped gap_remaining (not
+        # left at whatever it was, e.g. the default not_started) so a partial
+        # logical run's per-source business_state always distinguishes
+        # "this source is still outstanding" from "never attempted yet".
+        result.business_state = "verified" if status in {"imported", "duplicate"} else "gap_remaining"
         if raw_file_sha256:
             result.current_raw_file_sha256 = raw_file_sha256
         if row_count is not None:
@@ -459,6 +575,11 @@ def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_clas
         plan_summary["finalOutcome"] = "finished"
         run.overall_status = "finished"
     elif succeeded:
+        # 建议修1: overall_status stays "finished" (the attempt genuinely
+        # ended, not stuck/unknown), but finalOutcome="partial" keeps this
+        # task eligible for _requeue_due_retries under the same
+        # maxAttempts/until budget as an ordinary failure -- "finished" here
+        # is not the same thing as "done for today".
         plan_summary["finalOutcome"] = "partial"
         run.overall_status = "finished"
     else:
@@ -475,7 +596,19 @@ def report_final(logical_run_id: str, attempt_id: str, payload: dict[str, object
     "finished" with every source succeeded, "finished" + plan_summary.
     finalOutcome="partial" with some but not all, "failed" with none, or
     "needs_human" when the helper says so (its own loginNeedsHuman() already
-    decided that upstream of this call)."""
+    decided that upstream of this call).
+
+    阻断3 (任务指令) "后端 report 对已结束的 attempt 重复 final 要幂等": a retry of
+    the exact same final report after a lost response (the runner's HTTP call
+    timed out, but this handler had already committed) must return 200 with
+    the attempt's own already-recorded terminal outcome, not 409
+    `attempt_not_current` -- 409 there would make reportRunnerFailure (tools/
+    autoimport/jd-logistics-runner.ts) misclassify a successful completion as
+    a failure. This check is keyed on *this specific attempt_id* having
+    already finished, not on whether it is still "current": a later attempt
+    may have since been claimed and even finished itself, and this stale
+    retry must not re-run _finalize_logical_run against today's run state
+    with yesterday's payload."""
     outcome = payload.get("outcome")
     if outcome not in {"finished", "failed", "needs_human"}:
         raise WorkflowApiError("outcome 无效", code="invalid_request", status=400)
@@ -483,7 +616,9 @@ def report_final(logical_run_id: str, attempt_id: str, payload: dict[str, object
     if error_class is not None and not isinstance(error_class, str):
         raise WorkflowApiError("errorClass 必须是字符串", code="invalid_request", status=400)
     with transaction.atomic():
-        run, attempt = _current_attempt(logical_run_id, attempt_id)
+        run, attempt = _current_attempt(logical_run_id, attempt_id, allow_finished=True)
+        if attempt.finished_at is not None:
+            return {"outcome": run.overall_status}
         attempt.finished_at = django_timezone.now()
         if error_class:
             attempt.error_class = error_class

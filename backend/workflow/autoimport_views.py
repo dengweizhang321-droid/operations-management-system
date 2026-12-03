@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 
 from django.db import transaction
+from django.db.utils import Error as DjangoDatabaseError
 from django.views.decorators.http import require_POST
 
 from . import autoimport
@@ -24,6 +25,27 @@ from .write_requests import claim_write_request, complete_write_request, fail_wr
 
 WRITE_ROLES = {"operator", "admin"}
 REQUEUE_ROLES = {"admin"}
+
+# 阻断1 (任务指令): before docs/jd-logistics-task-queue-20261203/授权下发步骤.md
+# has been run once after this unit's release, teruisi_workflow_writer has none
+# of the four automation_* tables' privileges yet -- that is the reviewed
+# "before" state (see tools/workflow_automation_catalog.py's module docstring
+# and backend/teruisi_backend/health.py's WORKFLOW_WRITER_CONDITIONAL_AUTOIMPORT_TABLES),
+# not a misconfiguration. PostgreSQL's own error for that is SQLSTATE 42501
+# (insufficient_privilege), which psycopg raises as InsufficientPrivilege (a
+# ProgrammingError) and Django re-wraps as django.db.utils.ProgrammingError
+# with the original psycopg exception attached as __cause__. Every caller
+# (claim/heartbeat/report/requeue) must see a stable, non-500 503 for this
+# specific case -- a bare 500 would look like this unit's own bug, not the
+# known, temporary, operator-actionable "not provisioned yet" state.
+_INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
+
+
+def _is_autoimport_not_provisioned(error: BaseException) -> bool:
+    if not isinstance(error, DjangoDatabaseError):
+        return False
+    cause = error.__cause__
+    return getattr(cause, "sqlstate", None) == _INSUFFICIENT_PRIVILEGE_SQLSTATE
 
 
 def _replay_autoimport_write(request, principal, callback):
@@ -48,8 +70,13 @@ def _replay_autoimport_write(request, principal, callback):
             payload, status = callback()
             complete_write_request(claim, response_status=status, response_payload=payload)
         return _json(payload, status, revision=revision_value())
-    except Exception:
+    except Exception as error:
         fail_write_request(claim)
+        if _is_autoimport_not_provisioned(error):
+            raise WorkflowApiError(
+                "自动导入数据库角色尚未完成授权下发，请参考授权下发步骤文档执行一次性授权",
+                code="autoimport_not_provisioned", status=503,
+            ) from error
         raise
 
 

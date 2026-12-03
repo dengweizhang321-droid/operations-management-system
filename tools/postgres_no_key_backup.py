@@ -78,9 +78,41 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+def _workflow_automation_grant_installed(cursor):
+    """阻断1 (任务指令): the real nightly backup (postgres-consistent-backup.py
+    -> collect()/release_catalog()/verify_closed_profile()) never passes
+    ``workflow_automation_permissions`` -- every call site that does pass it
+    is a one-shot migration/rehearsal/candidate script, never the thing that
+    actually runs every night. A fixed default (True or False) would make the
+    real nightly backup fail across exactly the window this unit's release
+    creates: merged (so the four automation_* tables and this code both
+    exist) but not yet provisioned (docs/jd-logistics-task-queue-20261203/
+    授权下发步骤.md not yet run). Detecting the live ACL directly -- the same
+    single discriminator teruisi_backend.health._workflow_writer_autoimport_provisioned
+    probes -- means the real nightly backup auto-adapts to whichever of the
+    two reviewed states production is actually in, right now, without an
+    operator having to remember to flip a flag in between."""
+    cursor.execute(
+        "SELECT has_table_privilege('teruisi_workflow_writer','automation_logical_runs','INSERT')"
+    )
+    return cursor.fetchone()[0] is True
+
+
 def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_permissions=True, unified_task_permissions=True,
-                              subdivision_permissions=True, workflow_automation_permissions=True):
-    """Exact closed catalogues and schema, never a row-count admission shortcut."""
+                              subdivision_permissions=True, workflow_automation_permissions=None):
+    """Exact closed catalogues and schema, never a row-count admission shortcut.
+
+    ``workflow_automation_permissions=None`` (the default) auto-detects which
+    of the two reviewed ACL states (owner-only "before" vs fully-provisioned
+    "after", see tools/workflow_automation_catalog.py's module docstring) the
+    four automation_* tables are actually in, via ``_workflow_automation_grant_installed``,
+    and verifies an exact match against that detected state -- never a
+    relaxed "accept either" comparison. Passing an explicit True/False instead
+    (as every existing migration/rehearsal/candidate call site for the other
+    four `*_permissions` parameters already does for its own generation) keeps
+    asserting one specific state regardless of the live ACL, for a caller that
+    deliberately wants that stricter check (e.g. a rehearsal proving the
+    pre-provisioning state is exactly right before provisioning runs)."""
     _require_django_app_registry()
     from integration_migration_plan import load_policy, LEGACY_CATALOGUE_SHA256, DELTA_STEP
     policy = load_policy(Path(__file__).resolve().parents[1] / "config/integration-migration-policy-v3.json")
@@ -142,24 +174,15 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     # "owner-only vs provisioned" distinction since they were added),
     # workflow_automation/156 never needed one until the 2026-12-03
     # jd-logistics task-queue unit issued its first role grant on these four
-    # tables. The new workflow_automation_permissions parameter mirrors the
-    # others: it defaults to True (matching every historical backup that ran
-    # before this unit's grant existed -- actually not quite, see below), and
-    # lets an operator pass False for the short window after this code is
-    # merged but before tools/django-workflow-service.ps1 ProvisionRoles has
-    # actually re-run to issue the grant.
-    #
-    # Default note: True here asks for the *provisioned* ACL, not the
-    # historical owner-only one. That is deliberate and safe: Django's own
-    # ordinary startup (teruisi_backend.health._validate_workflow_writer_permissions)
-    # is what actually issues and depends on this grant, so by the time this
-    # backup profile's caller ever reaches a production database again after
-    # this unit merges, ProvisionRoles will already have run as part of the
-    # ordinary structure-release path. The False branch exists only for an
-    # explicit, deliberate rehearsal/no-provisioning probe, never as this
-    # function's own default expectation.
+    # tables. See verify_receipt_generation's own docstring and
+    # _workflow_automation_grant_installed for why this one detects the live
+    # ACL by default instead of assuming a fixed state like the other four.
+    resolved_workflow_automation_permissions = (
+        _workflow_automation_grant_installed(cursor) if workflow_automation_permissions is None
+        else workflow_automation_permissions
+    )
     verify_workflow_automation_tables(cursor, installed=workflow_automation_installed,
-                                      permissions=workflow_automation_installed and workflow_automation_permissions)
+                                      permissions=workflow_automation_installed and resolved_workflow_automation_permissions)
     native_installed = receipts in (generation153, generation154, generation156, generation158, generation159, generation162, generation163)
     business_installed = receipts in (generation152, generation153, generation154, generation156, generation158, generation159, generation162, generation163)
     workspace_installed = receipts in (generation151, generation152, generation153, generation154, generation156, generation158, generation159, generation162, generation163)

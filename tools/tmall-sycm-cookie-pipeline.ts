@@ -118,7 +118,7 @@ import {
 } from "./jd-promotion-n8n-pipeline";
 import { jdLogisticsHelperRequestError, notifyJdLogisticsN8nPlan, planJdLogisticsN8nRun, publicJdLogisticsPlan, runJdLogisticsN8nPlan, verifyJdLogisticsN8nPlan } from "./jd-logistics-n8n-pipeline";
 import { jdLogisticsAutoimportRoute, parseAutoimportTaskHeaders, runJdLogisticsAutoimportTask, AttemptNotCurrent,
-  type ReportFinalEvent, type ReportSourceEvent } from "./autoimport/jd-logistics-runner";
+  type ReportAbandonEvent, type ReportFinalEvent, type ReportSourceEvent } from "./autoimport/jd-logistics-runner";
 import { startJdLogisticsAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
@@ -1757,13 +1757,25 @@ async function serveCommand(argv: string[]) {
           const autoimportApi = async (path: string, body: unknown) => {
             const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
               headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
-            if (response.status === 409) throw new AttemptNotCurrent();
+            if (response.status === 409) {
+              // 建议修3 (任务指令): only the specific `attempt_not_current` upstream
+              // code (threaded through by app/api/workflow/autoimport/[action]/
+              // route.ts as the additive `upstreamCode` field -- the route's own
+              // normalized `code` field is always "conflict" for every 409, so it
+              // cannot distinguish cases here) means this attempt has been
+              // superseded and must stop with no further reports at all. Any other
+              // 409 (e.g. a source-result-row conflict) is an ordinary reportable
+              // failure, not a silent abort.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new AttemptNotCurrent();
+              throw new Error("JD_LOGISTICS_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
             if (!response.ok) throw new Error("JD_LOGISTICS_AUTOIMPORT_BACKEND_CALL_FAILED");
           };
           try {
             const result = await runJdLogisticsAutoimportTask(task, {
               root: projectRoot,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies ReportSourceEvent | ReportFinalEvent),
+              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";

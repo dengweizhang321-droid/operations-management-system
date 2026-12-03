@@ -23,6 +23,13 @@ const workflowKey = "jd-logistics";
 const n8nExecutionIdHeader = "x-teruisi-n8n-execution-id";
 const workflowCoordinationKeyHeader = "x-teruisi-workflow-key";
 const workflowCoordinationAttemptHeader = "x-teruisi-coordination-attempt";
+// 阻断1 (任务指令): exponential backoff for claim failures, starting at the
+// ordinary 10s tick and capped at 30 minutes, so a sustained outage (most
+// notably `autoimport_not_provisioned` before 授权下发步骤.md has been run)
+// does not hammer the backend every 10 seconds forever.
+const claimBackoffInitialMs = 10_000;
+const claimBackoffMaxMs = 30 * 60_000;
+const autoimportNotProvisionedCode = "autoimport_not_provisioned";
 
 export type SchedulerDependencies = {
   helperPort: number;
@@ -31,6 +38,15 @@ export type SchedulerDependencies = {
   request?: typeof fetch;
   log?: (message: string) => void;
 };
+
+/** Thrown by claimBackendTask for a claim call that failed with a specific,
+ * named upstream error code (threaded through by app/api/workflow/autoimport/
+ * [action]/route.ts's additive `upstreamCode` field) -- lets the poll loop's
+ * backoff/log-dedup logic key off the real reason instead of a generic
+ * "claim failed" string. */
+class ClaimFailedWithCode extends Error {
+  constructor(readonly upstreamCode: string) { super(`AUTOIMPORT_SCHEDULER_CLAIM_FAILED_${upstreamCode}`); }
+}
 
 function helperUrl(port: number, path: string) {
   return `http://127.0.0.1:${port}${path}`;
@@ -51,7 +67,11 @@ async function claimBackendTask(deps: SchedulerDependencies, backendBaseUrl: str
     headers: { accept: "application/json", "content-type": "application/json", origin: backendBaseUrl },
     body: JSON.stringify({ workerId: "helper-5791" }),
   });
-  if (!response.ok) throw new Error("AUTOIMPORT_SCHEDULER_CLAIM_CALL_FAILED");
+  if (!response.ok) {
+    const body = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+    if (typeof body?.upstreamCode === "string") throw new ClaimFailedWithCode(body.upstreamCode);
+    throw new Error("AUTOIMPORT_SCHEDULER_CLAIM_CALL_FAILED");
+  }
   const payload = await response.json().catch(() => null) as { task: AutoimportJdLogisticsTask | null } | null;
   if (!payload || payload.task === undefined) throw new Error("AUTOIMPORT_SCHEDULER_CLAIM_RESPONSE_INVALID");
   return payload.task;
@@ -93,15 +113,51 @@ async function claimAndRun(deps: SchedulerDependencies, executionId: string, tas
   return { started: true, body: await runResponse.json().catch(() => null) };
 }
 
+/** Mutable backoff state carried across poll ticks (one instance per running
+ * scheduler, never shared). `nextAllowedClaimAt` gates whether this tick even
+ * attempts a claim call; `lastLoggedCode` is the last failure code a log line
+ * was already emitted for, so a sustained failure logs once on first
+ * occurrence and once on recovery, never once per 10-second tick. */
+type ClaimBackoffState = { nextAllowedClaimAt: number; currentDelayMs: number; lastLoggedCode: string | null };
+
+function newClaimBackoffState(): ClaimBackoffState {
+  return { nextAllowedClaimAt: 0, currentDelayMs: 0, lastLoggedCode: null };
+}
+
+function claimFailureCode(error: unknown): string {
+  return error instanceof ClaimFailedWithCode ? error.upstreamCode : "unknown";
+}
+
 /** One poll cycle. Never throws: all failures are logged and swallowed so a
  * transient backend/helper hiccup never crashes the helper process. */
-async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string) {
+async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState) {
   const log = deps.log ?? (() => undefined);
   try {
     const health = await helperHealth(deps);
     if (health.drain) return; // Maintenance drain: never claim during drain, matching the existing n8n protocol.
     if (health.busy || health.activeWorkflow) return; // Something else (n8n or a previous poll) already owns the helper.
-    const task = await claimBackendTask(deps, backendBaseUrl);
+    // 阻断1 (任务指令): while backing off from a prior claim failure, skip the
+    // claim call entirely this tick rather than making (and likely failing)
+    // another request every 10 seconds.
+    if (Date.now() < backoff.nextAllowedClaimAt) return;
+    let task: AutoimportJdLogisticsTask | null;
+    try {
+      task = await claimBackendTask(deps, backendBaseUrl);
+    } catch (error) {
+      const code = claimFailureCode(error);
+      backoff.currentDelayMs = backoff.currentDelayMs === 0 ? claimBackoffInitialMs : Math.min(backoff.currentDelayMs * 2, claimBackoffMaxMs);
+      backoff.nextAllowedClaimAt = Date.now() + backoff.currentDelayMs;
+      if (backoff.lastLoggedCode !== code) {
+        log(`[autoimport] claim failed, backing off ${Math.round(backoff.currentDelayMs / 1000)}s: code=${code}`
+          + (code === autoimportNotProvisionedCode ? " (数据库角色尚未完成授权下发，见 docs/jd-logistics-task-queue-20261203/授权下发步骤.md)" : ""));
+        backoff.lastLoggedCode = code;
+      }
+      return;
+    }
+    if (backoff.lastLoggedCode !== null) {
+      log(`[autoimport] claim recovered after previously failing with code=${backoff.lastLoggedCode}`);
+    }
+    backoff.currentDelayMs = 0; backoff.nextAllowedClaimAt = 0; backoff.lastLoggedCode = null;
     if (!task) return;
     log(`[autoimport] claimed task logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} ruleKey=${task.ruleKey}`);
     const executionId = `autoimport-${task.logicalRunId}-${task.attemptId}`.slice(0, 128);
@@ -126,11 +182,12 @@ export type AutoimportScheduler = { stop: () => void };
 export function startJdLogisticsAutoimportScheduler(deps: SchedulerDependencies): AutoimportScheduler {
   if (process.env.TERUISI_AUTOIMPORT_POLLER === "off") return { stop: () => undefined };
   const backendBaseUrl = deps.backendBaseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+  const backoff = newClaimBackoffState();
   let running = false;
   const timer = setInterval(() => {
     if (running) return; // A single poll cycle (including the full task run) at a time.
     running = true;
-    void pollOnce(deps, backendBaseUrl).finally(() => { running = false; });
+    void pollOnce(deps, backendBaseUrl, backoff).finally(() => { running = false; });
   }, pollIntervalMs);
   timer.unref?.();
   return { stop: () => clearInterval(timer) };

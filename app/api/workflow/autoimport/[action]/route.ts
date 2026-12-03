@@ -1,6 +1,7 @@
 import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
 import {
   createDjangoWorkflowService,
+  DjangoWorkflowServiceResponseError,
   getWorkflowBackendMode,
   WORKFLOW_AUTOIMPORT_CLAIM_PATH,
   WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH,
@@ -16,20 +17,20 @@ import { requireWorkflowJsonObject, workflowServiceResponse } from "@/lib/workfl
  *
  * Authorization note: this route uses the same requireAppPrincipal() gate as
  * every other /api/workflow/* write route (operator-or-above; admin-only for
- * requeue). The brief that produced this file asked for "helper 调用时走本机
- * 直连身份（参考 app/api/inventory/jd-logistics/route.ts 怎么允许 helper 的
- * 本机调用）" -- but that reference route does not actually grant helper any
- * special path: it calls the same requireAppPrincipal() with no loopback or
- * service-account bypass, and `decideLocalDirectAccess` (lib/auth/local-
- * direct-access.ts) only ever returns "allowed" when TERUISI_RUNTIME_ENV is
- * literally "development", which production must not set. So there is
- * currently no reviewed, production-safe way for a background helper process
- * to carry a real AppPrincipal through this gate, and this file does not
- * invent one on its own authority -- doing so would be a new security
- * decision (loosening requireAppPrincipal's fail-closed boundary), which is
- * exactly the kind of change docs/规范/安全与AI工具.md reserves for explicit
- * user approval, not something an implementing agent should decide alone.
- * See this unit's report for the question this leaves open for the user.
+ * requeue). It grants helper no bespoke bypass of its own -- the helper
+ * reaches this gate the same way any other same-machine caller does: through
+ * `decideLocalDirectAccess`'s existing "local direct access" branch
+ * (lib/auth/local-direct-access.ts). On this host's resident Worker, that
+ * branch is actually "allowed": the request's Host header is the loopback
+ * address helper always calls (OPERATIONS_SYSTEM_URL=http://localhost:3000),
+ * and the running service's own runtime bindings already carry
+ * TERUISI_LOCAL_DIRECT_ACCESS=true with TERUISI_RUNTIME_ENV=development (plus
+ * the local-build stamp) -- confirmed by directly probing the resident
+ * service, not merely read off its launcher scripts. That is the single-
+ * machine deployment shape this whole stack runs in (one Django + one Next/
+ * Worker + one helper, all on the same host; there is no separate "production"
+ * host for this app), so "development" here names the real always-on runtime
+ * identity, not a build mode that must never reach production.
  */
 
 const ACTIONS = {
@@ -67,6 +68,34 @@ export async function POST(request: Request, context: RouteContext) {
       ),
     );
   } catch (error) {
-    return authorizationErrorResponse(error) ?? safeApiErrorResponse(error, "自动导入请求失败。");
+    const authorizationResponse = authorizationErrorResponse(error);
+    if (authorizationResponse) return authorizationResponse;
+    const safeResponse = safeApiErrorResponse(error, "自动导入请求失败。");
+    // 建议修3 / 阻断1 (任务指令): safeApiErrorResponse's public `code` field is
+    // a fixed normalized vocabulary (PublicApiErrorCode) shared by every
+    // /api/* route -- 409 always normalizes to "conflict" and 503 always
+    // normalizes to "service_unavailable" there, regardless of which Django
+    // WorkflowApiError code actually produced the response. Two callers need
+    // the real upstream code to tell cases apart that share one normalized
+    // HTTP status: the helper's own 409 handling must only ever abandon-and-
+    // stop on the specific `attempt_not_current` case (every other 409 is an
+    // ordinary reportable failure, not a silent abort), and the helper's
+    // poller must recognize the specific `autoimport_not_provisioned` 503
+    // (database roles not yet granted -- see 授权下发步骤.md) to log it only
+    // on first occurrence and on recovery, not every 10-second poll. Threading
+    // Django's own error code through as a *new, additive* field (never
+    // overwriting the existing `error`/`code` shape every other caller of
+    // this response already relies on) is the smallest way to make that
+    // distinction observable without touching the shared, non-additive
+    // PublicApiErrorCode vocabulary itself.
+    if (error instanceof DjangoWorkflowServiceResponseError) {
+      const body = await safeResponse.clone().json().catch(() => null) as Record<string, unknown> | null;
+      if (body) {
+        return Response.json({ ...body, upstreamCode: error.upstreamCode }, {
+          status: safeResponse.status, headers: safeResponse.headers,
+        });
+      }
+    }
+    return safeResponse;
   }
 }

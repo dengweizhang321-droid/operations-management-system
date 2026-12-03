@@ -761,10 +761,29 @@ WORKFLOW_WRITER_TABLE_PRIVILEGES = {
     "automation_module_results": ("SELECT", "INSERT", "UPDATE"),
     "automation_modules": ("SELECT",),
 }
+# These four tables are the only ones in WORKFLOW_WRITER_TABLE_PRIVILEGES whose
+# grant is issued by a *separate*, later operator action (ProvisionRoles) than
+# the ordinary structure release that adds this unit's code
+# (docs/jd-logistics-task-queue-20261203/授权下发步骤.md). Until that one-time
+# step runs, the writer role has none of these four tables' privileges at all
+# -- that is the reviewed "before" state, not a misconfiguration -- so
+# _validate_workflow_writer_permissions tolerates exactly two states for this
+# subset (see that function): the historical owner-only "before" state (no
+# privilege at all) or the fully-provisioned "after" state (exactly this
+# dict's entries). Every other table in WORKFLOW_WRITER_TABLE_PRIVILEGES is
+# unaffected and keeps the single-state missing/excessive check unchanged.
+WORKFLOW_WRITER_CONDITIONAL_AUTOIMPORT_TABLES = (
+    "automation_logical_runs", "automation_attempts",
+    "automation_module_results", "automation_modules",
+)
 # Only automation_module_results has a BigAutoField id; the other three key on
 # UUID or CharField (see backend/workflow/automation_models.py), matching the
 # "Only this table has a BigAutoField" comment in tools/workflow_automation_catalog.py.
 WORKFLOW_WRITER_AUTO_ID_TABLES = ("automation_module_results",)
+# The sequence backing automation_module_results.id; USAGE is part of the same
+# conditional "after" state as the table grants above -- absent entirely
+# before ProvisionRoles runs, granted exactly once it has.
+WORKFLOW_WRITER_CONDITIONAL_AUTO_ID_TABLES = ("automation_module_results",)
 REQUIRED_CUSTOMER_SERVICE_COLUMNS = {
     "customer_service_import_batches": {
         "id", "shop_name", "status", "raw_file_hash", "import_hash", "content_hash",
@@ -2062,6 +2081,25 @@ def _validate_workflow_writer_authority(cursor) -> None:
         raise ReadinessError("workflow_operations_writer_authority_mismatch")
 
 
+def _workflow_writer_autoimport_provisioned(cursor) -> bool:
+    """Decides, from the live ACL alone, whether the four autoimport tables
+    are in the "before" (owner-only, no grant) or "after" (fully provisioned)
+    state -- the only two reviewed states (docs/jd-logistics-task-queue-20261203/
+    授权下发步骤.md). Probes exactly the first configured privilege of the
+    first table as the discriminator, then every other check below demands
+    that *every* privilege on *every* one of the four tables matches that same
+    single state exactly; a table caught straddling the two states (some
+    privileges present, some missing, relative to whichever state the
+    discriminator picked) still fails via the missing/excessive checks that
+    follow this function, never silently passes as "whichever is closer"."""
+    first_table = WORKFLOW_WRITER_CONDITIONAL_AUTOIMPORT_TABLES[0]
+    first_privilege = WORKFLOW_WRITER_TABLE_PRIVILEGES[first_table][0]
+    cursor.execute(
+        "SELECT has_table_privilege(current_user, %s, %s)", [first_table, first_privilege]
+    )
+    return cursor.fetchone()[0] is True
+
+
 def _validate_workflow_writer_permissions(cursor) -> None:
     if connection.vendor != "postgresql":
         if settings.DJANGO_ENVIRONMENT == "production":
@@ -2078,12 +2116,26 @@ def _validate_workflow_writer_permissions(cursor) -> None:
     )
     if any(bool(value) for value in cursor.fetchone()):
         raise ReadinessError("workflow_writer_database_privilege_excessive")
+    autoimport_provisioned = _workflow_writer_autoimport_provisioned(cursor)
     for table, privileges in WORKFLOW_WRITER_TABLE_PRIVILEGES.items():
+        conditional = table in WORKFLOW_WRITER_CONDITIONAL_AUTOIMPORT_TABLES
         for privilege in privileges:
             cursor.execute(
                 "SELECT has_table_privilege(current_user, %s, %s)", [table, privilege]
             )
-            if cursor.fetchone()[0] is not True:
+            granted = cursor.fetchone()[0] is True
+            if conditional:
+                # Exact match against whichever of the two reviewed states the
+                # discriminator picked -- a table granted only part of its
+                # "after" privilege set (or retaining any privilege while the
+                # discriminator says "before") fails here, never passes as a
+                # partial/mixed state.
+                if granted is not autoimport_provisioned:
+                    raise ReadinessError(
+                        "workflow_writer_database_privilege_excessive"
+                        if granted else "workflow_writer_database_privilege_missing"
+                    )
+            elif not granted:
                 raise ReadinessError("workflow_writer_database_privilege_missing")
     cursor.execute(
         "SELECT n.nspname,c.relname,"
@@ -2107,11 +2159,20 @@ def _validate_workflow_writer_permissions(cursor) -> None:
             "DELETE": bool(row[4]),
             "TRUNCATE": bool(row[5]),
         }
-        allowed = (
-            set(WORKFLOW_WRITER_TABLE_PRIVILEGES.get(table_name, ()))
-            if schema_name == application_schema
-            else set()
-        )
+        if (
+            schema_name == application_schema
+            and table_name in WORKFLOW_WRITER_CONDITIONAL_AUTOIMPORT_TABLES
+        ):
+            allowed = (
+                set(WORKFLOW_WRITER_TABLE_PRIVILEGES[table_name])
+                if autoimport_provisioned else set()
+            )
+        else:
+            allowed = (
+                set(WORKFLOW_WRITER_TABLE_PRIVILEGES.get(table_name, ()))
+                if schema_name == application_schema
+                else set()
+            )
         if any(granted and privilege not in allowed for privilege, granted in actual.items()):
             raise ReadinessError("workflow_writer_database_privilege_excessive")
     for table in WORKFLOW_WRITER_AUTO_ID_TABLES:
@@ -2122,7 +2183,14 @@ def _validate_workflow_writer_permissions(cursor) -> None:
                 "SELECT has_sequence_privilege(current_user, %s, 'USAGE')",
                 [sequence],
             )
-            if cursor.fetchone()[0] is not True:
+            granted = cursor.fetchone()[0] is True
+            if table in WORKFLOW_WRITER_CONDITIONAL_AUTO_ID_TABLES:
+                if granted is not autoimport_provisioned:
+                    raise ReadinessError(
+                        "workflow_writer_database_privilege_excessive"
+                        if granted else "workflow_writer_database_privilege_missing"
+                    )
+            elif not granted:
                 raise ReadinessError("workflow_writer_database_privilege_missing")
 
 

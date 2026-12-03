@@ -8,7 +8,8 @@ import { assertLogisticsManifest, logisticsPlanHash, type JdLogisticsManifest, t
 import { jdLogisticsProtocol, jdLogisticsSources, parseJdLogisticsConfig, parseJdLogisticsSettings, planJdLogisticsNotifications, selectJdLogisticsOperations, validLogisticsDate,
   type JdLogisticsConfig, type JdLogisticsExportOptions, type JdLogisticsExportResult } from "../../lib/jd/logistics-policy";
 import type { JdLogisticsSource } from "../../lib/inventory/jd-logistics-contract";
-import { normalizeJdLogisticsBaseUrl, exportAndValidateLogisticsOperation, importValidatedLogisticsOperation, verifyLogisticsOperation } from "../jd-logistics-n8n-pipeline";
+import { normalizeJdLogisticsBaseUrl, exportAndValidateLogisticsOperation, importValidatedLogisticsOperation, verifyLogisticsOperation, computeJdLogisticsNotification } from "../jd-logistics-n8n-pipeline";
+import { isJdChromiumRunLockBusyError } from "../../lib/jd/chromium-run-lock";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only business
  * requests (no body) to the claimed worker thread. The scheduler therefore passes the
@@ -78,7 +79,10 @@ export type ReportFinalEvent = {
   kind: "final"; logicalRunId: string; attemptId: string; outcome: FinalOutcome; errorClass?: string;
   verify?: unknown; notify?: unknown;
 };
-export type Reporter = (event: ReportSourceEvent | ReportFinalEvent) => Promise<void>;
+export type ReportAbandonEvent = {
+  kind: "abandon"; logicalRunId: string; attemptId: string; reason: string;
+};
+export type Reporter = (event: ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent) => Promise<void>;
 export type Heartbeat = () => Promise<void>;
 
 /** Thrown by a caller-supplied `heartbeat` when the backend returns 409
@@ -130,15 +134,44 @@ function errorCode(error: unknown) {
   return error instanceof Error && /^JD_LOGISTICS_[A-Z_]+$/.test(error.message) ? error.message : "JD_LOGISTICS_AUTOIMPORT_FAILED_MANUAL_ACTION";
 }
 
+/** 阻断3 (任务指令): any exception that escapes the per-source try/catch below --
+ * settings unreachable, mkdir failure, a programming/contract error, or any other
+ * exception not already caught per-source -- must still produce a final report
+ * before propagating, so a crash never leaves the backend's attempt stuck
+ * `running` until the 15-minute heartbeat-stale reclaim. `AttemptNotCurrent` is
+ * the one exception that must NOT be reported at all (the brief: "应尽快中止并
+ * 不再回报") -- this attempt has already been superseded, so any report call
+ * would either be rejected 409 or attach misleading evidence to whichever
+ * attempt is now current. A failure while sending this best-effort report must
+ * never replace or hide the original error, and must never crash the process. */
+async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, task: AutoimportJdLogisticsTask, error: unknown) {
+  if (error instanceof AttemptNotCurrent) return;
+  const human = loginNeedsHuman(error);
+  const errorClass = error instanceof Error && /^JD_LOGISTICS_[A-Z_]+$/.test(error.message) ? error.message : "AUTOIMPORT_RUNNER_FAILED";
+  try {
+    await options.report({
+      kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId,
+      outcome: human ? "needs_human" : "failed", errorClass,
+    });
+  } catch { /* best-effort: the backend's own heartbeat-stale reclaim covers a lost report. */ }
+}
+
 /** Runs one claimed task end to end: export→validate→import per source (reporting each
  * immediately), then an independent verify pass over the sources that imported, then the
  * caller-supplied notify step, then a single final report. Never throws for ordinary
  * per-source failures — those are reported and recorded, not raised — but programming/
  * contract errors (invalid task shape, settings unreachable before any source starts) do
- * throw, since no source has made observable progress yet. */
-export async function runJdLogisticsAutoimportTask(task: AutoimportJdLogisticsTask, options: RunnerDependencies & {
-  notify?: (plan: JdLogisticsManifest) => Promise<unknown>;
-}) {
+ * throw after reportRunnerFailure has attempted a best-effort final report (阻断3). */
+export async function runJdLogisticsAutoimportTask(task: AutoimportJdLogisticsTask, options: RunnerDependencies) {
+  try {
+    return await runJdLogisticsAutoimportTaskUnguarded(task, options);
+  } catch (error) {
+    await reportRunnerFailure(options, task, error);
+    throw error;
+  }
+}
+
+async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogisticsTask, options: RunnerDependencies) {
   const baseUrl = normalizeJdLogisticsBaseUrl(options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000");
   const directory = taskDirectory(options.root, task);
   const manifestPath = path.join(directory, "manifest.json");
@@ -170,6 +203,20 @@ export async function runJdLogisticsAutoimportTask(task: AutoimportJdLogisticsTa
       verified.push(operation);
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
+      // 建议修4 (任务指令): the shared global Chromium lock was busy (another
+      // workflow — still on n8n today — owns it right now). If nothing has
+      // exported yet this attempt (verified.length === 0, this is the first
+      // source tried), nothing is lost by giving up this attempt entirely and
+      // letting the next tick retry: report `abandon`, not a per-source
+      // failure, so this does not consume the ordinary retry budget. Once at
+      // least one source has already exported, the same lock contention is
+      // treated as this source's ordinary failure instead -- the attempt has
+      // already made real progress, so abandoning it now would discard that
+      // progress's already-sent reports for nothing.
+      if (isJdChromiumRunLockBusyError(error) && verified.length === 0) {
+        await options.report({ kind: "abandon", logicalRunId: task.logicalRunId, attemptId: task.attemptId, reason: "lock_busy" });
+        return { outcome: "abandoned" as const, reason: "lock_busy" as const };
+      }
       const code = errorCode(error);
       await options.report({ kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: operation.sourceKind,
         status: "failed", stage: operation.stage, errorClass: code, ...(operation.export?.rawFileHash ? { rawFileSha256: operation.export.rawFileHash } : {}) });
@@ -189,9 +236,23 @@ export async function runJdLogisticsAutoimportTask(task: AutoimportJdLogisticsTa
     }
   }
   const verifyResult = { attempted: verified.length, verifiedCount: plan.operations.filter(op => op.stage === "verified").length, failure: verifyFailure };
+  // 建议修2 (任务指令): same condition the legacy n8n path used ("承运链" --
+  // notifyJdLogisticsN8nPlan only ever calls Django's notify once verify has
+  // succeeded with at least one source), reusing `computeJdLogisticsNotification`
+  // (the pure step `notifyJdLogisticsN8nPlan` itself was refactored to share --
+  // see tools/jd-logistics-n8n-pipeline.ts) so the two paths cannot drift on
+  // policy/body construction or receipt validation. This runner has no
+  // persisted manifest state machine of its own to resume from (per 方案.md
+  // §5.4, it never touches outputs/jd-logistics-pipeline/), so it passes no
+  // `onAttempt` callback -- a crash mid-call here is simply retried by the next
+  // attempt, and Django's own idempotency_key (a content hash of scope/source/
+  // risk/target, not of this attempt's runId) is what prevents that retry from
+  // ever sending the same notification twice, exactly as the docstring on
+  // `computeJdLogisticsNotification` explains.
   let notifyResult: unknown;
-  if (!verifyFailure && options.notify && verified.length) {
-    try { notifyResult = await options.notify(plan); } catch (error) { notifyResult = { failure: errorCode(error) }; }
+  if (!verifyFailure && verified.length) {
+    try { notifyResult = (await computeJdLogisticsNotification(pipelineOptions, plan, verified)).result; }
+    catch (error) { notifyResult = { failure: errorCode(error) }; }
   }
   // At least one imported/duplicate source -> finished (the backend derives business_state
   // partial vs complete from the per-source reports already sent); zero attempted sources

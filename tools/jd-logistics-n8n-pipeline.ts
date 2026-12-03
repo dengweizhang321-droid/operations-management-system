@@ -352,7 +352,7 @@ export async function verifyJdLogisticsN8nPlan(reference: Pick<JdLogisticsManife
 }
 const notificationStatuses = ["disabled", "not_configured", "empty", "sent", "duplicate", "unknown"] as const;
 function safeNotificationReason(value: unknown) { return typeof value === "string" && /^[A-Za-z0-9_.:-]{1,120}$/.test(value) ? value : undefined; }
-function notificationResult(payload: Record<string, unknown>, plan: JdLogisticsManifest): JdLogisticsNotificationResult {
+function notificationResult(payload: Record<string, unknown>, plan: Pick<JdLogisticsManifest, "notificationPlan">): JdLogisticsNotificationResult {
   const status = payload.status as JdLogisticsNotificationResult["status"];
   const departmentIds = plan.notificationPlan.departmentIds;
   if (!notificationStatuses.includes(status) || !Number.isSafeInteger(payload.riskCount) || Number(payload.riskCount) < 0 || Number(payload.riskCount) > 50000
@@ -381,7 +381,7 @@ function notificationResult(payload: Record<string, unknown>, plan: JdLogisticsM
     || result.configDigest !== plan.notificationPlan.configDigest || !result.notificationAvailable || !result.riskCount)) throw new Error("JD_LOGISTICS_NOTIFICATION_RECEIPT_INVALID");
   return result;
 }
-async function verifyNotificationLedger(options: Dependencies, plan: JdLogisticsManifest, result: JdLogisticsNotificationResult) {
+async function verifyNotificationLedger(options: Dependencies, plan: Pick<JdLogisticsManifest, "baseUrl" | "notificationPlan">, result: JdLogisticsNotificationResult) {
   if (!result.deliveryId) throw new Error("JD_LOGISTICS_NOTIFICATION_RECEIPT_INVALID");
   const payload = await api(options, plan.baseUrl, new URLSearchParams({ operation: "notifications", deliveryId: result.deliveryId, pageSize: "1" }));
   if (!Array.isArray(payload.items) || payload.items.length !== 1 || payload.total !== 1 || payload.truncated === true) throw new Error("JD_LOGISTICS_NOTIFICATION_LEDGER_MISSING");
@@ -395,6 +395,56 @@ async function verifyNotificationLedger(options: Dependencies, plan: JdLogistics
   }
   for (const key of ["targetDigest", "messageHash"]) if (typeof receipt[key] !== "string" || !/^[a-f0-9]{64}$/.test(receipt[key] as string)) throw new Error("JD_LOGISTICS_NOTIFICATION_LEDGER_MISMATCH");
 }
+/** Pure notify-decision step shared by the legacy n8n `notifyJdLogisticsN8nPlan`
+ * state machine and the autoimport runner (方案.md 建议修2): computes the
+ * notification policy/body exactly as the inline code below always did, calls
+ * the one Django endpoint that can calculate current qualified risks, resolve
+ * the fixed target and claim the durable send ledger, and independently
+ * verifies a sent/duplicate result against that ledger. Never reads or writes
+ * `plan`, `persist` or any lock -- callers own the surrounding state machine
+ * (or, for the autoimport runner, have none at all) and the per-call
+ * `verifiedOperations` filter. Duplicate-send protection does not depend on
+ * this function's caller never repeating the call: Django's own
+ * `idempotency_key` (backend/inventory/jd_logistics_notifications.py `notify()`)
+ * is a content hash of the scope/source/risk/target digests, not of `runId`/
+ * `executionId`, so a second call with the same underlying business data from
+ * a different run (a retried autoimport attempt, for instance) is recognized
+ * server-side as `duplicate` and never sends the message twice. */
+export async function computeJdLogisticsNotification(
+  options: Dependencies, plan: Pick<JdLogisticsManifest, "runId" | "executionId" | "planHash" | "baseUrl" | "notificationPlan">,
+  verifiedOperations: JdLogisticsOperation[],
+  onAttempt?: (requestHash: string) => Promise<void>,
+): Promise<{ result: JdLogisticsNotificationResult; attempted: boolean }> {
+  const policy = plan.notificationPlan;
+  if (!verifiedOperations.length || !policy.enabled || !policy.configured || !policy.departmentIds.length) {
+    const status = !policy.implemented ? "disabled" : !policy.configured ? "not_configured" : !policy.enabled ? "disabled" : "empty";
+    const reason = !verifiedOperations.length ? "no_planned_operations" : !policy.configured ? "notification_target_not_configured"
+      : !policy.enabled ? "global_notification_disabled" : "no_verified_inventory_departments";
+    return { result: { status, reason, riskCount: 0, unknownCount: 0, notificationAvailable: policy.enabled && policy.configured,
+      departments: policy.departmentIds.map(departmentId => ({ departmentId, status, riskCount: 0 })) }, attempted: false };
+  }
+  const operations = verifiedOperations.filter(operation => policy.departmentIds.includes(operation.departmentId));
+  for (const departmentId of policy.departmentIds) {
+    if (!["realtime_inventory", "inventory_snapshot"].every(sourceKind => operations.some(operation => operation.departmentId === departmentId && operation.sourceKind === sourceKind && operation.stage === "verified"))) throw new Error("JD_LOGISTICS_NOTIFICATION_SOURCE_PAIR_MISSING");
+  }
+  const body = { operation: "notify", departmentIds: policy.departmentIds, runId: plan.runId, executionId: plan.executionId,
+    protocol: jdLogisticsProtocol, planHash: plan.planHash, verifiedBatches: operations.map(operation => ({ departmentId: operation.departmentId,
+      sourceKind: operation.sourceKind, batchId: operation.receipt!.batchId, scopeRevision: operation.receipt!.scopeRevision,
+      contentHash: operation.receipt!.contentHash, rawFileHash: operation.receipt!.rawFileHash })) };
+  // onAttempt lets a caller with its own persisted state (the legacy n8n plan)
+  // record "notifying" + this exact request's hash before the network call, so
+  // a crash mid-call is recoverable the same way it always was. The autoimport
+  // runner has no such state and passes no callback.
+  if (onAttempt) await onAttempt(logisticsHash(body));
+  const payload = await api(options, plan.baseUrl, new URLSearchParams(), body);
+  const result = notificationResult(payload, plan);
+  if (result.status === "unknown") throw new Error("JD_LOGISTICS_NOTIFICATION_RESULT_UNKNOWN");
+  if (["disabled", "not_configured"].includes(result.status)) throw new Error("JD_LOGISTICS_NOTIFICATION_NOT_DELIVERED");
+  if (result.status === "empty" && result.unknownCount !== 0) throw new Error("JD_LOGISTICS_NOTIFICATION_COVERAGE_UNCONFIRMED");
+  if (["sent", "duplicate"].includes(result.status)) await verifyNotificationLedger(options, plan, result);
+  return { result, attempted: true };
+}
+
 /** D never derives a message or recipient. Only Django can calculate current
  * qualified risks, resolve the fixed target and claim the durable send ledger. */
 export async function notifyJdLogisticsN8nPlan(reference: Pick<JdLogisticsManifest, "runId" | "planHash">, options: Dependencies) {
@@ -409,33 +459,12 @@ export async function notifyJdLogisticsN8nPlan(reference: Pick<JdLogisticsManife
     let attempted = false;
     try {
       await lock.assertOwned(); await assertPolicy(options, plan, true);
-      const policy = plan.notificationPlan;
-      let result: JdLogisticsNotificationResult;
-      if (!plan.operations.length || !policy.enabled || !policy.configured || !policy.departmentIds.length) {
-        const status = !policy.implemented ? "disabled" : !policy.configured ? "not_configured" : !policy.enabled ? "disabled" : "empty";
-        const reason = !plan.operations.length ? "no_planned_operations" : !policy.configured ? "notification_target_not_configured"
-          : !policy.enabled ? "global_notification_disabled" : "no_verified_inventory_departments";
-        result = { status, reason, riskCount: 0, unknownCount: 0, notificationAvailable: policy.enabled && policy.configured,
-          departments: policy.departmentIds.map(departmentId => ({ departmentId, status, riskCount: 0 })) };
-      } else {
-        const operations = plan.operations.filter(operation => policy.departmentIds.includes(operation.departmentId));
-        for (const departmentId of policy.departmentIds) {
-          if (!["realtime_inventory", "inventory_snapshot"].every(sourceKind => operations.some(operation => operation.departmentId === departmentId && operation.sourceKind === sourceKind && operation.stage === "verified"))) throw new Error("JD_LOGISTICS_NOTIFICATION_SOURCE_PAIR_MISSING");
-        }
-        const body = { operation: "notify", departmentIds: policy.departmentIds, runId: plan.runId, executionId: plan.executionId,
-          protocol: jdLogisticsProtocol, planHash: plan.planHash, verifiedBatches: operations.map(operation => ({ departmentId: operation.departmentId,
-            sourceKind: operation.sourceKind, batchId: operation.receipt!.batchId, scopeRevision: operation.receipt!.scopeRevision,
-            contentHash: operation.receipt!.contentHash, rawFileHash: operation.receipt!.rawFileHash })) };
-        plan.notification.stage = "notifying"; plan.notification.requestHash = logisticsHash(body); await persist(options.root, plan);
+      const { result } = await computeJdLogisticsNotification(options, plan, plan.operations, async requestHash => {
+        plan.notification.stage = "notifying"; plan.notification.requestHash = requestHash; await persist(options.root, plan);
         await lock.assertOwned(); await loadOwned(options, plan); await assertPolicy(options, plan, true);
         attempted = true;
-        const payload = await api(options, plan.baseUrl, new URLSearchParams(), body);
-        result = notificationResult(payload, plan); plan.notification.response = result; await persist(options.root, plan);
-        if (result.status === "unknown") throw new Error("JD_LOGISTICS_NOTIFICATION_RESULT_UNKNOWN");
-        if (["disabled", "not_configured"].includes(result.status)) throw new Error("JD_LOGISTICS_NOTIFICATION_NOT_DELIVERED");
-        if (result.status === "empty" && result.unknownCount !== 0) throw new Error("JD_LOGISTICS_NOTIFICATION_COVERAGE_UNCONFIRMED");
-        if (["sent", "duplicate"].includes(result.status)) await verifyNotificationLedger(options, plan, result);
-      }
+      });
+      if (attempted) { plan.notification.response = result; await persist(options.root, plan); }
       await lock.assertOwned(); await loadOwned(options, plan);
       plan.notification.result = result; plan.notification.stage = "notified"; plan.stage = "completed";
       await persist(options.root, plan); return publicJdLogisticsPlan(plan);
