@@ -1,0 +1,4409 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 助理 · 排版与字样重设方案（交互预览）</title>
+<style>
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+  /* 复用系统森林绿设计体系 (app/styles/tokens.css) */
+  --brand: #396149;
+  --brand-hover: #293f32;
+  --brand-dark: #24382c;
+  --brand-soft: #f0f6f2;
+  --brand-softer: #f6faf7;
+  --brand-tint: #cce8d9;
+  --brand-border: #adc7b7;
+
+  --bg-app: #f5f7f6;
+  --bg-surface: #ffffff;
+  --bg-sidebar: #f6f7f5;
+  --bg-hover: #ecefed;
+  --bg-subtle: #f2f5f3;
+
+  --ink: #1e2d24;
+  --ink-2: #4b5e52;
+  --muted: #76877c;
+  --line: #e5ebe7;
+  --line-strong: #cedad2;
+
+  --ok: #167956;
+  --ok-soft: #eaf7f1;
+  --warn: #a45f12;
+  --warn-soft: #fff6ea;
+  --warn-border: #efd3ad;
+  --danger: #c43a49;
+  --danger-soft: #fff1f2;
+  --info: #2d627d;
+  --info-soft: #eef6fa;
+
+  --shadow-xs: 0 1px 2px rgba(20, 36, 26, 0.04);
+  --shadow-sm: 0 2px 10px rgba(20, 36, 26, 0.06);
+  --shadow-md: 0 10px 30px rgba(20, 36, 26, 0.10);
+  --shadow-lg: 0 18px 48px rgba(16, 30, 22, 0.18);
+  --focus-ring: 0 0 0 3px rgba(57, 97, 73, 0.16);
+
+  --sidebar-w: 248px;
+  --reading-w: 840px;
+  --composer-radius: 18px;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+  background: var(--bg-app);
+  display: flex;
+  flex-direction: column;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+:where(button, input, textarea, select, summary, a):focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+svg { flex-shrink: 0; display: block; }
+
+/* ===================== 顶部方案预览控制条 ===================== */
+.preview-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 16px;
+  background: #fdf8ee;
+  border-bottom: 1px solid #eedcb9;
+  font-size: 12px;
+  color: #6b4714;
+  flex-shrink: 0;
+  z-index: 90;
+}
+.preview-bar.is-collapsed {
+  display: none;
+}
+.preview-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: #824d0b;
+  white-space: nowrap;
+}
+.preview-badge i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #d98a2b;
+}
+.preview-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(130, 77, 11, 0.08);
+}
+.preview-group button {
+  border: 0;
+  background: transparent;
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #6b4714;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.preview-group button:hover {
+  background: rgba(255, 255, 255, 0.55);
+}
+.preview-group button.is-active {
+  background: #ffffff;
+  color: var(--brand-dark);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(24, 41, 31, 0.12);
+}
+.preview-bar-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.preview-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid #e3cb9d;
+  background: #ffffff;
+  color: #6b4714;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.preview-pill-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.preview-reopen {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 95;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid #e3cb9d;
+  background: #fdf8ee;
+  color: #6b4714;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+}
+.preview-reopen.is-visible {
+  display: inline-flex;
+}
+
+/* ===================== 真实系统顶栏（复刻 shell-masthead） ===================== */
+.shell-masthead {
+  height: 52px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 20px;
+  background: var(--brand-dark);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  color: #d6e4dc;
+  z-index: 50;
+}
+.masthead-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.masthead-nav::-webkit-scrollbar { display: none; }
+.nav-ai-direct {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(204, 232, 217, 0.25);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.nav-ai-direct small {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--brand-tint);
+  opacity: 0.9;
+}
+.nav-group-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: #c5d6cc;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.nav-group-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+.masthead-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: #b7cbc0;
+}
+.masthead-style-tag {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #e6f2eb;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* ===================== 主体工作区容器 ===================== */
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  position: relative;
+}
+
+/* 二级子页签（用于演示从侧栏点击扩展工具后的真实 subnav 闭环） */
+.ai-subview-wrap {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  background: var(--bg-app);
+  padding: 16px 24px;
+  overflow: auto;
+}
+.ai-subview-wrap.is-open {
+  display: flex;
+}
+.ai-subnav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+.ai-back-chat-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--brand-border);
+  background: #ffffff;
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 600;
+  margin-right: 6px;
+}
+.ai-back-chat-btn:hover {
+  background: var(--brand-soft);
+}
+.ai-subnav-tab {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.ai-subnav-tab:hover { background: #e9efeb; }
+.ai-subnav-tab.is-active {
+  background: #ffffff;
+  border-color: var(--line-strong);
+  color: var(--brand);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+.ai-subview-card {
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 24px;
+  max-width: 960px;
+}
+.ai-subview-card h3 { margin: 0 0 8px; font-size: 17px; }
+.ai-subview-card p { margin: 0 0 14px; color: var(--ink-2); }
+
+/* ===================== 统一 AI 对话外壳 ===================== */
+.ai-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.ai-shell[hidden] { display: none; }
+.ai-backdrop {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  border: 0;
+  background: rgba(18, 30, 23, 0.30);
+}
+
+/* ===================== 左侧边栏 ===================== */
+.ai-sidebar {
+  width: var(--sidebar-w);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--line);
+  padding: 12px 10px 10px;
+  gap: 8px;
+  transition: width 0.18s ease;
+  z-index: 40;
+}
+.ai-shell.is-side-collapsed .ai-sidebar {
+  display: none;
+}
+.ai-sidebar-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+}
+.ai-new-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.ai-new-btn:hover {
+  border-color: var(--brand-border);
+  background: #fbfdfb;
+  color: var(--brand);
+}
+.ai-new-btn kbd {
+  margin-left: auto;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--bg-subtle);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.ai-icon-btn {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-2);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ai-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--brand);
+}
+.ai-icon-btn.is-active {
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+
+.ai-search-box {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--muted);
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.ai-search-box:hover {
+  background: #ffffff;
+  border-color: var(--line);
+}
+.ai-search-box:focus-within {
+  background: #ffffff;
+  border-color: var(--brand-border);
+  box-shadow: var(--focus-ring);
+}
+.ai-search-box input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.ai-search-box input::placeholder { color: var(--muted); }
+.ai-search-kbd {
+  font-size: 10.5px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-sidebar);
+}
+
+/* 方案 C 独有：侧栏模式筛选胶囊 */
+.ai-side-filter {
+  display: none;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #ebefec;
+}
+.ai-side-filter button {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.ai-side-filter button.is-active {
+  background: #ffffff;
+  color: var(--brand);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.ai-sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: #d4ddd7 transparent;
+}
+.ai-side-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 8px 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+.ai-side-text-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+.ai-side-text-btn:hover {
+  background: var(--bg-hover);
+  color: var(--brand);
+}
+.ai-feature-list {
+  display: grid;
+  gap: 1px;
+}
+.ai-feature-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 5px 8px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ai-feature-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.ai-feature-btn .old-admin-tag {
+  margin-left: auto;
+  font-style: normal;
+  font-size: 10px;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  color: var(--muted);
+  background: #ffffff;
+}
+.ai-feature-divider {
+  margin: 4px 8px 2px;
+  font-size: 10.5px;
+  color: #8f9e94;
+}
+
+.ai-history-group-title {
+  margin: 10px 8px 3px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.ai-history-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+  margin: 1px 0;
+  transition: background 0.12s ease;
+}
+.ai-history-row:hover {
+  background: var(--bg-hover);
+}
+.ai-history-row.is-selected {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(24, 41, 31, 0.06);
+}
+.ai-history-row-btn {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ai-history-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ai-history-title-line strong {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-history-row.is-selected .ai-history-title-line strong {
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+.ai-history-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.ai-status-dot.is-running {
+  background: #d98a2b;
+  box-shadow: 0 0 0 3px rgba(217, 138, 43, 0.2);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+.ai-status-dot.is-agent {
+  background: #4e7d63;
+}
+@keyframes pulse-dot {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+.ai-history-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px 2px 2px 14px;
+  border-radius: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+  background: linear-gradient(90deg, transparent, var(--bg-hover) 24%);
+}
+.ai-history-row.is-selected .ai-history-actions {
+  background: linear-gradient(90deg, transparent, #ffffff 24%);
+}
+.ai-history-row:hover .ai-history-actions,
+.ai-history-row:focus-within .ai-history-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.ai-history-act-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.ai-history-act-btn:hover {
+  background: rgba(57, 97, 73, 0.1);
+  color: var(--brand);
+}
+.ai-history-act-btn.is-pinned { color: var(--brand); }
+.ai-history-act-btn.is-danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.ai-rename-form {
+  flex: 1;
+  padding: 4px 6px;
+}
+.ai-rename-form input {
+  width: 100%;
+  padding: 4px 8px;
+  border: 1.5px solid var(--brand);
+  border-radius: 7px;
+  font-size: 13px;
+  background: #ffffff;
+  outline: none;
+}
+.ai-history-empty {
+  padding: 10px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+
+.ai-sidebar-account {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 6px 2px;
+  border-top: 1px solid var(--line);
+}
+.ai-avatar-circle {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #e3eee7;
+  color: var(--brand-dark);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.ai-account-meta {
+  flex: 1;
+  min-width: 0;
+}
+.ai-account-meta strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-account-meta small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* ===================== 主对话区 ===================== */
+.ai-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  position: relative;
+}
+
+/* 极简顶栏 */
+.ai-header {
+  height: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 16px;
+  background: rgba(255, 255, 255, 0.92);
+  border-bottom: 1px solid transparent;
+  z-index: 20;
+}
+.ai-main.has-messages .ai-header {
+  border-bottom-color: #eef2ef;
+}
+.ai-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ai-title-menu-wrap {
+  position: relative;
+  min-width: 0;
+}
+.ai-title-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 340px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background 0.12s ease;
+}
+.ai-title-trigger:hover {
+  background: var(--bg-subtle);
+}
+.ai-title-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-mode-pill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  border: 1px solid #d7e6dc;
+  white-space: nowrap;
+}
+.ai-mode-pill.is-agent {
+  background: #eef4f7;
+  color: var(--info);
+  border-color: #cce0ec;
+}
+
+/* 方案 B 顶置模型与模式选择器（ChatGPT 风格） */
+.ai-top-model-wrap {
+  display: none;
+  position: relative;
+}
+.ai-top-model-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ai-top-model-btn:hover {
+  background: var(--bg-subtle);
+}
+.ai-top-model-btn small {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.ai-header-center {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-seg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+}
+.ai-seg-tabs button {
+  border: 0;
+  background: transparent;
+  padding: 4px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.ai-seg-tabs button.is-active {
+  background: #ffffff;
+  color: var(--brand);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+.ai-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ai-conn-pill:hover {
+  background: var(--bg-subtle);
+  color: var(--brand);
+}
+.ai-conn-pill i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.ai-header-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ai-scope-chip {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-softer);
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ai-canvas-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.ai-canvas-toggle-btn:hover,
+.ai-canvas-toggle-btn.is-active {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+
+/* 工作区主体（左侧消息流 + 右侧画布/详情抽屉） */
+.ai-workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+  overflow: hidden;
+}
+.ai-conversation-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+/* 空态垂直居中（Claude / ChatGPT 招牌呼吸感） */
+.ai-conversation-col.is-empty-centered {
+  justify-content: center;
+}
+.ai-conversation-col.is-empty-centered .ai-scroll {
+  flex: 0 1 auto;
+  overflow: visible;
+}
+.ai-conversation-col.is-empty-centered .ai-empty-hero {
+  padding: 12px 24px 20px;
+}
+
+/* Agent 非对话面板（文件 / 终端） */
+.ai-alt-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 28px;
+  display: none;
+}
+.ai-alt-panel.is-open { display: block; }
+.ai-alt-card {
+  width: min(100%, 820px);
+  margin: 0 auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #ffffff;
+  overflow: hidden;
+}
+.ai-alt-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #f8fbf9;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+}
+.ai-file-list {
+  display: grid;
+}
+.ai-file-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #eef2ef;
+  font-size: 13px;
+}
+.ai-file-row:last-child { border-bottom: 0; }
+.ai-file-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+.ai-file-icon.is-xlsx { background: #2d7a4f; }
+.ai-file-icon.is-md { background: #4a6b82; }
+.ai-file-icon.is-csv { background: #b56c24; }
+.ai-file-meta { flex: 1; min-width: 0; }
+.ai-file-meta strong { display: block; font-size: 13px; color: var(--ink); }
+.ai-file-meta small { font-size: 11.5px; color: var(--muted); }
+.ai-terminal-box {
+  background: #131c17;
+  color: #d6e8dc;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  padding: 16px 18px;
+  min-height: 320px;
+  white-space: pre-wrap;
+}
+.ai-terminal-box .t-dim { color: #759482; }
+.ai-terminal-box .t-ok { color: #6ee7b7; }
+.ai-terminal-box .t-cmd { color: #fef08a; }
+
+/* ===================== 消息滚动流 ===================== */
+.ai-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #d8e1db transparent;
+  overscroll-behavior: contain;
+}
+.ai-messages-inner {
+  width: min(100%, var(--reading-w));
+  margin: 0 auto;
+  padding: 12px 20px 18px;
+}
+
+/* 空态欢迎屏 */
+.ai-empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 28px 16px 16px;
+}
+.ai-hero-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #2d4c3a, #3e6c51);
+  color: #d6f2e2;
+  display: grid;
+  place-items: center;
+  margin-bottom: 12px;
+  box-shadow: 0 8px 20px rgba(41, 63, 50, 0.16);
+}
+.ai-empty-hero h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 23px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+.ai-empty-hero p {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 520px;
+}
+
+/* 快捷意图芯片（仅新建空白对话时显示，进入聊天或智能体工作后隐藏） */
+[hidden] { display: none !important; }
+.ai-starter-chips {
+  width: min(100%, var(--reading-w));
+  margin: 10px auto 0;
+  padding: 0 20px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+}
+.ai-starter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease, color 0.14s ease;
+}
+.ai-starter-chip:hover {
+  border-color: var(--brand-border);
+  background: var(--brand-softer);
+  color: var(--brand);
+  transform: translateY(-1px);
+}
+.ai-starter-chip svg { color: var(--brand); opacity: 0.85; }
+.ai-secondary-link {
+  margin-top: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ai-secondary-link:hover { color: var(--brand); }
+
+/* 单条消息排版（紧凑高密度，一屏呈现更多沟通内容） */
+.ai-msg {
+  margin-bottom: 16px;
+}
+.ai-msg-user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+.ai-msg-user-bubble {
+  max-width: 82%;
+  padding: 8px 13px;
+  border-radius: 16px 16px 5px 16px;
+  background: #eff4f1;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ai-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.ai-msg-img-thumb {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #ffffff;
+  padding: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 220px;
+}
+.ai-msg-img-thumb:hover { border-color: var(--brand-border); }
+.ai-msg-img-swatch {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #d7eadf, #9ec4ae);
+  display: grid;
+  place-items: center;
+  color: var(--brand-dark);
+  flex-shrink: 0;
+}
+.ai-msg-img-thumb span {
+  font-size: 12px;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-msg-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ai-assistant-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ai-mini-mark {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--brand-dark);
+  color: var(--brand-tint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ai-assistant-head strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ai-live-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--brand);
+  font-weight: 500;
+}
+.ai-spinner {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid #cde0d4;
+  border-top-color: var(--brand);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* 检索/思考步骤折叠条（Claude / Perplexity 风格） */
+.ai-steps-card {
+  border: 1px solid #e3ece6;
+  border-radius: 12px;
+  background: #f9fbfa;
+  overflow: hidden;
+  margin-bottom: 4px;
+}
+.ai-steps-card summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  user-select: none;
+}
+.ai-steps-card summary::-webkit-details-marker { display: none; }
+.ai-steps-card summary:hover { color: var(--brand); background: #f2f7f4; }
+.ai-steps-card summary .step-chevron {
+  margin-left: auto;
+  transition: transform 0.16s ease;
+  color: var(--muted);
+}
+.ai-steps-card[open] summary .step-chevron {
+  transform: rotate(180deg);
+}
+.ai-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 12px 10px;
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid #ebf1ed;
+}
+.ai-step-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #ebf1ed;
+  font-size: 12.5px;
+}
+.ai-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  margin-top: 6px;
+  flex-shrink: 0;
+}
+.ai-step-dot.is-running {
+  background: #d98a2b;
+  animation: pulse-dot 1.1s infinite;
+}
+.ai-step-main { flex: 1; min-width: 0; }
+.ai-step-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ai-step-head strong { font-weight: 600; color: var(--ink); }
+.ai-step-meta { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ai-step-args { display: block; font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
+
+/* 紧凑高密度 Markdown 正文（一屏展示更多沟通与数据内容） */
+.ai-prose {
+  font-size: 13px;
+  line-height: 1.62;
+  color: var(--ink);
+}
+.ai-prose p { margin: 0 0 8px; }
+.ai-prose p:last-child { margin-bottom: 0; }
+.ai-prose h3 {
+  margin: 12px 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ai-prose ul, .ai-prose ol {
+  margin: 4px 0 9px;
+  padding-left: 19px;
+}
+.ai-prose li { margin: 3px 0; }
+.ai-prose li::marker { color: var(--brand); }
+.ai-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  background: #eef4f0;
+  color: var(--brand-hover);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.ai-prose blockquote {
+  margin: 8px 0;
+  padding: 6px 11px;
+  border-left: 3px solid var(--brand-border);
+  background: #f8fbf9;
+  border-radius: 0 7px 7px 0;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+/* 表格与代码块 */
+.ai-md-table-wrap {
+  margin: 9px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #ffffff;
+}
+.ai-md-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  background: #f8faf9;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ai-mini-copy-btn {
+  border: 1px solid var(--line-strong);
+  background: #ffffff;
+  color: var(--ink-2);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.ai-mini-copy-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+.ai-md-table-scroll { overflow-x: auto; }
+.ai-md-table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.ai-md-table-wrap th,
+.ai-md-table-wrap td {
+  padding: 6px 10px;
+  border-bottom: 1px solid #eef2ef;
+  text-align: left;
+  white-space: nowrap;
+}
+.ai-md-table-wrap th {
+  font-weight: 600;
+  color: var(--ink-2);
+  background: #fbfdfb;
+}
+.ai-md-table-wrap tr:last-child td { border-bottom: 0; }
+.ai-md-table-wrap td.num,
+.ai-md-table-wrap th.num { text-align: right; }
+
+.ai-code-card {
+  margin: 9px 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #f7faf8;
+}
+.ai-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  background: #edf3ef;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+.ai-code-card pre {
+  margin: 0;
+  padding: 9px 12px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #20372a;
+}
+
+/* 产物直达卡（Claude Artifacts 卡片质感） */
+.ai-artifact-entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  margin-top: 6px;
+  border: 1px solid #d9e5dd;
+  border-radius: 11px;
+  background: linear-gradient(180deg, #ffffff 0%, #f8fbf9 100%);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.ai-artifact-entry:hover {
+  border-color: var(--brand-border);
+  box-shadow: var(--shadow-sm);
+}
+.ai-artifact-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.ai-artifact-info { flex: 1; min-width: 0; }
+.ai-artifact-info strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-artifact-info small {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ai-artifact-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--brand);
+  background: var(--brand);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.ai-artifact-open-btn:hover { background: var(--brand-hover); }
+
+/* 智能体完成提示条 */
+.ai-agent-done-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  margin-top: 6px;
+  border-radius: 11px;
+  border: 1px solid #d5e6dc;
+  background: var(--ok-soft);
+  font-size: 12.5px;
+  color: #165e43;
+}
+.ai-agent-done-bar button,
+.ai-agent-done-bar a {
+  border: 1px solid #b8d8c8;
+  background: #ffffff;
+  color: var(--brand-dark);
+  padding: 3px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  text-decoration: none;
+}
+
+/* 消息底部轻盈操作栏（悬停显现 + 轻量执行指标浮层） */
+.ai-msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+  position: relative;
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+.ai-msg:hover .ai-msg-actions,
+.ai-msg:focus-within .ai-msg-actions,
+.ai-msg.is-latest .ai-msg-actions {
+  opacity: 1;
+}
+.ai-act-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.ai-act-chip:hover {
+  background: var(--bg-subtle);
+  color: var(--brand);
+}
+.ai-msg-time {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: #93a399;
+}
+
+/* 轻量执行指标弹层（取代旧版长条技术说明） */
+.ai-exec-pop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: min(320px, calc(100vw - 48px));
+  background: #ffffff;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 12px 14px;
+  box-shadow: var(--shadow-md);
+  z-index: 45;
+  font-size: 12px;
+  display: none;
+}
+.ai-exec-pop.is-open { display: block; }
+.ai-exec-pop h5 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ai-exec-pop dl {
+  margin: 0;
+  display: grid;
+  gap: 5px;
+}
+.ai-exec-pop dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ai-exec-pop dt { color: var(--muted); }
+.ai-exec-pop dd { margin: 0; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; }
+.ai-exec-pop small {
+  display: block;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* ===================== 一体化输入区（Unified Composer） ===================== */
+.ai-composer-shell {
+  width: min(100%, var(--reading-w));
+  margin: 0 auto;
+  padding: 4px 20px 10px;
+  flex-shrink: 0;
+  position: relative;
+}
+.ai-composer-card {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--composer-radius);
+  background: #ffffff;
+  box-shadow: 0 4px 20px rgba(24, 41, 31, 0.06);
+  padding: 9px 12px 8px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.ai-composer-card:focus-within {
+  border-color: #6b967c;
+  box-shadow: 0 6px 26px rgba(57, 97, 73, 0.11), var(--focus-ring);
+}
+
+/* 附件与上下文托盘 */
+.ai-composer-tray {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid #eef2ef;
+}
+.ai-composer-tray.has-items { display: flex; }
+.ai-tray-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ai-tray-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #d6e4db;
+  background: var(--brand-softer);
+  color: var(--brand-dark);
+  font-size: 12px;
+}
+.ai-tray-chip button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--muted);
+  display: inline-flex;
+}
+.ai-tray-chip button:hover { color: var(--danger); }
+
+.ai-vision-guard {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  font-size: 12px;
+  color: var(--warn);
+}
+.ai-vision-guard.is-visible { display: flex; }
+.ai-vision-guard button {
+  border: 0;
+  background: var(--brand);
+  color: #ffffff;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ai-composer-textarea {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  max-height: 160px;
+  border: 0;
+  background: transparent;
+  resize: none;
+  outline: none;
+  padding: 1px 2px 4px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.ai-composer-textarea::placeholder { color: #8c9c92; }
+
+/* 卡片内部底部工具栏 */
+.ai-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  flex-wrap: wrap;
+}
+.ai-composer-left,
+.ai-composer-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ai-ctl-wrap { position: relative; display: inline-flex; }
+.ai-ctl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.ai-ctl-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--ink);
+}
+.ai-ctl-btn.is-on {
+  background: var(--brand-soft);
+  border-color: #cfe0d5;
+  color: var(--brand);
+}
+.ai-ctl-btn.is-icon-only {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 8px;
+  border-color: var(--line);
+}
+.ai-ctl-btn.is-icon-only:hover {
+  border-color: var(--brand-border);
+  background: var(--brand-softer);
+  color: var(--brand);
+}
+.ai-ctl-val {
+  color: var(--brand);
+  font-weight: 600;
+}
+
+/* 内嵌紧凑模式切换胶囊 */
+.ai-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+}
+.ai-mode-switch button {
+  border: 0;
+  background: transparent;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+.ai-mode-switch button.is-active {
+  background: #ffffff;
+  color: var(--brand);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.ai-ctx-ring {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ai-ctx-ring.is-high {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.ai-send-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--brand);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+.ai-send-btn:hover:not(:disabled) {
+  background: var(--brand-hover);
+  transform: scale(1.03);
+}
+.ai-send-btn:disabled {
+  background: #e4ebe7;
+  color: #9baaa0;
+  opacity: 1;
+}
+.ai-send-btn.is-stop {
+  background: #233329;
+}
+
+/* 左侧添加图片 / 添加文件：宽屏双图标，窄屏合并为单个 + 符号 */
+.ai-attach-split {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.ai-attach-merged {
+  display: none;
+}
+
+/* ===================== 通用 Popover 浮层 ===================== */
+.ai-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(316px, calc(100vw - 32px));
+  max-height: 380px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  padding: 12px;
+  box-shadow: var(--shadow-md);
+  z-index: 65;
+  display: none;
+  text-align: left;
+}
+.ai-popover.is-open { display: block; }
+.ai-popover.is-right { left: auto; right: 0; }
+.ai-popover.is-top { bottom: auto; top: calc(100% + 6px); }
+.ai-popover h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ai-pop-option {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  border: 0;
+  background: transparent;
+  padding: 8px 9px;
+  border-radius: 9px;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.ai-pop-option:hover,
+.ai-pop-option.is-selected {
+  background: var(--brand-softer);
+}
+.ai-pop-radio {
+  width: 14px;
+  height: 14px;
+  margin-top: 3px;
+  border-radius: 50%;
+  border: 1.5px solid #b5c4ba;
+  flex-shrink: 0;
+}
+.ai-pop-option.is-selected .ai-pop-radio {
+  border-color: var(--brand);
+  background: var(--brand);
+  box-shadow: inset 0 0 0 2.5px #ffffff;
+}
+.ai-pop-option strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ai-pop-option small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.ai-pop-sep {
+  height: 1px;
+  background: var(--line);
+  margin: 8px 0;
+}
+.ai-pop-field {
+  display: grid;
+  gap: 5px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.ai-pop-field textarea,
+.ai-pop-field input,
+.ai-pop-field select {
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  font-size: 12.5px;
+  background: #ffffff;
+}
+.ai-pop-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+  margin-top: 10px;
+}
+.ai-pop-actions button {
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: #ffffff;
+  font-size: 12px;
+}
+.ai-pop-actions button.is-primary {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #ffffff;
+  font-weight: 500;
+}
+.ai-pop-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.ai-pop-check:hover { background: var(--bg-subtle); }
+.ai-pop-check input { margin-top: 3px; accent-color: var(--brand); }
+.ai-pop-check small { display: block; color: var(--muted); font-size: 11px; }
+
+/* 斜杠命令 / @提及浮层 */
+.ai-mentions {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: calc(100% - 2px);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+  z-index: 70;
+  display: none;
+}
+.ai-mentions.is-open { display: block; }
+.ai-mentions-head {
+  display: flex;
+  justify-content: space-between;
+  padding: 7px 12px;
+  background: #f6faf7;
+  border-bottom: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ai-mention-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.ai-mention-item:hover,
+.ai-mention-item.is-active {
+  background: var(--brand-soft);
+}
+.ai-mention-item strong { display: block; font-size: 13px; color: var(--ink); }
+.ai-mention-item small { display: block; font-size: 11.5px; color: var(--muted); }
+.ai-mention-tag {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #e3efe8;
+  color: var(--brand-dark);
+  flex-shrink: 0;
+}
+
+/* ===================== 右侧 Artifacts 画布 ===================== */
+.ai-canvas {
+  width: min(44%, 520px);
+  min-width: 340px;
+  border-left: 1px solid var(--line);
+  background: #ffffff;
+  display: none;
+  flex-direction: column;
+  height: 100%;
+  flex-shrink: 0;
+}
+.ai-canvas.is-open { display: flex; }
+.ai-canvas-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #fafcfb;
+}
+.ai-canvas-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ai-canvas-head-title strong {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-canvas-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.ai-canvas-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #edf2ee;
+  background: #ffffff;
+  flex-wrap: wrap;
+}
+.ai-canvas-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.ai-canvas-metric select {
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  font-size: 12px;
+  background: #ffffff;
+}
+.ai-canvas-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+.ai-chart-box {
+  border: 1px solid #e7efe9;
+  border-radius: 12px;
+  padding: 14px;
+  background: #fbfdfb;
+}
+.ai-chart-caption {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ai-donut-layout {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+.ai-donut-legend {
+  width: 100%;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 12px;
+  font-size: 12px;
+}
+.ai-donut-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-donut-legend i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.ai-donut-legend span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-donut-legend strong { font-variant-numeric: tabular-nums; }
+
+/* ===================== 右侧对话详情抽屉 ===================== */
+.ai-details {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: min(320px, 100%);
+  background: #ffffff;
+  border-left: 1px solid var(--line);
+  box-shadow: -8px 0 28px rgba(20, 36, 26, 0.08);
+  padding: 16px 18px;
+  overflow-y: auto;
+  z-index: 32;
+  display: none;
+}
+.ai-details.is-open { display: block; }
+.ai-details header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.ai-details h3 { margin: 0; font-size: 14.5px; }
+.ai-details h4 {
+  margin: 18px 0 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ai-details p {
+  margin: 0 0 4px;
+  font-size: 13px;
+  color: var(--ink);
+}
+.ai-details small {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+/* ===================== 弹窗（记忆 / 字样对照表 / 图片灯箱） ===================== */
+.ai-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(16, 28, 21, 0.54);
+  backdrop-filter: blur(2px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.ai-modal-mask.is-open { display: flex; }
+.ai-modal {
+  width: min(480px, 94vw);
+  max-height: 86vh;
+  background: #ffffff;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ai-modal.is-wide { width: min(860px, 95vw); }
+.ai-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+  background: #fafcfb;
+}
+.ai-modal-head strong { font-size: 15px; }
+.ai-modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+}
+.ai-copy-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.ai-copy-table th,
+.ai-copy-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.ai-copy-table th {
+  background: #f6faf7;
+  color: var(--ink-2);
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+}
+.copy-old {
+  color: #8a5648;
+  background: #fdf4f1;
+  padding: 2px 6px;
+  border-radius: 5px;
+  display: inline-block;
+}
+.copy-new {
+  color: var(--brand-dark);
+  background: var(--brand-soft);
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-weight: 600;
+  display: inline-block;
+}
+
+/* Toast 反馈 */
+.ai-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%) translateY(16px);
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: #1f3327;
+  color: #ffffff;
+  font-size: 12.5px;
+  box-shadow: var(--shadow-md);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+  z-index: 140;
+}
+.ai-toast.is-open {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* =====================================================================
+   三套客户端风格差异化覆盖（真结构 + 真质感差异）
+   ===================================================================== */
+
+/* 方案 A（已采用）：Claude 桌面端风格 · 温和沉浸式 + 常驻上下文百分比 */
+body[data-layout="claude"] {
+  --bg-sidebar: #f6f6f3;
+  --bg-hover: #eaeae4;
+  --composer-radius: 18px;
+  --reading-w: 840px;
+}
+body[data-layout="claude"] .ai-msg-user-bubble {
+  background: #f0f3ef;
+}
+body[data-layout="claude"] .ai-ctx-ring {
+  display: inline-flex;
+}
+
+/* 方案 B：ChatGPT / DeepSeek 风格 · 极简纯白顶置选模型 */
+body[data-layout="chatgpt"] {
+  --sidebar-w: 240px;
+  --bg-sidebar: #f9faf9;
+  --bg-hover: #eef2ef;
+  --composer-radius: 22px;
+  --reading-w: 820px;
+}
+body[data-layout="chatgpt"] .ai-title-menu-wrap,
+body[data-layout="chatgpt"] .ai-mode-pill {
+  display: none;
+}
+body[data-layout="chatgpt"] .ai-top-model-wrap {
+  display: block;
+}
+body[data-layout="chatgpt"] .ai-composer-card {
+  box-shadow: 0 4px 22px rgba(18, 32, 23, 0.08);
+  padding: 10px 14px 9px;
+}
+body[data-layout="chatgpt"] #composerModeWrap,
+body[data-layout="chatgpt"] .ai-ctx-ring {
+  display: none; /* 方案 B 顶栏切模式，对话框右侧仍清晰保留模型与思考强度 */
+}
+body[data-layout="chatgpt"] .ai-empty-hero h1 {
+  font-size: 25px;
+}
+body[data-layout="chatgpt"] .ai-msg-user-bubble {
+  background: #f3f5f4;
+  border-radius: 18px;
+}
+
+/* 方案 C：Codex / Cursor 风格 · 高密度效率工作台 */
+body[data-layout="codex"] {
+  --sidebar-w: 256px;
+  --bg-sidebar: #f3f6f4;
+  --composer-radius: 13px;
+  --reading-w: 920px;
+}
+body[data-layout="codex"] .ai-side-filter {
+  display: flex;
+}
+body[data-layout="codex"] .ai-scope-chip {
+  display: inline-flex;
+}
+body[data-layout="codex"] .ai-header {
+  border-bottom-color: var(--line);
+  background: #fafcfb;
+}
+body[data-layout="codex"] .ai-conversation-col.is-empty-centered {
+  justify-content: space-between;
+}
+body[data-layout="codex"] .ai-conversation-col.is-empty-centered .ai-scroll {
+  flex: 1;
+  overflow: auto;
+}
+body[data-layout="codex"] .ai-empty-hero {
+  align-items: flex-start;
+  text-align: left;
+  padding: 28px 0 12px;
+}
+body[data-layout="codex"] .ai-starter-chips {
+  justify-content: flex-start;
+  padding: 0 24px 8px;
+}
+body[data-layout="codex"] .ai-composer-card {
+  background: #fbfdfb;
+  border-color: #c8d6cd;
+  box-shadow: 0 2px 10px rgba(24, 41, 31, 0.05);
+}
+body[data-layout="codex"] .ai-composer-foot {
+  border-top: 1px solid #eaf0ec;
+  margin-top: 6px;
+  padding-top: 8px;
+}
+body[data-layout="codex"] .ai-ctx-ring {
+  display: inline-flex;
+}
+
+/* ===================== 响应式窄屏适配 ===================== */
+@media (max-width: 1024px) {
+  .ai-canvas {
+    position: absolute;
+    inset: 8px;
+    width: auto;
+    min-width: 0;
+    z-index: 48;
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    box-shadow: var(--shadow-lg);
+  }
+}
+@media (max-width: 760px) {
+  .masthead-right { display: none; }
+  .ai-sidebar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    display: none;
+    box-shadow: 10px 0 32px rgba(18, 30, 23, 0.18);
+  }
+  .ai-shell.is-mobile-side-open .ai-sidebar { display: flex; }
+  .ai-shell.is-mobile-side-open .ai-backdrop { display: block; }
+  .ai-messages-inner,
+  .ai-composer-shell { padding-left: 14px; padding-right: 14px; }
+  .ai-empty-hero h1 { font-size: 22px; }
+  .ai-canvas-toggle-btn span { display: none; }
+}
+@media (max-width: 640px) {
+  .ai-attach-split { display: none; }
+  .ai-attach-merged { display: inline-flex; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body data-layout="claude" data-copy="new">
+
+<!-- 顶部方案预览切换条（纯离线合成演示） -->
+<div class="preview-bar" id="previewBar" role="region" aria-label="方案对比控制条">
+  <span class="preview-badge"><i aria-hidden="true"></i>合成演示数据 · 排版与字样方案预览</span>
+
+  <div class="preview-group" role="group" aria-label="客户端排版风格">
+    <button type="button" data-set-layout="claude" class="is-active">方案 A · Claude 沉浸风（推荐）</button>
+    <button type="button" data-set-layout="chatgpt">方案 B · ChatGPT / DeepSeek 极简风</button>
+    <button type="button" data-set-layout="codex">方案 C · Codex / Cursor 效率工作台</button>
+  </div>
+
+  <div class="preview-group" role="group" aria-label="预览场景">
+    <button type="button" data-set-scene="empty">空态欢迎屏</button>
+    <button type="button" data-set-scene="chat" class="is-active">多轮对话 + 画布</button>
+    <button type="button" data-set-scene="agent">智能体任务</button>
+  </div>
+
+  <div class="preview-group" role="group" aria-label="文案字样切换">
+    <button type="button" data-set-copy="new" class="is-active">新字样（产品级中文）</button>
+    <button type="button" data-set-copy="old">对照：旧版字样</button>
+  </div>
+
+  <div class="preview-bar-right">
+    <button type="button" class="preview-pill-btn" id="openCopyTableBtn">字样对照表</button>
+    <button type="button" class="preview-pill-btn" id="hidePreviewBarBtn" title="收起预览条以体验真实全屏">收起预览条</button>
+  </div>
+</div>
+<button type="button" class="preview-reopen" id="reopenPreviewBarBtn">展开方案对比条</button>
+
+<!-- 真实系统顶栏（复刻 app/shell/top-navigation.css 森林绿导航） -->
+<header class="shell-masthead" aria-label="系统主导航（真实外壳示意）">
+  <nav class="masthead-nav">
+    <button type="button" class="nav-ai-direct" id="mastAiBtn">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>
+      <span>AI 对话</span>
+      <small>小特</small>
+    </button>
+    <button type="button" class="nav-group-btn" data-toast="此按钮为系统主导航示意，演示范围聚焦 AI 助理模块">协同执行 ▾</button>
+    <button type="button" class="nav-group-btn" data-toast="此按钮为系统主导航示意，演示范围聚焦 AI 助理模块">经营分析 ▾</button>
+    <button type="button" class="nav-group-btn" data-toast="此按钮为系统主导航示意，演示范围聚焦 AI 助理模块">商品与供应链 ▾</button>
+    <button type="button" class="nav-group-btn" data-toast="此按钮为系统主导航示意，演示范围聚焦 AI 助理模块">系统与智能 ▾</button>
+  </nav>
+  <div class="masthead-right">
+    <span class="masthead-style-tag" id="styleTagLabel">当前预览：方案 A · Claude 沉浸风</span>
+  </div>
+</header>
+
+<!-- 主体区：AI 对话工作台 / 二级功能子页签 -->
+<main class="app-body">
+
+  <!-- 二级功能页签演示（从侧栏点击扩展工具后进入） -->
+  <section class="ai-subview-wrap" id="subviewWrap" aria-label="AI 扩展功能子视图">
+    <div class="ai-subnav" role="tablist" id="subnavBar"></div>
+    <div class="ai-subview-card" id="subviewCard"></div>
+  </section>
+
+  <!-- 核心 AI 对话外壳 -->
+  <section class="ai-shell" id="aiShell" aria-label="AI 对话工作台">
+    <button type="button" class="ai-backdrop" id="mobileBackdrop" aria-label="关闭侧边栏"></button>
+
+    <!-- 左侧边栏 -->
+    <aside class="ai-sidebar" aria-label="历史对话与扩展工具">
+      <div class="ai-sidebar-top">
+        <button type="button" class="ai-new-btn" id="newChatBtn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span data-copy-key="newChat">新建对话</span>
+          <kbd>Alt+N</kbd>
+        </button>
+        <button type="button" class="ai-icon-btn" id="collapseSideBtn" title="收起侧边栏" aria-label="收起侧边栏">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+      </div>
+
+      <label class="ai-search-box">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="historySearch" type="search" placeholder="搜索历史对话" aria-label="搜索历史对话">
+        <span class="ai-search-kbd">⌘K</span>
+      </label>
+
+      <!-- 方案 C 独有过滤条 -->
+      <div class="ai-side-filter" id="sideFilterBar" role="group" aria-label="按类型筛选历史">
+        <button type="button" data-side-filter="all" class="is-active">全部</button>
+        <button type="button" data-side-filter="chat" data-copy-key="modeChat">对话</button>
+        <button type="button" data-side-filter="agent" data-copy-key="modeAgent">智能体</button>
+      </div>
+
+      <div class="ai-sidebar-scroll">
+        <!-- 扩展工具 -->
+        <div>
+          <div class="ai-side-section-head">
+            <span data-copy-key="toolsSection">扩展工具</span>
+            <button type="button" class="ai-side-text-btn" id="toggleToolsBtn">收起</button>
+          </div>
+          <div class="ai-feature-list" id="featureList"></div>
+        </div>
+
+        <!-- 历史对话列表 -->
+        <div>
+          <div class="ai-side-section-head">
+            <span data-copy-key="historySection">历史对话</span>
+            <small id="historyCount">0</small>
+          </div>
+          <div id="historyList"></div>
+        </div>
+      </div>
+
+      <!-- 底部账号卡 -->
+      <div class="ai-sidebar-account">
+        <span class="ai-avatar-circle" aria-hidden="true">管</span>
+        <div class="ai-account-meta">
+          <strong>运营管理员</strong>
+          <small data-copy-key="accountMeta">管理员 · 全店范围</small>
+        </div>
+        <button type="button" class="ai-icon-btn" id="openConfigBtn" title="模型与配置设置" aria-label="配置设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 主对话画布 -->
+    <div class="ai-main has-messages" id="aiMain">
+      <header class="ai-header">
+        <div class="ai-header-left">
+          <button type="button" class="ai-icon-btn" id="expandSideBtn" title="展开侧边栏" aria-label="展开侧边栏" hidden>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
+
+          <!-- 方案 A / C：对话标题下拉 + 模式徽章 -->
+          <div class="ai-title-menu-wrap">
+            <button type="button" class="ai-title-trigger" id="titleMenuTrigger" aria-expanded="false">
+              <span id="activeTitleText">11月品类毛利复盘</span>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="ai-popover is-top" id="titlePopover" role="menu">
+              <h4>当前对话操作</h4>
+              <button type="button" class="ai-pop-option" id="titleActionRename"><span><strong>重命名对话</strong><small>修改左侧历史中的显示标题</small></span></button>
+              <button type="button" class="ai-pop-option" id="titleActionPin"><span><strong id="titlePinLabel">置顶此对话</strong><small>固定到左侧对话列表最上方</small></span></button>
+              <button type="button" class="ai-pop-option" id="titleActionDetails"><span><strong>查看对话详情与口径</strong><small>模型、页面筛选、配置版本与权限</small></span></button>
+            </div>
+          </div>
+          <span class="ai-mode-pill" id="headerModePill">对话</span>
+
+          <!-- 方案 B（ChatGPT / DeepSeek 风格）：顶置模型与模式选择器 -->
+          <div class="ai-top-model-wrap">
+            <button type="button" class="ai-top-model-btn" id="topModelTrigger" aria-expanded="false">
+              <span>小特</span>
+              <small id="topModelSummary">Sonnet 4.5 · 对话</small>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="ai-popover is-top" id="topModelPopover"></div>
+          </div>
+        </div>
+
+        <!-- 中间槽：智能体模式仅显示轻量连接状态（已删除对话/文件/终端切页） -->
+        <div class="ai-header-center" id="agentHeaderSlot" hidden>
+          <button type="button" class="ai-conn-pill" id="reconnectBtn" title="点击重新连接执行环境">
+            <i aria-hidden="true"></i>
+            <span data-copy-key="connStatus">已连接</span>
+          </button>
+        </div>
+
+        <div class="ai-header-right">
+          <span class="ai-scope-chip" id="codexScopeChip">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5Z"/></svg>
+            <span>全店授权</span>
+          </span>
+          <button type="button" class="ai-canvas-toggle-btn" id="headerCanvasBtn" title="展开或收起右侧产物画布">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+            <span data-copy-key="canvasBtn">画布</span>
+          </button>
+          <button type="button" class="ai-icon-btn" id="refreshBtn" title="刷新记录" aria-label="刷新记录">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7A9 9 0 1 0 21 14M20 3v5h-5"/></svg>
+          </button>
+          <button type="button" class="ai-icon-btn" id="detailsBtn" title="对话详情" aria-label="对话详情">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主内容区（消息列 + 右侧画布 + 右侧详情） -->
+      <div class="ai-workspace-body">
+        <div class="ai-conversation-col" id="conversationCol">
+
+          <!-- 消息流滚动区 -->
+          <div class="ai-scroll" id="chatScroll">
+            <div class="ai-messages-inner" id="messagesContainer"></div>
+          </div>
+
+          <!-- 一体化输入卡片 -->
+          <div class="ai-composer-shell" id="composerShell">
+            <!-- / 与 @ 快捷命令弹层 -->
+            <div class="ai-mentions" id="mentionsMenu" role="listbox" aria-label="快捷指令或业务引用"></div>
+
+            <div class="ai-composer-card" id="composerCard">
+              <!-- 附件/上下文/防呆托盘 -->
+              <div class="ai-composer-tray" id="composerTray">
+                <div class="ai-tray-chips" id="trayChips"></div>
+                <div class="ai-vision-guard" id="visionGuardBar" role="status">
+                  <span>当前模型为纯文本配置，发图分析建议切换至视觉模型。</span>
+                  <button type="button" id="switchVisionBtn">一键切换视觉模型</button>
+                </div>
+              </div>
+
+              <textarea
+                id="composerInput"
+                class="ai-composer-textarea"
+                rows="1"
+                placeholder="给小特发消息…  输入 /技能 调用技能，@ 引用数据"
+                aria-label="输入消息"
+              ></textarea>
+
+              <div class="ai-composer-foot">
+                <div class="ai-composer-left">
+                  <!-- 宽屏：添加图片 + 添加文件独立图标按钮 -->
+                  <div class="ai-attach-split">
+                    <button type="button" class="ai-ctl-btn is-icon-only" id="quickAddImageBtn" title="添加图片（演示）" aria-label="添加图片">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5-4 4-2.5-2.5L3 19"/></svg>
+                    </button>
+                    <button type="button" class="ai-ctl-btn is-icon-only" id="quickAddFileBtn" title="添加文件（演示）" aria-label="添加文件">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                  </div>
+
+                  <!-- 窄屏位置不足时：合并为单个 + 符号，同时包含添加图片与添加文件 -->
+                  <div class="ai-ctl-wrap ai-attach-merged">
+                    <button type="button" class="ai-ctl-btn is-icon-only" id="addAttachBtn" title="添加图片或文件" aria-label="添加图片或文件">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    </button>
+                    <div class="ai-popover" id="attachPopover">
+                      <h4>添加图片或文件</h4>
+                      <button type="button" class="ai-pop-option" id="demoAddImageBtn"><span><strong>添加图片（演示）</strong><small>支持商品主图与报表截图，自动触发视觉检测</small></span></button>
+                      <button type="button" class="ai-pop-option" id="demoAddFileBtn"><span><strong>添加文件（演示）</strong><small>支持 Excel、CSV、PDF 或文档附件</small></span></button>
+                      <button type="button" class="ai-pop-option" id="demoAddPageCtxBtn"><span><strong>附加当前页面筛选条件</strong><small>例如：销售分析 · 2026-11-01 至 2026-11-30</small></span></button>
+                      <button type="button" class="ai-pop-option" id="demoInsertAtBtn"><span><strong>引用系统业务模块 (@)</strong><small>精准锁定销售、库存、网店或指定店铺</small></span></button>
+                    </div>
+                  </div>
+
+                  <!-- 对话 / 智能体模式切换 -->
+                  <div class="ai-ctl-wrap" id="composerModeWrap">
+                    <div class="ai-mode-switch" role="group" aria-label="对话模式">
+                      <button type="button" data-switch-mode="chat" class="is-active" data-copy-key="modeChat">对话</button>
+                      <button type="button" data-switch-mode="agent" data-copy-key="modeAgent">智能体</button>
+                    </div>
+                  </div>
+
+                  <!-- /技能 快捷触发（原「技能与范围」已删除） -->
+                  <button type="button" class="ai-ctl-btn" id="slashSkillBtn" title="输入 /技能 快速调用受管技能">
+                    <span>/技能</span>
+                  </button>
+
+                  <!-- 执行权限（智能体增加「完全访问权限」） -->
+                  <div class="ai-ctl-wrap">
+                    <button type="button" class="ai-ctl-btn" id="permTrigger" aria-expanded="false">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5Z"/></svg>
+                      <span id="permBtnText">仅查数</span>
+                    </button>
+                    <div class="ai-popover" id="permPopover"></div>
+                  </div>
+                </div>
+
+                <!-- 对话框右侧：模型种类 + 思考强度 + 发送 -->
+                <div class="ai-composer-right">
+                  <span class="ai-ctx-ring" id="ctxRing" title="本对话估算上下文占用比例">上下文 15%</span>
+
+                  <!-- 模型种类 -->
+                  <div class="ai-ctl-wrap" id="composerModelWrap">
+                    <button type="button" class="ai-ctl-btn" id="modelTrigger" aria-expanded="false" title="切换模型">
+                      <span id="modelBtnText">Sonnet 4.5</span>
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                    </button>
+                    <div class="ai-popover is-right" id="modelPopover"></div>
+                  </div>
+
+                  <!-- 思考强度（放在右侧，已删除 Off） -->
+                  <div class="ai-ctl-wrap" id="composerThinkWrap">
+                    <button type="button" class="ai-ctl-btn is-on" id="thinkTrigger" aria-expanded="false" title="Thinking effort">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z"/></svg>
+                      <span id="thinkBtnText">Medium</span>
+                    </button>
+                    <div class="ai-popover is-right" id="thinkPopover"></div>
+                  </div>
+
+                  <button type="button" class="ai-send-btn" id="sendBtn" aria-label="发送消息" title="发送消息（Enter）">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 空态下方快捷业务芯片（仅空态显示） -->
+            <div class="ai-starter-chips" id="starterChips" hidden></div>
+          </div>
+        </div>
+
+        <!-- 右侧 Artifacts 分栏画布 -->
+        <aside class="ai-canvas" id="artifactCanvas" aria-label="产物分析画布">
+          <header class="ai-canvas-head">
+            <div class="ai-canvas-head-title">
+              <span class="ai-canvas-badge" id="canvasBadge">数据图表</span>
+              <strong id="canvasTitle">11月重点品类净销售额与毛利对比</strong>
+            </div>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button type="button" class="ai-mini-copy-btn" id="canvasExportBtn">复制数据</button>
+              <button type="button" class="ai-icon-btn" id="closeCanvasBtn" aria-label="关闭画布" title="关闭画布">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+          </header>
+          <div class="ai-canvas-toolbar" id="canvasToolbar">
+            <div class="ai-seg-tabs" role="tablist" aria-label="画布视图">
+              <button type="button" role="tab" data-canvas-view="bar" class="is-active">柱状对比</button>
+              <button type="button" role="tab" data-canvas-view="donut">占比分布</button>
+              <button type="button" role="tab" data-canvas-view="table">明细表</button>
+              <button type="button" role="tab" data-canvas-view="report">报告阅读</button>
+            </div>
+            <label class="ai-canvas-metric" id="canvasMetricWrap">
+              <span>指标</span>
+              <select id="canvasMetricSelect">
+                <option value="sales">净销售额(元)</option>
+                <option value="qty">销量(件)</option>
+                <option value="margin">大毛利率(%)</option>
+              </select>
+            </label>
+          </div>
+          <div class="ai-canvas-body" id="canvasBody"></div>
+        </aside>
+
+        <!-- 右侧对话详情抽屉 -->
+        <aside class="ai-details" id="detailsDrawer" aria-label="对话详情与口径">
+          <header>
+            <h3>对话详情</h3>
+            <button type="button" class="ai-icon-btn" id="closeDetailsBtn" aria-label="关闭详情">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </header>
+          <h4>当前模型</h4>
+          <p id="detailModelName">Sonnet 4.5 · 视觉</p>
+          <small>切换模型后从下一条消息起生效。</small>
+          <h4>思考强度（Thinking）</h4>
+          <p id="detailStyleSummary">Thinking：Medium</p>
+          <small>档位按 Claude / Codex 英文规范显示，不暴露私有推理正文。</small>
+          <h4>已附加页面上下文</h4>
+          <p id="detailContextSummary">未附加页面筛选条件</p>
+          <small>页面筛选仅作为提问线索，回复以系统实际查询结果为准。</small>
+          <h4>最近回复采用口径</h4>
+          <p>配置 v6 · 销售大毛口径、库存健康排除刷刷仓</p>
+          <small>命中技能：月度品类经营复盘（v3）</small>
+          <h4>权限与隐私边界</h4>
+          <p>个人专属对话，所有查数严格按当前账号授权范围执行。</p>
+          <small>断线恢复核对服务端记录，不自动重复发起模型扣费请求。</small>
+        </aside>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 弹窗 1：保存为个人记忆 -->
+<div class="ai-modal-mask" id="memoryModalMask" role="dialog" aria-modal="true" aria-label="保存为个人记忆">
+  <div class="ai-modal">
+    <div class="ai-modal-head">
+      <strong>保存为个人记忆</strong>
+      <button type="button" class="ai-icon-btn" data-close-modal="memoryModalMask" aria-label="关闭">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="ai-modal-body">
+      <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">仅记录长期稳定的偏好、业务术语或背景，不保存密钥、客户原文或临时数字。正式环境写入时经四道安全闸校验。</p>
+      <label class="ai-pop-field">
+        <span>记忆类型</span>
+        <select id="memKind">
+          <option value="preference">个人偏好（每次对话自动生效）</option>
+          <option value="glossary">业务术语（按提问相关性召回）</option>
+          <option value="business_context">稳定业务背景（按范围隔离召回）</option>
+        </select>
+      </label>
+      <label class="ai-pop-field">
+        <span>简短名称</span>
+        <input id="memKey" maxlength="80" placeholder="例如：金额汇报单位偏好">
+      </label>
+      <label class="ai-pop-field">
+        <span>记忆内容</span>
+        <textarea id="memContent" rows="4" maxlength="2000"></textarea>
+      </label>
+      <div class="ai-pop-actions">
+        <button type="button" data-close-modal="memoryModalMask">取消</button>
+        <button type="button" class="is-primary" id="saveMemoryConfirmBtn">保存记忆（演示）</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 2：新旧文案字样全览对照表 -->
+<div class="ai-modal-mask" id="copyTableModalMask" role="dialog" aria-modal="true" aria-label="新旧字样对照表">
+  <div class="ai-modal is-wide">
+    <div class="ai-modal-head">
+      <strong>AI 助理字样（文案）升级对照表</strong>
+      <button type="button" class="ai-icon-btn" data-close-modal="copyTableModalMask" aria-label="关闭">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="ai-modal-body" id="copyTableBody"></div>
+  </div>
+</div>
+
+<!-- 弹窗 3：图片灯箱预览 -->
+<div class="ai-modal-mask" id="lightboxModalMask" role="dialog" aria-modal="true" aria-label="图片预览">
+  <div class="ai-modal">
+    <div class="ai-modal-head">
+      <strong id="lightboxTitle">图片预览</strong>
+      <button type="button" class="ai-icon-btn" data-close-modal="lightboxModalMask" aria-label="关闭">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="ai-modal-body" style="text-align:center;">
+      <svg width="100%" viewBox="0 0 420 230" style="border-radius:10px;background:#eef5f0;border:1px solid #d5e4db;" aria-label="合成演示商品图">
+        <rect x="24" y="24" width="372" height="182" rx="12" fill="#ffffff" stroke="#c8dacd"/>
+        <rect x="44" y="44" width="120" height="120" rx="10" fill="#d9ece0"/>
+        <path d="M74 128l24-28 20 22 14-16 18 22H74z" fill="#396149"/>
+        <circle cx="88" cy="76" r="10" fill="#396149" opacity="0.65"/>
+        <text x="184" y="76" font-size="16" font-weight="600" fill="#1e2d24">商用切片机主图（合成演示）</text>
+        <text x="184" y="106" font-size="13" fill="#4b5e52">304 不锈钢机身 · 变频厚薄可调</text>
+        <text x="184" y="134" font-size="12" fill="#76877c">用于演示拖拽/粘贴识图与视觉模型切换</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<div class="ai-toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const COPY = {
+    new: {
+      newChat: "新建对话",
+      searchPlaceholder: "搜索历史对话",
+      toolsSection: "扩展工具",
+      adminSection: "管理配置",
+      historySection: "历史对话",
+      modeChat: "对话",
+      modeAgent: "智能体",
+      accountMeta: "管理员 · 全店范围",
+      connStatus: "已连接",
+      canvasBtn: "画布",
+      chatHeroTitle: "下午好，今天想分析什么？",
+      chatHeroDesc: "直接提问系统经营数据、拖入商品或报表截图识别分析。",
+      agentHeroTitle: "交给我来分步完成",
+      agentHeroDesc: "描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。",
+      agentManualEnv: "或先创建一个空白任务环境",
+      placeholderChat: "给小特发消息…  输入 /技能 调用技能，@ 引用数据",
+      placeholderAgent: "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据",
+      thinkLabel: "思考",
+      permRead: "仅查数",
+      permPlan: "先计划后执行",
+      permExec: "授权内自动执行",
+      permFull: "完全访问权限",
+      stepSummary: "已查阅 2 项系统数据 · 0.21s",
+      copyAction: "复制",
+      canvasAction: "右侧展开",
+      memoryAction: "记住这条",
+      agentDone: "任务已完成",
+      agentJump: "跳至结论",
+      agentSteps: "执行步骤 (6)",
+      features: [
+        { id: "space", label: "AI 空间", admin: false, desc: "商品素材生图与创意资产管理" },
+        { id: "agents", label: "Agent 工作流", admin: false, desc: "多节点编排与自动化分析链路" },
+        { id: "memory", label: "个人记忆", admin: false, desc: "管理跨对话生效的偏好、术语与背景" },
+        { id: "reports", label: "报告模板", admin: true, desc: "标准化经营汇报与周月报结构" },
+        { id: "skills", label: "技能库", admin: true, desc: "受管分析方法与 Pi 技能包治理" },
+        { id: "scheduled", label: "定时任务", admin: true, desc: "钉钉定时推送与巡检任务管理" },
+      ],
+      startersChat: [
+        { icon: "chart", label: "经营复盘", prompt: "请复盘 11 月核心品类净销售额与大毛利率变化" },
+        { icon: "box", label: "库存预警", prompt: "盘点京东仓、天猫履约仓和广东仓的紧急补货 SKU" },
+        { icon: "spark", label: "页面解读", prompt: "结合当前页面筛选，找出表现异常的店铺和品类" },
+        { icon: "image", label: "识图分析", prompt: "请结合我上传的商品主图，分析卖点与价格带竞争力" },
+      ],
+      startersAgent: [
+        { icon: "doc", label: "生成周度复盘 Excel", prompt: "帮我拉取近 7 天四店销售和推广数据，生成带毛利对比的复盘表格" },
+        { icon: "box", label: "排查广东仓缺货 SKU", prompt: "核对广东仓近 14 天动销与可售天数，列出紧急补货清单" },
+        { icon: "chart", label: "诊断旗舰店推广投入", prompt: "针对京东志高商用设备旗舰店近 7 天推广花费与投产比做分 SKU 诊断" },
+      ],
+    },
+    old: {
+      newChat: "新对话",
+      searchPlaceholder: "搜索会话…",
+      toolsSection: "工作区",
+      adminSection: "",
+      historySection: "最近对话",
+      modeChat: "Chat",
+      modeAgent: "Agent",
+      accountMeta: "管理员 · 全范围",
+      connStatus: "重新连接",
+      canvasBtn: "画布阅读",
+      chatHeroTitle: "有什么需要一起解决？",
+      chatHeroDesc: "结合系统数据复盘经营、拖入截图或商品图识别分析，或把一个问题理清楚。",
+      agentHeroTitle: "随时开始 Agent 任务",
+      agentHeroDesc: "直接输入任务或拖入图片/文件即可自动创建隔离执行环境，也可先手动新建空闲环境。",
+      agentManualEnv: "＋ 手动新建空闲环境",
+      placeholderChat: "描述任务或提出问题，输入 / 调命令、@ 引用模块，支持拖拽或粘贴图片…",
+      placeholderAgent: "描述任务或提出问题，输入 / 选技能、@ 引用模块，支持拖拽图片/文件、!命令",
+      stylePrefix: "提示词",
+      thinkLabel: "思考",
+      permRead: "权限：只读查询",
+      permPlan: "计划后确认",
+      permExec: "授权内执行",
+      permFull: "完全访问权限",
+      stepSummary: "本次查询依据 · 2 项工具",
+      copyAction: "复制",
+      canvasAction: "画布阅读",
+      memoryAction: "记入记忆",
+      agentDone: "主代理本轮已完成",
+      agentJump: "查看分析结果",
+      agentSteps: "执行过程 · 6 条事件",
+      features: [
+        { id: "space", label: "AI 空间", admin: false, desc: "商品素材生图与创意资产管理" },
+        { id: "agents", label: "Agent 工作流", admin: false, desc: "多节点编排与自动化分析链路" },
+        { id: "memory", label: "全局记忆", admin: false, desc: "管理跨对话生效的偏好、术语与背景" },
+        { id: "reports", label: "报告模板", admin: true, desc: "标准化经营汇报与周月报结构" },
+        { id: "skills", label: "Skill 管理", admin: true, desc: "受管分析方法与 Pi 技能包治理" },
+        { id: "scheduled", label: "AI定时任务", admin: true, desc: "钉钉定时推送与巡检任务管理" },
+      ],
+      startersChat: [
+        { icon: "chart", label: "发现数据", prompt: "当前有哪些数据可以查询？" },
+        { icon: "spark", label: "分析当前页面", prompt: "帮我分析当前页面，先确认数据范围" },
+        { icon: "doc", label: "查看可用工具", prompt: "帮助" },
+      ],
+      startersAgent: [
+        { icon: "doc", label: "创建复盘任务", prompt: "帮我拉取近 7 天四店销售和推广数据，生成复盘表格" },
+      ],
+    },
+  };
+
+  const COPY_DIFF_ROWS = [
+    ["顶栏与模式", "Chat / Agent", "对话 / 智能体", "消除生硬中英混排，运营同事一眼区分问答与多步执行"],
+    ["顶栏与模式", "重新连接 / 环境代际 1/2", "绿点 已连接（代际收进详情）", "释放顶栏横向空间，避免后端概念干扰日常使用"],
+    ["顶栏与模式", "对话 / 文件 / 终端 三段切页", "已删除（仅保留轻量连接状态）", "聚焦主对话流与右侧画布，消除多余页签干扰"],
+    ["侧边栏", "＋ 新对话 / 搜索会话…", "新建对话 / 搜索历史对话", "全站统一称「对话」，对齐 Claude / ChatGPT / DeepSeek"],
+    ["侧边栏", "工作区 + 刺眼「管」方块字", "扩展工具 + 管理配置 分组", "普通工具与管理员能力自然分层，显著降低视觉杂乱度"],
+    ["侧边栏", "全局记忆 / Skill 管理 / AI定时任务", "个人记忆 / 技能库 / 定时任务", "去除冗余 AI 前缀与中英夹杂，贴近成熟中文客户端"],
+    ["侧边栏", "双行标题（Chat · 12/03）+ 文本符号 ✎★×", "单行清爽标题 + 悬停 SVG 图标", "减少列表噪声，仅运行中/异常会话展示状态微点"],
+    ["空态引导", "有什么需要一起解决？+ 3 张说明卡片", "下午好，今天想分析什么？+ 居中大输入卡 + 快捷意图芯片（仅新建空态保留，聊天/工作中自动移除）", "新建空态聚焦高频经营场景，进入对话或智能体工作后彻底释放输入区空间"],
+    ["空态引导", "随时开始 Agent 任务 + 手动新建空闲环境", "交给我来分步完成（次要链接弱化建环境；快捷芯片仅空态显示）", "避免暴露“隔离执行环境”等后端术语"],
+    ["输入与控件", "方案 A 隐藏上下文占用", "方案 A 右侧常驻显示「上下文 XX%」（与模型、思考强度并列）", "直观掌握当前对话上下文预算，避免超限截断"],
+    ["输入与控件", "38 字长占位符", "给小特发消息… 输入 /技能 调用技能，@ 引用数据", "长度减半，输入区清爽利落"],
+    ["输入与控件", "添加图片/附件混在杂乱栏位", "左侧放置添加图片 + 添加文件图标（窄屏自动合为 +）", "直观高频操作在左，空间不足时单符号收拢不拥挤"],
+    ["输入与控件", "提示词：通用助理 / 风格预设", "已删除（移除冗余风格选项）", "避免不必要的角色风格干扰，直接提问即可"],
+    ["输入与控件", "思考：默认（含 Off 关档位）", "移至对话框右侧（与模型并列）：Auto / Low / Medium / High / Extra High（已删 Off）", "遵循 Claude / Codex 英文思考强度与右侧排布习惯"],
+    ["输入与控件", "权限：只读查询 / 计划后确认 / 授权内执行", "仅查数 / 先计划后执行 / 授权内自动执行 / 完全访问权限", "智能体新增完全访问权限，满足连续自动执行需求"],
+    ["输入与控件", "技能与上下文 / 本轮动作（允许操作）", "改为 /技能 快捷触发（原「技能与范围」删除，允许操作默认全部隐藏）", "以 /技能 指令替代笨重菜单，工具栏极致精简"],
+    ["输入与控件", "对话框正文 14.5~15px + 宽松段距", "正文与输入框 13px 紧凑排布 + 宽阅读栏（840~920px）", "单屏呈现更多沟通记录、数据表格与代码信息"],
+    ["输入与控件", "底部免责声明小字", "已删除（彻底移除底部提示行）", "进一步释放对话区域垂直可视高度"],
+    ["消息与执行", "本次查询依据 · 2 项工具", "已查阅 2 项系统数据 · 0.21s", "类似 Claude / Perplexity 检索折叠条，顺滑不跳戏"],
+    ["消息与执行", "每条底常驻 2.4 秒 · 正常完成 · 执行详情", "消息底栏轻量 ⓘ 2.4s 浮层", "正文底部零技术参数堆砌，需要时一键查看 Token 与口径"],
+    ["消息与执行", "画布阅读 / 记入记忆", "右侧展开 / 记住这条", "更口语自然，配合图标悬停淡现"],
+    ["消息与执行", "主代理本轮已完成 / 执行过程 · 6 条事件", "任务已完成 / 执行步骤 (6)", "告别“主代理”“事件”等工程黑话"],
+  ];
+
+  const MODELS = [
+    { id: "m-sonnet", name: "Sonnet 4.5", type: "vision", desc: "综合分析与识图推荐（默认）", isDefault: true, thinking: ["low", "medium", "high"] },
+    { id: "m-pro", name: "Gemini Pro", type: "vision", desc: "长文档复盘与多表归纳", isDefault: false, thinking: ["medium", "high", "xhigh"] },
+    { id: "m-text", name: "特能志 · 文本分析", type: "text", desc: "纯文本轻量快答（不支持识图）", isDefault: false, thinking: [] },
+  ];
+
+  const THINK_LEVELS = [
+    { id: "auto", label: "Auto", short: "Auto", oldLabel: "默认", hint: "沿用所选模型的默认思考配置" },
+    { id: "low", label: "Low", short: "Low", oldLabel: "低", hint: "轻量推理，适合简单查数" },
+    { id: "medium", label: "Medium", short: "Medium", oldLabel: "中", hint: "均衡推理，适合日常分析（推荐）" },
+    { id: "high", label: "High", short: "High", oldLabel: "高", hint: "深度推理，适合复杂经营诊断" },
+    { id: "xhigh", label: "Extra High", short: "XHigh", oldLabel: "很高", hint: "最高强度推理（需模型支持）" },
+  ];
+
+  const ARTIFACT_DATA = [
+    { category: "切肉机", sales: 482600, qty: 1290, margin: 38.4, color: "#396149" },
+    { category: "切片机", sales: 361400, qty: 980, margin: 35.1, color: "#2d8a7e" },
+    { category: "商用绞肉机", sales: 294800, qty: 760, margin: 32.8, color: "#d48a29" },
+    { category: "直饮净水器", sales: 218500, qty: 410, margin: 41.2, color: "#4b7399" },
+    { category: "开水器", sales: 174200, qty: 330, margin: 36.9, color: "#7c6bb8" },
+  ];
+
+  const SLASH_ITEMS = [
+    { id: "s1", label: "/技能:月度品类经营复盘", hint: "按 ERP 品牌与品类汇总净销售、销量与大毛利率", tag: "技能", kind: "replace", val: "/技能:月度品类经营复盘 帮我复盘 11 月核心品类毛利" },
+    { id: "s2", label: "/技能:多仓缺货补货预警", hint: "核对京东仓、天猫履约仓、广东仓与自营仓健康分布", tag: "技能", kind: "replace", val: "/技能:多仓缺货补货预警 排查广东仓紧急补货 SKU" },
+    { id: "s3", label: "/技能:京东7日推广诊断", hint: "分 SKU 核验花费、投产比与转化异常", tag: "技能", kind: "replace", val: "/技能:京东7日推广诊断 诊断旗舰店近 7 日投产比" },
+    { id: "s4", label: "/new 开启新话题", hint: "插入上下文断点，保留历史但不带入后续推理", tag: "快捷", kind: "replace", val: "新话题" },
+    { id: "s5", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读查询工具", tag: "快捷", kind: "replace", val: "帮助" },
+  ];
+
+  const AT_ITEMS = [
+    { id: "a1", label: "@数据水位", hint: "先核对销售、库存与网店最新同步截止日期", tag: "口径", text: "请先核对数据截止水位，再" },
+    { id: "a2", label: "@销售分析", hint: "按 ERP 销售品类与店铺口径查询净销售额与毛利", tag: "模块", text: "【销售分析】" },
+    { id: "a3", label: "@库存健康", hint: "统计京东仓、天猫履约仓、广东仓与自营仓健康分布", tag: "模块", text: "【库存健康】" },
+    { id: "a4", label: "@京东·志高商用设备旗舰店", hint: "精确引用店铺名（支持 1-7 天推广诊断）", tag: "店铺", text: "京东志高商用设备旗舰店" },
+  ];
+
+  const state = {
+    layout: "claude",
+    copyMode: "new",
+    mode: "chat",
+    sideCollapsed: false,
+    mobileSideOpen: false,
+    toolsCollapsed: false,
+    sideFilter: "all",
+    searchQuery: "",
+    renamingId: "",
+    activeConvId: "c-1",
+    modelId: "m-sonnet",
+    thinkLevel: "medium",
+    agentPerm: "plan",
+    pageContext: false,
+    pendingImages: [],
+    pendingFiles: [],
+    canvasOpen: true,
+    canvasView: "bar",
+    canvasMetric: "sales",
+    detailsOpen: false,
+    activeSubview: "",
+    openPopover: "",
+    openExecId: "",
+    mentionActiveIdx: 0,
+    mentionDismissed: false,
+    sending: false,
+    conversations: [
+      {
+        id: "c-1",
+        mode: "chat",
+        title: "11月品类毛利复盘",
+        group: "今天",
+        dateText: "12/03",
+        pinned: true,
+        status: "",
+        messages: [
+          {
+            id: "m-u1",
+            role: "user",
+            time: "17:12",
+            attachments: [{ name: "11月重点品类看板截图.png", size: "186 KB" }],
+            content: "请复盘 11 月核心品类净销售额和大毛利率表现，重点看哪些品类毛利结构更优。",
+          },
+          {
+            id: "m-a1",
+            role: "assistant",
+            time: "17:12",
+            steps: [
+              { title: "数据水位核查", status: "done", duration: "68ms", rows: "6 行", args: "校验销售/库存/网店同步截止日期" },
+              { title: "销售品类经营分析", status: "done", duration: "142ms", rows: "5 行", args: "2026-11-01 ~ 2026-11-30 · 平台: 京东, 天猫" },
+            ],
+            exec: { duration: "2.4s", input: "18,420", output: "640", cached: "14,200 (77%)", calls: "2 / 2", version: "v6 · 销售大毛口径" },
+            hasArtifact: true,
+            contentHtml: `
+              <p>已同步核对系统最新数据水位（截止 2026-12-02）与 11 月全平台重点品类经营汇总（合成演示数据）：</p>
+              <h3>核心结论</h3>
+              <ol>
+                <li><strong>切肉机与切片机贡献 55.1% 净销售额</strong>（合计 84.40 万元），大毛利率稳定在 <code>35.1% ~ 38.4%</code>，是当前基本盘。</li>
+                <li><strong>直饮净水器毛利结构最优（41.2%）</strong>，客单与毛利空间突出，建议 12 月备货与推广预算适度倾斜。</li>
+                <li><strong>商用绞肉机大毛利率偏低（32.8%）</strong>，可进一步拆分店铺促销折扣与运费占比。</li>
+              </ol>
+              <div class="ai-md-table-wrap">
+                <div class="ai-md-table-head">
+                  <span>11 月重点品类汇总（合成演示）</span>
+                  <button type="button" class="ai-mini-copy-btn" data-copy-tsv="true">复制表格 (Excel)</button>
+                </div>
+                <div class="ai-md-table-scroll">
+                  <table>
+                    <thead><tr><th>品类</th><th class="num">净销售额(元)</th><th class="num">销量(件)</th><th class="num">大毛利率</th></tr></thead>
+                    <tbody>
+                      <tr><td>切肉机</td><td class="num">482,600</td><td class="num">1,290</td><td class="num">38.4%</td></tr>
+                      <tr><td>切片机</td><td class="num">361,400</td><td class="num">980</td><td class="num">35.1%</td></tr>
+                      <tr><td>商用绞肉机</td><td class="num">294,800</td><td class="num">760</td><td class="num">32.8%</td></tr>
+                      <tr><td>直饮净水器</td><td class="num">218,500</td><td class="num">410</td><td class="num">41.2%</td></tr>
+                      <tr><td>开水器</td><td class="num">174,200</td><td class="num">330</td><td class="num">36.9%</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div class="ai-code-card">
+                <div class="ai-code-head">
+                  <span>SQL · 复盘口径参考</span>
+                  <button type="button" class="ai-mini-copy-btn" data-copy-code="true">复制代码</button>
+                </div>
+                <pre>SELECT category, SUM(net_sales) AS net_sales, AVG(gross_margin) AS margin
+FROM demo_sales_monthly
+WHERE biz_month = '2026-11'
+GROUP BY category ORDER BY net_sales DESC;</pre>
+              </div>
+              <blockquote><strong>口径说明：</strong>销售分析聚合口径（人民币元，已排除刷刷仓，所有数值为离线合成演示数据）。</blockquote>
+            `,
+          },
+        ],
+      },
+      {
+        id: "c-2",
+        mode: "agent",
+        title: "四店周度复盘与补货清单",
+        group: "今天",
+        dateText: "12/03",
+        pinned: false,
+        status: "running",
+        messages: [
+          {
+            id: "m-au1",
+            role: "user",
+            time: "17:17",
+            attachments: [],
+            content: "帮我交叉核对 11 月销售和广东仓/京东仓库存健康分布，整理一份缺货补货优先级报告和 Excel。",
+          },
+          {
+            id: "m-aa1",
+            role: "assistant",
+            time: "17:18",
+            steps: [
+              { title: "校验账号数据范围与技能包", status: "done", duration: "45ms", rows: "全店授权", args: "技能：月度品类经营复盘 v3" },
+              { title: "读取销售汇总与库存健康快照", status: "done", duration: "190ms", rows: "4 仓 · 186 SKU", args: "排除工厂代发/售后/样品/刷刷仓" },
+              { title: "生成 Excel 复盘工作簿", status: "done", duration: "310ms", rows: "1 文件", args: "11月重点品类毛利复盘表.xlsx" },
+            ],
+            exec: { duration: "4.8s", input: "24,100", output: "980", cached: "19,280 (80%)", calls: "3 / 3", version: "v6 · 库存排除刷刷仓" },
+            hasArtifact: true,
+            agentDone: true,
+            contentHtml: `
+              <p>已完成多仓健康分布与 11 月畅销品类的交叉核对，并导出可下载工作簿（合成演示数据）：</p>
+              <h3>紧急补货优先级 Top 3</h3>
+              <ul>
+                <li><strong>高优先（断货风险 &lt; 5 天）</strong>：切肉机主力款在京东华南仓可售仅 4 天，建议优先调拨 180 台。</li>
+                <li><strong>中优先（补货预警 6~12 天）</strong>：直饮净水器 2 款高毛利 SKU（大毛 41.2%）广东仓余量偏紧。</li>
+                <li><strong>低周转提示（&gt; 180 天）</strong>：旧款开水器配件占压 3 个库位，建议与营销活动联动消化。</li>
+              </ul>
+            `,
+          },
+        ],
+      },
+      {
+        id: "c-3",
+        mode: "chat",
+        title: "广东仓入仓型号预警核对",
+        group: "昨天",
+        dateText: "12/02",
+        pinned: false,
+        status: "",
+        messages: [
+          {
+            id: "m-u3",
+            role: "user",
+            time: "昨天 15:40",
+            attachments: [],
+            content: "帮我看一下广东仓有哪些型号处于补货预警或无库存可用状态？",
+          },
+          {
+            id: "m-a3",
+            role: "assistant",
+            time: "昨天 15:40",
+            steps: [
+              { title: "库存健康分布查询", status: "done", duration: "112ms", rows: "42 SKU", args: "仓库: 广东仓 · 六类健康状态" },
+            ],
+            exec: { duration: "1.6s", input: "9,800", output: "320", cached: "7,100 (72%)", calls: "1 / 1", version: "v6 · 库存健康口径" },
+            hasArtifact: false,
+            contentHtml: `
+              <p>按精确广东仓口径统计（合成演示数据）：当前<strong>无库存可用 2 款</strong>、<strong>紧急补货 4 款</strong>、<strong>补货预警 7 款</strong>，其余 29 款处于库存健康区间。</p>
+            `,
+          },
+        ],
+      },
+      {
+        id: "c-4",
+        mode: "agent",
+        title: "京东旗舰店近7日推广诊断",
+        group: "近 7 天",
+        dateText: "11/29",
+        pinned: false,
+        status: "",
+        messages: [],
+      },
+    ],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (str) => String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("is-open");
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => el.classList.remove("is-open"), 2200);
+  }
+
+  function c() { return COPY[state.copyMode]; }
+  function activeConv() { return state.conversations.find((item) => item.id === state.activeConvId) || null; }
+  function currentModel() { return MODELS.find((m) => m.id === state.modelId) || MODELS[0]; }
+  function currentThink() { return THINK_LEVELS.find((t) => t.id === state.thinkLevel) || THINK_LEVELS[0]; }
+
+  function closeAllPopovers() {
+    state.openPopover = "";
+    document.querySelectorAll(".ai-popover.is-open").forEach((el) => el.classList.remove("is-open"));
+    document.querySelectorAll("[aria-expanded='true']").forEach((el) => el.setAttribute("aria-expanded", "false"));
+  }
+
+  function togglePopover(popoverId, triggerEl) {
+    const wasOpen = state.openPopover === popoverId;
+    closeAllPopovers();
+    if (!wasOpen) {
+      state.openPopover = popoverId;
+      $(popoverId)?.classList.add("is-open");
+      triggerEl?.setAttribute("aria-expanded", "true");
+    }
+  }
+
+  function iconSvg(name) {
+    const map = {
+      space: "M3 7h18v13H3zM3 7l3-4h12l3 4",
+      agents: "M6 3v6m0 6v6M18 3v18M6 9h12M6 15h12",
+      memory: "M12 3a7 7 0 0 0-4 12.7V20h8v-4.3A7 7 0 0 0 12 3Z",
+      reports: "M6 2h9l5 5v15H6zM14 2v6h6",
+      skills: "m12 2 3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z",
+      scheduled: "M12 5a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM12 9v4l2.5 2M9 2h6",
+      chart: "M4 19h16M7 15V9m5 6V5m5 10v-3",
+      box: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z",
+      spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z",
+      image: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 11 4.5-4.5 3.5 3.5 3-3 5 5",
+      doc: "M7 3h8l4 4v14H7zM15 3v4h4M10 12h6M10 16h4",
+      edit: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z",
+      star: "m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z",
+      trash: "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6",
+      copy: "M9 9h11v12H9ZM15 5V2H2v14h3",
+      panelRight: "M3 4h18v16H3ZM15 4v16",
+      bookmark: "M6 3h12v18l-6-4-6 4z",
+      info: "M12 16v-4M12 8h.01M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z",
+    };
+    const fill = name === "star-filled" ? "currentColor" : "none";
+    const path = map[name === "star-filled" ? "star" : name] || map.spark;
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="${fill}" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+  }
+
+  function renderSidebarFeatures() {
+    const dict = c();
+    const list = $("featureList");
+    if (state.toolsCollapsed) {
+      list.innerHTML = "";
+      $("toggleToolsBtn").textContent = "展开";
+      return;
+    }
+    $("toggleToolsBtn").textContent = "收起";
+    const regular = dict.features.filter((f) => !f.admin);
+    const admin = dict.features.filter((f) => f.admin);
+    let html = regular.map((f) => `
+      <button type="button" class="ai-feature-btn" data-open-subview="${f.id}">
+        ${iconSvg(f.id)}
+        <span>${esc(f.label)}</span>
+      </button>
+    `).join("");
+
+    if (state.copyMode === "new") {
+      html += `<div class="ai-feature-divider">${esc(dict.adminSection)}</div>`;
+      html += admin.map((f) => `
+        <button type="button" class="ai-feature-btn" data-open-subview="${f.id}">
+          ${iconSvg(f.id)}
+          <span>${esc(f.label)}</span>
+        </button>
+      `).join("");
+    } else {
+      html += admin.map((f) => `
+        <button type="button" class="ai-feature-btn" data-open-subview="${f.id}">
+          ${iconSvg(f.id)}
+          <span>${esc(f.label)}</span>
+          <i class="old-admin-tag">管</i>
+        </button>
+      `).join("");
+    }
+    list.innerHTML = html;
+  }
+
+  function renderHistory() {
+    const dict = c();
+    const q = state.searchQuery.trim().toLowerCase();
+    const filtered = state.conversations.filter((item) => {
+      if (state.layout === "codex" && state.sideFilter !== "all" && item.mode !== state.sideFilter) return false;
+      if (q && !item.title.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    $("historyCount").textContent = String(filtered.length);
+
+    const groupNames = ["置顶", "今天", "昨天", "近 7 天"];
+    const htmlParts = [];
+    for (const groupName of groupNames) {
+      const items = filtered.filter((item) => (item.pinned ? "置顶" : item.group) === groupName);
+      if (!items.length) continue;
+      htmlParts.push(`<div class="ai-history-group-title">${groupName}</div>`);
+      for (const item of items) {
+        const isSel = item.id === state.activeConvId;
+        const isRenaming = state.renamingId === item.id;
+        if (isRenaming) {
+          htmlParts.push(`
+            <div class="ai-history-row is-selected">
+              <form class="ai-rename-form" data-rename-id="${item.id}">
+                <input type="text" id="renameInput" value="${esc(item.title)}" maxlength="80" aria-label="重命名对话">
+              </form>
+            </div>
+          `);
+          continue;
+        }
+        const dot = item.status === "running"
+          ? `<span class="ai-status-dot is-running" title="执行中"></span>`
+          : (item.mode === "agent" && state.copyMode === "new" ? `<span class="ai-status-dot is-agent" title="智能体任务"></span>` : "");
+        const oldSub = state.copyMode === "old"
+          ? `<span class="ai-history-sub">${item.mode === "chat" ? "Chat" : "Agent"} · ${item.status === "running" ? "执行中" : item.dateText}</span>`
+          : "";
+        htmlParts.push(`
+          <div class="ai-history-row${isSel ? " is-selected" : ""}">
+            <button type="button" class="ai-history-row-btn" data-select-conv="${item.id}">
+              <span class="ai-history-title-line">${dot}<strong>${esc(item.title || dict.newChat)}</strong></span>
+              ${oldSub}
+            </button>
+            <div class="ai-history-actions">
+              <button type="button" class="ai-history-act-btn" data-act-rename="${item.id}" title="重命名" aria-label="重命名 ${esc(item.title)}">${state.copyMode === "old" ? "✎" : iconSvg("edit")}</button>
+              <button type="button" class="ai-history-act-btn${item.pinned ? " is-pinned" : ""}" data-act-pin="${item.id}" title="${item.pinned ? "取消置顶" : "置顶"}" aria-label="${item.pinned ? "取消置顶" : "置顶"} ${esc(item.title)}">${state.copyMode === "old" ? (item.pinned ? "★" : "☆") : iconSvg(item.pinned ? "star-filled" : "star")}</button>
+              <button type="button" class="ai-history-act-btn is-danger" data-act-delete="${item.id}" title="删除" aria-label="删除 ${esc(item.title)}">${state.copyMode === "old" ? "×" : iconSvg("trash")}</button>
+            </div>
+          </div>
+        `);
+      }
+    }
+    $("historyList").innerHTML = htmlParts.length
+      ? htmlParts.join("")
+      : `<p class="ai-history-empty">${q ? "未找到匹配的对话标题。" : "发送第一条消息后，对话会自动保存在这里。"}</p>`;
+
+    if (state.renamingId) {
+      const inp = $("renameInput");
+      if (inp) { inp.focus(); inp.select(); }
+    }
+  }
+
+  function renderMessages() {
+    const dict = c();
+    const conv = activeConv();
+    const msgs = conv ? conv.messages : [];
+    const isEmpty = msgs.length === 0;
+
+    $("aiMain").classList.toggle("has-messages", !isEmpty);
+    $("conversationCol").classList.toggle("is-empty-centered", isEmpty);
+    $("chatScroll").hidden = false;
+    $("composerShell").hidden = false;
+
+    const starterEl = $("starterChips");
+    if (isEmpty) {
+      const isAgent = state.mode === "agent";
+      $("messagesContainer").innerHTML = `
+        <div class="ai-empty-hero">
+          <span class="ai-hero-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>
+          </span>
+          <h1>${esc(isAgent ? dict.agentHeroTitle : dict.chatHeroTitle)}</h1>
+          <p>${esc(isAgent ? dict.agentHeroDesc : dict.chatHeroDesc)}</p>
+        </div>
+      `;
+      const chips = isAgent ? dict.startersAgent : dict.startersChat;
+      starterEl.hidden = false;
+      starterEl.innerHTML = chips.map((chip) => `
+        <button type="button" class="ai-starter-chip" data-starter-prompt="${esc(chip.prompt)}">
+          ${iconSvg(chip.icon)}
+          <span>${esc(chip.label)}</span>
+        </button>
+      `).join("") + (isAgent ? `<div style="width:100%;text-align:center;"><button type="button" class="ai-secondary-link" data-toast="已自动预备空白任务环境（演示）">${esc(dict.agentManualEnv)}</button></div>` : "");
+      return;
+    }
+
+    starterEl.hidden = true;
+    starterEl.innerHTML = "";
+    const html = msgs.map((m, idx) => {
+      const isLatest = idx === msgs.length - 1;
+      if (m.role === "user") {
+        const atts = (m.attachments || []).map((a) => `
+          <button type="button" class="ai-msg-img-thumb" data-open-lightbox="${esc(a.name)}">
+            <span class="ai-msg-img-swatch">${iconSvg("image")}</span>
+            <span>${esc(a.name)}</span>
+          </button>
+        `).join("");
+        return `
+          <article class="ai-msg ai-msg-user">
+            ${atts ? `<div class="ai-msg-attachments">${atts}</div>` : ""}
+            <div class="ai-msg-user-bubble">${esc(m.content)}</div>
+          </article>
+        `;
+      }
+
+      const stepsHtml = m.steps && m.steps.length ? `
+        <details class="ai-steps-card"${m.live ? " open" : ""}>
+          <summary>
+            ${m.live ? `<span class="ai-spinner"></span>` : iconSvg("spark")}
+            <span>${esc(m.live ? "正在检索与核验系统数据…" : dict.stepSummary)}</span>
+            <svg class="step-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </summary>
+          <ul class="ai-steps-list">
+            ${m.steps.map((s) => `
+              <li class="ai-step-row">
+                <span class="ai-step-dot${s.status === "running" ? " is-running" : ""}"></span>
+                <div class="ai-step-main">
+                  <div class="ai-step-head">
+                    <strong>${esc(s.title)}</strong>
+                    <span class="ai-step-meta">${esc(s.duration)} · ${esc(s.rows)}</span>
+                  </div>
+                  <small class="ai-step-args">${esc(s.args)}</small>
+                </div>
+              </li>
+            `).join("")}
+          </ul>
+        </details>
+      ` : "";
+
+      const artifactCard = m.hasArtifact ? `
+        <div class="ai-artifact-entry">
+          <span class="ai-artifact-icon">${iconSvg("chart")}</span>
+          <div class="ai-artifact-info">
+            <strong>11月重点品类净销售额与毛利对比</strong>
+            <small>数据图表 · 5 个品类 · 支持柱状图 / 占比图 / 明细表切换</small>
+          </div>
+          <button type="button" class="ai-artifact-open-btn" data-open-canvas="bar">${esc(dict.canvasAction)} →</button>
+        </div>
+      ` : "";
+
+      const agentDoneBar = m.agentDone ? `
+        <div class="ai-agent-done-bar" role="status">
+          <strong>${esc(dict.agentDone)}</strong>
+          <button type="button" data-open-canvas="table">11月重点品类毛利复盘表.xlsx</button>
+          <button type="button" data-toast="共记录 6 条受控沙箱执行步骤（合成演示）">${esc(dict.agentSteps)}</button>
+        </div>
+      ` : "";
+
+      const execPopHtml = m.exec ? `
+        <div class="ai-exec-pop${state.openExecId === m.id ? " is-open" : ""}" id="exec-pop-${m.id}">
+          <h5>本轮执行与用量（合成演示）</h5>
+          <dl>
+            <div><dt>总耗时</dt><dd>${esc(m.exec.duration)}</dd></div>
+            <div><dt>输入 / 输出 Token</dt><dd>${esc(m.exec.input)} / ${esc(m.exec.output)}</dd></div>
+            <div><dt>缓存命中</dt><dd>${esc(m.exec.cached)}</dd></div>
+            <div><dt>模型 / 工具调用</dt><dd>${esc(m.exec.calls)}</dd></div>
+            <div><dt>采用业务口径</dt><dd>${esc(m.exec.version)}</dd></div>
+          </dl>
+          <small>数据仅作离线界面展示，实际用量以供应商回执为准。</small>
+        </div>
+      ` : "";
+
+      const oldExecLine = state.copyMode === "old" && m.exec
+        ? `<div style="font-size:12px;color:var(--muted);margin-top:6px;">${esc(m.exec.duration)} · 正常完成 · 执行详情</div>`
+        : "";
+
+      return `
+        <article class="ai-msg ai-msg-assistant${isLatest ? " is-latest" : ""}">
+          <div class="ai-assistant-head">
+            <span class="ai-mini-mark">${iconSvg("spark")}</span>
+            <strong>${state.mode === "agent" ? (state.copyMode === "old" ? "小特 · Agent" : "小特 · 智能体") : "小特"}</strong>
+            ${m.live ? `<span class="ai-live-stage"><span class="ai-spinner"></span>正在生成结论…</span>` : ""}
+          </div>
+          ${stepsHtml}
+          <div class="ai-prose">${m.contentHtml}</div>
+          ${artifactCard}
+          ${agentDoneBar}
+          ${oldExecLine}
+          <div class="ai-msg-actions">
+            ${execPopHtml}
+            <button type="button" class="ai-act-chip" data-copy-msg="${m.id}">${iconSvg("copy")}<span>${esc(dict.copyAction)}</span></button>
+            <button type="button" class="ai-act-chip" data-open-canvas="report">${iconSvg("panelRight")}<span>${esc(dict.canvasAction)}</span></button>
+            <button type="button" class="ai-act-chip" data-open-memory="${m.id}">${iconSvg("bookmark")}<span>${esc(dict.memoryAction)}</span></button>
+            ${m.exec && state.copyMode === "new" ? `<button type="button" class="ai-act-chip" data-toggle-exec="${m.id}">${iconSvg("info")}<span>${esc(m.exec.duration)}</span></button>` : ""}
+            <time class="ai-msg-time">${esc(m.time || "")}</time>
+          </div>
+        </article>
+      `;
+    }).join("");
+
+    $("messagesContainer").innerHTML = html;
+  }
+
+  function renderHeaderAndComposer() {
+    const dict = c();
+    const conv = activeConv();
+    const model = currentModel();
+    const think = currentThink();
+
+    // 全局静态字样更新
+    document.querySelectorAll("[data-copy-key]").forEach((el) => {
+      const key = el.getAttribute("data-copy-key");
+      if (key && typeof dict[key] === "string") el.textContent = dict[key];
+    });
+    $("historySearch").placeholder = dict.searchPlaceholder;
+    $("composerInput").placeholder = state.mode === "agent" ? dict.placeholderAgent : dict.placeholderChat;
+
+    // 侧栏展开按钮（桌面收起或窄屏时可见）
+    const isMobile = window.matchMedia("(max-width:760px)").matches;
+    $("expandSideBtn").hidden = !state.sideCollapsed && !isMobile;
+
+    // 顶栏标题与模式徽章
+    $("activeTitleText").textContent = conv?.title || dict.newChat;
+    $("titlePinLabel").textContent = conv?.pinned ? "取消置顶" : "置顶此对话";
+    const modePill = $("headerModePill");
+    modePill.textContent = state.mode === "agent" ? dict.modeAgent : dict.modeChat;
+    modePill.classList.toggle("is-agent", state.mode === "agent");
+    $("topModelSummary").textContent = `${model.name} · ${state.mode === "agent" ? dict.modeAgent : dict.modeChat}`;
+    $("agentHeaderSlot").hidden = state.mode !== "agent";
+    $("headerCanvasBtn").classList.toggle("is-active", state.canvasOpen);
+
+    // 方案标记
+    const layoutNames = {
+      claude: "方案 A · Claude 沉浸风",
+      chatgpt: "方案 B · ChatGPT / DeepSeek 极简风",
+      codex: "方案 C · Codex / Cursor 效率工作台",
+    };
+    $("styleTagLabel").textContent = `当前预览：${layoutNames[state.layout]}`;
+
+    // 模式按钮高亮
+    document.querySelectorAll("[data-switch-mode]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-switch-mode") === state.mode);
+    });
+
+    // 对话 / 智能体专属控件显隐（风格已删除；技能改为 /技能；允许操作默认全部隐藏）
+    const isAgent = state.mode === "agent";
+
+    $("thinkBtnText").textContent = state.copyMode === "old"
+      ? `${dict.thinkLabel}：${think.oldLabel}`
+      : think.short;
+    $("thinkTrigger").classList.add("is-on");
+
+    const agentPermMap = {
+      plan: dict.permPlan,
+      execute: dict.permExec,
+      full_access: dict.permFull,
+    };
+    const permText = !isAgent ? dict.permRead : (agentPermMap[state.agentPerm] || dict.permPlan);
+    $("permBtnText").textContent = permText;
+    $("permTrigger").classList.toggle("is-on", isAgent && state.agentPerm === "full_access");
+
+    $("modelBtnText").textContent = `${model.name}${model.type === "vision" ? "" : " · 纯文本"}`;
+
+    // 方案 A / C 上下文百分比动态同步
+    const baseCtxMap = { "c-1": 15, "c-2": 22, "c-3": 9, "c-4": 0 };
+    const msgCount = conv?.messages.length ?? 0;
+    const ctxPct = msgCount === 0
+      ? 0
+      : Math.min(99, (baseCtxMap[conv?.id] ?? 6) + Math.max(0, msgCount - 2) * 5);
+    const ctxEl = $("ctxRing");
+    ctxEl.textContent = `上下文 ${ctxPct}%`;
+    ctxEl.title = `当前对话估算上下文占用约 ${ctxPct}%`;
+    ctxEl.classList.toggle("is-high", ctxPct >= 80);
+
+    // 托盘与视觉防呆（支持图片与文件附件）
+    const trayItems = [];
+    if (state.pageContext) {
+      trayItems.push(`<span class="ai-tray-chip"><span>页面条件：销售分析 · 2026-11-01 至 2026-11-30</span><button type="button" id="removePageCtxBtn" aria-label="移除页面上下文">×</button></span>`);
+    }
+    for (const img of state.pendingImages) {
+      trayItems.push(`<span class="ai-tray-chip">${iconSvg("image")}<span>${esc(img.name)} (${esc(img.size)})</span><button type="button" data-remove-img="${img.id}" aria-label="移除图片">×</button></span>`);
+    }
+    for (const file of state.pendingFiles) {
+      trayItems.push(`<span class="ai-tray-chip">${iconSvg("doc")}<span>${esc(file.name)} (${esc(file.size)})</span><button type="button" data-remove-file="${file.id}" aria-label="移除文件">×</button></span>`);
+    }
+    $("trayChips").innerHTML = trayItems.join("");
+    const needVisionGuard = state.pendingImages.length > 0 && model.type !== "vision";
+    $("visionGuardBar").classList.toggle("is-visible", needVisionGuard);
+    $("composerTray").classList.toggle("has-items", trayItems.length > 0 || needVisionGuard);
+
+    // 详情抽屉同步
+    $("detailModelName").textContent = `${model.name} · ${model.type === "vision" ? "支持视觉识图" : "纯文本模型"}`;
+    $("detailStyleSummary").textContent = `Thinking：${think.label}`;
+    $("detailContextSummary").textContent = state.pageContext ? "销售分析 · 2026-11-01 至 2026-11-30（全平台）" : "未附加页面筛选条件";
+
+    // 发送按钮可用状态
+    const hasDraft = $("composerInput").value.trim().length > 0 || state.pendingImages.length > 0 || state.pendingFiles.length > 0;
+    $("sendBtn").disabled = !state.sending && !hasDraft;
+
+    renderPopovers();
+  }
+
+  function renderPopovers() {
+    const dict = c();
+    const model = currentModel();
+
+    // 模型选择 Popover
+    const modelOptionsHtml = MODELS.map((m) => `
+      <button type="button" class="ai-pop-option${m.id === state.modelId ? " is-selected" : ""}" data-pick-model="${m.id}">
+        <span class="ai-pop-radio"></span>
+        <span>
+          <strong>${esc(m.name)}${m.type === "vision" ? " · 识图" : " · 纯文本"}</strong>
+          <small>${esc(m.desc)}</small>
+        </span>
+      </button>
+    `).join("");
+
+    $("modelPopover").innerHTML = `<h4>选择对话模型</h4>${modelOptionsHtml}`;
+
+    // 方案 B 顶置模型 + 模式菜单
+    $("topModelPopover").innerHTML = `
+      <h4>工作模式</h4>
+      <button type="button" class="ai-pop-option${state.mode === "chat" ? " is-selected" : ""}" data-switch-mode="chat">
+        <span class="ai-pop-radio"></span>
+        <span><strong>${esc(dict.modeChat)}</strong><small>快速查数、经营解读与图文问答（只读）</small></span>
+      </button>
+      <button type="button" class="ai-pop-option${state.mode === "agent" ? " is-selected" : ""}" data-switch-mode="agent">
+        <span class="ai-pop-radio"></span>
+        <span><strong>${esc(dict.modeAgent)}</strong><small>自动分步执行、调用技能并产出文件或图表</small></span>
+      </button>
+      <div class="ai-pop-sep"></div>
+      <h4>切换模型</h4>
+      ${modelOptionsHtml}
+    `;
+
+    // 思考强度 Popover（按 Claude / Codex 英文档位）
+    $("thinkPopover").innerHTML = `
+      <h4>${state.copyMode === "old" ? "思考强度" : "Thinking"}</h4>
+      ${THINK_LEVELS.map((t) => {
+        const supported = t.id === "auto" || (model.thinking || []).includes(t.id);
+        return `
+          <button type="button" class="ai-pop-option${t.id === state.thinkLevel ? " is-selected" : ""}" data-pick-think="${t.id}" ${!supported ? "disabled" : ""}>
+            <span class="ai-pop-radio"></span>
+            <span><strong>${esc(state.copyMode === "old" ? t.oldLabel : t.label)}</strong><small>${esc(!supported ? "当前所选模型不支持此档位" : t.hint)}</small></span>
+          </button>
+        `;
+      }).join("")}
+    `;
+
+    // 权限 Popover（智能体新增「完全访问权限」）
+    if (state.mode === "chat") {
+      $("permPopover").innerHTML = `
+        <h4>本对话执行权限</h4>
+        <button type="button" class="ai-pop-option is-selected">
+          <span class="ai-pop-radio"></span>
+          <span><strong>${esc(dict.permRead)}</strong><small>仅在当前账号授权范围内读取业务数据，不写入或修改任何数据。如需执行计划请切换至「${esc(dict.modeAgent)}」。</small></span>
+        </button>
+      `;
+    } else {
+      $("permPopover").innerHTML = `
+        <h4>智能体执行权限</h4>
+        <button type="button" class="ai-pop-option${state.agentPerm === "plan" ? " is-selected" : ""}" data-pick-perm="plan">
+          <span class="ai-pop-radio"></span>
+          <span><strong>${esc(dict.permPlan)}</strong><small>先生成可执行计划，经您确认后再执行</small></span>
+        </button>
+        <button type="button" class="ai-pop-option${state.agentPerm === "execute" ? " is-selected" : ""}" data-pick-perm="execute">
+          <span class="ai-pop-radio"></span>
+          <span><strong>${esc(dict.permExec)}</strong><small>在账号授权范围内执行已批准步骤</small></span>
+        </button>
+        <button type="button" class="ai-pop-option${state.agentPerm === "full_access" ? " is-selected" : ""}" data-pick-perm="full_access">
+          <span class="ai-pop-radio"></span>
+          <span><strong>${esc(dict.permFull)}</strong><small>自动规划并连续执行文件、分析与多步工具调用，无需逐步确认</small></span>
+        </button>
+      `;
+    }
+  }
+
+  function renderCanvas() {
+    const canvas = $("artifactCanvas");
+    canvas.classList.toggle("is-open", state.canvasOpen);
+    $("headerCanvasBtn").classList.toggle("is-active", state.canvasOpen);
+    if (!state.canvasOpen) return;
+
+    document.querySelectorAll("[data-canvas-view]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-canvas-view") === state.canvasView);
+    });
+    const showMetric = state.canvasView === "bar" || state.canvasView === "donut";
+    $("canvasMetricWrap").style.display = showMetric ? "inline-flex" : "none";
+    $("canvasBadge").textContent = state.canvasView === "report" ? "分析报告" : "数据图表";
+
+    const metricMeta = {
+      sales: { label: "净销售额(元)", fmt: (v) => `${(v / 10000).toFixed(2)}万` },
+      qty: { label: "销量(件)", fmt: (v) => `${v.toLocaleString("zh-CN")}件` },
+      margin: { label: "大毛利率(%)", fmt: (v) => `${v.toFixed(1)}%` },
+    }[state.canvasMetric];
+
+    const body = $("canvasBody");
+    if (state.canvasView === "bar") {
+      const max = Math.max(...ARTIFACT_DATA.map((d) => d[state.canvasMetric]));
+      const barWidth = 54;
+      const gap = 26;
+      const chartH = 190;
+      const svgW = ARTIFACT_DATA.length * (barWidth + gap) + 32;
+      const bars = ARTIFACT_DATA.map((d, i) => {
+        const val = d[state.canvasMetric];
+        const h = Math.max(12, Math.round((val / max) * 145));
+        const x = 22 + i * (barWidth + gap);
+        const y = chartH - h - 26;
+        return `
+          <g>
+            <rect x="${x}" y="${y}" width="${barWidth}" height="${h}" rx="7" fill="${d.color}" opacity="0.9"></rect>
+            <text x="${x + barWidth / 2}" y="${y - 7}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1e2d24">${esc(metricMeta.fmt(val))}</text>
+            <text x="${x + barWidth / 2}" y="${chartH - 7}" text-anchor="middle" font-size="11.5" fill="#4b5e52">${esc(d.category)}</text>
+          </g>
+        `;
+      }).join("");
+      body.innerHTML = `
+        <div class="ai-chart-box">
+          <p class="ai-chart-caption">指标：${esc(metricMeta.label)} · 11 月重点 5 品类（合成演示数据）</p>
+          <svg width="100%" viewBox="0 0 ${svgW} ${chartH}" role="img" aria-label="品类柱状对比图">
+            <line x1="12" y1="${chartH - 26}" x2="${svgW - 12}" y2="${chartH - 26}" stroke="#dce6df" stroke-width="1"/>
+            ${bars}
+          </svg>
+        </div>
+      `;
+    } else if (state.canvasView === "donut") {
+      const total = ARTIFACT_DATA.reduce((sum, d) => sum + d[state.canvasMetric], 0);
+      const r = 74;
+      const circ = 2 * Math.PI * r;
+      let offset = 0;
+      const rings = ARTIFACT_DATA.map((d) => {
+        const pct = d[state.canvasMetric] / total;
+        const dash = pct * circ;
+        const seg = `<circle cx="98" cy="98" r="${r}" fill="none" stroke="${d.color}" stroke-width="26" stroke-dasharray="${dash.toFixed(1)} ${(circ - dash).toFixed(1)}" stroke-dashoffset="${(-offset).toFixed(1)}" transform="rotate(-90 98 98)"/>`;
+        offset += dash;
+        return seg;
+      }).join("");
+      const centerVal = state.canvasMetric === "margin"
+        ? `${(total / ARTIFACT_DATA.length).toFixed(1)}%`
+        : metricMeta.fmt(total);
+      body.innerHTML = `
+        <div class="ai-chart-box ai-donut-layout">
+          <p class="ai-chart-caption" style="align-self:flex-start;">指标：${esc(metricMeta.label)} · 占比分布（合成演示数据）</p>
+          <svg width="196" height="196" viewBox="0 0 196 196" role="img" aria-label="占比环形图">
+            ${rings}
+            <text x="98" y="94" text-anchor="middle" font-size="18" font-weight="700" fill="#1e2d24">${esc(centerVal)}</text>
+            <text x="98" y="114" text-anchor="middle" font-size="11.5" fill="#76877c">${state.canvasMetric === "margin" ? "品类均值" : "合计"}</text>
+          </svg>
+          <ul class="ai-donut-legend">
+            ${ARTIFACT_DATA.map((d) => {
+              const pct = ((d[state.canvasMetric] / total) * 100).toFixed(1);
+              return `<li><i style="background:${d.color}"></i><span>${esc(d.category)}</span><strong>${pct}%</strong></li>`;
+            }).join("")}
+          </ul>
+        </div>
+      `;
+    } else if (state.canvasView === "table") {
+      body.innerHTML = `
+        <p class="ai-chart-caption">来源工具：get_sales_category_analysis · 展示 5/5 行（合成演示数据）</p>
+        <div class="ai-md-table-wrap" style="margin:0;">
+          <div class="ai-md-table-scroll">
+            <table>
+              <thead><tr><th>品类</th><th class="num">净销售额(元)</th><th class="num">销量(件)</th><th class="num">大毛利率</th></tr></thead>
+              <tbody>
+                ${ARTIFACT_DATA.map((d) => `<tr><td>${esc(d.category)}</td><td class="num">${d.sales.toLocaleString("zh-CN")}</td><td class="num">${d.qty.toLocaleString("zh-CN")}</td><td class="num">${d.margin.toFixed(1)}%</td></tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      `;
+    } else {
+      body.innerHTML = `
+        <div class="ai-prose" style="font-size:13px;">
+          <h3 style="margin-top:0;">11 月核心品类经营复盘简报（合成演示）</h3>
+          <p><strong>一、整体结构：</strong>前五大重点品类合计实现净销售额 <code>153.15 万元</code>，整体加权大毛利率表现稳健。</p>
+          <p><strong>二、核心亮点：</strong>直饮净水器大毛利率达 <code>41.2%</code> 居各品类首位；切肉机、切片机稳居成交规模前二。</p>
+          <p><strong>三、12 月行动建议：</strong></p>
+          <ul>
+            <li>优先保障切肉机京东华南仓补货，防止断货损失自然流量；</li>
+            <li>为直饮净水器倾斜部分站内精准词预算，放大高毛利产出；</li>
+            <li>针对商用绞肉机复查促销满减叠加与快递费率成本。</li>
+          </ul>
+        </div>
+      `;
+    }
+  }
+
+  function renderMentions() {
+    const val = $("composerInput").value;
+    const menu = $("mentionsMenu");
+    if (state.mentionDismissed || !val) {
+      menu.classList.remove("is-open");
+      return;
+    }
+    let trigger = null;
+    if (val.startsWith("/") && !/\s/.test(val)) {
+      trigger = { ch: "/", kw: val.slice(1).toLowerCase(), start: 0 };
+    } else {
+      const m = /(?:^|\s)@([^\s@]{0,20})$/.exec(val);
+      if (m) trigger = { ch: "@", kw: (m[1] || "").toLowerCase(), start: val.lastIndexOf("@") };
+    }
+    if (!trigger) {
+      menu.classList.remove("is-open");
+      return;
+    }
+    const pool = trigger.ch === "/" ? SLASH_ITEMS : AT_ITEMS;
+    const items = pool
+      .filter((item) => !trigger.kw || item.label.toLowerCase().includes(trigger.kw) || item.hint.toLowerCase().includes(trigger.kw))
+      .sort((a, b) => {
+        if (!trigger.kw) return 0;
+        const aHit = a.label.toLowerCase().includes(trigger.kw) ? 1 : 0;
+        const bHit = b.label.toLowerCase().includes(trigger.kw) ? 1 : 0;
+        return bHit - aHit;
+      });
+    if (!items.length) {
+      menu.classList.remove("is-open");
+      return;
+    }
+    const safeIdx = ((state.mentionActiveIdx % items.length) + items.length) % items.length;
+    menu.classList.add("is-open");
+    menu.innerHTML = `
+      <div class="ai-mentions-head">
+        <span>${trigger.ch === "/" ? "快捷指令 · Enter 选择" : "引用业务模块或店铺 · Enter 插入"}</span>
+        <span>Esc 关闭</span>
+      </div>
+      ${items.map((item, idx) => `
+        <button type="button" class="ai-mention-item${idx === safeIdx ? " is-active" : ""}" role="option" aria-selected="${idx === safeIdx}" data-mention-idx="${idx}" data-mention-ch="${trigger.ch}" data-mention-start="${trigger.start}">
+          <span><strong>${esc(item.label)}</strong><small>${esc(item.hint)}</small></span>
+          <span class="ai-mention-tag">${esc(item.tag)}</span>
+        </button>
+      `).join("")}
+    `;
+    menu._currentItems = items;
+    menu._trigger = trigger;
+  }
+
+  function applyMention(idx) {
+    const menu = $("mentionsMenu");
+    const items = menu._currentItems || [];
+    const trigger = menu._trigger;
+    const item = items[idx];
+    if (!item || !trigger) return;
+    const inp = $("composerInput");
+    if (trigger.ch === "/") {
+      inp.value = item.val + " ";
+    } else {
+      inp.value = `${inp.value.slice(0, trigger.start)}${item.text} `;
+    }
+    state.mentionDismissed = false;
+    state.mentionActiveIdx = 0;
+    menu.classList.remove("is-open");
+    autoResizeInput();
+    renderHeaderAndComposer();
+    inp.focus();
+  }
+
+  function renderSubview() {
+    const wrap = $("subviewWrap");
+    const shell = $("aiShell");
+    if (!state.activeSubview) {
+      wrap.classList.remove("is-open");
+      shell.hidden = false;
+      return;
+    }
+    shell.hidden = true;
+    wrap.classList.add("is-open");
+    const dict = c();
+    const allTabs = [...dict.features, { id: "configuration", label: "配置设置", admin: true, desc: "全局系统提示词、业务口径规则与渠道配置" }];
+    const current = allTabs.find((t) => t.id === state.activeSubview) || allTabs[0];
+    $("subnavBar").innerHTML = `
+      <button type="button" class="ai-back-chat-btn" id="backToChatBtn">← 返回 AI 对话</button>
+      ${allTabs.map((t) => `<button type="button" class="ai-subnav-tab${t.id === current.id ? " is-active" : ""}" data-open-subview="${t.id}">${esc(t.label)}</button>`).join("")}
+    `;
+    $("subviewCard").innerHTML = `
+      <h3>${esc(current.label)}（二级子页签示意）</h3>
+      <p>${esc(current.desc)}。正式接入时完全复用现有 <code>AiModuleView</code> 与对应组件，顶部保留「← 返回 AI 对话」一键闭环。</p>
+      <button type="button" class="ai-artifact-open-btn" id="subviewBackInlineBtn">← 返回 AI 对话工作台</button>
+    `;
+  }
+
+  function renderCopyDiffTable() {
+    $("copyTableBody").innerHTML = `
+      <p style="margin:0 0 12px;font-size:13px;color:var(--ink-2);">以下对照表涵盖本次重设的 18 项核心字样优化；所有改动仅面向界面展示，不触碰 API 字段、路由、权限或数据库标识。您也可以关闭弹窗，直接用顶部「新字样 / 对照：旧版字样」按钮实时切看效果。</p>
+      <table class="ai-copy-table">
+        <thead><tr><th style="width:96px;">所属区域</th><th style="width:24%;">现版字样</th><th style="width:28%;">建议新字样</th><th>参考来源与优化理由</th></tr></thead>
+        <tbody>
+          ${COPY_DIFF_ROWS.map(([area, oldTxt, newTxt, reason]) => `
+            <tr>
+              <td><strong>${esc(area)}</strong></td>
+              <td><span class="copy-old">${esc(oldTxt)}</span></td>
+              <td><span class="copy-new">${esc(newTxt)}</span></td>
+              <td style="color:var(--ink-2);">${esc(reason)}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function autoResizeInput() {
+    const el = $("composerInput");
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }
+
+  function sendDemoMessage(overrideText) {
+    const inp = $("composerInput");
+    const text = (overrideText !== undefined ? overrideText : inp.value).trim();
+    if (!text && !state.pendingImages.length && !state.pendingFiles.length) return;
+    if (state.sending) return;
+
+    let conv = activeConv();
+    if (!conv) {
+      const id = `c-${Date.now()}`;
+      conv = {
+        id,
+        mode: state.mode,
+        title: (text || "图片识图分析").slice(0, 18),
+        group: "今天",
+        dateText: "12/03",
+        pinned: false,
+        status: "",
+        messages: [],
+      };
+      state.conversations.unshift(conv);
+      state.activeConvId = id;
+    } else if (conv.messages.length === 0) {
+      conv.title = (text || "图片识图分析").slice(0, 18);
+    }
+
+    const userMsg = {
+      id: `u-${Date.now()}`,
+      role: "user",
+      time: "刚刚",
+      attachments: [
+        ...state.pendingImages.map((img) => ({ name: img.name, size: img.size })),
+        ...state.pendingFiles.map((f) => ({ name: f.name, size: f.size })),
+      ],
+      content: text || "请帮我分析这份附件的内容与重点。",
+    };
+    conv.messages.push(userMsg);
+    inp.value = "";
+    state.pendingImages = [];
+    state.pendingFiles = [];
+    autoResizeInput();
+
+    const liveId = `a-${Date.now()}`;
+    const liveMsg = {
+      id: liveId,
+      role: "assistant",
+      time: "刚刚",
+      live: true,
+      steps: [
+        { title: "核对数据新鲜度与权限范围", status: "running", duration: "进行中", rows: "—", args: `模式：${state.mode === "agent" ? "智能体" : "对话"} · 模型：${currentModel().name}` },
+      ],
+      contentHtml: "<p>正在整理分析思路…</p>",
+    };
+    conv.messages.push(liveMsg);
+    state.sending = true;
+    renderAll();
+    $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
+
+    window.setTimeout(() => {
+      liveMsg.live = false;
+      liveMsg.steps = [
+        { title: "核对数据新鲜度与权限范围", status: "done", duration: "54ms", rows: "全店授权", args: "已完成权限与口径版本检查" },
+        { title: "聚合业务指标（合成演示）", status: "done", duration: "136ms", rows: "5 行", args: `Thinking：${currentThink().label}` },
+      ];
+      liveMsg.exec = { duration: "1.3s", input: "8,640", output: "290", cached: "6,200 (72%)", calls: "1 / 2", version: "v6 · 通用口径" };
+      liveMsg.hasArtifact = true;
+      liveMsg.contentHtml = `
+        <p>已收到您的问题：<strong>「${esc(userMsg.content)}」</strong>（以下为离线排版方案的合成演示回复，未调用真实后端或付费模型）：</p>
+        <ul>
+          <li>当前预览排版：<strong>${esc($("styleTagLabel").textContent.replace("当前预览：", ""))}</strong></li>
+          <li>当前模式与配置：<strong>${esc(state.mode === "agent" ? c().modeAgent : c().modeChat)}</strong> · 模型 <code>${esc(currentModel().name)}</code> · Thinking <code>${esc(currentThink().label)}</code></li>
+          <li>您可以继续点击上方方案对比条切换 <strong>方案 A / B / C</strong> 或切换 <strong>新旧字样</strong>，直观比较每处细节。</li>
+        </ul>
+      `;
+      state.sending = false;
+      renderAll();
+      $("chatScroll").scrollTop = $("chatScroll").scrollHeight;
+    }, 520);
+  }
+
+  function renderAll() {
+    document.body.setAttribute("data-layout", state.layout);
+    document.body.setAttribute("data-copy", state.copyMode);
+    $("aiShell").classList.toggle("is-side-collapsed", state.sideCollapsed);
+    $("aiShell").classList.toggle("is-mobile-side-open", state.mobileSideOpen);
+    $("detailsDrawer").classList.toggle("is-open", state.detailsOpen);
+
+    // 同步预览控制条高亮
+    document.querySelectorAll("[data-set-layout]").forEach((b) => b.classList.toggle("is-active", b.getAttribute("data-set-layout") === state.layout));
+    document.querySelectorAll("[data-set-copy]").forEach((b) => b.classList.toggle("is-active", b.getAttribute("data-set-copy") === state.copyMode));
+
+    const conv = activeConv();
+    const sceneKey = !conv || conv.messages.length === 0 ? "empty" : (state.mode === "agent" ? "agent" : "chat");
+    document.querySelectorAll("[data-set-scene]").forEach((b) => b.classList.toggle("is-active", b.getAttribute("data-set-scene") === sceneKey));
+
+    renderSidebarFeatures();
+    renderHistory();
+    renderHeaderAndComposer();
+    renderMessages();
+    renderCanvas();
+    renderSubview();
+  }
+
+  /* ===================== 事件委托绑定 ===================== */
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+
+    const toastEl = target.closest("[data-toast]");
+    if (toastEl) {
+      showToast(toastEl.getAttribute("data-toast"));
+      return;
+    }
+
+    const layoutBtn = target.closest("[data-set-layout]");
+    if (layoutBtn) {
+      state.layout = layoutBtn.getAttribute("data-set-layout");
+      closeAllPopovers();
+      renderAll();
+      return;
+    }
+
+    const copyBtn = target.closest("[data-set-copy]");
+    if (copyBtn) {
+      state.copyMode = copyBtn.getAttribute("data-set-copy");
+      renderAll();
+      showToast(state.copyMode === "new" ? "已切换为：新字样（产品级中文）" : "已切换为：旧版字样（用于对比）");
+      return;
+    }
+
+    const sceneBtn = target.closest("[data-set-scene]");
+    if (sceneBtn) {
+      const scene = sceneBtn.getAttribute("data-set-scene");
+      state.activeSubview = "";
+      if (scene === "empty") {
+        state.activeConvId = "";
+        state.mode = "chat";
+        state.canvasOpen = false;
+      } else if (scene === "chat") {
+        state.activeConvId = "c-1";
+        state.mode = "chat";
+        state.canvasOpen = true;
+      } else if (scene === "agent") {
+        state.activeConvId = "c-2";
+        state.mode = "agent";
+        state.canvasOpen = false;
+      }
+      closeAllPopovers();
+      renderAll();
+      return;
+    }
+
+    const sideFilterBtn = target.closest("[data-side-filter]");
+    if (sideFilterBtn) {
+      state.sideFilter = sideFilterBtn.getAttribute("data-side-filter");
+      document.querySelectorAll("[data-side-filter]").forEach((b) => b.classList.toggle("is-active", b === sideFilterBtn));
+      renderHistory();
+      return;
+    }
+
+    const subviewBtn = target.closest("[data-open-subview]");
+    if (subviewBtn) {
+      state.activeSubview = subviewBtn.getAttribute("data-open-subview");
+      state.mobileSideOpen = false;
+      renderSubview();
+      return;
+    }
+
+    if (target.closest("#backToChatBtn, #subviewBackInlineBtn, #mastAiBtn")) {
+      state.activeSubview = "";
+      renderSubview();
+      return;
+    }
+
+    const selectConvBtn = target.closest("[data-select-conv]");
+    if (selectConvBtn) {
+      const id = selectConvBtn.getAttribute("data-select-conv");
+      const conv = state.conversations.find((item) => item.id === id);
+      if (conv) {
+        state.activeConvId = conv.id;
+        state.mode = conv.mode;
+        state.activeSubview = "";
+        state.mobileSideOpen = false;
+        state.canvasOpen = conv.id === "c-1";
+        renderAll();
+      }
+      return;
+    }
+
+    const renameBtn = target.closest("[data-act-rename]");
+    if (renameBtn) {
+      state.renamingId = renameBtn.getAttribute("data-act-rename");
+      renderHistory();
+      return;
+    }
+
+    const pinBtn = target.closest("[data-act-pin]");
+    if (pinBtn) {
+      const id = pinBtn.getAttribute("data-act-pin");
+      const conv = state.conversations.find((item) => item.id === id);
+      if (conv) {
+        conv.pinned = !conv.pinned;
+        renderAll();
+        showToast(conv.pinned ? "已置顶对话" : "已取消置顶");
+      }
+      return;
+    }
+
+    const delBtn = target.closest("[data-act-delete]");
+    if (delBtn) {
+      const id = delBtn.getAttribute("data-act-delete");
+      state.conversations = state.conversations.filter((item) => item.id !== id);
+      if (state.activeConvId === id) {
+        state.activeConvId = state.conversations[0]?.id || "";
+      }
+      renderAll();
+      showToast("已删除演示对话");
+      return;
+    }
+
+    const modeBtn = target.closest("[data-switch-mode]");
+    if (modeBtn) {
+      state.mode = modeBtn.getAttribute("data-switch-mode");
+      closeAllPopovers();
+      renderAll();
+      return;
+    }
+
+    const pickModelBtn = target.closest("[data-pick-model]");
+    if (pickModelBtn) {
+      state.modelId = pickModelBtn.getAttribute("data-pick-model");
+      closeAllPopovers();
+      renderHeaderAndComposer();
+      showToast(`已切换模型：${currentModel().name}`);
+      return;
+    }
+
+    const pickThinkBtn = target.closest("[data-pick-think]");
+    if (pickThinkBtn) {
+      state.thinkLevel = pickThinkBtn.getAttribute("data-pick-think");
+      closeAllPopovers();
+      renderHeaderAndComposer();
+      return;
+    }
+
+    const pickPermBtn = target.closest("[data-pick-perm]");
+    if (pickPermBtn) {
+      state.agentPerm = pickPermBtn.getAttribute("data-pick-perm");
+      closeAllPopovers();
+      renderHeaderAndComposer();
+      return;
+    }
+
+    const starterBtn = target.closest("[data-starter-prompt]");
+    if (starterBtn) {
+      const prompt = starterBtn.getAttribute("data-starter-prompt");
+      $("composerInput").value = prompt;
+      autoResizeInput();
+      renderHeaderAndComposer();
+      $("composerInput").focus();
+      return;
+    }
+
+    const canvasViewBtn = target.closest("[data-canvas-view]");
+    if (canvasViewBtn) {
+      state.canvasView = canvasViewBtn.getAttribute("data-canvas-view");
+      renderCanvas();
+      return;
+    }
+
+    const openCanvasBtn = target.closest("[data-open-canvas]");
+    if (openCanvasBtn) {
+      state.canvasView = openCanvasBtn.getAttribute("data-open-canvas") || "bar";
+      state.canvasOpen = true;
+      state.detailsOpen = false;
+      renderAll();
+      return;
+    }
+
+    const copyMsgBtn = target.closest("[data-copy-msg]");
+    if (copyMsgBtn) {
+      showToast("已复制回答正文（演示）");
+      return;
+    }
+
+    if (target.closest("[data-copy-tsv]")) {
+      showToast("已复制 TSV 表格，可直接粘贴至 Excel");
+      return;
+    }
+
+    if (target.closest("[data-copy-code]")) {
+      showToast("已复制 SQL 代码片段");
+      return;
+    }
+
+    const execBtn = target.closest("[data-toggle-exec]");
+    if (execBtn) {
+      const id = execBtn.getAttribute("data-toggle-exec");
+      state.openExecId = state.openExecId === id ? "" : id;
+      renderMessages();
+      return;
+    }
+
+    const memBtn = target.closest("[data-open-memory]");
+    if (memBtn) {
+      $("memKey").value = (activeConv()?.title || "经营分析偏好").slice(0, 32);
+      $("memContent").value = "汇报品类经营表现时，优先按净销售额和大毛利率双维对比，并标注数据截止日期与排除刷刷仓口径。";
+      $("memoryModalMask").classList.add("is-open");
+      return;
+    }
+
+    const lbBtn = target.closest("[data-open-lightbox]");
+    if (lbBtn) {
+      $("lightboxTitle").textContent = lbBtn.getAttribute("data-open-lightbox");
+      $("lightboxModalMask").classList.add("is-open");
+      return;
+    }
+
+    const closeModalBtn = target.closest("[data-close-modal]");
+    if (closeModalBtn) {
+      $(closeModalBtn.getAttribute("data-close-modal"))?.classList.remove("is-open");
+      return;
+    }
+
+    const rmImgBtn = target.closest("[data-remove-img]");
+    if (rmImgBtn) {
+      const id = rmImgBtn.getAttribute("data-remove-img");
+      state.pendingImages = state.pendingImages.filter((i) => i.id !== id);
+      renderHeaderAndComposer();
+      return;
+    }
+
+    const rmFileBtn = target.closest("[data-remove-file]");
+    if (rmFileBtn) {
+      const id = rmFileBtn.getAttribute("data-remove-file");
+      state.pendingFiles = state.pendingFiles.filter((f) => f.id !== id);
+      renderHeaderAndComposer();
+      return;
+    }
+
+    if (target.closest("#removePageCtxBtn")) {
+      state.pageContext = false;
+      renderHeaderAndComposer();
+      return;
+    }
+
+    // 点外部自动关闭 Popover 和 Exec 气泡
+    if (!target.closest(".ai-ctl-wrap, .ai-title-menu-wrap, .ai-top-model-wrap")) {
+      closeAllPopovers();
+    }
+    if (!target.closest("[data-toggle-exec], .ai-exec-pop") && state.openExecId) {
+      state.openExecId = "";
+      renderMessages();
+    }
+  });
+
+  document.addEventListener("submit", (event) => {
+    const form = event.target instanceof HTMLFormElement ? event.target : null;
+    if (!form || !form.matches(".ai-rename-form")) return;
+    event.preventDefault();
+    const id = form.getAttribute("data-rename-id");
+    const next = $("renameInput")?.value.trim();
+    const conv = state.conversations.find((item) => item.id === id);
+    if (conv && next) conv.title = next;
+    state.renamingId = "";
+    renderAll();
+  });
+
+  document.addEventListener("mousedown", (event) => {
+    const item = event.target instanceof Element ? event.target.closest("[data-mention-idx]") : null;
+    if (!item) return;
+    event.preventDefault();
+    applyMention(Number(item.getAttribute("data-mention-idx")));
+  });
+
+  // 具名按钮事件
+  $("hidePreviewBarBtn").addEventListener("click", () => {
+    $("previewBar").classList.add("is-collapsed");
+    $("reopenPreviewBarBtn").classList.add("is-visible");
+  });
+  $("reopenPreviewBarBtn").addEventListener("click", () => {
+    $("previewBar").classList.remove("is-collapsed");
+    $("reopenPreviewBarBtn").classList.remove("is-visible");
+  });
+  $("openCopyTableBtn").addEventListener("click", () => {
+    renderCopyDiffTable();
+    $("copyTableModalMask").classList.add("is-open");
+  });
+  $("newChatBtn").addEventListener("click", () => {
+    state.activeConvId = "";
+    state.activeSubview = "";
+    state.agentPanel = "chat";
+    state.canvasOpen = false;
+    state.mobileSideOpen = false;
+    renderAll();
+    $("composerInput").focus();
+  });
+  $("collapseSideBtn").addEventListener("click", () => {
+    if (window.matchMedia("(max-width:760px)").matches) state.mobileSideOpen = false;
+    else state.sideCollapsed = true;
+    renderAll();
+  });
+  $("expandSideBtn").addEventListener("click", () => {
+    if (window.matchMedia("(max-width:760px)").matches) state.mobileSideOpen = !state.mobileSideOpen;
+    else state.sideCollapsed = false;
+    renderAll();
+  });
+  $("mobileBackdrop").addEventListener("click", () => {
+    state.mobileSideOpen = false;
+    renderAll();
+  });
+  $("toggleToolsBtn").addEventListener("click", () => {
+    state.toolsCollapsed = !state.toolsCollapsed;
+    renderSidebarFeatures();
+  });
+  $("historySearch").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    renderHistory();
+  });
+  $("openConfigBtn").addEventListener("click", () => {
+    state.activeSubview = "configuration";
+    renderSubview();
+  });
+
+  $("titleMenuTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("titlePopover", e.currentTarget); });
+  $("topModelTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("topModelPopover", e.currentTarget); });
+  $("addAttachBtn").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("attachPopover", e.currentTarget); });
+  $("thinkTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("thinkPopover", e.currentTarget); });
+  $("permTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("permPopover", e.currentTarget); });
+  $("modelTrigger").addEventListener("click", (e) => { e.stopPropagation(); togglePopover("modelPopover", e.currentTarget); });
+
+  const addDemoImage = () => {
+    state.pendingImages.push({ id: `img-${Date.now()}`, name: "商用切片机主图.png", size: "214 KB" });
+    closeAllPopovers();
+    renderHeaderAndComposer();
+    showToast("已添加演示图片；切至「特能志 · 文本分析」可测试视觉防呆提示");
+  };
+  const addDemoFile = () => {
+    state.pendingFiles.push({ id: `file-${Date.now()}`, name: "11月推广明细表.xlsx", size: "128 KB" });
+    closeAllPopovers();
+    renderHeaderAndComposer();
+    showToast("已添加演示文件：11月推广明细表.xlsx");
+  };
+
+  $("quickAddImageBtn").addEventListener("click", addDemoImage);
+  $("quickAddFileBtn").addEventListener("click", addDemoFile);
+  $("slashSkillBtn").addEventListener("click", () => {
+    closeAllPopovers();
+    const inp = $("composerInput");
+    inp.value = "/技能";
+    state.mentionDismissed = false;
+    state.mentionActiveIdx = 0;
+    renderMentions();
+    renderHeaderAndComposer();
+    inp.focus();
+  });
+
+  $("titleActionRename").addEventListener("click", () => {
+    closeAllPopovers();
+    if (activeConv()) {
+      state.sideCollapsed = false;
+      state.renamingId = state.activeConvId;
+      renderAll();
+    }
+  });
+  $("titleActionPin").addEventListener("click", () => {
+    closeAllPopovers();
+    const conv = activeConv();
+    if (conv) { conv.pinned = !conv.pinned; renderAll(); showToast(conv.pinned ? "已置顶对话" : "已取消置顶"); }
+  });
+  $("titleActionDetails").addEventListener("click", () => {
+    closeAllPopovers();
+    state.detailsOpen = true;
+    state.canvasOpen = false;
+    renderAll();
+  });
+
+  $("demoAddImageBtn").addEventListener("click", addDemoImage);
+  $("demoAddFileBtn").addEventListener("click", addDemoFile);
+  $("demoAddPageCtxBtn").addEventListener("click", () => {
+    state.pageContext = true;
+    closeAllPopovers();
+    renderHeaderAndComposer();
+  });
+  $("demoInsertAtBtn").addEventListener("click", () => {
+    closeAllPopovers();
+    const inp = $("composerInput");
+    inp.value = (inp.value ? inp.value + " " : "") + "@";
+    state.mentionDismissed = false;
+    state.mentionActiveIdx = 0;
+    renderMentions();
+    renderHeaderAndComposer();
+    inp.focus();
+  });
+  $("switchVisionBtn").addEventListener("click", () => {
+    state.modelId = "m-sonnet";
+    renderHeaderAndComposer();
+    showToast("已切换至视觉模型：Sonnet 4.5");
+  });
+
+  $("headerCanvasBtn").addEventListener("click", () => {
+    state.canvasOpen = !state.canvasOpen;
+    if (state.canvasOpen) state.detailsOpen = false;
+    renderAll();
+  });
+  $("closeCanvasBtn").addEventListener("click", () => {
+    state.canvasOpen = false;
+    renderAll();
+  });
+  $("canvasMetricSelect").addEventListener("change", (e) => {
+    state.canvasMetric = e.target.value;
+    renderCanvas();
+  });
+  $("canvasExportBtn").addEventListener("click", () => showToast("已复制画布明细数据（演示）"));
+
+  $("detailsBtn").addEventListener("click", () => {
+    state.detailsOpen = !state.detailsOpen;
+    if (state.detailsOpen) state.canvasOpen = false;
+    renderAll();
+  });
+  $("closeDetailsBtn").addEventListener("click", () => {
+    state.detailsOpen = false;
+    renderAll();
+  });
+  $("refreshBtn").addEventListener("click", () => showToast("已刷新当前对话记录（合成演示）"));
+  $("reconnectBtn").addEventListener("click", () => showToast("执行环境连接正常（合成演示）"));
+
+  $("saveMemoryConfirmBtn").addEventListener("click", () => {
+    $("memoryModalMask").classList.remove("is-open");
+    showToast("已保存为个人记忆（离线演示，未写入数据库）");
+  });
+
+  $("sendBtn").addEventListener("click", () => sendDemoMessage());
+
+  const composerInput = $("composerInput");
+  composerInput.addEventListener("input", () => {
+    state.mentionDismissed = false;
+    state.mentionActiveIdx = 0;
+    autoResizeInput();
+    renderMentions();
+    renderHeaderAndComposer();
+  });
+  composerInput.addEventListener("keydown", (e) => {
+    const menu = $("mentionsMenu");
+    if (menu.classList.contains("is-open")) {
+      if (e.key === "Escape") { e.preventDefault(); state.mentionDismissed = true; menu.classList.remove("is-open"); return; }
+      if (e.key === "ArrowDown") { e.preventDefault(); state.mentionActiveIdx += 1; renderMentions(); return; }
+      if (e.key === "ArrowUp") { e.preventDefault(); state.mentionActiveIdx -= 1; renderMentions(); return; }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        const items = menu._currentItems || [];
+        if (items.length) applyMention(((state.mentionActiveIdx % items.length) + items.length) % items.length);
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendDemoMessage();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.renamingId) { state.renamingId = ""; renderHistory(); }
+      closeAllPopovers();
+      document.querySelectorAll(".ai-modal-mask.is-open").forEach((m) => m.classList.remove("is-open"));
+    }
+    if (e.altKey && e.key.toLowerCase() === "n") {
+      e.preventDefault();
+      $("newChatBtn").click();
+    }
+  });
+
+  window.addEventListener("resize", () => renderHeaderAndComposer());
+
+  // 初始渲染
+  renderAll();
+})();
+</script>
+</body>
+</html>

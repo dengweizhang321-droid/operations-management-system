@@ -16,12 +16,14 @@ export type ComposerSuggestion = {
 };
 
 const SLASH_COMMANDS: ComposerSuggestion[] = [
-  { id: "cmd-review", trigger: "/", label: "/review 经营复盘模式", hint: "切换为结论先行、对比变化与行动建议", badge: "角色", apply: { kind: "preset", preset: "review" } },
-  { id: "cmd-report", trigger: "/", label: "/report 报告撰写模式", hint: "按“概述、关键数据、分析、建议”结构化输出", badge: "角色", apply: { kind: "preset", preset: "report" } },
-  { id: "cmd-data", trigger: "/", label: "/data 数据核对模式", hint: "只列查询口径、事实与缺口，不做推断", badge: "角色", apply: { kind: "preset", preset: "data" } },
-  { id: "cmd-general", trigger: "/", label: "/general 通用助理模式", hint: "恢复默认对话角色", badge: "角色", apply: { kind: "preset", preset: "general" } },
   { id: "cmd-new", trigger: "/", label: "/new 开启新话题", hint: "插入上下文断点，保留历史但不带入后续推理", badge: "快捷", apply: { kind: "replace", text: "新话题" } },
-  { id: "cmd-help", trigger: "/", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读工具", badge: "快捷", apply: { kind: "replace", text: "帮助" } },
+  { id: "cmd-help", trigger: "/", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读查询工具", badge: "快捷", apply: { kind: "replace", text: "帮助" } },
+];
+
+const BUILTIN_SKILL_SHORTCUTS: ComposerSuggestion[] = [
+  { id: "builtin-review", trigger: "/", label: "/技能:月度经营复盘", hint: "按店铺与品类复盘净销售额、销量与大毛利率变化", badge: "技能", apply: { kind: "replace", text: "请按店铺与品类复盘本期净销售额、销量与大毛利率变化：" } },
+  { id: "builtin-stock", trigger: "/", label: "/技能:多仓库存预警", hint: "盘点京东仓、天猫履约仓、广东仓与自营仓缺货风险", badge: "技能", apply: { kind: "replace", text: "请核对京东仓、天猫履约仓、广东仓与自营仓的紧急补货与缺货预警 SKU：" } },
+  { id: "builtin-promo", trigger: "/", label: "/技能:推广投产诊断", hint: "拆分重点店铺推广花费、成交与投产比异常", badge: "技能", apply: { kind: "replace", text: "请诊断近 7 天重点店铺推广花费与投产比异常原因：" } },
 ];
 
 const AT_MENTIONS: ComposerSuggestion[] = [
@@ -65,23 +67,31 @@ export function ComposerSuggestionMenu({
     const skillCommands: ComposerSuggestion[] = (extraSkills ?? []).map((skill) => ({
       id: `skill-${skill.id}`,
       trigger: "/",
-      label: `/skill:${skill.id}`,
-      hint: skill.description || skill.name,
+      label: `/技能:${skill.name}`,
+      hint: `${skill.description || skill.name}（/skill:${skill.id}）`,
       badge: "技能",
       apply: { kind: "replace", text: `/skill:${skill.id} ` },
     }));
-    const pool = trigger.trigger === "/" ? [...skillCommands, ...SLASH_COMMANDS] : AT_MENTIONS;
+    const slashPool = skillCommands.length > 0
+      ? [...skillCommands, ...SLASH_COMMANDS]
+      : [...BUILTIN_SKILL_SHORTCUTS, ...SLASH_COMMANDS];
+    const pool = trigger.trigger === "/" ? slashPool : AT_MENTIONS;
     if (!trigger.keyword) return pool.slice(0, 8);
     const kw = trigger.keyword;
+    const normalizedKw = kw.replace(/^(技能|skill)[:：]?/, "");
+    const skillOnly = kw.startsWith("技能") || kw.startsWith("skill");
     return pool
-      .filter((item) =>
-        item.label.toLowerCase().includes(kw)
-        || item.hint.toLowerCase().includes(kw)
-        || (item.badge ?? "").toLowerCase().includes(kw),
-      )
+      .filter((item) => {
+        if (skillOnly && item.badge !== "技能") return false;
+        if (!normalizedKw) return true;
+        return item.label.toLowerCase().includes(normalizedKw)
+          || item.hint.toLowerCase().includes(normalizedKw)
+          || (item.badge ?? "").toLowerCase().includes(normalizedKw);
+      })
       .sort((a, b) => {
-        const aLabel = a.label.toLowerCase().includes(kw) ? 1 : 0;
-        const bLabel = b.label.toLowerCase().includes(kw) ? 1 : 0;
+        if (!normalizedKw) return 0;
+        const aLabel = a.label.toLowerCase().includes(normalizedKw) ? 1 : 0;
+        const bLabel = b.label.toLowerCase().includes(normalizedKw) ? 1 : 0;
         return bLabel - aLabel;
       })
       .slice(0, 8);
@@ -91,9 +101,9 @@ export function ComposerSuggestionMenu({
   const safeIndex = ((activeIndex % items.length) + items.length) % items.length;
 
   return (
-    <div className="ai-composer-mentions" role="listbox" aria-label={trigger.trigger === "/" ? "快捷命令" : "引用业务上下文"}>
+    <div className="ai-composer-mentions" role="listbox" aria-label={trigger.trigger === "/" ? "技能与快捷指令" : "引用业务上下文"}>
       <div className="ai-composer-mentions-head">
-        <span>{trigger.trigger === "/" ? "快捷命令 · 按 Enter 选择" : "引用系统业务上下文 · 按 Enter 插入"}</span>
+        <span>{trigger.trigger === "/" ? "/技能 与快捷指令 · 按 Enter 选择" : "引用系统业务上下文 · 按 Enter 插入"}</span>
         <small>Esc 关闭</small>
       </div>
       {items.map((item, idx) => (
