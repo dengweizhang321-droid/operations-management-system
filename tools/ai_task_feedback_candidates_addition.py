@@ -280,14 +280,15 @@ def publish_installed(runtime, operation, folder, plan):
     return value
 
 
-def check_database(connection, base, *, permissions=True, empty=False, expected=None):
+def check_database(connection, base, *, permissions=True, parent_permissions=None, empty=False, expected=None):
     from django.db.migrations.executor import MigrationExecutor
     from django.db.migrations.recorder import MigrationRecorder
     from postgres_no_key_backup import verify_receipt_generation
     with connection.cursor() as cursor:
-        if verify_receipt_generation(cursor, ai_task_feedback_permissions=permissions) != 158:
+        if verify_receipt_generation(cursor, ai_task_feedback_permissions=permissions,
+                                      workflow_automation_permissions=parent_permissions) != 158:
             raise ValueError("AiTaskFeedbackCandidates schema catalogue is incomplete")
-        verify_catalog(cursor, permissions=permissions)
+        verify_catalog(cursor, permissions=permissions, parent_permissions=parent_permissions)
         if empty:
             verify_initial_values(cursor)
         if expected is not None and preservation(cursor) != expected:

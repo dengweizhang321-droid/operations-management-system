@@ -242,6 +242,26 @@
         "OWNER",
         "UPDATE",
         false
+      ],
+      [
+        "teruisi_workflow_reader",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "INSERT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "UPDATE",
+        false
       ]
     ],
     "columnAcl": [],
@@ -454,6 +474,26 @@
       ],
       [
         "OWNER",
+        "UPDATE",
+        false
+      ],
+      [
+        "teruisi_workflow_reader",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "INSERT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
         "UPDATE",
         false
       ]
@@ -809,6 +849,26 @@
         "OWNER",
         "UPDATE",
         false
+      ],
+      [
+        "teruisi_workflow_reader",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "INSERT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "UPDATE",
+        false
       ]
     ],
     "columnAcl": [],
@@ -1055,6 +1115,16 @@
         "OWNER",
         "UPDATE",
         false
+      ],
+      [
+        "teruisi_workflow_reader",
+        "SELECT",
+        false
+      ],
+      [
+        "teruisi_workflow_writer",
+        "SELECT",
+        false
       ]
     ],
     "columnAcl": [],
@@ -1086,6 +1156,14 @@
         "USAGE",
         false,
         "OWNER"
+      ],
+      [
+        "teruisi_sales_owner",
+        "S",
+        "p",
+        "USAGE",
+        false,
+        "teruisi_workflow_writer"
       ]
     ]
   }

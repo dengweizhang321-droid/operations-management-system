@@ -79,8 +79,22 @@ def digest(value):
 
 
 def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_permissions=True, unified_task_permissions=True,
-                              subdivision_permissions=True):
-    """Exact closed catalogues and schema, never a row-count admission shortcut."""
+                              subdivision_permissions=True, workflow_automation_permissions=None):
+    """Exact closed catalogues and schema, never a row-count admission shortcut.
+
+    ``workflow_automation_permissions=None`` (the default) auto-detects which
+    of the two reviewed ACL states (owner-only "before" vs fully-provisioned
+    "after", see tools/workflow_automation_catalog.py's module docstring) the
+    four automation_* tables are actually in, via
+    ``workflow_automation_catalog.grant_installed`` (the single canonical
+    probe; this module no longer keeps its own duplicate of it), and verifies
+    an exact match against that detected state -- never a
+    relaxed "accept either" comparison. Passing an explicit True/False instead
+    (as every existing migration/rehearsal/candidate call site for the other
+    four `*_permissions` parameters already does for its own generation) keeps
+    asserting one specific state regardless of the live ACL, for a caller that
+    deliberately wants that stricter check (e.g. a rehearsal proving the
+    pre-provisioning state is exactly right before provisioning runs)."""
     _require_django_app_registry()
     from integration_migration_plan import load_policy, LEGACY_CATALOGUE_SHA256, DELTA_STEP
     policy = load_policy(Path(__file__).resolve().parents[1] / "config/integration-migration-policy-v3.json")
@@ -112,7 +126,8 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     generation153 = sorted([*generation152, *native_steps])
     from sales_preflight_catalog import STEPS as sales_preflight_steps, verify_index
     generation154 = sorted([*generation153, *sales_preflight_steps])
-    from workflow_automation_catalog import STEPS as workflow_automation_steps, verify_tables as verify_workflow_automation_tables
+    from workflow_automation_catalog import (STEPS as workflow_automation_steps,
+        verify_tables as verify_workflow_automation_tables, grant_installed as workflow_automation_grant_installed)
     # Two steps in one generation: 0010's RunPython seeds the registry rows into
     # the table 0009 creates, so 155 is not a separately installable state.
     generation156 = sorted([*generation154, *workflow_automation_steps])
@@ -138,8 +153,20 @@ def verify_receipt_generation(cursor, *, jd_permissions=True, ai_task_feedback_p
     workflow_automation_installed = receipts in (generation156, generation158, generation159, generation162, generation163)
     sales_preflight_installed = receipts in (generation154, generation156, generation158, generation159, generation162, generation163)
     verify_index(cursor, installed=sales_preflight_installed)
+    # Unlike the three generations above (which have carried their own
+    # "owner-only vs provisioned" distinction since they were added),
+    # workflow_automation/156 never needed one until the 2026-12-03
+    # jd-logistics task-queue unit issued its first role grant on these four
+    # tables. See verify_receipt_generation's own docstring and
+    # workflow_automation_catalog.grant_installed for why this one detects
+    # the live ACL by default instead of assuming a fixed state like the
+    # other four.
+    resolved_workflow_automation_permissions = (
+        workflow_automation_grant_installed(cursor) if workflow_automation_permissions is None
+        else workflow_automation_permissions
+    )
     verify_workflow_automation_tables(cursor, installed=workflow_automation_installed,
-                                      permissions=workflow_automation_installed)
+                                      permissions=workflow_automation_installed and resolved_workflow_automation_permissions)
     native_installed = receipts in (generation153, generation154, generation156, generation158, generation159, generation162, generation163)
     business_installed = receipts in (generation152, generation153, generation154, generation156, generation158, generation159, generation162, generation163)
     workspace_installed = receipts in (generation151, generation152, generation153, generation154, generation156, generation158, generation159, generation162, generation163)

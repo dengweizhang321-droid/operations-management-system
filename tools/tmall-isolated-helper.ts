@@ -25,6 +25,13 @@ const workflowHeader = "x-teruisi-workflow-key";
 const tmallRoutes = new Set(["/plan", "/plan-backfill", "/plan-seven-day-backfill-v1", "/next-day", "/fetch", "/import", "/promotion", "/promotion-direct-v1", "/product-master", "/product-master-direct-v1"]);
 const legacyPrefixes = ["/jd/", "/jd-market/", "/jd-promotion/", "/jd-promotion-cut-meat/", "/jd-logistics/", "/tmall-warehouse/", "/jackyun/"];
 export type SlotIdentity = { key: string; storeKey: string | null; workflow: string; executionId: string; scheduledAt?: string };
+/** Type of `serveIsolatedHelper`'s returned `runInternalTask` (see there for the
+ * full admission contract). Exported so a main-thread caller outside this module
+ * (the autoimport scheduler) can type its own dependency on it without importing
+ * the whole `serveIsolatedHelper` return shape. */
+export type RunInternalTask = (
+  identity: Omit<SlotIdentity, "key" | "storeKey">, route: string, headers: Record<string, string>,
+) => Promise<{ status: "granted"; response: { status: number; body: unknown } } | { status: "waiting" | "rejected"; reason?: string }>;
 export type HelperSlot = { port: number; token: string; stop: () => Promise<unknown> };
 export type SlotRecord = SlotIdentity & { status: "starting" | "running" | "closing" | "quarantined"; stage: string; ready: Promise<HelperSlot>;
   instanceId: string; exited: boolean; inFlight: number;
@@ -349,6 +356,40 @@ export async function forward(request: IncomingMessage, response: ServerResponse
   } finally { record.inFlight -= 1; }
 }
 
+/** Same upstream loopback call as `forward`, for a caller that is not an
+ * `IncomingMessage`/`ServerResponse` pair (the in-process internal API below).
+ * Returns the parsed JSON body and status instead of writing an HTTP response. */
+export async function forwardInternal(route: string, headers: Record<string, string>, record: SlotRecord): Promise<{ status: number; body: unknown }> {
+  record.inFlight += 1;
+  try {
+    const slot = await record.ready;
+    if (record.status !== "running") throw new Error("helper_slot_not_running");
+    return await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      const upstream = httpRequest({ hostname: "127.0.0.1", port: slot.port, path: route, method: "POST",
+        headers: { ...headers, ...(record.scheduledAt ? { "x-teruisi-scheduled-at": record.scheduledAt } : {}), host: `127.0.0.1:${slot.port}`, connection: "close", [isolatedHelperTokenHeader]: slot.token },
+      }, result => {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        result.on("data", (part: Buffer) => {
+          bytes += part.length;
+          if (bytes > 8 * 1024 * 1024) { result.destroy(new Error("helper_slot_response_too_large")); return; }
+          chunks.push(part);
+        });
+        result.on("error", reject);
+        result.on("end", () => {
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (typeof data.stage === "string") record.stage = data.stage;
+            resolve({ status: result.statusCode ?? 502, body: data });
+          } catch { reject(new Error("helper_slot_invalid_response")); }
+        });
+      });
+      upstream.on("error", reject);
+      upstream.end();
+    });
+  } finally { record.inFlight -= 1; }
+}
+
 export async function serveIsolatedHelper(options: {
   port: number; entryFile: string; allowedStores: ReadonlySet<string>;
   mutableRoot: string;
@@ -514,5 +555,71 @@ export async function serveIsolatedHelper(options: {
     server.once("error", reject);
     server.listen(options.port, "127.0.0.1", resolve);
   });
-  return { ok: true, stage: "serve", address: "127.0.0.1", port: options.port, oneShot: false, isolationProtocol: isolatedHelperProtocol };
+  return { ok: true, stage: "serve", address: "127.0.0.1", port: options.port, oneShot: false, isolationProtocol: isolatedHelperProtocol,
+    /**
+     * In-process entry point for a caller that already runs inside this helper's
+     * main thread (the autoimport scheduler, see `tools/autoimport/scheduler.ts`) and
+     * must obtain the *exact same* mutual exclusion as a real n8n execution without
+     * impersonating one. This never goes through the loopback HTTP front door above:
+     * it calls `pool.claim`/`pool.admitBusiness`/`forwardInternal` directly, so it is
+     * not subject to `admitPiBusinessN8nNode` (which requires a numeric n8n execution
+     * id resolvable in the local n8n SQLite database — meaningless for a backend task
+     * id) or any other n8n-specific precondition in the HTTP handler above. Those
+     * preconditions, and every byte of the HTTP handler's own behaviour, are
+     * untouched by this addition.
+     *
+     * Admission semantics are identical to `/coordination/claim` for a `workflow`
+     * other than "tmall"/"jackyun" (both callers end up at the same `pool.claim`):
+     * same `legacy` slot, same mutual exclusion against a concurrent n8n execution
+     * (or another internal caller), same drain check, same retired/waitReleased
+     * bookkeeping on the slot's `finish` callback. Only the admission path (skip the
+     * n8n gate) differs, not the resulting slot's lifecycle.
+     */
+    runInternalTask: (async (identity, route, headers) => {
+      const fullIdentity: SlotIdentity = { ...identity, key: "legacy", storeKey: null };
+      const decision = pool.claim(fullIdentity);
+      if (decision.status !== "granted") return { status: decision.status, reason: decision.reason };
+      // Mirrors the HTTP front door's own `/coordination/claim` handling above
+      // (`await forward(request, response, decision.slot!)`): that request blocks
+      // on `record.ready` before the worker ever receives anything, so by the
+      // time a real n8n client's claim call returns, `admitBusiness` is already
+      // guaranteed to see a `running` slot on the next (business-route) request.
+      // This caller has no second request to carry that wait, so it must await
+      // readiness itself before calling `admitBusiness` -- otherwise a slot still
+      // in `starting` would make `admitBusiness` report a false "not claimed".
+      // Anything that fails before the business route is forwarded means the
+      // task never started: report it as a rejection so the scheduler abandons
+      // (5-minute backoff) instead of leaving the backend to a 15-minute reclaim.
+      try { await decision.slot!.ready; } catch { return { status: "rejected", reason: "helper_slot_not_ready" }; }
+      // The pool-level claim above only reserves the slot and starts the worker;
+      // it never talks to the worker's own HTTP server. A real n8n client reaches
+      // that worker-side state (`claimedJdLogisticsExecutionId` etc., set by the
+      // worker's own `/coordination/claim` handler in `tools/tmall-sycm-cookie-
+      // pipeline.ts`) through a *separate* HTTP call to this same route before its
+      // business-route call. This caller must still make that worker-side claim
+      // call -- skipping it would leave the worker's own stage machine thinking
+      // no execution ever claimed it, and the business route would 409
+      // `execution_not_claimed`.
+      let claimResponse: { status: number; body: unknown };
+      try { claimResponse = await forwardInternal("/coordination/claim", { ...headers, [workflowHeader]: identity.workflow, "x-teruisi-coordination-attempt": "0" }, decision.slot!); }
+      catch { return { status: "rejected", reason: "worker_coordination_claim_failed" }; }
+      const claimBody = claimResponse.body as { ok?: boolean; coordinationStatus?: string } | null;
+      if (claimResponse.status < 200 || claimResponse.status >= 300 || !claimBody?.ok || claimBody.coordinationStatus !== "granted") {
+        return { status: "rejected", reason: "worker_coordination_claim_failed" };
+      }
+      const slot = pool.admitBusiness(fullIdentity);
+      if (!slot) return { status: "rejected", reason: "execution_not_claimed_or_store_mismatch" };
+      // Bounded like the legacy n8n run call (30 min) plus headroom, so a hung
+      // runner cannot hold the shared slot and the scheduler forever.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const response = await Promise.race([
+        forwardInternal(route, headers, slot),
+        new Promise<{ status: number; body: unknown }>(resolve => { timer = setTimeout(() => resolve({ status: 504, body: { ok: false, error: "autoimport_internal_run_timeout" } }), 40 * 60_000); }),
+      ]).finally(() => clearTimeout(timer));
+      // Release the slot right away (same route n8n calls last) instead of
+      // waiting for the 2-minute inactivity reaper. Best effort.
+      if (identity.workflow === "jd-logistics") await forwardInternal("/jd-logistics/release", headers, slot).catch(() => undefined);
+      return { status: "granted", response };
+    }) satisfies RunInternalTask,
+  };
 }

@@ -332,14 +332,22 @@ def publish_installed(runtime, operation, folder, plan):
     return value
 
 
-def check_database(connection, base, *, permissions="either", empty=False, expected=None):
+def check_database(connection, base, *, permissions="either", root_permissions=None, empty=False, expected=None):
+    """``root_permissions=None`` (the default) auto-detects the live
+    workflow_automation/156 ACL instead of assuming it is already
+    provisioned -- see sales_subdivision_edits_catalog.verify_catalog's
+    docstring. Every ordinary caller below (notably complete_database, the
+    gate reached on every ordinary service start) relies on this default;
+    only migration/rehearsal/candidate scripts name this kwarg explicitly.
+    """
     from django.db.migrations.executor import MigrationExecutor
     from django.db.migrations.recorder import MigrationRecorder
     from postgres_no_key_backup import verify_receipt_generation
     with connection.cursor() as cursor:
-        if verify_receipt_generation(cursor, subdivision_permissions=permissions) != 163:
+        if verify_receipt_generation(cursor, subdivision_permissions=permissions,
+                                      workflow_automation_permissions=root_permissions) != 163:
             raise ValueError("SalesSubdivisionEdits schema catalogue is incomplete")
-        verify_catalog(cursor, permissions=permissions)
+        verify_catalog(cursor, permissions=permissions, root_permissions=root_permissions)
         if empty:
             verify_initial_values(cursor)
         if expected is not None and preservation(cursor) != expected:

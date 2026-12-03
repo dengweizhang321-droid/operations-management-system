@@ -156,6 +156,15 @@ def claim_write_request(
             lock_active_operations_authority()
         elif authority_scope == "launch":
             lock_active_authority()
+        elif authority_scope == "autoimport":
+            # autoimport (2026-12-03 jd-logistics task-queue unit, 方案 B) has
+            # no "switched to PostgreSQL" historical migration authority of
+            # its own to lock -- automation_logical_runs/automation_attempts/
+            # automation_module_results were never a pre-PostgreSQL legacy
+            # object, so there is nothing equivalent to WorkflowWriteAuthority/
+            # WorkflowOperationsWriteAuthority to gate on. Only the ordinary
+            # writer-process/read-only checks above apply.
+            pass
         else:
             raise WorkflowApiError("运营事务写入权威范围无效", status=503)
         _lock_request_identity(request_id)

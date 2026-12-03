@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "ruleKey": "jd-logistics-daily",
+      "chain": "jd_logistics",
+      "accountKey": "jd-yiyong-director",
+      "sources": ["flow", "shop_products", "realtime_inventory", "inventory_snapshot"],
+      "schedule": { "kind": "daily", "at": "08:50" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    }
+  ]
+}

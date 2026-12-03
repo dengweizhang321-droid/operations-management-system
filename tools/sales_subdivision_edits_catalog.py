@@ -169,10 +169,16 @@ def verify_tables(cursor, *, installed=True, permissions=True):
     raise ValueError("Sales subdivision table or sequence ACL differs")
 
 
-def verify_catalog(cursor, *, installed=True, permissions=True):
+def verify_catalog(cursor, *, installed=True, permissions=True, root_permissions=None):
+    """``root_permissions`` reaches all the way down to workflow_automation/156;
+
+    see ops_query_index_catalog.verify_catalog's docstring for why it is a
+    distinct knob from this generation's own ``permissions``, and why its
+    default is ``None`` (auto-detect) rather than a fixed state.
+    """
     import ops_query_index_catalog as parent
     # Nothing in 162's closed catalogue or grants changes in any state.
-    parent.verify_catalog(cursor, installed=True, permissions=True)
+    parent.verify_catalog(cursor, installed=True, permissions=True, root_permissions=root_permissions)
     verify_tables(cursor, installed=installed, permissions=permissions)
 
 

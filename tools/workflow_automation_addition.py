@@ -286,14 +286,32 @@ def publish_installed(runtime, operation, folder, plan):
     return value
 
 
-def check_database(connection, base, *, permissions=True, seeded=False, expected=None):
+def check_database(connection, base, *, permissions=None, seeded=False, expected=None):
+    """``permissions=None`` (the default) auto-detects the live ACL via
+    ``workflow_automation_catalog.grant_installed`` instead of assuming the
+    grant is already provisioned -- a fixed True default broke every
+    ordinary caller below (install/reconcile/finalize, none of which name
+    this kwarg) during the window between schema release and ProvisionRoles
+    actually running, since right after a fresh schema-only install the
+    tables are owner-only. The pre-existing ``jd_permissions`` parameter on
+    ``verify_receipt_generation`` governs an unrelated, older generation
+    (pi_agent/150), not this one; resolving to a concrete bool first keeps
+    that unrelated chain's own behaviour exactly as before (it does not
+    itself auto-detect, and passing a raw ``None`` through would make its
+    ``if not permissions`` check silently skip ACL comparison instead).
+    """
     from django.db.migrations.executor import MigrationExecutor
     from django.db.migrations.recorder import MigrationRecorder
     from postgres_no_key_backup import verify_receipt_generation
+    from workflow_automation_catalog import grant_installed
     with connection.cursor() as cursor:
-        if verify_receipt_generation(cursor, jd_permissions=permissions) != 156:
+        resolved_permissions = grant_installed(cursor) if permissions is None else permissions
+        # jd_permissions keeps its pre-autoimport meaning (caller's explicit value,
+        # True by default); only the workflow automation ACL follows the grant state.
+        if verify_receipt_generation(cursor, jd_permissions=True if permissions is None else permissions,
+                                     workflow_automation_permissions=resolved_permissions) != 156:
             raise ValueError("WorkflowAutomation schema catalogue is incomplete")
-        verify_catalog(cursor, permissions=permissions)
+        verify_catalog(cursor, permissions=resolved_permissions)
         if seeded:
             verify_initial_values(cursor)
             verify_registry_rows(cursor)
@@ -310,7 +328,11 @@ def complete_database(root, runtime):
     receipt, _, folder, base = _verify_active_with_base(root, runtime)
     from django.db import connection
     database_identity(connection)
-    check_database(connection, base, permissions=True)
+    # Ordinary startup: this is the gate reached every time the service
+    # starts (django-local-service.ps1's migrate step), across both
+    # reviewed states, so it must auto-detect rather than assume
+    # provisioned -- see check_database's own docstring.
+    check_database(connection, base)
     return {"status": "complete", "migrationCount": receipt["migrationCount"]}
 
 

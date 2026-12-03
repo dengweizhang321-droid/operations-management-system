@@ -18,6 +18,10 @@ export const WORKFLOW_TASKS_PATH = "/api/workflow/tasks";
 export const WORKFLOW_IMPORT_CHAIN_STATUS_PATH = "/api/workflow/import-chain-status";
 export const WORKFLOW_AUTOMATION_RUNS_PATH = "/api/workflow/automation-runs";
 export const WORKFLOW_AUTOMATION_EXCEPTIONS_PATH = "/api/workflow/automation-exceptions";
+export const WORKFLOW_AUTOIMPORT_CLAIM_PATH = "/api/workflow/autoimport/claim";
+export const WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH = "/api/workflow/autoimport/heartbeat";
+export const WORKFLOW_AUTOIMPORT_REPORT_PATH = "/api/workflow/autoimport/report";
+export const WORKFLOW_AUTOIMPORT_REQUEUE_PATH = "/api/workflow/autoimport/requeue";
 export const WORKFLOW_JACKYUN_RECOVERY_AUTHORITY_PATH = "/api/workflow/jackyun-recovery-authority";
 export const WORKFLOW_JACKYUN_CLOSE_AUTHORITY_PATH = "/api/workflow/jackyun-close-authority";
 export const WORKFLOW_JD_CUSTOMER_SERVICE_CLOSE_AUTHORITY_PATH = "/api/workflow/jd-customer-service-close-authority";
@@ -220,6 +224,8 @@ function validateRequest(input: WorkflowServiceRequest) {
   const automationExceptions = input.path === WORKFLOW_AUTOMATION_EXCEPTIONS_PATH;
   const automationRunAttempts = AUTOMATION_RUN_ATTEMPTS_PATH_RE.test(input.path);
   const automationRunModuleResults = AUTOMATION_RUN_MODULE_RESULTS_PATH_RE.test(input.path);
+  const autoimportWrite = input.path === WORKFLOW_AUTOIMPORT_CLAIM_PATH || input.path === WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH
+    || input.path === WORKFLOW_AUTOIMPORT_REPORT_PATH || input.path === WORKFLOW_AUTOIMPORT_REQUEUE_PATH;
   const allowed = input.service === "reader"
     ? (input.method === "GET" && (collection || project || productLines || productLineImage || productLineLearning || weeklyFollowup || weeklyReportConfig
       || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
@@ -227,7 +233,7 @@ function validateRequest(input: WorkflowServiceRequest) {
       || (input.method === "POST" && consumer)
     : (input.method === "GET" && (learningOperation || attachmentCleanup || input.path === WORKFLOW_JACKYUN_RECOVERY_AUTHORITY_PATH || input.path === WORKFLOW_JACKYUN_CLOSE_AUTHORITY_PATH || input.path === WORKFLOW_JD_CUSTOMER_SERVICE_CLOSE_AUTHORITY_PATH))
       || (input.method === "POST" && (collection || productLines || productLineLearning || tasks || taskWritableCollection
-        || templates || records || attachmentCleanup || inventoryWorkItems || input.path === WORKFLOW_JACKYUN_RECOVERY_AUTHORITY_PATH || input.path === WORKFLOW_JACKYUN_CLOSE_AUTHORITY_PATH || input.path === WORKFLOW_JD_CUSTOMER_SERVICE_CLOSE_AUTHORITY_PATH || input.path === "/api/workflow/pi-business-n8n"))
+        || templates || records || attachmentCleanup || inventoryWorkItems || autoimportWrite || input.path === WORKFLOW_JACKYUN_RECOVERY_AUTHORITY_PATH || input.path === WORKFLOW_JACKYUN_CLOSE_AUTHORITY_PATH || input.path === WORKFLOW_JD_CUSTOMER_SERVICE_CLOSE_AUTHORITY_PATH || input.path === "/api/workflow/pi-business-n8n"))
       || (input.method === "PATCH" && (project || stage || productLine || weeklyReportConfig || tasks || templates || record))
       || (input.method === "DELETE" && (project || tasks || taskDeletableCollection || taskAttachment || templates || record));
   if (!allowed) throw unavailable();
