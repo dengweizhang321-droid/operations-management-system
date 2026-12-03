@@ -306,7 +306,10 @@ def check_database(connection, base, *, permissions=None, seeded=False, expected
     from workflow_automation_catalog import grant_installed
     with connection.cursor() as cursor:
         resolved_permissions = grant_installed(cursor) if permissions is None else permissions
-        if verify_receipt_generation(cursor, jd_permissions=resolved_permissions) != 156:
+        # jd_permissions keeps its pre-autoimport meaning (caller's explicit value,
+        # True by default); only the workflow automation ACL follows the grant state.
+        if verify_receipt_generation(cursor, jd_permissions=True if permissions is None else permissions,
+                                     workflow_automation_permissions=resolved_permissions) != 156:
             raise ValueError("WorkflowAutomation schema catalogue is incomplete")
         verify_catalog(cursor, permissions=resolved_permissions)
         if seeded:

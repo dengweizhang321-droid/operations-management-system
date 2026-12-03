@@ -70,6 +70,8 @@ DEFAULT_RETRY_MAX_ATTEMPTS = 6
 # a busy-loop once the shared Chromium lock is held for a while. Abandoned
 # tasks now wait at least this long before they become claimable again.
 ABANDON_RETRY_DELAY = timedelta(minutes=5)
+# Sources that planJdLogisticsNotifications needs together in one plan.
+INVENTORY_NOTIFY_PAIR = ("realtime_inventory", "inventory_snapshot")
 
 # Error classes that must never be auto-retried even once the normal 60-minute
 # retry window would otherwise re-queue the task (方案.md §5.3 "凭据风险").
@@ -483,6 +485,14 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
             .exclude(business_state="verified")
             .values_list("dataset", flat=True)
         )
+        # The daily DingTalk notice is planned from the inventory pair
+        # (realtime_inventory + inventory_snapshot) being in the same plan
+        # (planJdLogisticsNotifications). Any retry may be the one that
+        # completes the day, so whenever something is still pending hand out
+        # the pair too; re-importing a finished source is idempotent
+        # (``duplicate``, or a fresher same-day snapshot).
+        if pending_sources:
+            pending_sources = sorted(set(pending_sources) | (set(INVENTORY_NOTIFY_PAIR) & set(rule["sources"])))
         # 建议修3 (任务指令): the complement of pending_sources -- every source
         # under this logical run that some *earlier* attempt (not necessarily
         # this one) already drove to succeeded/verified today. The runner
@@ -495,6 +505,10 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
             .filter(Q(import_status="succeeded") | Q(business_state="verified"))
             .values_list("dataset", flat=True)
         )
+        # Must stay disjoint from ``sources`` (the helper rejects overlap); a
+        # finished inventory source re-offered above for the notice pairing
+        # moves out of completedSources.
+        completed_sources = [source for source in completed_sources if source not in pending_sources]
         return {
             "logicalRunId": str(candidate.logical_run_id),
             "attemptId": str(attempt.attempt_id),
