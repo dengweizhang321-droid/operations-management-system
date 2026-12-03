@@ -1361,9 +1361,12 @@ async function serveCommand(argv: string[]) {
       health: async () => ({ ...await helperProfileHealth(), jackyunCredential: credentialMonitor.snapshot() }), cors: helperHealthCorsHeaders,
     });
     // Plan B autoimport poller (京东物流试点). Idempotent no-op under
-    // TERUISI_AUTOIMPORT_POLLER=off; claims and runs through the same loopback
-    // HTTP front door n8n uses, so it is never a second coordination mechanism.
-    startJdLogisticsAutoimportScheduler({ helperPort, log: message => process.stderr.write(`${message}\n`) });
+    // TERUISI_AUTOIMPORT_POLLER=off; claims the shared `legacy` slot through
+    // `result.runInternalTask`, the same in-process pool admission n8n's
+    // `/coordination/claim` uses (see `tools/tmall-isolated-helper.ts`), so it is
+    // never a second coordination mechanism and is still mutually exclusive with
+    // any concurrent n8n execution.
+    startJdLogisticsAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log: message => process.stderr.write(`${message}\n`) });
     return result;
   }
   if (workerData?.protocol === jackyunCredentialProbeProtocol) {

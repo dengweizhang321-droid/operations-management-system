@@ -1,4 +1,5 @@
 import { readAutomationDrain } from "../automation-drain";
+import type { RunInternalTask } from "../tmall-isolated-helper";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
   jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
   jdLogisticsAutoimportSourcesHeader, type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
@@ -8,12 +9,16 @@ import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLo
  * `serveCommand`'s `isMainThread` branch in `tools/tmall-sycm-cookie-pipeline.ts`).
  * Every 10 seconds it asks the backend for a due task, and — only if the helper
  * is otherwise idle and not draining — claims the shared `legacy` coordination
- * slot through the *exact same* `/coordination/claim` HTTP admission n8n uses,
- * then forwards the claimed task to the worker thread that spawns via
- * `/jd-logistics/autoimport-run`. It never touches the pool's internal state
- * directly: claiming and forwarding go through the helper's own loopback HTTP
- * front door, so a real n8n execution and this poller are indistinguishable to
- * the pool and always mutually exclusive.
+ * slot through `serveIsolatedHelper`'s in-process `runInternalTask` entry point
+ * (see `tools/tmall-isolated-helper.ts`), which calls `IsolatedHelperSlots.claim`/
+ * `admitBusiness` directly. This gets the *exact same* mutual exclusion against a
+ * concurrent n8n execution as `/coordination/claim` (same `legacy` slot, same
+ * drain check, same retired/waitReleased bookkeeping) without going through the
+ * HTTP front door's n8n-only admission (`admitPiBusinessN8nNode` requires a
+ * numeric n8n execution id resolvable in the local n8n SQLite database, which a
+ * backend task id is not, and is not relaxed for this caller). The claimed task
+ * is then run in the worker thread that slot spawns via `/jd-logistics/autoimport-run`,
+ * same as before.
  *
  * Disable with the environment variable `TERUISI_AUTOIMPORT_POLLER=off` (default on).
  */
@@ -21,8 +26,6 @@ import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLo
 const pollIntervalMs = 10_000;
 const workflowKey = "jd-logistics";
 const n8nExecutionIdHeader = "x-teruisi-n8n-execution-id";
-const workflowCoordinationKeyHeader = "x-teruisi-workflow-key";
-const workflowCoordinationAttemptHeader = "x-teruisi-coordination-attempt";
 // 阻断1 (任务指令): exponential backoff for claim failures, starting at the
 // ordinary 10s tick and capped at 30 minutes, so a sustained outage (most
 // notably `autoimport_not_provisioned` before 授权下发步骤.md has been run)
@@ -37,6 +40,10 @@ export type SchedulerDependencies = {
   backendBaseUrl?: string;
   request?: typeof fetch;
   log?: (message: string) => void;
+  /** `serveIsolatedHelper`'s in-process internal-slot entry point (see
+   * `tools/tmall-isolated-helper.ts`). Required to actually run a claimed task;
+   * only omitted in tests that exercise the claim/health/backoff logic alone. */
+  runInternalTask?: RunInternalTask;
 };
 
 /** Thrown by claimBackendTask for a claim call that failed with a specific,
@@ -85,33 +92,29 @@ async function reportAbandon(deps: SchedulerDependencies, backendBaseUrl: string
   }).catch(() => undefined); // Best-effort: the backend's own heartbeat timeout reclaims this attempt regardless.
 }
 
-/** Claims the shared coordination slot through the same admission path n8n uses,
- * then forwards the task to the worker thread via the header-only autoimport-run
- * route. Returns the parsed JSON body of that route's response, or null if the
- * coordination claim was refused/waiting (meaning: never started, safe to abandon). */
+/** Claims the shared `legacy` coordination slot through the helper's in-process
+ * `runInternalTask` entry point (same mutual exclusion as n8n's `/coordination/claim`,
+ * none of n8n's own admission requirements), then runs the task in the worker
+ * thread that slot spawns via the header-only autoimport-run route. Returns the
+ * parsed JSON body of that route's response, or `{ started: false }` if the slot
+ * claim itself was refused/waiting (meaning: never started, safe to abandon). */
 async function claimAndRun(deps: SchedulerDependencies, executionId: string, task: AutoimportJdLogisticsTask) {
-  const claimResponse = await (deps.request ?? fetch)(helperUrl(deps.helperPort, "/coordination/claim"), {
-    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
-    headers: { [n8nExecutionIdHeader]: executionId, [workflowCoordinationKeyHeader]: workflowKey, [workflowCoordinationAttemptHeader]: "0" },
-  });
-  const claimPayload = await claimResponse.json().catch(() => null) as { ok: boolean; coordinationStatus?: "granted" | "waiting" } | null;
-  if (!claimResponse.ok || !claimPayload?.ok || claimPayload.coordinationStatus !== "granted") return { started: false as const };
-  const runResponse = await (deps.request ?? fetch)(helperUrl(deps.helperPort, jdLogisticsAutoimportRoute), {
-    method: "POST", redirect: "manual", signal: AbortSignal.timeout(30 * 60_000),
-    headers: {
-      [n8nExecutionIdHeader]: executionId,
-      [jdLogisticsAutoimportLogicalRunIdHeader]: task.logicalRunId, [jdLogisticsAutoimportAttemptIdHeader]: task.attemptId,
-      [jdLogisticsAutoimportRuleKeyHeader]: task.ruleKey, [jdLogisticsAutoimportChainHeader]: task.chain,
-      [jdLogisticsAutoimportAccountKeyHeader]: task.accountKey, [jdLogisticsAutoimportPlanDateHeader]: task.planDate,
-      [jdLogisticsAutoimportSourcesHeader]: task.sources.join(","),
-      [jdLogisticsAutoimportCompletedSourcesHeader]: task.completedSources.join(","),
-    },
-  });
-  // Once the coordination claim was granted, the attempt has started: a non-ok response here
+  if (!deps.runInternalTask) throw new Error("AUTOIMPORT_SCHEDULER_RUN_INTERNAL_TASK_MISSING");
+  const headers: Record<string, string> = {
+    [n8nExecutionIdHeader]: executionId,
+    [jdLogisticsAutoimportLogicalRunIdHeader]: task.logicalRunId, [jdLogisticsAutoimportAttemptIdHeader]: task.attemptId,
+    [jdLogisticsAutoimportRuleKeyHeader]: task.ruleKey, [jdLogisticsAutoimportChainHeader]: task.chain,
+    [jdLogisticsAutoimportAccountKeyHeader]: task.accountKey, [jdLogisticsAutoimportPlanDateHeader]: task.planDate,
+    [jdLogisticsAutoimportSourcesHeader]: task.sources.join(","),
+    [jdLogisticsAutoimportCompletedSourcesHeader]: task.completedSources.join(","),
+  };
+  const result = await deps.runInternalTask({ workflow: workflowKey, executionId }, jdLogisticsAutoimportRoute, headers);
+  if (result.status !== "granted") return { started: false as const };
+  // Once the internal claim was granted, the attempt has started: a non-ok response here
   // (worker crash, invalid headers, helper_slot_unavailable) is a real failure already reported
   // (or left to the backend's own heartbeat timeout to reclaim), never a "never started" abandon.
-  if (!runResponse.ok) throw new Error(`AUTOIMPORT_SCHEDULER_RUN_CALL_FAILED_${runResponse.status}`);
-  return { started: true, body: await runResponse.json().catch(() => null) };
+  if (result.response.status < 200 || result.response.status >= 300) throw new Error(`AUTOIMPORT_SCHEDULER_RUN_CALL_FAILED_${result.response.status}`);
+  return { started: true, body: result.response.body };
 }
 
 /** Mutable backoff state carried across poll ticks (one instance per running
