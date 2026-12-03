@@ -629,7 +629,10 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         result.evidence_observed_at = django_timezone.now()
         result.save()
         if status == "failed" and error_class:
-            run.plan_summary = {**run.plan_summary, "lastErrorClass": error_class}
+            # Keep the latest error code per source so a failed day can be
+            # diagnosed from the task row itself (no new column needed).
+            source_errors = {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}
+            run.plan_summary = {**run.plan_summary, "lastErrorClass": error_class, "sourceErrors": source_errors}
             run.save(update_fields=["plan_summary", "updated_at"])
         return {"source": source, "status": status}
 

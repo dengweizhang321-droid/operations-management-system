@@ -141,8 +141,10 @@ export async function planJdLogisticsN8nRun(options: Dependencies & { baseUrl?: 
     return plan;
   });
 }
-async function controlledBytes(root: string, plan: JdLogisticsManifest, operation: JdLogisticsOperation, filePath: string) {
-  const directory = path.join(root, "outputs", "jd-logistics-pipeline", "downloads", plan.runId, operation.operationId);
+async function controlledBytes(root: string, plan: JdLogisticsManifest, operation: JdLogisticsOperation, filePath: string, downloadDirectory?: string) {
+  // The export step's own directory is the only accepted location; legacy n8n callers pass none
+  // and keep the historical outputs/jd-logistics-pipeline/downloads/<runId>/<operationId> binding.
+  const directory = downloadDirectory ?? path.join(root, "outputs", "jd-logistics-pipeline", "downloads", plan.runId, operation.operationId);
   const relative = path.relative(directory, path.resolve(filePath));
   const extensionAllowed = operation.sourceKind === "shop_products" || operation.sourceKind === "flow" ? /\.(?:xlsx|csv)$/i.test(relative) : /\.xlsx$/i.test(relative);
   if (!relative || relative.startsWith("..") || path.isAbsolute(relative) || path.dirname(relative) !== "." || !extensionAllowed) throw new Error("JD_LOGISTICS_DOWNLOAD_PATH_REJECTED");
@@ -206,7 +208,7 @@ export async function exportAndValidateLogisticsOperation(
     ...(operation.sourceStatus === "enabled" ? { sourceStatus: "enabled" as const } : {}),
     contractVersion: operation.contractVersion, downloadDirectory: directory, assertOwner });
   await assertOwner(); assertLogisticsExport(operation, result, options.now ?? new Date(), plan);
-  const { bytes, relativePath } = await controlledBytes(options.root, plan, operation, result.filePath);
+  const { bytes, relativePath } = await controlledBytes(options.root, plan, operation, result.filePath, downloadDirectory);
   const evidence = { taskIdentity: result.taskIdentity, complete: result.complete, browserClosed: result.browserClosed, collectedAt: result.collectedAt,
     ...(result.sourceAsOf ? { sourceAsOf: result.sourceAsOf } : {}), ...(result.sourceStatus ? { sourceStatus: result.sourceStatus } : {}),
     identityEvidence: result.identityEvidence, scope: result.scope, contractVersion: result.contractVersion };
@@ -228,9 +230,9 @@ export async function exportAndValidateLogisticsOperation(
 export async function importValidatedLogisticsOperation(
   plan: JdLogisticsManifest, operation: JdLogisticsOperation, options: Dependencies,
   rows: ReturnType<typeof parseJdLogisticsSourceFile>, assertOwner: () => Promise<void>, precedingReceipt?: JdLogisticsReceipt,
-  persistPlan: Persist = plan => persist(options.root, plan),
+  persistPlan: Persist = plan => persist(options.root, plan), downloadDirectory?: string,
 ) {
-  const bytes = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation));
+  const bytes = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation), downloadDirectory);
   if (logisticsRawHash(bytes.bytes) !== operation.export!.rawFileHash) throw new Error("JD_LOGISTICS_DOWNLOAD_CHANGED");
   if (logisticsContentHash(rows) !== operation.contentHash) throw new Error("JD_LOGISTICS_PARSED_CONTENT_CHANGED");
   operation.stage = "importing"; await persistPlan(plan);
@@ -291,11 +293,11 @@ export async function runJdLogisticsN8nPlan(reference: Pick<JdLogisticsManifest,
  * `verified`, persisting exactly as the historical inline loop did. */
 export async function verifyLogisticsOperation(
   plan: JdLogisticsManifest, operation: JdLogisticsOperation, options: Dependencies, settings: Pick<JdLogisticsSettings, "scopeRevisions">,
-  persistPlan: Persist = plan => persist(options.root, plan),
+  persistPlan: Persist = plan => persist(options.root, plan), downloadDirectory?: string,
 ) {
   if (!operation.receipt || !["imported", "verified"].includes(operation.stage) || operation.parserVersion !== parserVersion) throw new Error("JD_LOGISTICS_EXACT_RECEIPT_MISSING");
   assertLogisticsExport(operation, { ...operation.export!, filePath: fileFor(options.root, operation) }, new Date(operation.export!.collectedAt), plan);
-  const file = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation));
+  const file = await controlledBytes(options.root, plan, operation, fileFor(options.root, operation), downloadDirectory);
   const rows = parseJdLogisticsSourceFile(file.bytes, operation.sourceKind, operation.businessUnitCode,
     { ...collectionDateContext(plan), collectedAt: operation.export!.collectedAt, allowDeclaredBusinessUnit: true });
   if (operation.sourceKind === "shop_products") assertLogisticsEnabledProducts(rows);

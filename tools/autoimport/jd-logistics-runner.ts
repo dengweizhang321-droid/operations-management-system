@@ -214,7 +214,7 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
     const downloadDirectory = path.join(directory, "downloads", operation.operationId);
     try {
       const rows = await exportAndValidateLogisticsOperation(plan, operation, pipelineOptions, selection, assertOwner, options.exporter, persistPlan, downloadDirectory);
-      const receipt = await importValidatedLogisticsOperation(plan, operation, pipelineOptions, rows, assertOwner, undefined, persistPlan);
+      const receipt = await importValidatedLogisticsOperation(plan, operation, pipelineOptions, rows, assertOwner, undefined, persistPlan, downloadDirectory);
       await options.report({ kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: operation.sourceKind,
         status: receipt.status, stage: "imported", rawFileSha256: operation.export?.rawFileHash, rowCount: operation.rowCount, batchId: receipt.batchId });
       verified.push(operation);
@@ -235,6 +235,7 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
         return { outcome: "abandoned" as const, reason: "lock_busy" as const };
       }
       const code = errorCode(error);
+      console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${operation.sourceKind} stage=${operation.stage} errorClass=${code}`);
       await options.report({ kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: operation.sourceKind,
         status: "failed", stage: operation.stage, errorClass: code, ...(operation.export?.rawFileHash ? { rawFileSha256: operation.export.rawFileHash } : {}) });
       if (loginNeedsHuman(error)) haltedForHuman = code;
@@ -246,7 +247,7 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
   }
   let verifyFailure: string | undefined;
   for (const operation of verified) {
-    try { await options.heartbeat(); await verifyLogisticsOperation(plan, operation, pipelineOptions, selection.settings, persistPlan); }
+    try { await options.heartbeat(); await verifyLogisticsOperation(plan, operation, pipelineOptions, selection.settings, persistPlan, path.join(directory, "downloads", operation.operationId)); }
     catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
       verifyFailure = errorCode(error); break;
