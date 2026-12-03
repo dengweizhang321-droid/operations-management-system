@@ -8,7 +8,7 @@ import AiPiRecovery, { type PiRecovery } from "./ai-pi-recovery";
 
 export type WorkspacePanel = "chat" | "files" | "terminal";
 /** Read-only mirror of mode/thinking state so the composer can show it; submits still go through `submit`. */
-export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean };
+export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean; contextPercent?: number | null };
 export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string) => Promise<boolean>; reconnect: () => void; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
 type Control = { id: string; clientRequestId: string; controlSeq: number; command: string; status: string; result?: Record<string, unknown>; errorCode?: string };
 type Entry = { path: string; name?: string; type?: string; kind?: string; sizeBytes?: number; sha256?: string };
@@ -26,6 +26,19 @@ export function commandFromDraft(text: string) {
   return null;
 }
 function object(value: unknown) { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
+function extractPiContextPercent(usage: Record<string, unknown>, stats: Record<string, unknown>): number | null {
+  for (const source of [stats, usage]) {
+    for (const key of ["contextPercent", "contextUsagePercent", "utilizationPercent"]) {
+      const value = source[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.min(100, Math.round(value));
+    }
+    const ctx = object(source.context);
+    const used = [ctx.estimatedInputTokens, source.estimatedInputTokens, source.contextTokens, source.inputTokens, source.promptTokens].find(v => typeof v === "number" && Number.isFinite(v) && v >= 0) as number | undefined;
+    const windowTokens = [ctx.contextWindowTokens, source.contextWindowTokens, source.contextWindow, source.maxContextTokens].find(v => typeof v === "number" && Number.isFinite(v) && v > 0) as number | undefined;
+    if (used !== undefined && windowTokens !== undefined) return Math.min(100, Math.round((used / windowTokens) * 100));
+  }
+  return null;
+}
 function renderHistoryTree(value: unknown, leafId: string, forkMessages: Record<string, unknown>[], disabled: boolean, submit: WorkspaceHandle["submit"], depth = 0): React.ReactNode {
   if (!Array.isArray(value) || depth > 20) return null;
   return <ul>{value.slice(0, 500).map((raw, index) => {
@@ -248,11 +261,12 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
   const workspaceStatusText = label(snapshot?.workspace.status ?? "连接中");
   const targetAgentLabel = targetAgentId ? (native?.agents.find(agent => agent.id === targetAgentId)?.title || targetAgentId) : "";
   const hasRunningBash = Array.isArray(state.bashRuns) && state.bashRuns.some(run => ["accepted", "running"].includes(String(object(run).status)));
+  const contextPercent = extractPiContextPercent(object(snapshot?.workspace.usage), object(state.stats));
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   useEffect(() => {
-    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash });
-  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash]);
+    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent });
+  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent]);
   const forkMessages = (Array.isArray(history.forkMessages) ? history.forkMessages : Array.isArray(state.forkMessages) ? state.forkMessages : []).map(object);
   const effects = Array.isArray(state.uiEffects) ? state.uiEffects.map(object) : [];
   const liveStatuses = new Map<string, string>();

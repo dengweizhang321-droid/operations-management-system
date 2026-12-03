@@ -14,8 +14,40 @@ export const PROMPT_PRESETS: { value: PromptPreset; label: string; hint: string 
   { value: "report", label: "报告撰写", hint: "结构化成文，适合汇报材料" },
   { value: "data", label: "数据核对", hint: "强调口径、来源与数据差异核对" },
 ];
-export const THINKING_LABELS: Record<string, string> = { off: "关", minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高" };
-export const thinkingLabel = (level: string | undefined | null) => level ? THINKING_LABELS[level] ?? level : "默认";
+
+/** Claude / Codex style English thinking effort labels (Off intentionally omitted from picker). */
+export const THINKING_LABELS: Record<string, string> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+export const THINKING_SHORT_LABELS: Record<string, string> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+export const THINKING_HINTS: Record<string, string> = {
+  minimal: "极简思考，快速响应",
+  low: "轻量推理，适合常规查数",
+  medium: "均衡推理，适合日常分析（推荐）",
+  high: "深度推理，适合复杂经营诊断",
+  xhigh: "超高强度推理（需模型支持）",
+  max: "最大推理预算（需模型支持）",
+};
+export const thinkingLabel = (level: string | undefined | null) => {
+  if (!level || level === "off") return "Auto";
+  return THINKING_LABELS[level] ?? level;
+};
+export const thinkingShortLabel = (level: string | undefined | null) => {
+  if (!level || level === "off") return "Auto";
+  return THINKING_SHORT_LABELS[level] ?? level;
+};
 export const presetLabel = (preset: string) => PROMPT_PRESETS.find(item => item.value === preset)?.label ?? "通用助理";
 
 const PRESET_VALUES = new Set<string>(PROMPT_PRESETS.map(item => item.value));
@@ -23,7 +55,8 @@ export function normalizeChatSettings(value: unknown): ChatComposerSettings {
   const record = value && typeof value === "object" ? value as Record<string, unknown> : {};
   const preset = typeof record.promptPreset === "string" && PRESET_VALUES.has(record.promptPreset) ? record.promptPreset as PromptPreset : "general";
   const extra = typeof record.extraInstructions === "string" ? record.extraInstructions.slice(0, EXTRA_INSTRUCTIONS_LIMIT) : "";
-  return { thinkingLevel: typeof record.thinkingLevel === "string" ? record.thinkingLevel : "", promptPreset: preset, extraInstructions: extra };
+  const rawThinking = typeof record.thinkingLevel === "string" ? record.thinkingLevel : "";
+  return { thinkingLevel: rawThinking === "off" ? "" : rawThinking, promptPreset: preset, extraInstructions: extra };
 }
 
 /** Per browser, account, workspace module and conversation; "draft" is used until the server returns an id. */
@@ -42,15 +75,22 @@ export function removeChatSettings(key: string) { try { localStorage.removeItem(
 /** Only non-default values are sent, so default requests keep their original digest. */
 export function chatSettingsRequestFields(value: ChatComposerSettings): { thinkingLevel?: string; promptPreset?: PromptPreset; extraInstructions?: string } {
   const extra = value.extraInstructions.trim();
+  const level = value.thinkingLevel && value.thinkingLevel !== "off" ? value.thinkingLevel : "";
   return {
-    ...(value.thinkingLevel ? { thinkingLevel: value.thinkingLevel } : {}),
+    ...(level ? { thinkingLevel: level } : {}),
     ...(value.promptPreset !== "general" ? { promptPreset: value.promptPreset } : {}),
     ...(extra ? { extraInstructions: extra } : {}),
   };
 }
 
-export function Icon({ name }: { name: "prompt" | "think" | "shield" | "gear" | "star" | "star-filled" | "panel" | "refresh" | "info" | "chevron" | "plus" | "image" | "paperclip" | "send" | "stop" | "sliders" | "spark" | "bolt" | "search" }) {
-  const paths: Record<string, string> = {
+export type AiIconName =
+  | "prompt" | "think" | "shield" | "gear" | "star" | "star-filled" | "panel" | "refresh"
+  | "info" | "chevron" | "plus" | "image" | "paperclip" | "send" | "stop" | "sliders"
+  | "spark" | "bolt" | "search" | "edit" | "trash" | "copy" | "check" | "panel-right"
+  | "bookmark" | "chart" | "box" | "doc" | "close";
+
+export function Icon({ name }: { name: AiIconName }) {
+  const paths: Record<AiIconName, string> = {
     prompt: "M4 5h16M4 10h10M4 15h16M4 20h7",
     think: "M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2Z",
     shield: "M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5Z",
@@ -58,6 +98,7 @@ export function Icon({ name }: { name: "prompt" | "think" | "shield" | "gear" | 
     star: "m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z",
     "star-filled": "m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9Z",
     panel: "M3 4h18v16H3ZM9 4v16",
+    "panel-right": "M3 4h18v16H3ZM15 4v16",
     refresh: "M20 7A9 9 0 1 0 21 14M20 3v5h-5",
     info: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 11v6M12 7.5v.5",
     chevron: "m6 9 6 6 6-6",
@@ -70,13 +111,22 @@ export function Icon({ name }: { name: "prompt" | "think" | "shield" | "gear" | 
     spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z",
     bolt: "M13 2 4 14h7l-1 8 9-12h-7l1-8Z",
     search: "m21 21-4.3-4.3M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z",
+    edit: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z",
+    trash: "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6",
+    copy: "M9 9h11v12H9ZM15 5V2H2v14h3",
+    check: "m5 12 4 4L19 6",
+    bookmark: "M6 3h12v18l-6-4-6 4Z",
+    chart: "M4 19h16M7 15V9m5 6V5m5 10v-3",
+    box: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z",
+    doc: "M7 3h8l4 4v14H7zM15 3v4h4M10 12h6M10 16h4",
+    close: "m6 6 12 12M6 18 18 6",
   };
-  return <svg width="15" height="15" viewBox="0 0 24 24" fill={name === "star-filled" || name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
+  return <svg width="14" height="14" viewBox="0 0 24 24" fill={name === "star-filled" || name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
 /** Button + dialog above the toolbar. Closes on outside pointer, Esc or focus leaving. */
-export function ComposerPopover({ label, value, icon, disabled, title, align = "left", wide, children }: {
-  label: string; value?: string; icon: ReactNode; disabled?: boolean; title?: string; align?: "left" | "right"; wide?: boolean;
+export function ComposerPopover({ label, value, icon, disabled, title, align = "left", wide, compactLabel = false, active = false, triggerClassName = "", children }: {
+  label: string; value?: string; icon: ReactNode; disabled?: boolean; title?: string; align?: "left" | "right"; wide?: boolean; compactLabel?: boolean; active?: boolean; triggerClassName?: string;
   children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -84,7 +134,6 @@ export function ComposerPopover({ label, value, icon, disabled, title, align = "
   const trigger = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setOpen(false), []);
   const wasOpen = useRef(false);
-  // Closing from inside the dialog removes the focused item; hand focus back to the trigger.
   useEffect(() => {
     if (wasOpen.current && !open && (document.activeElement === document.body || !document.activeElement)) trigger.current?.focus();
     wasOpen.current = open;
@@ -103,8 +152,21 @@ export function ComposerPopover({ label, value, icon, disabled, title, align = "
   }, [open]);
   const leave = (event: FocusEvent<HTMLDivElement>) => { if (open && event.relatedTarget instanceof Node && !root.current?.contains(event.relatedTarget)) setOpen(false); };
   return <div className="ai-composer-ctl" ref={root} onBlur={leave}>
-    <button ref={trigger} type="button" className="ai-composer-trigger" aria-haspopup="dialog" aria-expanded={open} aria-label={value ? `${label}：${value}` : label} title={title ?? label} disabled={disabled} onClick={() => setOpen(current => !current)}>
-      {icon}<span className="ai-composer-trigger-label">{label}</span>{value && <span className="ai-composer-trigger-value">{value}</span>}<span className="ai-composer-caret" aria-hidden="true">▾</span>
+    <button
+      ref={trigger}
+      type="button"
+      className={`ai-composer-trigger${active ? " is-active" : ""}${triggerClassName ? ` ${triggerClassName}` : ""}`}
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      aria-label={value ? `${label}：${value}` : label}
+      title={title ?? label}
+      disabled={disabled}
+      onClick={() => setOpen(current => !current)}
+    >
+      {icon}
+      {!compactLabel && <span className="ai-composer-trigger-label">{label}</span>}
+      {value && <span className="ai-composer-trigger-value">{value}</span>}
+      {!compactLabel && <span className="ai-composer-caret" aria-hidden="true">▾</span>}
     </button>
     {open && <div className={`ai-composer-pop ${align === "right" ? "is-right" : ""} ${wide ? "is-wide" : ""}`} role="dialog" aria-label={label}>{children(close)}</div>}
   </div>;
@@ -120,57 +182,107 @@ export function ComposerOptions({ label, options, value, onSelect }: {
   </button>)}</div>;
 }
 
-export function PromptControl({ settings, onChange, disabledReason, onOpenConfiguration }: {
-  settings: ChatComposerSettings; onChange: (next: Partial<ChatComposerSettings>) => void; disabledReason?: string; onOpenConfiguration?: () => void;
+/** Left-side image & file picker: two icons on desktop, merged single + menu on narrow viewports. */
+export function ComposerAttachControls({
+  canAttachImage,
+  canAttachFile,
+  imageTitle = "添加图片",
+  fileTitle = "添加文件",
+  onPickImage,
+  onPickFile,
+}: {
+  canAttachImage: boolean;
+  canAttachFile: boolean;
+  imageTitle?: string;
+  fileTitle?: string;
+  onPickImage: () => void;
+  onPickFile: () => void;
 }) {
-  return <ComposerPopover label="提示词" value={disabledReason ? undefined : presetLabel(settings.promptPreset)} icon={<Icon name="prompt" />} disabled={!!disabledReason} title={disabledReason ?? "本对话提示词"} wide>
-    {close => <PromptForm settings={settings} onApply={next => { onChange(next); close(); }} onOpenConfiguration={onOpenConfiguration ? () => { close(); onOpenConfiguration(); } : undefined} />}
-  </ComposerPopover>;
-}
-
-function PromptForm({ settings, onApply, onOpenConfiguration }: { settings: ChatComposerSettings; onApply: (next: Partial<ChatComposerSettings>) => void; onOpenConfiguration?: () => void }) {
-  const [preset, setPreset] = useState<PromptPreset>(settings.promptPreset);
-  const [extra, setExtra] = useState(settings.extraInstructions);
+  const anyEnabled = canAttachImage || canAttachFile;
   return <>
-    <h4>本对话角色预设</h4>
-    <ComposerOptions label="角色预设" value={preset} onSelect={value => setPreset(value as PromptPreset)} options={PROMPT_PRESETS} />
-    <label className="ai-composer-field"><span>本对话附加要求（只作用于当前对话）</span>
-      <textarea value={extra} maxLength={EXTRA_INSTRUCTIONS_LIMIT} rows={3} placeholder="例如：金额统一用万元，结论先行，每条附数据来源" onChange={event => setExtra(event.target.value)} />
-      <small>{extra.length} / {EXTRA_INSTRUCTIONS_LIMIT}</small></label>
-    <div className="ai-composer-pop-actions">
-      <button type="button" onClick={() => { setExtra(""); onApply({ promptPreset: preset, extraInstructions: "" }); }}>清空</button>
-      <button type="button" className="is-primary" onClick={() => onApply({ promptPreset: preset, extraInstructions: extra })}>应用</button>
+    <div className="ai-attach-split">
+      <button
+        type="button"
+        className="ai-composer-add-btn"
+        aria-label="添加图片"
+        title={imageTitle}
+        disabled={!canAttachImage}
+        onClick={onPickImage}
+      >
+        <Icon name="image" />
+      </button>
+      <button
+        type="button"
+        className="ai-composer-add-btn"
+        aria-label="添加文件"
+        title={fileTitle}
+        disabled={!canAttachFile}
+        onClick={onPickFile}
+      >
+        <Icon name="paperclip" />
+      </button>
     </div>
-    <div className="ai-composer-pop-foot"><span>全局提示词与业务口径仍自动生效</span>{onOpenConfiguration && <button type="button" onClick={onOpenConfiguration}>全局配置 ›</button>}</div>
+    <div className="ai-attach-merged">
+      <ComposerPopover label="添加图片或文件" icon={<Icon name="plus" />} disabled={!anyEnabled} title="添加图片或文件" compactLabel triggerClassName="ai-composer-add-btn">
+        {close => <>
+          <h4>添加图片或文件</h4>
+          <div className="ai-composer-options">
+            <button type="button" disabled={!canAttachImage} onClick={() => { close(); onPickImage(); }}>
+              <Icon name="image" />
+              <span><strong>添加图片</strong><small>{imageTitle}</small></span>
+            </button>
+            <button type="button" disabled={!canAttachFile} onClick={() => { close(); onPickFile(); }}>
+              <Icon name="paperclip" />
+              <span><strong>添加文件</strong><small>{fileTitle}</small></span>
+            </button>
+          </div>
+        </>}
+      </ComposerPopover>
+    </div>
   </>;
 }
 
-/** Thinking levels for the selected model; "" means the model's own configuration. */
+/** Claude / Codex style English thinking effort picker (Off removed). */
 export function ThinkingControl({ value, supported, onSelect, disabled, note }: {
   value: string; supported: string[]; onSelect: (level: string) => void; disabled?: boolean; note?: ReactNode;
 }) {
-  const hasAny = supported.length > 0;
-  const hasMulti = supported.some(level => level !== "off");
-  const shown = hasAny ? value : "";
-  return <ComposerPopover label="思考" value={thinkingLabel(shown)} icon={<Icon name="think" />} disabled={disabled} title="思考强度" align="right">
+  const levels = supported.filter(level => level !== "off");
+  const hasAny = levels.length > 0;
+  const shown = hasAny && value && levels.includes(value) ? value : "";
+  return <ComposerPopover
+    label="Thinking"
+    value={thinkingShortLabel(shown)}
+    icon={<Icon name="think" />}
+    disabled={disabled}
+    title={`Thinking · ${thinkingLabel(shown)}`}
+    align="right"
+    compactLabel
+    active
+  >
     {close => <>
-      <h4>思考强度</h4>
-      <ComposerOptions label="思考强度" value={shown} onSelect={level => { onSelect(level); close(); }}
-        options={[{ value: "", label: "默认（模型配置）" }, ...supported.map(level => ({ value: level, label: thinkingLabel(level), disabled: !hasAny }))]} />
-      {!hasAny && <p className="ai-composer-note">当前模型不支持调节思考强度，将沿用模型配置。</p>}
-      {hasAny && !hasMulti && <p className="ai-composer-note">当前模型仅支持默认或关闭思考；如需低/中/高档位，请在 AI 管理中配置该模型的推理参数格式。</p>}
+      <h4>Thinking</h4>
+      <ComposerOptions
+        label="Thinking"
+        value={shown}
+        onSelect={level => { onSelect(level); close(); }}
+        options={[
+          { value: "", label: "Auto", hint: "沿用所选模型的默认思考配置" },
+          ...levels.map(level => ({ value: level, label: thinkingLabel(level), hint: THINKING_HINTS[level] })),
+        ]}
+      />
+      {!hasAny && <p className="ai-composer-note">当前模型不支持自定义思考强度，将沿用模型默认配置（Auto）。</p>}
       {note}
-      <div className="ai-composer-pop-foot"><span>档位按所选模型能力提供；不显示私有思考</span></div>
+      <div className="ai-composer-pop-foot"><span>档位按所选模型能力提供，不展示私有推理正文</span></div>
     </>}
   </ComposerPopover>;
 }
 
 export function ChatPermissionControl() {
-  return <ComposerPopover label="权限" value="只读查询" icon={<Icon name="shield" />} title="本对话执行权限" align="right" wide>
+  return <ComposerPopover label="权限" value="仅查数" icon={<Icon name="shield" />} title="对话执行权限：仅查数" align="left" compactLabel wide>
     {() => <>
-      <h4>本对话执行权限</h4>
-      <ComposerOptions label="执行权限" value="read" onSelect={() => undefined} options={[{ value: "read", label: "只读查询", hint: "Chat 只读取权限内数据回答，不写入业务数据；需要执行计划或写入请切换到 Agent" }]} />
-      <div className="ai-composer-pop-foot"><span>所有模式都不超出账号数据范围</span></div>
+      <h4>对话执行权限</h4>
+      <ComposerOptions label="执行权限" value="read" onSelect={() => undefined} options={[{ value: "read", label: "仅查数", hint: "仅读取账号授权范围内的业务数据，不修改数据；需执行多步任务请新建对话并切换至「智能体」" }]} />
+      <div className="ai-composer-pop-foot"><span>所有模式均受当前账号数据范围约束</span></div>
     </>}
   </ComposerPopover>;
 }

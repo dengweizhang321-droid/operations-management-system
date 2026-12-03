@@ -1064,7 +1064,8 @@ svg { flex-shrink: 0; display: block; }
   max-width: 520px;
 }
 
-/* 快捷意图芯片（放在居中输入框下方，Claude 风格） */
+/* 快捷意图芯片（仅新建空白对话时显示，进入聊天或智能体工作后隐藏） */
+[hidden] { display: none !important; }
 .ai-starter-chips {
   width: min(100%, var(--reading-w));
   margin: 10px auto 0;
@@ -1743,12 +1744,18 @@ svg { flex-shrink: 0; display: block; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 7px;
+  height: 24px;
+  padding: 0 8px;
   border-radius: 999px;
   background: var(--bg-subtle);
   color: var(--muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ai-ctx-ring.is-high {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .ai-send-btn {
@@ -2211,7 +2218,7 @@ svg { flex-shrink: 0; display: block; }
    三套客户端风格差异化覆盖（真结构 + 真质感差异）
    ===================================================================== */
 
-/* 方案 A（推荐）：Claude 桌面端风格 · 温和沉浸式 */
+/* 方案 A（已采用）：Claude 桌面端风格 · 温和沉浸式 + 常驻上下文百分比 */
 body[data-layout="claude"] {
   --bg-sidebar: #f6f6f3;
   --bg-hover: #eaeae4;
@@ -2222,7 +2229,7 @@ body[data-layout="claude"] .ai-msg-user-bubble {
   background: #f0f3ef;
 }
 body[data-layout="claude"] .ai-ctx-ring {
-  display: none; /* 仅超 60% 或方案 C 显示，保持输入栏极净 */
+  display: inline-flex;
 }
 
 /* 方案 B：ChatGPT / DeepSeek 风格 · 极简纯白顶置选模型 */
@@ -2883,8 +2890,9 @@ body[data-layout="codex"] .ai-ctx-ring {
     ["侧边栏", "工作区 + 刺眼「管」方块字", "扩展工具 + 管理配置 分组", "普通工具与管理员能力自然分层，显著降低视觉杂乱度"],
     ["侧边栏", "全局记忆 / Skill 管理 / AI定时任务", "个人记忆 / 技能库 / 定时任务", "去除冗余 AI 前缀与中英夹杂，贴近成熟中文客户端"],
     ["侧边栏", "双行标题（Chat · 12/03）+ 文本符号 ✎★×", "单行清爽标题 + 悬停 SVG 图标", "减少列表噪声，仅运行中/异常会话展示状态微点"],
-    ["空态引导", "有什么需要一起解决？+ 3 张说明卡片", "下午好，今天想分析什么？+ 居中大输入卡 + 4 枚意图芯片", "参考 Claude / DeepSeek 垂直居中空态，聚焦真实经营场景"],
-    ["空态引导", "随时开始 Agent 任务 + 手动新建空闲环境", "交给我来分步完成（次要链接弱化建环境）", "避免暴露“隔离执行环境”等后端术语"],
+    ["空态引导", "有什么需要一起解决？+ 3 张说明卡片", "下午好，今天想分析什么？+ 居中大输入卡 + 快捷意图芯片（仅新建空态保留，聊天/工作中自动移除）", "新建空态聚焦高频经营场景，进入对话或智能体工作后彻底释放输入区空间"],
+    ["空态引导", "随时开始 Agent 任务 + 手动新建空闲环境", "交给我来分步完成（次要链接弱化建环境；快捷芯片仅空态显示）", "避免暴露“隔离执行环境”等后端术语"],
+    ["输入与控件", "方案 A 隐藏上下文占用", "方案 A 右侧常驻显示「上下文 XX%」（与模型、思考强度并列）", "直观掌握当前对话上下文预算，避免超限截断"],
     ["输入与控件", "38 字长占位符", "给小特发消息… 输入 /技能 调用技能，@ 引用数据", "长度减半，输入区清爽利落"],
     ["输入与控件", "添加图片/附件混在杂乱栏位", "左侧放置添加图片 + 添加文件图标（窄屏自动合为 +）", "直观高频操作在左，空间不足时单符号收拢不拥挤"],
     ["输入与控件", "提示词：通用助理 / 风格预设", "已删除（移除冗余风格选项）", "避免不必要的角色风格干扰，直接提问即可"],
@@ -3311,6 +3319,7 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     }
 
     starterEl.hidden = true;
+    starterEl.innerHTML = "";
     const html = msgs.map((m, idx) => {
       const isLatest = idx === msgs.length - 1;
       if (m.role === "user") {
@@ -3475,6 +3484,17 @@ GROUP BY category ORDER BY net_sales DESC;</pre>
     $("permTrigger").classList.toggle("is-on", isAgent && state.agentPerm === "full_access");
 
     $("modelBtnText").textContent = `${model.name}${model.type === "vision" ? "" : " · 纯文本"}`;
+
+    // 方案 A / C 上下文百分比动态同步
+    const baseCtxMap = { "c-1": 15, "c-2": 22, "c-3": 9, "c-4": 0 };
+    const msgCount = conv?.messages.length ?? 0;
+    const ctxPct = msgCount === 0
+      ? 0
+      : Math.min(99, (baseCtxMap[conv?.id] ?? 6) + Math.max(0, msgCount - 2) * 5);
+    const ctxEl = $("ctxRing");
+    ctxEl.textContent = `上下文 ${ctxPct}%`;
+    ctxEl.title = `当前对话估算上下文占用约 ${ctxPct}%`;
+    ctxEl.classList.toggle("is-high", ctxPct >= 80);
 
     // 托盘与视觉防呆（支持图片与文件附件）
     const trayItems = [];

@@ -22,15 +22,15 @@ type AiView = ModuleViewKey<"ai">;
 const aiViews: readonly AiView[] = ["reports", "skills", "pipelines", "agents", "memory", "space", "management", "scheduled", "configuration"];
 const aiViewLabels: Record<AiView, string> = {
   reports: "报告模板",
-  skills: "Skill 管理",
+  skills: "技能库",
   pipelines: "AI 流水线",
   assistant: "AI 对话",
   configuration: "配置设置",
   agents: "Agent 工作流",
-  memory: "全局记忆",
+  memory: "个人记忆",
   space: "AI 空间",
   management: "AI 管理",
-  scheduled: "AI定时任务",
+  scheduled: "定时任务",
 };
 
 function AiViewLoading({ label }: { label: string }) {

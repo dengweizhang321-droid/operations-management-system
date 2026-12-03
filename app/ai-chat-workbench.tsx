@@ -4,9 +4,18 @@ import { lazy, Suspense, useEffect, useRef, useState, type ClipboardEvent, type 
 import type { AiPageContext } from "@/lib/ai/page-context";
 import { aiPageFilterSummary } from "@/lib/ai/page-context";
 import { SearchableSelect } from "./ui/searchable-select";
-import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
-import { DEFAULT_CHAT_SETTINGS, ChatPermissionControl, Icon, PromptControl, ThinkingControl, presetLabel, thinkingLabel, type ChatComposerSettings } from "./ai-composer-controls";
-import { CHAT_IMAGE_MAX_COUNT, extractClipboardImages, formatAttachmentSize, hasFileTransfer, type PendingChatImage } from "./ai-image-attachments";
+import { AiConversationComposer, useConversationSurface } from "./ai-conversation-shell";
+import {
+  DEFAULT_CHAT_SETTINGS,
+  ChatPermissionControl,
+  ComposerAttachControls,
+  Icon,
+  ThinkingControl,
+  thinkingLabel,
+  type AiIconName,
+  type ChatComposerSettings,
+} from "./ai-composer-controls";
+import { CHAT_IMAGE_MAX_COUNT, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, type PendingChatImage } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import type { CanvasPayload } from "./ai-artifact-canvas";
 
@@ -38,6 +47,20 @@ export type AiWorkbenchProps = {
   renderArtifacts: (messageId: string, onOpenCanvas?: (payload: CanvasPayload) => void) => ReactNode;
 };
 
+const CHAT_STARTER_CHIPS: { icon: AiIconName; label: string; prompt: string }[] = [
+  { icon: "chart", label: "经营复盘", prompt: "请复盘近期核心品类净销售额、销量与大毛利率变化" },
+  { icon: "box", label: "库存预警", prompt: "盘点京东仓、天猫履约仓、广东仓与自营仓的紧急补货 SKU" },
+  { icon: "spark", label: "页面解读", prompt: "结合当前页面筛选条件，先核对数据范围并找出表现异常的店铺和品类" },
+  { icon: "image", label: "识图分析", prompt: "请结合我上传的商品主图或报表截图，分析卖点、价格带与核心异常" },
+];
+
+function greetingText() {
+  const hour = new Date().getHours();
+  if (hour < 12) return "上午好，今天想分析什么？";
+  if (hour < 18) return "下午好，今天想分析什么？";
+  return "晚上好，今天想分析什么？";
+}
+
 function Symbol({ name }: { name: "spark" | "plus" | "chat" | "arrow" | "stop" | "panel" | "copy" | "refresh" | "search" | "close" | "check" | "image" }) {
   const paths = { spark: "m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z", plus: "M12 5v14M5 12h14", chat: "M21 11a8 8 0 0 1-8 8H3l2-4A8 8 0 1 1 21 11Z", arrow: "M12 19V5m-6 6 6-6 6 6", stop: "M7 7h10v10H7Z", panel: "M3 4h18v16H3ZM9 4v16", copy: "M9 9h11v12H9ZM15 5V2H2v14h3", refresh: "M20 7A9 9 0 1 0 21 14M20 3v5h-5", search: "m21 21-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0", close: "m6 6 12 12M6 18 18 6", check: "m5 12 4 4L19 6", image: "M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm0 11 4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1.2 1.2 0 1 0 0-.01" };
   return <svg width="16" height="16" viewBox="0 0 24 24" fill={name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
@@ -50,10 +73,12 @@ export function AiMarkdown({ content, partial = false }: { content: string; part
 function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; live?: boolean }) {
   if (!steps?.length) return null;
   const doneCount = steps.filter(s => s.status !== "running").length;
+  const totalMs = steps.reduce((sum, s) => sum + (typeof s.durationMs === "number" ? s.durationMs : 0), 0);
+  const timeSuffix = !live && totalMs > 0 ? ` · ${(totalMs / 1000).toFixed(2)}s` : "";
   return (
     <details className="ai-workbench-tools ai-tool-timeline" open={live}>
       <summary>
-        {live ? `查询进度 · ${doneCount}/${steps.length} 项` : `本次查询依据 · ${steps.length} 项工具`}
+        {live ? `正在查阅 · ${doneCount}/${steps.length} 项` : `已查阅 ${steps.length} 项数据${timeSuffix}`}
       </summary>
       <ul className="ai-tool-steps-list">
         {steps.map((step, index) => (
@@ -78,23 +103,30 @@ function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; 
   );
 }
 
-function ExecutionDetails({ value }: { value?: AiExecutionInfo }) {
-  if (!value?.durationMs && !value?.providerCalls) return null;
+function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: boolean }) {
+  if (!open || (!value?.durationMs && !value?.providerCalls)) return null;
   const guidance = executionSelection(value.guidance, "rules");
   const skills = executionSelection(value.skills, "skills");
   const number = (n: number | null | undefined) => n == null ? "未报告" : n.toLocaleString();
   const stops: Record<string, string> = { stop: "正常完成", end_turn: "正常完成", completed: "正常完成", length: "达到输出上限", max_tokens: "达到输出上限", output_limit: "达到输出上限", shortcut: "快捷回复", stop_sequence: "停止序列", tool_calls: "工具调用", tool_use: "工具调用" };
-  return <details className="ai-workbench-execution"><summary>{((value.durationMs ?? 0) / 1000).toFixed(1)} 秒 · {value.outputTruncated ? "达到输出上限" : stops[value.stopReason ?? ""] ?? "已完成"} · 执行详情</summary><dl>
-    <div><dt>已报告输入 / 输出 Token</dt><dd>{number(value.inputTokens)} / {number(value.outputTokens)}</dd></div>
-    <div><dt>已报告思考 Token</dt><dd>{number(value.reasoningTokens)}</dd></div>
-    {value.cachedInputTokens != null && <div><dt>缓存命中 Token</dt><dd>{number(value.cachedInputTokens)}{value.inputTokens ? ` (${Math.min(100, Math.round((value.cachedInputTokens / Math.max(1, value.inputTokens)) * 100))}%)` : ""}</dd></div>}
-    <div><dt>模型 / 工具调用</dt><dd>{value.providerCalls ?? 0} / {value.toolCalls ?? 0}</dd></div>
-    <div><dt>本轮估算输入 / 上下文预算</dt><dd>{number(value.context?.estimatedInputTokens)} / {number(value.context?.contextWindowTokens)}</dd></div>
-    {!!value.context?.droppedMessages && <div><dt>因预算移出上下文的旧消息</dt><dd>{value.context.droppedMessages} 条（历史记录保留）</dd></div>}
-    <div><dt>配置版本</dt><dd>{guidance ? guidance.version === 0 ? "系统默认" : `v${guidance.version}` : "未记录"}</dd></div>
-    {guidance && <div><dt>本次业务口径</dt><dd>{guidance.names.join("、") || "通用口径"}{selectionNote(guidance)}</dd></div>}
-    <div><dt>本次技能{skills ? ` · v${skills.version}` : ""}</dt><dd>{skills ? skills.names.join("、") || "未匹配技能" : "未记录"}</dd></div>
-  </dl><small>上下文为估算值，实际用量以供应商返回为准。{(value.usageReportedCalls ?? 0) < (value.providerCalls ?? 0) ? "部分调用未报告完整用量，以上不代表总计。" : ""}</small></details>;
+  return (
+    <div className="ai-exec-pop" role="dialog" aria-label="本轮执行与用量">
+      <h5>本轮执行与用量</h5>
+      <dl>
+        <div><dt>状态与耗时</dt><dd>{value.outputTruncated ? "达到输出上限" : stops[value.stopReason ?? ""] ?? "已完成"} · {((value.durationMs ?? 0) / 1000).toFixed(1)}s</dd></div>
+        <div><dt>输入 / 输出 Token</dt><dd>{number(value.inputTokens)} / {number(value.outputTokens)}</dd></div>
+        {value.reasoningTokens != null && <div><dt>思考 Token</dt><dd>{number(value.reasoningTokens)}</dd></div>}
+        {value.cachedInputTokens != null && <div><dt>缓存命中</dt><dd>{number(value.cachedInputTokens)}{value.inputTokens ? ` (${Math.min(100, Math.round((value.cachedInputTokens / Math.max(1, value.inputTokens)) * 100))}%)` : ""}</dd></div>}
+        <div><dt>模型 / 工具调用</dt><dd>{value.providerCalls ?? 0} / {value.toolCalls ?? 0}</dd></div>
+        <div><dt>估算上下文</dt><dd>{number(value.context?.estimatedInputTokens)} / {number(value.context?.contextWindowTokens)}</dd></div>
+        {!!value.context?.droppedMessages && <div><dt>已移出上下文旧消息</dt><dd>{value.context.droppedMessages} 条</dd></div>}
+        <div><dt>配置版本</dt><dd>{guidance ? guidance.version === 0 ? "系统默认" : `v${guidance.version}` : "未记录"}</dd></div>
+        {guidance && <div><dt>业务口径</dt><dd>{guidance.names.join("、") || "通用口径"}{selectionNote(guidance)}</dd></div>}
+        {skills && <div><dt>命中技能 · v{skills.version}</dt><dd>{skills.names.join("、") || "未匹配技能"}</dd></div>}
+      </dl>
+      <small>上下文为估算值，实际用量以供应商返回为准。{(value.usageReportedCalls ?? 0) < (value.providerCalls ?? 0) ? "部分调用未报告完整用量。" : ""}</small>
+    </div>
+  );
 }
 
 // Scheduled and older replies can omit selection evidence or persist an empty object.
@@ -112,8 +144,6 @@ function executionSelection(value: unknown, key: "rules" | "skills"): { version:
     if (!item || typeof item !== "object" || typeof item.name !== "string") return null;
     names.push(item.name);
   }
-  // A malformed count still proves the list is partial, so keep the warning and
-  // drop only the number rather than presenting the remainder as complete.
   const recorded = key === "rules" ? record.rulesOmitted : undefined;
   const omitted = typeof recorded === "number" && Number.isSafeInteger(recorded) && recorded > 0 ? recorded : null;
   return { version: record.version, names, omitted, partial: recorded !== undefined && recorded !== false && recorded !== 0 };
@@ -138,10 +168,12 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [canvasPayload, setCanvasPayload] = useState<CanvasPayload | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [openExecId, setOpenExecId] = useState("");
+  const [localNotice, setLocalNotice] = useState("");
   const [memoryDialog, setMemoryDialog] = useState<{ kind: "preference" | "glossary" | "business_context"; key: string; content: string; saving?: boolean; error?: string } | null>(null);
   const dragDepthRef = useRef(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
-  const nav = useConversationNav();
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const settings = props.settings ?? DEFAULT_CHAT_SETTINGS;
   const onSettings = props.onSettings ?? (() => undefined);
   const images = props.images ?? [];
@@ -155,16 +187,17 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-  useEffect(() => { pinned.current = true; }, [props.activeConversationId]);
+  useEffect(() => { pinned.current = true; setOpenExecId(""); }, [props.activeConversationId]);
   useEffect(() => {
     if (pinned.current && scroll.current && !props.loadingOlderMessages) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [props.messages, props.liveAnswer, props.activeConversationId, props.loadingOlderMessages]);
   useEffect(() => { if (!copied) return; const timer = setTimeout(() => setCopied(""), 2200); return () => clearTimeout(timer); }, [copied]);
+  useEffect(() => { if (!localNotice) return; const timer = setTimeout(() => setLocalNotice(""), 4200); return () => clearTimeout(timer); }, [localNotice]);
   useEffect(() => {
     const element = input.current;
     if (!element) return;
     element.style.height = "auto";
-    element.style.height = `${Math.min(element.scrollHeight, props.compact ? 96 : 180)}px`;
+    element.style.height = `${Math.min(element.scrollHeight, props.compact ? 96 : 168)}px`;
   }, [props.draft, props.compact]);
   useEffect(() => {
     if (!previewImage) return;
@@ -172,8 +205,20 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [previewImage]);
+  useEffect(() => {
+    if (!openExecId) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest(".ai-exec-pop, [data-exec-toggle]")) setOpenExecId("");
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpenExecId(""); };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("pointerdown", onPointerDown); document.removeEventListener("keydown", onKey); };
+  }, [openExecId]);
 
   const visible = props.messages.filter(m => m.conversationId === props.activeConversationId);
+  const isBlank = !visible.length && !props.liveAnswer;
   const lastMessage = visible.at(-1);
   const latestGuidance = executionSelection(visible.filter(m => m.role === "assistant").at(-1)?.execution?.guidance, "rules");
   const showPendingPrompt = lastMessage?.role !== "user" || lastMessage.content !== props.liveAnswer?.prompt;
@@ -232,6 +277,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const ctxPercent = latestCtx?.estimatedInputTokens && latestCtx?.contextWindowTokens
     ? Math.min(100, Math.round((latestCtx.estimatedInputTokens / latestCtx.contextWindowTokens) * 100))
     : null;
+  const shownCtxPercent = isBlank ? 0 : (ctxPercent ?? 0);
   const activeTrigger = !mentionDismissed ? detectComposerTrigger(props.draft) : null;
   const openCanvas = (payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); };
   const applySuggestion = (item: ComposerSuggestion, startIndex: number) => {
@@ -246,6 +292,12 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       const prefix = props.draft.slice(0, startIndex);
       props.onDraft(`${prefix}${item.apply.text} `);
     }
+    input.current?.focus();
+  };
+  const triggerSlashSkill = () => {
+    props.onDraft("/技能");
+    setMentionDismissed(false);
+    setMentionIndex(0);
     input.current?.focus();
   };
   const submitMemoryDialog = async () => {
@@ -282,7 +334,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     </div>
   );
 
-  const contextStrip = (props.context || (shared && !!settings.extraInstructions.trim()) || images.length > 0) ? (
+  const contextStrip = (props.context || images.length > 0) ? (
     <div className="ai-composer-tray">
       {imageTray}
       {showVisionGuard && (
@@ -295,19 +347,12 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           )}
         </div>
       )}
-      {(props.context || (shared && !!settings.extraInstructions.trim())) && (
+      {props.context && (
         <div className="ai-composer-selection">
-          {props.context && (
-            <span className="ai-composer-chip">
-              <span>{props.context.moduleLabel}{props.context.period ? ` · ${props.context.period.startDate} 至 ${props.context.period.endDate}` : " · 日期以查询结果为准"}</span>
-              <button type="button" aria-label="移除当前页面上下文" onClick={props.onRemoveContext} disabled={props.sending}><Symbol name="close" /></button>
-            </span>
-          )}
-          {shared && !!settings.extraInstructions.trim() && (
-            <button type="button" className="ai-composer-chip-btn" title={settings.extraInstructions} aria-label="移除本对话附加要求" disabled={props.sending} onClick={() => onSettings({ extraInstructions: "" })}>
-              附加要求：{Array.from(settings.extraInstructions.trim()).slice(0, 24).join("")}{settings.extraInstructions.trim().length > 24 ? "…" : ""} ×
-            </button>
-          )}
+          <span className="ai-composer-chip">
+            <span>{props.context.moduleLabel}{props.context.period ? ` · ${props.context.period.startDate} 至 ${props.context.period.endDate}` : " · 日期以查询结果为准"}</span>
+            <button type="button" aria-label="移除当前页面上下文" onClick={props.onRemoveContext} disabled={props.sending}><Symbol name="close" /></button>
+          </span>
         </div>
       )}
     </div>
@@ -320,7 +365,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       value={props.draft}
       maxLength={12000}
       rows={1}
-      placeholder={props.canChat ? (shared ? "描述任务或提出问题，输入 / 调命令、@ 引用模块，支持拖拽或粘贴图片…" : "向小特提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
+      placeholder={props.canChat ? (shared ? "给小特发消息…  输入 /技能 调用技能，@ 引用数据" : "向小特提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
       disabled={!props.canChat || props.sending}
       onChange={e => { props.onDraft(e.target.value); setMentionDismissed(false); setMentionIndex(0); }}
       onPaste={handlePaste}
@@ -339,18 +384,8 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     />
   );
 
-  const imagePickerButton = props.onAddImages ? (
+  const attachInputs = props.onAddImages ? (
     <>
-      <button
-        type="button"
-        className="ai-composer-add-btn"
-        aria-label="添加图片"
-        title={`添加图片（最多 ${CHAT_IMAGE_MAX_COUNT} 张，支持拖拽或粘贴）`}
-        disabled={!canAttach || images.length >= CHAT_IMAGE_MAX_COUNT}
-        onClick={() => imageInputRef.current?.click()}
-      >
-        <Icon name={shared ? "plus" : "image"} />
-      </button>
       <input
         ref={imageInputRef}
         type="file"
@@ -363,7 +398,35 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           if (picked.length) props.onAddImages?.(picked);
         }}
       />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={event => {
+          const picked = Array.from(event.target.files ?? []);
+          event.target.value = "";
+          if (!picked.length) return;
+          const imageFiles = picked.filter(isImageFile);
+          const otherFiles = picked.filter(file => !isImageFile(file));
+          if (imageFiles.length) props.onAddImages?.(imageFiles);
+          if (otherFiles.length) setLocalNotice("当前「对话」仅支持图片分析；上传 Excel、CSV 或文档请切换至「智能体」。");
+        }}
+      />
     </>
+  ) : null;
+
+  const compactImageButton = props.onAddImages ? (
+    <button
+      type="button"
+      className="ai-composer-add-btn"
+      aria-label="添加图片"
+      title={`添加图片（最多 ${CHAT_IMAGE_MAX_COUNT} 张，支持拖拽或粘贴）`}
+      disabled={!canAttach || images.length >= CHAT_IMAGE_MAX_COUNT}
+      onClick={() => imageInputRef.current?.click()}
+    >
+      <Icon name="image" />
+    </button>
   ) : null;
 
   const sendButton = (
@@ -379,20 +442,40 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     </button>
   );
 
+  const starterChips = shared && isBlank ? (
+    <div className="ai-starter-chips" aria-label="快捷提问">
+      {CHAT_STARTER_CHIPS.map(chip => (
+        <button
+          key={chip.label}
+          type="button"
+          className="ai-starter-chip"
+          disabled={!props.canChat || props.busy}
+          onClick={() => suggest(chip.prompt)}
+        >
+          <Icon name={chip.icon} />
+          <span>{chip.label}</span>
+        </button>
+      ))}
+    </div>
+  ) : undefined;
+
+  const feedbackText = props.error || props.notice || localNotice;
+  const feedbackIsError = Boolean(props.error);
+
   return <article className={`ai-workbench ${props.compact ? "ai-workbench-compact" : ""} ${shared ? "ai-conversation-controller" : ""}`} aria-label="AI 对话工作台">
     {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || props.sending} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
     <div className="ai-workbench-layout">
       <aside className={`ai-workbench-history ${historyOpen ? "is-open" : ""} ${historyCollapsed ? "is-collapsed" : ""}`} aria-label="个人会话">
         <button type="button" className="ai-workbench-new" onClick={newChat} disabled={props.busy}><Symbol name="plus" />新建对话</button>
-        <div className="ai-workbench-history-title"><span>最近对话</span><small>{props.conversations.length} / {props.conversationTotal}</small></div>
-        <label className="ai-workbench-search"><Symbol name="search" /><input aria-label="搜索已加载对话" placeholder="搜索已加载对话" value={query} onChange={e => setQuery(e.target.value)} /></label>
+        <div className="ai-workbench-history-title"><span>历史对话</span><small>{props.conversations.length} / {props.conversationTotal}</small></div>
+        <label className="ai-workbench-search"><Symbol name="search" /><input aria-label="搜索历史对话" placeholder="搜索历史对话" value={query} onChange={e => setQuery(e.target.value)} /></label>
         <div className="ai-workbench-history-list">{props.conversations.filter(c => c.title.toLowerCase().includes(query.toLowerCase())).map(c => <div key={c.id} className={`ai-workbench-history-row ${c.id === props.activeConversationId ? "is-selected" : ""}`}><button type="button" disabled={props.busy} onClick={() => { props.onOpen(c.id); setHistoryOpen(false); }}><Symbol name="chat" /><span><strong>{c.title}</strong><small>{date(c.updatedAt)}</small></span></button>{props.canChat && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${c.title}`} disabled={props.busy} onClick={() => props.onDelete(c.id)}><Symbol name="close" /></button>}</div>)}
           {!props.conversations.length && <p>发送第一条消息后，会自动保存到这里。</p>}{query && !props.conversations.some(c => c.title.toLowerCase().includes(query.toLowerCase())) && <p>已加载记录中没有匹配结果。</p>}
         </div>{props.hasMoreConversations && <button type="button" className="ai-workbench-text" disabled={props.loadingMoreConversations || props.busy} onClick={props.onMore}>{props.loadingMoreConversations ? "加载中…" : "加载更多对话"}</button>}
         <div className="ai-workbench-history-foot">个人会话 · 按账号权限查询</div>
       </aside>
       <section
-        className={`ai-workbench-conversation${dragActive ? " is-drag-over" : ""}`}
+        className={`ai-workbench-conversation${dragActive ? " is-drag-over" : ""}${shared && isBlank ? " is-empty-centered" : ""}`}
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -408,13 +491,36 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           </div>
         )}
         {props.compact && <div className="ai-workbench-conversation-title"><h3>{props.currentTitle || "新对话"}</h3></div>}
-        {(props.error || props.notice) && <div className={`ai-workbench-feedback ${props.error ? "is-error" : ""}`} role={props.error ? "alert" : "status"}>{props.error || props.notice}</div>}
+        {feedbackText && <div className={`ai-workbench-feedback ${feedbackIsError ? "is-error" : ""}`} role={feedbackIsError ? "alert" : "status"}>{feedbackText}</div>}
         <div className="ai-workbench-scroll" ref={scroll} onScroll={() => { const element = scroll.current; if (element) pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80; }}>
           <div className="ai-workbench-messages">
             {props.hasOlderMessages && <button type="button" className="ai-workbench-older" disabled={props.loadingOlderMessages || props.sending} onClick={() => { pinned.current = false; props.onOlder(); }}>{props.loadingOlderMessages ? "加载中…" : "加载更早消息"}</button>}
-            {!visible.length && !props.liveAnswer && <div className="ai-workbench-empty"><span className="ai-workbench-brand"><Symbol name="spark" /></span><h3>有什么需要一起解决？</h3><p>结合系统数据复盘经营、拖入截图或商品图识别分析，或把一个问题理清楚。</p><div>{["当前有哪些数据可以查询？", "帮我分析当前页面，先确认数据范围", "帮助"].map((suggestion, i) => <button key={suggestion} type="button" disabled={!props.canChat || props.busy} onClick={() => suggest(suggestion)}><Symbol name={i === 0 ? "chat" : i === 1 ? "spark" : "search"} /><strong>{["发现数据", "分析当前页面", "查看可用工具"][i]}</strong><span>{suggestion}</span></button>)}</div></div>}
+            {isBlank && (shared ? (
+              <div className="ai-workbench-empty ai-empty-hero">
+                <span className="ai-workbench-brand"><Symbol name="spark" /></span>
+                <h3>{greetingText()}</h3>
+                <p>直接提问系统经营数据、拖入商品或报表截图识别分析。</p>
+              </div>
+            ) : (
+              <div className="ai-workbench-empty">
+                <span className="ai-workbench-brand"><Symbol name="spark" /></span>
+                <h3>{greetingText()}</h3>
+                <p>直接提问系统经营数据、拖入商品或报表截图识别分析。</p>
+                <div>
+                  {CHAT_STARTER_CHIPS.slice(0, 3).map(chip => (
+                    <button key={chip.label} type="button" disabled={!props.canChat || props.busy} onClick={() => suggest(chip.prompt)}>
+                      <Icon name={chip.icon} />
+                      <strong>{chip.label}</strong>
+                      <span>{chip.prompt}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
             {visible.map(message => {
               const attachments = message.execution?.attachments ?? [];
+              const hasExec = Boolean(message.execution?.durationMs || message.execution?.providerCalls);
+              const durationSec = ((message.execution?.durationMs ?? 0) / 1000).toFixed(1);
               return <div key={message.id} className={`ai-workbench-message ai-workbench-${message.role} ${message.messageKind === "context_reset" ? "ai-workbench-reset" : ""}`}>
                 {message.role === "assistant" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>{message.messageKind === "context_reset" ? "上下文断点" : "小特"}</strong></div>}
                 <div className="ai-workbench-message-content">
@@ -432,10 +538,12 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                   {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} />}
                   {message.role === "assistant" ? <AiMarkdown content={message.content} /> : <p>{message.content}</p>}
                   {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}{props.renderArtifacts(message.id, openCanvas)}
-                  <ExecutionDetails value={message.execution} /><div className="ai-workbench-message-actions">
-                    {message.role === "assistant" && <button type="button" className="ai-workbench-text" onClick={() => void copy(message)}><Symbol name={copied === message.id ? "check" : "copy"} />{copied === message.id ? "已复制" : "复制"}</button>}
-                    {message.role === "assistant" && message.content.length >= 120 && <button type="button" className="ai-workbench-text" onClick={() => openCanvas({ kind: "report", title: props.currentTitle || "AI 分析报告", content: message.content, createdAt: message.createdAt })}>画布阅读</button>}
-                    {props.canChat && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: message.content.replace(/\s+/g, " ").trim().slice(0, 240) })}>记入记忆</button>}
+                  <div className="ai-workbench-message-actions">
+                    <ExecutionPopover value={message.execution} open={openExecId === message.id} />
+                    {message.role === "assistant" && <button type="button" className="ai-workbench-text" onClick={() => void copy(message)}><Icon name={copied === message.id ? "check" : "copy"} /><span>{copied === message.id ? "已复制" : "复制"}</span></button>}
+                    {message.role === "assistant" && message.content.length >= 120 && <button type="button" className="ai-workbench-text" onClick={() => openCanvas({ kind: "report", title: props.currentTitle || "AI 分析报告", content: message.content, createdAt: message.createdAt })}><Icon name="panel-right" /><span>右侧展开</span></button>}
+                    {props.canChat && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: message.content.replace(/\s+/g, " ").trim().slice(0, 240) })}><Icon name="bookmark" /><span>记住这条</span></button>}
+                    {message.role === "assistant" && hasExec && <button type="button" className="ai-workbench-text" data-exec-toggle={message.id} aria-expanded={openExecId === message.id} title="查看本轮执行与用量" onClick={() => setOpenExecId(cur => cur === message.id ? "" : message.id)}><Icon name="info" /><span>{durationSec}s</span></button>}
                     <time dateTime={message.createdAt}>{date(message.createdAt)}</time>
                   </div>
                 </div>
@@ -445,40 +553,64 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               {!!props.liveAnswer.images?.length && <div className="ai-message-image-grid">
                 {props.liveAnswer.images.map((img, idx) => <button key={`${img.name}-${idx}`} type="button" className="ai-message-image-card" onClick={() => setPreviewImage({ name: img.name, url: img.previewUrl })}><img src={img.previewUrl} alt={img.name} /><span>{img.name}</span></button>)}
               </div>}
-              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>本次已查询 {props.liveAnswer.tools.length} 项</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={props.liveAnswer.content} partial />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
+              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={props.liveAnswer.content} partial />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
           </div>
         </div>
+        {attachInputs}
         {shared ? (
           <AiConversationComposer
             dragActive={dragActive}
             options={activeTrigger ? <ComposerSuggestionMenu draft={props.draft} activeIndex={mentionIndex} onSelect={applySuggestion} /> : undefined}
             context={contextStrip}
-            leading={imagePickerButton}
             input={textareaElement}
-            primaryAction={sendButton}
             tools={<>
+              {props.onAddImages && (
+                <ComposerAttachControls
+                  canAttachImage={canAttach && images.length < CHAT_IMAGE_MAX_COUNT}
+                  canAttachFile={canAttach}
+                  imageTitle={`添加图片（最多 ${CHAT_IMAGE_MAX_COUNT} 张，支持拖拽或粘贴）`}
+                  fileTitle="添加文件（文档表格请切至智能体）"
+                  onPickImage={() => imageInputRef.current?.click()}
+                  onPickFile={() => fileInputRef.current?.click()}
+                />
+              )}
               {props.composerModeControl}
-              <PromptControl settings={settings} onChange={onSettings} onOpenConfiguration={nav.canManage && nav.openView ? () => nav.openView?.("configuration") : undefined} />
-              <button type="button" className={`ai-composer-trigger${props.context ? " is-active" : ""}`} onClick={() => setDetailsOpen(value => !value)}>
-                <Icon name="sliders" /><span>上下文</span>
+              <button type="button" className="ai-composer-trigger" title="输入 /技能 调用受管技能" disabled={!props.canChat || props.sending} onClick={triggerSlashSkill}>
+                <span>/技能</span>
               </button>
-            </>}
-            actions={<>
-              {ctxPercent !== null && <span className={`ai-context-meter${ctxPercent >= 80 ? " is-high" : ""}`} title={`本对话最近估算上下文占用约 ${ctxPercent}%`}>上下文 {ctxPercent}%</span>}
-              <div className="ai-workbench-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.modelType === "vision" ? " · 视觉" : ""}${model.isDefault ? " · 默认" : ""}` }))} /></div>
-              <ThinkingControl value={settings.thinkingLevel} supported={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []} disabled={props.busy || props.recoveryBlocked} onSelect={level => onSettings({ thinkingLevel: level })} />
               <ChatPermissionControl />
             </>}
-            note={<><span>回答请结合数据来源与统计口径复核 · 输入 / 快捷命令 · @ 引用模块 · 支持拖拽/粘贴图片</span><span>Shift + Enter 换行</span></>}
+            actions={<>
+              <span className={`ai-context-meter${shownCtxPercent >= 80 ? " is-high" : ""}`} title={`当前对话估算上下文占用约 ${shownCtxPercent}%`}>
+                上下文 {shownCtxPercent}%
+              </span>
+              <div className="ai-workbench-model">
+                <SearchableSelect
+                  value={props.selectedModelId}
+                  onChange={props.onModel}
+                  ariaLabel="本对话模型"
+                  searchPlaceholder="搜索对话模型"
+                  disabled={props.busy || props.recoveryBlocked || !props.models.length}
+                  options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.modelType === "vision" ? "" : " · 纯文本"}${model.isDefault ? " · 默认" : ""}` }))}
+                />
+              </div>
+              <ThinkingControl
+                value={settings.thinkingLevel}
+                supported={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []}
+                disabled={props.busy || props.recoveryBlocked}
+                onSelect={level => onSettings({ thinkingLevel: level })}
+              />
+              {sendButton}
+            </>}
+            afterCard={starterChips}
           />
         ) : (
           <AiConversationComposer
             dragActive={dragActive}
             context={contextStrip}
             input={textareaElement}
-            tools={<>{imagePickerButton}<button type="button" className="ai-workbench-text" onClick={() => setDetailsOpen(value => !value)}>上下文</button></>}
+            tools={<>{compactImageButton}<button type="button" className="ai-workbench-text" onClick={() => setDetailsOpen(value => !value)}>上下文</button></>}
             actions={<>{props.composerModeControl}<div className="ai-workbench-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.modelType === "vision" ? " · 视觉" : ""}${model.isDefault ? " · 默认" : ""}` }))} /></div>{sendButton}</>}
-            note={<><span>回答请结合数据来源与统计口径复核</span><span>Shift + Enter 换行</span></>}
           />
         )}
       </section>
@@ -487,14 +619,14 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           <ArtifactCanvas payload={canvasPayload} onClose={() => setCanvasPayload(null)} />
         </Suspense>
       )}
-      {detailsOpen && <aside className="ai-workbench-details"><header><h3>对话详情</h3><button type="button" className="ai-workbench-icon" aria-label="关闭对话详情" onClick={() => setDetailsOpen(false)}><Symbol name="close" /></button></header><h4>当前模型</h4><p>{props.models.find(model => model.id === props.selectedModelId)?.name || "尚未选择"}</p><small>切换模型后从下一条消息起生效。</small><h4>本对话设置</h4><p>角色预设：{presetLabel(settings.promptPreset)}；思考：{thinkingLabel(settings.thinkingLevel)}；附加要求：{settings.extraInstructions.trim() ? "已设置" : "无"}</p><small>设置保存在本浏览器，下一条消息起生效。</small><h4>页面上下文</h4>{props.context ? <><p>{props.context.moduleLabel}</p><ul>{aiPageFilterSummary(props.context.filters).map(item => <li key={item}>{item}</li>)}</ul><small>页面筛选不是查询结果，回复以实际读取的数据为准。</small></> : <p>未附加页面条件。</p>}<h4>最近回复采用的配置</h4>{latestGuidance ? <p>{latestGuidance.version === 0 ? "系统默认" : `版本 v${latestGuidance.version}`} · {latestGuidance.names.join("、") || "通用口径"}{selectionNote(latestGuidance)}</p> : <p>暂无配置版本记录。新回复将在执行详情中记录。</p>}<h4>会话与权限</h4><p>仅显示你有权访问的个人会话。查询按当前账号的数据范围执行。</p><small>断线后核对原请求回执，不自动重发模型请求。</small></aside>}
+      {detailsOpen && <aside className="ai-workbench-details"><header><h3>对话详情</h3><button type="button" className="ai-workbench-icon" aria-label="关闭对话详情" onClick={() => setDetailsOpen(false)}><Symbol name="close" /></button></header><h4>当前模型</h4><p>{props.models.find(model => model.id === props.selectedModelId)?.name || "尚未选择"}</p><small>切换模型后从下一条消息起生效。</small><h4>思考强度（Thinking）</h4><p>{thinkingLabel(settings.thinkingLevel)}</p><small>设置保存在本浏览器，下一条消息起生效，不展示私有推理正文。</small><h4>页面上下文</h4>{props.context ? <><p>{props.context.moduleLabel}</p><ul>{aiPageFilterSummary(props.context.filters).map(item => <li key={item}>{item}</li>)}</ul><small>页面筛选不是查询结果，回复以实际读取的数据为准。</small></> : <p>未附加页面条件。</p>}<h4>最近回复采用的配置</h4>{latestGuidance ? <p>{latestGuidance.version === 0 ? "系统默认" : `版本 v${latestGuidance.version}`} · {latestGuidance.names.join("、") || "通用口径"}{selectionNote(latestGuidance)}</p> : <p>暂无配置版本记录。新回复将在执行用量中记录。</p>}<h4>会话与权限</h4><p>仅显示你有权访问的个人会话。查询按当前账号的数据范围执行。</p><small>断线后核对原请求回执，不自动重发模型请求。</small></aside>}
     </div>
     {copied === "failed" && <p role="status" className="ai-workbench-feedback">复制不可用，请选择正文手动复制。</p>}
     {memoryDialog && (
-      <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label="保存为全局记忆" onClick={() => !memoryDialog.saving && setMemoryDialog(null)}>
+      <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label="保存为个人记忆" onClick={() => !memoryDialog.saving && setMemoryDialog(null)}>
         <div className="ai-memory-quick-modal" onClick={e => e.stopPropagation()}>
           <header>
-            <strong>保存为个人全局记忆</strong>
+            <strong>保存为个人记忆</strong>
             <button type="button" className="ai-workbench-icon" aria-label="关闭记忆窗口" disabled={memoryDialog.saving} onClick={() => setMemoryDialog(null)}><Symbol name="close" /></button>
           </header>
           <p className="ai-composer-note">仅保存稳定偏好、业务术语或背景，严禁包含密钥、客户原文或短期经营数字。保存时将经过服务端四道安全闸校验。</p>
@@ -507,7 +639,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
             </select>
           </label>
           <label className="ai-composer-field">
-            <span>记忆键（简短名称）</span>
+            <span>记忆名称</span>
             <input value={memoryDialog.key} maxLength={80} disabled={memoryDialog.saving} onChange={e => setMemoryDialog(cur => cur ? { ...cur, key: e.target.value } : null)} placeholder="例如：金额单位偏好" />
           </label>
           <label className="ai-composer-field">
@@ -517,7 +649,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           {memoryDialog.error && <p role="alert" className="ai-workbench-feedback is-error">{memoryDialog.error}</p>}
           <div className="ai-composer-pop-actions">
             <button type="button" disabled={memoryDialog.saving} onClick={() => setMemoryDialog(null)}>取消</button>
-            <button type="button" className="is-primary" disabled={memoryDialog.saving} onClick={() => void submitMemoryDialog()}>{memoryDialog.saving ? "保存中…" : "确认写入记忆"}</button>
+            <button type="button" className="is-primary" disabled={memoryDialog.saving} onClick={() => void submitMemoryDialog()}>{memoryDialog.saving ? "保存中…" : "确认保存"}</button>
           </div>
         </div>
       </div>
