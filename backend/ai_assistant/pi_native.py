@@ -861,7 +861,8 @@ def snapshot(session):
     # First operation's created_at per member, for the "elapsed since start"
     # figure — one grouped aggregate, not a per-agent query.
     first_created_at = {row["session_id"]: row["created_at"] for row in
-        PiOperation.objects.filter(session_id__in=member_ids).values("session_id").annotate(created_at=Min("created_at"))}
+        PiOperation.objects.filter(session_id__in=member_ids, generation=F("session__generation"))
+        .values("session_id").annotate(created_at=Min("created_at"))}
     agents = []
     for agent, member, settings in members:
         last_op = last_operation_rows.get(member.id)
