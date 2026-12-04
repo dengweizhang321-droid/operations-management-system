@@ -159,12 +159,31 @@ test("A still refuses an ineligible failed plan and leaves active and plan alone
 });
 
 test("failure boundary becomes import_days only after dailyFiles is saved, never earlier", async () => {
-  const source = await readFile(new URL("../tools/jd-customer-service-n8n-pipeline.ts", import.meta.url), "utf8");
-  const saved = source.indexOf("plan.dailyFiles = daily.files.map"), step = source.indexOf('step = "import_days"'), loop = source.indexOf("for (const day of daily.files)");
-  assert.ok(saved > 0 && saved < step && step < loop);
-  assert.equal(source.match(/step = "import_days"/g)?.length, 1);
-  assert.equal(source.slice(0, saved).includes("import_days"), false);
-  assert.ok(source.includes("step = `export_${view}`"));
+  // 2026-12-05 (jd-customer-service-task-queue-20261205): runCustomerServicePlan's
+  // split+import loop was extracted into importCustomerServiceDailyPair (shared
+  // with the new task-queue runner); the one place that still sets
+  // `step = "import_days"` moved into runCustomerServicePlan's own onDaily
+  // callback, immediately after it assigns plan.dailyFiles and persists it --
+  // same ordering invariant, different file layout.
+  const pipeline = await readFile(new URL("../tools/jd-customer-service-n8n-pipeline.ts", import.meta.url), "utf8");
+  const runPlan = pipeline.slice(pipeline.indexOf("export async function runCustomerServicePlan"));
+  const saved = runPlan.indexOf("plan.dailyFiles = value.files.map"), step = runPlan.indexOf('step = "import_days"');
+  assert.ok(saved > 0 && saved < step);
+  // The onDaily callback (where the save+step-set above lives) runs strictly
+  // before importCustomerServiceDailyPair's own per-day loop starts -- that
+  // loop (and the "for (const day of daily.files)" line it contains) lives
+  // entirely inside the extracted function, textually before
+  // runCustomerServicePlan in the file, so it is never reachable again after
+  // onDaily fires; the loop itself never sets `step` at all.
+  const dailyPairFn = pipeline.slice(
+    pipeline.indexOf("export async function importCustomerServiceDailyPair"),
+    pipeline.indexOf("export async function runCustomerServicePlan"),
+  );
+  assert.ok(dailyPairFn.includes("for (const day of daily.files)"));
+  assert.equal(dailyPairFn.includes('step = "import_days"'), false);
+  assert.equal(pipeline.match(/step = "import_days"/g)?.length, 1);
+  assert.equal(pipeline.slice(0, pipeline.indexOf("plan.dailyFiles = value.files.map")).includes('"import_days"'), false);
+  assert.ok(pipeline.includes("step = `export_${view}`"));
 });
 
 const page503 = () => new Response("{}", { status: 503 });
