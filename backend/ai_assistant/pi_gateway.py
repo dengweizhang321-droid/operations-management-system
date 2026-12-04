@@ -223,7 +223,10 @@ def _model(payload, op, principal):
     if thinking or frame.get("responses_items") or model.protocol == "anthropic" and any(isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"} for block in frame.get("content", [])):
         content.insert(0, {"type": "thinking", "thinking": thinking, "thinkingSignature": canonical({"version": 1, "protocol": model.protocol,
             "modelConfigId": model.id, "modelVersion": model.version, "frame": frame})})
-    return result, value.get("usage", {}), value.get("providerRequestId", "")
+    usage_with_context = dict(value.get("usage") or {})
+    if isinstance(value.get("context"), dict):
+        usage_with_context["context"] = value["context"]
+    return result, usage_with_context, value.get("providerRequestId", "")
 
 
 def _tool(payload, op, principal):

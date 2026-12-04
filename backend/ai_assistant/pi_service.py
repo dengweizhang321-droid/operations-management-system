@@ -277,8 +277,11 @@ def freeze_skills(ids, refs):
 def prompt(session_id, payload, principal):
     from . import pi_selection
     from . import pi_business
-    fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds", "shopSelection", "businessExecution"}, {"clientRequestId", "message"})
+    fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds", "shopSelection", "businessExecution", "thinkingLevel"}, {"clientRequestId", "message"})
     business_grants = pi_business.grants(payload.get("businessExecution"))
+    raw_thinking = payload.get("thinkingLevel")
+    if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
+        raise AiError("思考等级无效")
     key, message = identifier(payload["clientRequestId"], "clientRequestId"), text(payload["message"], "消息", 200000)
     existing_session = get_session(session_id, principal)
     scope = payload.get("scope", json.loads(existing_session.scope_json) if existing_session.status != "frozen" else principal.scope)
@@ -325,6 +328,14 @@ def prompt(session_id, payload, principal):
             session.scope_json, session.actor_role = canonical(scope), principal.role
             session.selection_json = canonical(selection)
             session.title = " ".join(message.split())[:60]
+        from .pi_workspace import effective_model
+        current_workspace = workspace if workspace and workspace.generation == session.generation else None
+        effective_thinking = raw_thinking if raw_thinking is not None else (current_workspace.thinking_level if current_workspace else "")
+        if effective_thinking:
+            effective_model(model, effective_thinking)
+        if raw_thinking is not None and current_workspace:
+            current_workspace.thinking_level = effective_thinking
+            current_workspace.save(update_fields=["thinking_level"])
         files = []
         for file_id in file_ids:
             f = PiFile.objects.filter(id=identifier(file_id), session=session, generation=session.generation, direction="input").first()
@@ -344,7 +355,7 @@ def prompt(session_id, payload, principal):
             skills_json=canonical(selected), payload_json=canonical({"message": message, "fileIds": files, "skillIds": skill_ids, "shopSelection": selection,
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
-                **({"thinkingLevel": workspace.thinking_level} if workspace and workspace.thinking_level else {})}))
+                **({"thinkingLevel": effective_thinking} if effective_thinking else {})}))
         pi_business.create_intents(session, op, business_grants, message, principal)
         session.active_operation_id, session.status = op.id, "queued"
         session.save()

@@ -608,12 +608,37 @@
 }
 .ai-composer-mentions-head {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 6px 12px;
   background: #f4f8f5;
   border-bottom: 1px solid #e4ece7;
   font-size: 12px;
   color: var(--color-text-secondary, #52655a);
+}
+.ai-composer-mentions-close {
+  border: 1px solid #d5e1da;
+  background: #fff;
+  color: var(--color-text-secondary, #52655a);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  line-height: 1.4;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.ai-composer-mentions-close:hover {
+  background: #eaf3ed;
+  border-color: #9eb9a8;
+  color: var(--color-brand, #2c5b43);
+}
+.ai-model-budget-quick-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
 }
 .ai-composer-mention-item {
   width: 100%;

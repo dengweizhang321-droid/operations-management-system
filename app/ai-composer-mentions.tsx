@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { PromptPreset } from "./ai-composer-controls";
 
 export type ComposerSuggestion = {
@@ -55,12 +55,15 @@ export function ComposerSuggestionMenu({
   extraSkills,
   activeIndex,
   onSelect,
+  onDismiss,
 }: {
   draft: string;
   extraSkills?: { id: string; name: string; description?: string }[];
   activeIndex: number;
   onSelect: (item: ComposerSuggestion, triggerStart: number) => void;
+  onDismiss?: () => void;
 }) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const trigger = useMemo(() => detectComposerTrigger(draft), [draft]);
   const items = useMemo(() => {
     if (!trigger) return [];
@@ -97,14 +100,49 @@ export function ComposerSuggestionMenu({
       .slice(0, 8);
   }, [trigger, extraSkills]);
 
+  const visible = Boolean(trigger && items.length);
+  useEffect(() => {
+    if (!visible || !onDismiss) return;
+    const handleOutside = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (rootRef.current?.contains(target)) return;
+      if (target.closest?.("[data-slash-trigger='true']")) return;
+      onDismiss();
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onDismiss();
+    };
+    document.addEventListener("pointerdown", handleOutside);
+    document.addEventListener("keydown", handleEscape, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside);
+      document.removeEventListener("keydown", handleEscape, true);
+    };
+  }, [visible, onDismiss]);
+
   if (!trigger || !items.length) return null;
   const safeIndex = ((activeIndex % items.length) + items.length) % items.length;
 
   return (
-    <div className="ai-composer-mentions" role="listbox" aria-label={trigger.trigger === "/" ? "技能与快捷指令" : "引用业务上下文"}>
+    <div ref={rootRef} className="ai-composer-mentions" role="listbox" aria-label={trigger.trigger === "/" ? "技能与快捷指令" : "引用业务上下文"}>
       <div className="ai-composer-mentions-head">
         <span>{trigger.trigger === "/" ? "/技能 与快捷指令 · 按 Enter 选择" : "引用系统业务上下文 · 按 Enter 插入"}</span>
-        <small>Esc 关闭</small>
+        <button
+          type="button"
+          className="ai-composer-mentions-close"
+          aria-label="关闭快捷指令菜单"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            onDismiss?.();
+          }}
+          onClick={() => onDismiss?.()}
+        >
+          Esc 关闭 ×
+        </button>
       </div>
       {items.map((item, idx) => (
         <button

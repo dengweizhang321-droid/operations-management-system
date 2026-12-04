@@ -1,0 +1,730 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 助理 · 问题修复与精简交互预览（合成演示）</title>
+<style>
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
+  --brand: #396149;
+  --brand-hover: #293f32;
+  --brand-soft: #f0f6f2;
+  --bg-app: #f5f7f6;
+  --bg-surface: #ffffff;
+  --bg-sidebar: #f6f6f3;
+  --ink: #1e2d24;
+  --ink-2: #4b5e52;
+  --muted: #76877c;
+  --line: #e4eae6;
+  --line-strong: #cedad2;
+  --warn: #8c5500;
+  --warn-soft: #fff3db;
+  --danger: #b42318;
+  --danger-soft: #fef3f2;
+  --danger-border: #fecdca;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; overflow: hidden; font-family: var(--font-sans); font-size: 13px; color: var(--ink); background: var(--bg-app); }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.demo-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 16px; background: #fdf8ee; border-bottom: 1px solid #eedcb9; color: #6b4714; font-size: 12px;
+}
+.demo-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.demo-pill {
+  border: 1px solid #dec69a; background: #fff; color: #5c3d10; padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+}
+.demo-pill.is-active { background: var(--brand); border-color: var(--brand); color: #fff; }
+
+.shell-masthead {
+  height: 48px; background: #223b2c; color: #e9f2ec; display: flex; align-items: center; gap: 18px; padding: 0 18px; font-size: 13px;
+}
+.shell-ai-tab {
+  display: inline-flex; align-items: center; gap: 6px; background: #edf5f0; color: #1f4430; font-weight: 600;
+  padding: 5px 12px; border-radius: 8px;
+}
+.shell-nav-muted { color: rgba(233,242,236,0.78); font-size: 12.5px; }
+
+.workspace {
+  display: flex; height: calc(100vh - 84px); background: #fff;
+}
+.sidebar {
+  width: 248px; background: var(--bg-sidebar); border-right: 1px solid var(--line); padding: 12px 10px;
+  display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+}
+.sidebar.is-collapsed { display: none; }
+.side-top { display: flex; gap: 6px; }
+.new-btn {
+  flex: 1; height: 34px; border: 1px solid #d5e0d9; background: #fff; border-radius: 9px; padding: 0 11px;
+  display: flex; align-items: center; gap: 7px; font-weight: 500; font-size: 12.5px;
+}
+.new-btn:hover { border-color: #98b6a3; color: var(--brand); }
+.icon-btn {
+  width: 32px; height: 32px; border: 1px solid transparent; background: transparent; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center; color: var(--ink-2);
+}
+.icon-btn:hover { background: #eaeee9; color: var(--ink); }
+.history-title { margin: 8px 6px 2px; font-size: 11.5px; font-weight: 600; color: var(--muted); display: flex; justify-content: space-between; }
+.history-list { display: flex; flex-direction: column; gap: 3px; overflow-y: auto; flex: 1; }
+.history-item {
+  border: 1px solid transparent; background: transparent; border-radius: 8px; padding: 7px 9px; text-align: left;
+  display: flex; align-items: center; gap: 7px; font-size: 12.5px;
+}
+.history-item:hover { background: #eaeae4; }
+.history-item.is-selected { background: #fff; border-color: #dfe7e1; font-weight: 600; box-shadow: 0 1px 3px rgba(24,41,31,.06); }
+.dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: #4e7d63; }
+.dot.is-warn { background: var(--danger); }
+
+.main-col { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #fff; }
+.top-header {
+  height: 46px; border-bottom: 1px solid #eef2ef; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.header-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.header-left h2 { margin: 0; font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eef4f7; border: 1px solid #d6e4ec; color: #2b5c77; font-weight: 500; }
+.conn-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid #e2e9e4; background: #fff; color: var(--ink-2); font-size: 11.5px;
+}
+.conn-pill i { width: 7px; height: 7px; border-radius: 50%; background: #2c8a56; box-shadow: 0 0 0 3px rgba(44,138,86,.16); }
+
+.body-row { flex: 1; min-height: 0; display: flex; position: relative; }
+.chat-stage { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.chat-stage.is-blank-centered { justify-content: center; }
+
+.frozen-banner {
+  width: min(100% - 40px, 840px); margin: 12px auto 0; padding: 10px 14px; border-radius: 10px;
+  background: var(--danger-soft); border: 1px solid var(--danger-border); color: var(--danger);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 12.5px;
+}
+.frozen-actions { display: inline-flex; gap: 8px; align-items: center; margin-left: auto; }
+.primary-sm {
+  padding: 5px 11px; border-radius: 7px; border: 1px solid var(--brand); background: var(--brand); color: #fff; font-size: 12px; font-weight: 600;
+}
+.primary-sm:hover { background: var(--brand-hover); }
+.ghost-sm {
+  padding: 5px 10px; border-radius: 7px; border: 1px solid #d0dcd4; background: #fff; color: var(--ink-2); font-size: 12px;
+}
+.ghost-sm:hover { border-color: var(--brand); color: var(--brand); }
+
+.scroll-area { flex: 1; overflow-y: auto; display: flex; flex-direction: column; align-items: center; padding: 16px 20px; }
+.chat-stage.is-blank-centered .scroll-area { flex: 0 1 auto; overflow: visible; }
+.reading-col { width: min(100%, 840px); }
+
+.empty-hero { text-align: center; padding: 14px 16px 18px; }
+.hero-logo {
+  width: 40px; height: 40px; border-radius: 12px; margin: 0 auto 12px;
+  background: linear-gradient(145deg, #2d4c3a, #3e6c51); color: #d6f2e2;
+  display: inline-flex; align-items: center; justify-content: center; font-size: 18px;
+}
+.empty-hero h3 { margin: 0 0 6px; font-size: 22px; font-weight: 600; }
+.empty-hero p { margin: 0 auto; color: var(--muted); max-width: 500px; }
+
+.msg-user { display: flex; justify-content: flex-end; margin-bottom: 16px; }
+.msg-user > div { max-width: 80%; background: #f0f3ef; padding: 8px 13px; border-radius: 16px 16px 5px 16px; }
+.msg-assistant { margin-bottom: 16px; }
+.msg-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-weight: 600; font-size: 12.5px; }
+.msg-card { line-height: 1.65; }
+.steps-box {
+  margin: 10px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 9px; background: #fafcfb; font-size: 12px; color: var(--ink-2);
+}
+.steps-box summary { cursor: pointer; font-weight: 500; }
+.steps-box ol { margin: 6px 0 2px; padding-left: 20px; }
+
+.composer-wrap { width: min(100%, 840px); margin: 0 auto; padding: 4px 20px 14px; position: relative; }
+.mentions-pop {
+  margin-bottom: 6px; border: 1px solid #d3dfd7; border-radius: 12px; background: #fff;
+  box-shadow: 0 10px 28px rgba(24,46,34,.12); overflow: hidden;
+}
+.mentions-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 12px;
+  background: #f4f8f5; border-bottom: 1px solid #e4ece7; font-size: 12px; color: var(--ink-2);
+}
+.mentions-close {
+  border: 1px solid #d5e1da; background: #fff; color: var(--ink-2); font-size: 11px; padding: 2px 8px; border-radius: 6px;
+}
+.mentions-close:hover { background: #eaf3ed; color: var(--brand); border-color: #9eb9a8; }
+.mention-item {
+  width: 100%; border: 0; background: transparent; padding: 8px 12px; text-align: left;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.mention-item:hover, .mention-item.is-active { background: #edf5f0; }
+.mention-item small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+.mention-badge { font-style: normal; font-size: 11px; padding: 2px 7px; border-radius: 99px; background: #e3efe7; color: #245039; }
+
+.composer-card {
+  border: 1px solid #d4dfd8; border-radius: 18px; padding: 9px 12px 8px; background: #fff;
+  box-shadow: 0 4px 20px rgba(24,41,31,.06);
+}
+.composer-card:focus-within { border-color: #6b967c; box-shadow: 0 6px 26px rgba(57,97,73,.11), 0 0 0 3px rgba(57,97,73,.08); }
+.composer-card textarea {
+  width: 100%; min-height: 38px; max-height: 140px; border: 0; outline: none; resize: none; background: transparent; line-height: 1.55;
+}
+.composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding-top: 4px; }
+.tool-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; position: relative; }
+.ctl-btn {
+  height: 28px; padding: 0 9px; border-radius: 8px; border: 1px solid #e2e9e4; background: #fff; color: var(--ink-2);
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
+}
+.ctl-btn:hover:not(:disabled), .ctl-btn.is-active { border-color: #a5beae; background: #f4f9f6; color: var(--brand); }
+.mode-switch { display: inline-flex; padding: 2px; background: #f2f5f3; border: 1px solid #dfe7e1; border-radius: 8px; height: 28px; align-items: center; }
+.mode-switch button { border: 0; background: transparent; height: 22px; padding: 0 9px; border-radius: 6px; font-size: 12px; color: var(--ink-2); }
+.mode-switch button.is-on { background: #fff; color: var(--brand); font-weight: 600; box-shadow: 0 1px 2px rgba(24,41,31,.08); }
+
+.ctx-meter { height: 24px; padding: 0 8px; border-radius: 999px; background: #f2f5f3; color: #5d6f64; font-size: 11px; display: inline-flex; align-items: center; font-variant-numeric: tabular-nums; }
+.ctx-meter.is-high { background: var(--warn-soft); color: var(--warn); font-weight: 600; }
+.send-btn {
+  width: 30px; height: 30px; border-radius: 999px; border: 0; background: var(--brand); color: #fff;
+  display: inline-flex; align-items: center; justify-content: center; font-weight: 700;
+}
+
+.popover {
+  position: absolute; bottom: calc(100% + 8px); right: 0; width: 290px; background: #fff;
+  border: 1px solid #d4dfd8; border-radius: 13px; padding: 12px; box-shadow: 0 12px 34px rgba(20,36,26,.15); z-index: 60;
+}
+.popover h4 { margin: 0 0 8px; font-size: 12.5px; }
+.opt-btn {
+  width: 100%; text-align: left; border: 1px solid transparent; background: transparent; border-radius: 8px; padding: 7px 9px;
+  display: flex; align-items: flex-start; gap: 8px; margin-bottom: 2px;
+}
+.opt-btn:hover { background: #f3f8f5; }
+.opt-btn.is-checked { background: #edf5f0; border-color: #c5dbce; }
+.opt-btn small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+.pop-note { margin: 8px 0 0; padding: 8px; border-radius: 8px; background: #f8faf9; color: var(--ink-2); font-size: 11.5px; line-height: 1.55; }
+.pop-foot { margin-top: 8px; padding-top: 7px; border-top: 1px solid #eef2ef; display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+.pop-foot button { border: 0; background: transparent; color: var(--brand); font-weight: 600; padding: 0; }
+
+/* 右侧并排详情栏（宽屏不遮挡底部输入框右侧控件） */
+.details-aside {
+  width: 292px; flex-shrink: 0; border-left: 1px solid var(--line); background: #fcfdfc; padding: 14px 16px; overflow-y: auto;
+}
+.details-aside header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.details-aside h3 { margin: 0; font-size: 13.5px; }
+.details-aside h4 { margin: 14px 0 4px; font-size: 12px; color: var(--ink-2); }
+.details-aside p { margin: 0 0 3px; font-weight: 500; }
+.details-aside small { color: var(--muted); font-size: 11.5px; line-height: 1.5; display: block; }
+
+.starter-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px; margin-top: 10px; }
+.chip { border: 1px solid #e2e9e4; background: #fff; border-radius: 999px; padding: 6px 12px; font-size: 12px; color: var(--ink-2); }
+.chip:hover { border-color: #a5beae; background: #f5faf7; color: var(--brand); }
+
+/* 模型配置预算计算模拟弹窗 */
+.modal-mask {
+  position: fixed; inset: 0; background: rgba(18,32,24,.38); display: flex; align-items: center; justify-content: center; z-index: 120; padding: 16px;
+}
+.modal-card {
+  width: min(560px, 100%); background: #fff; border-radius: 14px; border: 1px solid var(--line-strong); padding: 18px 20px; box-shadow: 0 18px 48px rgba(16,30,22,.22);
+}
+.modal-card header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.form-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+.form-grid input, .form-grid select { padding: 6px 9px; border: 1px solid var(--line-strong); border-radius: 7px; }
+.budget-box { margin-top: 12px; padding: 10px 12px; border-radius: 9px; background: #f4f9f6; border: 1px solid #cbe0d2; font-size: 12px; line-height: 1.6; }
+.budget-box.is-tight { background: #fff8e6; border-color: #f0d391; color: #7a5200; }
+</style>
+</head>
+<body>
+<div class="demo-banner" role="region" aria-label="合成演示说明">
+  <span><strong>离线交互预览（合成演示数据 · 不连接生产库或外部模型）</strong> · 点击右侧场景快速核验本次 4 项修复效果：</span>
+  <div class="demo-pills">
+    <button type="button" class="demo-pill is-active" data-scene="blank">1. 智能体新建空态（顶部冗余已清除）</button>
+    <button type="button" class="demo-pill" data-scene="running">2. 智能体已完成（状态与上下文 38% 同步）</button>
+    <button type="button" class="demo-pill" data-scene="budget">3. 历史上下文超限会话（清晰引导 + 斜杠菜单不卡死）</button>
+    <button type="button" class="demo-pill" id="openModelSimBtn">4. 模型预算与思考强度配置预览</button>
+  </div>
+</div>
+
+<header class="shell-masthead">
+  <span class="shell-ai-tab">✦ AI 对话</span>
+  <span class="shell-nav-muted">协同执行 ▾</span>
+  <span class="shell-nav-muted">经营分析 ▾</span>
+  <span class="shell-nav-muted">商品与供应链 ▾</span>
+  <span class="shell-nav-muted">系统与智能 ▾</span>
+</header>
+
+<div class="workspace">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-top">
+      <button type="button" class="new-btn" id="sideNewBtn">✎ 新建对话</button>
+      <button type="button" class="icon-btn" id="collapseSideBtn" title="收起侧边栏">◧</button>
+    </div>
+    <div class="history-title"><span>历史对话（合成样例）</span><small>3</small></div>
+    <div class="history-list" id="historyList"></div>
+  </aside>
+
+  <main class="main-col">
+    <header class="top-header">
+      <div class="header-left">
+        <button type="button" class="icon-btn" id="expandSideBtn" hidden title="展开侧边栏">◧</button>
+        <h2 id="convTitle">新对话</h2>
+        <span class="badge" id="modeBadge">智能体</span>
+      </div>
+      <div class="header-left">
+        <span class="conn-pill" id="connPill"><i aria-hidden="true"></i><span id="connText">已连接</span></span>
+        <button type="button" class="icon-btn" id="toggleDetailsBtn" title="对话详情（右侧并排，不遮挡底部按钮）">ⓘ</button>
+      </div>
+    </header>
+
+    <div class="body-row">
+      <section class="chat-stage is-blank-centered" id="chatStage">
+        <div class="frozen-banner" id="frozenBanner" hidden role="alert">
+          <span>对话上下文超过模型配置预算（工具定义与查询结果超出「上下文窗口 − 最大输出预留」），执行已暂停。请新建对话缩小查询范围，或在模型配置中调大「上下文窗口」/ 调小「最大输出 Token」。</span>
+          <span class="frozen-actions">
+            <button type="button" class="ghost-sm" id="bannerConfigBtn">去模型配置</button>
+            <button type="button" class="primary-sm" id="bannerNewBtn">新建对话</button>
+          </span>
+        </div>
+
+        <div class="scroll-area">
+          <div class="reading-col" id="messagesHost"></div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="mentions-pop" id="mentionsPop" hidden role="listbox" aria-label="技能与快捷指令">
+            <div class="mentions-head">
+              <span>/技能 与快捷指令 · 按 Enter 选择（点外部、按 Esc、点再一次 /技能 或点右侧按钮均可关闭）</span>
+              <button type="button" class="mentions-close" id="closeMentionsBtn">Esc 关闭 ×</button>
+            </div>
+            <div id="mentionsItems"></div>
+          </div>
+
+          <div class="composer-card">
+            <textarea id="promptInput" rows="1" placeholder="描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"></textarea>
+            <div class="composer-foot">
+              <div class="tool-row">
+                <button type="button" class="ctl-btn" id="imgBtn" title="添加图片">🖼</button>
+                <button type="button" class="ctl-btn" id="fileBtn" title="添加文件">📎</button>
+                <div class="mode-switch" role="group" aria-label="对话模式">
+                  <button type="button" data-mode="chat">对话</button>
+                  <button type="button" data-mode="agent" class="is-on">智能体</button>
+                </div>
+                <button type="button" class="ctl-btn" id="slashSkillBtn" data-slash-trigger="true">/技能</button>
+                <button type="button" class="ctl-btn" id="permBtn">🛡 授权内自动执行</button>
+              </div>
+
+              <div class="tool-row">
+                <span class="ctx-meter" id="ctxMeter">上下文 0%</span>
+                <select class="ctl-btn" id="modelSelect" aria-label="选择模型">
+                  <option value="gpt-effort">GPT（已开启 Reasoning effort）</option>
+                  <option value="gpt-default">GPT（供应商默认推理格式）</option>
+                </select>
+                <div style="position:relative">
+                  <button type="button" class="ctl-btn is-active" id="thinkingBtn">💡 <span id="thinkingBtnText">Auto</span></button>
+                  <div class="popover" id="thinkingPop" hidden role="dialog" aria-label="Thinking">
+                    <h4>Thinking（思考强度）</h4>
+                    <div id="thinkingOptions"></div>
+                    <div id="thinkingNote" class="pop-note" hidden></div>
+                    <div class="pop-foot">
+                      <span>档位按所选模型能力提供</span>
+                      <button type="button" id="thinkingGoConfigBtn" hidden>去模型配置 ›</button>
+                    </div>
+                  </div>
+                </div>
+                <button type="button" class="send-btn" id="sendBtn" title="发送演示消息">↑</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="starter-chips" id="starterChips">
+            <button type="button" class="chip" data-prompt="帮我拉取近 7 天重点店铺销售和推广数据，生成带毛利对比的复盘表格">📄 生成周度复盘 Excel</button>
+            <button type="button" class="chip" data-prompt="核对广东仓近 14 天动销与可售天数，列出紧急补货清单">📦 排查广东仓缺货 SKU</button>
+            <button type="button" class="chip" data-prompt="针对京东重点旗舰店近 7 天推广花费与投产比做分 SKU 诊断">📊 诊断旗舰店推广投入</button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="details-aside" id="detailsAside" hidden aria-label="智能体对话详情">
+        <header>
+          <h3>对话详情</h3>
+          <button type="button" class="icon-btn" id="closeDetailsBtn" aria-label="关闭对话详情">×</button>
+        </header>
+        <h4>当前模型</h4>
+        <p id="detailModelName">GPT（gpt-6.2-sol）</p>
+        <small>切换模型后从下一轮任务起生效。</small>
+        <h4>思考强度（Thinking）</h4>
+        <p id="detailThinking">Auto</p>
+        <small>设置自动应用于后续智能体轮次，不展示私有推理正文。</small>
+        <h4>执行权限与状态</h4>
+        <p id="detailStatus">授权内自动执行 · 已连接</p>
+        <small>按当前账号授权的数据范围执行只读查询与文件分析（已移除顶部 7 个工程调试折叠框）。</small>
+        <h4>上下文占用</h4>
+        <p id="detailCtx">约 0%</p>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<div class="modal-mask" id="modelModal" hidden role="dialog" aria-modal="true" aria-label="模型配置预算与思考档位预览">
+  <div class="modal-card">
+    <header>
+      <strong>模型配置 · 可用输入预算与思考档位预览（合成演示）</strong>
+      <button type="button" class="icon-btn" id="closeModalBtn" aria-label="关闭">×</button>
+    </header>
+    <div class="form-grid">
+      <label>
+        <span>上下文窗口 Token（输入 + 输出）</span>
+        <input type="number" id="simWindowInput" value="128000" step="1000">
+      </label>
+      <label>
+        <span>最大输出 Token（预留）</span>
+        <input type="number" id="simMaxOutInput" value="65536" step="1024">
+      </label>
+      <label style="grid-column: 1 / -1">
+        <span>推理参数格式（决定对话页 Thinking 是否开放多档位）</span>
+        <select id="simReasoningFormat">
+          <option value="default">保持原有方式 / 供应商默认（仅显示 Auto）</option>
+          <option value="reasoning_effort" selected>Reasoning effort（开放 Minimal / Low / Medium / High / Extra High / Max）</option>
+          <option value="thinking">Thinking 开关（开放多档推理强度）</option>
+        </select>
+      </label>
+    </div>
+    <div class="budget-box" id="simBudgetBox"></div>
+    <div style="display:flex; gap:8px; margin-top:12px; justify-content:flex-end">
+      <button type="button" class="ghost-sm" id="applyRecommended256Btn">一键体验：窗口 256,000 + 输出 16,384</button>
+      <button type="button" class="primary-sm" id="applyToPreviewBtn">应用到当前预览界面</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const SKILLS = [
+    { id: "create-work-plan", label: "/技能:create-work-plan", hint: "围绕明确目标、事项、负责人与时间创建运营工作计划" },
+    { id: "excel-report", label: "/技能:excel-report", hint: "生成可下载的 Excel 经营分析报告，强制包含来源与指标口径说明" },
+    { id: "deliver-report", label: "/技能:deliver-report", hint: "准备报告正文与附件并展示真实回执" },
+    { id: "native-planning", label: "/技能:native-planning", hint: "多步复杂分析先拆解计划再执行" }
+  ];
+  const LEVELS = [
+    { value: "", label: "Auto", short: "Auto", hint: "沿用所选模型的默认思考配置" },
+    { value: "low", label: "Low", short: "Low", hint: "轻量推理，适合常规查数" },
+    { value: "medium", label: "Medium", short: "Medium", hint: "均衡推理，适合日常分析（推荐）" },
+    { value: "high", label: "High", short: "High", hint: "深度推理，适合复杂经营诊断" },
+    { value: "xhigh", label: "Extra High", short: "XHigh", hint: "超高强度推理（需模型支持）" }
+  ];
+
+  const SCENES = {
+    blank: {
+      title: "新对话",
+      frozen: false,
+      ctx: 0,
+      conn: "已连接",
+      messages: []
+    },
+    running: {
+      title: "近7天各平台净销售额与订单量汇总（合成样例）",
+      frozen: false,
+      ctx: 38,
+      conn: "已连接",
+      messages: [
+        { role: "user", text: "请查询近7天各平台净销售额与订单量汇总，给出简要分析结论" },
+        {
+          role: "assistant",
+          steps: ["#3 状态 · 排队中", "#4 状态 · 执行中", "#7 工具开始 · system_tool", "#8 工具完成 · system_tool", "#12 状态 · 已完成"],
+          text: "【合成演示结论】近 7 天全平台订单汇总已完成核对：天猫与京东合计贡献超 78% 净销售额，客单价保持稳定。右上角状态胶囊已正确同步为「已连接」，右下角上下文占用实时更新为 38%。"
+        }
+      ]
+    },
+    budget: {
+      title: "帮我分析吉客云近30天直饮机的销售情况，并生成文件",
+      frozen: true,
+      ctx: 100,
+      conn: "已暂停",
+      messages: [
+        { role: "user", text: "帮我分析吉客云近30天直饮机的销售情况，并生成文件" }
+      ]
+    }
+  };
+
+  let currentScene = "blank";
+  let thinkingValue = "";
+  let mentionDismissed = false;
+  let thinkingOpen = false;
+  let detailsOpen = false;
+
+  const el = (id) => document.getElementById(id);
+  const promptInput = el("promptInput");
+  const mentionsPop = el("mentionsPop");
+  const thinkingPop = el("thinkingPop");
+  const modelSelect = el("modelSelect");
+
+  function isSlashActive() {
+    if (mentionDismissed || SCENES[currentScene].frozen) return false;
+    const val = promptInput.value;
+    return val.startsWith("/") && !/\s/.test(val);
+  }
+
+  function dismissMentions() {
+    mentionDismissed = true;
+    if (/^\/(技能)?\s*$/.test(promptInput.value)) promptInput.value = "";
+    renderMentions();
+  }
+
+  function renderMentions() {
+    const active = isSlashActive();
+    mentionsPop.hidden = !active;
+    el("slashSkillBtn").classList.toggle("is-active", active);
+    if (!active) return;
+    const host = el("mentionsItems");
+    host.innerHTML = "";
+    SKILLS.forEach((item, index) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mention-item" + (index === 0 ? " is-active" : "");
+      btn.innerHTML = "<span><strong>" + item.label + "</strong><small>" + item.hint + "</small></span><em class='mention-badge'>技能</em>";
+      btn.addEventListener("mousedown", function (e) {
+        e.preventDefault();
+        promptInput.value = "/skill:" + item.id + " ";
+        mentionDismissed = false;
+        renderMentions();
+        promptInput.focus();
+      });
+      host.appendChild(btn);
+    });
+  }
+
+  function renderThinking() {
+    const hasLevels = modelSelect.value === "gpt-effort";
+    const effective = hasLevels ? thinkingValue : "";
+    const found = LEVELS.find((l) => l.value === effective) || LEVELS[0];
+    el("thinkingBtnText").textContent = found.short;
+    el("detailThinking").textContent = found.label;
+    thinkingPop.hidden = !thinkingOpen;
+    if (!thinkingOpen) return;
+    const list = el("thinkingOptions");
+    list.innerHTML = "";
+    (hasLevels ? LEVELS : [LEVELS[0]]).forEach((lvl) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "opt-btn" + (lvl.value === effective ? " is-checked" : "");
+      btn.innerHTML = "<span>" + (lvl.value === effective ? "●" : "○") + "</span><span><strong>" + lvl.label + "</strong><small>" + lvl.hint + "</small></span>";
+      btn.addEventListener("click", function () {
+        thinkingValue = lvl.value;
+        thinkingOpen = false;
+        renderThinking();
+      });
+      list.appendChild(btn);
+    });
+    const note = el("thinkingNote");
+    const goBtn = el("thinkingGoConfigBtn");
+    if (!hasLevels) {
+      note.hidden = false;
+      note.innerHTML = "当前模型的「推理参数格式」设为供应商默认，暂未开放档位切换。在模型配置中改为 <strong>Reasoning effort</strong> 后即可自由切换 Low / Medium / High / Extra High。";
+      goBtn.hidden = false;
+    } else {
+      note.hidden = true;
+      goBtn.hidden = true;
+    }
+  }
+
+  function renderScene() {
+    const s = SCENES[currentScene];
+    document.querySelectorAll("[data-scene]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-scene") === currentScene);
+    });
+    const hist = el("historyList");
+    hist.innerHTML = "";
+    Object.keys(SCENES).forEach((key) => {
+      const item = SCENES[key];
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "history-item" + (key === currentScene ? " is-selected" : "");
+      b.innerHTML = "<i class='dot" + (item.frozen ? " is-warn" : "") + "'></i><span style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>" + item.title + "</span>";
+      b.addEventListener("click", () => switchScene(key));
+      hist.appendChild(b);
+    });
+
+    el("convTitle").textContent = s.title;
+    el("connPill").hidden = s.frozen;
+    el("connText").textContent = s.conn;
+    el("frozenBanner").hidden = !s.frozen;
+
+    const blank = s.messages.length === 0 && !s.frozen;
+    el("chatStage").classList.toggle("is-blank-centered", blank);
+    el("starterChips").hidden = !blank;
+
+    const host = el("messagesHost");
+    host.innerHTML = "";
+    if (blank) {
+      host.innerHTML = "<div class='empty-hero'><span class='hero-logo'>✦</span><h3>交给我来分步完成</h3><p>顶部冗余提示条、未限定店铺横幅、7 个调试折叠栏与空态孤立步骤均已移除。</p></div>";
+    } else {
+      s.messages.forEach((m) => {
+        if (m.role === "user") {
+          const d = document.createElement("div");
+          d.className = "msg-user";
+          d.innerHTML = "<div>" + m.text + "</div>";
+          host.appendChild(d);
+        } else {
+          const d = document.createElement("div");
+          d.className = "msg-assistant";
+          const stepsHtml = m.steps ? "<details class='steps-box'><summary>执行步骤 (" + m.steps.length + ")</summary><ol>" + m.steps.map((st) => "<li>" + st + "</li>").join("") + "</ol></details>" : "";
+          d.innerHTML = "<div class='msg-head'>✦ 小特 · 智能体</div><div class='msg-card'>" + stepsHtml + "<p>" + m.text + "</p></div>";
+          host.appendChild(d);
+        }
+      });
+    }
+
+    promptInput.disabled = s.frozen;
+    el("slashSkillBtn").disabled = s.frozen;
+    el("permBtn").disabled = s.frozen;
+    el("thinkingBtn").disabled = s.frozen;
+    el("sendBtn").disabled = s.frozen;
+    el("imgBtn").disabled = s.frozen;
+    el("fileBtn").disabled = s.frozen;
+
+    const meter = el("ctxMeter");
+    meter.textContent = "上下文 " + s.ctx + "%";
+    meter.classList.toggle("is-high", s.ctx >= 80);
+    el("detailCtx").textContent = "约 " + s.ctx + "%";
+    el("detailModelName").textContent = modelSelect.options[modelSelect.selectedIndex].text;
+    el("detailStatus").textContent = "授权内自动执行 · " + s.conn;
+    el("detailsAside").hidden = !detailsOpen;
+
+    renderMentions();
+    renderThinking();
+  }
+
+  function switchScene(next) {
+    currentScene = next;
+    mentionDismissed = true;
+    if (/^\/(技能)?\s*$/.test(promptInput.value)) promptInput.value = "";
+    thinkingOpen = false;
+    renderScene();
+  }
+
+  document.querySelectorAll("[data-scene]").forEach((btn) => {
+    btn.addEventListener("click", () => switchScene(btn.getAttribute("data-scene")));
+  });
+  el("sideNewBtn").addEventListener("click", () => switchScene("blank"));
+  el("bannerNewBtn").addEventListener("click", () => switchScene("blank"));
+
+  el("slashSkillBtn").addEventListener("click", function () {
+    if (isSlashActive()) {
+      dismissMentions();
+      return;
+    }
+    promptInput.value = "/技能";
+    mentionDismissed = false;
+    renderMentions();
+    promptInput.focus();
+  });
+  el("closeMentionsBtn").addEventListener("click", dismissMentions);
+  promptInput.addEventListener("input", function () {
+    mentionDismissed = false;
+    renderMentions();
+  });
+
+  el("thinkingBtn").addEventListener("click", function (e) {
+    e.stopPropagation();
+    thinkingOpen = !thinkingOpen;
+    renderThinking();
+  });
+  modelSelect.addEventListener("change", function () {
+    renderScene();
+  });
+
+  el("toggleDetailsBtn").addEventListener("click", function () {
+    detailsOpen = !detailsOpen;
+    renderScene();
+  });
+  el("closeDetailsBtn").addEventListener("click", function () {
+    detailsOpen = false;
+    renderScene();
+  });
+
+  el("collapseSideBtn").addEventListener("click", function () {
+    el("sidebar").classList.add("is-collapsed");
+    el("expandSideBtn").hidden = false;
+  });
+  el("expandSideBtn").addEventListener("click", function () {
+    el("sidebar").classList.remove("is-collapsed");
+    el("expandSideBtn").hidden = true;
+  });
+
+  document.querySelectorAll(".chip").forEach((chip) => {
+    chip.addEventListener("click", function () {
+      promptInput.value = chip.getAttribute("data-prompt") || "";
+      promptInput.focus();
+    });
+  });
+
+  el("sendBtn").addEventListener("click", function () {
+    const text = promptInput.value.trim();
+    if (!text) return;
+    SCENES.running.title = text.slice(0, 28);
+    SCENES.running.messages = [
+      { role: "user", text: text },
+      { role: "assistant", steps: ["#3 状态 · 排队中", "#4 状态 · 执行中", "#8 工具完成 · system_tool", "#10 状态 · 已完成"], text: "【合成演示回复】已按「" + (thinkingValue || "Auto") + "」思考强度完成合成演示任务，连接状态与上下文百分比均已同步更新。" }
+    ];
+    promptInput.value = "";
+    switchScene("running");
+  });
+
+  function updateSimBudget() {
+    const win = Number(el("simWindowInput").value) || 0;
+    const out = Number(el("simMaxOutInput").value) || 0;
+    const reserve = Math.max(2048, Math.ceil(win * 0.05));
+    const budget = win - out - reserve;
+    const tight = budget < 80000 || (win > 0 && budget / win < 0.55);
+    const box = el("simBudgetBox");
+    box.className = "budget-box" + (tight ? " is-tight" : "");
+    box.innerHTML = "<strong>估算可用输入预算：" + Math.max(0, budget).toLocaleString() + " Token</strong>（窗口 " + win.toLocaleString() + " − 最大输出预留 " + out.toLocaleString() + " − 安全余量 " + reserve.toLocaleString() + "）<br>" +
+      (tight
+        ? "⚠ 当前可用输入预算偏小（正是线上 128,000 − 65,536 仅剩 56,064 Token 导致吉客云 30 天查询触发预算暂停的原因）。建议调大窗口至 256,000 或将最大输出设为 16,384。"
+        : "✓ 当前输入预算充足，可顺畅支撑智能体多步数据查询与文件生成。");
+  }
+
+  function openModal() {
+    thinkingOpen = false;
+    renderThinking();
+    el("modelModal").hidden = false;
+    updateSimBudget();
+  }
+  el("openModelSimBtn").addEventListener("click", openModal);
+  el("bannerConfigBtn").addEventListener("click", openModal);
+  el("thinkingGoConfigBtn").addEventListener("click", openModal);
+  el("closeModalBtn").addEventListener("click", () => { el("modelModal").hidden = true; });
+  el("simWindowInput").addEventListener("input", updateSimBudget);
+  el("simMaxOutInput").addEventListener("input", updateSimBudget);
+  el("applyRecommended256Btn").addEventListener("click", function () {
+    el("simWindowInput").value = "256000";
+    el("simMaxOutInput").value = "16384";
+    el("simReasoningFormat").value = "reasoning_effort";
+    updateSimBudget();
+  });
+  el("applyToPreviewBtn").addEventListener("click", function () {
+    modelSelect.value = el("simReasoningFormat").value === "default" ? "gpt-default" : "gpt-effort";
+    el("modelModal").hidden = true;
+    if (currentScene === "budget") switchScene("running");
+    else renderScene();
+  });
+
+  document.addEventListener("pointerdown", function (e) {
+    const t = e.target;
+    if (!mentionsPop.hidden && !mentionsPop.contains(t) && !t.closest("[data-slash-trigger='true']")) {
+      dismissMentions();
+    }
+    if (!thinkingPop.hidden && !thinkingPop.contains(t) && !t.closest("#thinkingBtn")) {
+      thinkingOpen = false;
+      renderThinking();
+    }
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") {
+      if (!el("modelModal").hidden) { el("modelModal").hidden = true; e.preventDefault(); return; }
+      if (!mentionsPop.hidden) { dismissMentions(); e.preventDefault(); return; }
+      if (!thinkingPop.hidden) { thinkingOpen = false; renderThinking(); e.preventDefault(); return; }
+      if (detailsOpen) { detailsOpen = false; renderScene(); e.preventDefault(); }
+    }
+  }, true);
+
+  renderScene();
+})();
+</script>
+</body>
+</html>

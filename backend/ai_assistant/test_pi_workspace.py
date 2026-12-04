@@ -525,6 +525,31 @@ class PiWorkspaceTests(runtime_tests.PiRuntimeTests):
         self.assertFalse(value["authoritative"])
         self.assertNotIn("cost", value)
 
+    def test_prompt_thinking_level_and_usage_latest_context_percent(self):
+        from .models import AiModels
+        from .pi_models import PiDispatch
+        from .policy import digest
+        from . import pi_service as service
+        AiModels.objects.create(
+            id="reasoning-model", name="Reasoning Fixture", model_name="gpt-fixture",
+            protocol="openai_compatible", model_type="text", status="enabled",
+            base_url="https://api.openai.com/v1", api_key_encrypted="enc", api_key_suffix="1234",
+            reasoning_mode="auto", max_tokens=8192,
+            generation_options_json=canonical({"contextWindowTokens": 200000, "reasoningFormat": "reasoning_effort", "reasoningEffort": "default"}),
+        )
+        sid = self.session()
+        sent = service.prompt(sid, {"clientRequestId": "first-high", "message": "深度分析", "modelId": "reasoning-model", "thinkingLevel": "high"}, self.owner)
+        op = PiOperation.objects.get(pk=sent["operation"]["id"])
+        self.assertEqual(json.loads(op.payload_json).get("thinkingLevel"), "high")
+        with mutation():
+            PiDispatch.objects.create(
+                id="ctx-dispatch", operation=op, kind="model", request_id="r1", request_digest=digest({"r": 1}),
+                status="completed", usage_json=canonical({"context": {"estimatedInputTokens": 76000, "contextWindowTokens": 200000}}),
+            )
+        usage = workspace.usage_record(op.session)
+        self.assertEqual(usage["latestContext"]["contextPercent"], 38)
+        self.assertEqual(usage["latestContext"]["contextWindowTokens"], 200000)
+
 
 # Base regression cases are run once under PiRuntimeTests, not inherited twice.
 for _name in tuple(runtime_tests.PiRuntimeTests.__dict__):

@@ -243,8 +243,8 @@ export function ComposerAttachControls({
 }
 
 /** Claude / Codex style English thinking effort picker (Off removed). */
-export function ThinkingControl({ value, supported, onSelect, disabled, note }: {
-  value: string; supported: string[]; onSelect: (level: string) => void; disabled?: boolean; note?: ReactNode;
+export function ThinkingControl({ value, supported, onSelect, disabled, note, onConfigureModel }: {
+  value: string; supported: string[]; onSelect: (level: string) => void; disabled?: boolean; note?: ReactNode; onConfigureModel?: () => void;
 }) {
   const levels = supported.filter(level => level !== "off");
   const hasAny = levels.length > 0;
@@ -258,6 +258,7 @@ export function ThinkingControl({ value, supported, onSelect, disabled, note }: 
     align="right"
     compactLabel
     active
+    wide={!hasAny}
   >
     {close => <>
       <h4>Thinking</h4>
@@ -270,9 +271,16 @@ export function ThinkingControl({ value, supported, onSelect, disabled, note }: 
           ...levels.map(level => ({ value: level, label: thinkingLabel(level), hint: THINKING_HINTS[level] })),
         ]}
       />
-      {!hasAny && <p className="ai-composer-note">当前模型不支持自定义思考强度，将沿用模型默认配置（Auto）。</p>}
+      {!hasAny && (
+        <p className="ai-composer-note">
+          当前模型的「推理参数格式」设为供应商默认，暂未开放档位切换。在模型配置中将其设为 <strong>Reasoning effort</strong>（OpenAI）或 <strong>Thinking</strong> 后，即可在此选择 Low / Medium / High / Extra High。
+        </p>
+      )}
       {note}
-      <div className="ai-composer-pop-foot"><span>档位按所选模型能力提供，不展示私有推理正文</span></div>
+      <div className="ai-composer-pop-foot">
+        <span>档位按所选模型能力提供，不展示私有推理正文</span>
+        {!hasAny && onConfigureModel && <button type="button" onClick={() => { close(); onConfigureModel(); }}>去模型配置 ›</button>}
+      </div>
     </>}
   </ComposerPopover>;
 }

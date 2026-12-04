@@ -9,7 +9,7 @@ import { AiMarkdown } from "./ai-chat-workbench";
 import AiPiBusinessActions from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
 import { ComposerAttachControls, ComposerOptions, ComposerPopover, Icon, THINKING_HINTS, thinkingLabel, thinkingShortLabel, type AiIconName } from "./ai-composer-controls";
-import { AiConversationComposer, useConversationSurface } from "./ai-conversation-shell";
+import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
 import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
@@ -142,6 +142,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [agentPermPref, setAgentPermPref] = useState<AgentPermissionChoice>("plan");
   const [draftThinking, setDraftThinking] = useState<string>("");
+  const [thinkingOverride, setThinkingOverride] = useState<string | null>(null);
   const dragDepthRef = useRef(0);
   const imageInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -175,7 +176,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     generation.current++;
     parametersRestoredRef.current = "";
     selectedRef.current = id;
-    setSessionId(id); setBusinessActions([]); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError("");
+    setSessionId(id); setBusinessActions([]); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
+    setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
+    setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
     try { localStorage.setItem(`${storageKey}:session`, id); } catch { /* Reads remain available. */ }
   }, [storageKey]);
 
@@ -312,7 +315,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const createSession = async () => {
     if (pendingRef.current.some(item => item.kind === "create")) { setError("新建环境的结果尚未核实，请先刷新环境列表。"); return; }
     const result = await mutate<{ session: PiSession }>("create", "sessions", frozen ? {} : { scope: piScopeFromDraft(scope, allowedScope), shopSelection });
-    if (result) { selectSession(result.session.id); setNotice("新环境已创建。请填写本轮任务。"); }
+    if (result) { selectSession(result.session.id); }
   };
   const renameSession = async (id: string, title: string) => {
     const trimmed = title.trim();
@@ -335,6 +338,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     event.preventDefault();
     const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
     if (!writable || !submitted || !modelId) return;
+    const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off");
     let id = sessionId;
     let uploadedIds = [...fileIds];
     if (!detail) {
@@ -357,8 +361,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         setStagedFiles([]);
         setFilePreviews(cur => ({ ...cur, ...previews }));
       }
-      const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
-      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNotice("已自动创建 Agent 环境并接收任务，执行过程由服务端持续保存。"); }
+      const chosenThinking = draftThinking && curSupported.includes(draftThinking) ? draftThinking : "";
+      const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); }
       return;
     }
     const command = commandFromDraft(submitted);
@@ -368,12 +373,15 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (targetAgentId && (!target || ["unknown", "frozen", "canceling", "closed"].includes(target.status))) { setError("目标代理状态尚未就绪，请核实原代理记录。"); return; }
       const controlCommand = command?.command ?? (targetAgentId ? piTargetMessageCommand(target, queueMode) : queueMode);
       const success = await workspaceRef.current?.submit(controlCommand, command?.payload ?? { message: submitted, ...(targetAgentId ? controlCommand === "agent_follow_up" ? { agentId: targetAgentId } : { targetAgentId } : {}) }, submitted);
-      if (success && selectedRef.current === id) { clearSubmittedDraft(submitted); setNotice(command ? "命令已登记，请查看对应 bash 回执。" : "插话已登记；模型实际处理状态见控制回执。"); }
+      if (success && selectedRef.current === id) { clearSubmittedDraft(submitted); }
       return;
     }
     if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
-    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
-    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNotice("任务已接收，执行过程由服务端持续保存。"); }
+    const nextThinking = thinkingOverride !== null
+      ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
+      : undefined;
+    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null); }
   };
   const abort = async () => {
     if (!canWrite || !active || busy || frozen || abortInFlight.current || pendingRef.current.some(item => item.sessionId === sessionId && item.kind === "abort")) return;
@@ -496,9 +504,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const completedFiles = latest?.status === "succeeded" ? detail?.files.filter(file => file.operationId === latest.id && file.direction === "output") ?? [] : [];
   const displayStatus = frozen ? detail?.operations.some(op => op.status === "unknown") ? "unknown" : detail?.session.status ?? "frozen" : latest?.status ?? detail?.session.status ?? "idle";
   const finalAnswerSeq = eventsCaughtUp ? messages.filter(item => item.type === "assistant_message" && item.operationId === latest?.id).at(-1)?.eventSeq : undefined;
+  const nav = useConversationNav();
   const rootRef = useRef<HTMLElement>(null);
   const [piStatus, setPiStatus] = useState<PiComposerStatus | null>(null);
-  // Fallback for steps that need the existing confirmation flow: reveal the original folded section.
+  useEffect(() => {
+    if (!detailsOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setDetailsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailsOpen]);
   const openSection = (name: "mode" | "thinking") => {
     setDetailsOpen(true);
     window.requestAnimationFrame(() => {
@@ -511,16 +527,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const selectedPiModel = models.find(model => model.id === modelId);
   const rawThinkingLevels = status?.supported?.length ? status.supported : (selectedPiModel?.supportedThinkingLevels ?? []);
   const thinkingLevels = rawThinkingLevels.filter(level => level !== "off");
-  const requestedThinking = status
-    ? (status.requested && thinkingLevels.includes(status.requested) ? status.requested : "")
-    : (draftThinking && thinkingLevels.includes(draftThinking) ? draftThinking : "");
+  const requestedThinking = thinkingOverride !== null
+    ? (thinkingOverride && thinkingLevels.includes(thinkingOverride) ? thinkingOverride : "")
+    : status
+      ? (status.requested && thinkingLevels.includes(status.requested) ? status.requested : "")
+      : (draftThinking && thinkingLevels.includes(draftThinking) ? draftThinking : "");
   const effectivePerm: AgentPermissionChoice = !status?.mode
     ? agentPermPref
     : status.mode === "plan"
       ? "plan"
       : (agentPermPref === "full_access" ? "full_access" : "execute");
   const modeValue = status?.transition && status.transition !== "stable" ? "切换中" : AGENT_PERM_LABELS[effectivePerm];
-  const shownPiCtxPercent = isBlank ? 0 : (status?.contextPercent ?? 0);
+  const frozenErrorCode = detail?.operations.find(operation => operation.status === "unknown")?.errorCode;
+  const budgetExceeded = frozen && frozenErrorCode === "ai_context_budget_exceeded";
+  const shownPiCtxPercent = budgetExceeded ? 100 : isBlank ? 0 : (status?.contextPercent ?? piStatus?.contextPercent ?? 0);
+  const connLabel = displayStatus === "running"
+    ? "执行中"
+    : displayStatus === "queued"
+      ? "排队中"
+      : (!status?.workspaceStatus || ["可用", "就绪", "尚未启动", "连接中", "已完成"].includes(status.workspaceStatus))
+        ? "已连接"
+        : status.workspaceStatus;
 
   const thinkingControl = <ComposerPopover label="Thinking" value={thinkingShortLabel(requestedThinking)} icon={<Icon name="think" />} disabled={!writable} title={`Thinking · ${thinkingLabel(requestedThinking)}`} align="right" compactLabel active wide>
     {close => <>
@@ -534,15 +561,25 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         ]}
         onSelect={level => {
           setDraftThinking(level);
+          setThinkingOverride(level);
           if (status && level) void workspaceRef.current?.submit("thinking_set", { level });
           close();
         }}
       />
-      {!thinkingLevels.length && <p className="ai-composer-note">当前模型没有可调档位，将沿用模型默认配置（Auto）。</p>}
-      {status && (
-        <p className="ai-composer-note">请求档：{status.requested ? thinkingLabel(status.requested) : "Auto"}；实际档：{status.effective ? thinkingLabel(status.effective) : "待确认"}；待生效：{status.pending && status.pending !== "无" ? thinkingLabel(status.pending) : "无"}。</p>
+      {!thinkingLevels.length && (
+        <p className="ai-composer-note">
+          当前模型的「推理参数格式」设为供应商默认，暂未开放档位切换。在模型配置中将其设为 <strong>Reasoning effort</strong>（OpenAI）或 <strong>Thinking</strong> 后，即可切换 Low / Medium / High / Extra High。
+        </p>
       )}
-      {status && <div className="ai-composer-pop-foot"><span>更多会话分支与统计在“对话详情”</span><button type="button" onClick={() => { close(); openSection("thinking"); }}>打开 ›</button></div>}
+      {status && thinkingLevels.length > 0 && (
+        <p className="ai-composer-note">请求档：{requestedThinking ? thinkingLabel(requestedThinking) : "Auto"}；实际档：{status.effective ? thinkingLabel(status.effective) : "Auto"}；待生效：{status.pending && status.pending !== "无" ? thinkingLabel(status.pending) : "无"}。</p>
+      )}
+      <div className="ai-composer-pop-foot">
+        <span>档位按所选模型能力提供，不展示私有推理正文</span>
+        {!thinkingLevels.length && nav.canManage && nav.openView
+          ? <button type="button" onClick={() => { close(); nav.openView?.("management"); }}>去模型配置 ›</button>
+          : status ? <button type="button" onClick={() => { close(); setDetailsOpen(true); }}>对话详情 ›</button> : null}
+      </div>
     </>}
   </ComposerPopover>;
 
@@ -560,19 +597,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         onSelect={value => {
           const next = value as AgentPermissionChoice;
           setAgentPermPref(next);
-          if (status) {
-            if (next === "plan" && status.mode !== "plan") {
-              void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
-            } else if (next !== "plan" && status.mode === "plan") {
-              openSection("mode");
-            }
+          if (status && next === "plan" && status.mode !== "plan") {
+            void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
           }
           close();
         }}
       />
       <div className="ai-composer-pop-foot">
         <span>所有模式均在当前账号授权范围内执行</span>
-        {status && <button type="button" onClick={() => { close(); openSection("mode"); }}>执行计划 ›</button>}
       </div>
     </>}
   </ComposerPopover>;
@@ -581,13 +613,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     <div className="ai-pi-header-inline">
       {status?.targetAgentLabel && <span className="ai-pi-header-target">目标：{status.targetAgentLabel}</span>}
       {status?.hasRunningBash && <button type="button" className="ai-workbench-text" disabled={!writable || busy} onClick={() => { void workspaceRef.current?.submit("abort_bash"); }}>停止 bash</button>}
-      <button type="button" className="ai-pi-conn-pill" title={`环境状态：${status?.workspaceStatus || "已连接"}，点击重新连接`} onClick={() => workspaceRef.current?.reconnect()}>
+      <button type="button" className="ai-pi-conn-pill" title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => workspaceRef.current?.reconnect()}>
         <i aria-hidden="true" />
-        <span>{!status?.workspaceStatus || status.workspaceStatus === "可用" || status.workspaceStatus === "就绪" ? "已连接" : status.workspaceStatus}</span>
+        <span>{connLabel}</span>
       </button>
     </div>
   ) : undefined;
-  const headerKey = detail && !frozen ? `${status?.workspaceStatus ?? ""}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
+  const headerKey = detail && !frozen ? `${connLabel}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
   const shared = useConversationSurface("agent", { title: detail?.session.title || "新对话", selectedId: sessionId,
     entries: sessions.map(item => ({ id: item.id, title: item.title, updatedAt: item.updatedAt, status: stateLabel(item.latestOperationStatus ?? item.status) })),
     canNew: canWrite && storageReady && !busy && !pending.some(item => item.kind === "create"), busy,
@@ -595,7 +627,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
     onDetails: () => setDetailsOpen(value => !value) });
-  const activePiTrigger = !mentionDismissed ? detectComposerTrigger(draft) : null;
+  const visibleProcess = shared ? process.filter(item => item.type !== "session_created") : process;
+  const piComposerEditable = canWrite && !frozen && !busy && !currentPending;
+  const activePiTrigger = !mentionDismissed && piComposerEditable ? detectComposerTrigger(draft) : null;
+  const dismissPiMention = () => {
+    setMentionDismissed(true);
+    setMentionIndex(0);
+    setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
+  };
   const applyPiSuggestion = (item: ComposerSuggestion, startIndex: number) => {
     setMentionIndex(0);
     setMentionDismissed(false);
@@ -614,6 +653,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     draftInputRef.current?.focus();
   };
   const triggerSlashSkill = () => {
+    if (activePiTrigger?.trigger === "/") {
+      dismissPiMention();
+      return;
+    }
     setDraft("/技能");
     setMentionDismissed(false);
     setMentionIndex(0);
@@ -671,15 +714,32 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>
           </div>
         )}
-        <div className="ai-workbench-conversation-title ai-pi-conversation-meta"><h2>{detail?.session.title || "新建智能体任务"}</h2>{detail && <span>{stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>
-        {detail && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
+        {!shared && <div className="ai-workbench-conversation-title ai-pi-conversation-meta"><h2>{detail?.session.title || "新建智能体任务"}</h2>{detail && <span>{stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>}
+        {detail && (!shared || detail.session.shopSelection) && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle ai-pi-loaded-skills" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
         {error && <div className="ai-workbench-feedback is-error" role="alert">{error}</div>}
         {notice && <div className="ai-workbench-feedback" role="status">{notice}</div>}
-        {frozen && <div className="ai-workbench-feedback is-error" role="alert">{piFailureLabel(detail?.operations.find(operation => operation.status === "unknown")?.errorCode) ?? "当前环境因权限变化或未知结果被冻结，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</div>}
+        {frozen && (
+          budgetExceeded ? (
+            <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
+              <span>对话上下文超过模型配置预算（工具定义与查询结果超出「上下文窗口 − 最大输出预留」），执行已暂停。请新建对话缩小查询范围，或在模型配置中调大「上下文窗口」/ 调小「最大输出 Token」。</span>
+              <span className="ai-pi-frozen-actions">
+                {nav.canManage && nav.openView && <button type="button" className="ai-workbench-text" onClick={() => nav.openView?.("management")}>去模型配置</button>}
+                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
+              </span>
+            </div>
+          ) : (
+            <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
+              <span>{piFailureLabel(frozenErrorCode) ?? "当前环境因权限变化或未知结果被冻结，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</span>
+              <span className="ai-pi-frozen-actions">
+                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
+              </span>
+            </div>
+          )
+        )}
         {currentPending && <div className="ai-workbench-feedback" role="status">原请求正在核实中。请使用刷新记录查看；当前任务暂不接收新消息。</div>}
-        {detail && !frozen && <AiPiSkillDistillation key={`${storageKey}:${sessionId}`} operations={detail.operations} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} models={models} />}
-        {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} panel={shared ? "chat" : panel} onPanel={next => setPanel(shared ? "chat" : next)} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} hideTopBar={shared} />}
+        {detail && !frozen && (!shared || latest?.status === "succeeded") && <AiPiSkillDistillation key={`${storageKey}:${sessionId}`} operations={detail.operations} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} models={models} />}
+        {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} panel={shared ? "chat" : panel} onPanel={next => setPanel(shared ? "chat" : next)} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} hideTopBar={shared} hideDiagnostics={shared} />}
         {detail && <AiPiBusinessActions sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status)} />}
         <div className="ai-workbench-scroll" hidden={!shared && panel !== "chat"} ref={scroll}
           onWheel={event => { if (event.deltaY < 0) pinned.current = false; }}
@@ -688,14 +748,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           onKeyDown={event => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) pinned.current = false; if (event.key === "End") pinned.current = true; }}
           onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) pinned.current = true; else if (pointerScrolling.current) pinned.current = false; } }}><div className="ai-workbench-messages" ref={messageBody}>
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
-          {!detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
+          {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
             <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
           </article>)}
           {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}</div>}
-          {!!process.length && <details className="ai-workbench-execution"><summary>执行步骤 ({process.length})</summary><ol className="ai-pi-events">{process.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪" } as Record<string, string>)[item.type] || item.type}</strong><span>{piEventDetail(item.data)}</span></li>)}</ol></details>}
+          {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪" } as Record<string, string>)[item.type] || item.type}</strong><span>{piEventDetail(item.data)}</span></li>)}</ol></details>}
           {!!detail?.files.length && <section className="ai-pi-files" aria-label="附件与产物"><h3>附件与产物</h3>{detail.files.map(file => <div key={file.id}><a href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a><small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>{file.direction === "input" && <label><input type="checkbox" checked={fileIds.includes(file.id)} disabled={!writable || active || attachmentEnvironmentChanged} onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />本轮使用</label>}<details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details></div>)}</section>}
         </div></div>
         <form className="ai-pi-composer" hidden={!shared && panel !== "chat"} onSubmit={event => { void send(event); }}>
@@ -703,7 +763,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />
           <AiConversationComposer
             dragActive={dragActive}
-            options={activePiTrigger ? <ComposerSuggestionMenu draft={draft} extraSkills={skills} activeIndex={mentionIndex} onSelect={applyPiSuggestion} /> : undefined}
+            options={activePiTrigger ? <ComposerSuggestionMenu draft={draft} extraSkills={skills} activeIndex={mentionIndex} onSelect={applyPiSuggestion} onDismiss={dismissPiMention} /> : undefined}
             context={!!(skillRefs.length || fileIds.length || stagedFiles.length) && <div className="ai-composer-tray">
               {(fileIds.some(id => !!filePreviews[id]) || stagedFiles.some(f => !!f.previewUrl)) && (
                 <div className="ai-composer-images" aria-label="本轮已附带图片">
@@ -746,7 +806,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>}
             input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder="描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据" rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => {
               if (activePiTrigger) {
-                if (event.key === "Escape") { event.preventDefault(); setMentionDismissed(true); return; }
+                if (event.key === "Escape") { event.preventDefault(); dismissPiMention(); return; }
                 if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
                 if (event.key === "ArrowUp") { event.preventDefault(); setMentionIndex(i => i - 1); return; }
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -766,7 +826,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 onPickFile={() => fileInput.current?.click()}
               />
               {composerModeControl}
-              <button type="button" className="ai-composer-trigger" title="输入 /技能 快速调用受管技能" disabled={!canWrite || frozen || busy || currentPending} onClick={triggerSlashSkill}>
+              <button type="button" className={`ai-composer-trigger${activePiTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activePiTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!canWrite || frozen || busy || currentPending} onClick={triggerSlashSkill}>
                 <span>/技能</span>
               </button>
               {permissionControl}
@@ -798,6 +858,31 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           />
         </form>
       </div>
+      {shared && detailsOpen && (
+        <aside className="ai-workbench-details" aria-label="智能体对话详情">
+          <header>
+            <h3>对话详情</h3>
+            <button type="button" className="ai-workbench-icon" aria-label="关闭对话详情" onClick={() => setDetailsOpen(false)}><Icon name="close" /></button>
+          </header>
+          <h4>当前模型</h4>
+          <p>{selectedPiModel?.name || selectedPiModel?.modelName || "尚未选择"}</p>
+          <small>切换模型后从下一轮任务起生效。</small>
+          <h4>思考强度（Thinking）</h4>
+          <p>{thinkingLabel(requestedThinking)}</p>
+          <small>{thinkingLevels.length ? "设置自动应用于后续智能体轮次，不展示私有推理正文。" : "当前模型采用供应商默认思考参数。"}</small>
+          <h4>执行权限与状态</h4>
+          <p>{modeValue} · {detail ? connLabel : "待发消息自动创建"}</p>
+          <small>{detail?.session.shopSelection ? `限定店铺：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "按当前账号授权的数据范围执行只读查询与文件分析。"}</small>
+          <h4>上下文占用</h4>
+          <p>约 {shownPiCtxPercent}%</p>
+          {detail && !frozen && (
+            <div className="ai-pi-detail-actions">
+              <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void workspaceRef.current?.submit("compact"); }}>压缩历史上下文</button>
+              <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void createSession(); setDetailsOpen(false); }}>新建空白对话</button>
+            </div>
+          )}
+        </aside>
+      )}
     </div>
     {previewImage && (
       <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label={`图片预览 ${previewImage.name}`} onClick={() => setPreviewImage(null)}>
