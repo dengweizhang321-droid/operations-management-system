@@ -9,7 +9,7 @@ import os
 from datetime import timedelta
 
 from django.utils import timezone
-from django.db.models import Count, F, JSONField, Min, OuterRef, Q, Subquery, Window
+from django.db.models import Count, F, JSONField, Max, Min, OuterRef, Q, Subquery, Window
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, RowNumber
 from sales.auth import Principal
@@ -705,6 +705,11 @@ def _agents_usage(session, state, root, agents, active_since):
     dispatch ledger does not carry is left absent so the caller renders
     "—" rather than a fabricated number.
 
+    active_since[member_id] = (start, phase, fallback_end), built by the
+    caller (snapshot()): start is the first operation's created_at; phase
+    is "running" / "settled" / "unknown"; fallback_end is the last
+    operation's updated_at, used only if no dispatch has a completed_at.
+
     Task text visibility mirrors _bound_message_rows: the root sees every
     subagent's task; a subagent viewer only sees its own task and its
     descendants' — siblings get null, never a fabricated/omitted-looking
@@ -725,14 +730,21 @@ def _agents_usage(session, state, root, agents, active_since):
     # the per-session cap keeps one long-running subagent's dispatch
     # history from inflating the single query's row count without bound.
     # Ranked newest-first per session so _rank=1 is also the latest dispatch
-    # (used for the current model name) within the same single query.
+    # (used for the current model name) within the same single query. The
+    # cap is fetched as 201 (one past CUMULATIVE_DISPATCH_CAP) so a session
+    # that hits exactly 201+ rows can be told apart from one with <=200 and
+    # flagged truncated, without a second count query per session.
+    CUMULATIVE_DISPATCH_CAP = 200
     model_rows = list(PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"),
         kind="model", status="completed")
         .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("operation__session_id")], order_by=[F("created_at").desc(), F("id").desc()]))
-        .filter(_rank__lte=200)
+        .filter(_rank__lte=CUMULATIVE_DISPATCH_CAP + 1)
         .values("operation__session_id", "usage_json", "operation__model_id", "operation__model_version", "_rank"))
-    totals, latest_model = {}, {}
+    totals, latest_model, truncated = {}, {}, set()
     for row in model_rows:
+        if row["_rank"] > CUMULATIVE_DISPATCH_CAP:
+            truncated.add(row["operation__session_id"])
+            continue
         member_id = row["operation__session_id"]
         try: raw_usage = json.loads(row["usage_json"])
         except (ValueError, TypeError): raw_usage = {}
@@ -746,6 +758,18 @@ def _agents_usage(session, state, root, agents, active_since):
             latest_model[member_id] = (row["operation__model_id"], row["operation__model_version"])
     model_ids = {model_id for model_id, _ in latest_model.values() if model_id}
     models = {model.id: model for model in AiModels.objects.filter(id__in=model_ids).only("id", "name", "model_name", "version")}
+    # End-of-work timestamp for "elapsed": the latest dispatch's completed_at
+    # across every kind for that subagent's current generation, not the
+    # terminal operation's updated_at — pi_worker.py/pi_workspace.py's
+    # terminal-status writes (e.g. pi_worker.py:493,554,780,799;
+    # pi_workspace.py:575) never refresh updated_at (no auto_now), so it can
+    # read as the operation's creation time and understate elapsed time by a
+    # lot. completed_at is explicitly stamped on every dispatch completion/
+    # failure/unknown path (pi_gateway.py, pi_worker.py, pi_workspace.py), so
+    # it is a reliable "last activity" proxy. One grouped Max() aggregate.
+    last_dispatch_completed_at = {row["operation__session_id"]: row["last"] for row in
+        PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"),
+            completed_at__isnull=False).values("operation__session_id").annotate(last=Max("completed_at"))}
     # Task text, reusing _bound_message_rows' creation-time participant proof
     # and root_session=root binding (no unproved/cross-generation text).
     # Pass root (not the viewer session) so the helper returns its full
@@ -754,7 +778,10 @@ def _agents_usage(session, state, root, agents, active_since):
     # descendant-only narrowing for a subagent viewer on top of that
     # already-verified set, which is what "session itself and its
     # descendants, never a sibling" (recursive, unlike the helper's
-    # one-hop participant check) requires.
+    # one-hop participant check) requires. If a subagent's spawn message
+    # falls outside the helper's bounded window (more than 200 total spawns
+    # in the tree), its task text is simply unavailable here — left absent
+    # below, never fabricated as an empty string.
     verified_spawns = _bound_message_rows(root, state, root, kinds=["spawn"], ascending=True, limit=200)
     visible_task_ids = set(member_ids) if session.id == root.id else ({session.id} | _descendant_ids(session.id, agents)) & set(member_ids)
     task_texts = {}
@@ -767,23 +794,34 @@ def _agents_usage(session, state, root, agents, active_since):
         model = models.get(model_id)
         model_name = (model.name or model.model_name) if model and model.version == model_version else None
         bucket = totals.get(member_id, {})
-        # start is the first operation's created_at; settled_end is the last
-        # operation's updated_at once it reached a terminal status, or None
-        # while the subagent still has an active (queued/running) operation.
-        start, settled_end = active_since.get(member_id, (None, None))
-        running = member_id in active_since and settled_end is None
-        if start is None:
+        # phase is one of "running" / "settled" / "unknown" (see snapshot()):
+        # - running: elapsed is measured against now().
+        # - settled: elapsed is the last dispatch's completed_at (falling
+        #   back to the last operation's updated_at if no dispatch carries
+        #   one) minus start.
+        # - unknown: the run may or may not have actually stopped, so
+        #   elapsed is None rather than growing unbounded or freezing on a
+        #   guess.
+        start, phase, fallback_end = active_since.get(member_id, (None, "unknown", None))
+        running = phase == "running"
+        if start is None or phase == "unknown":
             elapsed_seconds = None
         elif running:
             elapsed_seconds = max(0, round((timezone.now() - start).total_seconds()))
-        elif settled_end:
-            elapsed_seconds = max(0, round((settled_end - start).total_seconds()))
         else:
-            elapsed_seconds = None
+            settled_end = last_dispatch_completed_at.get(member_id) or fallback_end
+            elapsed_seconds = max(0, round((settled_end - start).total_seconds())) if settled_end else None
+        # A subagent whose task text falls within the visible set but
+        # outside the bounded spawn-message fetch has no known text here —
+        # None (never a fabricated empty string), distinct from "task text
+        # not visible to this viewer" (also None, but for a different
+        # reason — both render as "—" on the frontend either way).
+        task_text = task_texts.get(member_id) if member_id in visible_task_ids else None
         result[member_id] = {"modelName": model_name, "toolCalls": tool_counts.get(member_id, 0),
+            "tokensTruncated": member_id in truncated,
             "inputTokens": bucket.get("inputTokens"), "outputTokens": bucket.get("outputTokens"), "cachedInputTokens": bucket.get("cachedInputTokens"),
             "elapsedSeconds": elapsed_seconds, "running": running,
-            "taskPreview": (task_texts.get(member_id, "") or "")[:500] if member_id in visible_task_ids else None}
+            "taskPreview": task_text[:500] if task_text else None}
     return result
 
 
@@ -840,9 +878,19 @@ def snapshot(session):
         start = first_created_at.get(agent["id"])
         if start is None:
             continue
+        # "unknown" (result not confirmed either way) must not be treated as
+        # running (elapsed would grow unbounded against now()) or settled
+        # (there is no trustworthy end time to freeze on) — _agents_usage
+        # reports elapsed as None for it.
+        if agent["status"] == "unknown":
+            phase = "unknown"
+        elif agent["activeOperationId"]:
+            phase = "running"
+        else:
+            phase = "settled"
         last_op = last_operation_rows.get(agent["id"])
-        settled_end = None if agent["activeOperationId"] else (last_op["updated_at"] if last_op else None)
-        active_since[agent["id"]] = (start, settled_end)
+        fallback_end = last_op["updated_at"] if last_op else None
+        active_since[agent["id"]] = (start, phase, fallback_end)
     usage_by_member = _agents_usage(session, state, root, agents, active_since)
     for a in agents:
         a["usage"] = usage_by_member.get(a["id"])

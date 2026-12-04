@@ -142,19 +142,80 @@ class PiSubagentUsageTests(TestCase):
         self.assertTrue(usage["running"])
         self.assertIsNotNone(usage["elapsedSeconds"])
 
-    def test_settled_subagent_reports_elapsed_between_start_and_last_update(self):
+    def test_settled_subagent_falls_back_to_operation_updated_at_without_dispatch(self):
         op = self.ready()
-        child = self.spawn(op, "已结束的子任务", "spawn-settled")
-        child_session = PiSession.objects.get(pk=child)
+        child = self.spawn(op, "已结束但无派发的子任务", "spawn-settled-no-dispatch")
         first_op = PiOperation.objects.filter(session_id=child).order_by("seq").first()
         with mutation():
             PiOperation.objects.filter(pk=first_op.pk).update(
-                created_at=timezone.now() - timezone.timedelta(seconds=90), status="succeeded")
+                created_at=timezone.now() - timezone.timedelta(seconds=90),
+                updated_at=timezone.now() - timezone.timedelta(seconds=5), status="succeeded")
             PiSession.objects.filter(pk=child).update(active_operation_id="", status="idle")
         snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
         usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
         self.assertFalse(usage["running"])
-        self.assertGreaterEqual(usage["elapsedSeconds"], 89)
+        self.assertGreaterEqual(usage["elapsedSeconds"], 84)
+
+    def test_elapsed_uses_dispatch_completed_at_not_stale_operation_updated_at(self):
+        # Regression for the terminal-status write paths (pi_worker.py
+        # 493/554/780/799, pi_workspace.py 575) that call .save() without
+        # auto_now on updated_at, so it can still read close to created_at
+        # even long after the subagent actually finished. completed_at on
+        # the last dispatch is the reliable end time.
+        op = self.ready()
+        child = self.spawn(op, "用时取自派发完成时间", "spawn-settled-dispatch-end")
+        first_op = PiOperation.objects.filter(session_id=child).order_by("seq").first()
+        started = timezone.now() - timezone.timedelta(seconds=120)
+        with mutation():
+            PiOperation.objects.filter(pk=first_op.pk).update(
+                created_at=started, updated_at=started, status="succeeded")  # updated_at never refreshed, as in production
+            PiSession.objects.filter(pk=child).update(active_operation_id="", status="idle")
+            PiDispatch.objects.create(id=uid("pi-dispatch"), operation_id=first_op.pk, kind="tool", request_id="final-tool",
+                request_digest=digest({"d": uid("digest")}), status="completed",
+                completed_at=started + timezone.timedelta(seconds=100))
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertFalse(usage["running"])
+        # If this read the stale updated_at (== created_at), elapsed would be
+        # ~0; reading the dispatch's completed_at gives ~100 seconds.
+        self.assertGreaterEqual(usage["elapsedSeconds"], 95)
+
+    def test_unknown_status_elapsed_is_null(self):
+        op = self.ready()
+        child = self.spawn(op, "结果待核实的子任务", "spawn-unknown")
+        with mutation():
+            PiSession.objects.filter(pk=child).update(active_operation_id="", status="unknown")
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertFalse(usage["running"])
+        self.assertIsNone(usage["elapsedSeconds"])
+
+    def test_dispatch_cap_sets_truncated_flag_and_only_sums_recent_window(self):
+        op = self.ready()
+        child = self.spawn(op, "超过累计上限的子任务", "spawn-over-cap")
+        child_op = PiOperation.objects.filter(session_id=child).order_by("-seq").first()
+        base = timezone.now() - timezone.timedelta(hours=1)
+        rows = [PiDispatch(id=uid("pi-dispatch"), operation=child_op, kind="model", request_id=f"bulk-{i}",
+            request_digest=digest({"bulk": i}), status="completed",
+            usage_json=canonical({"prompt_tokens": 1, "completion_tokens": 1}),
+            created_at=base + timezone.timedelta(seconds=i)) for i in range(205)]
+        with mutation():
+            PiDispatch.objects.bulk_create(rows)
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertTrue(usage["tokensTruncated"])
+        self.assertEqual(usage["inputTokens"], 200)
+        self.assertEqual(usage["outputTokens"], 200)
+
+    def test_dispatch_under_cap_is_not_truncated(self):
+        op = self.ready()
+        child = self.spawn(op, "未超过累计上限的子任务", "spawn-under-cap")
+        for _ in range(3):
+            self.record_model_dispatch(child, input_tokens=1, output_tokens=1)
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertFalse(usage["tokensTruncated"])
+        self.assertEqual(usage["inputTokens"], 3)
 
     def test_sibling_subagent_task_text_is_null_for_non_root_viewer(self):
         op = self.ready()

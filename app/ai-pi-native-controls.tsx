@@ -3,7 +3,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 export type PiPlan = { goal: string; constraints: string[]; steps: string[]; deliverables: string[]; openQuestions: string[] };
-export type PiAgentUsage = { modelName?: string | null; toolCalls?: number | null; inputTokens?: number | null; outputTokens?: number | null; cachedInputTokens?: number | null; elapsedSeconds?: number | null; running?: boolean; taskPreview?: string };
+export type PiAgentUsage = { modelName?: string | null; toolCalls?: number | null; inputTokens?: number | null; outputTokens?: number | null; cachedInputTokens?: number | null; tokensTruncated?: boolean; elapsedSeconds?: number | null; running?: boolean; taskPreview?: string | null };
 export type PiAgent = { id: string; sessionId: string; parentSessionId?: string | null; title?: string; status: string; activeOperationId?: string | null; modelId?: string; thinkingLevel?: string; messages?: Record<string, unknown>[]; handoffs?: Record<string, unknown>[]; waits?: Record<string, unknown>[]; usage?: PiAgentUsage | null };
 export type PiNative = {
   rootSessionId: string; parentSessionId?: string | null; mode: "execute" | "plan"; targetMode?: string; transitionStatus: string;
@@ -29,6 +29,7 @@ function usageSummaryLine(usage?: PiAgentUsage | null) {
   const input = typeof usage.inputTokens === "number" ? usage.inputTokens.toLocaleString() : "—";
   const output = typeof usage.outputTokens === "number" ? usage.outputTokens.toLocaleString() : "—";
   let tokenPart = `累计 输入 ${input} / 输出 ${output} token`;
+  if (usage.tokensTruncated) tokenPart += "（仅最近 200 次）";
   if (typeof usage.cachedInputTokens === "number") tokenPart += ` · 缓存读 ${usage.cachedInputTokens.toLocaleString()}`;
   parts.push(tokenPart);
   parts.push(`用时 ${typeof usage.elapsedSeconds === "number" ? formatElapsed(usage.elapsedSeconds) : "—"}`);
