@@ -43,6 +43,42 @@
       "schedule": { "kind": "daily", "at": "10:30" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
       "enabled": true
+    },
+    {
+      "ruleKey": "jd-cs-equipment-daily",
+      "chain": "jd_customer_service",
+      "accountKey": "jd-yiyong-director",
+      "sources": ["rolling_window"],
+      "schedule": { "kind": "daily", "at": "09:05" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-cs-chudian-daily",
+      "chain": "jd_customer_service",
+      "accountKey": "jd-chudian-weizhang",
+      "sources": ["rolling_window"],
+      "schedule": { "kind": "daily", "at": "09:25" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-cs-dishwasher-daily",
+      "chain": "jd_customer_service",
+      "accountKey": "jd-cuizhiwang-dengweizhang",
+      "sources": ["rolling_window"],
+      "schedule": { "kind": "daily", "at": "09:45" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-cs-cutmeat-daily",
+      "chain": "jd_customer_service",
+      "accountKey": "jd-maidehao-operator1",
+      "sources": ["rolling_window"],
+      "schedule": { "kind": "daily", "at": "10:05" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
     }
   ]
 }
