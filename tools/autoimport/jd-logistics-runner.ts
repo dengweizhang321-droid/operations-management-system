@@ -246,8 +246,16 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
     return { outcome: "needs_human" as const, errorClass: haltedForHuman };
   }
   let verifyFailure: string | undefined;
-  for (const operation of verified) {
-    try { await options.heartbeat(); await verifyLogisticsOperation(plan, operation, pipelineOptions, selection.settings, persistPlan, path.join(directory, "downloads", operation.operationId)); }
+  // Imports above advanced each scope's revision; verify must compare against
+  // settings read now (as the legacy n8n verify step does via assertPolicy),
+  // not the pre-import snapshot from the start of this attempt.
+  let verifySettings = selection.settings;
+  if (verified.length) {
+    try { verifySettings = (await currentSelection(options, baseUrl, task)).settings; }
+    catch (error) { verifyFailure = errorCode(error); }
+  }
+  for (const operation of verifyFailure ? [] : verified) {
+    try { await options.heartbeat(); await verifyLogisticsOperation(plan, operation, pipelineOptions, verifySettings, persistPlan, path.join(directory, "downloads", operation.operationId)); }
     catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
       verifyFailure = errorCode(error); break;
