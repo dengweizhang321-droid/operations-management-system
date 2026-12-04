@@ -3,8 +3,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
-import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
 import { visibleAiMarkdown } from "@/lib/ai/stream-markdown";
 
 function extractText(node: ReactNode): string {
@@ -77,7 +75,7 @@ export default function AiMarkdown({ content, partial = false }: { content: stri
   return (
     <div className="ai-workbench-markdown">
       <Markdown
-        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough]}
+        remarkPlugins={[remarkGfm]}
         skipHtml
         components={{
           table: ({ children }) => <TableBlock>{children}</TableBlock>,
