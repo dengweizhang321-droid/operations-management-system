@@ -9,8 +9,9 @@ never writes automation_modules (see 方案.md "已定事项": "不写
 automation_modules 行" -- module_key here is a plain string field, not a
 foreign key into that registry table).
 
-Multiple chains share this module (``jd_logistics``, ``jd_promotion``), each
-backed by one or more rules in autoimport_rules.json. Every behaviour that
+Multiple chains share this module (``jd_logistics``, ``jd_promotion``,
+``jd_market``, ``jd_customer_service``), each backed by one or more rules in
+autoimport_rules.json. Every behaviour that
 differs per chain -- the module_key prefix, which error classes are a
 "credential risk" that must additionally stamp noAutoRetry, and which
 sources must be re-offered together for a shared daily notice -- is isolated
@@ -122,6 +123,19 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # further subdivided into a "凭据风险、永不重试" tier either -- see the
         # jd_promotion profile's comment above for the same reasoning. This
         # set stays empty; needs_human itself already never auto-retries.
+        "credentialRiskErrorClasses": frozenset(),
+    },
+    "jd_customer_service": {
+        # Single source (rolling_30d) per store, same shape as jd_promotion's
+        # single daily_gap source; no pairing need for the daily notice (see
+        # docs/jd-customer-service-task-queue-20261205/方案.md §3 item 1).
+        "notifyPair": (),
+        # jd_customer_service's needs_human codes (see
+        # tools/autoimport/jd-customer-service-runner.ts's sessionNeedsHuman)
+        # are not further subdivided into a "凭据风险、永不重试" tier either --
+        # 方案.md §3 item 5 only distinguishes needs_human from ordinary
+        # retryable failure for this chain, so this set stays empty;
+        # needs_human itself already never auto-retries.
         "credentialRiskErrorClasses": frozenset(),
     },
 }
@@ -720,27 +734,31 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
     chain (tick_and_claim's pending_sources filter already excludes
     import_status="succeeded" and business_state="verified").
 
-    ``status="partial"`` (jd_promotion only --
-    docs/jd-promotion-task-queue-20261204/方案.md §3 item 1: "部分 → finished
-    （partial）"): jd_promotion's single ``daily_gap`` source reports exactly
-    once per attempt, after every missing date has been attempted, so a run
-    where some but not all dates succeeded has no second row to carry that
-    distinction the way jd_logistics's four independent sources would. This
-    status stamps ``business_state="partial"`` (a value already in
-    BUSINESS_AXIS_CHOICES) without claiming ``import_status="succeeded"``;
-    _finalize_logical_run treats a partial row as "this logical run made
-    progress" for the finished-vs-failed decision without ever counting it as
-    "fully succeeded". ``batchId`` alongside ``status="partial"`` is stored
-    into ``netshop_import_batch_id`` the same as ``status="imported"`` (one
+    ``status="partial"`` (jd_promotion and jd_customer_service only --
+    docs/jd-promotion-task-queue-20261204/方案.md §3 item 1 and
+    docs/jd-customer-service-task-queue-20261205/方案.md §3 item 1: "部分 →
+    finished（partial）"): a chain whose rule has a single aggregate source
+    (jd_promotion's ``daily_gap``, jd_customer_service's ``rolling_30d``)
+    reports that source exactly once per attempt, after every missing
+    date/day has been attempted, so a run where some but not all dates
+    succeeded has no second row to carry that distinction the way
+    jd_logistics's four independent sources would. This status stamps
+    ``business_state="partial"`` (a value already in BUSINESS_AXIS_CHOICES)
+    without claiming ``import_status="succeeded"``; _finalize_logical_run
+    treats a partial row as "this logical run made progress" for the
+    finished-vs-failed decision without ever counting it as "fully
+    succeeded". ``batchId`` alongside ``status="partial"`` is stored into
+    ``netshop_import_batch_id`` the same as ``status="imported"`` (one
     evidence batch id is still real evidence of partial progress, even
     though it is only the most recent of several this attempt may have
-    produced -- ``batchIds`` below carries the full list). jd_logistics never
-    sends ``status="partial"``, so its four-row behaviour (always
-    succeeded-vs-failed, never partial at the row level) is unchanged.
-    ``successDateCount``/``failedDateCount``/``batchIds`` are only meaningful
-    alongside an aggregate multi-date report (jd_promotion); they are stored
-    into plan_summary.dailyGap (no new column) for operator/evidence reading,
-    mirroring the existing sourceErrors pattern below."""
+    produced -- ``batchIds`` below carries the full list). jd_logistics and
+    jd_market never send ``status="partial"``, so their per-source-row
+    behaviour (always succeeded-vs-failed, never partial at the row level)
+    is unchanged. ``successDateCount``/``failedDateCount``/``batchIds`` are
+    only meaningful alongside an aggregate multi-date report (jd_promotion,
+    jd_customer_service); they are stored into plan_summary.dailyGap (no new
+    column) for operator/evidence reading, mirroring the existing
+    sourceErrors pattern below."""
     source = payload.get("source")
     status = payload.get("status")
     stage = payload.get("stage")
@@ -825,12 +843,13 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
 def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_class: str | None) -> None:
     results = list(AutomationModuleResult.objects.filter(logical_run_id=run.logical_run_id))
     fully_succeeded = [r for r in results if r.import_status == "succeeded"]
-    # jd_promotion's single-row "partial" report (see report_source's
-    # docstring) never sets import_status="succeeded", only
-    # business_state="partial" -- counted here as "this run made progress"
-    # without ever counting toward "fully succeeded". jd_logistics's four
-    # rows never carry business_state="partial", so any_progress is exactly
-    # fully_succeeded for that chain -- unchanged behaviour.
+    # jd_promotion's and jd_customer_service's single-row "partial" report
+    # (see report_source's docstring) never sets import_status="succeeded",
+    # only business_state="partial" -- counted here as "this run made
+    # progress" without ever counting toward "fully succeeded". jd_logistics's
+    # four rows and jd_market's per-category rows never carry
+    # business_state="partial", so any_progress is exactly fully_succeeded
+    # for those chains -- unchanged behaviour.
     any_progress = [r for r in results if r.import_status == "succeeded" or r.business_state == "partial"]
     plan_summary = dict(run.plan_summary)
     plan_summary["heartbeatAt"] = None
