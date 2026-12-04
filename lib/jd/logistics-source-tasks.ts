@@ -10,12 +10,18 @@ export function logisticsSourceTime(value: string) {
   if (local !== normalized.slice(0, 19)) fail("JD_LOGISTICS_TASK_TIME_INVALID");
   return normalized;
 }
-function inWindow(createdAt: string, window: LogisticsSubmissionWindow) {
+function inWindow(createdAt: string, window: LogisticsSubmissionWindow, earlySeconds = 0) {
   const start = Date.parse(window.submittedAt), end = Date.parse(window.observedAt), value = Date.parse(logisticsSourceTime(createdAt));
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end - start > 20 * 60_000) fail("JD_LOGISTICS_TASK_WINDOW_INVALID");
   // Source createTime has seconds precision. Never grant minutes of tolerance.
-  return value >= Math.floor(start / 1000) * 1000 && value <= Math.floor(end / 1000) * 1000;
+  return value >= Math.floor(start / 1000) * 1000 - earlySeconds * 1000 && value <= Math.floor(end / 1000) * 1000;
 }
+// JH stamps createTime with its own (NTP-correct) clock while submittedAt is this
+// machine's clock. A sub-second local lead made floor(local) one second later than
+// the JH stamp and every JH export timed out (2026-12-01..04). One second covers any
+// offset below 1s; the new-ID, exact-filename, menu, department and uniqueness
+// checks below remain the binding evidence.
+const JH_CLOCK_EARLY_SECONDS = 1;
 function exactToken(text: string, token: string) {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(^|[^A-Za-z0-9_-])${escaped}(?=$|[^A-Za-z0-9_-])`).test(text);
@@ -105,7 +111,7 @@ export function selectJhLogisticsTask(page: JhLogisticsTaskPage, baseline: JhLog
   const maxId = baseline.records[0]?.id ?? 0;
   if (page.total > page.records.length && !page.records.some(task => task.id <= maxId)) fail("JD_LOGISTICS_JH_NEW_TASK_PREFIX_TRUNCATED");
   const candidates = page.records.filter(task => task.id > maxId && !baseline.records.some(old => old.id === task.id)
-    && jhLogisticsFilenameMatches(task, scope) && (task.deptNo === null || task.deptNo === scope.businessUnitCode) && inWindow(task.createTime, window));
+    && jhLogisticsFilenameMatches(task, scope) && (task.deptNo === null || task.deptNo === scope.businessUnitCode) && inWindow(task.createTime, window, JH_CLOCK_EARLY_SECONDS));
   if (candidates.length > 1) fail("JD_LOGISTICS_DOWNLOAD_TASK_AMBIGUOUS");
   const selected = candidates[0];
   if (boundId !== undefined && (!selected || selected.id !== boundId)) fail("JD_LOGISTICS_DOWNLOAD_TASK_CHANGED");
