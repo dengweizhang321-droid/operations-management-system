@@ -39,6 +39,34 @@ test("跨午夜分拆改变匹配时拒绝，不丢掉前一天候选", () => {
 test("错范围、单边有数、非法编码均失败关闭", () => {
   const source = workbook([["2026-09-06 10:00:00", "synthetic01", "one", 0]]);
   assert.throws(() => buildCustomerServiceDailyFiles(source, bytes(separator + "synthetic01 2026-09-07 10:00:00\n测试\n"), period), /UNPAIRED_SOURCE_DAY/);
-  assert.throws(() => buildCustomerServiceDailyFiles(source, bytes(separator + "synthetic01 2026-10-06 10:00:00\n测试\n"), period), /FILE_DATE_OUT_OF_SCOPE/);
+  // Before period.startDate is still a real out-of-scope rejection (unlike a
+  // block starting after period.endDate, which is now dropped -- see the
+  // dedicated test below for that case).
+  assert.throws(() => buildCustomerServiceDailyFiles(source, bytes(separator + "synthetic01 2026-09-05 10:00:00\n测试\n"), period), /FILE_DATE_OUT_OF_SCOPE/);
   assert.throws(() => buildCustomerServiceDailyFiles(source, new Uint8Array([0xff]), period), /PAIR_PARSE_REJECTED/);
+});
+// 2026-12 切肉机店 12116 真实文件复现：聊天记录导出按"截止 23:59:59"筛选会话，
+// 但仍带入零点刚过几秒开始的会话（下一个自然日的会话，属于下一轮滚动 30 天）。
+// 拆天时只应丢弃这类"开始日晚于截止日"的聊天 log 段并记录丢弃证据，不应因此
+// 拒绝整对文件；早于起始日的段仍必须拒绝（见上一测试）。
+test("聊天记录含截止日之后开始的会话块：整段丢弃并记录证据，不因此拒绝整对文件", () => {
+  const source = workbook([
+    ["2026-09-06 10:00:00", "synthetic01", "one", 0],
+  ]);
+  const log = bytes(separator + "synthetic01 2026-09-06 10:00:00\n测试\n" + separator
+    + "下一轮会话 2026-10-06 00:00:01\n单条未匹配消息\n");
+  const result = buildCustomerServiceDailyFiles(source, log, period);
+  assert.deepEqual(result.files.map(file => file.date), ["2026-09-06"]);
+  assert.equal(result.conversationCount, 1);
+  assert.equal(result.droppedLogBlockCount, 1);
+  assert.deepEqual(result.droppedLogBlockStartedAt, ["2026-10-06 00:00:01"]);
+  // Re-running with identical input is deterministic (no content leaked into
+  // the dropped-block evidence beyond the timestamp).
+  const again = buildCustomerServiceDailyFiles(source, log, period);
+  assert.deepEqual(again.droppedLogBlockStartedAt, result.droppedLogBlockStartedAt);
+});
+test("聊天记录全部会话块都晚于截止日：丢弃后为空对，仍失败关闭而不是假装成功", () => {
+  const source = workbook([["2026-09-06 10:00:00", "synthetic01", "one", 0]]);
+  const log = bytes(separator + "synthetic01 2026-10-06 00:00:01\n单条消息\n");
+  assert.throws(() => buildCustomerServiceDailyFiles(source, log, period));
 });

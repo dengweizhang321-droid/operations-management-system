@@ -74,6 +74,15 @@ export function customerServiceHelperError(stage: string, busy: boolean, route: 
   if (!executionId || !/^[A-Za-z0-9_-]{1,96}$/.test(executionId)) return { error: "invalid_execution_id" };
   if (!owner || executionId !== owner) return { error: "execution_mismatch" };
   if (busy) return { error: "pipeline_busy" };
+  if (route === "/jd/customer-service/autoimport-run") {
+    // Single self-contained call (plan B autoimport task, mirroring
+    // jd-logistics-runner's/jd-promotion-runner's/jd-market-runner's own
+    // "autoimport-run" admission): no plan/run/verify sequence, so it only
+    // admits a fresh claim that has not started any of the legacy n8n steps.
+    return stage === "ready"
+      ? null
+      : { error: "invalid_stage" as const, expected: "ready", actual: stage };
+  }
   const expected = stage === "ready" ? restoreExecuted ? "verify" : "plan" : stage === "planned" ? "run" : stage === "executed" ? "verify" : null;
   return expected && route === `/jd/customer-service/${expected}` ? null : { error: "customer_service_stage_mismatch" };
 }
@@ -146,6 +155,138 @@ export function assertCustomerServicePlanStore(plan: CustomerServiceN8nPlan, exp
     || (plan.storeKey === undefined && (plan.shopName !== undefined || plan.shopId !== undefined))) reject("PLAN_STORE_IDENTITY_MISMATCH_MANUAL_ACTION");
   return store;
 }
+/**
+ * Opens the store's dedicated Chromium profile, authenticates, verifies the
+ * shop, and exports both views (list then messages) into `downloadDirectory`.
+ * Must be called from inside `withJdChromiumRunLock("jd-customer-service", ...)`
+ * -- it does not take the lock itself, since the caller (the old n8n `run`
+ * step below, or `tools/autoimport/jd-customer-service-runner.ts`'s session)
+ * needs the lock held across this call and the split+import step that
+ * follows it.
+ *
+ * `onStep`/`onCheckpoint` let the caller persist whatever state it tracks
+ * (the old n8n plan's `save()`, or nothing at all for the new runner) without
+ * this function knowing about plan files. `revealVerifyWindowOn` controls
+ * whether a manual-verification failure opens a visible window for the
+ * operator -- the old n8n path always does (silent automation, 方案 B-era);
+ * the new autoimport runner must decide this itself based on its own
+ * needs_human classification, so it is injectable rather than hardcoded true.
+ *
+ * Every step here is byte-for-byte the old `runCustomerServicePlan`'s own
+ * browser segment (registry check, launchDedicatedChrome with
+ * jdBrowserLaunchMode(false), ownsBrowser check, single-context check,
+ * viewport, openCustomerServicePage with ensureJdStoreAuthenticatedSession,
+ * assertCustomerServiceShop, both views via exportCustomerServiceView,
+ * revealJdBrowserForInteractiveFailure on a manual-verification failure at
+ * open, closing only the browser this call launched) -- only parameterized.
+ */
+export async function exportCustomerServicePair(input: {
+  root: string; store: Awaited<ReturnType<typeof validateJdStoreRegistry>>[number];
+  storeKey: string; period: CustomerServicePeriod; downloadDirectory: string;
+  onStep: (step: string) => void;
+  onCheckpoint: (view: "list" | "messages", checkpoint: CustomerServiceExportCheckpoint) => Promise<void>;
+  revealVerifyWindowOnManualVerification?: boolean;
+  /** Mirrors the old inline `browserClosed` bookkeeping (false once this call
+   * owns a launched browser, true only after it was actually closed), so the
+   * old n8n path's failureBoundary stays exact even when this call throws. */
+  onBrowserClosedChange?: (closed: boolean) => void;
+}) {
+  const { root, store, storeKey, period, downloadDirectory } = input;
+  const revealVerifyWindow = input.revealVerifyWindowOnManualVerification ?? true;
+  let ownsBrowser = false;
+  let browser: Awaited<ReturnType<typeof connectPlaywrightBrowser>> | undefined;
+  let browserClosed = true;
+  let step = "browser_start";
+  let revealVerifyWindowThisRun = false;
+  try {
+    ownsBrowser = Boolean(await launchDedicatedChrome({ executablePath: store.browser.executablePath,
+      profileDirectory: store.browser.userDataDir, profileName: store.browser.profileName,
+      port: store.browser.debugPort, startUrl: "about:blank", ...jdBrowserLaunchMode(false) }));
+    if (!ownsBrowser) reject("DEDICATED_BROWSER_ALREADY_IN_USE_MANUAL_ACTION");
+    browserClosed = false; input.onBrowserClosedChange?.(false);
+    browser = await connectPlaywrightBrowser(store.browser.debugPort);
+    const contexts = browser.contexts();
+    if (contexts.length !== 1) reject("BROWSER_CONTEXT_AMBIGUOUS_MANUAL_ACTION");
+    const page = await contexts[0].newPage();
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    step = "open_customer_service_page"; input.onStep(step);
+    await openCustomerServicePage(page, () => ensureJdStoreAuthenticatedSession(page, store), storeKey);
+    const assertStore = async () => { await assertCustomerServiceShop(page, false, storeKey); };
+    for (const view of ["list", "messages"] as const) {
+      step = `export_${view}`; input.onStep(step);
+      await exportCustomerServiceView({ page, period, view, downloadDirectory, assertStore,
+        checkpoint: async checkpoint => { await input.onCheckpoint(view, checkpoint); } });
+    }
+  } catch (error) {
+    revealVerifyWindowThisRun = revealVerifyWindow && ownsBrowser && step === "open_customer_service_page" && isJdManualVerificationFailure(error);
+    throw error;
+  } finally {
+    try { await browser?.close(); }
+    finally { if (ownsBrowser) { await closeChromeBrowser(store.browser.debugPort); browserClosed = true; input.onBrowserClosedChange?.(true); } }
+    if (revealVerifyWindowThisRun && browserClosed) {
+      // Only for the operator to clear verification; the run still fails
+      // and nothing attaches to this window. Opening it is best effort.
+      await revealJdBrowserForInteractiveFailure({ executablePath: store.browser.executablePath,
+        profileDirectory: store.browser.userDataDir, profileName: store.browser.profileName,
+        port: store.browser.debugPort, startUrl: contract.entryUrl, storeKey: store.storeKey, shopName: store.shopName,
+        markerPath: jdManualVerifyWindowMarkerPath(defaultJdChromiumRunLockDirectory(root)) }).catch(() => undefined);
+    }
+  }
+  return { browserClosed, step };
+}
+
+/**
+ * Splits an already-exported, already-paired session+chat file into daily
+ * files (`buildCustomerServiceDailyFiles`), writes each day's pair under
+ * `downloadDirectory` with flag "wx" (never overwrites), imports it
+ * (`importCustomerServiceDay`) and re-verifies the published batch
+ * (`verifyCustomerServiceBatch`) -- the same split/import/verify loop
+ * `runCustomerServicePlan` always ran, now parameterized on
+ * `downloadDirectory` and `baseUrl` instead of a plan's own fixed
+ * `"http://localhost:3000"` and `store.browser.downloadDir`-derived path.
+ *
+ * `onDaily`/`onDayStart`/`onDayImported`/`onDayVerified` let the caller
+ * persist whatever state it tracks per step (the old n8n plan's `save()`
+ * calls at each of those points; nothing for the new runner, which instead
+ * heartbeats and reports once per claimed source, not per day). The return
+ * value carries everything the old plan needs to assign into its own fields
+ * without this function importing the plan type.
+ */
+export async function importCustomerServiceDailyPair(input: {
+  storeKey: string; period: CustomerServicePeriod; downloadDirectory: string; baseUrl: string;
+  sessionCheckpoint: CustomerServiceExportCheckpoint; chatCheckpoint: CustomerServiceExportCheckpoint;
+  /** Defaults to the real global fetch, matching the old plan's own fixed
+   * calls -- injectable only so tests can exercise this against a fake HTTP
+   * layer without a real Django server on :3000. */
+  request?: typeof fetch;
+  onDaily?: (daily: ReturnType<typeof buildCustomerServiceDailyFiles>) => Promise<void>;
+  onDayStart?: (date: string) => Promise<void>;
+  onDayImported?: (proof: CustomerServiceBatchProof) => Promise<void>;
+  onDayVerified?: (date: string) => Promise<void>;
+}) {
+  const { storeKey, period, downloadDirectory, baseUrl, sessionCheckpoint: sessions, chatCheckpoint: chats, request = fetch } = input;
+  if (!sessions?.savedPath || !chats?.savedPath || sessions.phase !== "downloaded" || chats.phase !== "downloaded"
+    || sessions.sourceCount !== chats.sourceCount) reject("PAIRED_EXPORT_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  const sourceSessionBytes = await readFile(sessions.savedPath); const sourceChatBytes = await readFile(chats.savedPath);
+  const daily = buildCustomerServiceDailyFiles(sourceSessionBytes, sourceChatBytes, period, storeKey, { negativeDurationToMissing: true });
+  if (daily.sourceSessionSha256 !== sessions.sha256 || daily.sourceChatSha256 !== chats.sha256
+    || daily.summary.sessionCount !== sessions.sourceCount) reject("SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  await mkdir(downloadDirectory, { recursive: true });
+  await input.onDaily?.(daily);
+  const proofs: CustomerServiceBatchProof[] = [];
+  for (const day of daily.files) {
+    await writeFile(path.join(downloadDirectory, `${day.date}.xlsx`), day.sessionBytes, { flag: "wx" });
+    await writeFile(path.join(downloadDirectory, `${day.date}.log`), day.chatBytes, { flag: "wx" });
+    await input.onDayStart?.(day.date);
+    const proof = await importCustomerServiceDay(day, baseUrl, request, storeKey);
+    proofs.push(proof);
+    await input.onDayImported?.(proof);
+    await verifyCustomerServiceBatch(proof, baseUrl, request, storeKey);
+    await input.onDayVerified?.(day.date);
+  }
+  return { daily, proofs };
+}
+
 export async function runCustomerServicePlan(root: string, plan: CustomerServiceN8nPlan) {
   const identity = assertCustomerServicePlanStore(plan);
   if (plan.stage !== "planned" || plan.proofs.length || (!plan.sourceRecovery && Object.keys(plan.source).length)) reject("RUN_REPLAY_REQUIRES_RECONCILIATION_MANUAL_ACTION");
@@ -168,68 +309,36 @@ export async function runCustomerServicePlan(root: string, plan: CustomerService
       if (!store?.enabled || store.shopName !== identity.shopName || store.shopId !== identity.shopId) reject("STORE_REGISTRY_MISMATCH_MANUAL_ACTION");
       const downloadDirectory = path.join(store.browser.downloadDir, "customer-service", plan.executionId);
       if (plan.sourceRecovery?.kind !== "downloaded_pair") {
-      let ownsBrowser = false;
-      let browser: Awaited<ReturnType<typeof connectPlaywrightBrowser>> | undefined;
-      let revealVerifyWindow = false;
-      try {
-        ownsBrowser = Boolean(await launchDedicatedChrome({ executablePath: store.browser.executablePath,
-          profileDirectory: store.browser.userDataDir, profileName: store.browser.profileName,
-          port: store.browser.debugPort, startUrl: "about:blank", ...jdBrowserLaunchMode(false) }));
-        if (!ownsBrowser) reject("DEDICATED_BROWSER_ALREADY_IN_USE_MANUAL_ACTION");
-        browserClosed = false;
-        browser = await connectPlaywrightBrowser(store.browser.debugPort);
-        const contexts = browser.contexts();
-        if (contexts.length !== 1) reject("BROWSER_CONTEXT_AMBIGUOUS_MANUAL_ACTION");
-        const page = await contexts[0].newPage();
-        await page.setViewportSize({ width: 1920, height: 1080 });
-        step = "open_customer_service_page";
-        await openCustomerServicePage(page, () => ensureJdStoreAuthenticatedSession(page, store), identity.storeKey);
-        const assertStore = async () => { await assertCustomerServiceShop(page, false, identity.storeKey); };
-        for (const view of ["list", "messages"] as const) {
-          step = `export_${view}`;
-          await exportCustomerServiceView({ page, period: plan.period, view, downloadDirectory, assertStore,
-            checkpoint: async checkpoint => { plan.source[view] = { ...checkpoint, observedAt: new Date().toISOString() }; await save(); } });
-        }
-      } catch (error) {
-        revealVerifyWindow = ownsBrowser && step === "open_customer_service_page" && isJdManualVerificationFailure(error);
-        throw error;
-      } finally {
-        try { await browser?.close(); }
-        finally { if (ownsBrowser) { await closeChromeBrowser(store.browser.debugPort); browserClosed = true; } }
-        if (revealVerifyWindow && browserClosed) {
-          // Only for the operator to clear verification; the run still fails
-          // and nothing attaches to this window. Opening it is best effort.
-          await revealJdBrowserForInteractiveFailure({ executablePath: store.browser.executablePath,
-            profileDirectory: store.browser.userDataDir, profileName: store.browser.profileName,
-            port: store.browser.debugPort, startUrl: contract.entryUrl, storeKey: store.storeKey, shopName: store.shopName,
-            markerPath: jdManualVerifyWindowMarkerPath(defaultJdChromiumRunLockDirectory(root)) }).catch(() => undefined);
-        }
+        const exported = await exportCustomerServicePair({
+          root, store, storeKey: identity.storeKey, period: plan.period, downloadDirectory,
+          onStep: value => { step = value; },
+          onBrowserClosedChange: closed => { browserClosed = closed; },
+          onCheckpoint: async (view, checkpoint) => { plan.source[view] = { ...checkpoint, observedAt: new Date().toISOString() }; await save(); },
+        });
+        browserClosed = exported.browserClosed;
       }
-      }
-      const sessions = plan.source.list; const chats = plan.source.messages;
-      if (!sessions?.savedPath || !chats?.savedPath || sessions.phase !== "downloaded" || chats.phase !== "downloaded"
-        || sessions.sourceCount !== chats.sourceCount) reject("PAIRED_EXPORT_EVIDENCE_MISMATCH_MANUAL_ACTION");
-      const sourceSessionBytes = await readFile(sessions.savedPath); const sourceChatBytes = await readFile(chats.savedPath);
-      const daily = buildCustomerServiceDailyFiles(sourceSessionBytes, sourceChatBytes, plan.period, identity.storeKey, { negativeDurationToMissing: true });
-      if (daily.sourceSessionSha256 !== sessions.sha256 || daily.sourceChatSha256 !== chats.sha256
-        || daily.summary.sessionCount !== sessions.sourceCount) reject("SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION");
-      plan.durationAnomalies = daily.durationAnomalies; plan.normalizedSessionSha256 = daily.normalizedSessionSha256;
       if (plan.sourceRecovery?.kind === "downloaded_pair") plan.derivedDirectory = downloadDirectory;
-      await mkdir(downloadDirectory, { recursive: true });
-      plan.sourceSessionSha256 = daily.sourceSessionSha256; plan.sourceChatSha256 = daily.sourceChatSha256;
-      plan.sourceCounts = { listRows: daily.summary.sessionCount, logSessions: daily.summary.chatSessionCount, ambiguous: daily.summary.ambiguousCount };
-      plan.dailyFiles = daily.files.map(({ date, sessionSha256, chatSha256, contentSha256, conversationCount }) => ({ date, sessionSha256, chatSha256, contentSha256, conversationCount }));
-      await save();
-      step = "import_days";
-      for (const day of daily.files) {
-        await writeFile(path.join(downloadDirectory, `${day.date}.xlsx`), day.sessionBytes, { flag: "wx" });
-        await writeFile(path.join(downloadDirectory, `${day.date}.log`), day.chatBytes, { flag: "wx" });
-        plan.importingDate = day.date; await save();
-        const proof = await importCustomerServiceDay(day, "http://localhost:3000", fetch, identity.storeKey);
-        plan.proofs.push(proof); await save();
-        await verifyCustomerServiceBatch(proof, "http://localhost:3000", fetch, identity.storeKey);
-        delete plan.importingDate; await save();
-      }
+      const sessions = plan.source.list; const chats = plan.source.messages;
+      await importCustomerServiceDailyPair({
+        storeKey: identity.storeKey, period: plan.period, downloadDirectory, baseUrl: "http://localhost:3000",
+        sessionCheckpoint: sessions!, chatCheckpoint: chats!,
+        onDaily: async value => {
+          plan.durationAnomalies = value.durationAnomalies; plan.normalizedSessionSha256 = value.normalizedSessionSha256;
+          plan.sourceSessionSha256 = value.sourceSessionSha256; plan.sourceChatSha256 = value.sourceChatSha256;
+          plan.sourceCounts = { listRows: value.summary.sessionCount, logSessions: value.summary.chatSessionCount, ambiguous: value.summary.ambiguousCount };
+          plan.dailyFiles = value.files.map(({ date, sessionSha256, chatSha256, contentSha256, conversationCount }) => ({ date, sessionSha256, chatSha256, contentSha256, conversationCount }));
+          await save();
+          // 方案保留 (tests/jd-customer-service-readback-closure.test.ts "failure
+          // boundary becomes import_days only after dailyFiles is saved, never
+          // earlier"): must be set strictly after plan.dailyFiles is both
+          // assigned and persisted, and strictly before the per-day import loop
+          // starts -- matching the pre-refactor source's own line order.
+          step = "import_days";
+        },
+        onDayStart: async date => { plan.importingDate = date; await save(); },
+        onDayImported: async proof => { plan.proofs.push(proof); await save(); },
+        onDayVerified: async () => { delete plan.importingDate; await save(); },
+      });
     }, defaultJdChromiumRunLockDirectory(root));
     plan.stage = "executed"; await save();
     return publicCustomerServicePlan(plan);

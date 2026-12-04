@@ -1,5 +1,6 @@
 import { readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
+import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
   jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
   jdLogisticsAutoimportSourcesHeader, type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
@@ -9,6 +10,9 @@ import { jdPromotionAutoimportRoute, jdPromotionAutoimportAccountKeyHeader, jdPr
 import { jdMarketAutoimportRoute, jdMarketAutoimportAccountKeyHeader, jdMarketAutoimportAttemptIdHeader, jdMarketAutoimportChainHeader,
   jdMarketAutoimportCompletedSourcesHeader, jdMarketAutoimportLogicalRunIdHeader, jdMarketAutoimportPlanDateHeader, jdMarketAutoimportRuleKeyHeader,
   jdMarketAutoimportSourcesHeader, type JdMarketAutoimportTask } from "./jd-market-runner";
+import { jdCustomerServiceAutoimportRoute, jdCustomerServiceAutoimportAccountKeyHeader, jdCustomerServiceAutoimportAttemptIdHeader, jdCustomerServiceAutoimportChainHeader,
+  jdCustomerServiceAutoimportCompletedSourcesHeader, jdCustomerServiceAutoimportLogicalRunIdHeader, jdCustomerServiceAutoimportPlanDateHeader, jdCustomerServiceAutoimportRuleKeyHeader,
+  jdCustomerServiceAutoimportSourcesHeader, type JdCustomerServiceAutoimportTask } from "./jd-customer-service-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
@@ -104,6 +108,28 @@ export const CHAIN_ROUTES: Record<string, {
         [jdMarketAutoimportAccountKeyHeader]: marketTask.accountKey, [jdMarketAutoimportPlanDateHeader]: marketTask.planDate,
         [jdMarketAutoimportSourcesHeader]: marketTask.sources.join(","),
         [jdMarketAutoimportCompletedSourcesHeader]: marketTask.completedSources.join(","),
+      };
+    },
+  },
+  jd_customer_service: {
+    // Shares the `jd` helper workflow slot with the legacy /jd/customer-service/
+    // plan|run|verify routes (isolatedRequestIdentity maps every "/jd/" prefix
+    // to workflow "jd"), not its own slot the way jd-market/jd-promotion/
+    // jd-logistics each have. customerServiceStoreHeader rides alongside the
+    // usual autoimport identity headers so the worker's own /coordination/claim
+    // handler (tools/tmall-sycm-cookie-pipeline.ts) sets
+    // claimedJdCustomerServiceStoreKey exactly as it does for a real n8n
+    // /jd/customer-service/plan call.
+    workflowKey: "jd", route: jdCustomerServiceAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const customerServiceTask = task as unknown as JdCustomerServiceAutoimportTask;
+      return {
+        [jdCustomerServiceAutoimportLogicalRunIdHeader]: customerServiceTask.logicalRunId, [jdCustomerServiceAutoimportAttemptIdHeader]: customerServiceTask.attemptId,
+        [jdCustomerServiceAutoimportRuleKeyHeader]: customerServiceTask.ruleKey, [jdCustomerServiceAutoimportChainHeader]: customerServiceTask.chain,
+        [jdCustomerServiceAutoimportAccountKeyHeader]: customerServiceTask.accountKey, [jdCustomerServiceAutoimportPlanDateHeader]: customerServiceTask.planDate,
+        [jdCustomerServiceAutoimportSourcesHeader]: customerServiceTask.sources.join(","),
+        [jdCustomerServiceAutoimportCompletedSourcesHeader]: customerServiceTask.completedSources.join(","),
+        [customerServiceStoreHeader]: customerServiceTask.accountKey,
       };
     },
   },
@@ -267,7 +293,7 @@ export type AutoimportScheduler = { stop: () => void };
 /** Starts the 10-second poller. No-op (returns a stop() that does nothing) when
  * `TERUISI_AUTOIMPORT_POLLER=off`. Must be called from the helper's main thread,
  * after `serveIsolatedHelper` is already listening on `deps.helperPort`. Polls
- * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion, jd_market) --
+ * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion, jd_market, jd_customer_service) --
  * there is exactly one poller, not one per chain, matching the single shared
  * `legacy` coordination slot and global Chromium lock every chain's tasks run
  * under. */
