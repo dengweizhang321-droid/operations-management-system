@@ -9,7 +9,7 @@ import os
 from datetime import timedelta
 
 from django.utils import timezone
-from django.db.models import Count, F, JSONField, OuterRef, Q, Subquery, Window
+from django.db.models import Count, F, JSONField, Min, OuterRef, Q, Subquery, Window
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, RowNumber
 from sales.auth import Principal
@@ -681,67 +681,109 @@ def control(session_id, body, principal):
             "native": snapshot(session), "control": control_record(old), "replayed": replayed}
 
 
-def _agents_usage(member_ids):
+def _descendant_ids(start_id, agents):
+    """IDs of start_id's descendants in the agent tree held in memory
+    (parentSessionId edges from this same snapshot) — no extra query."""
+    children = {}
+    for a in agents:
+        if a["parentSessionId"]:
+            children.setdefault(a["parentSessionId"], []).append(a["id"])
+    result, stack = set(), [start_id]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in result:
+                result.add(child)
+                stack.append(child)
+    return result
+
+
+def _agents_usage(session, state, root, agents, active_since):
     """Per-subagent usage, batched so N subagents cost a fixed number of
-    queries, not one each. Token/model figures come from the most recent
-    model dispatch of that subagent's current generation; tool/business
-    call counts are a grouped aggregate over the same window. Anything the
+    queries, not one each. Tool/business call counts and model tokens are
+    summed across every completed dispatch of that subagent's current
+    generation (grouped aggregates, not a per-agent lookup); anything the
     dispatch ledger does not carry is left absent so the caller renders
     "—" rather than a fabricated number.
+
+    Task text visibility mirrors _bound_message_rows: the root sees every
+    subagent's task; a subagent viewer only sees its own task and its
+    descendants' — siblings get null, never a fabricated/omitted-looking
+    value baked into a different shape.
     """
     from .models import AiModels
     from .model_capabilities import usage_numbers
+    member_ids = [a["id"] for a in agents][:100]
     if not member_ids:
         return {}
-    member_ids = list(member_ids)[:100]
     tool_counts = {row["operation__session_id"]: row["count"] for row in
         PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"),
             kind__in=["tool", "business"]).values("operation__session_id").annotate(count=Count("id"))}
-    # Rank by partition so one query returns exactly the earliest spawn
-    # message per subagent, regardless of how many other messages exist —
-    # a plain slice could let one chatty subagent crowd another out.
-    task_texts = {row["to_session_id"]: row["message"] for row in
-        PiAgentMessage.objects.filter(to_session_id__in=member_ids, kind="spawn")
-            .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("to_session_id")], order_by=[F("seq").asc()]))
-            .filter(_rank=1).values("to_session_id", "message")}
-    # Same rationale for each subagent's latest model dispatch: partition by
-    # session so the query returns one row per subagent, not a slice that a
-    # single long-lived subagent's dispatch history could crowd out.
-    latest_by_session = {row["operation__session_id"]: row for row in
-        PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"), kind="model")
-            .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("operation__session_id")], order_by=[F("created_at").desc(), F("id").desc()]))
-            .filter(_rank=1)
-            .values("operation__session_id", "status", "usage_json", "created_at", "completed_at", "operation__model_id", "operation__model_version")}
-    model_ids = {row["operation__model_id"] for row in latest_by_session.values() if row["operation__model_id"]}
+    # Sum every completed model dispatch per subagent (cumulative, matching
+    # the "N 次" tool-call figure's own cumulative count) rather than a
+    # per-agent lookup. usage_json is a text column so the running totals
+    # are accumulated in Python after one bounded fetch, not via SQL Sum;
+    # the per-session cap keeps one long-running subagent's dispatch
+    # history from inflating the single query's row count without bound.
+    # Ranked newest-first per session so _rank=1 is also the latest dispatch
+    # (used for the current model name) within the same single query.
+    model_rows = list(PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"),
+        kind="model", status="completed")
+        .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("operation__session_id")], order_by=[F("created_at").desc(), F("id").desc()]))
+        .filter(_rank__lte=200)
+        .values("operation__session_id", "usage_json", "operation__model_id", "operation__model_version", "_rank"))
+    totals, latest_model = {}, {}
+    for row in model_rows:
+        member_id = row["operation__session_id"]
+        try: raw_usage = json.loads(row["usage_json"])
+        except (ValueError, TypeError): raw_usage = {}
+        measured = usage_numbers(raw_usage if isinstance(raw_usage, dict) else {})
+        bucket = totals.setdefault(member_id, {"inputTokens": None, "outputTokens": None, "cachedInputTokens": None})
+        for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
+            value = measured.get(key)
+            if value is not None:
+                bucket[key] = (bucket[key] or 0) + value
+        if row["_rank"] == 1:
+            latest_model[member_id] = (row["operation__model_id"], row["operation__model_version"])
+    model_ids = {model_id for model_id, _ in latest_model.values() if model_id}
     models = {model.id: model for model in AiModels.objects.filter(id__in=model_ids).only("id", "name", "model_name", "version")}
-    active_rows = {row["id"]: row["active_operation_id"] for row in
-        PiSession.objects.filter(id__in=member_ids).values("id", "active_operation_id")}
-    active_operation_ids = [value for value in active_rows.values() if value]
-    active_created_at = {row["id"]: row["created_at"] for row in
-        PiOperation.objects.filter(id__in=active_operation_ids).values("id", "created_at")} if active_operation_ids else {}
+    # Task text, reusing _bound_message_rows' creation-time participant proof
+    # and root_session=root binding (no unproved/cross-generation text).
+    # Pass root (not the viewer session) so the helper returns its full
+    # verified root-eye-view of every spawn message, not its own narrower
+    # "from/to == session" slice — we then apply our own, stricter
+    # descendant-only narrowing for a subagent viewer on top of that
+    # already-verified set, which is what "session itself and its
+    # descendants, never a sibling" (recursive, unlike the helper's
+    # one-hop participant check) requires.
+    verified_spawns = _bound_message_rows(root, state, root, kinds=["spawn"], ascending=True, limit=200)
+    visible_task_ids = set(member_ids) if session.id == root.id else ({session.id} | _descendant_ids(session.id, agents)) & set(member_ids)
+    task_texts = {}
+    for row in verified_spawns:
+        if row.to_session_id in visible_task_ids:
+            task_texts.setdefault(row.to_session_id, row.message)
     result = {}
     for member_id in member_ids:
-        row = latest_by_session.get(member_id)
-        model_name, input_tokens, output_tokens, cached_tokens, elapsed_seconds = None, None, None, None, None
-        if row:
-            try: raw_usage = json.loads(row["usage_json"])
-            except (ValueError, TypeError): raw_usage = {}
-            measured = usage_numbers(raw_usage if isinstance(raw_usage, dict) else {})
-            input_tokens, output_tokens = measured.get("inputTokens"), measured.get("outputTokens")
-            cached_tokens = measured.get("cachedInputTokens")
-            model = models.get(row["operation__model_id"])
-            if model and model.version == row["operation__model_version"]:
-                model_name = model.name or model.model_name
-            if row["completed_at"]:
-                elapsed_seconds = max(0, round((row["completed_at"] - row["created_at"]).total_seconds()))
-        active_operation_id = active_rows.get(member_id)
-        running_since = active_created_at.get(active_operation_id) if active_operation_id else None
-        if running_since:
-            elapsed_seconds = max(0, round((timezone.now() - running_since).total_seconds()))
+        model_id, model_version = latest_model.get(member_id, (None, None))
+        model = models.get(model_id)
+        model_name = (model.name or model.model_name) if model and model.version == model_version else None
+        bucket = totals.get(member_id, {})
+        # start is the first operation's created_at; settled_end is the last
+        # operation's updated_at once it reached a terminal status, or None
+        # while the subagent still has an active (queued/running) operation.
+        start, settled_end = active_since.get(member_id, (None, None))
+        running = member_id in active_since and settled_end is None
+        if start is None:
+            elapsed_seconds = None
+        elif running:
+            elapsed_seconds = max(0, round((timezone.now() - start).total_seconds()))
+        elif settled_end:
+            elapsed_seconds = max(0, round((settled_end - start).total_seconds()))
+        else:
+            elapsed_seconds = None
         result[member_id] = {"modelName": model_name, "toolCalls": tool_counts.get(member_id, 0),
-            "inputTokens": input_tokens, "outputTokens": output_tokens, "cachedInputTokens": cached_tokens,
-            "elapsedSeconds": elapsed_seconds, "running": running_since is not None,
-            "taskPreview": (task_texts.get(member_id, "") or "")[:500]}
+            "inputTokens": bucket.get("inputTokens"), "outputTokens": bucket.get("outputTokens"), "cachedInputTokens": bucket.get("cachedInputTokens"),
+            "elapsedSeconds": elapsed_seconds, "running": running,
+            "taskPreview": (task_texts.get(member_id, "") or "")[:500] if member_id in visible_task_ids else None}
     return result
 
 
@@ -773,18 +815,35 @@ def snapshot(session):
     # query count fixed regardless of how many subagents exist. Ranking
     # (rather than a plain slice) also keeps one long-lived session's
     # operation history from crowding another session's row out.
-    last_operation_rows = {row["session_id"]: row["payload_json"] for row in
-        PiOperation.objects.filter(session_id__in=[m.id for _, m, _ in members])
+    member_ids = [m.id for _, m, _ in members]
+    last_operation_rows = {row["session_id"]: row for row in
+        PiOperation.objects.filter(session_id__in=member_ids)
             .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("session_id")], order_by=[F("seq").desc()]))
-            .filter(_rank=1).values("session_id", "payload_json")}
+            .filter(_rank=1).values("session_id", "payload_json", "updated_at")}
+    # First operation's created_at per member, for the "elapsed since start"
+    # figure — one grouped aggregate, not a per-agent query.
+    first_created_at = {row["session_id"]: row["created_at"] for row in
+        PiOperation.objects.filter(session_id__in=member_ids).values("session_id").annotate(created_at=Min("created_at"))}
     agents = []
     for agent, member, settings in members:
-        queue_cursor = json.loads(last_operation_rows.get(member.id, "{}")).get("messageCursor", 0)
+        last_op = last_operation_rows.get(member.id)
+        queue_cursor = json.loads(last_op["payload_json"]).get("messageCursor", 0) if last_op else 0
         agents.append({"id": member.id, "sessionId": member.id, "parentSessionId": agent.parent_session_id,
             "title": member.title, "status": agent.lifecycle if agent.lifecycle != "open" else member.status,
             "activeOperationId": member.active_operation_id, "modelId": settings.get("modelId", ""),
             "thinkingLevel": settings.get("thinkingLevel", ""), "dependencies": json.loads(agent.dependencies_json), "queueCursor": queue_cursor})
-    usage_by_member = _agents_usage([a["id"] for a in agents])
+    # (start, settled_end): settled_end is None while the subagent still has
+    # an active operation (running/queued), meaning "elapsed since start"
+    # should be measured against now() rather than a last-completed time.
+    active_since = {}
+    for agent in agents:
+        start = first_created_at.get(agent["id"])
+        if start is None:
+            continue
+        last_op = last_operation_rows.get(agent["id"])
+        settled_end = None if agent["activeOperationId"] else (last_op["updated_at"] if last_op else None)
+        active_since[agent["id"]] = (start, settled_end)
+    usage_by_member = _agents_usage(session, state, root, agents, active_since)
     for a in agents:
         a["usage"] = usage_by_member.get(a["id"])
     messages, message_bytes = [], 0

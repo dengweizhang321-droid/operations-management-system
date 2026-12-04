@@ -1,16 +1,19 @@
 """Subagent usage summary (B4): batched per-subagent model/tool/token figures.
 
-Covers: correct aggregation across multiple subagents, a query count that does
-not grow linearly with the subagent count, and null (not fabricated) figures
-when the dispatch ledger has nothing for a subagent yet.
+Covers: cumulative token aggregation across multiple completed dispatches,
+old-generation dispatches excluded, a query count that does not grow
+linearly with the subagent count, null (not fabricated) figures when the
+dispatch ledger has nothing for a subagent yet, and that a subagent viewer
+cannot see a sibling's task text.
 """
-import json
+from unittest.mock import patch
+
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
-from . import pi_native, pi_workspace as workspace, pi_worker as worker
+from . import pi_native, pi_workspace as workspace
 from .pi_models import PiDispatch, PiOperation, PiSession
 from .policy import canonical, digest, mutation, uid
 from . import test_pi_workspace as fixtures
@@ -28,28 +31,33 @@ class PiSubagentUsageTests(TestCase):
     call = fixtures.PiWorkspaceTests.call
 
     def spawn(self, op, task, key):
-        return self.send(op.session_id, "agent_spawn", {"task": task}, key=key)["control"]["result"]["sessionId"]
+        return self.spawn_from(op.session_id, task, key)
 
-    def record_model_dispatch(self, child_id, *, input_tokens, output_tokens, cached=None, tool_calls=0, completed=True):
+    def spawn_from(self, session_id, task, key):
+        with patch.object(workspace.pi_transport, "command", side_effect=self.runner):
+            return self.send(session_id, "agent_spawn", {"task": task}, key=key)["control"]["result"]["sessionId"]
+
+    def record_model_dispatch(self, child_id, *, input_tokens, output_tokens, cached=None, tool_calls=0, completed=True, generation=None):
         child_op = PiOperation.objects.filter(session_id=child_id).order_by("-seq").first()
         usage = {"prompt_tokens": input_tokens, "completion_tokens": output_tokens}
         if cached is not None:
             usage["cache_read_input_tokens"] = cached
         with mutation():
-            PiDispatch.objects.create(id=uid("pi-dispatch"), operation=child_op, kind="model", request_id="usage",
-                request_digest=digest({"r": child_id}), status="completed" if completed else "sent",
-                usage_json=canonical(usage), completed_at=timezone.now() if completed else None)
+            if generation is not None:
+                PiOperation.objects.filter(pk=child_op.pk).update(generation=generation)
+                child_op.refresh_from_db()
+            PiDispatch.objects.create(id=uid("pi-dispatch"), operation=child_op, kind="model", request_id=uid("usage"),
+                request_digest=digest({"r": uid("digest")}), status="completed" if completed else "sent",
+                usage_json=canonical(usage))
             for index in range(tool_calls):
-                PiDispatch.objects.create(id=uid("pi-dispatch"), operation=child_op, kind="tool", request_id=f"tool-{index}",
-                    request_digest=digest({"t": child_id, "i": index}), status="completed")
+                PiDispatch.objects.create(id=uid("pi-dispatch"), operation=child_op, kind="tool", request_id=f"tool-{uid('t')}-{index}",
+                    request_digest=digest({"t": uid("digest")}), status="completed")
         return child_op
 
     def test_multiple_subagents_aggregate_correctly(self):
         op = self.ready()
-        from unittest.mock import patch
-        with patch.object(workspace.pi_transport, "command", side_effect=self.runner):
-            first = self.spawn(op, "第一个子任务：核对库存", "spawn-1")
-            second = self.spawn(op, "第二个子任务：核对销售额" * 200, "spawn-2")
+        first = self.spawn(op, "第一个子任务：核对库存", "spawn-1")
+        second = self.spawn(op, "第二个子任务：核对销售额" * 200, "spawn-2")
         self.record_model_dispatch(first, input_tokens=120, output_tokens=40, cached=30, tool_calls=3)
         self.record_model_dispatch(second, input_tokens=500, output_tokens=200, tool_calls=1)
         snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
@@ -64,11 +72,31 @@ class PiSubagentUsageTests(TestCase):
         self.assertEqual(by_id[second]["usage"]["cachedInputTokens"], None)
         self.assertEqual(len(by_id[second]["usage"]["taskPreview"]), 500)
 
+    def test_multiple_completed_dispatches_accumulate_cumulatively(self):
+        op = self.ready()
+        child = self.spawn(op, "多轮累计子任务", "spawn-cumulative")
+        self.record_model_dispatch(child, input_tokens=100, output_tokens=20, cached=10)
+        self.record_model_dispatch(child, input_tokens=50, output_tokens=5)
+        self.record_model_dispatch(child, input_tokens=30, output_tokens=5, cached=4, completed=False)  # not completed: excluded
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertEqual(usage["inputTokens"], 150)
+        self.assertEqual(usage["outputTokens"], 25)
+        self.assertEqual(usage["cachedInputTokens"], 10)
+
+    def test_old_generation_dispatch_is_excluded_from_totals(self):
+        op = self.ready()
+        child = self.spawn(op, "跨代际子任务", "spawn-old-gen")
+        stale_generation = PiSession.objects.get(pk=child).generation + 1
+        self.record_model_dispatch(child, input_tokens=999, output_tokens=999, generation=stale_generation)
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertIsNone(usage["inputTokens"])
+        self.assertIsNone(usage["outputTokens"])
+
     def test_no_usage_yet_returns_null_not_fabricated(self):
         op = self.ready()
-        from unittest.mock import patch
-        with patch.object(workspace.pi_transport, "command", side_effect=self.runner):
-            child = self.spawn(op, "尚未产生用量", "spawn-empty")
+        child = self.spawn(op, "尚未产生用量", "spawn-empty")
         snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
         usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
         self.assertIsNone(usage["modelName"])
@@ -83,16 +111,13 @@ class PiSubagentUsageTests(TestCase):
 
     def test_query_count_does_not_grow_linearly_with_subagent_count(self):
         op = self.ready()
-        from unittest.mock import patch
-        with patch.object(workspace.pi_transport, "command", side_effect=self.runner):
-            few = [self.spawn(op, f"小批子任务{i}", f"spawn-few-{i}") for i in range(2)]
+        few = [self.spawn(op, f"小批子任务{i}", f"spawn-few-{i}") for i in range(2)]
         for child in few:
             self.record_model_dispatch(child, input_tokens=10, output_tokens=5, tool_calls=1)
         root = PiSession.objects.get(pk=op.session_id)
         with CaptureQueriesContext(connection) as few_queries:
             pi_native.snapshot(root)
-        with patch.object(workspace.pi_transport, "command", side_effect=self.runner):
-            many = [self.spawn(op, f"大批子任务{i}", f"spawn-many-{i}") for i in range(22)]
+        many = [self.spawn(op, f"大批子任务{i}", f"spawn-many-{i}") for i in range(22)]
         for child in many:
             self.record_model_dispatch(child, input_tokens=10, output_tokens=5, tool_calls=1)
         with CaptureQueriesContext(connection) as many_queries:
@@ -108,9 +133,7 @@ class PiSubagentUsageTests(TestCase):
 
     def test_running_subagent_reports_elapsed_since_active_operation_started(self):
         op = self.ready()
-        from unittest.mock import patch
-        with patch.object(workspace.pi_transport, "command", side_effect=self.runner):
-            child = self.spawn(op, "仍在运行的子任务", "spawn-running")
+        child = self.spawn(op, "仍在运行的子任务", "spawn-running")
         # agent_spawn's child run is queued/claimed, not yet completed: the
         # child session's active_operation_id stays set.
         root_session = PiSession.objects.get(pk=op.session_id)
@@ -118,3 +141,40 @@ class PiSubagentUsageTests(TestCase):
         usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
         self.assertTrue(usage["running"])
         self.assertIsNotNone(usage["elapsedSeconds"])
+
+    def test_settled_subagent_reports_elapsed_between_start_and_last_update(self):
+        op = self.ready()
+        child = self.spawn(op, "已结束的子任务", "spawn-settled")
+        child_session = PiSession.objects.get(pk=child)
+        first_op = PiOperation.objects.filter(session_id=child).order_by("seq").first()
+        with mutation():
+            PiOperation.objects.filter(pk=first_op.pk).update(
+                created_at=timezone.now() - timezone.timedelta(seconds=90), status="succeeded")
+            PiSession.objects.filter(pk=child).update(active_operation_id="", status="idle")
+        snap = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        usage = next(a["usage"] for a in snap["agents"] if a["id"] == child)
+        self.assertFalse(usage["running"])
+        self.assertGreaterEqual(usage["elapsedSeconds"], 89)
+
+    def test_sibling_subagent_task_text_is_null_for_non_root_viewer(self):
+        op = self.ready()
+        first = self.spawn(op, "第一个任务原文", "spawn-sibling-1")
+        second = self.spawn(op, "第二个任务原文", "spawn-sibling-2")
+        # Root sees both.
+        root_view = pi_native.snapshot(PiSession.objects.get(pk=op.session_id))
+        by_id = {a["id"]: a for a in root_view["agents"]}
+        self.assertEqual(by_id[first]["usage"]["taskPreview"], "第一个任务原文")
+        self.assertEqual(by_id[second]["usage"]["taskPreview"], "第二个任务原文")
+        # A subagent viewer sees its own task but not its sibling's.
+        first_view = pi_native.snapshot(PiSession.objects.get(pk=first))
+        by_id_from_first = {a["id"]: a for a in first_view["agents"]}
+        self.assertEqual(by_id_from_first[first]["usage"]["taskPreview"], "第一个任务原文")
+        self.assertIsNone(by_id_from_first[second]["usage"]["taskPreview"])
+
+    def test_subagent_viewer_sees_its_own_descendants_task_text(self):
+        op = self.ready()
+        first = self.spawn(op, "父子代理任务", "spawn-parent")
+        grandchild = self.spawn_from(first, "孙子代理任务", "spawn-grandchild")
+        view_from_parent = pi_native.snapshot(PiSession.objects.get(pk=first))
+        by_id = {a["id"]: a for a in view_from_parent["agents"]}
+        self.assertEqual(by_id[grandchild]["usage"]["taskPreview"], "孙子代理任务")

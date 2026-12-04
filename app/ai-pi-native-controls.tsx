@@ -28,7 +28,7 @@ function usageSummaryLine(usage?: PiAgentUsage | null) {
   parts.push(`工具 ${typeof usage.toolCalls === "number" ? usage.toolCalls : "—"} 次`);
   const input = typeof usage.inputTokens === "number" ? usage.inputTokens.toLocaleString() : "—";
   const output = typeof usage.outputTokens === "number" ? usage.outputTokens.toLocaleString() : "—";
-  let tokenPart = `输入 ${input} / 输出 ${output} token`;
+  let tokenPart = `累计 输入 ${input} / 输出 ${output} token`;
   if (typeof usage.cachedInputTokens === "number") tokenPart += ` · 缓存读 ${usage.cachedInputTokens.toLocaleString()}`;
   parts.push(tokenPart);
   parts.push(`用时 ${typeof usage.elapsedSeconds === "number" ? formatElapsed(usage.elapsedSeconds) : "—"}`);

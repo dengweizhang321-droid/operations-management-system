@@ -53,19 +53,22 @@ function extractPiContextPercent(usage: Record<string, unknown>, stats: Record<s
 }
 /** Raw token figures behind the context percentage, for the persistent detail panel (not the composer badge, which stays percent-only). */
 function extractPiContextTokens(usage: Record<string, unknown>, stats: Record<string, unknown>, fallbackWindowTokens?: number): { used: number | null; window: number | null; cached: number | null } {
+  const items = Array.isArray(usage.items) ? usage.items.map(object) : [];
+  const latestItem = items.find(item => item.status === "completed" && typeof item.inputTokens === "number" && item.inputTokens >= 0);
+  // The dispatch ledger is the only source for cached-read tokens: neither
+  // latestContext nor stats/usage carry it, so every branch below falls
+  // back to the latest completed dispatch item for this figure.
+  const cached = typeof latestItem?.cachedInputTokens === "number" ? latestItem.cachedInputTokens : null;
   const latestCtx = object(usage.latestContext);
   if (typeof latestCtx.estimatedInputTokens === "number" && typeof latestCtx.contextWindowTokens === "number") {
-    return { used: latestCtx.estimatedInputTokens, window: latestCtx.contextWindowTokens, cached: null };
+    return { used: latestCtx.estimatedInputTokens, window: latestCtx.contextWindowTokens, cached };
   }
   for (const source of [stats, usage]) {
     const ctx = object(source.context);
     const used = [ctx.estimatedInputTokens, source.estimatedInputTokens, source.contextTokens, source.inputTokens, source.promptTokens].find(v => typeof v === "number" && Number.isFinite(v) && v >= 0) as number | undefined;
     const windowTokens = [ctx.contextWindowTokens, source.contextWindowTokens, source.contextWindow, source.maxContextTokens, fallbackWindowTokens].find(v => typeof v === "number" && Number.isFinite(v) && v > 0) as number | undefined;
-    if (used !== undefined && windowTokens !== undefined) return { used, window: windowTokens, cached: null };
+    if (used !== undefined && windowTokens !== undefined) return { used, window: windowTokens, cached };
   }
-  const items = Array.isArray(usage.items) ? usage.items.map(object) : [];
-  const latestItem = items.find(item => item.status === "completed" && typeof item.inputTokens === "number" && item.inputTokens >= 0);
-  const cached = typeof latestItem?.cachedInputTokens === "number" ? latestItem.cachedInputTokens : null;
   if (latestItem && typeof latestItem.inputTokens === "number") {
     return { used: latestItem.inputTokens, window: typeof fallbackWindowTokens === "number" && fallbackWindowTokens > 0 ? fallbackWindowTokens : null, cached };
   }
