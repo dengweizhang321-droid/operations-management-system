@@ -32,6 +32,42 @@ for scene, name in SCENES.items():
         "description": "核验取数 → 分析报告 → 人工复核 → 下载或确认通知"})
 
 
+SKILL_MENTION = re.compile(r"/skill:(\S+)\s*")
+
+
+def parse_skill_mentions(prompt, library=None):
+    """Strip leading `/skill:<id>` tokens from a Chat message.
+
+    Returns (skill_ids, remaining_prompt). skill_ids is None when the message
+    does not start with a mention (keyword auto-matching keeps its current
+    behavior unchanged). Raises AiError for a malformed id, an id that does
+    not reference an enabled skill, more than 3 mentions, or an empty
+    remaining question -- never silently drops them the way guidance()'s own
+    selected_ids filter does, since that filter is meant for trusted callers
+    (pin/workflows), not free-text user input.
+    """
+    remaining = prompt.strip()
+    match = SKILL_MENTION.match(remaining)
+    if not match:
+        return None, prompt
+    ids = []
+    while match:
+        ids.append(slug(match.group(1)))
+        remaining = remaining[match.end():]
+        match = SKILL_MENTION.match(remaining)
+    if len(ids) > 3:
+        raise AiError("一次最多点名 3 个技能")
+    if len(set(ids)) != len(ids):
+        raise AiError("技能标识不能重复")
+    enabled = {s["id"] for s in (library or snapshot())["config"]["skills"] if s["enabled"]}
+    missing = [value for value in ids if value not in enabled]
+    if missing:
+        raise AiError(f"技能不存在或未启用：{'、'.join(missing)}", "invalid_request", 400)
+    if not remaining:
+        raise AiError("请在技能后输入问题", "invalid_request", 400)
+    return ids, remaining
+
+
 def slug(value):
     if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value) or len(value) > 64:
         raise AiError("标识须为1–64位小写字母、数字及单连字符")

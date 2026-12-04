@@ -27,6 +27,7 @@ import type { AiExecutionInfo, AiToolStepInfo } from "@/lib/ai/model-generation"
 type Message = { execution?: AiExecutionInfo; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: string; createdAt: string; contentTruncated: boolean };
 type Conversation = { id: string; title: string; updatedAt: string };
 type ChatModel = { id: string; name: string; modelType: string; isDefault: boolean; supportedThinkingLevels?: string[] };
+type ChatSkill = { id: string; name: string; description?: string };
 export type LiveAiAnswer = { prompt: string; images?: { name: string; previewUrl: string; sizeBytes: number }[]; content: string; stage: string; thinking?: boolean; tools: string[]; toolSteps?: AiToolStepInfo[]; incomplete?: boolean };
 export type AiWorkbenchProps = {
   composerModeControl?: ReactNode;
@@ -35,7 +36,7 @@ export type AiWorkbenchProps = {
   compact: boolean; currentTitle: string; activeConversationId: string;
   conversations: Conversation[]; conversationTotal: number; hasMoreConversations: boolean; loadingMoreConversations: boolean;
   messages: Message[]; hasOlderMessages: boolean; loadingOlderMessages: boolean;
-  models: ChatModel[]; selectedModelId: string; canChat: boolean; busy: boolean; sending: boolean; loading: boolean; recoveryBlocked: boolean;
+  models: ChatModel[]; skills?: ChatSkill[]; selectedModelId: string; canChat: boolean; busy: boolean; sending: boolean; loading: boolean; recoveryBlocked: boolean;
   draft: string; images?: PendingChatImage[]; error: string; notice: string; context: AiPageContext | null; contextError: string; liveAnswer: LiveAiAnswer | null;
   onDraft: (value: string) => void; onAddImages?: (files: File[]) => void; onRemoveImage?: (id: string) => void;
   onSend: () => void; onStop: () => void; onNew: () => void;
@@ -586,7 +587,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         {shared ? (
           <AiConversationComposer
             dragActive={dragActive}
-            options={activeTrigger ? <ComposerSuggestionMenu draft={props.draft} activeIndex={mentionIndex} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
+            options={activeTrigger ? <ComposerSuggestionMenu draft={props.draft} extraSkills={props.skills} activeIndex={mentionIndex} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
             context={contextStrip}
             input={textareaElement}
             tools={<>

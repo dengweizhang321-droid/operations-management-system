@@ -513,3 +513,88 @@ class ChatToolBudgetTests(TestCase):
                 chat.answer({"clientRequestId": "other-provider", "message": "查询"}, self.owner, "other-provider")
             self.assertEqual(http.call_count, 1)
             self.assertNotIn("thinking", http.call_args.args[1])
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class ChatSkillMentionTests(TestCase):
+    """B5: `/skill:<id>` lets a Chat message name a report-library skill
+    directly instead of relying on keyword auto-matching."""
+
+    user = support.AiDomainTests.user
+    run_chat = ChatToolBudgetTests.run_chat
+
+    def setUp(self):
+        support.AiDomainTests.setUp(self)
+        self.entries = deepcopy(support.CATALOG)
+
+    def test_named_skill_is_applied_and_prefix_stripped_from_history(self):
+        responses = [wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")]
+        patches = self.run_chat(responses)
+        with patches[0], patches[1], patches[2], patches[3] as http:
+            result = chat.answer(
+                {"clientRequestId": "skill-hit", "message": "/skill:shop-diagnosis 请复盘本周店铺表现"},
+                self.owner, "skill-hit",
+            )
+        self.assertEqual(result["outcome"], "answered")
+        self.assertEqual(result["execution"]["skills"]["skills"], [{"id": "shop-diagnosis", "name": "网店经营诊断"}])
+        user_message = m.AiConversationMessages.objects.get(conversation_id=result["conversationId"], role="user")
+        self.assertEqual(user_message.content, "请复盘本周店铺表现")
+        self.assertNotIn("/skill:", canonical(http.call_args_list[0].args[1]["messages"]))
+
+    def test_multiple_named_skills_all_applied(self):
+        responses = [wire("openai_compatible", answer="已综合两项方法完成回答。")]
+        patches = self.run_chat(responses)
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = chat.answer(
+                {"clientRequestId": "skill-multi", "message": "/skill:shop-diagnosis /skill:inventory-diagnosis 综合看看店铺和库存"},
+                self.owner, "skill-multi",
+            )
+        self.assertEqual(result["outcome"], "answered")
+        self.assertEqual(
+            {s["id"] for s in result["execution"]["skills"]["skills"]},
+            {"shop-diagnosis", "inventory-diagnosis"},
+        )
+
+    def test_unknown_skill_mention_errors_without_dispatching(self):
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3] as http:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-unknown", "message": "/skill:not-a-real-skill 问题"},
+                    self.owner, "skill-unknown",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertEqual(http.call_count, 0)
+        self.assertFalse(m.AiConversationMessages.objects.filter(role="user").exists())
+
+    def test_disabled_skill_mention_errors(self):
+        from . import report_library
+        item = deepcopy(report_library.DEFAULTS["skills"][0])
+        item["enabled"] = False
+        report_library.save({"kind": "skills", "item": item, "expectedVersion": 0}, self.user("skill-admin@example.invalid", "admin", None))
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3]:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-disabled", "message": "/skill:shop-diagnosis 问题"},
+                    self.owner, "skill-disabled",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_empty_question_after_skill_mention_errors(self):
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3]:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-empty", "message": "/skill:shop-diagnosis"},
+                    self.owner, "skill-empty",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIn("请在技能后输入问题", str(caught.exception))
+
+    def test_skill_mention_does_not_collide_with_help_or_new_shortcuts(self):
+        with patch.object(chat.transport, "catalog", return_value=self.entries):
+            result = chat.answer({"clientRequestId": "shortcut-help", "message": "/help"}, self.owner, "shortcut-help")
+            self.assertEqual(result["outcome"], "help")
+            result = chat.answer({"clientRequestId": "shortcut-new", "message": "/new"}, self.owner, "shortcut-new")
+            self.assertEqual(result["outcome"], "context_reset")

@@ -580,6 +580,14 @@ def listing(params, principal):
             status="enabled", model_type__in=["text", "vision"]
         ).order_by("-is_default_text_model", "-updated_at")[:100]
     ]
+    # B5: enabled report-library skills, for the composer's /skill: menu. Text
+    # guidance only (report_library.py:1); no admin-only detail (body, keywords,
+    # domains) is exposed to the ordinary non-admin Chat users this list serves.
+    from . import report_library
+    result["skills"] = [
+        {"id": s["id"], "name": s["name"], "description": s["description"]}
+        for s in report_library.snapshot()["config"]["skills"] if s["enabled"]
+    ]
     return result
 
 
@@ -1234,6 +1242,10 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         prompt = "请查看并分析附带的图片"
     else:
         prompt = text(raw_message, "消息", 12000)
+    mentioned_skill_ids = None
+    if scheduled_analysis is None:
+        from . import report_library
+        mentioned_skill_ids, prompt = report_library.parse_skill_mentions(prompt)
     if "title" in body:
         text(body["title"], "标题", 120)
     if "pageContext" in body:
@@ -1520,7 +1532,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     frames[-1]["content"] += "\n<verified_promotion_diagnostic>" + canonical(promotion_data).replace("<", "\\u003c") + "</verified_promotion_diagnostic>"
                     if promotion_data["status"] != "complete":
                         finish_only = True
-            skill_prompt, skill_evidence = ("", {}) if scheduled_analysis is not None else report_library.guidance(prompt, effective_context, eligible_tools, library=library_snapshot)
+            skill_prompt, skill_evidence = ("", {}) if scheduled_analysis is not None else report_library.guidance(prompt, effective_context, eligible_tools, mentioned_skill_ids, library=library_snapshot)
             execution["skills"] = skill_evidence
             if settings_applicable:
                 execution["conversationSettings"] = {

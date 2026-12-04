@@ -119,9 +119,12 @@ type AiChannelDraft = {
   receiverId: string;
 };
 
+type AiChatSkill = { id: string; name: string; description?: string };
+
 type AiConversationPagePayload = {
   items?: AiConversationRecord[];
   models?: AiAvailableChatModel[];
+  skills?: AiChatSkill[];
   pagination?: AiConversationPagination;
   error?: string;
   code?: string;
@@ -520,6 +523,7 @@ function AiAssistantView({
   const canChat = Boolean(currentUser && currentUser.role !== "viewer");
   const [modelItems, setModelItems] = useState<AiModelRecord[]>([]);
   const [availableChatModels, setAvailableChatModels] = useState<AiAvailableChatModel[]>([]);
+  const [availableChatSkills, setAvailableChatSkills] = useState<AiChatSkill[]>([]);
   const [channelItems, setChannelItems] = useState<AiChannelRecord[]>([]);
   const [conversationItems, setConversationItems] = useState<AiConversationRecord[]>([]);
   const [conversationLoaded, setConversationLoaded] = useState(false);
@@ -676,6 +680,7 @@ function AiAssistantView({
       });
       setConversationPagination(payload.pagination ?? { page, pageSize: 30, total: items.length, returned: items.length, truncated: false, hasMore: false });
       setAvailableChatModels(models);
+      setAvailableChatSkills(payload.skills ?? []);
       setSelectedModelId((current) => models.some((model) => model.id === current) ? current : models.find((model) => model.isDefault)?.id || models[0]?.id || "");
       if (!options.append && firstLoad) setActiveConversationId(current => current || items[0]?.id || "");
       const pending = pendingChatRequestRef.current;
@@ -1463,7 +1468,7 @@ function AiAssistantView({
       activeConversationId={activeConversationId} conversations={conversationItems} conversationTotal={conversationPagination.total}
       hasMoreConversations={conversationPagination.hasMore} loadingMoreConversations={loadingMoreConversations}
       messages={messages} hasOlderMessages={messagePagination.hasMore} loadingOlderMessages={loadingOlderMessages}
-      models={availableChatModels} selectedModelId={selectedModelId} canChat={canChat} busy={conversationBusy || preparingImages}
+      models={availableChatModels} skills={availableChatSkills} selectedModelId={selectedModelId} canChat={canChat} busy={conversationBusy || preparingImages}
       sending={sending} loading={chatLoading} recoveryBlocked={recoveryBlocked} draft={messageDraft}
       images={attachedImages} onAddImages={files => void addImages(files)} onRemoveImage={removeImage}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}
