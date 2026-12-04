@@ -123,6 +123,8 @@ import { jdPromotionAutoimportRoute, parseJdPromotionAutoimportTaskHeaders, runJ
   type ReportAbandonEvent as JdPromotionReportAbandonEvent, type ReportFinalEvent as JdPromotionReportFinalEvent, type ReportSourceEvent as JdPromotionReportSourceEvent } from "./autoimport/jd-promotion-runner";
 import { jdMarketAutoimportRoute, parseJdMarketAutoimportTaskHeaders, runJdMarketAutoimportTask, categoryKeyToSource, AttemptNotCurrent as JdMarketAttemptNotCurrent,
   type ReportAbandonEvent as JdMarketReportAbandonEvent, type ReportFinalEvent as JdMarketReportFinalEvent, type ReportSourceEvent as JdMarketReportSourceEvent } from "./autoimport/jd-market-runner";
+import { jdCustomerServiceAutoimportRoute, parseJdCustomerServiceAutoimportTaskHeaders, runJdCustomerServiceAutoimportTask, AttemptNotCurrent as JdCustomerServiceAttemptNotCurrent,
+  type ReportAbandonEvent as JdCustomerServiceReportAbandonEvent, type ReportFinalEvent as JdCustomerServiceReportFinalEvent, type ReportSourceEvent as JdCustomerServiceReportSourceEvent } from "./autoimport/jd-customer-service-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
@@ -1552,7 +1554,7 @@ async function serveCommand(argv: string[]) {
     ];
     const jackyunExportFirstRoutes = jackyunExportFirstActions.map(action => `${jackyunExportFirstPrefix}${action}`);
     const jackyunRoutes = ["/jackyun/plan", "/jackyun/run", "/jackyun/verify", ...jackyunExportFirstRoutes];
-    const jdCustomerServiceRoutes = ["/jd/customer-service/plan", "/jd/customer-service/run", "/jd/customer-service/verify"];
+    const jdCustomerServiceRoutes = ["/jd/customer-service/plan", "/jd/customer-service/run", "/jd/customer-service/verify", jdCustomerServiceAutoimportRoute];
     const jdRoutes = ["/jd/plan", "/jd/run", "/jd/verify", ...jdCustomerServiceRoutes];
     const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify", jdMarketAutoimportRoute];
     const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
@@ -1634,13 +1636,47 @@ async function serveCommand(argv: string[]) {
     let tmallBrowserClosure: Awaited<ReturnType<typeof closeTmallWorkflowBrowser>> | null = null;
     try {
       if ((isJd || isJdCustomerService || isJdMarket || isJdPromotion || isJdLogistics)
-        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute || request.url === jdMarketAutoimportRoute)) {
+        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute || request.url === jdMarketAutoimportRoute || request.url === jdCustomerServiceAutoimportRoute)) {
         // Fail before any plan state exists while a manual verification window
         // still owns the shared Chromium user-data root; the hourly retry can
         // repeat this cleanly once the operator has closed the window.
         await assertNoJdManualVerifyWindowOpen(jdManualVerifyWindowMarkerPath(defaultJdChromiumRunLockDirectory(projectRoot)), undefined, { readOnly: true });
       }
-      if (isJdCustomerService) {
+      if (isJdCustomerService && request.url === jdCustomerServiceAutoimportRoute) {
+        const task = parseJdCustomerServiceAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
+        if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
+        else {
+          stage = "running";
+          const autoimportBaseUrl = process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+          const autoimportApi = async (path: string, body: unknown) => {
+            const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
+              headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
+            if (response.status === 409) {
+              // Mirrors jd-logistics-runner's/jd-promotion-runner's/jd-market-
+              // runner's own handlers above: only the specific
+              // `attempt_not_current` upstream code means this attempt has
+              // been superseded and must stop with no further reports at all.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new JdCustomerServiceAttemptNotCurrent();
+              throw new Error("JD_CUSTOMER_SERVICE_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
+            if (!response.ok) throw new Error("JD_CUSTOMER_SERVICE_AUTOIMPORT_BACKEND_CALL_FAILED");
+          };
+          try {
+            const result = await runJdCustomerServiceAutoimportTask(task, {
+              root: projectRoot,
+              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdCustomerServiceReportSourceEvent | JdCustomerServiceReportFinalEvent | JdCustomerServiceReportAbandonEvent),
+              heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
+            });
+            stage = "completed";
+            reply(200, { ok: true, workflow: "jd-customer-service", ...result });
+          } catch (error) {
+            if (error instanceof JdCustomerServiceAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jd-customer-service", outcome: "abandoned_attempt_not_current" }); }
+            else throw error;
+          }
+        }
+        inactivityReaper?.arm();
+      } else if (isJdCustomerService) {
         if (restoreCustomerServiceVerify) {
           const result = await restoreAndVerifyCustomerServicePlan(projectRoot, requestExecutionId!, claimedJdCustomerServiceStoreKey!);
           stage = "completed";
