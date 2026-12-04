@@ -74,17 +74,33 @@ def workspace_record(session, workspace):
 def usage_record(session):
     from .pi_models import PiDispatch
     from .models import AiModels
-    from .model_capabilities import usage_numbers
+    from .model_capabilities import options, usage_numbers
     rows = list(PiDispatch.objects.filter(operation__session=session, operation__generation=session.generation, kind="model")
         .order_by("-created_at", "id").values("id", "operation_id", "status", "usage_json", "operation__model_id", "operation__model_version")[:101])
     model_ids = {row["operation__model_id"] for row in rows[:100]}
-    models = {row.id: row for row in AiModels.objects.filter(id__in=model_ids).only("id", "name", "model_name", "version")}
+    models = {row.id: row for row in AiModels.objects.filter(id__in=model_ids).only("id", "name", "model_name", "version", "generation_options_json")}
     items = []
+    latest_context = None
     for row in rows[:100]:
-        try: measured = usage_numbers(json.loads(row["usage_json"]))
-        except (ValueError, TypeError): measured = usage_numbers({})
+        try: raw_usage = json.loads(row["usage_json"])
+        except (ValueError, TypeError): raw_usage = {}
+        raw_usage = raw_usage if isinstance(raw_usage, dict) else {}
+        measured = usage_numbers(raw_usage)
         model_id = row["operation__model_id"]; model = models.get(model_id)
         if model and model.version != row["operation__model_version"]: model = None
+        if latest_context is None and row["status"] == "completed":
+            ctx = raw_usage.get("context") if isinstance(raw_usage.get("context"), dict) else {}
+            est = ctx.get("estimatedInputTokens") if type(ctx.get("estimatedInputTokens")) is int and ctx.get("estimatedInputTokens") >= 0 else measured.get("inputTokens")
+            win = ctx.get("contextWindowTokens") if type(ctx.get("contextWindowTokens")) is int and ctx.get("contextWindowTokens") > 0 else None
+            if win is None and model is not None:
+                try: win = options(model)["contextWindowTokens"]
+                except Exception: win = None
+            if type(est) is int and type(win) is int and win > 0:
+                latest_context = {
+                    "estimatedInputTokens": est,
+                    "contextWindowTokens": win,
+                    "contextPercent": min(100, round((est / win) * 100)),
+                }
         items.append({"dispatchId": row["id"], "operationId": row["operation_id"], "modelId": model_id,
             "modelVersion": row["operation__model_version"], "modelConfigName": model.name if model else None,
             "modelName": model.model_name if model else None, "modelMetadataStatus": "matched_version" if model else "historical_version_unavailable", "status": row["status"], **measured, "cost": None,
@@ -92,6 +108,7 @@ def usage_record(session):
     totals = {key: sum(item[key] for item in items if item[key] is not None) for key in ("inputTokens", "outputTokens", "reasoningTokens")}
     return {"source": "django_model_dispatch_ledger", "window": "latest_100_dispatches", "hasMore": len(rows)>100, "items": items,
         "knownTokenTotals": totals, "missingUsageDispatches": sum(item["inputTokens"] is None or item["outputTokens"] is None for item in items),
+        **({"latestContext": latest_context} if latest_context else {}),
         "cost": None, "costStatus": "unknown" if any(item["status"] in {"sent", "unknown"} for item in items) else "not_configured"}
 
 

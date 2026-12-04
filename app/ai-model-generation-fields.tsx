@@ -1,19 +1,39 @@
 "use client";
 import type { AiGenerationOptions } from "@/lib/ai/model-generation";
 
-export default function AiModelGenerationFields({ value, protocol, onChange, temperatureMilli, onTemperatureChange }: { value: AiGenerationOptions; protocol: string; temperatureMilli: number; onTemperatureChange: (value: number) => void; onChange: (value: AiGenerationOptions) => void }) {
+export default function AiModelGenerationFields({ value, protocol, maxTokens, onMaxTokensChange, onChange, temperatureMilli, onTemperatureChange }: { value: AiGenerationOptions; protocol: string; maxTokens?: number; onMaxTokensChange?: (value: number) => void; temperatureMilli: number; onTemperatureChange: (value: number) => void; onChange: (value: AiGenerationOptions) => void }) {
   function set<K extends keyof AiGenerationOptions>(key: K, next: AiGenerationOptions[K]) { onChange({ ...value, [key]: next }); }
   const anthropic = protocol === "anthropic";
   const responses = !anthropic && value.openaiApiMode === "responses";
+  const windowTokens = Number.isFinite(value.contextWindowTokens) && value.contextWindowTokens > 0 ? value.contextWindowTokens : 0;
+  const outputTokens = typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 0;
+  const safetyReserve = windowTokens > 0 ? Math.max(2048, Math.ceil(windowTokens * 0.05)) : 0;
+  const inputBudget = windowTokens > 0 ? windowTokens - outputTokens - safetyReserve : null;
+  const tightInputBudget = inputBudget !== null && (inputBudget < 80000 || (windowTokens > 0 && inputBudget / windowTokens < 0.55));
   return <>
     <div className="ai-model-section-title"><strong>生成能力与执行预算</strong><small>按实际供应商端点支持范围填写。更大的额度不会自动提升模型等级。</small></div>
     {!anthropic && <label><span>OpenAI 请求协议</span><select value={value.openaiApiMode ?? "chat_completions"} onChange={e => onChange({ ...value, openaiApiMode: e.target.value as AiGenerationOptions["openaiApiMode"], ...(e.target.value === "responses" && value.reasoningFormat === "thinking" ? { reasoningFormat: "default" as const, reasoningEffort: "default" as const } : {}) })}><option value="chat_completions">Chat Completions</option><option value="responses">Responses（历史保存在本地）</option></select></label>}
     <label><span>正文结构化输出</span><select value={value.structuredOutputSupport ?? "none"} onChange={e => set("structuredOutputSupport", e.target.value as AiGenerationOptions["structuredOutputSupport"])}><option value="none">未声明支持</option><option value="json_schema">原生 JSON Schema（保存后测试）</option></select></label>
-    <label><span>上下文窗口 Token（输入 + 输出）</span><input type="number" min={1} step={1} value={value.contextWindowTokens} onChange={e => set("contextWindowTokens", Number(e.target.value))} /><small>可自由填写，按供应商能力配置；须容纳输出与输入空间，系统保守估算历史用量。</small></label>
+    <label>
+      <span>上下文窗口 Token（输入 + 输出）</span>
+      <input type="number" min={1} step={1} value={value.contextWindowTokens} onChange={e => set("contextWindowTokens", Number(e.target.value))} />
+      <small>
+        {inputBudget !== null
+          ? `估算可用输入预算：${Math.max(0, inputBudget).toLocaleString()} Token（已扣除最大输出 ${outputTokens.toLocaleString()} 与安全余量 ${safetyReserve.toLocaleString()}）。`
+          : "可自由填写，按供应商能力配置；须容纳输出与输入空间，系统保守估算历史用量。"}
+        {tightInputBudget && " 当前输入预算较紧，多步智能体分析易触发上下文预算暂停；建议按端点能力调大上下文窗口（如 256,000）或调小最大输出（如 16,384）。"}
+      </small>
+      {tightInputBudget && (
+        <span className="ai-model-budget-quick-actions">
+          {windowTokens < 256000 && <button type="button" className="text-button" onClick={() => set("contextWindowTokens", 256000)}>窗口设为 256,000</button>}
+          {onMaxTokensChange && outputTokens > 16384 && <button type="button" className="text-button" onClick={() => onMaxTokensChange(16384)}>最大输出设为 16,384</button>}
+        </span>
+      )}
+    </label>
     <label><span>对话任务总时限（秒）</span><input type="number" min={0.001} step={0.001} value={value.taskTimeoutMs / 1000} onChange={e => set("taskTimeoutMs", Math.round(Number(e.target.value) * 1000))} /><small>按填写值覆盖模型生成与工具查询，不设产品上限；连接中断或取消会停止生成，其他渠道保留自身预算。</small></label>
     <label><span>温度设置</span><select value={value.temperatureMode} onChange={e => set("temperatureMode", e.target.value as AiGenerationOptions["temperatureMode"])}><option value="default">跟随供应商默认（不发送温度参数）</option><option value="custom">使用自定义温度</option></select>{value.temperatureMode === "custom" && <input aria-label="自定义温度（千分数）" type="number" min={0} step={1} value={temperatureMilli} onChange={e => onTemperatureChange(Number(e.target.value))} />}<small>{value.temperatureMode === "custom" ? "自定义温度按千分数填写：200 = 0.2；可自由调整，以实际端点支持范围为准。" : "不发送温度参数；推理模型不支持温度时使用默认。"}</small></label>
     {!anthropic && !responses && <label><span>输出额度参数格式</span><select value={value.outputTokenParameter} onChange={e => set("outputTokenParameter", e.target.value as AiGenerationOptions["outputTokenParameter"])}><option value="max_tokens">兼容格式 · max_tokens</option><option value="max_completion_tokens">推理模型格式 · max_completion_tokens</option></select><small>以端点文档为准，不根据模型名称猜测。</small></label>}
-    <label><span>推理参数格式</span><select value={value.reasoningFormat} onChange={e => onChange({ ...value, reasoningFormat: e.target.value as AiGenerationOptions["reasoningFormat"], reasoningEffort: "default", ...(e.target.value.startsWith("anthropic_") ? { temperatureMode: "default" as const } : {}) })}><option value="default">保持原有方式 / 供应商默认</option>{anthropic ? <><option value="anthropic_budget">Anthropic · 固定思考预算</option><option value="anthropic_adaptive">Anthropic · 自适应思考</option></> : <>{!responses && <option value="thinking">Thinking 开关（端点须支持）</option>}<option value="reasoning_effort">Reasoning effort（端点须支持）</option></>}</select><small>只发送所选格式，不会在失败后自动换参数再次请求。</small></label>
+    <label><span>推理参数格式</span><select value={value.reasoningFormat} onChange={e => onChange({ ...value, reasoningFormat: e.target.value as AiGenerationOptions["reasoningFormat"], reasoningEffort: "default", ...(e.target.value.startsWith("anthropic_") ? { temperatureMode: "default" as const } : {}) })}><option value="default">保持原有方式 / 供应商默认</option>{anthropic ? <><option value="anthropic_budget">Anthropic · 固定思考预算</option><option value="anthropic_adaptive">Anthropic · 自适应思考</option></> : <>{!responses && <option value="thinking">Thinking 开关（端点须支持）</option>}<option value="reasoning_effort">Reasoning effort（端点须支持）</option></>}</select><small>选择 Reasoning effort / Thinking / Anthropic 思考后，对话与智能体界面即可切换 Low / Medium / High / Extra High 档位。</small></label>
     {["thinking", "reasoning_effort", "anthropic_adaptive"].includes(value.reasoningFormat) && <label><span>推理强度</span><select value={value.reasoningEffort} onChange={e => set("reasoningEffort", e.target.value as AiGenerationOptions["reasoningEffort"])}>{(["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] as const).filter(v => value.reasoningFormat !== "anthropic_adaptive" || ["default", "low", "medium", "high", "max"].includes(v)).map(v => <option value={v} key={v}>{({ default:"跟随供应商默认", none:"无", minimal:"最少", low:"低", medium:"中", high:"高", xhigh:"极高", max:"最大" })[v]}</option>)}</select><small>支持的档位因端点和模型而异。</small></label>}
     {value.reasoningFormat === "anthropic_budget" && <label><span>思考预算 Token</span><input type="number" min={1} step={1} value={value.thinkingBudgetTokens} onChange={e => set("thinkingBudgetTokens", Number(e.target.value))} /><small>可自由填写；必须小于最大输出，给最终正文留出空间。</small></label>}
     {!anthropic && !responses && <label className="checkbox-field"><input type="checkbox" checked={value.includeStreamUsage} onChange={e => set("includeStreamUsage", e.target.checked)} /><span>请求流式 Token 用量</span><small>端点须支持 stream_options.include_usage；未返回用量时显示“未报告”。</small></label>}

@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type ClipboardEvent, type 
 import type { AiPageContext } from "@/lib/ai/page-context";
 import { aiPageFilterSummary } from "@/lib/ai/page-context";
 import { SearchableSelect } from "./ui/searchable-select";
-import { AiConversationComposer, useConversationSurface } from "./ai-conversation-shell";
+import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
 import {
   DEFAULT_CHAT_SETTINGS,
   ChatPermissionControl,
@@ -187,7 +187,22 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-  useEffect(() => { pinned.current = true; setOpenExecId(""); }, [props.activeConversationId]);
+  useEffect(() => {
+    pinned.current = true;
+    setOpenExecId("");
+    setMentionDismissed(true);
+    setMentionIndex(0);
+    if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.activeConversationId]);
+  useEffect(() => {
+    if (!detailsOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setDetailsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detailsOpen]);
   useEffect(() => {
     if (pinned.current && scroll.current && !props.loadingOlderMessages) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [props.messages, props.liveAnswer, props.activeConversationId, props.loadingOlderMessages]);
@@ -270,6 +285,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     onMore: props.onMore, onRefresh: props.onRefresh,
     onDetails: () => setDetailsOpen(value => !value) });
 
+  const nav = useConversationNav();
   const selectedModel = props.models.find(model => model.id === props.selectedModelId);
   const fallbackVisionModel = props.models.find(model => model.modelType === "vision");
   const showVisionGuard = images.length > 0 && selectedModel && selectedModel.modelType !== "vision";
@@ -278,7 +294,13 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     ? Math.min(100, Math.round((latestCtx.estimatedInputTokens / latestCtx.contextWindowTokens) * 100))
     : null;
   const shownCtxPercent = isBlank ? 0 : (ctxPercent ?? 0);
-  const activeTrigger = !mentionDismissed ? detectComposerTrigger(props.draft) : null;
+  const composerEditable = props.canChat && !props.sending && !props.busy && !props.recoveryBlocked;
+  const activeTrigger = !mentionDismissed && composerEditable ? detectComposerTrigger(props.draft) : null;
+  const dismissMention = () => {
+    setMentionDismissed(true);
+    setMentionIndex(0);
+    if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
+  };
   const openCanvas = (payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); };
   const applySuggestion = (item: ComposerSuggestion, startIndex: number) => {
     setMentionIndex(0);
@@ -295,6 +317,10 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     input.current?.focus();
   };
   const triggerSlashSkill = () => {
+    if (activeTrigger?.trigger === "/") {
+      dismissMention();
+      return;
+    }
     props.onDraft("/技能");
     setMentionDismissed(false);
     setMentionIndex(0);
@@ -371,7 +397,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       onPaste={handlePaste}
       onKeyDown={e => {
         if (activeTrigger) {
-          if (e.key === "Escape") { e.preventDefault(); setMentionDismissed(true); return; }
+          if (e.key === "Escape") { e.preventDefault(); dismissMention(); return; }
           if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex(i => i + 1); return; }
           if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex(i => i - 1); return; }
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -560,7 +586,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         {shared ? (
           <AiConversationComposer
             dragActive={dragActive}
-            options={activeTrigger ? <ComposerSuggestionMenu draft={props.draft} activeIndex={mentionIndex} onSelect={applySuggestion} /> : undefined}
+            options={activeTrigger ? <ComposerSuggestionMenu draft={props.draft} activeIndex={mentionIndex} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
             context={contextStrip}
             input={textareaElement}
             tools={<>
@@ -575,7 +601,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                 />
               )}
               {props.composerModeControl}
-              <button type="button" className="ai-composer-trigger" title="输入 /技能 调用受管技能" disabled={!props.canChat || props.sending} onClick={triggerSlashSkill}>
+              <button type="button" className={`ai-composer-trigger${activeTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activeTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!props.canChat || props.sending || props.busy || props.recoveryBlocked} onClick={triggerSlashSkill}>
                 <span>/技能</span>
               </button>
               <ChatPermissionControl />
@@ -599,6 +625,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                 supported={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []}
                 disabled={props.busy || props.recoveryBlocked}
                 onSelect={level => onSettings({ thinkingLevel: level })}
+                onConfigureModel={nav.canManage && nav.openView ? () => nav.openView?.("management") : undefined}
               />
               {sendButton}
             </>}
