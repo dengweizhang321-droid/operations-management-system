@@ -1,10 +1,10 @@
 """Chat must finish from available evidence without bypassing tool admission."""
 from copy import deepcopy
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.test import TestCase, override_settings
 
-from . import chat, models as m, provider
+from . import chat, models as m, provider, transport
 from .policy import AiError, canonical, digest
 from .test_dataset_chat import wire
 from . import tests as support
@@ -286,6 +286,109 @@ class ChatToolBudgetTests(TestCase):
                     m.AiToolAuditLogs.objects.get(request_id=f"stubborn-{protocol}", status="denied",
                                                    error_code="tool_limit_exceeded").provider_call_id,
                     "fixture-call")
+
+    def _lead_in_tool_call(self, lead_text, name="get_data_freshness"):
+        """A single assistant turn that both comments and calls a tool --
+        provider.turn()'s own response shape, bypassing wire-format fixtures
+        so the lead-in text and the tool call can be set independently."""
+        return {"text": lead_text, "calls": [{"id": "fixture-call", "name": name, "arguments": {}}],
+                "frame": {"role": "assistant", "content": lead_text}, "usage": {}, "truncated": False}
+
+    def test_web_session_final_round_lead_in_text_appears_once(self):
+        # The regression: lead_segments already captures this round's text
+        # (chat.py's append before the tool loop); the final_turn salvage
+        # branch must not pass response["text"] to _finalize_from_text again,
+        # or the text is duplicated in the reply.
+        self.model.max_tool_rounds = 1
+        self.model.save()
+        with patch.object(transport, "catalog", return_value=self.entries), \
+             patch.object(provider, "turn", side_effect=[self._lead_in_tool_call("我先查一下水位。")]) as turn:
+            answer = chat.answer({"clientRequestId": "web-dup", "message": "查询"}, self.owner, "web-dup")
+        self.assertEqual(turn.call_count, 1)
+        self.assertEqual(answer["outcome"], "answered")
+        self.assertTrue(answer["execution"]["finalTurnCallsIgnored"])
+        self.assertEqual(answer["reply"].count("我先查一下水位。"), 1)
+
+    def test_web_session_final_round_text_salvaged_when_lead_segments_cap_full(self):
+        # lead_segments caps at 4 entries (chat.py's `len(lead_segments) < 4`
+        # guard); once full, a later round's text is never appended there, so
+        # the final_turn salvage must use response["text"] directly instead
+        # of silently dropping it.
+        self.model.max_tool_rounds = 5
+        self.model.save()
+        self.entries[0]["execution"]["maxCallsPerRequest"] = 10
+        responses = [self._lead_in_tool_call(f"第{i}轮说明。") for i in range(1, 6)]
+        with patch.object(transport, "catalog", return_value=self.entries), \
+             patch.object(transport, "execute_tool", return_value={"ok": True, "data": {"through": "2026-09-09"}}), \
+             patch.object(provider, "turn", side_effect=responses) as turn:
+            answer = chat.answer({"clientRequestId": "web-cap", "message": "查询"}, self.owner, "web-cap")
+        self.assertEqual(turn.call_count, 5)
+        self.assertTrue(answer["execution"]["finalTurnCallsIgnored"])
+        # The first 4 rounds' text landed in lead_segments; the 5th (final)
+        # round's text was never appended there (cap already full) and must
+        # still show up, exactly once, salvaged directly.
+        for i in range(1, 5):
+            self.assertEqual(answer["reply"].count(f"第{i}轮说明。"), 1)
+        self.assertEqual(answer["reply"].count("第5轮说明。"), 1)
+
+    def test_web_session_final_round_no_text_anywhere_uses_fallback(self):
+        # No lead-in text this round and lead_segments is empty: nothing to
+        # salvage, so the generic fallback message is used instead of an
+        # empty reply (which the text() validator would reject).
+        self.model.max_tool_rounds = 1
+        self.model.save()
+        with patch.object(transport, "catalog", return_value=self.entries), \
+             patch.object(provider, "turn", side_effect=[self._lead_in_tool_call("")]) as turn:
+            answer = chat.answer({"clientRequestId": "web-empty", "message": "查询"}, self.owner, "web-empty")
+        self.assertEqual(turn.call_count, 1)
+        self.assertTrue(answer["execution"]["finalTurnCallsIgnored"])
+        self.assertEqual(answer["reply"], "查询已达上限，模型未生成可用的文字回答，请缩小问题范围后重试。")
+
+    def _dingtalk_session(self, client_id):
+        session = m.AiDingTalkSession.objects.create(
+            id="session-" + client_id, config_digest="a" * 64, corp_id="fixture", robot_code="fixture",
+            sender_id="fixture", conversation_type="1", external_conversation_id="fixture",
+            owner_email=self.owner.email)
+        guard = MagicMock()
+        body = {"clientRequestId": client_id, "modelId": self.model.id, "conversationId": None,
+                "workspaceModule": "ai", "message": "查询"}
+        return session, guard, body
+
+    def test_dingtalk_session_final_round_lead_in_text_appears_once(self):
+        # DingTalk never appends to lead_segments (chat.py's append is gated
+        # on dingtalk_session is None), so the final_turn salvage must use
+        # response["text"] directly -- and only once, not duplicated with
+        # anything else.
+        self.model.max_tool_rounds = 1
+        self.model.save()
+        session, guard, body = self._dingtalk_session("dingtalk-dup")
+
+        def execute(name, *args, **kwargs):
+            return {"ok": True, "data": {"through": "2026-09-09"}}
+
+        with patch.object(transport, "catalog", return_value=self.entries), \
+             patch.object(transport, "execute_tool", side_effect=execute), \
+             patch.object(provider, "turn", side_effect=[self._lead_in_tool_call("钉钉也先查一下。")]) as turn:
+            answer = chat.answer(body, self.owner, "dingtalk-dup", dingtalk_session=session, channel_guard=guard)
+        self.assertEqual(turn.call_count, 1)
+        self.assertTrue(answer["execution"]["finalTurnCallsIgnored"])
+        self.assertEqual(answer["reply"].count("钉钉也先查一下。"), 1)
+
+    def test_dingtalk_session_final_round_no_text_uses_fallback(self):
+        self.model.max_tool_rounds = 1
+        self.model.save()
+        session, guard, body = self._dingtalk_session("dingtalk-empty")
+
+        def execute(name, *args, **kwargs):
+            return {"ok": True, "data": {"through": "2026-09-09"}}
+
+        with patch.object(transport, "catalog", return_value=self.entries), \
+             patch.object(transport, "execute_tool", side_effect=execute), \
+             patch.object(provider, "turn", side_effect=[self._lead_in_tool_call("")]) as turn:
+            answer = chat.answer(body, self.owner, "dingtalk-empty", dingtalk_session=session, channel_guard=guard)
+        self.assertEqual(turn.call_count, 1)
+        self.assertTrue(answer["execution"]["finalTurnCallsIgnored"])
+        self.assertEqual(answer["reply"], "查询已达上限，模型未生成可用的文字回答，请缩小问题范围后重试。")
 
     def test_glm_tool_turn_preserves_reasoning_only_in_live_transcript(self):
         self.model.model_name = "glm-5.2"

@@ -1785,8 +1785,15 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 if not response["calls"]:
                     _finalize_from_text(response["text"])
                     break
+                # Tracks whether this round's text ends up captured somewhere
+                # the final_turn salvage below can read back without
+                # duplicating it: appended to lead_segments (web session,
+                # room left), or never captured at all (dingtalk, which never
+                # appends; or the cap below was already full this round).
+                text_captured_in_lead_segments = False
                 if response["text"].strip() and dingtalk_session is None and len(lead_segments) < 4:
                     lead_segments.append(response["text"].strip()[:2000])
+                    text_captured_in_lead_segments = True
                 emit("status", {"stage": f"正在查询系统数据（{len(response['calls'])} 项）", "ordinal": ordinal, "phase": "tool"})
                 outputs = [None] * len(response["calls"])
                 runnable_calls = []
@@ -1937,7 +1944,24 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     # for a round that could never have produced a different
                     # outcome.
                     execution["finalTurnCallsIgnored"] = True
-                    salvage_text = response["text"]
+                    if text_captured_in_lead_segments:
+                        # Web session, room was left in lead_segments: this
+                        # round's text is already sitting there. Pass "" so
+                        # _finalize_from_text's own "\n\n".join(lead_segments)
+                        # branch is what surfaces it -- passing
+                        # response["text"] again here would duplicate it
+                        # alongside the copy already captured above.
+                        salvage_text = ""
+                    else:
+                        # Either dingtalk (never appends to lead_segments --
+                        # the append above is gated on dingtalk_session is
+                        # None) or a web session where lead_segments was
+                        # already at its 4-item cap, so this round's text was
+                        # never captured anywhere else and would otherwise be
+                        # lost outright. Salvage it directly;
+                        # _finalize_from_text falls back to "" (then the
+                        # generic message below) when it is empty.
+                        salvage_text = response["text"]
                     if not salvage_text.strip() and not (lead_segments and dingtalk_session is None):
                         # Nothing usable to show (no lead-in commentary, no
                         # final text): say so plainly rather than letting the
