@@ -19,6 +19,10 @@ class ModeBoundary extends Component<{ children: ReactNode; control: ReactNode }
 export default function AiConversationWorkspace({ onModuleViewChange, ...props }: ComponentProps<typeof Chat> & { onModuleViewChange?: (view: ModuleViewKey<"ai">) => void }) {
   const [mode, setMode] = useState<Mode>("chat");
   const [agentVisited, setAgentVisited] = useState(false);
+  // B3: set only by a Chat "交给 Agent" card; Agent applies it once (via its
+  // own effect keyed on this value) and never again overwrites a draft the
+  // user is editing. Not sent automatically.
+  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number } | null>(null);
   const storageKey = `ai-conversation-mode:${props.currentUser?.email ?? "anonymous"}`;
   useEffect(() => {
     try {
@@ -30,16 +34,20 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
     if (next === "agent") setAgentVisited(true);
     try { localStorage.setItem(storageKey, next); } catch { /* No request state is stored here. */ }
   };
+  const handoffToAgent = (payload: { task: string; reason: string }) => {
+    setHandoffTask({ text: payload.task, nonce: Date.now() });
+    changeMode("agent");
+  };
   const control = <div className="ai-conversation-mode" role="group" aria-label="对话模式">
     <button type="button" aria-pressed={mode === "chat"} onClick={() => changeMode("chat")}>对话</button>
     <button type="button" aria-pressed={mode === "agent"} onClick={() => changeMode("agent")}>智能体</button>
   </div>;
   return <div className="ai-conversation-workspace"><AiConversationShell key={storageKey} mode={mode} onMode={changeMode} currentUser={props.currentUser} onModuleViewChange={onModuleViewChange}>
     <div className="ai-conversation-surface" hidden={mode !== "chat"}>
-      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} /></Suspense></ModeBoundary>
+      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} onHandoffToAgent={handoffToAgent} /></Suspense></ModeBoundary>
     </div>
     {agentVisited && <div className="ai-conversation-surface" hidden={mode !== "agent"}>
-      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} embedded composerModeControl={control} /></Suspense></ModeBoundary>
+      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask} embedded composerModeControl={control} /></Suspense></ModeBoundary>
     </div>}
   </AiConversationShell></div>;
 }

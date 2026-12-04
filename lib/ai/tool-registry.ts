@@ -1611,6 +1611,31 @@ export const aiToolRegistry = [
     execution: { ...analysisSandboxExecution, timeoutMs: 20_000, maxResultCharacters: 36_000 },
     handler: (args, context) => runAndRecordAiAnalysisPlan(args, context.principal, context.requestId),
   },
+  {
+    // B3: Chat-only handoff suggestion. The handler performs no action, no
+    // database write and has no write permission of its own -- it only
+    // echoes task/reason back as data for the Chat UI to render a "hand off
+    // to Agent" card. The user must still press the button; nothing here
+    // switches mode or sends anything automatically.
+    name: "propose_agent_handoff",
+    title: "建议交给智能体 Agent",
+    description: "仅在用户的问题需要 Chat 无法完成的能力时使用：写代码或脚本、生成文件或正式报表、多步骤长任务、或处理大批量数据。普通查数、简单问答、数据解读不要使用。调用后只会在本轮回答下方生成一张“交给 Agent”建议卡片，附带任务说明和理由；是否切换到 Agent 及是否发送由用户自行点击决定，本工具不执行任何操作、不访问或修改任何数据、不具备写权限。task 必须是可以直接交给 Agent 执行的完整任务说明（独立于本对话，Agent 不会自动读取 Chat 历史）；reason 简短说明为什么 Chat 自己做不到。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: { type: "string", minLength: 1, maxLength: 4000, description: "交给 Agent 的完整任务说明，须自洽、可独立执行。" },
+        reason: { type: "string", minLength: 1, maxLength: 300, description: "为什么这项任务需要 Agent（Chat 自身做不到的具体原因）。" },
+      },
+      required: ["task", "reason"],
+      additionalProperties: false,
+    } satisfies JsonSchema,
+    annotations: { ...readOnlyAnnotations, openWorldHint: false },
+    risk: "read_only",
+    allowedRoles: chatDataRoles,
+    scopePolicy: "unscoped_only",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["ai_chat", "test"], timeoutMs: 1_000, maxResultCharacters: 5_000, maxCallsPerRequest: 1 },
+    handler: async (args) => ({ task: args.task, reason: args.reason }),
+  },
 ] satisfies readonly AiToolEntry[];
 
 validateToolRegistry(aiToolRegistry);

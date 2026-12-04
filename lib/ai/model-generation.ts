@@ -57,4 +57,9 @@ export type AiExecutionInfo = {
     targetEvidence?: Record<string, string | number | null>;
     relations?: Array<{ label: string; tableKey: string; totalRows: number; rows: Array<Record<string, string | number | null>> }>;
   };
+  // B3: present only when the model called propose_agent_handoff this turn.
+  // The tool itself performs no action; this is only data for the frontend's
+  // "hand off to Agent" card. Dropped whole (not truncated) by chat.py's
+  // _agent_handoff/_fit_execution when it would not fit in execution_json.
+  agentHandoff?: { task: string; reason: string };
 };

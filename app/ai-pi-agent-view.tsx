@@ -92,7 +92,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   full_access: "完全访问权限",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", embedded = false, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; embedded?: boolean; composerModeControl?: ReactNode }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, embedded = false, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Applied once per nonce via the effect below; never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; embedded?: boolean; composerModeControl?: ReactNode }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -110,6 +110,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [businessActions, setBusinessActions] = useState<string[]>([]);
   const [draft, setDraft] = useState(initialContextPrompt);
+  const appliedHandoffNonce = useRef<number | null>(null);
   const [scope, setScope] = useState({ warehouses: "", channels: "", platforms: "" });
   const [allowedScope, setAllowedScope] = useState<PiScope>(null);
   const [shopPlatform] = useState<"京东" | "天猫">("京东");
@@ -159,6 +160,15 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => { pinned.current = true; }, [sessionId]);
+  // B3: apply a Chat handoff once per nonce; never overwrites a draft the
+  // user is already editing except on the handoff itself, and never sends.
+  useEffect(() => {
+    if (!handoffTask || handoffTask.nonce === appliedHandoffNonce.current) return;
+    appliedHandoffNonce.current = handoffTask.nonce;
+    setDraft(handoffTask.text);
+    setPanel("chat");
+    draftInputRef.current?.focus();
+  }, [handoffTask]);
   useEffect(() => {
     const body = messageBody.current;
     if (!body) return;

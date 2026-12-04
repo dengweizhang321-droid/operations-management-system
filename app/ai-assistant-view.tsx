@@ -469,6 +469,16 @@ function PromotionEvidenceRows({ rows }: { rows: Array<Record<string, string | n
     <tbody>{rows.map((row, index) => <tr key={index}>{columns.map(([key]) => <td key={key}>{formatAiArtifactCell(row[key])}</td>)}</tr>)}</tbody></table></div>;
 }
 
+function AiAgentHandoffCard({ message, onHandoff }: { message: AiConversationMessage; onHandoff?: (card: { task: string; reason: string }) => void }) {
+  const card = message.execution?.agentHandoff;
+  if (message.role !== "assistant" || !card || !card.task.trim() || !card.reason.trim() || !onHandoff) return null;
+  return <section className="ai-artifact-card" aria-label="交给 Agent 的建议">
+    <header><div><strong>建议交给智能体 Agent</strong><small>{card.reason}</small></div></header>
+    <p className="muted">{card.task}</p>
+    <button type="button" className="secondary-button" onClick={() => onHandoff(card)}>交给 Agent</button>
+  </section>;
+}
+
 function AiPromotionEvidenceCard({ message }: { message: AiConversationMessage }) {
   const evidence = message.execution?.promotionEvidence;
   if (message.role !== "assistant" || !evidence || evidence.shopName !== "志高商用设备旗舰店"
@@ -506,6 +516,7 @@ function AiAssistantView({
   contextRequestId = 0,
   contextError = "",
   composerModeControl,
+  onHandoffToAgent,
 }: {
   currentUser: CurrentUser | null;
   initialContextPrompt?: string;
@@ -516,6 +527,11 @@ function AiAssistantView({
   contextRequestId?: number;
   contextError?: string;
   composerModeControl?: import("react").ReactNode;
+  /** B3: called with the handoff card plus a trailing summary of the most
+   * recent Chat turns when the user presses "交给 Agent". AiConversationWorkspace
+   * supplies this; it is absent (and the card's button hidden) everywhere else
+   * AiAssistantView is mounted standalone. */
+  onHandoffToAgent?: (payload: { task: string; reason: string }) => void;
 }) {
   const showChat = workspace === "chat";
   const showManagement = workspace === "management";
@@ -1304,6 +1320,32 @@ function AiAssistantView({
     }
   };
 
+  // B3: pair up the most recent user/assistant turns (not just the last N
+  // messages, which could end on an unpaired user message) and hand the
+  // suggestion card's task/reason to the parent (AiConversationWorkspace),
+  // which owns switching to Agent mode and is the only caller that passes
+  // onHandoffToAgent.
+  const handleHandoff = (card: { task: string; reason: string }) => {
+    if (!onHandoffToAgent) return;
+    const trim = (value: string) => value.length > 300 ? value.slice(0, 300) + "…" : value;
+    const turns: string[] = [];
+    let index = messages.length - 1;
+    while (index >= 0 && turns.length < 3) {
+      const assistantMessage = messages[index];
+      const userMessage = messages[index - 1];
+      if (assistantMessage.role === "assistant" && assistantMessage.messageKind === "message" && userMessage?.role === "user") {
+        turns.unshift(`问：${trim(userMessage.content)}\n答：${trim(assistantMessage.content)}`);
+        index -= 2;
+      } else {
+        index -= 1;
+      }
+    }
+    const task = turns.length
+      ? `${card.task}\n\n以下为 Chat 背景，仅供参考：\n${turns.join("\n\n")}`
+      : card.task;
+    onHandoffToAgent({ task, reason: card.reason });
+  };
+
   const deleteConversation = async (item: AiConversationRecord) => {
     if (conversationBusy || conversationMutationRef.current || !canChat || !window.confirm(`确定删除对话“${item.title}”吗？对话消息和生成的数据产物将一并删除，此操作无法撤销。`)) return;
     conversationMutationRef.current = true;
@@ -1481,7 +1523,7 @@ function AiAssistantView({
       onModel={id => void changeConversationModel(id)} onMore={() => void loadMoreConversations()}
       onExpand={id => void expandMessage(id)} onOlder={() => void loadOlderMessages()} onRefresh={() => { setLiveAnswer(null); void refresh(); }}
       onRemoveContext={() => setPageContext(null)}
-      renderArtifacts={(id, openCanvas) => { const message = messages.find(item => item.id === id); return <><AiMessageArtifacts artifacts={message?.artifacts ?? []} onOpenCanvas={openCanvas} />{message && <><AiPromotionEvidenceCard message={message} /><AiPromotionReportLinks message={message} /></>}</>; }}
+      renderArtifacts={(id, openCanvas) => { const message = messages.find(item => item.id === id); return <><AiMessageArtifacts artifacts={message?.artifacts ?? []} onOpenCanvas={openCanvas} />{message && <><AiPromotionEvidenceCard message={message} /><AiPromotionReportLinks message={message} /><AiAgentHandoffCard message={message} onHandoff={onHandoffToAgent ? handleHandoff : undefined} /></>}</>; }}
     />}
     {showManagement && (isAdmin ? <>
       <article className="panel ai-permission-card">
