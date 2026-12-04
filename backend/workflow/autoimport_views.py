@@ -1,4 +1,6 @@
-"""HTTP views for the jd-logistics task-queue pilot (方案 B, 2026-12-03).
+"""HTTP views for the autoimport task-queue pilots (方案 B, 2026-12-03 /
+2026-12-04 -- jd_logistics and jd_promotion share these views; chain
+dispatch lives entirely in autoimport.py's CHAIN_PROFILES).
 
 Thin adapters only, matching backend/workflow/automation_run_views.py's own
 convention: parse/validate the request, call autoimport.py, return JSON

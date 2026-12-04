@@ -28,7 +28,7 @@ export const jdPromotionStoreKeys = ["jd-yiyong-director", "jd-maidehao-operator
 export type JdPromotionStoreKey = typeof jdPromotionStoreKeys[number];
 
 export type JdPromotionN8nStage = "planned" | "running" | "executed" | "completed" | "failed";
-export type JdPromotionHelperRoute = "/jd-promotion/plan" | "/jd-promotion/run" | "/jd-promotion/verify";
+export type JdPromotionHelperRoute = "/jd-promotion/plan" | "/jd-promotion/run" | "/jd-promotion/verify" | "/jd-promotion/autoimport-run";
 
 export type JdPromotionN8nPlan = {
   version: 2;
@@ -253,7 +253,9 @@ export function jdPromotionHelperRequestError(
 ) {
   if (!requestExecutionId) return { error: "missing_or_invalid_execution_id" as const };
   if (claimedExecutionId && requestExecutionId !== claimedExecutionId) return { error: "execution_mismatch" as const };
-  if (!claimedExecutionId && route !== "/jd-promotion/plan") return { error: "execution_not_claimed" as const, expected: "/jd-promotion/plan" as const };
+  if (!claimedExecutionId && route !== "/jd-promotion/plan" && route !== "/jd-promotion/autoimport-run") {
+    return { error: "execution_not_claimed" as const, expected: "/jd-promotion/plan" as const };
+  }
   if (busy) return { error: "pipeline_busy" as const };
   if (route === "/jd-promotion/plan") {
     return ["ready", "planned", "executed", "completed"].includes(stage)
@@ -264,6 +266,16 @@ export function jdPromotionHelperRequestError(
     return stage === "planned" || stage === "executed"
       ? null
       : { error: "invalid_stage" as const, expected: "planned|executed", actual: stage };
+  }
+  if (route === "/jd-promotion/autoimport-run") {
+    // Single self-contained call (plan B autoimport task, mirroring
+    // jd-logistics-runner's own "/jd-logistics/autoimport-run" admission in
+    // lib/jd/logistics-manifest.ts's jdLogisticsHelperRequestError): no
+    // plan/run/verify sequence, so it only admits a fresh claim that has not
+    // started any of the legacy n8n steps.
+    return stage === "ready"
+      ? null
+      : { error: "invalid_stage" as const, expected: "ready", actual: stage };
   }
   return stage === "executed" || stage === "completed"
     ? null

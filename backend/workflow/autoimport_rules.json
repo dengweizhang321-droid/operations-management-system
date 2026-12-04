@@ -8,6 +8,24 @@
       "schedule": { "kind": "daily", "at": "08:50" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
       "enabled": true
+    },
+    {
+      "ruleKey": "jd-promotion-equipment-daily",
+      "chain": "jd_promotion",
+      "accountKey": "jd-yiyong-director",
+      "sources": ["daily_gap"],
+      "schedule": { "kind": "daily", "at": "10:40" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-promotion-cutmeat-daily",
+      "chain": "jd_promotion",
+      "accountKey": "jd-maidehao-operator1",
+      "sources": ["daily_gap"],
+      "schedule": { "kind": "daily", "at": "10:50" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
     }
   ]
 }

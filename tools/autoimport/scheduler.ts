@@ -3,28 +3,38 @@ import type { RunInternalTask } from "../tmall-isolated-helper";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
   jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
   jdLogisticsAutoimportSourcesHeader, type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
+import { jdPromotionAutoimportRoute, jdPromotionAutoimportAccountKeyHeader, jdPromotionAutoimportAttemptIdHeader, jdPromotionAutoimportChainHeader,
+  jdPromotionAutoimportCompletedSourcesHeader, jdPromotionAutoimportLogicalRunIdHeader, jdPromotionAutoimportPlanDateHeader, jdPromotionAutoimportRuleKeyHeader,
+  jdPromotionAutoimportSourcesHeader, type JdPromotionAutoimportTask } from "./jd-promotion-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
  * `serveCommand`'s `isMainThread` branch in `tools/tmall-sycm-cookie-pipeline.ts`).
- * Every 10 seconds it asks the backend for a due task, and — only if the helper
- * is otherwise idle and not draining — claims the shared `legacy` coordination
- * slot through `serveIsolatedHelper`'s in-process `runInternalTask` entry point
- * (see `tools/tmall-isolated-helper.ts`), which calls `IsolatedHelperSlots.claim`/
- * `admitBusiness` directly. This gets the *exact same* mutual exclusion against a
- * concurrent n8n execution as `/coordination/claim` (same `legacy` slot, same
- * drain check, same retired/waitReleased bookkeeping) without going through the
- * HTTP front door's n8n-only admission (`admitPiBusinessN8nNode` requires a
- * numeric n8n execution id resolvable in the local n8n SQLite database, which a
- * backend task id is not, and is not relaxed for this caller). The claimed task
- * is then run in the worker thread that slot spawns via `/jd-logistics/autoimport-run`,
- * same as before.
+ * Every 10 seconds it asks the backend for a due task across every configured
+ * autoimport chain (one `claim` call; `backend/workflow/autoimport.py`'s
+ * `tick_and_claim` itself decides which chain's rule is due), and — only if the
+ * helper is otherwise idle and not draining — claims the shared `legacy`
+ * coordination slot through `serveIsolatedHelper`'s in-process `runInternalTask`
+ * entry point (see `tools/tmall-isolated-helper.ts`), which calls
+ * `IsolatedHelperSlots.claim`/`admitBusiness` directly. This gets the *exact
+ * same* mutual exclusion against a concurrent n8n execution as
+ * `/coordination/claim` (same `legacy` slot, same drain check, same
+ * retired/waitReleased bookkeeping) without going through the HTTP front
+ * door's n8n-only admission (`admitPiBusinessN8nNode` requires a numeric n8n
+ * execution id resolvable in the local n8n SQLite database, which a backend
+ * task id is not, and is not relaxed for this caller). The claimed task is
+ * then run in the worker thread that slot spawns via the chain's own
+ * autoimport-run route (`/jd-logistics/autoimport-run` or
+ * `/jd-promotion/autoimport-run`), selected by CHAIN_ROUTES below -- this
+ * poller never runs two chains' tasks concurrently: the shared `legacy` slot
+ * and the single `running` flag (see pollOnce) both still apply across every
+ * chain, matching 方案.md (jd-promotion-task-queue-20261204) §3 item 5's
+ * "共用全局 Chromium 锁，串行执行".
  *
  * Disable with the environment variable `TERUISI_AUTOIMPORT_POLLER=off` (default on).
  */
 
 const pollIntervalMs = 10_000;
-const workflowKey = "jd-logistics";
 const n8nExecutionIdHeader = "x-teruisi-n8n-execution-id";
 // 阻断1 (任务指令): exponential backoff for claim failures, starting at the
 // ordinary 10s tick and capped at 30 minutes, so a sustained outage (most
@@ -33,6 +43,55 @@ const n8nExecutionIdHeader = "x-teruisi-n8n-execution-id";
 const claimBackoffInitialMs = 10_000;
 const claimBackoffMaxMs = 30 * 60_000;
 const autoimportNotProvisionedCode = "autoimport_not_provisioned";
+
+/** Raw claim response shape (backend/workflow/autoimport.py's tick_and_claim
+ * return dict, as it crosses the wire through app/api/workflow/autoimport/
+ * [action]/route.ts) -- not yet validated into either chain's own typed task
+ * shape. `chain` decides which of CHAIN_ROUTES below re-validates and runs it. */
+type ClaimedTask = {
+  logicalRunId: string; attemptId: string; ruleKey: string; chain: string; accountKey: string; planDate: string;
+  sources: string[]; completedSources: string[];
+};
+
+/** Everything that differs per chain: which helper workflow slot it runs
+ * under (mirrors `isolatedRequestIdentity`'s existing route-prefix-to-
+ * workflow mapping in tools/tmall-isolated-helper.ts), which autoimport-run
+ * route the worker thread dispatches on, and how to turn a raw ClaimedTask
+ * into that route's header set. A chain whose name is not a key here is a
+ * configuration error (a rule in autoimport_rules.json naming a chain this
+ * poller does not know how to run) -- pollOnce treats it as a claim failure
+ * and abandons, never silently drops or mis-routes it. */
+const CHAIN_ROUTES: Record<string, {
+  workflowKey: string; route: string;
+  buildHeaders: (task: ClaimedTask) => Record<string, string> | null;
+}> = {
+  jd_logistics: {
+    workflowKey: "jd-logistics", route: jdLogisticsAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const logisticsTask = task as unknown as AutoimportJdLogisticsTask;
+      return {
+        [jdLogisticsAutoimportLogicalRunIdHeader]: logisticsTask.logicalRunId, [jdLogisticsAutoimportAttemptIdHeader]: logisticsTask.attemptId,
+        [jdLogisticsAutoimportRuleKeyHeader]: logisticsTask.ruleKey, [jdLogisticsAutoimportChainHeader]: logisticsTask.chain,
+        [jdLogisticsAutoimportAccountKeyHeader]: logisticsTask.accountKey, [jdLogisticsAutoimportPlanDateHeader]: logisticsTask.planDate,
+        [jdLogisticsAutoimportSourcesHeader]: logisticsTask.sources.join(","),
+        [jdLogisticsAutoimportCompletedSourcesHeader]: logisticsTask.completedSources.join(","),
+      };
+    },
+  },
+  jd_promotion: {
+    workflowKey: "jd-promotion", route: jdPromotionAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const promotionTask = task as unknown as JdPromotionAutoimportTask;
+      return {
+        [jdPromotionAutoimportLogicalRunIdHeader]: promotionTask.logicalRunId, [jdPromotionAutoimportAttemptIdHeader]: promotionTask.attemptId,
+        [jdPromotionAutoimportRuleKeyHeader]: promotionTask.ruleKey, [jdPromotionAutoimportChainHeader]: promotionTask.chain,
+        [jdPromotionAutoimportAccountKeyHeader]: promotionTask.accountKey, [jdPromotionAutoimportPlanDateHeader]: promotionTask.planDate,
+        [jdPromotionAutoimportSourcesHeader]: promotionTask.sources.join(","),
+        [jdPromotionAutoimportCompletedSourcesHeader]: promotionTask.completedSources.join(","),
+      };
+    },
+  },
+};
 
 export type SchedulerDependencies = {
   helperPort: number;
@@ -65,10 +124,12 @@ async function helperHealth(deps: SchedulerDependencies) {
   return response.json() as Promise<{ busy: boolean; activeWorkflow: string | null; drain: unknown }>;
 }
 
-/** Backend "is anything due" check (plan B `claim` contract). Returns the claimed
- * task, or null when nothing is due right now. `workerId` is a fixed per-helper
- * identity so a crashed/restarted helper reclaims cleanly rather than orphaning. */
-async function claimBackendTask(deps: SchedulerDependencies, backendBaseUrl: string): Promise<AutoimportJdLogisticsTask | null> {
+/** Backend "is anything due" check (plan B `claim` contract), across every
+ * configured chain -- one claim call, the backend itself decides which due
+ * rule (any chain) to hand out. Returns the claimed task, or null when
+ * nothing is due right now. `workerId` is a fixed per-helper identity so a
+ * crashed/restarted helper reclaims cleanly rather than orphaning. */
+async function claimBackendTask(deps: SchedulerDependencies, backendBaseUrl: string): Promise<ClaimedTask | null> {
   const response = await (deps.request ?? fetch)(`${backendBaseUrl}/api/workflow/autoimport/claim`, {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(15_000),
     headers: { accept: "application/json", "content-type": "application/json", origin: backendBaseUrl },
@@ -79,12 +140,12 @@ async function claimBackendTask(deps: SchedulerDependencies, backendBaseUrl: str
     if (typeof body?.upstreamCode === "string") throw new ClaimFailedWithCode(body.upstreamCode);
     throw new Error("AUTOIMPORT_SCHEDULER_CLAIM_CALL_FAILED");
   }
-  const payload = await response.json().catch(() => null) as { task: AutoimportJdLogisticsTask | null } | null;
+  const payload = await response.json().catch(() => null) as { task: ClaimedTask | null } | null;
   if (!payload || payload.task === undefined) throw new Error("AUTOIMPORT_SCHEDULER_CLAIM_RESPONSE_INVALID");
   return payload.task;
 }
 
-async function reportAbandon(deps: SchedulerDependencies, backendBaseUrl: string, task: AutoimportJdLogisticsTask, reason: "lock_busy" | "helper_busy") {
+async function reportAbandon(deps: SchedulerDependencies, backendBaseUrl: string, task: ClaimedTask, reason: "lock_busy" | "helper_busy" | "unknown_chain") {
   await (deps.request ?? fetch)(`${backendBaseUrl}/api/workflow/autoimport/report`, {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(15_000),
     headers: { accept: "application/json", "content-type": "application/json", origin: backendBaseUrl },
@@ -95,19 +156,18 @@ async function reportAbandon(deps: SchedulerDependencies, backendBaseUrl: string
 /** Claims the shared `legacy` coordination slot through the helper's in-process
  * `runInternalTask` entry point (same mutual exclusion as n8n's `/coordination/claim`,
  * none of n8n's own admission requirements), then runs the task in the worker
- * thread that slot spawns via the header-only autoimport-run route. Returns the
- * parsed JSON body of that route's response, or `{ started: false }` if the slot
- * claim itself was refused/waiting (meaning: never started, safe to abandon). */
-async function claimAndRun(deps: SchedulerDependencies, executionId: string, task: AutoimportJdLogisticsTask) {
-  const headers: Record<string, string> = {
-    [n8nExecutionIdHeader]: executionId,
-    [jdLogisticsAutoimportLogicalRunIdHeader]: task.logicalRunId, [jdLogisticsAutoimportAttemptIdHeader]: task.attemptId,
-    [jdLogisticsAutoimportRuleKeyHeader]: task.ruleKey, [jdLogisticsAutoimportChainHeader]: task.chain,
-    [jdLogisticsAutoimportAccountKeyHeader]: task.accountKey, [jdLogisticsAutoimportPlanDateHeader]: task.planDate,
-    [jdLogisticsAutoimportSourcesHeader]: task.sources.join(","),
-    [jdLogisticsAutoimportCompletedSourcesHeader]: task.completedSources.join(","),
-  };
-  const result = await deps.runInternalTask!({ workflow: workflowKey, executionId }, jdLogisticsAutoimportRoute, headers);
+ * thread that slot spawns via the claimed task's own chain route (CHAIN_ROUTES).
+ * Returns the parsed JSON body of that route's response, or `{ started: false }`
+ * if the slot claim itself was refused/waiting (meaning: never started, safe to
+ * abandon), or `{ started: false, unknownChain: true }` if the chain has no
+ * configured route at all (a rules/scheduler version mismatch). */
+async function claimAndRun(deps: SchedulerDependencies, executionId: string, task: ClaimedTask) {
+  const chainRoute = CHAIN_ROUTES[task.chain];
+  if (!chainRoute) return { started: false as const, unknownChain: true as const };
+  const headers = chainRoute.buildHeaders(task);
+  if (!headers) return { started: false as const, unknownChain: true as const };
+  const fullHeaders: Record<string, string> = { [n8nExecutionIdHeader]: executionId, ...headers };
+  const result = await deps.runInternalTask!({ workflow: chainRoute.workflowKey, executionId }, chainRoute.route, fullHeaders);
   if (result.status !== "granted") return { started: false as const };
   // Once the internal claim was granted, the attempt has started: a non-ok response here
   // (worker crash, invalid headers, helper_slot_unavailable) is a real failure already reported
@@ -143,7 +203,7 @@ async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, bac
     // claim call entirely this tick rather than making (and likely failing)
     // another request every 10 seconds.
     if (Date.now() < backoff.nextAllowedClaimAt) return;
-    let task: AutoimportJdLogisticsTask | null;
+    let task: ClaimedTask | null;
     try {
       task = await claimBackendTask(deps, backendBaseUrl);
     } catch (error) {
@@ -162,10 +222,19 @@ async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, bac
     }
     backoff.currentDelayMs = 0; backoff.nextAllowedClaimAt = 0; backoff.lastLoggedCode = null;
     if (!task) return;
-    log(`[autoimport] claimed task logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} ruleKey=${task.ruleKey}`);
+    log(`[autoimport] claimed task logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} ruleKey=${task.ruleKey} chain=${task.chain}`);
     const executionId = `autoimport-${task.logicalRunId}-${task.attemptId}`.slice(0, 128);
     const result = await claimAndRun(deps, executionId, task);
     if (!result.started) {
+      if ("unknownChain" in result && result.unknownChain) {
+        // A rule names a chain this scheduler build has no route for -- a
+        // rules/scheduler version mismatch, not ordinary lock contention.
+        // Abandon (not a failure) so the next tick retries once this process
+        // is redeployed, rather than consuming the rule's retry budget.
+        log(`[autoimport] abandoned (unknown_chain) logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} chain=${task.chain}`);
+        await reportAbandon(deps, backendBaseUrl, task, "unknown_chain");
+        return;
+      }
       // The coordination claim itself was refused/waiting: this attempt never started.
       log(`[autoimport] abandoned (helper_busy) logicalRunId=${task.logicalRunId} attemptId=${task.attemptId}`);
       await reportAbandon(deps, backendBaseUrl, task, "helper_busy");
@@ -181,8 +250,12 @@ export type AutoimportScheduler = { stop: () => void };
 
 /** Starts the 10-second poller. No-op (returns a stop() that does nothing) when
  * `TERUISI_AUTOIMPORT_POLLER=off`. Must be called from the helper's main thread,
- * after `serveIsolatedHelper` is already listening on `deps.helperPort`. */
-export function startJdLogisticsAutoimportScheduler(deps: SchedulerDependencies): AutoimportScheduler {
+ * after `serveIsolatedHelper` is already listening on `deps.helperPort`. Polls
+ * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion) --
+ * there is exactly one poller, not one per chain, matching the single shared
+ * `legacy` coordination slot and global Chromium lock every chain's tasks run
+ * under. */
+export function startAutoimportScheduler(deps: SchedulerDependencies): AutoimportScheduler {
   if (process.env.TERUISI_AUTOIMPORT_POLLER === "off") return { stop: () => undefined };
   // Without the in-process slot entry nothing could ever run; do not claim tasks that would only time out.
   if (!deps.runInternalTask) { console.error("[autoimport] scheduler not started: AUTOIMPORT_SCHEDULER_RUN_INTERNAL_TASK_MISSING"); return { stop: () => undefined }; }

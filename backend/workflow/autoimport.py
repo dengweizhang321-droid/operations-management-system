@@ -1,12 +1,22 @@
-"""Business logic for the jd-logistics task-queue pilot (方案 B, 2026-12-03).
-
-See docs/jd-logistics-task-queue-20261203/方案.md §5/§7 for the product-level
-design this module implements. Scope is deliberately narrow: this unit claims/
+"""Business logic for the jd-logistics and jd-promotion task-queue pilots
+(方案 B, 2026-12-03 / 2026-12-04). See
+docs/jd-logistics-task-queue-20261203/方案.md §5/§7 and
+docs/jd-promotion-task-queue-20261204/方案.md §3 for the product-level design
+this module implements. Scope is deliberately narrow: this unit claims/
 heartbeats/reports tasks into the three pre-existing automation_* tables
 (automation_logical_runs/automation_attempts/automation_module_results); it
 never writes automation_modules (see 方案.md "已定事项": "不写
 automation_modules 行" -- module_key here is a plain string field, not a
 foreign key into that registry table).
+
+Multiple chains share this module (``jd_logistics``, ``jd_promotion``), each
+backed by one or more rules in autoimport_rules.json. Every behaviour that
+differs per chain -- the module_key prefix, which error classes are a
+"credential risk" that must additionally stamp noAutoRetry, and which
+sources must be re-offered together for a shared daily notice -- is isolated
+in CHAIN_PROFILES below; the state machine itself (claim/heartbeat/report/
+reclaim/retry/expire) is chain-agnostic and must stay byte-for-byte identical
+to the jd_logistics pilot's reviewed behaviour for jd_logistics tasks.
 
 Timezone: workflow scheduling uses the fixed Asia/Shanghai calendar day
 (docs/自动化/工作流北京时间.md, 2026-11-21 superseding the earlier host-local-
@@ -23,11 +33,18 @@ tools/autoimport/jd-logistics-runner.ts `loginNeedsHuman()` already classifies
 *any* `JD_LOGISTICS_LOGIN_*` code as needing a human before this module ever
 sees it -- the runner's own final report already carries outcome="needs_human"
 in that case. This module does not re-derive needs_human from errorClass; it
-only recognizes the three credential-risk codes
-(`JD_LOGISTICS_LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION`,
-`JD_LOGISTICS_LOGIN_LOCKED_MANUAL_ACTION`,
-`JD_LOGISTICS_LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION`) to additionally stamp
-`plan_summary.noAutoRetry=True`, per 方案.md §5.3's "凭据风险" row.
+only recognizes each chain's credential-risk codes (see CHAIN_PROFILES) to
+additionally stamp `plan_summary.noAutoRetry=True`, per 方案.md §5.3's
+"凭据风险" row. jd_promotion's needs_human codes
+(JD_PROMOTION_LOGIN_MANUAL_ACTION / JD_PROMOTION_DOWNLOAD_TASK_UNRESOLVED_
+MANUAL_ACTION) are not further subdivided into a separate "never auto-retry
+even once requeued" tier the way jd_logistics's three credential-risk codes
+are -- 方案.md §3 item 3 only distinguishes "needs_human" (both login and
+"禁止重建" cases) from ordinary retryable failure for jd_promotion, so its
+credential-risk set is empty; needs_human already never auto-retries via
+_requeue_due_retries regardless of noAutoRetry (see that function and
+requeue() below -- noAutoRetry is informational only, read nowhere else in
+this module).
 """
 
 from __future__ import annotations
@@ -52,7 +69,6 @@ from .errors import WorkflowApiError
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 
-CHAIN_KEY = "jd_logistics"
 NATIVE_WORKFLOW_ID = "autoimport"
 HEARTBEAT_STALE_AFTER = timedelta(minutes=15)
 # 阻断2 (方案.md §5.3): a rule without an explicit retry.maxAttempts in
@@ -70,19 +86,42 @@ DEFAULT_RETRY_MAX_ATTEMPTS = 6
 # a busy-loop once the shared Chromium lock is held for a while. Abandoned
 # tasks now wait at least this long before they become claimable again.
 ABANDON_RETRY_DELAY = timedelta(minutes=5)
-# Sources that planJdLogisticsNotifications needs together in one plan.
-INVENTORY_NOTIFY_PAIR = ("realtime_inventory", "inventory_snapshot")
 
-# Error classes that must never be auto-retried even once the normal 60-minute
-# retry window would otherwise re-queue the task (方案.md §5.3 "凭据风险").
-CREDENTIAL_RISK_ERROR_CLASSES = frozenset({
-    "JD_LOGISTICS_LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION",
-    "JD_LOGISTICS_LOGIN_LOCKED_MANUAL_ACTION",
-    "JD_LOGISTICS_LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION",
-})
-# Any error class in this shape means "needs a human", mirroring the real
-# tools/autoimport/jd-logistics-runner.ts loginNeedsHuman() prefix match.
-LOGIN_ERROR_CLASS_RE = re.compile(r"^JD_LOGISTICS_LOGIN_")
+# Per-chain behaviour. Every field a chain's rules need that is not already
+# carried by the rule itself (ruleKey/accountKey/sources/schedule/retry) lives
+# here, keyed by chain. Adding a new chain's rules to autoimport_rules.json
+# without a matching entry here is a configuration error (see
+# _chain_profile), not a silent fallback to jd_logistics's behaviour.
+CHAIN_PROFILES: dict[str, dict[str, object]] = {
+    "jd_logistics": {
+        # Sources that planJdLogisticsNotifications needs together in one plan.
+        "notifyPair": ("realtime_inventory", "inventory_snapshot"),
+        # Error classes that must never be auto-retried even once the normal
+        # 60-minute retry window would otherwise re-queue the task (方案.md
+        # §5.3 "凭据风险").
+        "credentialRiskErrorClasses": frozenset({
+            "JD_LOGISTICS_LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION",
+            "JD_LOGISTICS_LOGIN_LOCKED_MANUAL_ACTION",
+            "JD_LOGISTICS_LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION",
+        }),
+    },
+    "jd_promotion": {
+        # Single source (daily_gap); no pairing need for the daily notice.
+        "notifyPair": (),
+        # jd_promotion的 needs_human 代码未再细分出单独的"凭据风险、永不重试"一档
+        # (见 docs/jd-promotion-task-queue-20261204/方案.md §3 第 3 条)；该集合
+        # 留空即可，needs_human 本身已经不会被 _requeue_due_retries 自动重试。
+        "credentialRiskErrorClasses": frozenset(),
+    },
+}
+
+
+def _chain_profile(chain: str) -> dict[str, object]:
+    profile = CHAIN_PROFILES.get(chain)
+    if profile is None:
+        raise WorkflowApiError(f"自动导入规则链路 {chain!r} 缺少后端 CHAIN_PROFILES 配置", code="autoimport_rules_invalid", status=503)
+    return profile
+
 
 SOURCE_RE = re.compile(r"^[a-z_]{1,64}$")
 RULE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -128,7 +167,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
     enabled = entry.get("enabled")
     if (
         not isinstance(rule_key, str) or not RULE_KEY_RE.fullmatch(rule_key)
-        or not isinstance(chain, str) or not chain
+        or not isinstance(chain, str) or chain not in CHAIN_PROFILES
         or not isinstance(account_key, str) or not account_key
         or not isinstance(sources, list) or not sources
         or len(sources) != len(set(sources))
@@ -169,8 +208,8 @@ def _parse_hhmm(value: str) -> day_time:
     return day_time(int(hours), int(minutes))
 
 
-def _module_key(source: str) -> str:
-    return f"jd_logistics.{source}"
+def _module_key(chain: str, source: str) -> str:
+    return f"{chain}.{source}"
 
 
 def _heartbeat_at(run: AutomationLogicalRun) -> datetime | None:
@@ -243,9 +282,10 @@ def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, obje
     rule's daily retry budget: a task whose heartbeat keeps going stale must
     eventually land on ``failed``, not retry forever."""
     stale_cutoff = now - HEARTBEAT_STALE_AFTER
+    chains = {rule["chain"] for rule in rules_by_key.values()}
     candidates = list(
         AutomationLogicalRun.objects.select_for_update()
-        .filter(chain_key=CHAIN_KEY, overall_status="running")
+        .filter(chain_key__in=chains, overall_status="running")
     )
     for run in candidates:
         heartbeat_at = _heartbeat_at(run)
@@ -307,7 +347,7 @@ def _create_due_tasks(now: datetime, today: date, rules: list[dict[str, object]]
                 )
                 for source in rule["sources"]:
                     AutomationModuleResult.objects.create(
-                        logical_run_id=run.logical_run_id, module_key=_module_key(source),
+                        logical_run_id=run.logical_run_id, module_key=_module_key(rule["chain"], source),
                         subject_key=rule["accountKey"], dataset=source, date_range=today.isoformat(),
                     )
         except Exception:
@@ -490,9 +530,12 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         # (planJdLogisticsNotifications). Any retry may be the one that
         # completes the day, so whenever something is still pending hand out
         # the pair too; re-importing a finished source is idempotent
-        # (``duplicate``, or a fresher same-day snapshot).
+        # (``duplicate``, or a fresher same-day snapshot). jd_promotion's
+        # notifyPair is empty (single daily_gap source), so this is a no-op
+        # for that chain.
+        notify_pair = _chain_profile(rule["chain"])["notifyPair"]
         if pending_sources:
-            pending_sources = sorted(set(pending_sources) | (set(INVENTORY_NOTIFY_PAIR) & set(rule["sources"])))
+            pending_sources = sorted(set(pending_sources) | (set(notify_pair) & set(rule["sources"])))
         # 建议修3 (任务指令): the complement of pending_sources -- every source
         # under this logical run that some *earlier* attempt (not necessarily
         # this one) already drove to succeeded/verified today. The runner
@@ -534,7 +577,7 @@ def _current_attempt(
     "currently running" requirement unchanged."""
     try:
         run = AutomationLogicalRun.objects.select_for_update().get(
-            logical_run_id=logical_run_id, chain_key=CHAIN_KEY,
+            logical_run_id=logical_run_id, chain_key__in=CHAIN_PROFILES,
         )
     except AutomationLogicalRun.DoesNotExist as error:
         raise WorkflowApiError("自动导入任务不存在", code="not_found", status=404) from error
@@ -576,13 +619,35 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
     name is kept). A source that reaches imported/duplicate is "done for
     today" and must not be re-offered by a later claim() in the same attempt
     chain (tick_and_claim's pending_sources filter already excludes
-    import_status="succeeded" and business_state="verified")."""
+    import_status="succeeded" and business_state="verified").
+
+    ``status="partial"`` (jd_promotion only --
+    docs/jd-promotion-task-queue-20261204/方案.md §3 item 1: "部分 → finished
+    （partial）"): jd_promotion's single ``daily_gap`` source reports exactly
+    once per attempt, after every missing date has been attempted, so a run
+    where some but not all dates succeeded has no second row to carry that
+    distinction the way jd_logistics's four independent sources would. This
+    status stamps ``business_state="partial"`` (a value already in
+    BUSINESS_AXIS_CHOICES) without claiming ``import_status="succeeded"``;
+    _finalize_logical_run treats a partial row as "this logical run made
+    progress" for the finished-vs-failed decision without ever counting it as
+    "fully succeeded". ``batchId`` alongside ``status="partial"`` is stored
+    into ``netshop_import_batch_id`` the same as ``status="imported"`` (one
+    evidence batch id is still real evidence of partial progress, even
+    though it is only the most recent of several this attempt may have
+    produced -- ``batchIds`` below carries the full list). jd_logistics never
+    sends ``status="partial"``, so its four-row behaviour (always
+    succeeded-vs-failed, never partial at the row level) is unchanged.
+    ``successDateCount``/``failedDateCount``/``batchIds`` are only meaningful
+    alongside an aggregate multi-date report (jd_promotion); they are stored
+    into plan_summary.dailyGap (no new column) for operator/evidence reading,
+    mirroring the existing sourceErrors pattern below."""
     source = payload.get("source")
     status = payload.get("status")
     stage = payload.get("stage")
     if (
         not isinstance(source, str) or not SOURCE_RE.fullmatch(source)
-        or status not in {"imported", "duplicate", "failed"}
+        or status not in {"imported", "duplicate", "failed", "partial"}
         or not isinstance(stage, str) or not stage
     ):
         raise WorkflowApiError("来源结果字段无效", code="invalid_request", status=400)
@@ -590,6 +655,9 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
     raw_file_sha256 = payload.get("rawFileSha256")
     row_count = payload.get("rowCount")
     batch_id = payload.get("batchId")
+    success_date_count = payload.get("successDateCount")
+    failed_date_count = payload.get("failedDateCount")
+    batch_ids = payload.get("batchIds")
     if error_class is not None and not isinstance(error_class, str):
         raise WorkflowApiError("errorClass 必须是字符串", code="invalid_request", status=400)
     if raw_file_sha256 is not None and not (isinstance(raw_file_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", raw_file_sha256)):
@@ -598,23 +666,34 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         raise WorkflowApiError("rowCount 必须是非负整数", code="invalid_request", status=400)
     if batch_id is not None and not isinstance(batch_id, str):
         raise WorkflowApiError("batchId 必须是字符串", code="invalid_request", status=400)
+    for field_name, value in (("successDateCount", success_date_count), ("failedDateCount", failed_date_count)):
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+            raise WorkflowApiError(f"{field_name} 必须是非负整数", code="invalid_request", status=400)
+    if batch_ids is not None and not (
+        isinstance(batch_ids, list) and len(batch_ids) <= 31
+        and all(isinstance(item, str) and item for item in batch_ids)
+    ):
+        raise WorkflowApiError("batchIds 必须是字符串数组", code="invalid_request", status=400)
     with transaction.atomic():
         run, _attempt = _current_attempt(logical_run_id, attempt_id)
         try:
             result = AutomationModuleResult.objects.select_for_update().get(
-                logical_run_id=run.logical_run_id, module_key=_module_key(source),
+                logical_run_id=run.logical_run_id, module_key=_module_key(run.chain_key, source),
                 subject_key=run.subject_key, dataset=source,
             )
         except AutomationModuleResult.DoesNotExist as error:
             raise WorkflowApiError("来源结果行不存在；claim 授予的来源范围已变化", code="conflict", status=409) from error
-        result.download_status = "succeeded" if status != "failed" else result.download_status
-        result.validate_status = "succeeded" if status != "failed" else result.validate_status
-        result.import_status = "succeeded" if status in {"imported", "duplicate"} else "failed"
+        succeeded_status = status in {"imported", "duplicate"}
+        result.download_status = "succeeded" if succeeded_status else result.download_status
+        result.validate_status = "succeeded" if succeeded_status else result.validate_status
+        result.import_status = "succeeded" if succeeded_status else "failed"
         # 建议修1 (方案.md 补充): a failing source is stamped gap_remaining (not
         # left at whatever it was, e.g. the default not_started) so a partial
         # logical run's per-source business_state always distinguishes
         # "this source is still outstanding" from "never attempted yet".
-        result.business_state = "verified" if status in {"imported", "duplicate"} else "gap_remaining"
+        # status="partial" is its own business_state value (see docstring
+        # above), distinct from both verified and gap_remaining.
+        result.business_state = "verified" if succeeded_status else "partial" if status == "partial" else "gap_remaining"
         if raw_file_sha256:
             result.current_raw_file_sha256 = raw_file_sha256
         if row_count is not None:
@@ -622,24 +701,38 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         if batch_id:
             if status == "duplicate":
                 result.reused_batch_id = batch_id
-            elif status == "imported":
+            elif status in {"imported", "partial"}:
                 result.netshop_import_batch_id = batch_id
         result.evidence_source = stage
-        result.evidence_state = "verified" if status in {"imported", "duplicate"} else result.evidence_state
+        result.evidence_state = "verified" if succeeded_status else result.evidence_state
         result.evidence_observed_at = django_timezone.now()
         result.save()
+        plan_summary_updates: dict[str, object] = {}
         if status == "failed" and error_class:
             # Keep the latest error code per source so a failed day can be
             # diagnosed from the task row itself (no new column needed).
             source_errors = {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}
-            run.plan_summary = {**run.plan_summary, "lastErrorClass": error_class, "sourceErrors": source_errors}
+            plan_summary_updates = {**plan_summary_updates, "lastErrorClass": error_class, "sourceErrors": source_errors}
+        if success_date_count is not None or failed_date_count is not None or batch_ids is not None:
+            plan_summary_updates = {**plan_summary_updates, "dailyGap": {
+                "successDateCount": success_date_count, "failedDateCount": failed_date_count, "batchIds": batch_ids,
+            }}
+        if plan_summary_updates:
+            run.plan_summary = {**run.plan_summary, **plan_summary_updates}
             run.save(update_fields=["plan_summary", "updated_at"])
         return {"source": source, "status": status}
 
 
 def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_class: str | None) -> None:
     results = list(AutomationModuleResult.objects.filter(logical_run_id=run.logical_run_id))
-    succeeded = [r for r in results if r.import_status == "succeeded"]
+    fully_succeeded = [r for r in results if r.import_status == "succeeded"]
+    # jd_promotion's single-row "partial" report (see report_source's
+    # docstring) never sets import_status="succeeded", only
+    # business_state="partial" -- counted here as "this run made progress"
+    # without ever counting toward "fully succeeded". jd_logistics's four
+    # rows never carry business_state="partial", so any_progress is exactly
+    # fully_succeeded for that chain -- unchanged behaviour.
+    any_progress = [r for r in results if r.import_status == "succeeded" or r.business_state == "partial"]
     plan_summary = dict(run.plan_summary)
     plan_summary["heartbeatAt"] = None
     plan_summary["currentAttemptId"] = ""
@@ -648,13 +741,13 @@ def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_clas
     if outcome == "needs_human":
         plan_summary["needsHumanReason"] = error_class or ""
         plan_summary["finalOutcome"] = "needs_human"
-        if error_class in CREDENTIAL_RISK_ERROR_CLASSES:
+        if error_class in _chain_profile(run.chain_key)["credentialRiskErrorClasses"]:
             plan_summary["noAutoRetry"] = True
         run.overall_status = "needs_human"
-    elif outcome == "finished" and succeeded and len(succeeded) == len(results):
+    elif outcome == "finished" and fully_succeeded and len(fully_succeeded) == len(results):
         plan_summary["finalOutcome"] = "finished"
         run.overall_status = "finished"
-    elif succeeded:
+    elif any_progress:
         # 建议修1: overall_status stays "finished" (the attempt genuinely
         # ended, not stuck/unknown), but finalOutcome="partial" keeps this
         # task eligible for _requeue_due_retries under the same
@@ -756,7 +849,7 @@ def requeue(logical_run_id: str) -> dict[str, object]:
     with transaction.atomic():
         try:
             run = AutomationLogicalRun.objects.select_for_update().get(
-                logical_run_id=logical_run_id, chain_key=CHAIN_KEY,
+                logical_run_id=logical_run_id, chain_key__in=CHAIN_PROFILES,
             )
         except AutomationLogicalRun.DoesNotExist as error:
             raise WorkflowApiError("自动导入任务不存在", code="not_found", status=404) from error

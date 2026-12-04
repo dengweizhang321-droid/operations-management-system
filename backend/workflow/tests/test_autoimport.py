@@ -1,0 +1,324 @@
+"""Unit tests for the multi-chain autoimport task-queue business logic
+(backend/workflow/autoimport.py), covering:
+
+* jd_logistics's pre-existing behaviour is unchanged after the chain
+  dispatch refactor (claim/heartbeat/report/retry/needs_human state
+  machine, module_key naming, notify-pair re-offering).
+* jd_promotion's new rules build/claim/report/finalize correctly, including
+  the single-source aggregate "partial" status and its needs_human path
+  never auto-retrying.
+
+Scheduling/due-time and retry-budget timestamps use real wall-clock
+`datetime`/`django_timezone` calls inside autoimport.py (not injectable),
+so these tests patch `workflow.autoimport.datetime` (for `_local_today`/
+`_local_now_time`) and `django.utils.timezone.now` (for the transaction
+timestamp written to each row) to a fixed, controllable instant rather
+than depending on the real wall clock.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from django.test import TestCase
+from django.utils import timezone as django_timezone
+
+from workflow import autoimport
+from workflow.automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
+from workflow.errors import WorkflowApiError
+
+BEIJING = ZoneInfo("Asia/Shanghai")
+
+LOGISTICS_RULE = {
+    "ruleKey": "jd-logistics-daily",
+    "chain": "jd_logistics",
+    "accountKey": "jd-yiyong-director",
+    "sources": ["flow", "shop_products", "realtime_inventory", "inventory_snapshot"],
+    "schedule": {"kind": "daily", "at": "08:50"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+PROMOTION_EQUIPMENT_RULE = {
+    "ruleKey": "jd-promotion-equipment-daily",
+    "chain": "jd_promotion",
+    "accountKey": "jd-yiyong-director",
+    "sources": ["daily_gap"],
+    "schedule": {"kind": "daily", "at": "10:40"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+PROMOTION_CUTMEAT_RULE = {
+    "ruleKey": "jd-promotion-cutmeat-daily",
+    "chain": "jd_promotion",
+    "accountKey": "jd-maidehao-operator1",
+    "sources": ["daily_gap"],
+    "schedule": {"kind": "daily", "at": "10:50"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+# Used for tests that only care about one chain at a time: a due jd_logistics
+# task would otherwise be claimed ahead of the promotion task under test
+# (both rules are due by the mid-morning instants these tests freeze time at),
+# since tick_and_claim orders purely by created_at across every chain.
+RULES = {"rules": [LOGISTICS_RULE, PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
+PROMOTION_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
+
+
+@contextmanager
+def _frozen_beijing_time(instant: datetime):
+    """Freezes both the wall-clock paths autoimport.py reads: the module's
+    own `datetime.now(BEIJING)` (via a datetime subclass whose `now()`
+    ignores the real clock) and `django.utils.timezone.now()` (the
+    transaction timestamp)."""
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz) if tz else instant
+
+    with patch("workflow.autoimport.datetime", _FrozenDatetime), \
+            patch.object(django_timezone, "now", return_value=instant):
+        yield
+
+
+@contextmanager
+def _rules_file(rules=None):
+    with tempfile.TemporaryDirectory() as directory:
+        rules_path = Path(directory) / "autoimport_rules.json"
+        rules_path.write_text(json.dumps(rules if rules is not None else RULES), encoding="utf-8")
+        with patch("workflow.autoimport._rules_path", return_value=rules_path):
+            yield
+
+
+def _beijing(year, month, day, hour, minute):
+    return datetime(year, month, day, hour, minute, tzinfo=BEIJING)
+
+
+class LoadRulesTests(TestCase):
+    def test_accepts_multiple_chains(self):
+        with _rules_file():
+            rules = autoimport.load_rules()
+        self.assertEqual({rule["chain"] for rule in rules}, {"jd_logistics", "jd_promotion"})
+        self.assertEqual({rule["ruleKey"] for rule in rules},
+                          {"jd-logistics-daily", "jd-promotion-equipment-daily", "jd-promotion-cutmeat-daily"})
+
+    def test_rejects_unknown_chain(self):
+        bad = {"rules": [{**RULES["rules"][0], "chain": "jd_unknown_chain"}]}
+        with _rules_file(bad):
+            with self.assertRaises(WorkflowApiError) as context:
+                autoimport.load_rules()
+        self.assertEqual(context.exception.code, "autoimport_rules_invalid")
+
+
+class JdLogisticsUnchangedBehaviourTests(TestCase):
+    """The pre-existing jd_logistics pilot's behaviour must be byte-identical
+    after the chain dispatch refactor."""
+
+    def test_due_task_created_with_four_sources_and_jd_logistics_module_keys(self):
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["chain"], "jd_logistics")
+        self.assertEqual(claimed["ruleKey"], "jd-logistics-daily")
+        self.assertEqual(sorted(claimed["sources"]), ["flow", "inventory_snapshot", "realtime_inventory", "shop_products"])
+        results = AutomationModuleResult.objects.filter(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(
+            sorted(result.module_key for result in results),
+            ["jd_logistics.flow", "jd_logistics.inventory_snapshot", "jd_logistics.realtime_inventory", "jd_logistics.shop_products"],
+        )
+
+    def test_inventory_pair_reoffered_while_pending(self):
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "flow", "status": "imported", "stage": "imported", "rowCount": 1,
+            })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "realtime_inventory", "status": "imported", "stage": "imported", "rowCount": 1,
+            })
+            autoimport.report_abandon(claimed["logicalRunId"], claimed["attemptId"], {"reason": "lock_busy"})
+            # Re-claim immediately is blocked by the 5-minute abandon delay;
+            # jump forward instead of re-claiming at the same instant.
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 6)):
+            reclaimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(reclaimed)
+        self.assertEqual(reclaimed["logicalRunId"], claimed["logicalRunId"])
+        # shop_products/inventory_snapshot are still pending; inventory_snapshot
+        # is re-offered alongside realtime_inventory's own re-send for the
+        # shared daily notice, even though realtime_inventory already succeeded.
+        self.assertEqual(sorted(reclaimed["sources"]), ["inventory_snapshot", "realtime_inventory", "shop_products"])
+        self.assertEqual(reclaimed["completedSources"], ["flow"])
+
+    def test_four_of_four_succeeded_is_finished_complete(self):
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+
+    def test_credential_risk_login_error_sets_no_auto_retry(self):
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "needs_human", "errorClass": "JD_LOGISTICS_LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "needs_human")
+        self.assertTrue(run.plan_summary.get("noAutoRetry"))
+
+
+class JdPromotionRuleTests(TestCase):
+    """New jd_promotion rules build tasks, claim them, and finalize them
+    through the single aggregate `daily_gap` source."""
+
+    def test_due_task_created_for_both_promotion_rules_with_daily_gap_module_key(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            first = autoimport.tick_and_claim("helper-5791")
+            second = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        claimed_rule_keys = {first["ruleKey"], second["ruleKey"]}
+        self.assertEqual(claimed_rule_keys, {"jd-promotion-equipment-daily", "jd-promotion-cutmeat-daily"})
+        for claimed in (first, second):
+            self.assertEqual(claimed["chain"], "jd_promotion")
+            self.assertEqual(claimed["sources"], ["daily_gap"])
+            results = list(AutomationModuleResult.objects.filter(logical_run_id=claimed["logicalRunId"]))
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].module_key, "jd_promotion.daily_gap")
+
+    def test_fully_covered_report_source_duplicate_is_finished_complete(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "daily_gap", "status": "duplicate", "stage": "2026-12-03",
+                "successDateCount": 1, "failedDateCount": 0, "batchIds": ["batch-2026-12-03"],
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+        result = AutomationModuleResult.objects.get(logical_run_id=claimed["logicalRunId"], module_key="jd_promotion.daily_gap")
+        self.assertEqual(result.import_status, "succeeded")
+        self.assertEqual(run.plan_summary["dailyGap"], {"successDateCount": 1, "failedDateCount": 0, "batchIds": ["batch-2026-12-03"]})
+
+    def test_partial_report_source_is_finished_partial_not_fully_succeeded(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "daily_gap", "status": "partial", "stage": "2026-12-02",
+                "errorClass": "JD_PROMOTION_AUTOIMPORT_FAILED", "successDateCount": 1, "failedDateCount": 1,
+                "batchIds": ["batch-2026-12-01"],
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+        result = AutomationModuleResult.objects.get(logical_run_id=claimed["logicalRunId"], module_key="jd_promotion.daily_gap")
+        # Never counted as fully succeeded, even though it made real progress.
+        self.assertEqual(result.import_status, "failed")
+        self.assertEqual(result.business_state, "partial")
+
+    def test_zero_dates_succeeded_is_failed(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "daily_gap", "status": "failed", "stage": "2026-12-01",
+                "errorClass": "JD_PROMOTION_AUTOIMPORT_FAILED", "successDateCount": 0, "failedDateCount": 1, "batchIds": [],
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "failed"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        self.assertEqual(run.plan_summary["finalOutcome"], "failed")
+
+    def test_needs_human_never_auto_retried_even_after_retry_interval_elapses(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "daily_gap", "status": "failed", "stage": "2026-12-01",
+                "errorClass": "JD_PROMOTION_LOGIN_MANUAL_ACTION", "successDateCount": 0, "failedDateCount": 1, "batchIds": [],
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "needs_human", "errorClass": "JD_PROMOTION_LOGIN_MANUAL_ACTION",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "needs_human")
+        # Jump forward well past retry.intervalMinutes (60) and re-tick: a
+        # normal `failed` task would be requeued by now, but needs_human must
+        # never be touched by _requeue_due_retries.
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 14, 0)):
+            autoimport.tick_and_claim("helper-5791")
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "needs_human")
+
+    def test_ordinary_failure_is_requeued_after_retry_interval(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "daily_gap", "status": "failed", "stage": "2026-12-01",
+                "errorClass": "JD_PROMOTION_AUTOIMPORT_FAILED", "successDateCount": 0, "failedDateCount": 1, "batchIds": [],
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_PROMOTION_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        # Before retry.intervalMinutes elapses, the other promotion rule
+        # (cutmeat) is still due and gets claimed first, but the failed
+        # equipment rule itself must not be claimable yet.
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 30)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertNotEqual(retried["ruleKey"], "jd-promotion-equipment-daily")
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "failed")
+        # After retry.intervalMinutes (60) elapses it becomes claimable again.
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 12, 5)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertEqual(retried["ruleKey"], "jd-promotion-equipment-daily")
+
+    def test_both_promotion_rules_claim_once_each_never_twice(self):
+        """Both equipment and cutmeat rules are due at the same instant and
+        each has a distinct accountKey (subject_key), so both get claimed on
+        the first two calls; a third call finds nothing left to claim. This
+        only verifies the backend's own per-subject_key exclusion -- the
+        scheduler's shared 'legacy' coordination slot (not exercised here) is
+        what actually serializes the two Chromium runs one after another."""
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            first = autoimport.tick_and_claim("helper-5791")
+            second = autoimport.tick_and_claim("helper-5791")
+            third = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertIsNone(third)  # Nothing else due.
+        self.assertNotEqual(first["accountKey"], second["accountKey"])
+
+
+class ChainScopedQueriesTests(TestCase):
+    """Confirms claim/report/requeue never leak across chains by accident --
+    each operates only on logical runs whose chain is in CHAIN_PROFILES, and
+    report_source's module_key lookup is scoped to the run's own chain_key."""
+
+    def test_requeue_rejects_unknown_logical_run_id(self):
+        import uuid
+        with self.assertRaises(WorkflowApiError) as context:
+            autoimport.requeue(str(uuid.uuid4()))
+        self.assertEqual(context.exception.code, "not_found")
+
+    def test_report_source_rejects_stale_attempt(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "failed"})
+            with self.assertRaises(WorkflowApiError) as context:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": "daily_gap", "status": "failed", "stage": "x",
+                })
+        self.assertEqual(context.exception.code, "attempt_not_current")

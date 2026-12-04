@@ -119,7 +119,9 @@ import {
 import { jdLogisticsHelperRequestError, notifyJdLogisticsN8nPlan, planJdLogisticsN8nRun, publicJdLogisticsPlan, runJdLogisticsN8nPlan, verifyJdLogisticsN8nPlan } from "./jd-logistics-n8n-pipeline";
 import { jdLogisticsAutoimportRoute, parseAutoimportTaskHeaders, runJdLogisticsAutoimportTask, AttemptNotCurrent,
   type ReportAbandonEvent, type ReportFinalEvent, type ReportSourceEvent } from "./autoimport/jd-logistics-runner";
-import { startJdLogisticsAutoimportScheduler } from "./autoimport/scheduler";
+import { jdPromotionAutoimportRoute, parseJdPromotionAutoimportTaskHeaders, runJdPromotionAutoimportTask, AttemptNotCurrent as JdPromotionAttemptNotCurrent,
+  type ReportAbandonEvent as JdPromotionReportAbandonEvent, type ReportFinalEvent as JdPromotionReportFinalEvent, type ReportSourceEvent as JdPromotionReportSourceEvent } from "./autoimport/jd-promotion-runner";
+import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
 import { tmallWarehouseProfileStatus } from "./tmall-warehouse-export";
@@ -1360,13 +1362,14 @@ async function serveCommand(argv: string[]) {
       allowedStores: new Set(stores.map(store => store.storeKey)),
       health: async () => ({ ...await helperProfileHealth(), jackyunCredential: credentialMonitor.snapshot() }), cors: helperHealthCorsHeaders,
     });
-    // Plan B autoimport poller (京东物流试点). Idempotent no-op under
-    // TERUISI_AUTOIMPORT_POLLER=off; claims the shared `legacy` slot through
-    // `result.runInternalTask`, the same in-process pool admission n8n's
-    // `/coordination/claim` uses (see `tools/tmall-isolated-helper.ts`), so it is
-    // never a second coordination mechanism and is still mutually exclusive with
-    // any concurrent n8n execution.
-    startJdLogisticsAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log: message => process.stderr.write(`${message}\n`) });
+    // Plan B autoimport poller, across every configured chain (京东物流试点,
+    // 京准通推广试点). Idempotent no-op under TERUISI_AUTOIMPORT_POLLER=off;
+    // claims the shared `legacy` slot through `result.runInternalTask`, the
+    // same in-process pool admission n8n's `/coordination/claim` uses (see
+    // `tools/tmall-isolated-helper.ts`), so it is never a second coordination
+    // mechanism and is still mutually exclusive with any concurrent n8n
+    // execution.
+    startAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log: message => process.stderr.write(`${message}\n`) });
     return result;
   }
   if (workerData?.protocol === jackyunCredentialProbeProtocol) {
@@ -1550,7 +1553,7 @@ async function serveCommand(argv: string[]) {
     const jdCustomerServiceRoutes = ["/jd/customer-service/plan", "/jd/customer-service/run", "/jd/customer-service/verify"];
     const jdRoutes = ["/jd/plan", "/jd/run", "/jd/verify", ...jdCustomerServiceRoutes];
     const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify"];
-    const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify"];
+    const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
     const jdLogisticsRoutes = ["/jd-logistics/plan", "/jd-logistics/run", "/jd-logistics/verify", "/jd-logistics/notify", "/jd-logistics/release", jdLogisticsAutoimportRoute];
     const tmallWarehouseRoutes = ["/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
     if (request.method !== "POST" || ![...tmallRoutes, ...jackyunRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
@@ -1629,7 +1632,7 @@ async function serveCommand(argv: string[]) {
     let tmallBrowserClosure: Awaited<ReturnType<typeof closeTmallWorkflowBrowser>> | null = null;
     try {
       if ((isJd || isJdCustomerService || isJdMarket || isJdPromotion || isJdLogistics)
-        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute)) {
+        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute)) {
         // Fail before any plan state exists while a manual verification window
         // still owns the shared Chromium user-data root; the hourly retry can
         // repeat this cleanly once the operator has closed the window.
@@ -1813,6 +1816,40 @@ async function serveCommand(argv: string[]) {
         stage = "completed";
         reply(200, result);
         scheduleOneShotServerClose(server, 500);
+      } else if (request.url === jdPromotionAutoimportRoute) {
+        const task = parseJdPromotionAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
+        if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
+        else {
+          stage = "running";
+          const autoimportBaseUrl = process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+          const autoimportApi = async (path: string, body: unknown) => {
+            const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
+              headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
+            if (response.status === 409) {
+              // Mirrors jd-logistics-runner's own handler above: only the
+              // specific `attempt_not_current` upstream code means this
+              // attempt has been superseded and must stop with no further
+              // reports at all.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new JdPromotionAttemptNotCurrent();
+              throw new Error("JD_PROMOTION_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
+            if (!response.ok) throw new Error("JD_PROMOTION_AUTOIMPORT_BACKEND_CALL_FAILED");
+          };
+          try {
+            const result = await runJdPromotionAutoimportTask(task, {
+              root: projectRoot,
+              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdPromotionReportSourceEvent | JdPromotionReportFinalEvent | JdPromotionReportAbandonEvent),
+              heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
+            });
+            stage = "completed";
+            reply(200, { ok: true, workflow: "jd-promotion", ...result });
+          } catch (error) {
+            if (error instanceof JdPromotionAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jd-promotion", outcome: "abandoned_attempt_not_current" }); }
+            else throw error;
+          }
+        }
+        inactivityReaper?.arm();
       } else if (request.url === "/jd-market/plan") {
         jdMarketPlan = await planJdMarketDailyRun({
           now: planTime,
