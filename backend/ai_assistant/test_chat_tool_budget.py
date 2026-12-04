@@ -90,10 +90,14 @@ class ChatToolBudgetTests(TestCase):
                     self.assertEqual(answer["outcome"], "answered")
                     self.assertEqual(source.call_count, 1)
                     # A1: the final round still offers the registry's tool list
-                    # (stable prefix); the model just cannot get a call through
-                    # the execution-side rejection below.
-                    self.assertIn("tools", http.call_args.args[1])
-                    self.assertIn("只生成最终回答", canonical(http.call_args.args[1]))
+                    # (stable prefix); tool_choice=none is what actually stops
+                    # the provider from invoking anything this round, so a
+                    # stubborn model never hits the tool_limit_exceeded/409
+                    # for-else path.
+                    final_body = http.call_args.args[1]
+                    self.assertIn("tools", final_body)
+                    self.assertEqual(final_body["tool_choice"], "none")
+                    self.assertIn("只生成最终回答", canonical(final_body))
 
     def test_batch_only_admits_calls_within_total_budget(self):
         self.model.max_total_tool_calls = 1
@@ -245,17 +249,30 @@ class ChatToolBudgetTests(TestCase):
             self.assertEqual(http.call_count, 2)
         self.assertFalse(m.AiConversationMessages.objects.filter(role="assistant").exists())
 
-    def test_provider_ignoring_final_answer_instruction_is_bounded(self):
-        self.model.max_tool_rounds = 2
-        self.model.save()
-        patches = self.run_chat([wire("openai_compatible", "get_data_freshness", {})] * 2)
-        with patches[0], patches[1] as source, patches[2], patches[3] as http:
-            with self.assertRaises(AiError) as error:
-                chat.answer({"clientRequestId": "stubborn", "message": "查询"}, self.owner, "stubborn")
-            self.assertEqual((error.exception.code, error.exception.status), ("ai_chat_not_dispatched", 409))
-            self.assertEqual(error.exception.__cause__.code, "tool_limit_exceeded")
-            self.assertEqual(source.call_count, 1)
-            self.assertEqual(http.call_count, 2)
+    def test_provider_ignoring_tool_choice_none_on_final_round_still_answers(self):
+        # A model that ignores tool_choice=none on the configured last round
+        # (ordinal == max_tool_rounds) must not blow the for-else "model tool
+        # rounds exceeded" 409: every further round would hit the same
+        # final_turn rejection, so the turn finishes gracefully instead.
+        for protocol, expected_tool_choice in [("openai_compatible", "none"), ("anthropic", {"type": "none"})]:
+            with self.subTest(protocol=protocol):
+                self.model.protocol = protocol
+                self.model.max_tool_rounds = 2
+                self.model.save()
+                responses = [wire(protocol, "get_data_freshness", {})] * 2
+                patches = self.run_chat(responses)
+                with patches[0], patches[1] as source, patches[2], patches[3] as http:
+                    answer = chat.answer({"clientRequestId": f"stubborn-{protocol}", "message": "查询"}, self.owner, f"stubborn-{protocol}")
+                    self.assertEqual(answer["outcome"], "answered")
+                    self.assertEqual(source.call_count, 1)
+                    self.assertEqual(http.call_count, 2)
+                    final_body = http.call_args.args[1]
+                    self.assertEqual(final_body["tool_choice"], expected_tool_choice)
+                    self.assertIn("tools", final_body)
+                self.assertEqual(
+                    m.AiToolAuditLogs.objects.get(request_id=f"stubborn-{protocol}", status="denied",
+                                                   error_code="tool_limit_exceeded").provider_call_id,
+                    "fixture-call")
 
     def test_glm_tool_turn_preserves_reasoning_only_in_live_transcript(self):
         self.model.model_name = "glm-5.2"

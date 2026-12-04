@@ -1593,7 +1593,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     remaining_calls = {name: min(available, total_limit - total) for name, available in remaining_calls.items()}
                 exhaustable = {name: available for name, available in remaining_calls.items() if 0 < available}
                 if exhaustable and not final_turn:
-                    notice_parts.append("本次提问各工具剩余最多调用次数（含参数失败，请复用已有结果）："
+                    notice_parts.append("本次提问各工具剩余最多调用次数（含参数失败，请复用已有结果，以本条为准，覆盖之前任何剩余次数提示）："
                         + "；".join(f"{name} {available} 次" for name, available in exhaustable.items()))
                 if final_turn:
                     notice_parts.append("本轮只生成最终回答，不再调用工具。请依据已有成功查询说明结论、来源和缺口；若没有可用结果，明确说明未能取得数据并建议缩小问题，不得编造。")
@@ -1607,7 +1607,14 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     "modelId": model.id, "ordinal": ordinal,
                     "phase": "final" if final_turn else "query",
                     "thinkingParameter": "disabled" if model.protocol == "openai_compatible" and model.reasoning_mode == "disabled" else "omitted",
-                    "toolsOffered": len(offered_tools),
+                    # toolsOffered keeps its original meaning: tools the model
+                    # could actually have called this round (0 on the final
+                    # turn, where tool_choice=none makes every one of them
+                    # uncallable). toolsSentInBody is the new A1 behavior: the
+                    # tools array is still sent on every round for cache
+                    # stability, even though it can't be invoked.
+                    "toolsOffered": 0 if final_turn else len(offered_tools),
+                    "toolsSentInBody": len(offered_tools),
                 }
                 from .provider_contract import PROVIDER_ADAPTER_VERSION, InvalidProviderResponse
                 provider_arguments["adapterVersion"] = PROVIDER_ADAPTER_VERSION
@@ -1679,7 +1686,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     execution["providerCalls"] += 1
                     with transport.provider_send_fence(commit_send if dingtalk_session is None else None), \
                          provider.conversation_session(conv.id):
-                        response = provider.turn(model, frames, turn_system, offered_tools, retain_reasoning=True, **stream_options)
+                        response = provider.turn(model, frames, turn_system, offered_tools, retain_reasoning=True,
+                                                   tools_disabled=final_turn, **stream_options)
                     last_confirmed_dispatch = ordinal
                     live(receipt.id)
                     if scheduled_analysis is not None and (response["calls"] or response.get("truncated") or len(response["text"]) > 48000):
@@ -1724,7 +1732,12 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         # or replaying a timeout / unknown paid dispatch.
                         empty_finalization_used = True
                         finish_only = True
-                        system += "\n上一轮已结束但没有生成正文。本轮直接依据已取得结果给出简短最终回答；没有取得所需数据时明确说明缺口。"
+                        # Appended as a trailing message (not += system) so the
+                        # cached system prefix stays byte-identical (A1); the
+                        # next iteration's own final_turn notice (added where
+                        # notice_parts is built) is separate wording, so this
+                        # is not a duplicate.
+                        frames = _append_round_notice(frames, "\n上一轮已结束但没有生成正文。本轮直接依据已取得结果给出简短最终回答；没有取得所需数据时明确说明缺口。")
                         continue
                     if (scheduled_analysis is not None and isinstance(error, transport.ProviderHttpError)
                             and error.code == "provider_rate_limited"
@@ -1757,17 +1770,20 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     )
                 live(receipt.id)
                 frames.append(response["frame"])
-                if not response["calls"]:
-                    final_text = response["text"].strip()
+                def _finalize_from_text(provider_text):
+                    nonlocal reply
+                    final_text = provider_text.strip()
                     if lead_segments and dingtalk_session is None:
                         combined = "\n\n".join([*lead_segments, final_text]) if final_text else "\n\n".join(lead_segments)
                         reply = text(combined, "模型回复", MAX_REPLY_CHARACTERS)
                     else:
-                        reply = text(response["text"], "模型回复", MAX_REPLY_CHARACTERS)
+                        reply = text(provider_text, "模型回复", MAX_REPLY_CHARACTERS)
                     if dingtalk_session is not None and len(reply) > 48000:
                         reply = reply[:47900] + "\n（达到渠道正文上限，请缩小范围继续提问。）"
                         execution["outputTruncated"] = True
                         execution["stopReason"] = "channel_limit"
+                if not response["calls"]:
+                    _finalize_from_text(response["text"])
                     break
                 if response["text"].strip() and dingtalk_session is None and len(lead_segments) < 4:
                     lead_segments.append(response["text"].strip()[:2000])
@@ -1857,6 +1873,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     executed = {idx: _invoke_readonly_tool(call) for idx, call, _, _ in runnable_calls}
 
                 batch_failed_keys = set()  # A2: one increment per distinct (name, code) this batch
+                batch_succeeded_names = set()  # A2: a success anywhere in the batch wins over an earlier failure
                 for idx, call, entry, summary in runnable_calls:
                     result, tool_ms = executed[idx]
                     if result.get("auditStatus") == "unavailable":
@@ -1883,12 +1900,17 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     outputs[idx] = result
                     if ok:
                         # A success breaks any failure streak this tool was building.
+                        batch_succeeded_names.add(call["name"])
                         for key in [k for k in error_streaks if k[0] == call["name"]]:
                             del error_streaks[key]
                     else:
                         error = result.get("error") if isinstance(result.get("error"), dict) else {}
                         code = error.get("code") if isinstance(error.get("code"), str) else "unknown_error"
                         batch_failed_keys.add((call["name"], code))
+                # A tool that succeeded anywhere in this same batch had its
+                # streaks cleared above; never let an earlier failure in the
+                # same batch increment them right back up.
+                batch_failed_keys = {key for key in batch_failed_keys if key[0] not in batch_succeeded_names}
                 for key in batch_failed_keys:
                     error_streaks[key] = error_streaks.get(key, 0) + 1
                     if error_streaks[key] >= SAME_ERROR_STREAK_LIMIT:
@@ -1900,6 +1922,24 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     frames = _append_round_notice(frames,
                         f"\n工具 {same_error_halt['name']} 已连续 {SAME_ERROR_STREAK_LIMIT} 次返回同一错误（{same_error_halt['code']}），"
                         "本轮停止调用该工具。请基于已有成功结果直接给出最终回答，在回答中说明停在该工具及最后一次的错误，不得重试。")
+                if final_turn:
+                    # tools_disabled (tool_choice=none) should have kept a
+                    # compliant provider from emitting any calls here; every
+                    # one of them was rejected above regardless. A further
+                    # round would face the same final_turn and the same
+                    # rejection, so finish now from whatever text/evidence is
+                    # already available instead of spending (and exhausting)
+                    # the remaining configured rounds and raising the
+                    # "model tool rounds exceeded" 409 for a round that could
+                    # never have produced a different outcome.
+                    salvage_text = response["text"]
+                    if not salvage_text.strip() and not (lead_segments and dingtalk_session is None):
+                        # Nothing usable to show (no lead-in commentary, no
+                        # final text): say so plainly rather than letting the
+                        # empty-reply validator in _finalize_from_text raise.
+                        salvage_text = "本轮工具调用额度已用完，模型未在限制内生成可用的文字回答，暂无法给出结论。"
+                    _finalize_from_text(salvage_text)
+                    break
             else:
                 raise AiError("模型工具轮数超限", "tool_limit_exceeded", 409)
             if tool_steps:
