@@ -944,7 +944,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <p>{modeValue} · {detail ? connLabel : "待发消息自动创建"}</p>
           <small>{detail?.session.shopSelection ? `限定店铺：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "按当前账号授权的数据范围执行只读查询与文件分析。"}</small>
           <h4>上下文占用</h4>
-          <p>约 {shownPiCtxPercent}%</p>
+          <p>上下文：{shownPiCtxPercent}% · 已用 {typeof status?.contextUsedTokens === "number" ? status.contextUsedTokens.toLocaleString() : "—"} / 窗口 {typeof status?.contextWindowTokens === "number" ? status.contextWindowTokens.toLocaleString() : "—"} token{typeof status?.contextCachedTokens === "number" ? ` · 缓存读 ${status.contextCachedTokens.toLocaleString()} token` : ""}</p>
           {detail && !frozen && (
             <div className="ai-pi-detail-actions">
               <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void workspaceRef.current?.submit("compact"); }}>压缩历史上下文</button>

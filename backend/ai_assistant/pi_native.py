@@ -9,9 +9,9 @@ import os
 from datetime import timedelta
 
 from django.utils import timezone
-from django.db.models import JSONField, OuterRef, Q, Subquery
+from django.db.models import Count, F, JSONField, OuterRef, Q, Subquery, Window
 from django.db.models.fields.json import KeyTextTransform
-from django.db.models.functions import Cast
+from django.db.models.functions import Cast, RowNumber
 from sales.auth import Principal
 from . import pi_service as service
 from .pi_models import (PiNativeState, PiAgent, PiPlanRevision, PiAgentMessage,
@@ -681,6 +681,70 @@ def control(session_id, body, principal):
             "native": snapshot(session), "control": control_record(old), "replayed": replayed}
 
 
+def _agents_usage(member_ids):
+    """Per-subagent usage, batched so N subagents cost a fixed number of
+    queries, not one each. Token/model figures come from the most recent
+    model dispatch of that subagent's current generation; tool/business
+    call counts are a grouped aggregate over the same window. Anything the
+    dispatch ledger does not carry is left absent so the caller renders
+    "—" rather than a fabricated number.
+    """
+    from .models import AiModels
+    from .model_capabilities import usage_numbers
+    if not member_ids:
+        return {}
+    member_ids = list(member_ids)[:100]
+    tool_counts = {row["operation__session_id"]: row["count"] for row in
+        PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"),
+            kind__in=["tool", "business"]).values("operation__session_id").annotate(count=Count("id"))}
+    # Rank by partition so one query returns exactly the earliest spawn
+    # message per subagent, regardless of how many other messages exist —
+    # a plain slice could let one chatty subagent crowd another out.
+    task_texts = {row["to_session_id"]: row["message"] for row in
+        PiAgentMessage.objects.filter(to_session_id__in=member_ids, kind="spawn")
+            .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("to_session_id")], order_by=[F("seq").asc()]))
+            .filter(_rank=1).values("to_session_id", "message")}
+    # Same rationale for each subagent's latest model dispatch: partition by
+    # session so the query returns one row per subagent, not a slice that a
+    # single long-lived subagent's dispatch history could crowd out.
+    latest_by_session = {row["operation__session_id"]: row for row in
+        PiDispatch.objects.filter(operation__session_id__in=member_ids, operation__generation=F("operation__session__generation"), kind="model")
+            .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("operation__session_id")], order_by=[F("created_at").desc(), F("id").desc()]))
+            .filter(_rank=1)
+            .values("operation__session_id", "status", "usage_json", "created_at", "completed_at", "operation__model_id", "operation__model_version")}
+    model_ids = {row["operation__model_id"] for row in latest_by_session.values() if row["operation__model_id"]}
+    models = {model.id: model for model in AiModels.objects.filter(id__in=model_ids).only("id", "name", "model_name", "version")}
+    active_rows = {row["id"]: row["active_operation_id"] for row in
+        PiSession.objects.filter(id__in=member_ids).values("id", "active_operation_id")}
+    active_operation_ids = [value for value in active_rows.values() if value]
+    active_created_at = {row["id"]: row["created_at"] for row in
+        PiOperation.objects.filter(id__in=active_operation_ids).values("id", "created_at")} if active_operation_ids else {}
+    result = {}
+    for member_id in member_ids:
+        row = latest_by_session.get(member_id)
+        model_name, input_tokens, output_tokens, cached_tokens, elapsed_seconds = None, None, None, None, None
+        if row:
+            try: raw_usage = json.loads(row["usage_json"])
+            except (ValueError, TypeError): raw_usage = {}
+            measured = usage_numbers(raw_usage if isinstance(raw_usage, dict) else {})
+            input_tokens, output_tokens = measured.get("inputTokens"), measured.get("outputTokens")
+            cached_tokens = measured.get("cachedInputTokens")
+            model = models.get(row["operation__model_id"])
+            if model and model.version == row["operation__model_version"]:
+                model_name = model.name or model.model_name
+            if row["completed_at"]:
+                elapsed_seconds = max(0, round((row["completed_at"] - row["created_at"]).total_seconds()))
+        active_operation_id = active_rows.get(member_id)
+        running_since = active_created_at.get(active_operation_id) if active_operation_id else None
+        if running_since:
+            elapsed_seconds = max(0, round((timezone.now() - running_since).total_seconds()))
+        result[member_id] = {"modelName": model_name, "toolCalls": tool_counts.get(member_id, 0),
+            "inputTokens": input_tokens, "outputTokens": output_tokens, "cachedInputTokens": cached_tokens,
+            "elapsedSeconds": elapsed_seconds, "running": running_since is not None,
+            "taskPreview": (task_texts.get(member_id, "") or "")[:500]}
+    return result
+
+
 def snapshot(session):
     if session.status == "frozen":
         return {}
@@ -695,7 +759,7 @@ def snapshot(session):
         return {}
     # Read paths never return descendants after a principal scope change.
     plans = visible_plans(session, state)
-    agents = []
+    members = []
     for agent in _members(state).order_by("created_at")[:100]:
         member = agent.session
         if member.owner_email != session.owner_email or member.actor_role != session.actor_role or not scope_covers(json.loads(session.scope_json), member.scope_json):
@@ -703,12 +767,26 @@ def snapshot(session):
         settings = json.loads(agent.settings_json)
         if member.id != root.id and (settings.get("rootEpoch") != root.epoch or settings.get("rootGeneration") != root.generation):
             continue
-        last_operation = PiOperation.objects.filter(session=member).order_by("-seq").first()
-        queue_cursor = json.loads(last_operation.payload_json).get("messageCursor", 0) if last_operation else 0
+        members.append((agent, member, settings))
+    # One query for every member's latest operation (ranked by session,
+    # highest seq first) instead of a per-agent lookup: keeps snapshot's
+    # query count fixed regardless of how many subagents exist. Ranking
+    # (rather than a plain slice) also keeps one long-lived session's
+    # operation history from crowding another session's row out.
+    last_operation_rows = {row["session_id"]: row["payload_json"] for row in
+        PiOperation.objects.filter(session_id__in=[m.id for _, m, _ in members])
+            .annotate(_rank=Window(expression=RowNumber(), partition_by=[F("session_id")], order_by=[F("seq").desc()]))
+            .filter(_rank=1).values("session_id", "payload_json")}
+    agents = []
+    for agent, member, settings in members:
+        queue_cursor = json.loads(last_operation_rows.get(member.id, "{}")).get("messageCursor", 0)
         agents.append({"id": member.id, "sessionId": member.id, "parentSessionId": agent.parent_session_id,
             "title": member.title, "status": agent.lifecycle if agent.lifecycle != "open" else member.status,
             "activeOperationId": member.active_operation_id, "modelId": settings.get("modelId", ""),
             "thinkingLevel": settings.get("thinkingLevel", ""), "dependencies": json.loads(agent.dependencies_json), "queueCursor": queue_cursor})
+    usage_by_member = _agents_usage([a["id"] for a in agents])
+    for a in agents:
+        a["usage"] = usage_by_member.get(a["id"])
     messages, message_bytes = [], 0
     message_rows = visible_messages(session, state, root)
     for m in message_rows[:100]:
