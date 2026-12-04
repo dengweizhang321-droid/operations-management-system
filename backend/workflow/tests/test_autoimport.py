@@ -62,16 +62,34 @@ PROMOTION_CUTMEAT_RULE = {
     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
     "enabled": True,
 }
+MARKET_RULE = {
+    "ruleKey": "jd-market-ranking-daily",
+    "chain": "jd_market",
+    "accountKey": "jd-cuizhiwang-dengweizhang",
+    "sources": [
+        "commercial_water_purifier",
+        "commercial_water_boiler_milk_foamer",
+        "commercial_cooking_machine",
+        "commercial_meat_cutter",
+        "commercial_vegetable_cutter",
+        "commercial_dishwasher",
+        "commercial_grinder_pulverizer",
+    ],
+    "schedule": {"kind": "daily", "at": "10:30"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
 # Used for tests that only care about one chain at a time: a due jd_logistics
 # task would otherwise be claimed ahead of the promotion task under test
 # (both rules are due by the mid-morning instants these tests freeze time at),
 # since tick_and_claim orders purely by created_at across every chain.
-RULES = {"rules": [LOGISTICS_RULE, PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
+RULES = {"rules": [LOGISTICS_RULE, PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE, MARKET_RULE]}
 PROMOTION_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
 # Isolates a test to the single equipment rule/subject so the (unrelated,
 # different-subject) cutmeat rule cannot be claimed instead and mask what
 # the test is actually checking.
 EQUIPMENT_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE]}
+MARKET_ONLY_RULES = {"rules": [MARKET_RULE]}
 
 
 @contextmanager
@@ -107,9 +125,9 @@ class LoadRulesTests(TestCase):
     def test_accepts_multiple_chains(self):
         with _rules_file():
             rules = autoimport.load_rules()
-        self.assertEqual({rule["chain"] for rule in rules}, {"jd_logistics", "jd_promotion"})
+        self.assertEqual({rule["chain"] for rule in rules}, {"jd_logistics", "jd_promotion", "jd_market"})
         self.assertEqual({rule["ruleKey"] for rule in rules},
-                          {"jd-logistics-daily", "jd-promotion-equipment-daily", "jd-promotion-cutmeat-daily"})
+                          {"jd-logistics-daily", "jd-promotion-equipment-daily", "jd-promotion-cutmeat-daily", "jd-market-ranking-daily"})
 
     def test_rejects_unknown_chain(self):
         bad = {"rules": [{**RULES["rules"][0], "chain": "jd_unknown_chain"}]}
@@ -304,6 +322,139 @@ class JdPromotionRuleTests(TestCase):
         self.assertIsNotNone(second)
         self.assertIsNone(third)  # Nothing else due.
         self.assertNotEqual(first["accountKey"], second["accountKey"])
+
+
+class JdMarketRuleTests(TestCase):
+    """New jd_market rule (docs/jd-market-task-queue-20261204/方案.md): 7
+    category sources, each reported independently, no notify pairing, empty
+    credential-risk set (same shape as jd_promotion's profile)."""
+
+    def test_due_task_created_with_seven_sources_and_jd_market_module_keys(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["chain"], "jd_market")
+        self.assertEqual(claimed["ruleKey"], "jd-market-ranking-daily")
+        self.assertEqual(sorted(claimed["sources"]), sorted(MARKET_RULE["sources"]))
+        results = AutomationModuleResult.objects.filter(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(
+            sorted(result.module_key for result in results),
+            sorted(f"jd_market.{source}" for source in MARKET_RULE["sources"]),
+        )
+
+    def test_all_seven_sources_succeeded_is_finished_complete(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+
+    def test_one_of_seven_failed_is_finished_partial_not_fully_succeeded(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            sources = claimed["sources"]
+            for source in sources[:-1]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": sources[-1], "status": "failed", "stage": "2026-12-01",
+                "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "finished", "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+
+    def test_zero_of_seven_succeeded_is_failed(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed", "stage": "2026-12-01",
+                    "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        self.assertEqual(run.plan_summary["finalOutcome"], "failed")
+
+    def test_needs_human_never_auto_retried_even_after_retry_interval_elapses(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "needs_human", "errorClass": "JD_MARKET_LOGIN_MANUAL_ACTION",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "needs_human")
+        # jd_market's credentialRiskErrorClasses is empty (like jd_promotion's),
+        # so needs_human never stamps noAutoRetry -- it is already excluded from
+        # _requeue_due_retries by overall_status alone.
+        self.assertIsNone(run.plan_summary.get("noAutoRetry"))
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 14, 0)):
+            autoimport.tick_and_claim("helper-5791")
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "needs_human")
+
+    def test_ordinary_failure_is_requeued_after_retry_interval(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed", "stage": "2026-12-01",
+                    "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNone(retried)  # Before retry.intervalMinutes (60) elapses, nothing else is due.
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "failed")
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 31)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried["ruleKey"], "jd-market-ranking-daily")
+        # Retry only re-offers the sources that failed last time (all seven, here).
+        self.assertEqual(sorted(retried["sources"]), sorted(MARKET_RULE["sources"]))
+
+    def test_partial_retry_only_re_offers_the_still_failed_sources(self):
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            sources = claimed["sources"]
+            for source in sources[:-1]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": sources[-1], "status": "failed", "stage": "2026-12-01",
+                "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "finished", "errorClass": "JD_MARKET_AUTOIMPORT_FAILED",
+            })
+        with _rules_file(MARKET_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 31)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried["sources"], [sources[-1]])
+        self.assertEqual(sorted(retried["completedSources"]), sorted(sources[:-1]))
+
+    def test_market_rule_has_no_notify_pair_and_empty_credential_risk_set(self):
+        profile = autoimport._chain_profile("jd_market")
+        self.assertEqual(profile["notifyPair"], ())
+        self.assertEqual(profile["credentialRiskErrorClasses"], frozenset())
 
 
 class SameAccountMutualExclusionRaceTests(TestCase):

@@ -6,6 +6,9 @@ import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLo
 import { jdPromotionAutoimportRoute, jdPromotionAutoimportAccountKeyHeader, jdPromotionAutoimportAttemptIdHeader, jdPromotionAutoimportChainHeader,
   jdPromotionAutoimportCompletedSourcesHeader, jdPromotionAutoimportLogicalRunIdHeader, jdPromotionAutoimportPlanDateHeader, jdPromotionAutoimportRuleKeyHeader,
   jdPromotionAutoimportSourcesHeader, type JdPromotionAutoimportTask } from "./jd-promotion-runner";
+import { jdMarketAutoimportRoute, jdMarketAutoimportAccountKeyHeader, jdMarketAutoimportAttemptIdHeader, jdMarketAutoimportChainHeader,
+  jdMarketAutoimportCompletedSourcesHeader, jdMarketAutoimportLogicalRunIdHeader, jdMarketAutoimportPlanDateHeader, jdMarketAutoimportRuleKeyHeader,
+  jdMarketAutoimportSourcesHeader, type JdMarketAutoimportTask } from "./jd-market-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
@@ -61,7 +64,7 @@ type ClaimedTask = {
  * configuration error (a rule in autoimport_rules.json naming a chain this
  * poller does not know how to run) -- pollOnce treats it as a claim failure
  * and abandons, never silently drops or mis-routes it. */
-const CHAIN_ROUTES: Record<string, {
+export const CHAIN_ROUTES: Record<string, {
   workflowKey: string; route: string;
   buildHeaders: (task: ClaimedTask) => Record<string, string> | null;
 }> = {
@@ -88,6 +91,19 @@ const CHAIN_ROUTES: Record<string, {
         [jdPromotionAutoimportAccountKeyHeader]: promotionTask.accountKey, [jdPromotionAutoimportPlanDateHeader]: promotionTask.planDate,
         [jdPromotionAutoimportSourcesHeader]: promotionTask.sources.join(","),
         [jdPromotionAutoimportCompletedSourcesHeader]: promotionTask.completedSources.join(","),
+      };
+    },
+  },
+  jd_market: {
+    workflowKey: "jd-market", route: jdMarketAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const marketTask = task as unknown as JdMarketAutoimportTask;
+      return {
+        [jdMarketAutoimportLogicalRunIdHeader]: marketTask.logicalRunId, [jdMarketAutoimportAttemptIdHeader]: marketTask.attemptId,
+        [jdMarketAutoimportRuleKeyHeader]: marketTask.ruleKey, [jdMarketAutoimportChainHeader]: marketTask.chain,
+        [jdMarketAutoimportAccountKeyHeader]: marketTask.accountKey, [jdMarketAutoimportPlanDateHeader]: marketTask.planDate,
+        [jdMarketAutoimportSourcesHeader]: marketTask.sources.join(","),
+        [jdMarketAutoimportCompletedSourcesHeader]: marketTask.completedSources.join(","),
       };
     },
   },
@@ -251,7 +267,7 @@ export type AutoimportScheduler = { stop: () => void };
 /** Starts the 10-second poller. No-op (returns a stop() that does nothing) when
  * `TERUISI_AUTOIMPORT_POLLER=off`. Must be called from the helper's main thread,
  * after `serveIsolatedHelper` is already listening on `deps.helperPort`. Polls
- * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion) --
+ * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion, jd_market) --
  * there is exactly one poller, not one per chain, matching the single shared
  * `legacy` coordination slot and global Chromium lock every chain's tasks run
  * under. */
