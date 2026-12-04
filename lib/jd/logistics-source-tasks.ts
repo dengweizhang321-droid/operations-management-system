@@ -100,10 +100,14 @@ export function jhLogisticsFilenameMatches(task: JhLogisticsTask, scope: JdLogis
   const kind = scope.sourceKind;
   if (kind !== "realtime_inventory" && kind !== "inventory_snapshot") return false;
   const day = scope.rangeStart;
+  // JH names realtime exports with a zero-padded month/day (observed 2026-12-04:
+  // "仓储-实时库存监控明细表2026年12月04日"); older exports were unpadded. Accept exactly
+  // these two spellings of the same scope date, nothing looser.
   const expected = kind === "realtime_inventory"
-    ? `仓储-实时库存监控明细表${Number(day.slice(0, 4))}年${Number(day.slice(5, 7))}月${Number(day.slice(8, 10))}日`
-    : `仓储监控-库存快照监控_分仓_${day.replaceAll("-", ".")}-${logisticsDayAfter(scope.rangeEnd, -1).replaceAll("-", ".")}`;
-  return task.filesName.replace(/\.xlsx$/i, "") === expected && task.sourceMenu === jhLogisticsSourceMenus[kind] && task.systemSource === "数据看板";
+    ? [`仓储-实时库存监控明细表${Number(day.slice(0, 4))}年${Number(day.slice(5, 7))}月${Number(day.slice(8, 10))}日`,
+      `仓储-实时库存监控明细表${day.slice(0, 4)}年${day.slice(5, 7)}月${day.slice(8, 10)}日`]
+    : [`仓储监控-库存快照监控_分仓_${day.replaceAll("-", ".")}-${logisticsDayAfter(scope.rangeEnd, -1).replaceAll("-", ".")}`];
+  return expected.includes(task.filesName.replace(/\.xlsx$/i, "")) && task.sourceMenu === jhLogisticsSourceMenus[kind] && task.systemSource === "数据看板";
 }
 /** The observed JH contract orders page one by descending ID and createTime.
  * A baseline-ID anchor proves the new prefix was not truncated at row ten. */

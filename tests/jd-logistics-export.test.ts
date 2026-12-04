@@ -104,6 +104,14 @@ test("JH exact filenames, source enums, late old IDs, department and truncation 
     assert.equal(selectJhLogisticsTask(page([task(101, changes)]), before, scope, sourceWindow), undefined);
   }
   assert.equal(selectJhLogisticsTask(page([task(99)]), before, scope, sourceWindow), undefined);
+  // JH zero-pads month/day in realtime names (2026-12-04 observation); same scope date only.
+  const singleDigit = { ...scope, rangeStart: "2026-12-04", rangeEnd: "2026-12-05" };
+  for (const filesName of ["仓储-实时库存监控明细表2026年12月04日", "仓储-实时库存监控明细表2026年12月4日"]) {
+    assert.equal(selectJhLogisticsTask(page([task(101, { filesName })]), before, singleDigit, sourceWindow)?.id, 101);
+  }
+  for (const filesName of ["仓储-实时库存监控明细表2026年12月14日", "仓储-实时库存监控明细表2026年12月004日", "仓储-实时库存监控明细表20261204"]) {
+    assert.equal(selectJhLogisticsTask(page([task(101, { filesName })]), before, singleDigit, sourceWindow), undefined);
+  }
   assert.throws(() => selectJhLogisticsTask(page([task(102), task(101)]), before, scope, sourceWindow), /TASK_AMBIGUOUS/);
   const tenNew = Array.from({ length: 10 }, (_, index) => task(120 - index));
   assert.throws(() => selectJhLogisticsTask(page(tenNew, 1443), before, scope, sourceWindow), /PREFIX_TRUNCATED/);
