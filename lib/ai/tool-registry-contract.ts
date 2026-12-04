@@ -61,6 +61,13 @@ export type AiToolEntry = {
   name: string;
   title: string;
   description: string;
+  /**
+   * Optional condensed description, surfaced only by getVisibleToolCatalog
+   * when a caller opts in via preferShortDescription (currently only the MCP
+   * tools/list endpoint). Chat and every other consumer keep reading the full
+   * description. Capped at 120 characters; key constraints must stay legible.
+   */
+  shortDescription?: string;
   inputSchema: JsonSchema;
   annotations: AiToolAnnotations;
   risk: AiToolRisk;
@@ -115,6 +122,9 @@ export function validateToolRegistry(entries: readonly AiToolEntry[]): void {
     if (names.has(entry.name)) throw new Error(`AI 工具名称重复：${entry.name}`);
     names.add(entry.name);
     if (!entry.title.trim() || !entry.description.trim()) throw new Error(`AI 工具缺少标题或描述：${entry.name}`);
+    if (entry.shortDescription !== undefined && (!entry.shortDescription.trim() || Array.from(entry.shortDescription).length > 120)) {
+      throw new Error(`AI 工具 shortDescription 无效或超过 120 字：${entry.name}`);
+    }
     if (entry.inputSchema.type !== "object" || !isRecord(entry.inputSchema.properties)) {
       throw new Error(`AI 工具 schema 必须声明 object/properties：${entry.name}`);
     }
@@ -191,11 +201,17 @@ export function getAnthropicTools(principal: AppPrincipal, surface: AiToolSurfac
   }));
 }
 
-export function getVisibleToolCatalog(principal: AppPrincipal, surface: AiToolSurface, entries: readonly AiToolEntry[]) {
+export function getVisibleToolCatalog(
+  principal: AppPrincipal,
+  surface: AiToolSurface,
+  entries: readonly AiToolEntry[],
+  options?: { preferShortDescription?: boolean },
+) {
+  const preferShort = options?.preferShortDescription === true;
   return getToolsForPrincipal(principal, surface, entries).map((entry) => ({
     name: entry.name,
     title: entry.title,
-    description: entry.description,
+    description: preferShort && entry.shortDescription ? entry.shortDescription : entry.description,
     inputSchema: entry.inputSchema,
     annotations: entry.annotations,
     risk: entry.risk,

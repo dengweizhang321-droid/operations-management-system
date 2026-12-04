@@ -17,6 +17,7 @@ const SERVER_INSTRUCTIONS = "这是运营管理系统的实时只读数据连接
 const MAX_BATCH_REQUESTS = 20;
 const MAX_BATCH_DURATION_MS = 30_000;
 const MAX_REQUEST_DURATION_MS = 12_000;
+const MAX_TOOL_RESULT_BYTES = 256 * 1024;
 
 type JsonRpcId = string | number | null;
 type JsonRpcRequest = {
@@ -119,7 +120,7 @@ async function handleRequest(
   }
   if (message.method === "ping") return rpcResult(id, {});
   if (message.method === "tools/list") {
-    return rpcResult(id, { tools: getVisibleToolCatalog(principal, "codex_mcp") });
+    return rpcResult(id, { tools: getVisibleToolCatalog(principal, "codex_mcp", undefined, { preferShortDescription: true }) });
   }
   if (message.method === "tools/call") {
     return handleToolCall(id, message.params, request, principal, signal);
@@ -155,8 +156,22 @@ async function handleToolCall(
   });
   const result = await runtime.execute(params.name, params.arguments);
   if (result.ok) {
+    const serialized = JSON.stringify(result.data);
+    // Each UTF-16 code unit encodes to 1-3 UTF-8 bytes. length*3 within budget
+    // proves the result fits; length over budget proves it does not. Only the
+    // range in between needs the exact TextEncoder count.
+    const tooLarge = serialized.length * 3 <= MAX_TOOL_RESULT_BYTES ? false
+      : serialized.length > MAX_TOOL_RESULT_BYTES ? true
+        : new TextEncoder().encode(serialized).length > MAX_TOOL_RESULT_BYTES;
+    if (tooLarge) {
+      return rpcResult(id, {
+        content: [{ type: "text", text: "结果过大，请缩小查询范围后重试。" }],
+        structuredContent: { error: { code: "tool_result_too_large", message: "结果过大，请缩小查询范围后重试。" } },
+        isError: true,
+      });
+    }
     return rpcResult(id, {
-      content: [{ type: "text", text: JSON.stringify(result.data) }],
+      content: [{ type: "text", text: serialized }],
       structuredContent: result.data,
       isError: false,
     });

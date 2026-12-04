@@ -104,6 +104,11 @@ def request_body(model, cfg, transcript, instructions, tools, extra):
     if tools:
         body["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
                           "parameters": t["inputSchema"], "strict": False} for t in tools]
+        # No tool_choice is sent for this protocol -- see provider.py's
+        # openai_compatible branch for why (same-ordinal retry would collide
+        # with AiChatProviderDispatches' UniqueConstraint on
+        # (receipt, dispatch_ordinal); the final_turn rejection + salvage-text
+        # fallback in chat.py is the only guard here).
     if extra:
         body["text"] = {"format": {"type": "json_schema", **extra["response_format"]["json_schema"]}}
     return body
