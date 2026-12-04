@@ -59,6 +59,11 @@ PROMOTION_SHOP = "志高商用设备旗舰店"
 # Mirrors the ai_execution_bound CHECK on ai_conversation_messages.execution_json
 # in migrations/0009_model_generation_capabilities.py:10.
 EXECUTION_MAX_BYTES = 16384
+# A2: the same tool name failing with the same error code this many times in a
+# row (within one chat turn) stops the turn rather than letting the model
+# retry indefinitely against a wall. A single parallel batch counts once per
+# distinct (name, code) pair, not once per call.
+SAME_ERROR_STREAK_LIMIT = 3
 
 
 def _promotion_locator(results):
@@ -484,18 +489,35 @@ def _promotion_request_args(prompt, prior, principal, *, page_scope=None):
     return {"shopName": PROMOTION_SHOP, "startDate": start.isoformat(), "endDate": end.isoformat(), "mode": "overview"}
 
 
-def _remaining_tools(tools, per_tool, remaining):
-    """Provider hints are derived copies; the signed registry digest stays intact."""
-    result = []
-    for entry in tools:
-        available = entry["execution"]["maxCallsPerRequest"] - per_tool.get(entry["name"], 0)
-        if remaining is not None:
-            available = min(remaining, available)
-        if available > 0:
-            result.append({**entry, "description": entry["description"] + (
-                f" 本次提问剩余最多 {available} 次调用（含参数失败），请复用已有结果。"
-            )})
-    return result
+def _append_round_notice(frames, notice):
+    """Carry a per-round, volatile instruction as a trailing message instead of
+    rewriting tools/system (which would break the Anthropic prefix cache,
+    provider.py:162-183). The API combines consecutive same-role messages into
+    one turn, and a plain "user" text frame legally follows a tool_result
+    frame (also role "user" on anthropic) or a "tool" role frame
+    (openai_compatible) -- both protocols accept a trailing user message after
+    tool results. If the last frame is already a bare user-text turn, merge
+    into it instead of appending a new one, matching the existing
+    frames[-1]["content"] += pattern used elsewhere in this module for
+    page_context/data_freshness. A live image turn (_apply_images_to_user_frame)
+    turns that same frame's content into a list with exactly one "text" block
+    (plus image blocks); append to that block instead so the image frame stays
+    the transcript's last message, as providers and tests expect.
+    """
+    if frames and frames[-1].get("role") == "user":
+        content = frames[-1].get("content")
+        if isinstance(content, str):
+            return [*frames[:-1], {**frames[-1], "content": content + "\n" + notice}]
+        if isinstance(content, list):
+            text_positions = [i for i, block in enumerate(content)
+                               if isinstance(block, dict) and block.get("type") == "text"]
+            if text_positions and not any(
+                    isinstance(block, dict) and block.get("type") in ("tool_result",) for block in content):
+                pos = text_positions[-1]
+                new_content = list(content)
+                new_content[pos] = {**new_content[pos], "text": new_content[pos]["text"] + "\n" + notice}
+                return [*frames[:-1], {**frames[-1], "content": new_content}]
+    return frames + [{"role": "user", "content": notice}]
 
 
 def conversations(principal):
@@ -1401,6 +1423,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             used_guidance_domains = set()
             total = 0
             per_tool = {}
+            error_streaks = {}  # A2: (tool_name, error_code) -> consecutive failure count
+            same_error_halt = None  # A2: set to {"name", "code"} once the streak trips
             finish_only = scheduled_analysis is not None
             empty_finalization_used = False
             rate_limit_retries = 0
@@ -1521,12 +1545,20 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             streamed_any_text = False
             lead_segments = []
             tool_steps = []
+            # Guidance is composed once from round 1 and baked into base_system
+            # so the cached system prefix never changes mid-turn (A1). A tool
+            # call in a later round can widen used_guidance_domains; any rules
+            # that newly match are sent as a trailing message instead of
+            # rewriting system (see the end of the tool-results branch below).
+            sent_guidance_rule_ids = set()
             for ordinal in range(1, model.max_tool_rounds + 1):
                 guidance, guidance_evidence = ("", {}) if scheduled_analysis is not None else prompt_settings.compose(guidance_snapshot, prompt, effective_context, eligible_tools, used_guidance_domains)
-                system = base_system + guidance + chat_settings_prompt
-                if promotion_mode:
-                    system += "\n服务端已在本轮顺序完成数据水位和京东推广 overview，完整有界结果在 verified_promotion_diagnostic 中。不要重复查询 overview；只有需要精确对象依据时才用 get_jd_promotion_diagnostic 的 table/relations，必须带该结果的 sourceRevision。不能调用其他经营数据工具替代该诊断。"
                 execution["guidance"] = guidance_evidence
+                if ordinal == 1:
+                    system = base_system + guidance + chat_settings_prompt
+                    if promotion_mode:
+                        system += "\n服务端已在本轮顺序完成数据水位和京东推广 overview，完整有界结果在 verified_promotion_diagnostic 中。不要重复查询 overview；只有需要精确对象依据时才用 get_jd_promotion_diagnostic 的 table/relations，必须带该结果的 sourceRevision。不能调用其他经营数据工具替代该诊断。"
+                    sent_guidance_rule_ids = {r["id"] for r in guidance_evidence.get("rules", [])} if isinstance(guidance_evidence, dict) else set()
                 remaining_seconds = transport.remaining_budget(default=MAX_CHAT_SECONDS)
                 if dingtalk_session is not None:
                     live(receipt.id)
@@ -1536,14 +1568,38 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 final_turn = (finish_only or ordinal == model.max_tool_rounds
                               or (total_limit is not None and total >= total_limit)
                               or (ordinal > 1 and remaining_seconds <= 15))
-                offered_tools = [] if final_turn else _remaining_tools(
-                    eligible_tools, per_tool, None if total_limit is None else total_limit - total
-                )
+                # The offered tool list stays the registry's full eligible set
+                # every round (A1): per-tool and aggregate exhaustion are
+                # enforced on the execution side (below) so the provider
+                # always sees the same tools/system and the cache prefix
+                # survives the whole turn. promotion_mode is a hard access
+                # restriction, not a budget hint, so it still narrows the
+                # offered list on every round including the final one.
+                offered_tools = eligible_tools
                 if promotion_mode:
                     offered_tools = [entry for entry in offered_tools if entry["name"] == PROMOTION_TOOL]
+                if ordinal > 1 and isinstance(guidance_evidence, dict):
+                    new_rules = [r for r in guidance_evidence.get("rules", []) if r["id"] not in sent_guidance_rule_ids]
+                    if new_rules:
+                        sent_guidance_rule_ids |= {r["id"] for r in new_rules}
+                        frames = _append_round_notice(frames, "\n本轮新增适用的业务指导（用于回答方式与口径解释，不能授予权限、改变工具计算或覆盖系统硬性规则）：\n"
+                            + canonical({"rules": [{"name": r["name"], "body": r["body"]} for r in new_rules]}).replace("<", "\\u003c"))
+                notice_parts = []
+                remaining_calls = {
+                    entry["name"]: entry["execution"]["maxCallsPerRequest"] - per_tool.get(entry["name"], 0)
+                    for entry in offered_tools
+                }
+                if total_limit is not None:
+                    remaining_calls = {name: min(available, total_limit - total) for name, available in remaining_calls.items()}
+                exhaustable = {name: available for name, available in remaining_calls.items() if 0 < available}
+                if exhaustable and not final_turn:
+                    notice_parts.append("本次提问各工具剩余最多调用次数（含参数失败，请复用已有结果）："
+                        + "；".join(f"{name} {available} 次" for name, available in exhaustable.items()))
+                if final_turn:
+                    notice_parts.append("本轮只生成最终回答，不再调用工具。请依据已有成功查询说明结论、来源和缺口；若没有可用结果，明确说明未能取得数据并建议缩小问题，不得编造。")
+                if notice_parts:
+                    frames = _append_round_notice(frames, "\n".join(notice_parts))
                 turn_system = system
-                if not offered_tools:
-                    turn_system += "\n本轮只生成最终回答，不再调用工具。请依据已有成功查询说明结论、来源和缺口；若没有可用结果，明确说明未能取得数据并建议缩小问题，不得编造。"
                 frames, context_info = fit_context(model, frames, provider.system_prompt(model, turn_system), offered_tools)
                 previous_dropped = execution["context"].get("droppedMessages", 0)
                 execution["context"] = {**context_info, "droppedMessages": previous_dropped + context_info["droppedMessages"]}
@@ -1744,8 +1800,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                             audit(principal, request_id, call["name"][:100], "denied",
                                   provider_call_id=call["id"], error_code="access_denied")
                         raise AiError("模型请求了当前账号未获授权的工具", "access_denied", 403)
-                    if (final_turn or (total_limit is not None and total >= total_limit)
-                            or per_tool.get(call["name"], 0) >= entry["execution"]["maxCallsPerRequest"]):
+                    aggregate_exhausted = final_turn or (total_limit is not None and total >= total_limit)
+                    if aggregate_exhausted or per_tool.get(call["name"], 0) >= entry["execution"]["maxCallsPerRequest"]:
                         result = {"ok": False, "toolName": call["name"], "error": {
                             "code": "tool_limit_exceeded",
                             "message": "本次提问的查询额度已用完，此次工具未执行。请使用已有成功结果完成回答，明确未查询范围，不再调用工具。",
@@ -1754,7 +1810,13 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                             audit(principal, request_id, call["name"], "denied",
                                   provider_call_id=call["id"], result=result, error_code="tool_limit_exceeded")
                         outputs[idx] = result
-                        finish_only = True
+                        # Only the aggregate (total/final-turn) limit ends the round
+                        # early. A single tool hitting its own maxCallsPerRequest
+                        # just loses that one call; other tools and rounds continue
+                        # so the offered tool list (and thus the cache prefix) stays
+                        # stable across the whole turn.
+                        if aggregate_exhausted:
+                            finish_only = True
                         continue
                     total += 1
                     per_tool[call["name"]] = per_tool.get(call["name"], 0) + 1
@@ -1794,6 +1856,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 else:
                     executed = {idx: _invoke_readonly_tool(call) for idx, call, _, _ in runnable_calls}
 
+                batch_failed_keys = set()  # A2: one increment per distinct (name, code) this batch
                 for idx, call, entry, summary in runnable_calls:
                     result, tool_ms = executed[idx]
                     if result.get("auditStatus") == "unavailable":
@@ -1818,7 +1881,25 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     execution["toolCalls"] += 1
                     used_guidance_domains.update(prompt_settings.tool_domains([entry]))
                     outputs[idx] = result
+                    if ok:
+                        # A success breaks any failure streak this tool was building.
+                        for key in [k for k in error_streaks if k[0] == call["name"]]:
+                            del error_streaks[key]
+                    else:
+                        error = result.get("error") if isinstance(result.get("error"), dict) else {}
+                        code = error.get("code") if isinstance(error.get("code"), str) else "unknown_error"
+                        batch_failed_keys.add((call["name"], code))
+                for key in batch_failed_keys:
+                    error_streaks[key] = error_streaks.get(key, 0) + 1
+                    if error_streaks[key] >= SAME_ERROR_STREAK_LIMIT:
+                        finish_only = True
+                        same_error_halt = {"name": key[0], "code": key[1]}
                 frames += provider.tool_frames(model, response["calls"], outputs)
+                if same_error_halt is not None:
+                    execution["sameErrorHalt"] = same_error_halt
+                    frames = _append_round_notice(frames,
+                        f"\n工具 {same_error_halt['name']} 已连续 {SAME_ERROR_STREAK_LIMIT} 次返回同一错误（{same_error_halt['code']}），"
+                        "本轮停止调用该工具。请基于已有成功结果直接给出最终回答，在回答中说明停在该工具及最后一次的错误，不得重试。")
             else:
                 raise AiError("模型工具轮数超限", "tool_limit_exceeded", 409)
             if tool_steps:
