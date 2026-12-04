@@ -64,7 +64,14 @@ function surface(value: unknown, marketV2Enabled = false): AiToolSurface {
   return value as AiToolSurface;
 }
 function entries(principal: AppPrincipal, value: unknown, marketV2Enabled = false) {
-  return getToolsForPrincipal(principal, surface(value, marketV2Enabled), getMarketV2EnabledRegistry(marketV2Enabled)).map(({ handler: _handler, ...entry }) => { void _handler; return entry; });
+  // shortDescription (MCP tools/list byte trim) postdates every existing
+  // caller of this function: Django's policyDigest and every stored ai_agent
+  // task summary are computed over the pre-existing key set, and Django's
+  // strict admission key set may later reject this field outright. Keep both
+  // this edge projection and canonicalAiEdge/policyDigest byte-stable by
+  // dropping it alongside handler.
+  return getToolsForPrincipal(principal, surface(value, marketV2Enabled), getMarketV2EnabledRegistry(marketV2Enabled))
+    .map(({ handler: _handler, shortDescription: _shortDescription, ...entry }) => { void _handler; void _shortDescription; return entry; });
 }
 async function dataset(body: Record<string, unknown>, principal: AppPrincipal) {
   exact(body, ["action", "dataset", "query"]);
