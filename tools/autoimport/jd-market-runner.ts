@@ -7,13 +7,15 @@ import { connectPlaywrightBrowser } from "../../lib/jackyun/playwright-client";
 import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../../lib/jackyun/cdp-client";
 import { getJdStore, type JdStore } from "../../lib/jd/store-registry";
 import { withJdChromiumRunLock, isJdChromiumRunLockBusyError } from "../../lib/jd/chromium-run-lock";
-import { ensureJdStoreAuthenticatedSession } from "../jd-saved-login";
-import { fillMissingImagesOnOpenPage, JD_MARKET_IMAGE_FILL_MAX_SKUS, type JdMarketImageFillResult } from "../../lib/market/jd-image-fill";
+import { ensureJdStoreAuthenticatedSession, JdLoginGateError } from "../jd-saved-login";
+import { fillMissingImagesOnOpenPage } from "../../lib/market/jd-image-fill";
 import {
   assertStoreIdentity,
   dismissRankingNotice,
   downloadRankingWorkbook,
+  fillMissingImagesBestEffort,
   importRankingFile,
+  installRequestCapture,
   inspectSignedChunk,
   isJdMarketRankingPageUrl,
   jdMarketRankingPageUrl,
@@ -149,16 +151,27 @@ export type CategoryOutcome = { status: "imported" | "failed"; stage: string; er
 
 /** Session-level needs_human: the whole login/verification/store-identity
  * state the shared Chromium profile is in is suspect, so every remaining
- * category/date would almost certainly hit the exact same wall. Matches the
- * real throw sites in `ensureJdStoreAuthenticatedSession` (`tools/jd-saved-
- * login.ts`'s `JdLoginGateError` messages: "出现验证码或安全验证"/"仍未完成
- * 登录，可能需要人工安全验证") and `assertStoreIdentity`/
- * `assertJdProductDetailStoreIdentity` ("店铺身份不一致") -- 方案.md §3 item 5
- * "安全验证、验证码、店铺身份不一致、登录失败 → 需人工，不自动重试". The
- * trailing "登录" alternative also catches any other login-stage failure that
- * does not carry one of the more specific phrases above. */
+ * category/date would almost certainly hit the exact same wall (方案.md §3
+ * item 5 "安全验证、验证码、店铺身份不一致、登录失败 → 需人工，不自动重试").
+ *
+ * Deliberately narrow (反审 阻断2): every real throw site in
+ * `ensureJdStoreAuthenticatedSession` (tools/jd-saved-login.ts) raises
+ * `JdLoginGateError`, caught here by `instanceof` rather than by re-matching
+ * its message text. `assertStoreIdentity` (via `assertJdProductDetailStore
+ * Identity`, lib/jd/product-detail-store-identity.ts) raises a plain `Error`
+ * only for an actual identity mismatch ("京东商智店铺身份不一致：预期...")
+ * -- matched by that exact phrase, NOT by the broader "店铺身份" substring,
+ * because `parseJdProductDetailStoreIdentity` raises a *different* plain
+ * Error ("店铺身份链接应唯一可见，实际识别 N 个") when the identity link
+ * simply hasn't rendered yet (a timing issue, not a wrong store) -- that one
+ * must fall through to ordinary failure and retry, not needs_human. A bare
+ * "|登录" alternative is also deliberately excluded: it would have wrongly
+ * caught ordinary page/navigation failures whose message merely contains
+ * the word "登录" ("登录后目标页面导航失败：HTTP 502", "登录后未回到唯一受控
+ * 榜单地址") without any actual login/verification problem. */
 export function sessionNeedsHuman(error: unknown) {
-  return error instanceof Error && /安全验证|验证码|人机验证|滑块验证|访问验证|登录身份不一致|店铺身份|登录/.test(error.message);
+  if (error instanceof JdLoginGateError) return true;
+  return error instanceof Error && /安全验证|验证码|人机验证|滑块验证|访问验证|登录身份不一致|京东商智店铺身份不一致/.test(error.message);
 }
 
 /** Browser-level failure: the shared Chromium/page itself is gone or
@@ -168,13 +181,34 @@ export function sessionNeedsHuman(error: unknown) {
  * Deliberately narrow (closed/crashed/disconnected target only, not "any
  * Playwright error"): an ordinary page-level business failure (missing
  * control, date not open, empty data, timeout) must still only fail its own
- * category and continue, per 方案.md §3 item 5's list of ordinary failures. */
+ * category and continue, per 方案.md §3 item 5's list of ordinary failures.
+ * Matches Playwright's real text ("Target page, context or browser has been
+ * closed", "Target crashed", "Browser has disconnected"). */
 export function browserLevelFailure(error: unknown) {
-  return error instanceof Error && /Target (?:page|context|browser) has been closed|Browser has disconnected|Target closed/i.test(error.message);
+  return error instanceof Error && /has been closed|Browser has disconnected|Target crashed|Target closed/i.test(error.message);
 }
 
+/** 反审 应修6: subdivides the ordinary-failure codes the legacy n8n path's
+ * own throw sites already distinguish, so a failed source's errorClass is
+ * diagnosable from the task row alone without reading a log. Every branch
+ * here still reports as an ordinary (retryable) failure -- none of these
+ * change needs_human/browser-level classification, which is decided earlier
+ * by sessionNeedsHuman/browserLevelFailure before this function is reached. */
 export function errorCode(error: unknown) {
-  return error instanceof Error && /^JD_MARKET_[A-Z_]+$/.test(error.message) ? error.message : "JD_MARKET_AUTOIMPORT_FAILED";
+  if (error instanceof Error && /^JD_MARKET_[A-Z_]+$/.test(error.message)) return error.message;
+  const message = error instanceof Error ? error.message : String(error);
+  if (/尚未开放/.test(message)) return "JD_MARKET_DATE_NOT_OPEN";
+  if (/暂无数据/.test(message)) return "JD_MARKET_NO_DATA";
+  if (/超时|timeout/i.test(message)) return "JD_MARKET_DOWNLOAD_TIMEOUT";
+  if (/不唯一|契约已变化|身份不一致/.test(message)) return "JD_MARKET_PAGE_CONTRACT_CHANGED";
+  return "JD_MARKET_AUTOIMPORT_FAILED";
+}
+
+/** First 300 chars of the raw error message, newlines collapsed -- appended
+ * to every failure log line so a stuck category is diagnosable from the
+ * helper's own stdout without reproducing it (反审 应修6 "可排查性"). */
+function errorMessage(error: unknown) {
+  return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300);
 }
 
 /** Any exception that escapes the per-category loop below -- a config/store
@@ -225,11 +259,11 @@ export type RunnerSession = (input: {
   imageHeartbeat: Heartbeat;
   fillImages?: typeof fillMissingImagesOnOpenPage;
   download?: RunnerDownload;
-  log: (source: string, stage: string, errorClass: string) => void;
+  log: (source: string, stage: string, errorClass: string, message: string) => void;
 }) => Promise<{
   outcomesBySource: Map<string, CategoryOutcome>;
   haltReason?: { kind: "human" | "browser"; errorClass: string };
-  imageFill?: { ok: boolean; result?: JdMarketImageFillResult; warning?: string };
+  imageFill?: Awaited<ReturnType<typeof fillMissingImagesBestEffort>>;
 }>;
 
 type RunnerDownload = (
@@ -330,7 +364,7 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
   let imageFillHeartbeatAttemptNotCurrent = false;
   let outcomesBySource: Map<string, CategoryOutcome>;
   let haltReason: { kind: "human" | "browser"; errorClass: string } | undefined;
-  let imageFillResult: { ok: boolean; result?: JdMarketImageFillResult; warning?: string } | undefined;
+  let imageFillResult: Awaited<ReturnType<typeof fillMissingImagesBestEffort>> | undefined;
 
   try {
     const sessionResult = await withJdChromiumRunLock("market-ranking", () => (options.session ?? defaultJdMarketSession)({
@@ -344,7 +378,7 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
         }
       },
       fillImages: options.fillImages, download: options.download,
-      log: (source, stage, errorClass) => console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${source} stage=${stage} errorClass=${errorClass}`),
+      log: (source, stage, errorClass, message) => console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${source} stage=${stage} errorClass=${errorClass} message=${message}`),
     }));
     outcomesBySource = sessionResult.outcomesBySource;
     haltReason = sessionResult.haltReason;
@@ -403,7 +437,7 @@ async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): Retu
   let haltReason: { kind: "human" | "browser"; errorClass: string } | undefined;
   let browser: Awaited<ReturnType<typeof connectPlaywrightBrowser>> | null = null;
   let ownsBrowser = false;
-  let imageFill: { ok: boolean; result?: JdMarketImageFillResult; warning?: string } | undefined;
+  let imageFill: Awaited<ReturnType<typeof fillMissingImagesBestEffort>> | undefined;
   try {
     const launched = await launchDedicatedChrome({
       executablePath: store.browser.executablePath,
@@ -423,6 +457,14 @@ async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): Retu
     if (blankPages.length !== 1) throw new Error("京东商品榜单专用 Chromium 本轮空白启动页不唯一。");
     const page = blankPages[0]!;
     await page.evaluate(() => { window.name = "teruisi-jd-market-ranking-autoimport"; });
+    // 反审 阻断1: must be installed before the first navigation, same order
+    // as the legacy n8n path (tools/jd-market-ranking-daily.ts's
+    // runJdMarketDailyPlan, "await installRequestCapture(page);" immediately
+    // before its own page.goto) -- downloadRankingWorkbook reads the
+    // captured native download request to verify its identity, and without
+    // this call that read always misses, failing every real download with
+    // "未捕获到京东新版行业榜单原生下载请求".
+    await installRequestCapture(page);
     const navigation = await page.goto(jdMarketRankingPageUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
     if (!navigation?.ok()) throw new Error(`京东商品榜单目标页面导航失败：HTTP ${navigation?.status() ?? "unknown"}`);
     await ensureJdStoreAuthenticatedSession(page, store);
@@ -444,11 +486,32 @@ async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): Retu
       outcomesBySource.set(item.source, result.outcome);
       haltReason = result.haltReason ?? haltReason;
     }
-    if (haltReason?.kind !== "browser") {
+    // 反审 应修4: only best-effort fill images when every category was
+    // actually attempted (no halt at all, human or browser) -- a session
+    // that stopped early (needs_human or browser-level) left the page/login
+    // state suspect or possibly gone, so attempting the fill there would at
+    // best waste the remaining time budget and at worst throw into a torn-
+    // down page; it never affects any source's own status either way.
+    if (!haltReason) {
       let timer: ReturnType<typeof setInterval> | undefined;
       try {
-        timer = setInterval(() => { void input.imageHeartbeat(); }, 60_000);
-        imageFill = await fillMissingImagesBestEffortInline(page, store, config, { request: input.request, baseUrl, fill: input.fillImages });
+        // 反审 应修3: the ticker callback must never let a rejection escape
+        // uncaught (would otherwise crash the whole helper process via
+        // unhandledRejection) -- input.imageHeartbeat already swallows
+        // AttemptNotCurrent internally, but this still wraps the call in its
+        // own .catch as defense-in-depth against any other failure mode.
+        timer = setInterval(() => {
+          input.imageHeartbeat().catch((error) => {
+            console.error(`[autoimport] image-fill heartbeat failed: ${errorMessage(error)}`);
+          });
+        }, 60_000);
+        // 反审 阻断1/应修4: reuses the exact same exported primitive the
+        // legacy n8n path calls (tools/jd-market-ranking-daily.ts's own
+        // fillMissingImagesBestEffort, which already enforces the 15-minute
+        // hard timeout via Promise.race) instead of a separate
+        // reimplementation, so the two paths cannot drift on that timeout or
+        // on how a fill failure is reported as a warning.
+        imageFill = await fillMissingImagesBestEffort(page, { baseUrl, shopId: store.shopId, shopName: store.shopName }, config, { request: input.request, fill: input.fillImages });
       } finally {
         if (timer) clearInterval(timer);
       }
@@ -483,7 +546,7 @@ async function runOneCategory(
       : browserLevelFailure(error) ? { kind: "browser" as const, errorClass: errorCode(error) }
       : undefined;
     const code = haltReason?.errorClass ?? errorCode(error);
-    input.log(item.source, "select_category", code);
+    input.log(item.source, "select_category", code, errorMessage(error));
     return { outcome: { status: "failed", stage: "select_category", errorClass: code, rowCount: 0 }, haltReason };
   }
   let lastRawFileSha256: string | undefined;
@@ -493,6 +556,12 @@ async function runOneCategory(
   let haltReason = priorHalt;
   for (const date of item.missingDates) {
     if (haltReason) break;
+    // 反审 应修8: heartbeat both before and after each date's download+import,
+    // not only before -- a single worst-case day (native download, signed
+    // inspection, import request) can run close to the 15-minute heartbeat-
+    // stale window on its own; the legacy n8n path never faced this because
+    // it heartbeats via the n8n execution itself, not a 15-minute backend
+    // timeout.
     await input.heartbeat();
     const chunk: JdMarketDailyChunk = { startDate: date, endDate: date, dates: [date] };
     try {
@@ -506,12 +575,17 @@ async function runOneCategory(
       lastRawFileSha256 = chunk.fileHash;
       lastBatchId = proof.batchId;
       rowCount += proof.rowCount;
+      await input.heartbeat();
+      // 反审 应修9: same per-import pacing the legacy n8n path applies
+      // (tools/jd-market-ranking-daily.ts's runJdMarketDailyPlan, "await
+      // identity.frame.waitForTimeout(config.requestDelayMs)").
+      await identity.frame.waitForTimeout(config.requestDelayMs);
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
       if (sessionNeedsHuman(error)) { haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" }; categoryFailureCode = haltReason.errorClass; break; }
       if (browserLevelFailure(error)) { haltReason = { kind: "browser", errorClass: errorCode(error) }; categoryFailureCode = haltReason.errorClass; break; }
       categoryFailureCode = errorCode(error);
-      input.log(item.source, date, categoryFailureCode);
+      input.log(item.source, date, categoryFailureCode, errorMessage(error));
     }
   }
   if (haltReason) {
@@ -540,23 +614,4 @@ async function runOneCategory(
     };
   }
   return { outcome: { status: "imported", stage: item.missingDates.at(-1) ?? "", rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId } };
-}
-
-async function fillMissingImagesBestEffortInline(
-  page: Page,
-  store: Pick<JdStore, "shopId" | "shopName">,
-  config: Pick<JdMarketDailyConfig, "requestDelayMs">,
-  options: { request?: typeof fetch; fill?: typeof fillMissingImagesOnOpenPage; baseUrl?: string },
-) {
-  try {
-    const result = await (options.fill ?? fillMissingImagesOnOpenPage)(page, store, {
-      baseUrl: options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000",
-      request: options.request,
-      maxSkus: JD_MARKET_IMAGE_FILL_MAX_SKUS,
-      delayMs: config.requestDelayMs,
-    });
-    return { ok: true as const, result };
-  } catch (error) {
-    return { ok: false as const, warning: (error instanceof Error ? error.message : String(error)).slice(0, 300) };
-  }
 }

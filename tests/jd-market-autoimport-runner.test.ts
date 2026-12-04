@@ -3,10 +3,13 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import type { JdStore } from "../lib/jd/store-registry";
+import { JdLoginGateError } from "../tools/jd-saved-login";
 import {
   AttemptNotCurrent,
+  browserLevelFailure,
   categoryKeyToSource,
   categorySourceMap,
+  errorCode,
   jdMarketAutoimportAccountKeyHeader,
   jdMarketAutoimportAttemptIdHeader,
   jdMarketAutoimportChainHeader,
@@ -17,6 +20,7 @@ import {
   jdMarketAutoimportSourcesHeader,
   parseJdMarketAutoimportTaskHeaders,
   runJdMarketAutoimportTask,
+  sessionNeedsHuman,
   type CategoryOutcome,
   type JdMarketAutoimportTask,
   type ReportAbandonEvent,
@@ -295,4 +299,57 @@ test("京东市场榜单自动导入：AttemptNotCurrent 立即停止且不再�
     AttemptNotCurrent,
   );
   assert.equal(h.events.length, 0);
+});
+
+// 反审 应修2 (2026-12-04): sessionNeedsHuman must only recognize a real
+// JdLoginGateError or one of the specific session-level message phrases --
+// never a bare "店铺身份"/"登录" substring, which would wrongly catch an
+// ordinary page/navigation failure or a not-yet-rendered identity link.
+test("京东市场榜单自动导入：sessionNeedsHuman 识别 JdLoginGateError 与具体会话级短语", () => {
+  assert.equal(sessionNeedsHuman(new JdLoginGateError("waiting_login：志高商用洗碗机旗舰店 出现验证码或安全验证，需要人工处理", "challenge_present")), true);
+  assert.equal(sessionNeedsHuman(new Error("京东新版行业榜单登录身份不一致：预期...")), true);
+  assert.equal(sessionNeedsHuman(new Error("京东商智店铺身份不一致：预期 志高商用洗碗机旗舰店（711743），实际 其他店（999999）。")), true);
+});
+
+test("京东市场榜单自动导入：sessionNeedsHuman 不把普通导航/链接未渲染失败误判为需人工", () => {
+  assert.equal(sessionNeedsHuman(new Error("京东商品榜单登录后目标页面导航失败：HTTP 502")), false);
+  assert.equal(sessionNeedsHuman(new Error("京东商品榜单登录后未回到唯一受控榜单地址。")), false);
+  assert.equal(sessionNeedsHuman(new Error("京东商智店铺身份链接应唯一可见，实际识别 0 个。")), false);
+});
+
+// 反审 应修5: browserLevelFailure must match Playwright's real wording.
+test("京东市场榜单自动导入：browserLevelFailure 匹配 Playwright 真实报错文本", () => {
+  assert.equal(browserLevelFailure(new Error("Target page, context or browser has been closed")), true);
+  assert.equal(browserLevelFailure(new Error("Browser has disconnected (pid=1234)")), true);
+  assert.equal(browserLevelFailure(new Error("Target crashed")), true);
+  assert.equal(browserLevelFailure(new Error("京东新版行业榜单目标日期查询后仍在加载")), false);
+});
+
+// 反审 应修6: errorCode subdivides the ordinary-failure codes the legacy
+// n8n path's own throw sites already distinguish.
+test("京东市场榜单自动导入：errorCode 细分日期未开放、暂无数据、超时、契约变化", () => {
+  assert.equal(errorCode(new Error("京东新版行业榜单日期 2026-12-01 尚未开放")), "JD_MARKET_DATE_NOT_OPEN");
+  assert.equal(errorCode(new Error("京东新版行业榜单 2026-12-01 的 SKU 查询结果暂无数据")), "JD_MARKET_NO_DATA");
+  assert.equal(errorCode(new Error("下载请求超时")), "JD_MARKET_DOWNLOAD_TIMEOUT");
+  assert.equal(errorCode(new Error("京东商品榜单下拉控件真实触发层不唯一或契约已变化")), "JD_MARKET_PAGE_CONTRACT_CHANGED");
+  assert.equal(errorCode(new Error("某个从未见过的报错文本")), "JD_MARKET_AUTOIMPORT_FAILED");
+  assert.equal(errorCode(new Error("JD_MARKET_SOME_SPECIFIC_CODE")), "JD_MARKET_SOME_SPECIFIC_CODE");
+});
+
+// 反审 阻断1: the real session must install the native-download request
+// capture before it ever navigates, the same order the legacy n8n path
+// uses (tools/jd-market-ranking-daily.ts's runJdMarketDailyPlan) -- without
+// this, downloadRankingWorkbook's own read of the captured request always
+// misses and every real download throws "未捕获到...原生下载请求". Verified
+// at the source-text level (same technique tests/jd-market-ranking-daily.
+// test.ts's own "follows the new seven UI steps" test uses), since exercising
+// this against a live Chromium session is out of scope for a unit test.
+test("京东市场榜单自动导入：默认会话在首次导航前调用 installRequestCapture（与旧路径顺序一致）", async () => {
+  const runner = await readFile(new URL("../tools/autoimport/jd-market-runner.ts", import.meta.url), "utf8");
+  const sessionBody = runner.slice(runner.indexOf("async function defaultJdMarketSession"), runner.indexOf("async function runOneCategory"));
+  assert.match(sessionBody, /installRequestCapture\(page\)/);
+  const captureIndex = sessionBody.indexOf("installRequestCapture(page)");
+  const firstGotoIndex = sessionBody.indexOf("page.goto(jdMarketRankingPageUrl");
+  assert.ok(captureIndex >= 0 && firstGotoIndex >= 0 && captureIndex < firstGotoIndex,
+    "installRequestCapture must run before the first page.goto, matching the legacy n8n path's own order");
 });

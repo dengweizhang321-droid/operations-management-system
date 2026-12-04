@@ -353,7 +353,7 @@ export async function assertStoreIdentity(page: Page, expected: { shopId: string
   return assertJdProductDetailStoreIdentity(parseJdProductDetailStoreIdentity(candidates), expected);
 }
 
-async function installRequestCapture(page: Page) {
+export async function installRequestCapture(page: Page) {
   page.on("request", (request) => {
     if (/\/api\/lowcode\/industryTop\/indProductRank\/downloadProductRank\.ajax(?:\?|$)/.test(request.url())) {
       capturedNativeDownloadRequests.set(page, Object.freeze({
