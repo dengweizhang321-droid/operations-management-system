@@ -121,6 +121,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const abortInFlight = useRef(false);
+  const stopAndEditInFlight = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -368,10 +369,31 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     }
     const command = commandFromDraft(submitted);
     const targetAgentId = workspaceRef.current?.targetAgentId;
+    if (!command && !targetAgentId && active && queueMode === "stop_and_edit") {
+      if (busy || abortInFlight.current || stopAndEditInFlight.current || pendingRef.current.some(item => item.sessionId === sessionId && item.kind === "abort")) return;
+      stopAndEditInFlight.current = true; setBusy(true);
+      try {
+        const operationIdToStop = detail?.operations[0]?.id;
+        await performAbort();
+        const stopped = await waitForStoppedOperation(id, operationIdToStop);
+        if (!stopped) {
+          if (selectedRef.current === id) setNotice("未能确认本轮已停止（可能超时、停止失败，或结果待核实）。内容已保留在草稿中，请核实后再发送。");
+          return;
+        }
+        if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
+        const nextThinking = thinkingOverride !== null
+          ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
+          : undefined;
+        const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null); }
+      } finally { stopAndEditInFlight.current = false; setBusy(false); }
+      return;
+    }
     if (command || active || targetAgentId) {
       const target = workspaceRef.current?.targetAgent;
       if (targetAgentId && (!target || ["unknown", "frozen", "canceling", "closed"].includes(target.status))) { setError("目标代理状态尚未就绪，请核实原代理记录。"); return; }
-      const controlCommand = command?.command ?? (targetAgentId ? piTargetMessageCommand(target, queueMode) : queueMode);
+      const effectiveQueueMode = queueMode === "stop_and_edit" ? "follow_up" : queueMode;
+      const controlCommand = command?.command ?? (targetAgentId ? piTargetMessageCommand(target, effectiveQueueMode) : effectiveQueueMode);
       const success = await workspaceRef.current?.submit(controlCommand, command?.payload ?? { message: submitted, ...(targetAgentId ? controlCommand === "agent_follow_up" ? { agentId: targetAgentId } : { targetAgentId } : {}) }, submitted);
       if (success && selectedRef.current === id) { clearSubmittedDraft(submitted); }
       return;
@@ -383,11 +405,31 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
     if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null); }
   };
-  const abort = async () => {
-    if (!canWrite || !active || busy || frozen || abortInFlight.current || pendingRef.current.some(item => item.sessionId === sessionId && item.kind === "abort")) return;
+  const performAbort = async () => {
     abortInFlight.current = true; setBusy(true);
     try { await workspaceRef.current?.submit("clear_queue"); await mutate("abort", `sessions/${encodeURIComponent(sessionId)}/abort`, {}); }
     finally { abortInFlight.current = false; setBusy(false); }
+  };
+  const abort = async () => {
+    if (!canWrite || !active || busy || frozen || abortInFlight.current || pendingRef.current.some(item => item.sessionId === sessionId && item.kind === "abort")) return;
+    await performAbort();
+  };
+  const STOPPED_OPERATION_STATUSES = new Set(["cancelled", "canceled", "aborted"]);
+  const waitForStoppedOperation = async (targetSessionId: string, targetOperationId: string | undefined, timeoutMs = 10_000, intervalMs = 500): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (selectedRef.current !== targetSessionId) return false;
+      try {
+        const snapshot = await piJson<PiDetail>(`sessions/${encodeURIComponent(targetSessionId)}`);
+        if (["frozen", "revoked"].includes(snapshot.session.status)) return false;
+        const operation = targetOperationId ? snapshot.operations.find(op => op.id === targetOperationId) : snapshot.operations[0];
+        if (operation && STOPPED_OPERATION_STATUSES.has(operation.status)) return true;
+        if (operation && operation.status === "unknown") return false;
+        if (!operation || !piOperationBlocksSend(operation.status)) return false;
+      } catch { /* Transient read failure during polling; retry until the deadline. */ }
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+    }
+    return false;
   };
   useEffect(() => {
     const element = draftInputRef.current;
@@ -842,6 +884,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                   <select className="ai-composer-queue-select" aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}>
                     <option value="steer">插话</option>
                     <option value="follow_up">排队</option>
+                    <option value="stop_and_edit">停止并改问</option>
                   </select>
                 )}
                 {active && !frozen && (

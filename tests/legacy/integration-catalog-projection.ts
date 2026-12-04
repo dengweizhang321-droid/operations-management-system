@@ -16,6 +16,11 @@ export function preIntegrationCatalog(entries: readonly AiToolEntry[]): AiToolEn
   // budget and audit tests. Historical fixtures retain the original entries;
   // production policy hashes always include these new declarations.
   return entries.filter(entry => !["get_bi_cockpit", "get_jd_promotion_diagnostic", "get_netshop_insights_context", "get_netshop_product_insights", "get_netshop_promotion_insights", "get_netshop_promotion_object_detail"].includes(entry.name))
+    // shortDescription (MCP tools/list byte-size trim) postdates every frozen
+    // fixture below; the historical projection must not carry it, regardless
+    // of which entries later gain one. Production catalogs and policy digests
+    // always use the unprojected registry, so this never affects real callers.
+    .map(({ shortDescription, ...entry }) => { void shortDescription; return entry as AiToolEntry; })
     // 只属于新 Pi surface 的条目在历史投影里不存在；凡 Pi surface 是对既有条目的
     // 追加，就把追加项摘掉以还原历史 allowedSurfaces 字节。两者都不改生产注册表。
     .filter(entry => !entry.execution.allowedSurfaces.every(surface => PI_SURFACES.includes(surface)))
