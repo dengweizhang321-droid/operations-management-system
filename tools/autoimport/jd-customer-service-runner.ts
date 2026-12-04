@@ -29,7 +29,7 @@ export const jdCustomerServiceAutoimportChainHeader = "x-teruisi-autoimport-chai
 export const jdCustomerServiceAutoimportAccountKeyHeader = "x-teruisi-autoimport-account-key";
 export const jdCustomerServiceAutoimportPlanDateHeader = "x-teruisi-autoimport-plan-date";
 export const jdCustomerServiceAutoimportSourcesHeader = "x-teruisi-autoimport-sources";
-// jd_customer_service rules only ever grant/complete the single `rolling_30d`
+// jd_customer_service rules only ever grant/complete the single `rolling_window`
 // source (方案.md §3 item 1); this header always carries exactly that one
 // value, kept only for shape parity with the other chains' multi-source
 // header and so a future second source would not require a header-shape
@@ -44,18 +44,18 @@ function validDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
 }
 
-export const jdCustomerServiceAutoimportSource = "rolling_30d" as const;
+export const jdCustomerServiceAutoimportSource = "rolling_window" as const;
 
 export type JdCustomerServiceAutoimportTask = {
   logicalRunId: string; attemptId: string; ruleKey: string; chain: string; accountKey: string; planDate: string;
-  sources: readonly ["rolling_30d"];
+  sources: readonly ["rolling_window"];
   completedSources: readonly [];
 };
 
 /** Parses and fully validates the claimed task's identity from request headers.
  * Returns null on any malformed or out-of-range field; the caller must treat that
  * as a 400, never attempt a partial task. jd_customer_service's sources/
- * completedSources are always exactly `["rolling_30d"]`/`[]` -- the headers are
+ * completedSources are always exactly `["rolling_window"]`/`[]` -- the headers are
  * still read and validated (not just assumed) so a stale/widened claim can never
  * silently grant a scope this runner does not understand. */
 export function parseJdCustomerServiceAutoimportTaskHeaders(headers: Record<string, string | string[] | undefined>): JdCustomerServiceAutoimportTask | null {
@@ -77,14 +77,14 @@ export function parseJdCustomerServiceAutoimportTaskHeaders(headers: Record<stri
 }
 
 // 方案.md §3 item 1 / backend/workflow/autoimport.py report_source's
-// docstring: jd_customer_service's single rolling_30d source reports exactly
+// docstring: jd_customer_service's single rolling_window source reports exactly
 // once per attempt (never per-day), so unlike jd-logistics-runner this status
 // set adds "partial" -- some but not all of this attempt's missing days
 // succeeded.
 export type SourceReportStatus = "imported" | "duplicate" | "partial" | "failed";
 export type FinalOutcome = "finished" | "failed" | "needs_human";
 export type ReportSourceEvent = {
-  kind: "source"; logicalRunId: string; attemptId: string; source: "rolling_30d"; status: SourceReportStatus;
+  kind: "source"; logicalRunId: string; attemptId: string; source: "rolling_window"; status: SourceReportStatus;
   stage: string; errorClass?: string; rawFileSha256?: string; rowCount?: number; batchId?: string;
   successDateCount?: number; failedDateCount?: number; batchIds?: string[];
 };
@@ -118,7 +118,7 @@ class LockBusyAbandon extends Error {
  * same attempt would almost certainly hit the exact same wall (方案.md §3
  * item 5: 验证码/安全验证、店铺身份不一致、`JD_IDENTITY_RATE_LIMIT_MANUAL_ACTION`、
  * 登录闸 challenge/credential/locked 三类). The whole attempt stops
- * immediately -- there is only one source (`rolling_30d`) and no "other
+ * immediately -- there is only one source (`rolling_window`) and no "other
  * days" that could meaningfully continue once the session itself is
  * suspect; every remaining day's export/import would just repeat the
  * failure.

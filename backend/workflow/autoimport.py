@@ -126,7 +126,7 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         "credentialRiskErrorClasses": frozenset(),
     },
     "jd_customer_service": {
-        # Single source (rolling_30d) per store, same shape as jd_promotion's
+        # Single source (rolling_window) per store, same shape as jd_promotion's
         # single daily_gap source; no pairing need for the daily notice (see
         # docs/jd-customer-service-task-queue-20261205/方案.md §3 item 1).
         "notifyPair": (),
@@ -738,7 +738,7 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
     docs/jd-promotion-task-queue-20261204/方案.md §3 item 1 and
     docs/jd-customer-service-task-queue-20261205/方案.md §3 item 1: "部分 →
     finished（partial）"): a chain whose rule has a single aggregate source
-    (jd_promotion's ``daily_gap``, jd_customer_service's ``rolling_30d``)
+    (jd_promotion's ``daily_gap``, jd_customer_service's ``rolling_window``)
     reports that source exactly once per attempt, after every missing
     date/day has been attempted, so a run where some but not all dates
     succeeded has no second row to carry that distinction the way

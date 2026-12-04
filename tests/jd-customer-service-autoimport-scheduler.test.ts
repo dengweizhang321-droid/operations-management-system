@@ -26,7 +26,7 @@ test("CHAIN_ROUTES: jd_customer_service buildHeaders carries every field the run
     chain: "jd_customer_service",
     accountKey: "jd-yiyong-director",
     planDate: "2026-12-05",
-    sources: ["rolling_30d"],
+    sources: ["rolling_window"],
     completedSources: [],
   });
   assert.ok(headers);
@@ -36,7 +36,7 @@ test("CHAIN_ROUTES: jd_customer_service buildHeaders carries every field the run
   assert.equal(headers?.["x-teruisi-autoimport-chain"], "jd_customer_service");
   assert.equal(headers?.["x-teruisi-autoimport-account-key"], "jd-yiyong-director");
   assert.equal(headers?.["x-teruisi-autoimport-plan-date"], "2026-12-05");
-  assert.equal(headers?.["x-teruisi-autoimport-sources"], "rolling_30d");
+  assert.equal(headers?.["x-teruisi-autoimport-sources"], "rolling_window");
   assert.equal(headers?.["x-teruisi-autoimport-completed-sources"], "");
   // The worker's own /coordination/claim handler (tools/tmall-sycm-cookie-
   // pipeline.ts) reads this header off a real n8n /jd/customer-service/plan

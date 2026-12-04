@@ -83,7 +83,7 @@ CUSTOMER_SERVICE_EQUIPMENT_RULE = {
     "ruleKey": "jd-cs-equipment-daily",
     "chain": "jd_customer_service",
     "accountKey": "jd-yiyong-director",
-    "sources": ["rolling_30d"],
+    "sources": ["rolling_window"],
     "schedule": {"kind": "daily", "at": "09:05"},
     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
     "enabled": True,
@@ -92,7 +92,7 @@ CUSTOMER_SERVICE_CUTMEAT_RULE = {
     "ruleKey": "jd-cs-cutmeat-daily",
     "chain": "jd_customer_service",
     "accountKey": "jd-maidehao-operator1",
-    "sources": ["rolling_30d"],
+    "sources": ["rolling_window"],
     "schedule": {"kind": "daily", "at": "10:05"},
     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
     "enabled": True,
@@ -482,12 +482,12 @@ class JdMarketRuleTests(TestCase):
 
 class JdCustomerServiceRuleTests(TestCase):
     """New jd_customer_service rules (docs/jd-customer-service-task-queue-
-    20261205/方案.md §3 item 1): single aggregate `rolling_30d` source per
+    20261205/方案.md §3 item 1): single aggregate `rolling_window` source per
     store, same shape as jd_promotion's single `daily_gap` source -- reports
     imported/duplicate/partial/failed exactly once per attempt, no notify
     pairing, empty credential-risk set."""
 
-    def test_due_task_created_for_both_rules_with_rolling_30d_module_key(self):
+    def test_due_task_created_for_both_rules_with_rolling_window_module_key(self):
         with _rules_file(CUSTOMER_SERVICE_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 0)):
             first = autoimport.tick_and_claim("helper-5791")
             second = autoimport.tick_and_claim("helper-5791")
@@ -497,16 +497,16 @@ class JdCustomerServiceRuleTests(TestCase):
         self.assertEqual(claimed_rule_keys, {"jd-cs-equipment-daily", "jd-cs-cutmeat-daily"})
         for claimed in (first, second):
             self.assertEqual(claimed["chain"], "jd_customer_service")
-            self.assertEqual(claimed["sources"], ["rolling_30d"])
+            self.assertEqual(claimed["sources"], ["rolling_window"])
             results = list(AutomationModuleResult.objects.filter(logical_run_id=claimed["logicalRunId"]))
             self.assertEqual(len(results), 1)
-            self.assertEqual(results[0].module_key, "jd_customer_service.rolling_30d")
+            self.assertEqual(results[0].module_key, "jd_customer_service.rolling_window")
 
     def test_all_days_imported_is_finished_complete(self):
         with _rules_file(CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 9, 5)):
             claimed = autoimport.tick_and_claim("helper-5791")
             autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
-                "kind": "source", "source": "rolling_30d", "status": "imported", "stage": "2026-12-04",
+                "kind": "source", "source": "rolling_window", "status": "imported", "stage": "2026-12-04",
                 "batchId": "batch-2026-12-04", "successDateCount": 30, "failedDateCount": 0,
                 "batchIds": [f"batch-{n}" for n in range(30)],
             })
@@ -514,7 +514,7 @@ class JdCustomerServiceRuleTests(TestCase):
         run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
         self.assertEqual(run.overall_status, "finished")
         self.assertEqual(run.plan_summary["finalOutcome"], "finished")
-        result = AutomationModuleResult.objects.get(logical_run_id=claimed["logicalRunId"], module_key="jd_customer_service.rolling_30d")
+        result = AutomationModuleResult.objects.get(logical_run_id=claimed["logicalRunId"], module_key="jd_customer_service.rolling_window")
         self.assertEqual(result.import_status, "succeeded")
         self.assertEqual(run.plan_summary["dailyGap"]["successDateCount"], 30)
 
@@ -522,7 +522,7 @@ class JdCustomerServiceRuleTests(TestCase):
         with _rules_file(CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 9, 5)):
             claimed = autoimport.tick_and_claim("helper-5791")
             autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
-                "kind": "source", "source": "rolling_30d", "status": "partial", "stage": "2026-12-01",
+                "kind": "source", "source": "rolling_window", "status": "partial", "stage": "2026-12-01",
                 "errorClass": "JD_CUSTOMER_SERVICE_AUTOIMPORT_FAILED", "successDateCount": 29, "failedDateCount": 1,
                 "batchIds": [f"batch-{n}" for n in range(29)],
             })
@@ -530,7 +530,7 @@ class JdCustomerServiceRuleTests(TestCase):
         run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
         self.assertEqual(run.overall_status, "finished")
         self.assertEqual(run.plan_summary["finalOutcome"], "partial")
-        result = AutomationModuleResult.objects.get(logical_run_id=claimed["logicalRunId"], module_key="jd_customer_service.rolling_30d")
+        result = AutomationModuleResult.objects.get(logical_run_id=claimed["logicalRunId"], module_key="jd_customer_service.rolling_window")
         # Never counted as fully succeeded, even though it made real progress.
         self.assertEqual(result.import_status, "failed")
         self.assertEqual(result.business_state, "partial")
@@ -539,7 +539,7 @@ class JdCustomerServiceRuleTests(TestCase):
         with _rules_file(CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 9, 5)):
             claimed = autoimport.tick_and_claim("helper-5791")
             autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
-                "kind": "source", "source": "rolling_30d", "status": "failed", "stage": "2026-12-01",
+                "kind": "source", "source": "rolling_window", "status": "failed", "stage": "2026-12-01",
                 "errorClass": "JD_CUSTOMER_SERVICE_AUTOIMPORT_FAILED", "successDateCount": 0, "failedDateCount": 30, "batchIds": [],
             })
             autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "failed"})
@@ -551,7 +551,7 @@ class JdCustomerServiceRuleTests(TestCase):
         with _rules_file(CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 9, 5)):
             claimed = autoimport.tick_and_claim("helper-5791")
             autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
-                "kind": "source", "source": "rolling_30d", "status": "failed", "stage": "2026-12-01",
+                "kind": "source", "source": "rolling_window", "status": "failed", "stage": "2026-12-01",
                 "errorClass": "JD_CUSTOMER_SERVICE_LOGIN_MANUAL_ACTION", "successDateCount": 0, "failedDateCount": 1, "batchIds": [],
             })
             autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
@@ -568,7 +568,7 @@ class JdCustomerServiceRuleTests(TestCase):
         with _rules_file(CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 9, 5)):
             claimed = autoimport.tick_and_claim("helper-5791")
             autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
-                "kind": "source", "source": "rolling_30d", "status": "failed", "stage": "2026-12-01",
+                "kind": "source", "source": "rolling_window", "status": "failed", "stage": "2026-12-01",
                 "errorClass": "JD_CUSTOMER_SERVICE_AUTOIMPORT_FAILED", "successDateCount": 0, "failedDateCount": 1, "batchIds": [],
             })
             autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
@@ -585,7 +585,7 @@ class JdCustomerServiceRuleTests(TestCase):
             retried = autoimport.tick_and_claim("helper-5791")
         self.assertIsNotNone(retried)
         self.assertEqual(retried["ruleKey"], "jd-cs-equipment-daily")
-        self.assertEqual(retried["sources"], ["rolling_30d"])
+        self.assertEqual(retried["sources"], ["rolling_window"])
 
     def test_customer_service_rule_has_no_notify_pair_and_empty_credential_risk_set(self):
         profile = autoimport._chain_profile("jd_customer_service")

@@ -83,7 +83,7 @@ function harness(): Harness {
   return { events, report, heartbeat, heartbeatCount: () => heartbeatCount };
 }
 
-test("京东客服自动导入：header 解析只接受 rolling_30d 单一来源", () => {
+test("京东客服自动导入：header 解析只接受 rolling_window 单一来源", () => {
   const headers: Record<string, string | string[] | undefined> = {
     [jdCustomerServiceAutoimportLogicalRunIdHeader]: "11111111-1111-1111-1111-111111111111",
     [jdCustomerServiceAutoimportAttemptIdHeader]: "22222222-2222-2222-2222-222222222222",
@@ -91,7 +91,7 @@ test("京东客服自动导入：header 解析只接受 rolling_30d 单一来源
     [jdCustomerServiceAutoimportChainHeader]: "jd_customer_service",
     [jdCustomerServiceAutoimportAccountKeyHeader]: "jd-yiyong-director",
     [jdCustomerServiceAutoimportPlanDateHeader]: "2026-12-05",
-    [jdCustomerServiceAutoimportSourcesHeader]: "rolling_30d",
+    [jdCustomerServiceAutoimportSourcesHeader]: "rolling_window",
     [jdCustomerServiceAutoimportCompletedSourcesHeader]: "",
   };
   const parsed = parseJdCustomerServiceAutoimportTaskHeaders(headers);
@@ -100,7 +100,7 @@ test("京东客服自动导入：header 解析只接受 rolling_30d 单一来源
   assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportSourcesHeader]: "flow" }), null);
   assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportChainHeader]: "jd_promotion" }), null);
   assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportAccountKeyHeader]: "" }), null);
-  assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportCompletedSourcesHeader]: "rolling_30d" }), null);
+  assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportCompletedSourcesHeader]: "rolling_window" }), null);
   assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportLogicalRunIdHeader]: undefined }), null);
 });
 
