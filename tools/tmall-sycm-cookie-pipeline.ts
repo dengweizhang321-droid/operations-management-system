@@ -121,6 +121,8 @@ import { jdLogisticsAutoimportRoute, parseAutoimportTaskHeaders, runJdLogisticsA
   type ReportAbandonEvent, type ReportFinalEvent, type ReportSourceEvent } from "./autoimport/jd-logistics-runner";
 import { jdPromotionAutoimportRoute, parseJdPromotionAutoimportTaskHeaders, runJdPromotionAutoimportTask, AttemptNotCurrent as JdPromotionAttemptNotCurrent,
   type ReportAbandonEvent as JdPromotionReportAbandonEvent, type ReportFinalEvent as JdPromotionReportFinalEvent, type ReportSourceEvent as JdPromotionReportSourceEvent } from "./autoimport/jd-promotion-runner";
+import { jdMarketAutoimportRoute, parseJdMarketAutoimportTaskHeaders, runJdMarketAutoimportTask, categoryKeyToSource, AttemptNotCurrent as JdMarketAttemptNotCurrent,
+  type ReportAbandonEvent as JdMarketReportAbandonEvent, type ReportFinalEvent as JdMarketReportFinalEvent, type ReportSourceEvent as JdMarketReportSourceEvent } from "./autoimport/jd-market-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
@@ -1552,7 +1554,7 @@ async function serveCommand(argv: string[]) {
     const jackyunRoutes = ["/jackyun/plan", "/jackyun/run", "/jackyun/verify", ...jackyunExportFirstRoutes];
     const jdCustomerServiceRoutes = ["/jd/customer-service/plan", "/jd/customer-service/run", "/jd/customer-service/verify"];
     const jdRoutes = ["/jd/plan", "/jd/run", "/jd/verify", ...jdCustomerServiceRoutes];
-    const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify"];
+    const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify", jdMarketAutoimportRoute];
     const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
     const jdLogisticsRoutes = ["/jd-logistics/plan", "/jd-logistics/run", "/jd-logistics/verify", "/jd-logistics/notify", "/jd-logistics/release", jdLogisticsAutoimportRoute];
     const tmallWarehouseRoutes = ["/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
@@ -1632,7 +1634,7 @@ async function serveCommand(argv: string[]) {
     let tmallBrowserClosure: Awaited<ReturnType<typeof closeTmallWorkflowBrowser>> | null = null;
     try {
       if ((isJd || isJdCustomerService || isJdMarket || isJdPromotion || isJdLogistics)
-        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute)) {
+        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute || request.url === jdMarketAutoimportRoute)) {
         // Fail before any plan state exists while a manual verification window
         // still owns the shared Chromium user-data root; the hourly retry can
         // repeat this cleanly once the operator has closed the window.
@@ -1873,6 +1875,42 @@ async function serveCommand(argv: string[]) {
         stage = "completed";
         reply(200, result);
         scheduleOneShotServerClose(server, 500);
+      } else if (request.url === jdMarketAutoimportRoute) {
+        const marketConfig = await loadJdMarketDailyConfig();
+        const validSources = marketConfig.categories.map((category) => categoryKeyToSource(category.key));
+        const task = parseJdMarketAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>, validSources);
+        if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
+        else {
+          stage = "running";
+          const autoimportBaseUrl = process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+          const autoimportApi = async (path: string, body: unknown) => {
+            const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
+              headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
+            if (response.status === 409) {
+              // Mirrors jd-logistics-runner's/jd-promotion-runner's own handlers
+              // above: only the specific `attempt_not_current` upstream code
+              // means this attempt has been superseded and must stop with no
+              // further reports at all.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new JdMarketAttemptNotCurrent();
+              throw new Error("JD_MARKET_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
+            if (!response.ok) throw new Error("JD_MARKET_AUTOIMPORT_BACKEND_CALL_FAILED");
+          };
+          try {
+            const result = await runJdMarketAutoimportTask(task, {
+              root: projectRoot, config: marketConfig,
+              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdMarketReportSourceEvent | JdMarketReportFinalEvent | JdMarketReportAbandonEvent),
+              heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
+            });
+            stage = "completed";
+            reply(200, { ok: true, workflow: "jd-market", ...result });
+          } catch (error) {
+            if (error instanceof JdMarketAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jd-market", outcome: "abandoned_attempt_not_current" }); }
+            else throw error;
+          }
+        }
+        inactivityReaper?.arm();
       } else if (request.url === "/jd/plan") {
         jdPlan = await planJdN8nRun({
           now: planTime,

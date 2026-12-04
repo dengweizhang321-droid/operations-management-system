@@ -1,0 +1,298 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+import type { JdStore } from "../lib/jd/store-registry";
+import {
+  AttemptNotCurrent,
+  categoryKeyToSource,
+  categorySourceMap,
+  jdMarketAutoimportAccountKeyHeader,
+  jdMarketAutoimportAttemptIdHeader,
+  jdMarketAutoimportChainHeader,
+  jdMarketAutoimportCompletedSourcesHeader,
+  jdMarketAutoimportLogicalRunIdHeader,
+  jdMarketAutoimportPlanDateHeader,
+  jdMarketAutoimportRuleKeyHeader,
+  jdMarketAutoimportSourcesHeader,
+  parseJdMarketAutoimportTaskHeaders,
+  runJdMarketAutoimportTask,
+  type CategoryOutcome,
+  type JdMarketAutoimportTask,
+  type ReportAbandonEvent,
+  type ReportFinalEvent,
+  type ReportSourceEvent,
+  type RunnerSession,
+} from "../tools/autoimport/jd-market-runner";
+import type { JdMarketDailyConfig } from "../tools/jd-market-ranking-daily";
+
+const realConfig = JSON.parse(
+  await readFile(new URL("../config/jd-market-ranking-daily.json", import.meta.url), "utf8"),
+) as JdMarketDailyConfig;
+
+const expectedSourceOrder = [
+  "commercial_water_purifier",
+  "commercial_water_boiler_milk_foamer",
+  "commercial_cooking_machine",
+  "commercial_meat_cutter",
+  "commercial_vegetable_cutter",
+  "commercial_dishwasher",
+  "commercial_grinder_pulverizer",
+];
+
+function store(overrides: Partial<JdStore> = {}): JdStore {
+  return {
+    storeKey: "jd-cuizhiwang-dengweizhang",
+    accountLabel: "志高崔志旺-邓伟章",
+    platform: "京东",
+    shopName: "志高商用洗碗机旗舰店",
+    shopId: "711743",
+    enabled: true,
+    browser: {
+      executablePath: "unused/chromium.exe",
+      userDataDir: "unused/user-data",
+      profileName: "Profile 3",
+      profileDir: "unused/user-data/Profile 3",
+      debugPort: 9227,
+      downloadDir: "unused/downloads",
+    },
+    ...overrides,
+  } as JdStore;
+}
+
+function task(overrides: Partial<JdMarketAutoimportTask> = {}): JdMarketAutoimportTask {
+  return {
+    logicalRunId: "11111111-1111-1111-1111-111111111111",
+    attemptId: "22222222-2222-2222-2222-222222222222",
+    ruleKey: "jd-market-ranking-daily",
+    chain: "jd_market",
+    accountKey: "jd-cuizhiwang-dengweizhang",
+    planDate: "2026-12-04",
+    sources: [...expectedSourceOrder],
+    completedSources: [],
+    ...overrides,
+  };
+}
+
+type RecordedEvent = ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent;
+
+type Harness = {
+  events: RecordedEvent[];
+  report: (event: RecordedEvent) => Promise<void>;
+  heartbeat: () => Promise<void>;
+  heartbeatCount: () => number;
+};
+
+function harness(): Harness {
+  const events: RecordedEvent[] = [];
+  let heartbeatCount = 0;
+  const report = async (event: RecordedEvent) => { events.push(event); };
+  const heartbeat = async () => { heartbeatCount += 1; };
+  return { events, report, heartbeat, heartbeatCount: () => heartbeatCount };
+}
+
+/** A `RunnerSession` fake that never touches Playwright/Chromium: it builds
+ * each category's outcome from a caller-supplied table, calling the real
+ * `heartbeat` once per category (so AttemptNotCurrent-from-heartbeat tests
+ * still exercise the real propagation path) without opening any page. */
+function fakeSession(outcomeFor: (source: string) => CategoryOutcome, options: { haltAfter?: string } = {}): RunnerSession {
+  return async (input) => {
+    const outcomesBySource = new Map<string, CategoryOutcome>();
+    let haltReason: { kind: "human" | "browser"; errorClass: string } | undefined;
+    for (const item of input.work) {
+      if (haltReason) break;
+      if (item.missingDates.length === 0) { outcomesBySource.set(item.source, { status: "imported", stage: "no_gap", rowCount: 0 }); continue; }
+      await input.heartbeat(); // Propagates AttemptNotCurrent exactly like the real session would.
+      const outcome = outcomeFor(item.source);
+      outcomesBySource.set(item.source, outcome);
+      if (options.haltAfter === item.source) haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" };
+    }
+    return { outcomesBySource, haltReason };
+  };
+}
+
+function requestWithCoverage(missingBySource: Map<string, string[]>, config: JdMarketDailyConfig) {
+  const bySystemCategory = new Map(config.categories.map((category) => [category.systemCategory, categoryKeyToSource(category.key)]));
+  const request: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/market/daily-coverage") {
+      const systemCategory = url.searchParams.get("category")!;
+      const source = bySystemCategory.get(systemCategory)!;
+      return Response.json({ ok: true, presentDates: [], missingDates: missingBySource.get(source) ?? [], cutoffDate: null, rowCounts: {} });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  return request;
+}
+
+test("京东市场榜单自动导入：类目键到来源键的映射与配置一一对应", () => {
+  const map = categorySourceMap(realConfig);
+  assert.equal(map.size, 7);
+  assert.deepEqual([...map.keys()], expectedSourceOrder);
+  assert.deepEqual(realConfig.categories.map((category) => categoryKeyToSource(category.key)), expectedSourceOrder);
+  for (const category of realConfig.categories) {
+    assert.equal(map.get(categoryKeyToSource(category.key)), category);
+  }
+});
+
+test("京东市场榜单自动导入：映射键不是一一对应时拒绝加载", () => {
+  const broken: JdMarketDailyConfig = {
+    ...realConfig,
+    categories: [
+      { ...realConfig.categories[0]!, key: "duplicate-key" },
+      { ...realConfig.categories[1]!, key: "duplicate_key" }, // collides with the first after hyphen->underscore mapping.
+    ],
+  };
+  assert.throws(() => categorySourceMap(broken), /一一对应/);
+});
+
+test("京东市场榜单自动导入：header 解析只接受受控来源且 completedSources 与 sources 不重叠", () => {
+  const headers: Record<string, string | string[] | undefined> = {
+    [jdMarketAutoimportLogicalRunIdHeader]: "11111111-1111-1111-1111-111111111111",
+    [jdMarketAutoimportAttemptIdHeader]: "22222222-2222-2222-2222-222222222222",
+    [jdMarketAutoimportRuleKeyHeader]: "jd-market-ranking-daily",
+    [jdMarketAutoimportChainHeader]: "jd_market",
+    [jdMarketAutoimportAccountKeyHeader]: "jd-cuizhiwang-dengweizhang",
+    [jdMarketAutoimportPlanDateHeader]: "2026-12-04",
+    [jdMarketAutoimportSourcesHeader]: "commercial_water_purifier,commercial_cooking_machine",
+    [jdMarketAutoimportCompletedSourcesHeader]: "commercial_meat_cutter",
+  };
+  const parsed = parseJdMarketAutoimportTaskHeaders(headers, expectedSourceOrder);
+  assert.ok(parsed);
+  assert.deepEqual(parsed?.sources, ["commercial_water_purifier", "commercial_cooking_machine"]);
+  assert.deepEqual(parsed?.completedSources, ["commercial_meat_cutter"]);
+  assert.equal(parseJdMarketAutoimportTaskHeaders({ ...headers, [jdMarketAutoimportSourcesHeader]: "not_a_real_source" }, expectedSourceOrder), null);
+  assert.equal(parseJdMarketAutoimportTaskHeaders({ ...headers, [jdMarketAutoimportChainHeader]: "jd_logistics" }, expectedSourceOrder), null);
+  assert.equal(parseJdMarketAutoimportTaskHeaders({ ...headers, [jdMarketAutoimportCompletedSourcesHeader]: "commercial_water_purifier" }, expectedSourceOrder), null);
+  assert.equal(parseJdMarketAutoimportTaskHeaders({ ...headers, [jdMarketAutoimportLogicalRunIdHeader]: undefined }, expectedSourceOrder), null);
+});
+
+test("京东市场榜单自动导入：全部类目无缺口时直接完成，不启动浏览器", async () => {
+  const h = harness();
+  const missing = new Map<string, string[]>();
+  let sessionCalled = false;
+  const result = await runJdMarketAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+    request: requestWithCoverage(missing, realConfig),
+    report: h.report, heartbeat: h.heartbeat,
+    session: async () => { sessionCalled = true; return { outcomesBySource: new Map() }; },
+  });
+  assert.equal(sessionCalled, false); // No-gap short-circuit skips the session entirely.
+  assert.equal(result.outcome, "finished");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents.length, 7);
+  assert.ok(sourceEvents.every((event) => event.status === "duplicate" && event.stage === "no_gap"));
+  const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
+  assert.equal(finalEvents.length, 1);
+  assert.equal(finalEvents[0]?.outcome, "finished");
+  assert.equal(h.heartbeatCount(), 0);
+});
+
+test("京东市场榜单自动导入：部分类目有缺口时只为有缺口的类目调用会话，其余报 duplicate/no_gap", async () => {
+  const h = harness();
+  const targetSource = expectedSourceOrder[0]!;
+  const missing = new Map<string, string[]>([[targetSource, ["2026-12-01"]]]);
+  let seenSources: string[] = [];
+  const result = await runJdMarketAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+    request: requestWithCoverage(missing, realConfig),
+    report: h.report, heartbeat: h.heartbeat,
+    session: async (input) => {
+      seenSources = input.work.map((item) => item.source);
+      const outcomesBySource = new Map<string, CategoryOutcome>();
+      for (const item of input.work) {
+        outcomesBySource.set(item.source, item.missingDates.length === 0
+          ? { status: "imported", stage: "no_gap", rowCount: 0 }
+          : { status: "imported", stage: "2026-12-01", rowCount: 1, batchId: "batch-1" });
+      }
+      return { outcomesBySource };
+    },
+  });
+  assert.deepEqual(seenSources, expectedSourceOrder); // Every source still passed to the session (it decides per-category what to skip).
+  assert.equal(result.outcome, "finished");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents.length, 7);
+  const targetEvent = sourceEvents.find((event) => event.source === targetSource);
+  assert.equal(targetEvent?.status, "imported");
+  assert.equal(targetEvent?.batchId, "batch-1");
+  for (const event of sourceEvents.filter((candidate) => candidate.source !== targetSource)) {
+    assert.equal(event.status, "duplicate");
+    assert.equal(event.stage, "no_gap");
+  }
+});
+
+test("京东市场榜单自动导入：会话级需人工时未尝试的来源不报，final needs_human", async () => {
+  const h = harness();
+  const missing = new Map<string, string[]>(expectedSourceOrder.map((source) => [source, ["2026-12-01"]]));
+  const haltAt = expectedSourceOrder[2]!;
+  const session = fakeSession((source) => source === haltAt
+    ? { status: "failed", stage: "select_category", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION", rowCount: 0 }
+    : { status: "imported", stage: "2026-12-01", rowCount: 1 }, { haltAfter: haltAt });
+  const result = await runJdMarketAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+    request: requestWithCoverage(missing, realConfig),
+    report: h.report, heartbeat: h.heartbeat,
+    session,
+  });
+  assert.equal(result.outcome, "needs_human");
+  if (result.outcome === "needs_human") assert.equal(result.errorClass, "JD_MARKET_LOGIN_MANUAL_ACTION");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  const haltIndex = expectedSourceOrder.indexOf(haltAt);
+  // Every source up to and including haltAt was attempted and reported; nothing after it was.
+  assert.deepEqual(sourceEvents.map((event) => event.source), expectedSourceOrder.slice(0, haltIndex + 1));
+  const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
+  assert.equal(finalEvents[0]?.outcome, "needs_human");
+});
+
+test("京东市场榜单自动导入：单个类目失败不影响其余类目，final 部分成功仍 finished", async () => {
+  const h = harness();
+  const missing = new Map<string, string[]>(expectedSourceOrder.map((source) => [source, ["2026-12-01"]]));
+  const failingSource = expectedSourceOrder[1]!;
+  const session = fakeSession((source) => source === failingSource
+    ? { status: "failed", stage: "2026-12-01", errorClass: "JD_MARKET_AUTOIMPORT_FAILED", rowCount: 0 }
+    : { status: "imported", stage: "2026-12-01", rowCount: 1 });
+  const result = await runJdMarketAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+    request: requestWithCoverage(missing, realConfig),
+    report: h.report, heartbeat: h.heartbeat,
+    session,
+  });
+  assert.equal(result.outcome, "finished");
+  assert.deepEqual(result.failedSources, [failingSource]);
+  assert.equal(result.importedSources.length, 6);
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents.length, 7);
+  assert.equal(sourceEvents.find((event) => event.source === failingSource)?.status, "failed");
+});
+
+test("京东市场榜单自动导入：Chromium 锁忙且本次尚未报告任何来源时 abandon lock_busy", async () => {
+  const h = harness();
+  const missing = new Map<string, string[]>([[expectedSourceOrder[0]!, ["2026-12-01"]]]);
+  const result = await runJdMarketAutoimportTask(task({ sources: [expectedSourceOrder[0]!] }), {
+    root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+    request: requestWithCoverage(missing, realConfig),
+    report: h.report, heartbeat: h.heartbeat,
+    session: async () => { throw new Error("吉客云已有任务正在执行：另一工作流持有 Chromium 所有权锁"); },
+  });
+  assert.deepEqual(result, { outcome: "abandoned", reason: "lock_busy" });
+  const abandonEvents = h.events.filter((event): event is ReportAbandonEvent => event.kind === "abandon");
+  assert.equal(abandonEvents.length, 1);
+  assert.equal(abandonEvents[0]?.reason, "lock_busy");
+  assert.equal(h.events.some((event) => event.kind === "final"), false);
+});
+
+test("京东市场榜单自动导入：AttemptNotCurrent 立即停止且不再回报", async () => {
+  const h = harness();
+  const missing = new Map<string, string[]>([[expectedSourceOrder[0]!, ["2026-12-01"]]]);
+  await assert.rejects(
+    () => runJdMarketAutoimportTask(task({ sources: [expectedSourceOrder[0]!] }), {
+      root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+      request: requestWithCoverage(missing, realConfig),
+      report: h.report,
+      heartbeat: async () => { throw new AttemptNotCurrent(); },
+      session: fakeSession(() => { throw new Error("不应到达，heartbeat 应先抛出"); }),
+    }),
+    AttemptNotCurrent,
+  );
+  assert.equal(h.events.length, 0);
+});

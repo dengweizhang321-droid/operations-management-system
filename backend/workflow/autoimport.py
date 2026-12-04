@@ -113,6 +113,17 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # 留空即可，needs_human 本身已经不会被 _requeue_due_retries 自动重试。
         "credentialRiskErrorClasses": frozenset(),
     },
+    "jd_market": {
+        # No shared daily-notice pairing for market-ranking sources (each
+        # category is independent; 方案.md jd-market-task-queue-20261204 §3
+        # item 6 does not mention a notify step for this chain at all).
+        "notifyPair": (),
+        # jd_market's needs_human code (JD_MARKET_LOGIN_MANUAL_ACTION) is not
+        # further subdivided into a "凭据风险、永不重试" tier either -- see the
+        # jd_promotion profile's comment above for the same reasoning. This
+        # set stays empty; needs_human itself already never auto-retries.
+        "credentialRiskErrorClasses": frozenset(),
+    },
 }
 
 

@@ -30,6 +30,17 @@ test("JD market helper binds one execution and rejects foreign or out-of-order r
   assert.equal(jdMarketHelperRequestError("completed", false, "/jd-market/verify", "execution-1", "execution-1"), null);
 });
 
+test("JD market autoimport-run must already be claimed via /coordination/claim, no exemption like /jd-market/plan", () => {
+  // Mirrors tests/jd-promotion-workflow.test.ts's "京准通 autoimport-run 必须已通过
+  // /coordination/claim 领取，不豁免未领取检查" and jd-logistics's own
+  // jdLogisticsHelperRequestError admission for its "/jd-logistics/autoimport-run".
+  assert.deepEqual(jdMarketHelperRequestError("ready", false, "/jd-market/autoimport-run", "execution-1", null), { error: "execution_not_claimed", expected: "/jd-market/plan" });
+  assert.equal(jdMarketHelperRequestError("ready", false, "/jd-market/autoimport-run", "execution-1", "execution-1"), null);
+  assert.deepEqual(jdMarketHelperRequestError("planned", false, "/jd-market/autoimport-run", "execution-1", "execution-1"), { error: "invalid_stage", expected: "ready", actual: "planned" });
+  assert.deepEqual(jdMarketHelperRequestError("ready", false, "/jd-market/autoimport-run", "other", "execution-1"), { error: "execution_mismatch" });
+  assert.deepEqual(jdMarketHelperRequestError("ready", true, "/jd-market/autoimport-run", "execution-1", "execution-1"), { error: "pipeline_busy" });
+});
+
 test("JD promotion and market helper plan retries preserve persisted stages", async () => {
   const helper = await readFile(new URL("../tools/tmall-sycm-cookie-pipeline.ts", import.meta.url), "utf8");
   assert.match(helper, /jdPromotionPlan = await planJdPromotionN8nRun[\s\S]*?stage = jdPromotionPlan\.stage/);
@@ -178,7 +189,7 @@ test("JD market runner follows the new seven UI steps and verifies native XLSX b
   assert.match(runner, /原生下载只允许单个自然日分块/);
   assert.match(runner, /plan\.version !== 4/);
   assert.match(runner, /saveEvidenceScreenshot\(page, plan, targetPlan, "downloadReady"\)/);
-  assert.match(runner, /inspectSignedChunk\(plan, config, target, chunk\)/);
+  assert.match(runner, /inspectSignedChunk\(runDirectory, config, target, chunk\)/);
   assert.match(runner, /application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet/);
   assert.match(runner, /validateJdMarketImportResponse\(response\.status, body, evidence\)/);
   assert.match(runner, /assertJdMarketImportProof\(chunk\.importProof, evidence\)/);

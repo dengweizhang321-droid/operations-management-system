@@ -80,7 +80,7 @@ export type JdMarketDailyConfig = {
   maxDaysPerFile: number;
 };
 
-type JdMarketDailyChunk = {
+export type JdMarketDailyChunk = {
   startDate: string;
   endDate: string;
   dates: string[];
@@ -130,7 +130,7 @@ function validDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
 }
 
-function shanghaiYesterday(now = new Date()) {
+export function shanghaiYesterday(now = new Date()) {
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
   const date = new Date(`${today}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() - 1);
@@ -142,7 +142,7 @@ function inside(parent: string, child: string) {
   return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
 }
 
-function normalizeBaseUrl(value: string) {
+export function normalizeBaseUrl(value: string) {
   const url = new URL(value);
   if (url.protocol !== "http:" || !["localhost", "127.0.0.1"].includes(url.hostname) || (url.pathname !== "/" && url.pathname !== "")) {
     throw new Error("市场榜单工作流只允许访问本机运营系统根地址");
@@ -189,7 +189,7 @@ function coverageUrl(baseUrl: string, config: JdMarketDailyConfig, target: JdMar
   return url;
 }
 
-async function readCoverage(baseUrl: string, config: JdMarketDailyConfig, target: JdMarketDailyCategoryConfig, startDate: string, endDate: string, request: typeof fetch = fetch) {
+export async function readCoverage(baseUrl: string, config: JdMarketDailyConfig, target: JdMarketDailyCategoryConfig, startDate: string, endDate: string, request: typeof fetch = fetch) {
   const response = await request(coverageUrl(baseUrl, config, target, startDate, endDate), { headers: { accept: "application/json" }, signal: AbortSignal.timeout(coverageRequestTimeoutMs) });
   const body = await response.json().catch(() => null) as Coverage | { error?: string } | null;
   if (!response.ok || !body || !("missingDates" in body)) throw new Error(`读取市场日覆盖失败：${body && "error" in body ? body.error : `HTTP ${response.status}`}`);
@@ -342,7 +342,7 @@ export function publicJdMarketPlan(plan: JdMarketDailyPlan) {
   };
 }
 
-async function assertStoreIdentity(page: Page, expected: { shopId: string; shopName: string }) {
+export async function assertStoreIdentity(page: Page, expected: { shopId: string; shopName: string }) {
   const links = page.locator('a[href*="mall.jd.com/index-"]').filter({ visible: true });
   await links.first().waitFor({ state: "visible", timeout: 30_000 });
   const candidates: Array<{ href: string | null; text: string }> = [];
@@ -724,7 +724,7 @@ export async function selectRankingDate(frame: Frame, date: string) {
   if (await loading.count() > 0) throw new Error("京东新版行业榜单日期切换后仍在加载");
 }
 
-async function downloadRankingWorkbook(
+export async function downloadRankingWorkbook(
   page: Page,
   identity: Awaited<ReturnType<typeof selectRankingIdentity>>,
   target: JdMarketDailyCategoryConfig,
@@ -773,17 +773,16 @@ async function downloadRankingWorkbook(
   return { filePath, bytes };
 }
 
-function canonicalChunkFileName(target: JdMarketDailyCategoryConfig, chunk: JdMarketDailyChunk) {
+export function canonicalChunkFileName(target: JdMarketDailyCategoryConfig, chunk: JdMarketDailyChunk) {
   return `京东商智_行业榜单_商品榜_SKU_${target.systemCategory}_${chunk.startDate}至${chunk.endDate}.xlsx`;
 }
 
-async function inspectSignedChunk(
-  plan: JdMarketDailyPlan,
+export async function inspectSignedChunk(
+  runDirectory: string,
   config: JdMarketDailyConfig,
   target: JdMarketDailyCategoryConfig,
   chunk: JdMarketDailyChunk,
 ) {
-  const runDirectory = path.join(outputRoot, plan.runId);
   const expectedPath = path.join(runDirectory, canonicalChunkFileName(target, chunk));
   const evidenceFields = [chunk.filePath, chunk.fileHash, chunk.fileSizeBytes];
   if (evidenceFields.some((value) => value !== undefined) && evidenceFields.some((value) => value === undefined)) {
@@ -812,8 +811,8 @@ async function inspectSignedChunk(
   return { bytes, evidence };
 }
 
-async function importRankingFile(
-  plan: JdMarketDailyPlan,
+export async function importRankingFile(
+  baseUrl: string,
   config: JdMarketDailyConfig,
   target: JdMarketDailyCategoryConfig,
   chunk: JdMarketDailyChunk,
@@ -831,7 +830,7 @@ async function importRankingFile(
   form.set("category", target.systemCategory);
   form.set("scope", config.scope);
   form.set("priceBandFilter", config.priceBandFilter);
-  const response = await request(`${plan.baseUrl}/api/market/import`, { method: "POST", body: form, signal: AbortSignal.timeout(importRequestTimeoutMs) });
+  const response = await request(`${baseUrl}/api/market/import`, { method: "POST", body: form, signal: AbortSignal.timeout(importRequestTimeoutMs) });
   const body = await response.json().catch(() => null);
   return validateJdMarketImportResponse(response.status, body, evidence);
 }
@@ -923,7 +922,7 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
         for (const chunk of targetPlan.chunks) {
           const hasSignedEvidence = chunk.filePath !== undefined || chunk.fileHash !== undefined || chunk.fileSizeBytes !== undefined;
           if (!chunk.importProof && !chunk.batchId && !hasSignedEvidence) continue;
-          const { bytes, evidence } = await inspectSignedChunk(plan, config, target, chunk);
+          const { bytes, evidence } = await inspectSignedChunk(runDirectory, config, target, chunk);
           if (chunk.importProof) {
             assertJdMarketImportProof(chunk.importProof, evidence);
             if (chunk.batchId !== chunk.importProof.batchId || chunk.rowCount !== chunk.importProof.rowCount) {
@@ -931,7 +930,7 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
             }
             continue;
           }
-          const proof = await importRankingFile(plan, config, target, chunk, bytes, evidence, options.request);
+          const proof = await importRankingFile(plan.baseUrl, config, target, chunk, bytes, evidence, options.request);
           chunk.importProof = proof;
           chunk.batchId = proof.batchId;
           chunk.rowCount = proof.rowCount;
@@ -1006,8 +1005,8 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
             await saveEvidenceScreenshot(page, plan, targetPlan, "downloadReady");
             evidencePrepared = true;
           }
-          const signed = await inspectSignedChunk(plan, config, target, chunk);
-          const proof = await importRankingFile(plan, config, target, chunk, signed.bytes, signed.evidence, options.request);
+          const signed = await inspectSignedChunk(runDirectory, config, target, chunk);
+          const proof = await importRankingFile(plan.baseUrl, config, target, chunk, signed.bytes, signed.evidence, options.request);
           chunk.importProof = proof;
           chunk.batchId = proof.batchId;
           chunk.rowCount = proof.rowCount;
@@ -1044,6 +1043,7 @@ export async function verifyJdMarketDailyPlan(plan: JdMarketDailyPlan, request: 
   const config = await loadJdMarketDailyConfig();
   if (plan.stage === "completed") return { ok: true, stage: "verify", runId: plan.runId, missingAfterImport: [] };
   if (plan.stage !== "executed") throw new Error("市场榜单计划尚未进入可核验阶段");
+  const runDirectory = path.join(outputRoot, plan.runId);
   const configuredTargets = new Map(config.categories.map((target) => [target.key, target]));
   const missingAfterImport: Array<{ key: string; category: string; date: string }> = [];
   for (const targetPlan of plan.targets) {
@@ -1055,7 +1055,7 @@ export async function verifyJdMarketDailyPlan(plan: JdMarketDailyPlan, request: 
     }
     for (const chunk of targetPlan.chunks) {
       if (!chunk.batchId || !chunk.rowCount || !chunk.importProof) throw new Error("市场榜单计划缺少严格导入批次证明");
-      const { evidence } = await inspectSignedChunk(plan, config, target, chunk);
+      const { evidence } = await inspectSignedChunk(runDirectory, config, target, chunk);
       assertJdMarketImportProof(chunk.importProof, evidence);
       if (chunk.batchId !== chunk.importProof.batchId || chunk.rowCount !== chunk.importProof.rowCount) {
         throw new Error("市场榜单计划批次摘要与严格导入证明不一致");
@@ -1085,6 +1085,15 @@ export function jdMarketHelperRequestError(stage: string, busy: boolean, route: 
     return stage === "planned" || stage === "executed"
       ? null
       : { error: "invalid_stage" as const, expected: "planned|executed", actual: stage };
+  }
+  if (route === "/jd-market/autoimport-run") {
+    // Single self-contained call (plan B autoimport task, mirroring
+    // jd-logistics-runner's/jd-promotion-runner's own "autoimport-run"
+    // admission): no plan/run/verify sequence, so it only admits a fresh
+    // claim that has not started any of the legacy n8n steps.
+    return stage === "ready"
+      ? null
+      : { error: "invalid_stage" as const, expected: "ready", actual: stage };
   }
   return stage === "executed" || stage === "completed"
     ? null

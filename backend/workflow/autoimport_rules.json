@@ -26,6 +26,23 @@
       "schedule": { "kind": "daily", "at": "10:50" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
       "enabled": true
+    },
+    {
+      "ruleKey": "jd-market-ranking-daily",
+      "chain": "jd_market",
+      "accountKey": "jd-cuizhiwang-dengweizhang",
+      "sources": [
+        "commercial_water_purifier",
+        "commercial_water_boiler_milk_foamer",
+        "commercial_cooking_machine",
+        "commercial_meat_cutter",
+        "commercial_vegetable_cutter",
+        "commercial_dishwasher",
+        "commercial_grinder_pulverizer"
+      ],
+      "schedule": { "kind": "daily", "at": "10:30" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
     }
   ]
 }
