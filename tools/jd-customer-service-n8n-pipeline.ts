@@ -186,6 +186,10 @@ export async function exportCustomerServicePair(input: {
   onStep: (step: string) => void;
   onCheckpoint: (view: "list" | "messages", checkpoint: CustomerServiceExportCheckpoint) => Promise<void>;
   revealVerifyWindowOnManualVerification?: boolean;
+  /** Mirrors the old inline `browserClosed` bookkeeping (false once this call
+   * owns a launched browser, true only after it was actually closed), so the
+   * old n8n path's failureBoundary stays exact even when this call throws. */
+  onBrowserClosedChange?: (closed: boolean) => void;
 }) {
   const { root, store, storeKey, period, downloadDirectory } = input;
   const revealVerifyWindow = input.revealVerifyWindowOnManualVerification ?? true;
@@ -199,7 +203,7 @@ export async function exportCustomerServicePair(input: {
       profileDirectory: store.browser.userDataDir, profileName: store.browser.profileName,
       port: store.browser.debugPort, startUrl: "about:blank", ...jdBrowserLaunchMode(false) }));
     if (!ownsBrowser) reject("DEDICATED_BROWSER_ALREADY_IN_USE_MANUAL_ACTION");
-    browserClosed = false;
+    browserClosed = false; input.onBrowserClosedChange?.(false);
     browser = await connectPlaywrightBrowser(store.browser.debugPort);
     const contexts = browser.contexts();
     if (contexts.length !== 1) reject("BROWSER_CONTEXT_AMBIGUOUS_MANUAL_ACTION");
@@ -218,7 +222,7 @@ export async function exportCustomerServicePair(input: {
     throw error;
   } finally {
     try { await browser?.close(); }
-    finally { if (ownsBrowser) { await closeChromeBrowser(store.browser.debugPort); browserClosed = true; } }
+    finally { if (ownsBrowser) { await closeChromeBrowser(store.browser.debugPort); browserClosed = true; input.onBrowserClosedChange?.(true); } }
     if (revealVerifyWindowThisRun && browserClosed) {
       // Only for the operator to clear verification; the run still fails
       // and nothing attaches to this window. Opening it is best effort.
@@ -308,6 +312,7 @@ export async function runCustomerServicePlan(root: string, plan: CustomerService
         const exported = await exportCustomerServicePair({
           root, store, storeKey: identity.storeKey, period: plan.period, downloadDirectory,
           onStep: value => { step = value; },
+          onBrowserClosedChange: closed => { browserClosed = closed; },
           onCheckpoint: async (view, checkpoint) => { plan.source[view] = { ...checkpoint, observedAt: new Date().toISOString() }; await save(); },
         });
         browserClosed = exported.browserClosed;

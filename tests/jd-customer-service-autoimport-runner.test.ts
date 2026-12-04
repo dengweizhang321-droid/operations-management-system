@@ -417,3 +417,19 @@ test("京东客服自动导入：真实格式的会话+聊天记录对经拆天�
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("京东客服自动导入：窗口内有零会话日（少于30个日文件）且无失败时仍回报 imported", async () => {
+  const h = harness();
+  const importedDays = Array.from({ length: 29 }, (_, i) => ({
+    date: `2026-11-${String(i + 1).padStart(2, "0")}`, status: "imported" as const, batchId: `batch-${i}`, conversationCount: 1,
+  }));
+  const result = await runJdCustomerServiceAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-05T03:00:00+08:00"), store: store(),
+    report: h.report, heartbeat: h.heartbeat,
+    session: async (): Promise<SessionResult> => ({ importedDays }),
+  });
+  assert.equal(result.outcome, "finished");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents[0]?.status, "imported");
+  assert.equal(sourceEvents[0]?.failedDateCount, 0);
+});

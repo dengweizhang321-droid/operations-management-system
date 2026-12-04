@@ -340,7 +340,7 @@ async function runJdCustomerServiceAutoimportTaskUnguarded(task: JdCustomerServi
   // inside the session already re-confirms that specific day, so the count
   // itself is the only completeness signal available here).
   const expectedDayCount = 30;
-  const failedDateCount = Math.max(0, expectedDayCount - successDateCount);
+  const failedDateCount = failure === undefined && !haltErrorClass && successDateCount > 0 ? 0 : Math.max(0, expectedDayCount - successDateCount);
   const lastDay = importedDays.at(-1);
 
   if (haltErrorClass) {
@@ -357,7 +357,10 @@ async function runJdCustomerServiceAutoimportTaskUnguarded(task: JdCustomerServi
     return { outcome: "needs_human" as const, errorClass: haltErrorClass, importedDays };
   }
 
-  const status: SourceReportStatus = successDateCount === 0 ? "failed" : successDateCount === expectedDayCount ? "imported" : "partial";
+  // Complete = the session finished every daily file it produced with no
+  // failure. A day with zero conversations yields no daily file at all, so
+  // comparing against a fixed 30 would leave such windows "partial" forever.
+  const status: SourceReportStatus = successDateCount === 0 ? "failed" : failure === undefined ? "imported" : "partial";
   const errorClass = failure !== undefined ? errorCode(failure) : undefined;
   await options.report({
     kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: jdCustomerServiceAutoimportSource,
