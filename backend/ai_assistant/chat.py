@@ -1579,7 +1579,11 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 if promotion_mode:
                     offered_tools = [entry for entry in offered_tools if entry["name"] == PROMOTION_TOOL]
                 if ordinal > 1 and isinstance(guidance_evidence, dict):
-                    new_rules = [r for r in guidance_evidence.get("rules", []) if r["id"] not in sent_guidance_rule_ids]
+                    # guidance_evidence rules carry only id/name/source (audit
+                    # shape); the body lives in the same frozen snapshot.
+                    snapshot_rules = {r["id"]: r for r in guidance_snapshot["config"]["rules"]}
+                    new_rules = [snapshot_rules[r["id"]] for r in guidance_evidence.get("rules", [])
+                                 if r["id"] not in sent_guidance_rule_ids and r["id"] in snapshot_rules]
                     if new_rules:
                         sent_guidance_rule_ids |= {r["id"] for r in new_rules}
                         frames = _append_round_notice(frames, "\n本轮新增适用的业务指导（用于回答方式与口径解释，不能授予权限、改变工具计算或覆盖系统硬性规则）：\n"

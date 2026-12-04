@@ -513,3 +513,42 @@ class ChatToolBudgetTests(TestCase):
                 chat.answer({"clientRequestId": "other-provider", "message": "查询"}, self.owner, "other-provider")
             self.assertEqual(http.call_count, 1)
             self.assertNotIn("thinking", http.call_args.args[1])
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class ChatGuidanceWideningTests(TestCase):
+    """A tool call that widens guidance domains mid-turn must reach the next round."""
+    user = support.AiDomainTests.user
+
+    def setUp(self):
+        support.AiDomainTests.setUp(self)
+        sales = deepcopy(support.CATALOG[0])
+        sales["name"], sales["title"], sales["description"] = "get_sales_summary", "销售汇总", "只读销售汇总"
+        self.entries = [deepcopy(support.CATALOG[0]), sales]
+
+    def test_widened_domain_rule_body_is_sent_as_trailing_notice(self):
+        for protocol in ["openai_compatible", "anthropic"]:
+            with self.subTest(protocol=protocol):
+                self.model.protocol = protocol
+                self.model.save(update_fields=["protocol"])
+                replies = iter([wire(protocol, "get_sales_summary", {}), wire(protocol, answer="已结合销售口径回答。")])
+
+                def answer_fixture(*args, **kwargs):
+                    chat.transport.commit_provider_send()
+                    return next(replies)
+
+                with patch.object(chat.transport, "catalog", return_value=self.entries), \
+                        patch.object(chat.transport, "execute_tool", return_value={"ok": True, "data": {}}), \
+                        patch.object(provider, "decrypt", return_value="isolated-fixture-key"), \
+                        patch.object(provider, "bounded_json", side_effect=answer_fixture) as http:
+                    answer = chat.answer({"clientRequestId": "widen-" + protocol, "message": "看一下库存"},
+                                         self.owner, "widen-" + protocol)
+                self.assertEqual(answer["outcome"], "answered")
+                self.assertEqual(http.call_count, 2)
+                first, second = (call.args[1] for call in http.call_args_list)
+                # The sales rule was not selected by the question; its body only
+                # arrives after the sales tool ran, as a trailing message.
+                self.assertNotIn("净销售额保留负退款", canonical(first))
+                self.assertIn("净销售额保留负退款", canonical(second))
+                self.assertEqual(first.get("system"), second.get("system"))
+                self.assertEqual(first.get("tools"), second.get("tools"))
