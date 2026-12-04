@@ -157,11 +157,13 @@ async function handleToolCall(
   const result = await runtime.execute(params.name, params.arguments);
   if (result.ok) {
     const serialized = JSON.stringify(result.data);
-    // UTF-16 code units never encode to fewer UTF-8 bytes, so a character
-    // count already within budget guarantees the byte count is too — skip
-    // the TextEncoder pass for the common case and only pay for it when the
-    // character count alone cannot prove the result fits.
-    if (serialized.length > MAX_TOOL_RESULT_BYTES && new TextEncoder().encode(serialized).length > MAX_TOOL_RESULT_BYTES) {
+    // Each UTF-16 code unit encodes to 1-3 UTF-8 bytes. length*3 within budget
+    // proves the result fits; length over budget proves it does not. Only the
+    // range in between needs the exact TextEncoder count.
+    const tooLarge = serialized.length * 3 <= MAX_TOOL_RESULT_BYTES ? false
+      : serialized.length > MAX_TOOL_RESULT_BYTES ? true
+        : new TextEncoder().encode(serialized).length > MAX_TOOL_RESULT_BYTES;
+    if (tooLarge) {
       return rpcResult(id, {
         content: [{ type: "text", text: "结果过大，请缩小查询范围后重试。" }],
         structuredContent: { error: { code: "tool_result_too_large", message: "结果过大，请缩小查询范围后重试。" } },

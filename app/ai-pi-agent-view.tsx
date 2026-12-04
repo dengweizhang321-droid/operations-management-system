@@ -389,7 +389,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         // for the whole confirm-then-send flow, not just the abort request;
         // otherwise a user could switch to steer/follow_up mid-poll and send
         // the same draft a second time before this flow decides anything.
-        setBusy(true);
+        busyRef.current = true; setBusy(true);
         const stopped = await waitForStoppedOperation(id, operationIdToStop);
         if (!mountedRef.current) return;
         if (!stopped) {
@@ -400,9 +400,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         const nextThinking = thinkingOverride !== null
           ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
           : undefined;
+        // mutate() owns busyRef for the send itself; release the poll lock first.
+        busyRef.current = false;
         const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
         if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null); }
-      } finally { stopAndEditInFlight.current = false; setBusy(false); }
+      } finally { stopAndEditInFlight.current = false; busyRef.current = false; setBusy(false); }
       return;
     }
     if (command || active || targetAgentId) {
