@@ -359,6 +359,9 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
     return { outcome: "finished" as const, importedSources: [], failedSources: [] };
   }
 
+  // Up to 7 coverage reads can take minutes; refresh the heartbeat before
+  // lock acquisition, Chromium launch and login.
+  await options.heartbeat();
   await mkdir(runDirectory, { recursive: true });
 
   let imageFillHeartbeatAttemptNotCurrent = false;
@@ -575,15 +578,20 @@ async function runOneCategory(
       lastRawFileSha256 = chunk.fileHash;
       lastBatchId = proof.batchId;
       rowCount += proof.rowCount;
-      await input.heartbeat();
+      // The date is already imported: only a 409 (AttemptNotCurrent) may stop
+      // here; an ordinary heartbeat hiccup must not mark this date failed.
+      try { await input.heartbeat(); } catch (heartbeatError) {
+        if (heartbeatError instanceof AttemptNotCurrent) throw heartbeatError;
+        console.error(`[autoimport] post-import heartbeat failed: ${errorMessage(heartbeatError)}`);
+      }
       // 反审 应修9: same per-import pacing the legacy n8n path applies
       // (tools/jd-market-ranking-daily.ts's runJdMarketDailyPlan, "await
       // identity.frame.waitForTimeout(config.requestDelayMs)").
       await identity.frame.waitForTimeout(config.requestDelayMs);
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      if (sessionNeedsHuman(error)) { haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" }; categoryFailureCode = haltReason.errorClass; break; }
-      if (browserLevelFailure(error)) { haltReason = { kind: "browser", errorClass: errorCode(error) }; categoryFailureCode = haltReason.errorClass; break; }
+      if (sessionNeedsHuman(error)) { haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" }; categoryFailureCode = haltReason.errorClass; input.log(item.source, date, categoryFailureCode, errorMessage(error)); break; }
+      if (browserLevelFailure(error)) { haltReason = { kind: "browser", errorClass: errorCode(error) }; categoryFailureCode = haltReason.errorClass; input.log(item.source, date, categoryFailureCode, errorMessage(error)); break; }
       categoryFailureCode = errorCode(error);
       input.log(item.source, date, categoryFailureCode, errorMessage(error));
     }
