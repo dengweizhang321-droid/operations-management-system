@@ -72,14 +72,15 @@ def system_prompt(model, system):
 
 
 def turn(model, transcript, system, tools, *, retain_reasoning=False, on_text=None, on_thinking=None,
-         preserve_context=False, tool_argument_limits=None, structured_output=None):
+         preserve_context=False, tool_argument_limits=None, structured_output=None, tools_disabled=False):
     timer = PhaseTimer("admission")
     failure = None
     try:
         with capture_timings() as timings:
             return _turn(model, transcript, system, tools, timer, retain_reasoning=retain_reasoning,
                          on_text=on_text, on_thinking=on_thinking, preserve_context=preserve_context,
-                         tool_argument_limits=tool_argument_limits, structured_output=structured_output)
+                         tool_argument_limits=tool_argument_limits, structured_output=structured_output,
+                         tools_disabled=tools_disabled)
     except (InvalidProviderResponse, ProviderTransportError, ProviderHttpError,
             ProviderCredentialError, EmptyProviderResponse) as error:
         failure = error
@@ -100,7 +101,7 @@ def turn(model, transcript, system, tools, *, retain_reasoning=False, on_text=No
 
 
 def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text, on_thinking, preserve_context,
-          tool_argument_limits, structured_output):
+          tool_argument_limits, structured_output, tools_disabled):
     cfg = options(model)
     system = system_prompt(model, system)
     # Body-level JSON Schema constraint, declared by endpoint capability only.
@@ -182,6 +183,11 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
             if len(system) >= 512 and anthropic_tools:
                 anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
             body["tools"] = anthropic_tools
+            # tool_choice does not sit inside the cached tools/system prefix
+            # (cache_control stays on the last tool and on system above), so
+            # forcing a text-only final turn here never invalidates the cache.
+            if tools_disabled:
+                body["tool_choice"] = {"type": "none"}
         result = request(
             base + "/messages",
             body,
@@ -234,6 +240,16 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
                     }
                     for t in tools
                 ]
+                # Unlike anthropic's tool_choice:{"type":"none"} (a stable,
+                # documented Anthropic value), OpenAI-compatible endpoints vary
+                # (e.g. some GLM-style providers 400 on an unrecognized
+                # tool_choice value). Sending it and retrying without it on a
+                # 400/422 would need a second dispatch-ledger row for the same
+                # (receipt, dispatch_ordinal) -- AiChatProviderDispatches has a
+                # UniqueConstraint on that pair -- so there is no same-ordinal
+                # retry path here. tools stay in the body for cache stability;
+                # the final_turn rejection + salvage-text fallback below is the
+                # only guard against a model that still calls a tool.
             result = request(base + "/chat/completions", body,
                 {"Authorization": "Bearer " + key}, timeout=cfg["taskTimeoutMs"] / 1000)
         choices = result.get("choices")

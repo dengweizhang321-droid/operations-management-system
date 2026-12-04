@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from . import provider
+from . import chat, provider
 from .model_capabilities import validate
 from .policy import AiError, canonical
 from .provider_contract import InvalidProviderResponse
@@ -54,6 +54,39 @@ class ResponsesTests(TestCase):
         self.assertEqual(body["input"][1]["id"], "remote-only")
         self.assertEqual(body["input"][-1]["call_id"], "call-1")
         self.assertEqual(body["input"][-1]["type"], "function_call_output")
+
+    def test_trailing_round_notice_after_tool_result_is_a_valid_input_item(self):
+        # A1's _append_round_notice appends a plain {"role": "user", ...} frame
+        # right after a tool-result ("tool" role) frame when the live turn is
+        # not a bare user-text frame. The Responses adapter must turn that
+        # into a legal trailing input item (no special adjacency rule tying
+        # a "user" item to a preceding tool/function_call_output item).
+        history = [{"role": "user", "content": "read a report"}]
+        call = {"type": "function_call", "id": "not-the-call-id", "call_id": "call-1", "name": "read", "arguments": "{}"}
+        tools = [{"name": "read", "description": "read", "inputSchema": {"type": "object"}}]
+        first, _ = self.turn(reply([call]), history, tools)
+        history += [first["frame"], *provider.tool_frames(model(), first["calls"], [{"value": 3}])]
+        history = chat._append_round_notice(history, "本次提问各工具剩余最多调用次数：read 1 次")
+        self.assertEqual(history[-1], {"role": "user", "content": "本次提问各工具剩余最多调用次数：read 1 次"})
+        last, body = self.turn(reply([message("done")]), history)
+        self.assertEqual(last["text"], "done")
+        # The notice becomes its own trailing input item, after the tool
+        # result, with no raised error over item adjacency.
+        self.assertEqual(body["input"][-1], {"role": "user", "content": "本次提问各工具剩余最多调用次数：read 1 次"})
+        self.assertEqual(body["input"][-2]["type"], "function_call_output")
+
+    def test_tools_disabled_never_reaches_the_responses_body(self):
+        # Unlike anthropic's tool_choice:{"type":"none"}, this protocol sends
+        # no tool_choice at all: some OpenAI-compatible-shaped providers (e.g.
+        # GLM) 400 on an unrecognized value, and retrying within the same
+        # round would need a second AiChatProviderDispatches row for the same
+        # (receipt, dispatch_ordinal) -- blocked by its UniqueConstraint. tools
+        # stay in the body for cache stability; chat.py's final_turn rejection
+        # + salvage-text fallback is the only guard for a stubborn model here.
+        tools = [{"name": "read", "description": "read", "inputSchema": {"type": "object"}}]
+        _, body = self.turn(reply([message("done")]), [{"role": "user", "content": "hi"}], tools, tools_disabled=True)
+        self.assertNotIn("tool_choice", body)
+        self.assertEqual(len(body["tools"]), 1)
 
     def test_intermediate_message_keeps_phase_when_replayed(self):
         frame, _ = self.turn(reply([{**message("checking"), "id": "msg_local", "status": "completed", "phase": "commentary"},
