@@ -1923,21 +1923,26 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         f"\n工具 {same_error_halt['name']} 已连续 {SAME_ERROR_STREAK_LIMIT} 次返回同一错误（{same_error_halt['code']}），"
                         "本轮停止调用该工具。请基于已有成功结果直接给出最终回答，在回答中说明停在该工具及最后一次的错误，不得重试。")
                 if final_turn:
-                    # tools_disabled (tool_choice=none) should have kept a
-                    # compliant provider from emitting any calls here; every
-                    # one of them was rejected above regardless. A further
-                    # round would face the same final_turn and the same
-                    # rejection, so finish now from whatever text/evidence is
-                    # already available instead of spending (and exhausting)
-                    # the remaining configured rounds and raising the
-                    # "model tool rounds exceeded" 409 for a round that could
-                    # never have produced a different outcome.
+                    # tools_disabled (anthropic's tool_choice={"type":"none"})
+                    # should have kept a compliant provider from emitting any
+                    # calls here; openai_compatible/openai_responses send no
+                    # tool_choice at all (see provider.py's openai_compatible
+                    # branch for why), so this is the only guard for those two
+                    # protocols. Every call this round was rejected above
+                    # regardless of protocol. A further round would face the
+                    # same final_turn and the same rejection, so finish now
+                    # from whatever text/evidence is already available instead
+                    # of spending (and exhausting) the remaining configured
+                    # rounds and raising the "model tool rounds exceeded" 409
+                    # for a round that could never have produced a different
+                    # outcome.
+                    execution["finalTurnCallsIgnored"] = True
                     salvage_text = response["text"]
                     if not salvage_text.strip() and not (lead_segments and dingtalk_session is None):
                         # Nothing usable to show (no lead-in commentary, no
                         # final text): say so plainly rather than letting the
                         # empty-reply validator in _finalize_from_text raise.
-                        salvage_text = "本轮工具调用额度已用完，模型未在限制内生成可用的文字回答，暂无法给出结论。"
+                        salvage_text = "查询已达上限，模型未生成可用的文字回答，请缩小问题范围后重试。"
                     _finalize_from_text(salvage_text)
                     break
             else:

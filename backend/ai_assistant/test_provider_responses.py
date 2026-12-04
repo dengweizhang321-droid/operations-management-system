@@ -75,13 +75,17 @@ class ResponsesTests(TestCase):
         self.assertEqual(body["input"][-1], {"role": "user", "content": "本次提问各工具剩余最多调用次数：read 1 次"})
         self.assertEqual(body["input"][-2]["type"], "function_call_output")
 
-    def test_tools_disabled_sends_tool_choice_none_without_dropping_tools(self):
-        # The final-round server-side tool_choice guard (A1 follow-up): tools
-        # stay in the body (stable cache-relevant shape) but tool_choice=none
-        # tells a compliant provider it cannot invoke any of them.
+    def test_tools_disabled_never_reaches_the_responses_body(self):
+        # Unlike anthropic's tool_choice:{"type":"none"}, this protocol sends
+        # no tool_choice at all: some OpenAI-compatible-shaped providers (e.g.
+        # GLM) 400 on an unrecognized value, and retrying within the same
+        # round would need a second AiChatProviderDispatches row for the same
+        # (receipt, dispatch_ordinal) -- blocked by its UniqueConstraint. tools
+        # stay in the body for cache stability; chat.py's final_turn rejection
+        # + salvage-text fallback is the only guard for a stubborn model here.
         tools = [{"name": "read", "description": "read", "inputSchema": {"type": "object"}}]
         _, body = self.turn(reply([message("done")]), [{"role": "user", "content": "hi"}], tools, tools_disabled=True)
-        self.assertEqual(body["tool_choice"], "none")
+        self.assertNotIn("tool_choice", body)
         self.assertEqual(len(body["tools"]), 1)
 
     def test_intermediate_message_keeps_phase_when_replayed(self):

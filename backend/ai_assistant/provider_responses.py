@@ -77,7 +77,7 @@ def _replay(item):
     raise _invalid("responses_unexpected_item")
 
 
-def request_body(model, cfg, transcript, instructions, tools, extra, *, tools_disabled=False):
+def request_body(model, cfg, transcript, instructions, tools, extra):
     items = []
     for frame in transcript:
         role = frame["role"]
@@ -104,10 +104,11 @@ def request_body(model, cfg, transcript, instructions, tools, extra, *, tools_di
     if tools:
         body["tools"] = [{"type": "function", "name": t["name"], "description": t["description"],
                           "parameters": t["inputSchema"], "strict": False} for t in tools]
-        # tool_choice is a sibling field, not part of tools/instructions, so
-        # forcing a text-only final turn here does not touch the cached prefix.
-        if tools_disabled:
-            body["tool_choice"] = "none"
+        # No tool_choice is sent for this protocol -- see provider.py's
+        # openai_compatible branch for why (same-ordinal retry would collide
+        # with AiChatProviderDispatches' UniqueConstraint on
+        # (receipt, dispatch_ordinal); the final_turn rejection + salvage-text
+        # fallback in chat.py is the only guard here).
     if extra:
         body["text"] = {"format": {"type": "json_schema", **extra["response_format"]["json_schema"]}}
     return body

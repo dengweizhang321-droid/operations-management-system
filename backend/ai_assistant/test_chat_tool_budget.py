@@ -89,14 +89,14 @@ class ChatToolBudgetTests(TestCase):
                     answer = chat.answer({"clientRequestId": reason, "message": "查询"}, self.owner, reason)
                     self.assertEqual(answer["outcome"], "answered")
                     self.assertEqual(source.call_count, 1)
-                    # A1: the final round still offers the registry's tool list
-                    # (stable prefix); tool_choice=none is what actually stops
-                    # the provider from invoking anything this round, so a
-                    # stubborn model never hits the tool_limit_exceeded/409
-                    # for-else path.
+                    # A1: the final round still offers the registry's tool
+                    # list (stable prefix). openai_compatible sends no
+                    # tool_choice (some providers 400 on it); the model simply
+                    # cooperates here, hits tool_limit_exceeded's message
+                    # instruction, and answers in text on its own.
                     final_body = http.call_args.args[1]
                     self.assertIn("tools", final_body)
-                    self.assertEqual(final_body["tool_choice"], "none")
+                    self.assertNotIn("tool_choice", final_body)
                     self.assertIn("只生成最终回答", canonical(final_body))
 
     def test_batch_only_admits_calls_within_total_budget(self):
@@ -249,12 +249,20 @@ class ChatToolBudgetTests(TestCase):
             self.assertEqual(http.call_count, 2)
         self.assertFalse(m.AiConversationMessages.objects.filter(role="assistant").exists())
 
-    def test_provider_ignoring_tool_choice_none_on_final_round_still_answers(self):
-        # A model that ignores tool_choice=none on the configured last round
+    def test_stubborn_model_on_final_round_salvages_instead_of_409(self):
+        # A model that still returns a tool call on the configured last round
         # (ordinal == max_tool_rounds) must not blow the for-else "model tool
         # rounds exceeded" 409: every further round would hit the same
-        # final_turn rejection, so the turn finishes gracefully instead.
-        for protocol, expected_tool_choice in [("openai_compatible", "none"), ("anthropic", {"type": "none"})]:
+        # final_turn rejection, so the turn finishes gracefully instead, and
+        # execution records that this round's calls were ignored.
+        # anthropic sends tool_choice={"type":"none"} (a stable, documented
+        # Anthropic value); openai_compatible sends no tool_choice at all
+        # (some OpenAI-compatible-shaped providers, e.g. GLM, 400 on an
+        # unrecognized value, and there is no same-ordinal retry path --
+        # AiChatProviderDispatches has a UniqueConstraint on
+        # (receipt, dispatch_ordinal)) -- so it relies solely on this
+        # salvage-and-finish behavior.
+        for protocol, expected_tool_choice in [("openai_compatible", None), ("anthropic", {"type": "none"})]:
             with self.subTest(protocol=protocol):
                 self.model.protocol = protocol
                 self.model.max_tool_rounds = 2
@@ -267,8 +275,13 @@ class ChatToolBudgetTests(TestCase):
                     self.assertEqual(source.call_count, 1)
                     self.assertEqual(http.call_count, 2)
                     final_body = http.call_args.args[1]
-                    self.assertEqual(final_body["tool_choice"], expected_tool_choice)
+                    if expected_tool_choice is None:
+                        self.assertNotIn("tool_choice", final_body)
+                    else:
+                        self.assertEqual(final_body["tool_choice"], expected_tool_choice)
                     self.assertIn("tools", final_body)
+                self.assertTrue(answer["execution"]["finalTurnCallsIgnored"])
+                self.assertIn("查询已达上限，模型未生成可用的文字回答，请缩小问题范围后重试。", answer["reply"])
                 self.assertEqual(
                     m.AiToolAuditLogs.objects.get(request_id=f"stubborn-{protocol}", status="denied",
                                                    error_code="tool_limit_exceeded").provider_call_id,

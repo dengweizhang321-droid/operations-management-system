@@ -218,8 +218,7 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
     else:
         if use_responses:
             from . import provider_responses
-            body = provider_responses.request_body(model, cfg, transcript, system, tools, extra_params,
-                                                     tools_disabled=tools_disabled)
+            body = provider_responses.request_body(model, cfg, transcript, system, tools, extra_params)
             result = provider_responses.normalize(request(base + "/responses", body,
                 {"Authorization": "Bearer " + key}, timeout=cfg["taskTimeoutMs"] / 1000))
         else:
@@ -241,10 +240,16 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
                     }
                     for t in tools
                 ]
-                # Same cache-neutral reasoning as the anthropic branch above:
-                # tool_choice is a sibling body field, not part of tools/system.
-                if tools_disabled:
-                    body["tool_choice"] = "none"
+                # Unlike anthropic's tool_choice:{"type":"none"} (a stable,
+                # documented Anthropic value), OpenAI-compatible endpoints vary
+                # (e.g. some GLM-style providers 400 on an unrecognized
+                # tool_choice value). Sending it and retrying without it on a
+                # 400/422 would need a second dispatch-ledger row for the same
+                # (receipt, dispatch_ordinal) -- AiChatProviderDispatches has a
+                # UniqueConstraint on that pair -- so there is no same-ordinal
+                # retry path here. tools stay in the body for cache stability;
+                # the final_turn rejection + salvage-text fallback below is the
+                # only guard against a model that still calls a tool.
             result = request(base + "/chat/completions", body,
                 {"Authorization": "Bearer " + key}, timeout=cfg["taskTimeoutMs"] / 1000)
         choices = result.get("choices")
