@@ -156,6 +156,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const lastAnswer = useRef<HTMLElement>(null);
   const pinned = useRef(true);
   const pointerScrolling = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => { pinned.current = true; }, [sessionId]);
   useEffect(() => {
     const body = messageBody.current;
@@ -337,6 +339,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   };
   const send = async (event: FormEvent) => {
     event.preventDefault();
+    if (stopAndEditInFlight.current) return;
     const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
     if (!writable || !submitted || !modelId) return;
     const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off");
@@ -373,9 +376,22 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (busy || abortInFlight.current || stopAndEditInFlight.current || pendingRef.current.some(item => item.sessionId === sessionId && item.kind === "abort")) return;
       stopAndEditInFlight.current = true; setBusy(true);
       try {
-        const operationIdToStop = detail?.operations[0]?.id;
+        // Match the exact operation `active` is actually tracking: prefer the
+        // session's own activeOperationId, and only fall back to scanning for
+        // the first blocking operation when the session doesn't report one.
+        // operations[0] is usually that same row, but is not guaranteed to be
+        // when an older entry is still the one blocking sends.
+        const operationIdToStop = detail?.session.activeOperationId
+          ?? detail?.operations.find(op => piOperationBlocksSend(op.status))?.id;
         await performAbort();
+        // performAbort() resets busy to false in its own finally once the
+        // abort request settles. Re-assert it so the composer stays locked
+        // for the whole confirm-then-send flow, not just the abort request;
+        // otherwise a user could switch to steer/follow_up mid-poll and send
+        // the same draft a second time before this flow decides anything.
+        setBusy(true);
         const stopped = await waitForStoppedOperation(id, operationIdToStop);
+        if (!mountedRef.current) return;
         if (!stopped) {
           if (selectedRef.current === id) setNotice("未能确认本轮已停止（可能超时、停止失败，或结果待核实）。内容已保留在草稿中，请核实后再发送。");
           return;
@@ -418,7 +434,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const waitForStoppedOperation = async (targetSessionId: string, targetOperationId: string | undefined, timeoutMs = 10_000, intervalMs = 500): Promise<boolean> => {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (selectedRef.current !== targetSessionId) return false;
+      if (!mountedRef.current || selectedRef.current !== targetSessionId) return false;
       try {
         const snapshot = await piJson<PiDetail>(`sessions/${encodeURIComponent(targetSessionId)}`);
         if (["frozen", "revoked"].includes(snapshot.session.status)) return false;
@@ -566,6 +582,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     });
   };
   const status = detail && !frozen ? piStatus : null;
+  // Rendered from status (state set via onStatus), not read from
+  // workspaceRef.current, so this stays safe to evaluate during render.
+  const hasTargetAgent = !!status?.targetAgentLabel;
   const selectedPiModel = models.find(model => model.id === modelId);
   const rawThinkingLevels = status?.supported?.length ? status.supported : (selectedPiModel?.supportedThinkingLevels ?? []);
   const thinkingLevels = rawThinkingLevels.filter(level => level !== "off");
@@ -881,10 +900,16 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               {thinkingControl}
               <div className="ai-composer-primary-group">
                 {detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && (
-                  <select className="ai-composer-queue-select" aria-label="运行中发送方式" value={queueMode} onChange={event => setQueueMode(event.target.value)}>
+                  <select
+                    className="ai-composer-queue-select"
+                    aria-label="运行中发送方式"
+                    value={hasTargetAgent && queueMode === "stop_and_edit" ? "follow_up" : queueMode}
+                    onChange={event => setQueueMode(event.target.value)}
+                    title={hasTargetAgent ? "目标是子代理时不提供“停止并改问”，请改用插话或排队" : undefined}
+                  >
                     <option value="steer">插话</option>
                     <option value="follow_up">排队</option>
-                    <option value="stop_and_edit">停止并改问</option>
+                    {!hasTargetAgent && <option value="stop_and_edit">停止并改问</option>}
                   </select>
                 )}
                 {active && !frozen && (
