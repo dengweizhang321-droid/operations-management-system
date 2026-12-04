@@ -432,6 +432,18 @@ test("京准通 helper 绑定同一 execution 并拒绝空、跨执行、并发�
   assert.equal(jdPromotionHelperRequestError("completed", false, "/jd-promotion/verify", "execution-1", "execution-1"), null);
 });
 
+test("京准通 autoimport-run 必须已通过 /coordination/claim 领取，不豁免未领取检查", () => {
+  // Unlike /jd-promotion/plan, autoimport-run must never be exempt from the
+  // "already claimed" requirement -- it only ever runs through
+  // runInternalTask, which always calls /coordination/claim first, so a
+  // genuinely unclaimed call here means something bypassed that path.
+  assert.deepEqual(jdPromotionHelperRequestError("ready", false, "/jd-promotion/autoimport-run", "execution-1", null), { error: "execution_not_claimed", expected: "/jd-promotion/plan" });
+  assert.equal(jdPromotionHelperRequestError("ready", false, "/jd-promotion/autoimport-run", "execution-1", "execution-1"), null);
+  assert.deepEqual(jdPromotionHelperRequestError("planned", false, "/jd-promotion/autoimport-run", "execution-1", "execution-1"), { error: "invalid_stage", expected: "ready", actual: "planned" });
+  assert.deepEqual(jdPromotionHelperRequestError("ready", false, "/jd-promotion/autoimport-run", "other", "execution-1"), { error: "execution_mismatch" });
+  assert.deepEqual(jdPromotionHelperRequestError("ready", true, "/jd-promotion/autoimport-run", "execution-1", "execution-1"), { error: "pipeline_busy" });
+});
+
 test("京准通 n8n 店铺请求头只接受两条显式推广白名单", () => {
   assert.throws(() => parseJdPromotionStoreKeyHeader(undefined), /店铺请求头无效/);
   assert.equal(parseJdPromotionStoreKeyHeader("jd-yiyong-director"), "jd-yiyong-director");

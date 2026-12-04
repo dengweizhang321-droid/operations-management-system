@@ -226,7 +226,7 @@ test("京准通推广任务队列：全部日期成功后一次性回报 source 
     assert.equal(result.outcome, "finished");
     const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
     assert.equal(sourceEvents.length, 1);
-    assert.equal(sourceEvents[0]?.status, "duplicate");
+    assert.equal(sourceEvents[0]?.status, "imported"); // Full success + confirmed closure (see the dedicated "回报 imported" test below).
     assert.equal(sourceEvents[0]?.successDateCount, 2);
     assert.equal(sourceEvents[0]?.failedDateCount, 0);
     assert.deepEqual(sourceEvents[0]?.batchIds, ["batch-2026-12-01", "batch-2026-12-02"]);
@@ -238,7 +238,7 @@ test("京准通推广任务队列：全部日期成功后一次性回报 source 
   }
 });
 
-test("京准通推广任务队列：部分日期失败时回报 partial 并仍 finished", async () => {
+test("京准通推广任务队列：部分日期失败（普通错误）时回报 partial 并仍 finished", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-partial-"));
   try {
     const missingDates = ["2026-12-01", "2026-12-02", "2026-12-03"];
@@ -253,7 +253,10 @@ test("京准通推广任务队列：部分日期失败时回报 partial 并仍 f
       root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(),
       report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
       exporter: async (exportOptions) => {
-        if (exportOptions.startDate === "2026-12-02") throw new Error("京准通下载任务生成失败");
+        // A genuinely ordinary, non-deterministic failure (unlike "下载任务生成
+        // 失败"/"清单保留" etc., which are now needs_human -- see the dedicated
+        // date-level tests below).
+        if (exportOptions.startDate === "2026-12-02") throw new Error("京准通推广下载超时");
         return writeDailyExportResult(root, h, exportOptions.startDate, `batch-${exportOptions.startDate}`);
       },
     });
@@ -271,18 +274,129 @@ test("京准通推广任务队列：部分日期失败时回报 partial 并仍 f
   }
 });
 
-test("京准通推广任务队列：一天都没补齐时回报 failed", async () => {
+test("京准通推广任务队列：一天都没补齐（普通错误）时回报 failed", async () => {
   const h = harness((startDate, endDate) => allDates(startDate, endDate).filter((date) => date !== "2026-12-01"));
   const result = await runJdPromotionAutoimportTask(task(), {
     root: process.cwd(), now: new Date("2026-12-02T03:00:00+08:00"), store: store(),
     report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
-    exporter: async () => { throw new Error("京准通下载任务生成失败"); },
+    exporter: async () => { throw new Error("京准通推广下载超时"); },
   });
   assert.equal(result.outcome, "failed");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents[0]?.status, "failed");
   const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
   assert.equal(finalEvents[0]?.outcome, "failed");
+});
+
+test("京准通推广任务队列：下载任务生成失败/清单任务丢失/多个候选都归日期级需人工，错误码 JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION", async () => {
+  for (const message of [
+    "京准通下载任务生成失败",
+    "京准通下载中心已无法找到恢复清单绑定的任务",
+    "京准通下载中心出现多个本轮候选任务，拒绝猜测接管",
+  ]) {
+    const h = harness((startDate, endDate) => allDates(startDate, endDate).filter((date) => date !== "2026-12-01"));
+    const result = await runJdPromotionAutoimportTask(task(), {
+      root: process.cwd(), now: new Date("2026-12-02T03:00:00+08:00"), store: store(),
+      report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+      exporter: async () => { throw new Error(message); },
+    });
+    assert.equal(result.outcome, "needs_human", message);
+    if (result.outcome === "needs_human") assert.equal(result.errorClass, "JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION", message);
+    const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+    assert.equal(sourceEvents[0]?.status, "failed", message);
+    assert.equal(sourceEvents[0]?.errorClass, "JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION", message);
+  }
+});
+
+test("京准通推广任务队列：日期级需人工（下载任务丢失）只记该日期失败，继续后续日期，final 仍 needs_human", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-date-level-human-"));
+  try {
+    const missingDates = ["2026-12-01", "2026-12-02", "2026-12-03"];
+    const h = harness((startDate, endDate) => allDates(startDate, endDate).filter((date) => !missingDates.includes(date)));
+    const calls: string[] = [];
+    const result = await runJdPromotionAutoimportTask(task(), {
+      root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(),
+      report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+      exporter: async (exportOptions) => {
+        calls.push(exportOptions.startDate);
+        if (exportOptions.startDate === "2026-12-02") throw new Error("京准通下载任务生成失败");
+        return writeDailyExportResult(root, h, exportOptions.startDate, `batch-${exportOptions.startDate}`);
+      },
+    });
+    // Every date was attempted -- 12-01's own download task is independent of
+    // 12-02's stuck one, and 12-03 is attempted after 12-02's date-level
+    // failure, unlike a session-level halt.
+    assert.deepEqual(calls, missingDates);
+    assert.equal(result.outcome, "needs_human");
+    if (result.outcome === "needs_human") assert.equal(result.errorClass, "JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION");
+    const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+    assert.equal(sourceEvents.length, 1);
+    assert.equal(sourceEvents[0]?.status, "partial"); // 12-01 and 12-03 succeeded; 12-02 failed.
+    assert.equal(sourceEvents[0]?.successDateCount, 2);
+    assert.equal(sourceEvents[0]?.failedDateCount, 1);
+    const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
+    assert.equal(finalEvents[0]?.outcome, "needs_human");
+    assert.equal(finalEvents[0]?.errorClass, "JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("京准通推广任务队列：最终 coverage 回查失败不当作补齐，记 partial 留在重试预算内", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-recheck-failed-"));
+  try {
+    const missingDates = ["2026-12-01"];
+    let coverageCallCount = 0;
+    const h = harness((startDate, endDate) => {
+      coverageCallCount += 1;
+      if (coverageCallCount === 1) return allDates(startDate, endDate).filter((date) => !missingDates.includes(date));
+      throw new Error("网络错误：覆盖回查失败");
+    });
+    const result = await runJdPromotionAutoimportTask(task(), {
+      root: process.cwd(), now: new Date("2026-12-02T03:00:00+08:00"), store: store(),
+      report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+      exporter: async (exportOptions) => writeDailyExportResult(root, h, exportOptions.startDate, `batch-${exportOptions.startDate}`),
+    });
+    // The date itself succeeded and the recheck call threw, so this must
+    // never be silently treated as confirmed closure.
+    assert.equal(result.outcome, "finished");
+    const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+    assert.equal(sourceEvents.length, 1);
+    assert.equal(sourceEvents[0]?.status, "partial");
+    assert.equal(sourceEvents[0]?.successDateCount, 1);
+    assert.equal(sourceEvents[0]?.failedDateCount, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("京准通推广任务队列：全部日期成功且回查确认补齐时回报 imported，批次号进 batchId", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-imported-"));
+  try {
+    const missingDates = ["2026-12-01", "2026-12-02"];
+    let coverageCallCount = 0;
+    const h = harness((startDate, endDate) => {
+      coverageCallCount += 1;
+      return coverageCallCount === 1
+        ? allDates(startDate, endDate).filter((date) => !missingDates.includes(date))
+        : allDates(startDate, endDate); // Final re-check confirms the gap is now fully closed.
+    });
+    const result = await runJdPromotionAutoimportTask(task(), {
+      root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(),
+      report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+      exporter: async (exportOptions) => writeDailyExportResult(root, h, exportOptions.startDate, `batch-${exportOptions.startDate}`),
+    });
+    assert.equal(result.outcome, "finished");
+    const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+    assert.equal(sourceEvents.length, 1);
+    assert.equal(sourceEvents[0]?.status, "imported");
+    assert.equal(sourceEvents[0]?.batchId, "batch-2026-12-02"); // Most recent date's batch id.
+    assert.deepEqual(sourceEvents[0]?.batchIds, ["batch-2026-12-01", "batch-2026-12-02"]);
+    assert.equal(sourceEvents[0]?.successDateCount, 2);
+    assert.equal(sourceEvents[0]?.failedDateCount, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("京准通推广任务队列：安全验证类错误需人工并立即停止后续日期", async () => {

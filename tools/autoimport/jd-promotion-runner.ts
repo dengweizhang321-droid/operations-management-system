@@ -76,7 +76,9 @@ export function parseJdPromotionAutoimportTaskHeaders(headers: Record<string, st
 // docstring: jd_promotion's single daily_gap source reports exactly once per
 // attempt (never per-date), so unlike jd-logistics-runner this status set
 // adds "partial" -- some but not all of this attempt's missing dates
-// succeeded.
+// succeeded (or the final coverage re-check itself could not confirm full
+// closure -- see the recheck-failure handling below, which also reports
+// "partial" rather than claiming completion it never verified).
 export type SourceReportStatus = "imported" | "duplicate" | "partial" | "failed";
 export type FinalOutcome = "finished" | "failed" | "needs_human";
 export type ReportSourceEvent = {
@@ -123,28 +125,72 @@ export function dailyAutoimportRunId(ruleKey: string, date: string) {
   return `${ruleKey.slice(0, 96 - suffix.length)}${suffix}`;
 }
 
+/** Session-level needs_human: the whole login/verification state the shared
+ * Chromium profile is in is suspect, so every remaining date would almost
+ * certainly hit the exact same wall -- the attempt stops immediately and no
+ * further date is attempted (方案.md §3 item 3 "安全验证、登录身份不一致 →
+ * 需人工，不自动重试"). */
 function securityVerificationNeedsHuman(error: unknown) {
   return error instanceof Error && /安全验证|验证码|人机验证|滑块验证|访问验证|登录身份不一致/.test(error.message);
 }
 
+/** Date-level needs_human: the *specific date's* JD download task is in a
+ * state no retry can resolve on its own (its runId is permanently fixed to
+ * this rule+date, so a retry re-reads the exact same stuck/lost/ambiguous
+ * state rather than a fresh one), but this says nothing about *other*
+ * dates' download tasks -- each has its own independent runId and JD
+ * download-center task. Reviewed 阻断 (2026-12 第二轮): the per-day loop
+ * below only records this date as failed and continues; the attempt as a
+ * whole still ends on needs_human so a human looks at the stuck JD task
+ * before any further automatic attempt, but dates that have nothing to do
+ * with it are not blocked from succeeding or retrying.
+ *
+ * Covers three jd-promotion-export.ts/promotion-report.ts throw sites, all
+ * already terminal in tools/n8n-hourly-retry-policy.mjs's own classification
+ * (that file's "禁止重建" and "多个候选" patterns):
+ *   - "京准通下载任务生成失败" (createOrResumeDownloadTask's post-submission
+ *     JD-side failure: deterministic given the fixed runId, a retry would
+ *     resubmit against the same lost/dead task, not create a fresh one).
+ *   - "京准通下载中心已无法找到恢复清单绑定的任务" (the manifest's own bound
+ *     task vanished from the download center entirely).
+ *   - "京准通下载中心出现多个本轮候选任务，拒绝猜测接管" (ambiguous
+ *     candidates; automatically picking one risks binding to the wrong
+ *     task).
+ */
+function downloadTaskLostNeedsHuman(error: unknown) {
+  return error instanceof Error && /京准通下载任务生成失败|京准通下载中心已无法找到恢复清单绑定的任务|京准通下载中心出现多个本轮候选任务，拒绝猜测接管/.test(error.message);
+}
+
 /** "禁止重建"/"禁止重复创建"/"清单保留" -- jd-promotion-export.ts's own
  * duplicate-download-task guard (createOrResumeDownloadTask's two throw
- * sites). Matches tools/n8n-hourly-retry-policy.mjs's existing terminal
+ * sites: the 120-second submission timeout and the "点击结果未决" recovery
+ * miss). Matches tools/n8n-hourly-retry-policy.mjs's existing terminal
  * pattern for the same literal phrase (see that file's "禁止重建" comment)
  * so the two callers cannot drift on which phrase means "stop, do not
- * retry, a JD download task may already exist". */
+ * retry, a JD download task may already exist". Date-level: same runId-is-
+ * permanent reasoning as downloadTaskLostNeedsHuman above -- only this
+ * date's own download task is stuck, not the whole session. */
 function downloadTaskUnresolvedNeedsHuman(error: unknown) {
   return error instanceof Error && /清单保留，禁止重(?:建|复创建)/.test(error.message);
 }
 
+/** Any date-level needs_human classification (see the two functions above):
+ * only this specific date's JD download task is stuck; the day loop records
+ * it as failed and moves on to the next date, but the attempt still ends on
+ * needs_human. */
+function dateLevelNeedsHuman(error: unknown) {
+  return downloadTaskLostNeedsHuman(error) || downloadTaskUnresolvedNeedsHuman(error);
+}
+
 function errorCode(error: unknown): string {
   if (securityVerificationNeedsHuman(error)) return "JD_PROMOTION_LOGIN_MANUAL_ACTION";
+  if (downloadTaskLostNeedsHuman(error)) return "JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION";
   if (downloadTaskUnresolvedNeedsHuman(error)) return "JD_PROMOTION_DOWNLOAD_TASK_UNRESOLVED_MANUAL_ACTION";
   return "JD_PROMOTION_AUTOIMPORT_FAILED";
 }
 
 function needsHuman(error: unknown) {
-  return securityVerificationNeedsHuman(error) || downloadTaskUnresolvedNeedsHuman(error);
+  return securityVerificationNeedsHuman(error) || dateLevelNeedsHuman(error);
 }
 
 /** Any exception that escapes the gap-scan/day-loop below -- a store/config
@@ -180,6 +226,16 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
  * then a final coverage re-check, then exactly one `report kind=source`
  * (方案.md §3 item 1: "所有日期结束后 report 一次 source") followed by one
  * `report kind=final`.
+ *
+ * Needs_human is two-tiered (reviewed 阻断, 2026-12 第二轮): a session-level
+ * cause (security verification, login identity mismatch) stops the whole
+ * attempt immediately -- every remaining date would hit the same wall. A
+ * date-level cause (that date's own JD download task lost/stuck/ambiguous)
+ * only fails that date; the loop continues to the next date, and the
+ * attempt's own final outcome still reports needs_human once any date-level
+ * cause was seen, so a human looks at the stuck JD task before further
+ * automatic attempts -- but a date-level cause on 12-01 must never prevent
+ * 12-02 (an entirely independent JD download task) from succeeding.
  *
  * No manifest/plan state of its own: recovery across a reclaimed/retried
  * attempt comes entirely from jd-promotion-export.ts's own runId-keyed
@@ -226,7 +282,13 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
   const batchIds: string[] = [];
   let totalRowCount = 0;
   let lastRawFileSha256: string | undefined;
+  // Session-level cause: stops the loop immediately (no further date is
+  // attempted). Date-level cause: recorded for the final report but the loop
+  // keeps going -- each later date's own independent JD download task may
+  // still succeed. Both still make the attempt's own final outcome
+  // needs_human.
   let haltedForHuman: string | undefined;
+  let dateLevelHumanCode: string | undefined;
   for (const date of missing.dates) {
     if (haltedForHuman) break;
     await options.heartbeat(); // throws AttemptNotCurrent on 409; propagates with no report at all.
@@ -263,7 +325,8 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
       const code = errorCode(error);
       console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${jdPromotionAutoimportSource} stage=${date} errorClass=${code}`);
       failedDates.push(date);
-      if (needsHuman(error)) haltedForHuman = code;
+      if (securityVerificationNeedsHuman(error)) haltedForHuman = code;
+      else if (dateLevelNeedsHuman(error)) dateLevelHumanCode = code;
     }
   }
   if (haltedForHuman) {
@@ -277,24 +340,45 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "needs_human", errorClass: haltedForHuman });
     return { outcome: "needs_human" as const, errorClass: haltedForHuman, importedDates, failedDates };
   }
+  if (dateLevelHumanCode) {
+    // One or more dates hit a stuck/lost/ambiguous JD download task, but
+    // every date was still attempted (no session-level halt) -- report
+    // whatever each date's real outcome was, then end the attempt on
+    // needs_human so a human resolves the stuck JD task before the next
+    // automatic retry (方案.md §3 item 3; 阻断 第二轮反审: must not block
+    // other dates' own independent download tasks from succeeding).
+    await options.report({
+      kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: jdPromotionAutoimportSource,
+      status: importedDates.length > 0 ? "partial" : "failed", stage: missing.dates.at(-1) ?? "", errorClass: dateLevelHumanCode,
+      ...(lastRawFileSha256 ? { rawFileSha256: lastRawFileSha256 } : {}), rowCount: totalRowCount,
+      ...(batchIds.at(-1) ? { batchId: batchIds.at(-1) } : {}),
+      successDateCount: importedDates.length, failedDateCount: failedDates.length, batchIds,
+    });
+    await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "needs_human", errorClass: dateLevelHumanCode });
+    return { outcome: "needs_human" as const, errorClass: dateLevelHumanCode, importedDates, failedDates };
+  }
   // Final coverage re-check (方案.md §3 item 1 "最后再查一次 coverage 确认补齐"),
-  // same two functions as the gap scan above.
-  let finalGapRemaining = failedDates.length > 0;
-  if (importedDates.length > 0) {
+  // same two functions as the gap scan above. A re-check failure (network/
+  // backend hiccup) is never treated as confirmed closure -- it reports
+  // "partial" so this attempt stays eligible for the ordinary retry budget
+  // rather than silently claiming a completeness it never actually verified.
+  let finalGapRemaining: boolean;
+  if (importedDates.length === 0) {
+    finalGapRemaining = true;
+  } else {
     try {
       const recheckCoverage = await fetchJdPromotionCoverage({ baseUrl, store, startDate: scannedStartDate, endDate: yesterday, request: options.request });
       const recheck = planJdPromotionMissingDates({
         startDate: scannedStartDate, endDate: yesterday, coveredDates: recheckCoverage,
         maximumDates: Math.max(1, missing.dates.length + missing.deferredDateCount),
       });
-      finalGapRemaining = recheck.dates.length > 0;
+      finalGapRemaining = recheck.dates.length > 0 || failedDates.length > 0;
     } catch {
-      // Coverage re-check itself failing does not change the per-date outcomes
-      // already reported; fall back to "any date failed this attempt".
-      finalGapRemaining = failedDates.length > 0;
+      // Re-check itself failing is never treated as confirmed closure.
+      finalGapRemaining = true;
     }
   }
-  const status: SourceReportStatus = importedDates.length === 0 ? "failed" : finalGapRemaining ? "partial" : "duplicate";
+  const status: SourceReportStatus = importedDates.length === 0 ? "failed" : finalGapRemaining ? "partial" : "imported";
   await options.report({
     kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: jdPromotionAutoimportSource,
     status, stage: missing.dates.at(-1) ?? "",

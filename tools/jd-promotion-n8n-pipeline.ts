@@ -253,7 +253,14 @@ export function jdPromotionHelperRequestError(
 ) {
   if (!requestExecutionId) return { error: "missing_or_invalid_execution_id" as const };
   if (claimedExecutionId && requestExecutionId !== claimedExecutionId) return { error: "execution_mismatch" as const };
-  if (!claimedExecutionId && route !== "/jd-promotion/plan" && route !== "/jd-promotion/autoimport-run") {
+  // 阻断 (反审 2026-12 第二轮): autoimport-run must not be exempt from this
+  // check the way /jd-promotion/plan legitimately is -- jd-logistics-runner's
+  // own jdLogisticsHelperRequestError requires an execution already claimed
+  // via /coordination/claim for every route including its own
+  // /jd-logistics/autoimport-run, with no exception. Letting autoimport-run
+  // self-claim here would let it start without ever going through
+  // runInternalTask's own pool.claim/admitBusiness admission.
+  if (!claimedExecutionId && route !== "/jd-promotion/plan") {
     return { error: "execution_not_claimed" as const, expected: "/jd-promotion/plan" as const };
   }
   if (busy) return { error: "pipeline_busy" as const };

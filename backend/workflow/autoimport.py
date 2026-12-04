@@ -432,6 +432,46 @@ def _expire_stale_pending_tasks(now: datetime, today: date, rules: list[dict[str
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
 
 
+def _has_pending_sources(logical_run_id) -> bool:
+    """Whether this logical run still has at least one AutomationModuleResult
+    row that is neither succeeded nor verified -- the same exclusion
+    tick_and_claim's own pending_sources query uses. False means every
+    source is already done for today; a partial row (business_state=
+    "partial", import_status!="succeeded") is never excluded by either
+    condition, so it still counts as pending here -- only a row that is
+    fully succeeded or independently verified counts as done."""
+    return (
+        AutomationModuleResult.objects.filter(logical_run_id=logical_run_id)
+        .exclude(import_status__in=["succeeded"])
+        .exclude(business_state="verified")
+        .exists()
+    )
+
+
+def _finalize_already_complete_run(run: AutomationLogicalRun) -> None:
+    """阻断 (反审 2026-12 第二轮): called from tick_and_claim's own candidate
+    loop when a pending_claim row has no pending source left (see
+    _has_pending_sources) -- every source already succeeded/verified, most
+    likely because report_source closed out every source but the matching
+    report_final was lost and _reclaim_stale_running's heartbeat-stale
+    recovery put the run back to pending_claim anyway (that recovery only
+    looks at the stale attempt, never at whether the sources underneath it
+    are already done). There is nothing left to run; finalize this run as
+    `finished` (complete) directly from the already-recorded results,
+    without ever creating a new AutomationAttempt or handing an empty
+    `sources: []` task to a runner. Applies identically to jd_logistics and
+    jd_promotion -- the condition this function is only ever called under
+    (_has_pending_sources false) can only mean "every row succeeded or
+    verified", never a partial row (see that function's own docstring), so
+    this never needs the needs_human/partial branches _finalize_logical_run
+    has to handle for an attempt that is actually closing out right now."""
+    run.overall_status = "finished"
+    run.plan_summary = {
+        **run.plan_summary, "finalOutcome": "finished", "heartbeatAt": None, "currentAttemptId": "",
+    }
+    run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
+
+
 def _active_maintenance_blocks_claim() -> bool:
     """The global AutomationDrainMiddleware (teruisi_backend.automation_drain)
     already fails every non-health request closed with 503 during drain/
@@ -441,6 +481,21 @@ def _active_maintenance_blocks_claim() -> bool:
     ever narrows; today it always returns False because the middleware has
     already excluded the maintenance case."""
     return False
+
+
+def _running_subjects_snapshot(chains: set[str]) -> set[str]:
+    """Unlocked upfront read of which subject_keys currently have a
+    `running` logical run, for tick_and_claim's own candidate query to
+    exclude. Factored out as its own function (rather than inlined) so it
+    can be exercised/substituted in isolation when testing the row-level
+    recheck immediately below it in tick_and_claim's candidate loop (阻断
+    反审 2026-12 第二轮) against a deliberately stale snapshot -- that
+    recheck, not this snapshot, is what actually prevents a double-claim
+    under real concurrency; this snapshot is only a cheap upfront filter."""
+    return set(
+        AutomationLogicalRun.objects.filter(chain_key__in=chains, overall_status="running")
+        .values_list("subject_key", flat=True)
+    )
 
 
 def tick_and_claim(worker_id: str) -> dict[str, object] | None:
@@ -462,10 +517,7 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         _requeue_due_retries(now, today, rules)
         _expire_stale_pending_tasks(now, today, rules)
         chains = {rule["chain"] for rule in rules}
-        running_subjects = set(
-            AutomationLogicalRun.objects.filter(chain_key__in=chains, overall_status="running")
-            .values_list("subject_key", flat=True)
-        )
+        running_subjects = _running_subjects_snapshot(chains)
         # 阻断2 (任务指令 "领取只发 plan_date == 北京时间今天的任务"): an
         # earlier day's unfinished task was already retired to `failed` by
         # _expire_stale_pending_tasks above in this same tick, so this filter
@@ -487,6 +539,42 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         ):
             not_before = _not_before_at(row)
             if not_before is not None and not_before > now:
+                continue
+            # 阻断 (反审 2026-12 第二轮): running_subjects above was read
+            # without a lock, before this candidate's own row was locked by
+            # select_for_update -- a second concurrent claim() call (two
+            # scheduler/worker processes, or any future multi-worker
+            # deployment) could have read that same stale snapshot and
+            # already be in the process of marking a *different* pending_claim
+            # row for this same subject_key `running`, right up until this
+            # transaction commits. Re-check for a running row under this
+            # candidate's exact subject_key, *inside this same transaction*,
+            # with its own lock, immediately before deciding to claim it --
+            # this closes that window rather than relying solely on the
+            # upfront snapshot. Today there is exactly one scheduler polling
+            # serially, so this never actually fires; it is defense-in-depth
+            # for any future concurrent caller.
+            already_running = (
+                AutomationLogicalRun.objects.select_for_update()
+                .filter(chain_key__in=chains, subject_key=row.subject_key, overall_status="running")
+                .exists()
+            )
+            if already_running:
+                continue
+            # 阻断 (反审 2026-12 第二轮): every source already succeeded/
+            # verified (e.g. report_source closed out every source but the
+            # matching report_final was lost -- the heartbeat-stale reclaim
+            # in _reclaim_stale_running put this run back to pending_claim
+            # anyway, because it only looks at the *attempt*, never at
+            # whether the sources underneath it are already done). Handing
+            # this out would grant an empty `sources: []` task the runner
+            # can do nothing useful with, yet it would still consume one
+            # AutomationAttempt against the daily retry budget. Finalize it
+            # here instead, directly from the already-recorded per-source
+            # results (the same derivation _finalize_logical_run uses), and
+            # keep scanning for a candidate that actually has work.
+            if not _has_pending_sources(row.logical_run_id):
+                _finalize_already_complete_run(row)
                 continue
             candidate = row
             break

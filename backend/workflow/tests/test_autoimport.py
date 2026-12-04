@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -68,6 +68,10 @@ PROMOTION_CUTMEAT_RULE = {
 # since tick_and_claim orders purely by created_at across every chain.
 RULES = {"rules": [LOGISTICS_RULE, PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
 PROMOTION_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
+# Isolates a test to the single equipment rule/subject so the (unrelated,
+# different-subject) cutmeat rule cannot be claimed instead and mask what
+# the test is actually checking.
+EQUIPMENT_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE]}
 
 
 @contextmanager
@@ -300,6 +304,83 @@ class JdPromotionRuleTests(TestCase):
         self.assertIsNotNone(second)
         self.assertIsNone(third)  # Nothing else due.
         self.assertNotEqual(first["accountKey"], second["accountKey"])
+
+
+class SameAccountMutualExclusionRaceTests(TestCase):
+    """阻断 (反审 2026-12 第二轮): tick_and_claim's upfront running_subjects
+    snapshot is read without a lock; a second row-level recheck (with its
+    own select_for_update) immediately before claiming a candidate must
+    still refuse it if another run under the same subject_key is already
+    running -- even when the upfront snapshot was stale (as a concurrent
+    caller's read could be)."""
+
+    def test_stale_running_subjects_snapshot_is_caught_by_the_row_level_recheck(self):
+        # EQUIPMENT_ONLY_RULES: isolates this test to a single subject_key so
+        # the unrelated cutmeat rule (a different account) cannot be claimed
+        # instead and be mistaken for the behaviour under test.
+        with _rules_file(EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            first = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(first)
+        self.assertEqual(first["accountKey"], "jd-yiyong-director")
+        # Simulate a second pending_claim row for the *same* subject_key
+        # (e.g. a stray backfill row) that a stale upfront snapshot would
+        # have missed -- directly bypass the snapshot by patching it empty,
+        # so only the row-level recheck inside the candidate loop can still
+        # refuse to claim this account's second row while its first run is
+        # `running`.
+        second_run = AutomationLogicalRun.objects.create(
+            chain_key="jd_promotion", subject_key="jd-yiyong-director",
+            plan_date=date(2026, 12, 4), business_range={}, trigger_source="backfill",
+            plan_summary={"ruleKey": "jd-promotion-equipment-daily", "sources": ["daily_gap"], "retry": PROMOTION_EQUIPMENT_RULE["retry"]},
+            overall_status="pending_claim",
+        )
+        AutomationModuleResult.objects.create(
+            logical_run_id=second_run.logical_run_id, module_key="jd_promotion.daily_gap",
+            subject_key="jd-yiyong-director", dataset="daily_gap", date_range="2026-12-04",
+        )
+        with _rules_file(EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 1)), \
+                patch("workflow.autoimport._running_subjects_snapshot", return_value=set()):
+            # Only the upfront snapshot is faked stale (empty); every other
+            # query in this tick (due-task/retry/expire helpers, and -- the
+            # thing actually under test -- the row-level recheck inside the
+            # candidate loop) still runs for real and unmocked.
+            second_claim = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNone(second_claim)
+        second_run.refresh_from_db()
+        self.assertEqual(second_run.overall_status, "pending_claim")
+
+
+class EmptyPendingSourcesFinalizationTests(TestCase):
+    """阻断 (反审 2026-12 第二轮): a pending_claim row whose sources are
+    already all succeeded/verified (report_final lost after a heartbeat-
+    stale reclaim) must be finalized directly from tick_and_claim, never
+    handed out as an empty `sources: []` task."""
+
+    def test_already_complete_run_is_finalized_without_spending_an_attempt(self):
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": "daily_gap", "status": "duplicate", "stage": "2026-12-03",
+                "successDateCount": 1, "failedDateCount": 0, "batchIds": ["batch-2026-12-03"],
+            })
+        # report_final never arrives; simulate the heartbeat going stale and
+        # the run being recycled back to pending_claim by _reclaim_stale_running,
+        # even though the one source underneath it already succeeded.
+        with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 20)):
+            reclaim_tick = autoimport.tick_and_claim("helper-5791")
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        # _reclaim_stale_running put it back to pending_claim (15-minute
+        # heartbeat-stale window elapsed); tick_and_claim's own candidate
+        # loop then immediately finalized it as finished, rather than
+        # returning it as the next claimed task.
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+        attempts_after = AutomationAttempt.objects.filter(logical_run_id=claimed["logicalRunId"]).count()
+        # Only the original claim's attempt exists -- no second attempt was
+        # created to hand out an empty sources list.
+        self.assertEqual(attempts_after, 1)
+        if reclaim_tick is not None:
+            self.assertNotEqual(reclaim_tick["logicalRunId"], claimed["logicalRunId"])
 
 
 class ChainScopedQueriesTests(TestCase):
