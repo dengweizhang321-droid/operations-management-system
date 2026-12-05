@@ -8,6 +8,7 @@ import test from "node:test";
 import { getTmallStore, type TmallStore } from "../lib/netshop/tmall-store-registry";
 import {
   TMALL_DIRECT_MASTER_ITEMSET_CHANGED_ERROR,
+  TMALL_DIRECT_MASTER_TEMPLATE_CHANGED_ERROR,
   abandonTmallDirectMasterItemsetChanged,
   activeAuditPath,
   directBatchFilePath,
@@ -122,6 +123,54 @@ test("submitted 批次（带 traceId 无 recordId）同样放行，并把 record
   } finally { await cleanup(env); }
 });
 
+test("downloading 批次（带 traceId 与 recordId）同样算作在途批次，记录与最终返回都带 recordId", async () => {
+  const env = await setup({
+    mutate: a => {
+      const second = (a.batches as BatchFixture[])[1]!;
+      second.stage = "downloading";
+      second.traceId = "trace-2";
+      second.recordId = "record-2";
+    },
+  });
+  try {
+    const base = `abandoned-itemset-changed-tmall-lili-${DATE}-${RUN}`;
+    const result = await abandon(env) as { stage: string; submittingBatchIndex?: number; submittingBatchRecordId?: string | null };
+    assert.equal(result.stage, "abandoned");
+    assert.equal(result.submittingBatchIndex, 2);
+    assert.equal(result.submittingBatchRecordId, "record-2");
+    const record = JSON.parse(await readFile(path.join(env.audits, `${base}.json`), "utf8"));
+    assert.equal(record.abandonment.hasSubmittingBatch, true);
+    assert.equal(record.abandonment.submittingBatchIndex, 2);
+    assert.equal(record.abandonment.submittingBatchStage, "downloading");
+    assert.equal(record.abandonment.submittingBatchRecordId, "record-2");
+    assert.match(record.abandonment.note, /平台可能已有一条未下载的导出记录/);
+  } finally { await cleanup(env); }
+});
+
+test("downloading 批次缺 recordId 拒绝（batch_stage）", async () => {
+  const env = await setup({
+    mutate: a => {
+      const second = (a.batches as BatchFixture[])[1]!;
+      second.stage = "downloading";
+      second.traceId = "trace-2";
+      delete second.recordId;
+    },
+  });
+  try {
+    const before = await snapshot(env.audits, env.downloads);
+    await assert.rejects(() => abandon(env), refusal("batch_stage"));
+    assert.deepEqual(await snapshot(env.audits, env.downloads), before);
+  } finally { await cleanup(env); }
+});
+
+test("错误文案允许查询模板变化（:700）而非仅商品集合变化（:704）", async () => {
+  const env = await setup({ mutate: a => { a.error = TMALL_DIRECT_MASTER_TEMPLATE_CHANGED_ERROR; } });
+  try {
+    const result = await abandon(env);
+    assert.equal(result.stage, "abandoned");
+  } finally { await cleanup(env); }
+});
+
 test("无任何提交批次（全 planned 或全 downloaded）也放行，记录里没有 submitting 证据", async () => {
   const env = await setup({
     mutate: a => {
@@ -152,8 +201,10 @@ test("拒绝场景：每个放行条件单独失败都零写入", async () => {
     { name: "协议不符", reason: "audit_identity", options: { mutate: a => { a.protocol = "other"; } } },
     { name: "downloaded 批次缺文件证据", reason: "downloaded_without_file", options: { mutate: a => { delete (a.batches as BatchFixture[])[0]!.file; } } },
     { name: "submitted 批次缺 traceId", reason: "batch_stage", options: { mutate: a => { const b = (a.batches as BatchFixture[])[1]!; b.stage = "submitted"; delete b.traceId; } } },
-    { name: "存在非法阶段（downloading）", reason: "batch_stage", options: { mutate: a => { (a.batches as BatchFixture[])[1]!.stage = "downloading"; } } },
+    { name: "downloading 批次有 traceId 但缺 recordId", reason: "batch_stage", options: { mutate: a => { const b = (a.batches as BatchFixture[])[1]!; b.stage = "downloading"; b.traceId = "t2"; } } },
+    { name: "存在非法阶段（merged）", reason: "batch_stage", options: { mutate: a => { (a.batches as BatchFixture[])[1]!.stage = "merged"; } } },
     { name: "submitting 之后出现另一个 submitting", reason: "later_batch_evidence", options: { mutate: a => { (a.batches as BatchFixture[])[2]!.stage = "submitting"; } } },
+    { name: "submitting 之后出现 downloading", reason: "later_batch_evidence", options: { mutate: a => { const b = (a.batches as BatchFixture[])[2]!; b.stage = "downloading"; b.traceId = "t3"; b.recordId = "r3"; } } },
     { name: "submitting 之后的 planned 批次却带 traceId", reason: "later_batch_evidence", options: { mutate: a => { (a.batches as BatchFixture[])[2]!.traceId = "leaked"; } } },
     { name: "downloaded 批次出现在 submitting 之后", reason: "later_batch_evidence", options: { mutate: a => { (a.batches as BatchFixture[])[2]!.stage = "downloaded"; (a.batches as BatchFixture[])[2]!.file = { filePath: "x", sha256: "0".repeat(64) }; } } },
     { name: "批次结构无效（index 错位）", reason: "batch_shape", options: { mutate: a => { (a.batches as BatchFixture[])[3]!.index = 99; } } },

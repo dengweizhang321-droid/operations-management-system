@@ -23,12 +23,20 @@ export const TMALL_DIRECT_MASTER_ABANDON_ACTION = "abandon-batch-content-mismatc
 
 /**
  * Operator-only, narrow exception for the direct (MTOP) product-master audit:
- * the live 出售中 item set (or its MTOP list query template) changed while a
+ * the live 出售中 item set, or its MTOP list query template, changed while a
  * resume was mid-batch, so tools/tmall-direct-product-master-export.ts itself
- * refuses to keep submitting further batches against a stale plan (exact
- * text pinned by tests, mirrored from that module's own thrown Error).
+ * refuses to keep submitting further batches against a stale plan. Both exact
+ * texts are pinned by tests, mirrored from that module's own thrown Errors
+ * (:700 list query template digest changed, :704 item set/total/batch shape
+ * changed) -- either one gates the same action, since both mean the exact
+ * same thing operationally: the resumed plan is stale and must be rebuilt.
  */
 export const TMALL_DIRECT_MASTER_ITEMSET_CHANGED_ERROR = "天猫出售中商品集合在 MTOP 导出恢复期间发生变化，拒绝继续补批";
+export const TMALL_DIRECT_MASTER_TEMPLATE_CHANGED_ERROR = "千牛出售中页面的 MTOP 查询模板在恢复期间发生变化";
+const TMALL_DIRECT_MASTER_ITEMSET_GATE_ERRORS: readonly string[] = [
+  TMALL_DIRECT_MASTER_ITEMSET_CHANGED_ERROR,
+  TMALL_DIRECT_MASTER_TEMPLATE_CHANGED_ERROR,
+];
 export const TMALL_DIRECT_MASTER_ITEMSET_ABANDON_ACTION = "abandon-itemset-changed";
 
 const byEn = (left: string, right: string) => left.localeCompare(right, "en");
@@ -151,57 +159,67 @@ function validateGate(audit: AuditJson) {
 
 /**
  * Gate for TMALL_DIRECT_MASTER_ITEMSET_ABANDON_ACTION: the platform's 出售中
- * item set (or MTOP list query template) changed mid-resume, refused by
+ * item set, or the MTOP list query template, changed mid-resume, refused by
  * tools/tmall-direct-product-master-export.ts before it ever re-submitted
- * anything new this attempt. Unlike the content-mismatch gate above, there is
- * no single distinguished "stuck" batch -- the shape is simply zero or more
+ * anything new this attempt (either TMALL_DIRECT_MASTER_ITEMSET_GATE_ERRORS
+ * text). Unlike the content-mismatch gate above, there is no single
+ * distinguished "stuck" batch -- the shape is simply zero or more
  * `downloaded` batches (each with file evidence) in front, at most one
- * `submitting`/`submitted` batch (the one the old, now-stale item list was
- * mid-flight on; it may have already returned an export record, which is
- * recorded in the abandonment note below so the operator knows the platform
- * may hold an undownloaded export), then only clean `planned` batches with no
- * submission evidence at all.
+ * in-flight `submitting`/`submitted`/`downloading` batch (the one the old,
+ * now-stale item list was mid-flight on when the resume refused; it may have
+ * already returned an export record -- even one whose file was never
+ * downloaded -- which is recorded in the abandonment note below so the
+ * operator knows the platform may hold an undownloaded export), then only
+ * clean `planned` batches with no submission evidence at all.
  */
 function validateItemsetChangedGate(audit: AuditJson) {
   if (audit.stage !== "failed") refuse("stage", `活动清单阶段 ${audit.stage} 不是 failed，拒绝作废`);
-  if (audit.error !== TMALL_DIRECT_MASTER_ITEMSET_CHANGED_ERROR) refuse("error_text", "活动清单错误文案不是商品集合变化，拒绝作废");
+  if (typeof audit.error !== "string" || !TMALL_DIRECT_MASTER_ITEMSET_GATE_ERRORS.includes(audit.error)) {
+    refuse("error_text", "活动清单错误文案不是商品集合或查询模板变化，拒绝作废");
+  }
   if (audit.mergedFile !== undefined || audit.importResult !== undefined) refuse("merged_or_imported", "活动清单已有合并或导入证据，拒绝作废");
   const batches = audit.batches;
   if (batches.length < 1) refuse("batches", "活动清单没有批次");
   const forbidden = ["baselineRecordIds", "submittedAt", "traceId", "recordId", "file"];
-  let submittingIndex = -1;
-  let sawSubmittingOrLater = false;
+  let inFlightIndex = -1;
+  let sawInFlightOrLater = false;
   for (const [position, batch] of batches.entries()) {
     if (!batch || batch.index !== position + 1 || !Array.isArray(batch.itemIds) || batch.itemIds.length < 1
       || batch.expectedRows !== batch.itemIds.length) refuse("batch_shape", `第 ${position + 1} 批结构无效`);
-    if (!sawSubmittingOrLater) {
+    if (!sawInFlightOrLater) {
       if (batch.stage === "downloaded") {
         if (!batch.file || typeof batch.file.filePath !== "string" || !/^[a-f0-9]{64}$/.test(String(batch.file.sha256))) {
           refuse("downloaded_without_file", `第 ${batch.index} 批为 downloaded 但缺少文件证据`);
         }
         continue;
       }
-      if (batch.stage === "submitting" || batch.stage === "submitted") {
-        // "submitting" is persisted before submitBatch() is even called (no
-        // traceId yet); "submitted" is persisted right after, with a traceId
-        // but before a record is claimed. Either is a legitimate on-disk
-        // stuck state for the one batch the stale item list was mid-flight
-        // on -- only "submitted" carries a traceId.
-        if (batch.stage === "submitted" && (typeof batch.traceId !== "string" || !batch.traceId)) {
-          refuse("batch_stage", `第 ${batch.index} 批阶段 submitted 缺少 traceId，拒绝作废`);
+      // "submitting" is persisted before submitBatch() is even called (no
+      // traceId yet); "submitted" is persisted right after, with a traceId
+      // but before a record is claimed; "downloading" is persisted once a
+      // record is claimed (traceId and recordId both set, before the file
+      // itself is ever confirmed downloaded) -- all three are legitimate
+      // on-disk stuck states for the one batch the stale item list was
+      // mid-flight on. "submitted" and "downloading" carry a traceId;
+      // "downloading" additionally carries a recordId.
+      if (batch.stage === "submitting" || batch.stage === "submitted" || batch.stage === "downloading") {
+        if (batch.stage !== "submitting" && (typeof batch.traceId !== "string" || !batch.traceId)) {
+          refuse("batch_stage", `第 ${batch.index} 批阶段 ${batch.stage} 缺少 traceId，拒绝作废`);
         }
-        submittingIndex = position;
-        sawSubmittingOrLater = true;
+        if (batch.stage === "downloading" && (typeof batch.recordId !== "string" || !batch.recordId)) {
+          refuse("batch_stage", `第 ${batch.index} 批阶段 downloading 缺少 recordId，拒绝作废`);
+        }
+        inFlightIndex = position;
+        sawInFlightOrLater = true;
         continue;
       }
-      if (batch.stage === "planned") { sawSubmittingOrLater = true; continue; }
-      refuse("batch_stage", `第 ${batch.index} 批阶段 ${batch.stage} 不是 downloaded/submitting/submitted/planned，拒绝作废`);
+      if (batch.stage === "planned") { sawInFlightOrLater = true; continue; }
+      refuse("batch_stage", `第 ${batch.index} 批阶段 ${batch.stage} 不是 downloaded/submitting/submitted/downloading/planned，拒绝作废`);
     }
     if (batch.stage !== "planned" || forbidden.some(key => batch[key] !== undefined)) {
       refuse("later_batch_evidence", `第 ${batch.index} 批在提交批次之后却不是干净的 planned，拒绝作废`);
     }
   }
-  return submittingIndex;
+  return inFlightIndex;
 }
 
 async function readRegular(file: string): Promise<Buffer | null> {
@@ -301,8 +319,9 @@ export async function abandonTmallDirectMasterBatchContentMismatch(options: Aban
  * (tools/tmall-direct-product-master-export.ts:700/704). Does not inspect
  * any downloaded file's content (there is nothing to re-verify against a
  * stale item list); the gate itself -- exact stage/error text plus the
- * downloaded-then-at-most-one-submitting/submitted-then-planned batch shape
- * -- is the full validation. Next M run starts a brand-new activity manifest
+ * downloaded-then-at-most-one-in-flight(submitting/submitted/downloading)-
+ * then-planned batch shape -- is the full validation. Next M run starts a
+ * brand-new activity manifest
  * from scratch once this one is moved out of the way (tools/
  * tmall-product-master-cadence.ts's own pending_audit gate only looks for
  * *any* active-<store>.json file's existence, not its contents).
@@ -397,5 +416,11 @@ async function finishMove(input: {
     ok: true as const, stage: "abandoned" as const, resumed: input.resumed, storeKey: input.storeKey,
     recordFile: path.basename(input.recordPath), originalFile: path.basename(input.originalPath),
     batchIndex: input.abandonment.batchIndex, actualItemCount: input.abandonment.actualItemCount,
+    // Only abandonTmallDirectMasterItemsetChanged's own abandonment carries
+    // these; abandonTmallDirectMasterBatchContentMismatch's never does, so
+    // this spread is a no-op for that action's existing pinned result shape.
+    ...(input.abandonment.submittingBatchIndex !== undefined ? { submittingBatchIndex: input.abandonment.submittingBatchIndex } : {}),
+    ...(input.abandonment.submittingBatchRecordId !== undefined ? { submittingBatchRecordId: input.abandonment.submittingBatchRecordId } : {}),
+    ...(input.abandonment.note !== undefined ? { note: input.abandonment.note } : {}),
   };
 }
