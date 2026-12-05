@@ -206,6 +206,8 @@ const tmallDailyTerminalPatterns: readonly RegExp[] = terminalFailurePatterns
   .filter((source) => source !== sourceNotReadyPatternSource)
   .map((source) => new RegExp(source, "iu"));
 
+const tmallDailyActiveManifestStopPattern = /仍有活动清单|不同协议的推广业务活动清单|禁止重新下载或创建任务/u;
+
 type ClassifiedFailure = { errorClass: string; needsHuman: boolean };
 
 /** 方案.md §4 item 4/5: classifies any error this attempt's work can throw
@@ -250,6 +252,14 @@ export function classifyTmallDailyFailure(error: unknown): ClassifiedFailure {
   }
   if (tmallDailyTerminalPatterns.some((pattern) => pattern.test(message))) {
     return { errorClass: terminalAlertReason(message).toUpperCase(), needsHuman: true };
+  }
+  // Leftover-activity-manifest stops (tools/tmall-promotion-export.ts
+  // 「推广已有覆盖但仍有活动清单」「存在旧版或不同协议的推广业务活动清单」,
+  // tools/tmall-direct-promotion-export.ts 「禁止重新下载或创建任务」) are not
+  // in the shared list; an hourly retry would only re-login and hit the same
+  // stop, so they need a human to inspect the original task first.
+  if (tmallDailyActiveManifestStopPattern.test(message)) {
+    return { errorClass: "TERMINAL_MANUAL_ACTION", needsHuman: true };
   }
   return { errorClass: tmallDailyGenericFailureCode, needsHuman: false };
 }

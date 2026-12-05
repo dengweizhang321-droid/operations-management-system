@@ -159,6 +159,9 @@ test("天猫每日自动导入：classifyTmallDailyFailure 用真实中文文案
   // list's own maintainers rather than duplicated here.
   // tools/tmall-direct-product-master-export.ts:721 (direct M 提交未决).
   assert.equal(classifyTmallDailyFailure(new Error("MTOP 商品导出停在提交响应未决阶段，必须人工核对导出记录，禁止自动重提")).needsHuman, true);
+  assert.equal(classifyTmallDailyFailure(new Error("推广已有覆盖但仍有活动清单，需核验原任务后安全续接，禁止按无缺口跳过")).needsHuman, true);
+  assert.equal(classifyTmallDailyFailure(new Error("存在旧版或不同协议的推广业务活动清单，禁止按无缺口跳过或由商品报表流程接管")).needsHuman, true);
+  assert.equal(classifyTmallDailyFailure(new Error("推广直连恢复清单处于 report_submitted 但缺少文件证据，禁止重新下载或创建任务")).needsHuman, true);
   // tools/tmall-product-master-export.ts:1750 / tools/tmall-promotion-export.ts:839/847 (店铺身份不符).
   assert.equal(classifyTmallDailyFailure(new Error('shop_identity_mismatch：页面未显示受控店铺"亿玖"，已停止导出')).needsHuman, true);
   assert.equal(classifyTmallDailyFailure(new Error('shop_identity_mismatch：商品报表页面未显示受控店铺"亿玖"，已停止推广导出')).needsHuman, true);
