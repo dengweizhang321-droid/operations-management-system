@@ -8,6 +8,10 @@ import { lockBusyMessagePrefixes } from "../../lib/jd/chromium-run-lock";
 import { jackyunDateContext, jackyunExportFirstPolicyVersion, newJackyunDateContext } from "../../lib/jackyun/run-contract";
 import type { JackyunModule } from "../../lib/jackyun/post-download";
 import { rollingJackyunSalesStartDate } from "../../lib/jackyun/sales-period";
+import { recoveryProtocol, type RecoveryRequest } from "../../lib/jackyun/recovery-control";
+import { collectionPublicationBaseline } from "../../lib/jackyun/publication-baseline";
+import { classifyJackyunPreflightFailure } from "../../lib/jackyun/preflight-failure";
+import { isRetryableJackyunCredentialPreparationFailure } from "../../lib/jackyun/windows-dpapi";
 import { runApiExports, type ApiExportOptions } from "../jackyun-api-export";
 import { runJackyunDownload } from "../jackyun-download-runner";
 import { getJackyunProfileStatus, normalizeJackyunLocalBaseUrl } from "../jackyun-n8n-pipeline";
@@ -19,6 +23,25 @@ import {
   type JackyunExportFirstPlan,
   type Policy,
 } from "../jackyun-export-first-pipeline";
+
+/** 反审阻断1 修复: a non-n8n `RecoveryRequest` of `kind: "new"` -- the only
+ * variant that needs no execution-id fields at all (`parseRecoveryRequest`
+ * only requires `exact(v, ["version", "kind"])` for it). `runImports`/
+ * `collectionPublicationBaseline` only ever check `deps.recoveryRequest`'s
+ * *truthiness* to decide whether to read/write the publication baseline and
+ * pass `expectedStateToken` through to `runJackyunDownload` -- neither
+ * function (nor anything this runner calls) ever reads `.logicalExecutionId`/
+ * `.failedExecutionId`, which only exist on the `kind: "retry"` variant and
+ * are only dereferenced inside `runJackyunExportFirstAction` (the n8n
+ * orchestration entry point this runner never calls). Confirmed by reading
+ * every `deps.recoveryRequest.` access site in tools/jackyun-export-first-
+ * pipeline.ts: all four are inside that one function. `recoveryUploadFingerprint`'s
+ * own runId regex (`^[A-Za-z0-9._-]{1,96}$`) and `/api/imports/recovery`'s
+ * own Django route (keyed by module/dataset/snapshotDate/fingerprint, never
+ * by runId at all -- confirmed by reading app/api/imports/recovery/route.ts)
+ * are both runId-format-agnostic, so `autoimport-jackyun-<planDate>` is safe
+ * to use as the publication-baseline runId. */
+const jackyunDailyRecoveryRequest: RecoveryRequest = { version: recoveryProtocol, kind: "new" };
 
 /**
  * Task-queue executor for jackyun_daily (plan B / Django-tasked autoimport),
@@ -154,20 +177,51 @@ function isJackyunRunLockBusyError(error: unknown) {
  * browser not logged in yet" failure this codebase can throw uses the fixed
  * `waiting_login：` prefix (see `lib/jackyun/dpapi-login.ts`,
  * `lib/jackyun/windows-dpapi.ts`, `tools/jackyun-api-export.ts`'s own
- * `withJackyunApiSession`), and an ambiguous/multiple login page is
+ * `withJackyunApiSession`); an ambiguous/multiple login page is
  * `API_LOGIN_PAGE_NOT_UNIQUE` (`tools/jackyun-api-export.ts`'s
- * `waitForUniqueJackyunLoginPage`) -- both require a human to open the
- * dedicated browser and resolve the page/credential state before any further
- * automatic attempt could possibly succeed. Everything else this runner can
- * see (task not found, submit result unknown, download timeout, import
- * 502/503/504, server clock drift, row/evidence mismatch, sales blocked by
- * inventory, `JACKYUN_IMPORT_PROCESSING_WAIT`) is an ordinary retryable
- * failure per 方案.md §3 item 7's table, including `API_SERVER_CLOCK_*` and
+ * `waitForUniqueJackyunLoginPage`); and a direct-HTTP session that needs a
+ * human risk-control confirmation or has gone stale mid-call is
+ * `JACKYUN_HTTP_VERIFICATION_REQUIRED`/`JACKYUN_SESSION_RELOGIN_REQUIRED`
+ * (反审阻断3 -- `lib/jackyun/direct-http.ts:166,198`; without this, the
+ * runner would retry the same dead/challenged session every hour instead of
+ * escalating). Everything else this runner can see (task not found, submit
+ * result unknown, download timeout, import 502/503/504, server clock drift,
+ * row/evidence mismatch, sales blocked by inventory,
+ * `JACKYUN_IMPORT_PROCESSING_WAIT`) is an ordinary retryable failure per
+ * 方案.md §3 item 7's table, including `API_SERVER_CLOCK_*` and
  * `JACKYUN_SUBMIT_UNKNOWN_MANUAL_ACTION`-shaped messages despite their own
- * "MANUAL_ACTION"-looking text -- those are retried hourly, not escalated. */
+ * "MANUAL_ACTION"-looking text -- those are retried hourly, not escalated.
+ *
+ * 反审顺手改4: before any of the prefix checks above, a message the legacy
+ * zero-effect-preflight classifier (`classifyJackyunPreflightFailure`,
+ * reused verbatim, never re-typed as a local regex) calls `"automatic"` --
+ * an ambiguous login page with zero foreign tabs, or the initial page simply
+ * not settling within its own timeout -- or one
+ * `isRetryableJackyunCredentialPreparationFailure` (also reused verbatim)
+ * calls a transient DPAPI lookup inconsistency is demoted to an ordinary
+ * failure: both are conditions the legacy pipeline itself already treats as
+ * safe to retry automatically (no human action required), so escalating
+ * them here would just repeat a login every hour that would have recovered
+ * on its own. `classifyJackyunPreflightFailure`'s other two policy labels
+ * (`"credential_ready"`/`"manual"`) are a *different* concept (eligibility
+ * for the n8n zero-effect preflight-closure route, not a general failure
+ * classifier -- its own docstring says so explicitly, and its `"manual"`
+ * branch includes `API_SERVER_CLOCK_*`, which 方案.md §3 item 7's own table
+ * requires as an *ordinary* failure here) and must never be consulted for
+ * this runner's own needs_human decision. */
 export function jackyunDailyNeedsHuman(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return message.startsWith("waiting_login：") || message.startsWith("API_LOGIN_PAGE_NOT_UNIQUE");
+  if (classifyJackyunPreflightFailure(message) === "automatic") return false;
+  if (isRetryableJackyunCredentialPreparationFailure(error)) return false;
+  // `ensureNewPlanReady`'s own profile-ready check (legacy text, no
+  // `waiting_login：` prefix -- tools/jackyun-export-first-pipeline.ts:394,
+  // reused verbatim) is the exact same "专用浏览器未完成首次登录配置" needs_
+  // human condition 方案.md §3 item 7 lists; its sibling data-health probe
+  // failure is an operations-system infra problem, not a jackyun login
+  // state, and stays ordinary.
+  if (message === "吉客云专用浏览器未完成首次登录配置。") return true;
+  return message.startsWith("waiting_login：") || message.startsWith("API_LOGIN_PAGE_NOT_UNIQUE")
+    || message.startsWith("JACKYUN_HTTP_VERIFICATION_REQUIRED") || message.startsWith("JACKYUN_SESSION_RELOGIN_REQUIRED");
 }
 
 /** Known stable codes this runner's own dependencies throw, returned verbatim
@@ -252,8 +306,16 @@ function policyFrom(raw: { version: string; browser: { downloadDirectory: string
   return raw;
 }
 
+/** 反审顺手改6 修复: the legacy n8n pipeline checks `policy.version !==
+ * jackyunExportFirstPolicyVersion` unconditionally, every action
+ * (tools/jackyun-export-first-pipeline.ts:389) -- reused here the same way,
+ * every attempt, not only when a fresh plan is created: a policy file that
+ * has drifted to an incompatible version must never silently let any step
+ * (export, import, verify) proceed on stale assumptions. */
 async function readPolicy(root: string): Promise<Policy> {
-  return policyFrom(await readJsonFile<Policy>(path.join(root, "config", "jackyun-export-first-policy.json")));
+  const policy = policyFrom(await readJsonFile<Policy>(path.join(root, "config", "jackyun-export-first-policy.json")));
+  if (policy.version !== jackyunExportFirstPolicyVersion) throw new Error("导出策略版本不一致。");
+  return policy;
 }
 
 /** Creates (or, on a retry within the same calendar day, returns the
@@ -267,13 +329,31 @@ async function readPolicy(root: string): Promise<Policy> {
  * seen, so a retry that happens to run after local midnight still targets the
  * exact same business dates the first attempt did (方案.md §3 item 2 "重试跨
  * 零点也不移动日期"). */
-async function ensurePlan(root: string, planDate: string, runId: string, now: Date): Promise<DailyPlan> {
+/** 反审顺手改6 修复: mirrors the legacy n8n pipeline's own `ensureNewPlanReady`
+ * (tools/jackyun-export-first-pipeline.ts:391-398) at the one moment it
+ * actually matters here -- right before this planDate's shared plan is
+ * created for the very first time (never on a later attempt reading the
+ * plan back, same as the legacy gate's own `newPlanReady` memoization never
+ * re-running the check for an action after the first). Both of the legacy
+ * gate's own checks, in the same order: the dedicated browser must already
+ * be configured with a persisted login, and the operations system's
+ * read-only data-health probe must respond 200 -- same error text, same
+ * dependency seams (`options.profileReady`/`options.request`). */
+async function ensureNewPlanReady(root: string, policy: Policy, options: Pick<RunnerDependencies, "profileReady" | "request">) {
+  const ready = await (options.profileReady?.() ?? getJackyunProfileStatus(policy.browser.controller.profileDirectory, root).then((value) => value === "ready"));
+  if (!ready) throw new Error("吉客云专用浏览器未完成首次登录配置。");
+  const response = await (options.request ?? fetch)(`${normalizeJackyunLocalBaseUrl("http://localhost:3000")}/api/sales/data-health`, { signal: AbortSignal.timeout(30000) });
+  if (!response.ok) throw new Error("运营系统身份或只读数据健康检查未通过。");
+}
+
+async function ensurePlan(root: string, planDate: string, runId: string, now: Date, policy: Policy, options: Pick<RunnerDependencies, "profileReady" | "request">): Promise<DailyPlan> {
   const planPath = runPlanPath(root, runId);
   const existing = await readJsonFileOr<DailyPlan | null>(planPath, null);
   if (existing) {
     if (existing.runId !== runId || existing.runDate !== planDate) throw new Error("JACKYUN_DAILY_AUTOIMPORT_PLAN_IDENTITY_CHANGED");
     return existing;
   }
+  await ensureNewPlanReady(root, policy, options);
   const context = newJackyunDateContext();
   const asOfDate = new Date(`${planDate}T00:00:00Z`);
   asOfDate.setUTCDate(asOfDate.getUTCDate() - 1);
@@ -363,8 +443,41 @@ async function exportAllSources(root: string, plan: DailyPlan, policy: Policy, d
  * already be bound (`readBoundHandoff` for all five) before it does anything
  * at all -- which this function's caller already guarantees by only calling
  * this once `exportAllSources` has completed every export. */
-async function importAllSources(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "now" | "runDownload">) {
-  const dependencies = { root, now: () => deps.now ?? new Date(), request: deps.request, runDownload: deps.runDownload };
+/** 反审阻断1 修复: a module whose *previous* attempt already uploaded and
+ * failed (`run-manifest.json` status `"failed"`, same file/same contract)
+ * must retry the exact same already-exported file through
+ * `runJackyunDownload`'s own "verified bound complete retry" path -- without
+ * this, a second attempt with the unchanged file hits "已在本轮登记，但文件
+ * 或输入参数契约不同；不能覆盖或按重复成功跳过。请使用新的 run id。" and the
+ * whole day is stuck (reproduced with the real products fixture against an
+ * unreachable address). `recoverIncompleteModules: true` plus a `kind: "new"`
+ * `recoveryRequest` (see its own docstring above) makes `runImports` compute
+ * a publication baseline (`collectionPublicationBaseline`, `allowCapture:
+ * true` -- a no-op re-read once the baseline file already exists, since
+ * `collectionPublicationBaseline` never consults `allowCapture` once a prior
+ * baseline is found) and thread its `expectedStateToken` through to every
+ * module's `runJackyunDownload` call, which is what unlocks the retry branch
+ * for the real (non-dry-run) pass; the dry-run pass does not need the token
+ * at all (`options.dryRun || options.expectedStateToken` at
+ * tools/jackyun-download-runner.ts:817). `assertOwned` is required whenever
+ * `recoveryRequest` is set (`collectionPublicationBaseline`'s own contract). */
+async function importAllSources(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "now" | "runDownload"> & { assertOwned: () => Promise<void> }) {
+  // 反审阻断1 修复 (续): `runImports` itself only ever reads an *existing*
+  // publication baseline (`allowCapture: false`, hardcoded at
+  // tools/jackyun-export-first-pipeline.ts:296) -- it never creates one.
+  // This call creates the baseline the very first time this planDate's plan
+  // reaches its import phase (`allowCapture: true` is a no-op re-read once
+  // the file already exists -- `collectionPublicationBaseline` never
+  // consults `allowCapture` once a prior baseline is found, confirmed by
+  // reading its own `if (existing) { ...; return existing; }` branch), so
+  // this is safe to call unconditionally on every attempt.
+  await collectionPublicationBaseline(root, plan, {
+    allowCapture: true, request: deps.request ?? fetch, baseUrl: plan.baseUrl, assertOwned: deps.assertOwned, at: (deps.now ?? new Date()).toISOString(),
+  });
+  const dependencies = {
+    root, now: () => deps.now ?? new Date(), request: deps.request, runDownload: deps.runDownload,
+    assertOwned: deps.assertOwned, recoveryRequest: jackyunDailyRecoveryRequest, recoverIncompleteModules: true,
+  };
   await runImports(root, plan, policy, true, dependencies);
   await runImports(root, plan, policy, false, dependencies);
 }
@@ -435,7 +548,7 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
  * re-thrown once `work()` itself settles, unless `work()` already threw its
  * own error first -- mirrors `tools/autoimport/tmall-daily-runner.ts`'s own
  * `withStageHeartbeat`. */
-async function withTableHeartbeat<T>(heartbeat: Heartbeat, work: () => Promise<T>, intervalMs = 60_000): Promise<T> {
+export async function withTableHeartbeat<T>(heartbeat: Heartbeat, work: () => Promise<T>, intervalMs = 60_000): Promise<T> {
   await heartbeat();
   let tickerStop: AttemptNotCurrent | null = null;
   const timer = setInterval(() => {
@@ -532,7 +645,7 @@ async function exportAllSourcesBestEffort(root: string, plan: DailyPlan, policy:
  * stopping every module after it for this call (including the real-import
  * pass if the dry-run pass itself failed partway). Mirrors
  * `exportAllSourcesBestEffort`'s own best-effort/on-disk-state split. */
-async function importAllSourcesBestEffort(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "now" | "runDownload">) {
+async function importAllSourcesBestEffort(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "now" | "runDownload"> & { assertOwned: () => Promise<void> }) {
   try {
     await importAllSources(root, plan, policy, deps);
   } catch (error) {
@@ -551,19 +664,49 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
 
   return withJackyunRunLock({ runId, purpose: "autoimport_jackyun_daily" }, async (lock) => {
     const heartbeat = async () => { await options.heartbeat(); await lock.assertOwned(); };
-    await withTableHeartbeat(heartbeat, async () => undefined);
+    await heartbeat();
 
     const policy = await readPolicy(root);
-    const plan = await ensurePlan(root, task.planDate, runId, now);
-
-    // 方案.md §3 item 1/2: "runDate 不跨日移动" is enforced by `ensurePlan`
-    // itself returning the frozen first-seen plan unchanged; nothing here
-    // recomputes asOfDate/salesStartDate from `now` on a retry.
+    // Every attempt (not only the one that creates a fresh plan) needs a
+    // ready, already-logged-in dedicated browser before export/import can
+    // do anything -- checked here unconditionally so a retry on a later day
+    // the plan already exists for still catches a browser that logged back
+    // out. `ensurePlan` itself additionally runs `ensureNewPlanReady`'s own
+    // data-health probe exactly once, the moment a brand-new plan is first
+    // created (方案.md §3 item 6/反审顺手改6) -- any throw from either check
+    // is folded into the same `stepFailure` handling below, never left to
+    // escape `withJackyunRunLock` uncaught.
     const profileReady = await (options.profileReady?.() ?? getJackyunProfileStatus(policy.browser.controller.profileDirectory, root).then((value) => value === "ready"));
-    const profileError = profileReady ? null : new Error("waiting_login：吉客云专用浏览器未完成首次登录配置。");
-    const exportError = profileError ? null : await exportAllSourcesBestEffort(root, plan, policy, options, heartbeat);
-    const importError = profileError || exportError ? null : await importAllSourcesBestEffort(root, plan, policy, options);
-    const stepFailure = profileError ?? exportError ?? importError;
+    const profileError = profileReady ? null : new Error("吉客云专用浏览器未完成首次登录配置。");
+    let plan: DailyPlan | null = null;
+    let planError: unknown = null;
+    if (!profileError) {
+      try { plan = await ensurePlan(root, task.planDate, runId, now, policy, options); }
+      catch (error) {
+        if (error instanceof AttemptNotCurrent) throw error;
+        planError = error;
+      }
+    }
+    // A plan-creation failure (profile not ready yet, or the one-time
+    // data-health probe failing) has no plan to read manifest state from at
+    // all -- `reportEverySource`/`readModuleManifestEntry` both need
+    // `plan.runId`, so this falls back to the fixed, pre-plan runId derived
+    // directly from `task.planDate` (identical to what `ensurePlan` itself
+    // would have used) purely to let the needs_human reporting path read
+    // back "nothing has completed yet" from an as-yet-nonexistent manifest.
+    const reportingPlan: DailyPlan = plan ?? { version: 2, protocol: jackyunExportFirstPolicyVersion, executionId: runId, runId,
+      runDate: task.planDate, asOfDate: task.planDate, salesStartDate: task.planDate, baseUrl: "", createdAt: now.toISOString(),
+      phase: "exporting", exports: {}, exportTransport: jackyunApiTransport };
+    // 反审阻断2 修复: heartbeats once before each phase and once a minute for
+    // its whole duration (方案.md §3 item 6) -- the backend's own 15-minute
+    // heartbeat-stale reclaim is far shorter than a single export pass (up to
+    // ~20 minutes, `runApiExports`'s own per-module task-wait budget) or a
+    // full five-table import pass (up to ~5.5 minutes), so a single leading
+    // heartbeat before the whole attempt is not enough.
+    const exportError = profileError || planError || !plan ? null : await withTableHeartbeat(heartbeat, () => exportAllSourcesBestEffort(root, plan!, policy, options, heartbeat));
+    const importError = profileError || planError || !plan || exportError ? null
+      : await withTableHeartbeat(heartbeat, () => importAllSourcesBestEffort(root, plan!, policy, { ...options, assertOwned: lock.assertOwned }));
+    const stepFailure = profileError ?? planError ?? exportError ?? importError;
     const stepFailureNeedsHuman = stepFailure !== null && jackyunDailyNeedsHuman(stepFailure);
     const stepFailureErrorClass = stepFailure !== null ? errorClassFor(stepFailure, stepFailureNeedsHuman) : undefined;
 
@@ -574,7 +717,7 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
     // not specific to one table.
     if (stepFailureNeedsHuman) {
       await heartbeat();
-      await reportEverySource(task, root, plan, options, { verified: false, inventoryComplete: false, forcedErrorClass: stepFailureErrorClass });
+      await reportEverySource(task, root, reportingPlan, options, { verified: false, inventoryComplete: false, forcedErrorClass: stepFailureErrorClass });
       await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "needs_human", errorClass: stepFailureErrorClass });
       return { outcome: "needs_human" as const, errorClass: stepFailureErrorClass };
     }
@@ -584,7 +727,7 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
     let verified = false;
     if (!stepFailure) {
       try {
-        const verifyResult = await verifyIfComplete(root, plan, policy, options, requiredSources);
+        const verifyResult = await verifyIfComplete(root, plan!, policy, options, requiredSources);
         verified = verifyResult !== null;
       } catch (error) {
         if (error instanceof AttemptNotCurrent) throw error;
@@ -592,9 +735,9 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
       }
     }
 
-    const inventoryEntry = await readModuleManifestEntry(root, plan.runId, "inventory");
+    const inventoryEntry = await readModuleManifestEntry(root, reportingPlan.runId, "inventory");
     const inventoryComplete = inventoryEntry?.status === "completed";
-    const { anySucceeded, anyFailed } = await reportEverySource(task, root, plan, options, {
+    const { anySucceeded, anyFailed } = await reportEverySource(task, root, reportingPlan, options, {
       verified, inventoryComplete, forcedErrorClass: undefined, verifyFailure, fallbackErrorClass: stepFailureErrorClass,
     });
 
@@ -622,7 +765,18 @@ async function reportEverySource(
   let anyFailed = false;
   for (const source of task.sources) {
     const moduleKey = sourceToModule[source];
+    const entry = await readModuleManifestEntry(root, plan.runId, moduleKey);
+    // 反审顺手改7 修复: a table this attempt (or an earlier one today)
+    // already drove to `completed` in the manifest must never be reported
+    // `failed` just because a *different* table's login/session problem
+    // forced this whole attempt into needs_human -- it genuinely finished
+    // importing. It still has not been through the one shared `verify` pass
+    // this attempt (that never runs once any step failed), so it is not yet
+    // reportable as a final `imported` either; this attempt simply makes no
+    // report for it at all (no status change), and a later attempt (once a
+    // human resolves the session) reports its real outcome once verify runs.
     if (context.forcedErrorClass) {
+      if (entry?.status === "completed") continue;
       anyFailed = true;
       await options.report({
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
@@ -630,7 +784,6 @@ async function reportEverySource(
       });
       continue;
     }
-    const entry = await readModuleManifestEntry(root, plan.runId, moduleKey);
     if (source === "sales" && !context.inventoryComplete) {
       anyFailed = true;
       await options.report({

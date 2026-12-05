@@ -11,6 +11,7 @@ import { jackyunExportFirstPolicyVersion } from "../lib/jackyun/run-contract";
 import { writeJsonAtomic, readJsonFileOr } from "../lib/jackyun/json-file";
 import { jackyunApiTransport, type ApiTemplates } from "../lib/jackyun/api-plan";
 import { rollingJackyunSalesStartDate } from "../lib/jackyun/sales-period";
+import { importRecoveryScope } from "../lib/jackyun/publication-baseline";
 import type { ApiExportOptions } from "../tools/jackyun-api-export";
 import type { JackyunDownloadRunOptions } from "../tools/jackyun-download-runner";
 import {
@@ -30,6 +31,7 @@ import {
   jackyunDailySources,
   parseJackyunDailyAutoimportTaskHeaders,
   runJackyunDailyAutoimportTask,
+  withTableHeartbeat,
   type JackyunDailyAutoimportTask,
   type ReportAbandonEvent,
   type ReportFinalEvent,
@@ -226,14 +228,96 @@ test("吉客云每日自动导入：runId 一天一轮，格式满足下载链�
   assert.throws(() => jackyunDailyRunId("not-a-date"));
 });
 
-test("吉客云每日自动导入：jackyunDailyNeedsHuman 只认 waiting_login/API_LOGIN_PAGE_NOT_UNIQUE 前缀", () => {
+test("吉客云每日自动导入：jackyunDailyNeedsHuman 只认 waiting_login/API_LOGIN_PAGE_NOT_UNIQUE（排除自动可恢复）/HTTP 风控/会话失效前缀", () => {
   assert.equal(jackyunDailyNeedsHuman(new Error("waiting_login：吉客云专用浏览器未完成首次登录配置。")), true);
-  assert.equal(jackyunDailyNeedsHuman(new Error("API_LOGIN_PAGE_NOT_UNIQUE: eligible=0; total=0; blank=0; jackyun=0; other=0")), true);
+  assert.equal(jackyunDailyNeedsHuman(new Error("吉客云专用浏览器未完成首次登录配置。")), true);
+  // other=1 (至少一个无关标签页) 属于 classifyJackyunPreflightFailure 的
+  // "manual" 分支，不是 automatic，仍需人工。
+  assert.equal(jackyunDailyNeedsHuman(new Error("API_LOGIN_PAGE_NOT_UNIQUE: eligible=0; total=1; blank=0; jackyun=0; other=1")), true);
+  assert.equal(jackyunDailyNeedsHuman(new Error("JACKYUN_HTTP_VERIFICATION_REQUIRED")), true);
+  assert.equal(jackyunDailyNeedsHuman(new Error("JACKYUN_SESSION_RELOGIN_REQUIRED")), true);
   for (const message of [
     "JACKYUN_SUBMIT_UNKNOWN_MANUAL_ACTION：原导出提交缺少受理回执和唯一任务绑定，需核查原请求",
     "API_SERVER_CLOCK_UNVERIFIED", "API_SERVER_CLOCK_MISSING", "API_ORIGINAL_EXPORT_TASK_PENDING",
     "JACKYUN_IMPORT_PROCESSING_WAIT_inventory", "下载文件在 6 秒内仍持续变化", "HTTP 503",
+    // classifyJackyunPreflightFailure 判 automatic 的两类（反审顺手改4）：
+    // 初始页面限时未确认，以及 other=0（没有其他无关标签页）的登录页不唯一。
+    "waiting_login：吉客云初始页面状态未在限定时间内确认。",
+    "API_LOGIN_PAGE_NOT_UNIQUE: eligible=0; total=0; blank=0; jackyun=0; other=0",
+    "API_LOGIN_PAGE_NOT_UNIQUE: no_context",
   ]) assert.equal(jackyunDailyNeedsHuman(new Error(message)), false, message);
+  // isRetryableJackyunCredentialPreparationFailure 判可重试的 DPAPI 查询不
+  // 一致（反审顺手改4）。
+  assert.equal(jackyunDailyNeedsHuman(new Error("waiting_login：吉客云 DPAPI 凭据配置或解密未完成（binding）。")), false);
+});
+
+test("吉客云每日自动导入：withTableHeartbeat 开始前一次，运行期间按分钟持续，不是只打一次（反审阻断2）", async () => {
+  let heartbeatCalls = 0;
+  const heartbeat = async () => { heartbeatCalls += 1; };
+  await withTableHeartbeat(heartbeat, async () => {
+    // Outlives several ticker intervals (5ms each) before resolving.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    return "done";
+  }, 5);
+  // One leading call plus at least a few periodic ticks during the 40ms work.
+  assert.ok(heartbeatCalls >= 4, `expected several heartbeat calls, got ${heartbeatCalls}`);
+});
+
+test("吉客云每日自动导入：withTableHeartbeat 期间 ticker 遇到 AttemptNotCurrent 在 work() 结束后才抛出", async () => {
+  let heartbeatCalls = 0;
+  const heartbeat = async () => {
+    heartbeatCalls += 1;
+    if (heartbeatCalls >= 2) throw new AttemptNotCurrent();
+  };
+  let workFinished = false;
+  await assert.rejects(
+    withTableHeartbeat(heartbeat, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      workFinished = true;
+      return "stage result";
+    }, 5),
+    AttemptNotCurrent,
+  );
+  assert.equal(workFinished, true);
+});
+
+test("吉客云每日自动导入：导出、导入两个阶段各自都被 withTableHeartbeat 包住（反审阻断2 端到端：各自都有自己的开始前一次心跳，不是整个 attempt 只打一次）", async (t) => {
+  const f = await fixture();
+  t.after(f.teardown);
+  const h = harness();
+  // `runApi`'s own `beforeModule` callback (`exportAllSources`'s own real
+  // wiring) already calls `heartbeat()` once per module independent of
+  // `withTableHeartbeat`'s own leading call -- counted separately from the
+  // import phase's own count (`importAllSources`/`runJackyunDownload` has no
+  // equivalent per-module heartbeat hook of its own; its only heartbeat is
+  // `withTableHeartbeat`'s wrapper-level leading call) so this test can
+  // attribute each count to the phase it actually came from.
+  let exportHeartbeatCalls = 0;
+  let importHeartbeatCallsBefore = 0;
+  let importHeartbeatCallsAfter = 0;
+  let exportPhaseEnded = false;
+  const heartbeat = async () => {
+    if (!exportPhaseEnded) exportHeartbeatCalls += 1;
+    else importHeartbeatCallsAfter += 1;
+  };
+  const result = await runJackyunDailyAutoimportTask(task(), baseDeps(f, h, {
+    heartbeat,
+    runApi: async (apiOptions: ApiExportOptions) => {
+      const wrapped = await fakeRunApi({ downloadDirectory: f.downloadDirectory })(apiOptions);
+      exportPhaseEnded = true;
+      importHeartbeatCallsBefore = importHeartbeatCallsAfter;
+      return wrapped;
+    },
+  }));
+  assert.equal(result.outcome, "finished");
+  // Export's own per-module `beforeModule` heartbeat fired (five modules).
+  assert.ok(exportHeartbeatCalls >= 5, `expected per-module export heartbeat calls, got ${exportHeartbeatCalls}`);
+  // `withTableHeartbeat`'s own leading call for the *import* phase fires
+  // strictly after the export phase ended -- proving the import phase is
+  // wrapped by its own `withTableHeartbeat` call (a second leading call),
+  // not relying solely on the one heartbeat already spent entering export.
+  assert.ok(importHeartbeatCallsAfter > importHeartbeatCallsBefore,
+    `expected at least one heartbeat call after the export phase ended (import's own withTableHeartbeat leading call), got before=${importHeartbeatCallsBefore} after=${importHeartbeatCallsAfter}`);
 });
 
 /** A fake `runDownload`/`runJackyunDownload` for orchestration unit tests
@@ -282,13 +366,45 @@ function fakeVerify(options: { fail?: boolean } = {}) {
   };
 }
 
+/** Fake `fetch` covering the two real HTTP endpoints the recovery wiring now
+ * calls (反审阻断1 修复): `ensureNewPlanReady`'s own one-time `/api/sales/
+ * data-health` probe, and `collectionPublicationBaseline`'s own `/api/
+ * imports/recovery?...&recovery=scope` read for every module, both on first
+ * capture (`status: "ready"`, fresh `stateToken`) and on every later
+ * cross-check (same `rulesDigest`, matched by `plan.runId` as the cache
+ * key so two different fixture roots/plans never share a digest). Neither
+ * `uploadWorkbook`'s own `coordinateWorkbookImport` recovery-result query
+ * nor `/api/imports/recovery/finish` is covered here -- this test suite's
+ * own `runDownload` is always faked (bypassing the real `runJackyunDownload`/
+ * `uploadWorkbook` call chain entirely), so those two routes are never hit by
+ * any of these orchestration tests; only the real-fixture test below
+ * exercises a real `runJackyunDownload` call, and only ever in `dryRun`
+ * mode, which also never reaches `uploadWorkbook`. */
+function fakeRecoveryRequest(plan: { runDate: string; asOfDate: string; salesStartDate?: string }) {
+  const rulesDigest = (moduleKey: string) => sha256(Buffer.from(`fake-rules-digest:${moduleKey}`));
+  return (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/sales/data-health") return Response.json({ ok: true });
+    if (url.pathname === "/api/imports/recovery") {
+      const moduleKey = url.searchParams.get("module") ?? url.searchParams.get("source") ?? url.searchParams.get("dataset") ?? "";
+      const scope = importRecoveryScope(moduleKey as JackyunModule, plan);
+      return Response.json({ ok: true, version: "import-recovery-query-v1", status: "ready", scope, stateToken: "initial", rulesDigest: rulesDigest(moduleKey) });
+    }
+    throw new Error(`unexpected fake request: ${url.pathname}`);
+  }) as typeof fetch;
+}
+
 function baseDeps(f: Fixture, h: Harness, overrides: Partial<Parameters<typeof runJackyunDailyAutoimportTask>[1]> = {}) {
+  const planDate = "2026-12-06";
+  const asOfDate = "2026-12-05";
+  const salesStartDate = rollingJackyunSalesStartDate(asOfDate);
   return {
     root: f.root, now: new Date(at(0)), report: h.report, heartbeat: h.heartbeat,
     profileReady: async () => true,
     runApi: fakeRunApi({ downloadDirectory: f.downloadDirectory }),
     runDownload: fakeRunDownload({ root: f.root }),
     verify: fakeVerify(),
+    request: fakeRecoveryRequest({ runDate: planDate, asOfDate, salesStartDate }),
     ...overrides,
   };
 }
@@ -607,4 +723,193 @@ test("吉客云每日自动导入：真实 12-06 五表 n8n-export-first-12213 �
     allowedDownloadHosts: policy!.browser.allowedDownloadHosts, dryRun: true,
   });
   assert.equal(dryRunResult.status, "prepared");
+});
+
+/** 反审阻断1 测试: reproduces the coordinator's own real repro -- a real
+ * `runJackyunDownload` real (non-dry-run) import against the real products
+ * fixture file first fails (its `init` chunk-upload POST is sent to an
+ * unreachable address, matching "不通地址" exactly), then retries the exact
+ * same file+runId a second time with `recoverIncompleteModules: true` and a
+ * real `expectedStateToken` obtained from a real `collectionPublicationBaseline`
+ * call (its own two-module recovery-scope HTTP reads are faked, everything
+ * else -- file hashing, xlsx parsing, chunk upload construction, Django
+ * receipt validation -- is the real production code). Before 反审阻断1's fix,
+ * the second attempt throws "已在本轮登记，但文件或输入参数契约不同...请使用
+ * 新的 run id" (reproduced below by first asserting the no-recovery baseline
+ * case still throws that way, then asserting the recovery-wired case does
+ * not). */
+test("吉客云每日自动导入：真实 runJackyunDownload 对 products 的正式导入先失败（不通地址）后用恢复凭证重试同一文件，不再报契约不同", { skip: !realFixtureDir, timeout: 60_000 }, async (t) => {
+  if (!realFixtureDir) return;
+  const sourceRoot = realFixtureDir;
+  const sourceExists = await readFile(path.join(sourceRoot, "plan.json"), "utf8").then(() => true, () => false);
+  if (!sourceExists) { return; }
+
+  const { readBoundHandoff, paths: exportFirstPaths } = await import("../tools/jackyun-export-first-pipeline");
+  const { jackyunExportFirstPolicyVersion: protocolVersion } = await import("../lib/jackyun/run-contract");
+  const { jackyunApiTransport: apiTransport } = await import("../lib/jackyun/api-plan");
+  const { collectionPublicationBaseline } = await import("../lib/jackyun/publication-baseline");
+  const { runJackyunDownload: realRunJackyunDownload } = await import("../tools/jackyun-download-runner");
+
+  const tempRoot = await mkdtemp("D:\\.codex\\tmp\\jackyun-test-");
+  t.after(async () => { await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined); });
+  const newRunId = "n8n-export-first-test-retry";
+  const originalPlan = JSON.parse(await readFile(path.join(sourceRoot, "plan.json"), "utf8")) as {
+    runDate: string; asOfDate: string; salesStartDate?: string; datePolicy?: string; timeZone?: string; createdAt: string;
+  };
+  const downloadDirectory = path.join(tempRoot, "downloads");
+  const policyPath = path.join(tempRoot, "config", "jackyun-export-first-policy.json");
+  await mkdir(path.dirname(policyPath), { recursive: true });
+  await writeJsonAtomic(policyPath, {
+    version: protocolVersion,
+    browser: { downloadDirectory, allowedDownloadHosts: ["jackyun-shortterm.oss-cn-zhangjiakou.aliyuncs.com"], controller: { profileDirectory: path.join(tempRoot, "profile") } },
+  });
+  const policy = await readJsonFileOr<{ version: string; browser: { downloadDirectory: string; allowedDownloadHosts: string[]; controller: { profileDirectory: string } } } | null>(policyPath, null);
+  assert.ok(policy);
+
+  const originalHandoffPath = path.join(sourceRoot, "browser-events", "01-products.json");
+  const originalHandoff = JSON.parse(await readFile(originalHandoffPath, "utf8")) as { filePath: string } & Record<string, unknown>;
+  const originalBytes = await readFile(originalHandoff.filePath);
+  const newFilePath = path.join(downloadDirectory, "jackyun", newRunId, "products", path.basename(originalHandoff.filePath));
+  await mkdir(path.dirname(newFilePath), { recursive: true });
+  await writeFile(newFilePath, originalBytes);
+  const eventRoot = path.join(tempRoot, "outputs", "jackyun-browser-events");
+  const newEventPath = path.join(eventRoot, newRunId, "01-products.json");
+  await mkdir(path.dirname(newEventPath), { recursive: true });
+  await writeJsonAtomic(newEventPath, { ...originalHandoff, runId: newRunId, filePath: newFilePath,
+    downloadProvenance: { ...(originalHandoff.downloadProvenance as Record<string, unknown>), runId: newRunId } });
+
+  const plan: import("../tools/jackyun-export-first-pipeline").JackyunExportFirstPlan = {
+    datePolicy: originalPlan.datePolicy as "host_local_calendar_v1" | undefined, timeZone: originalPlan.timeZone,
+    version: 2, protocol: protocolVersion, executionId: newRunId, runId: newRunId,
+    runDate: originalPlan.runDate, asOfDate: originalPlan.asOfDate, salesStartDate: originalPlan.salesStartDate,
+    baseUrl: "http://localhost:3000", createdAt: originalPlan.createdAt, phase: "exported",
+    exports: {}, exportTransport: apiTransport,
+  };
+  const productsHandoff = (await readBoundHandoff(tempRoot, plan, policy!, "products")).handoff as unknown as {
+    filePath: string; navigationIntentAt: string; queryIntentAt?: string; tableStableAt: string; exportIntentAt: string;
+    downloadEventAt: string; expectedSourceRows: number; downloadProvenance: unknown;
+  };
+  const outputRoot = exportFirstPaths(tempRoot).outputRoot;
+  const baseOptions = {
+    module: "products" as const, filePath: productsHandoff.filePath, runId: newRunId, policyVersion: protocolVersion,
+    exportStart: productsHandoff.exportIntentAt, expectedSourceRows: productsHandoff.expectedSourceRows,
+    baseUrl: "http://localhost:3000", outputRoot, downloadDirectory,
+    downloadProvenance: productsHandoff.downloadProvenance as never,
+    handoffEvidence: {
+      navigationIntentAt: productsHandoff.navigationIntentAt, queryIntentAt: productsHandoff.queryIntentAt,
+      tableStableAt: productsHandoff.tableStableAt, exportIntentAt: productsHandoff.exportIntentAt, downloadEventAt: productsHandoff.downloadEventAt,
+    },
+    allowedDownloadHosts: policy!.browser.allowedDownloadHosts, collectionDate: plan.runDate, collectionSalesEndDate: plan.asOfDate,
+  };
+
+  // `runJackyunDownload` has no injectable HTTP seam of its own
+  // (`fetchWithTimeout` calls the global `fetch` directly) -- the global is
+  // monkey-patched only around the one call below that needs a fake backend,
+  // and always restored via `t.after` even on failure.
+  // `jackyunDjangoImportReceipt`'s own check requires `totals.rawFileHash`
+  // to equal the *real* import-bytes sha256 (never the raw file's own
+  // bytes directly -- `prepareJackyunWorkbook` may transform products'
+  // bytes before upload) whenever `response.status === "imported"`; computed
+  // here the same way `runJackyunDownload` itself does.
+  const { prepareJackyunWorkbook } = await import("../lib/jackyun/post-download");
+  const realImportSha256 = sha256(prepareJackyunWorkbook("products", originalBytes).importBytes);
+  let uploadCommitted = false;
+  const chunkRequest = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/imports/recovery") {
+      const recoveryKind = url.searchParams.get("recovery");
+      // `collectionPublicationBaseline` reads the scope for every one of the
+      // five modules (building the whole plan's baseline, not just
+      // products); each module's own `scope` must match
+      // `importRecoveryScope(moduleKey, plan)` exactly, and its own
+      // `rulesDigest` must stay stable across the two calls
+      // `collectionPublicationBaseline` itself makes (create, then the
+      // later cross-check read) for the same module.
+      const moduleKey = (url.searchParams.get("module") ?? "products") as JackyunModule;
+      if (recoveryKind === "scope") {
+        return Response.json({ ok: true, version: "import-recovery-query-v1", status: "ready",
+          scope: importRecoveryScope(moduleKey, plan), stateToken: "initial", rulesDigest: sha256(Buffer.from(`fake-rules-digest:${moduleKey}`)) });
+      }
+      if (recoveryKind === "result") {
+        return Response.json(uploadCommitted
+          ? { ok: true, version: "import-recovery-query-v1", status: "committed_current", scope: importRecoveryScope(moduleKey, plan),
+              batch: { id: "batch-products-retry", sourceKey: "products", status: "completed", snapshotDate: null, totals: { contentHash: "c".repeat(64), rawFileHash: realImportSha256 } } }
+          : { ok: true, version: "import-recovery-query-v1", status: "uncommitted_upload", scope: importRecoveryScope(moduleKey, plan), uploadId: "fake-upload-retry-1" });
+      }
+    }
+    if (url.pathname === "/api/imports/recovery/finish") {
+      return Response.json({ ok: true, batch: { id: "batch-products-retry", sourceKey: "products", status: "completed", snapshotDate: null,
+        rowCount: productsHandoff.expectedSourceRows, totals: { contentHash: "c".repeat(64), rawFileHash: realImportSha256 } } });
+    }
+    if (url.pathname === "/api/imports/erp/chunks" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body ?? "{}")) as { action?: string };
+      if (body.action === "init") return Response.json({ ok: true, upload: { id: "fake-upload-retry-1", receivedChunkIndexes: [] } });
+      if (body.action === "complete") {
+        uploadCommitted = true;
+        return Response.json({ ok: true, status: "imported", batch: { id: "batch-products-retry", sourceKey: "products", status: "completed", snapshotDate: null,
+          rowCount: productsHandoff.expectedSourceRows, totals: { contentHash: "c".repeat(64), rawFileHash: realImportSha256 } } });
+      }
+    }
+    if (url.pathname === "/api/imports/erp/chunks" && init?.method === "PUT") return Response.json({ ok: true });
+    throw new Error(`unexpected fake request in recovery test: ${url.pathname} ${init?.method ?? "GET"}`);
+  }) as typeof fetch;
+
+  // `inputContract.baseUrl` (createJackyunInputContractHash's own input) is
+  // part of the exact-contract match a retry must reproduce -- `baseUrl`
+  // must stay the one real value across every attempt below, never swapped
+  // to simulate "unreachable" (that would make the retry's own contract
+  // legitimately different, not a reproduction of 反审阻断1's repro). The
+  // unreachable address instead only replaces the global `fetch` for the
+  // duration of the first attempt.
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  // First real (non-dry-run) import attempt: the chunk-upload `init` POST
+  // itself fails against a genuinely unreachable address (反审阻断1's own
+  // repro), with every other input (including `baseUrl`) identical to the
+  // later retry.
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => realFetch("http://127.0.0.1:1/unreachable", init)) as typeof fetch;
+  try {
+    await assert.rejects(
+      realRunJackyunDownload({ ...baseOptions, dryRun: false, baseUrl: "http://localhost:3000" }),
+      /fetch failed|ECONNREFUSED|request to .* failed/i,
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  const manifestPath = path.join(outputRoot, newRunId, "run-manifest.json");
+  const firstManifest = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(manifestPath, null);
+  assert.equal(firstManifest?.modules?.products?.status, "failed");
+
+  // Second attempt, no recovery wiring at all (`recoverIncompleteModules`
+  // unset, `expectedStateToken` unset): must still hit the pre-fix
+  // "已在本轮登记...请使用新的 run id" rejection -- proves this reproduction
+  // is the exact failure 反审阻断1 reported, not a different one.
+  await assert.rejects(
+    realRunJackyunDownload({ ...baseOptions, dryRun: false, baseUrl: "http://localhost:3000" }),
+    /已在本轮登记，但文件或输入参数契约不同|请使用新的 run id/,
+  );
+
+  // Third attempt: the real recovery wiring this fix adds. A real
+  // `collectionPublicationBaseline` call (its own `request` parameter faked;
+  // everything else real) supplies a real `expectedStateToken`, and
+  // `recoverIncompleteModules: true` unlocks `runJackyunDownload`'s own
+  // "verified bound complete retry" path for the identical already-failed
+  // file -- must no longer reject with the contract-mismatch message.
+  const baseline = await collectionPublicationBaseline(tempRoot, plan, {
+    allowCapture: true, request: chunkRequest, baseUrl: plan.baseUrl, assertOwned: async () => undefined, at: new Date().toISOString(),
+  });
+  globalThis.fetch = chunkRequest;
+  let retryResult: { status: string };
+  try {
+    retryResult = await realRunJackyunDownload({
+      ...baseOptions, dryRun: false, baseUrl: "http://localhost:3000",
+      recoveryAttempt: true, expectedStateToken: baseline.tokens.products, assertOwned: async () => undefined,
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(retryResult.status, "completed");
+  const secondManifest = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(manifestPath, null);
+  assert.equal(secondManifest?.modules?.products?.status, "completed");
 });
