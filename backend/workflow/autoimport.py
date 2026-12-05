@@ -57,7 +57,7 @@ from datetime import date, datetime, time as day_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone as django_timezone
 
@@ -87,6 +87,38 @@ DEFAULT_RETRY_MAX_ATTEMPTS = 6
 # a busy-loop once the shared Chromium lock is held for a while. Abandoned
 # tasks now wait at least this long before they become claimable again.
 ABANDON_RETRY_DELAY = timedelta(minutes=5)
+
+# 并行调度 反审 可选3 (方案.md tmall-daily-task-queue-20261205 §3): first signed
+# int64 from sha256("teruisi:autoimport-tick-and-claim:v1"), the same stable-
+# literal convention backend/sales/authority_lock.py's SALES_WRITE_AUTHORITY_
+# LOCK_KEY already uses. Every tick_and_claim call takes this PostgreSQL
+# transaction-scoped advisory lock first (see _lock_tick_and_claim below) so
+# two concurrent callers (today there is only ever one scheduler polling
+# serially, but this is defense-in-depth for any future concurrent worker)
+# fully serialize their due-task/recovery/retry/claim tick against each
+# other, rather than relying solely on each row's own select_for_update --
+# the existing same-subject_key and same-browserGroup row-level rechecks
+# inside the candidate loop stay exactly as they are; this lock is an
+# additional, coarser fence around the whole tick, not a replacement for
+# them. pg_advisory_xact_lock is a regular SQL function, granted to PUBLIC
+# by PostgreSQL's own default privileges (not a table/sequence grant) -- it
+# needs no entry in docs/自动化/授权下发步骤.md or health.py's own writer-role
+# catalog, and this change does not touch either.
+AUTOIMPORT_TICK_AND_CLAIM_LOCK_KEY = -8433280872051622611
+
+
+def _lock_tick_and_claim() -> None:
+    """Must be called inside an open `transaction.atomic()` block (tick_and_
+    claim's own, immediately after entering it) -- the lock is released
+    automatically when that transaction commits or rolls back. SQLite (the
+    isolated test/dev database) has no advisory-lock concept; skipped there,
+    exactly like every other `connection.vendor != "postgresql"` guard in
+    this codebase (see e.g. backend/sales/authority_lock.py)."""
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [AUTOIMPORT_TICK_AND_CLAIM_LOCK_KEY])
+
 
 # Per-chain behaviour. Every field a chain's rules need that is not already
 # carried by the rule itself (ruleKey/accountKey/sources/schedule/retry) lives
@@ -574,13 +606,35 @@ def _running_browser_groups_snapshot(chains: set[str], rules_by_key: dict[str, d
     return groups
 
 
-def tick_and_claim(worker_id: str) -> dict[str, object] | None:
+def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None = None) -> dict[str, object] | None:
     """One `claim` call: runs the due-task/recovery/retry tick, then claims the
     oldest pending_claim task whose subject_key has no other task currently
     running, inside select_for_update(skip_locked=True) so concurrent claim
-    calls never double-assign the same task (方案.md §5.2 items 1-3)."""
+    calls never double-assign the same task (方案.md §5.2 items 1-3).
+
+    并行调度 反审 应修1 (方案.md tmall-daily-task-queue-20261205 §3 item 3):
+    ``exclude_browser_groups`` is the scheduler's own prediction of which
+    groups it cannot actually run right now even though this logical run's
+    own ``running`` bookkeeping says the group is free -- e.g. the shared
+    helper `legacy` slot is still occupied by a *different* task-queue
+    execution waiting out its ~2-minute idle reaper, or by a real n8n
+    jackyun/Tmall-store workflow that the scheduler's own `/health` read
+    already saw. Excluding the group here, before ever granting a claim,
+    replaces the old "claim then abandon(helper_busy) once the in-process
+    helper refuses it" pattern -- that pattern created a real AutomationAttempt
+    row (and consumed the attempt budget with the needs-retry-delay
+    ``report_abandon`` path) for work that was never going to start, every
+    poll tick a legacy slot stayed busy (up to 360 minutes for Jackyun).
+    A group this tick never due still is not claimed; this is purely an
+    additional exclusion layered onto that existing logic, nothing else
+    about claim selection changes."""
     if not WORKER_ID_RE.fullmatch(worker_id or ""):
         raise WorkflowApiError("workerId 无效", code="invalid_request", status=400)
+    if exclude_browser_groups is not None and (
+        not isinstance(exclude_browser_groups, frozenset)
+        or any(not isinstance(group, str) or not BROWSER_GROUP_RE.fullmatch(group) for group in exclude_browser_groups)
+    ):
+        raise WorkflowApiError("excludeBrowserGroups 无效", code="invalid_request", status=400)
     if _active_maintenance_blocks_claim():  # pragma: no cover - see docstring
         return None
     rules = load_rules()
@@ -588,13 +642,22 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
     now = django_timezone.now()
     today = _local_today()
     with transaction.atomic():
+        # 并行调度 反审 可选3: serializes this entire tick (due-task creation,
+        # recovery, retry, and claim) against any other concurrent
+        # tick_and_claim call, on PostgreSQL only (see _lock_tick_and_claim).
+        # Held for the whole transaction below, released on commit/rollback.
+        _lock_tick_and_claim()
         _reclaim_stale_running(now, rules_by_key)
         _create_due_tasks(now, today, rules)
         _requeue_due_retries(now, today, rules)
         _expire_stale_pending_tasks(now, today, rules)
         chains = {rule["chain"] for rule in rules}
         running_subjects = _running_subjects_snapshot(chains)
-        running_groups = _running_browser_groups_snapshot(chains, rules_by_key)
+        # 并行调度 反审 应修1: the caller's own prediction (exclude_browser_groups)
+        # is unioned into the same set this logical run's own `running` rows
+        # already populate -- a group blocked for either reason is skipped by
+        # the exact same candidate-loop check below, with no separate branch.
+        running_groups = _running_browser_groups_snapshot(chains, rules_by_key) | (exclude_browser_groups or frozenset())
         # 阻断2 (任务指令 "领取只发 plan_date == 北京时间今天的任务"): an
         # earlier day's unfinished task was already retired to `failed` by
         # _expire_stale_pending_tasks above in this same tick, so this filter

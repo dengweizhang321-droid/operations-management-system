@@ -87,14 +87,25 @@ def claim(request):
     try:
         principal = _principal(request, WRITE_ROLES)
         payload = _body(request)
-        if set(payload) != {"workerId"}:
+        # 并行调度 反审 应修1 (方案.md tmall-daily-task-queue-20261205 §3 item 3):
+        # excludeBrowserGroups is optional -- an old scheduler build (or a
+        # test) that never sends it keeps claiming exactly as before this field
+        # existed. Shape-validated here (list of strings); tick_and_claim itself
+        # validates each entry is a well-formed browserGroup token.
+        if not {"workerId"}.issubset(payload) or not set(payload).issubset({"workerId", "excludeBrowserGroups"}):
             raise WorkflowApiError("claim 请求字段无效", code="invalid_request", status=400)
         worker_id = payload.get("workerId")
         if not isinstance(worker_id, str):
             raise WorkflowApiError("workerId 必须是字符串", code="invalid_request", status=400)
+        raw_exclude = payload.get("excludeBrowserGroups")
+        if raw_exclude is not None and (
+            not isinstance(raw_exclude, list) or any(not isinstance(group, str) for group in raw_exclude)
+        ):
+            raise WorkflowApiError("excludeBrowserGroups 必须是字符串数组", code="invalid_request", status=400)
+        exclude_browser_groups = frozenset(raw_exclude) if raw_exclude is not None else None
 
         def run():
-            task = autoimport.tick_and_claim(worker_id)
+            task = autoimport.tick_and_claim(worker_id, exclude_browser_groups)
             return {"task": task}, 200
 
         return _replay_autoimport_write(request, principal, run)

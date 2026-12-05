@@ -23,10 +23,10 @@ import tempfile
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone as django_timezone
 
 from workflow import autoimport
@@ -181,6 +181,49 @@ def _beijing(year, month, day, hour, minute):
     return datetime(year, month, day, hour, minute, tzinfo=BEIJING)
 
 
+class _FakeCursor:
+    def __init__(self):
+        self.execute = Mock()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+
+class _FakeConnection:
+    def __init__(self, *, vendor):
+        self.vendor = vendor
+        self.cursor_instance = _FakeCursor()
+
+    def cursor(self):
+        return self.cursor_instance
+
+
+class TickAndClaimAdvisoryLockTests(SimpleTestCase):
+    """并行调度 反审 可选3 (方案.md tmall-daily-task-queue-20261205 §3): the
+    PostgreSQL-only transaction-scoped advisory lock that serializes every
+    tick_and_claim call against any other concurrent caller, on top of the
+    existing row-level same-subject_key/same-browserGroup rechecks (which
+    this lock does not replace)."""
+
+    def test_postgresql_acquires_the_fixed_lock_key(self):
+        fake = _FakeConnection(vendor="postgresql")
+        with patch("workflow.autoimport.connection", fake):
+            autoimport._lock_tick_and_claim()
+        fake.cursor_instance.execute.assert_called_once_with(
+            "SELECT pg_advisory_xact_lock(%s)", [autoimport.AUTOIMPORT_TICK_AND_CLAIM_LOCK_KEY],
+        )
+        self.assertEqual(autoimport.AUTOIMPORT_TICK_AND_CLAIM_LOCK_KEY, -8433280872051622611)
+
+    def test_sqlite_is_a_no_op(self):
+        fake = _FakeConnection(vendor="sqlite")
+        with patch("workflow.autoimport.connection", fake):
+            autoimport._lock_tick_and_claim()
+        fake.cursor_instance.execute.assert_not_called()
+
+
 class LoadRulesTests(TestCase):
     def test_accepts_multiple_chains(self):
         with _rules_file():
@@ -300,6 +343,62 @@ class BrowserGroupParallelSchedulingTests(TestCase):
             second = autoimport.tick_and_claim("helper-5791")
         self.assertIsNotNone(second)
         self.assertEqual(second["logicalRunId"], first["logicalRunId"])
+
+    def test_claimed_task_carries_its_rules_browser_group(self):
+        with _rules_file({"rules": [MARKET_RULE]}), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertEqual(claimed["browserGroup"], "jd")
+
+
+class ExcludeBrowserGroupsTests(TestCase):
+    """并行调度 反审 应修1 (方案.md tmall-daily-task-queue-20261205 §3 item 3):
+    the scheduler's own prediction of which groups it cannot actually run
+    right now (a shared helper slot still busy, from its own /health read)
+    must be excluded from claim *before* a logical run is ever marked
+    `running` -- never "claim then abandon", which would spend a real
+    AutomationAttempt and the abandon retry delay on work that was never
+    going to start."""
+
+    def test_excluded_group_is_never_claimed_even_though_nothing_is_running_in_the_database(self):
+        rules = {"rules": [MARKET_RULE]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791", frozenset({"jd"}))
+        self.assertIsNone(claimed)
+        # The due task row itself is still created (unaffected by the
+        # exclusion -- only claim is) and stays pending_claim, never running:
+        # no AutomationAttempt was spent on it.
+        run = AutomationLogicalRun.objects.get(chain_key="jd_market")
+        self.assertEqual(run.overall_status, "pending_claim")
+        self.assertEqual(AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id).count(), 0)
+
+    def test_excluding_one_group_does_not_block_a_different_due_group(self):
+        tmall_rule = {
+            "ruleKey": "tmall-yijiu-daily", "chain": "jd_market", "accountKey": "tmall-yijiu",
+            "browserGroup": "tmall-yijiu", "sources": ["commercial_water_purifier"],
+            "schedule": {"kind": "daily", "at": "11:00"},
+            "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True,
+        }
+        rules = {"rules": [MARKET_RULE, tmall_rule]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791", frozenset({"jd"}))
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["ruleKey"], "tmall-yijiu-daily")
+
+    def test_no_exclusion_claims_exactly_as_before(self):
+        rules = {"rules": [MARKET_RULE]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(claimed)
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 31)):
+            claimed_empty_exclusion = autoimport.tick_and_claim("helper-5791", frozenset())
+        # Already running (same group); exclusion being empty changes nothing here.
+        self.assertIsNone(claimed_empty_exclusion)
+
+    def test_rejects_malformed_exclusion_entries(self):
+        with _rules_file({"rules": [MARKET_RULE]}), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            with self.assertRaises(WorkflowApiError) as context:
+                autoimport.tick_and_claim("helper-5791", frozenset({"Not-A-Valid-Group!"}))
+        self.assertEqual(context.exception.code, "invalid_request")
 
 
 class JdLogisticsUnchangedBehaviourTests(TestCase):

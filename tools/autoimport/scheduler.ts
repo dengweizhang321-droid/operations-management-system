@@ -218,16 +218,52 @@ async function helperHealth(deps: SchedulerDependencies): Promise<HelperHealth> 
   return response.json() as Promise<HelperHealth>;
 }
 
-/** 并行调度 (方案.md §3 item 3): true only when the shared `legacy` slot
- * (storeKey=null; every jd/jackyun workflow shares that one key regardless
- * of its own `workflow` label) is occupied by something that is *not* this
- * scheduler's own task-queue work -- a real n8n jackyun/jd execution. A
- * `legacy` slot this scheduler itself put there (taskQueue=true) is not a
- * reason to abandon a *different* browserGroup's claim; only a jd-group
- * (legacySlotBrowserGroup) claim must still check this, since every jd_*
- * chain shares that one slot. */
-export function legacySlotBusyWithNonTaskQueueWork(health: HelperHealth): boolean {
-  return (health.storeExecutions ?? []).some(slot => slot.storeKey === null && slot.taskQueue !== true);
+/** 并行调度 反审 应修1 (方案.md tmall-daily-task-queue-20261205 §3 item 3): would
+ * `IsolatedHelperSlots.claim` (tools/tmall-isolated-helper.ts) grant a *new*
+ * jd-group claim (`{ key: "legacy", taskQueue: true, ... }`) right now, given
+ * this `/health` read's `storeExecutions`? Mirrors `decide()`'s own two-step
+ * admission for that identity shape exactly, in the same order:
+ *
+ * 1. `active = this.slots.get("legacy")`: if a `legacy`-keyed slot already
+ *    exists at all (storeKey===null), `decide()` returns `waiting(
+ *    "store_execution_active")` immediately, regardless of that slot's own
+ *    `taskQueue` -- a brand-new claim's executionId can never match an
+ *    existing slot's, so this always blocks. This is the case the previous
+ *    "claim, then abandon(helper_busy) once the in-process helper refuses
+ *    it" pattern missed: a *different* task-queue jd execution still
+ *    occupying the slot (e.g. waiting out the ~2-minute idle reaper after a
+ *    chain other than jd_logistics finished, since only jd_logistics calls
+ *    `/jd-logistics/release` to free it immediately) looks identical to "the
+ *    group is free" from this logical run's own `running` bookkeeping, yet
+ *    `pool.claim` still refuses it.
+ * 2. Otherwise (no legacy slot at all), `others` is every current slot
+ *    (identity.key==="legacy"); the exclusion blocks on any slot that is not
+ *    `(identity.taskQueue && other.taskQueue)` -- since this hypothetical
+ *    identity's own `taskQueue` is always true, that simplifies to "any
+ *    existing (necessarily Tmall-keyed) slot without taskQueue===true" --
+ *    i.e. a real n8n Tmall-store execution, never a task-queue Tmall slot
+ *    (reserved for batch 2; carve-out intentionally unaffected). */
+export function jdGroupClaimWouldBeRefused(health: HelperHealth): boolean {
+  const slots = health.storeExecutions ?? [];
+  return slots.some(slot => slot.storeKey === null) // step 1: any legacy slot at all.
+    || slots.some(slot => slot.storeKey !== null && slot.taskQueue !== true); // step 2: a non-task-queue Tmall slot.
+}
+
+/** Same prediction as `jdGroupClaimWouldBeRefused`, for a Tmall-store
+ * group's hypothetical claim (`{ key: storeKey, storeKey, workflow: "tmall",
+ * taskQueue: true }`) -- reserved for the batch-2 Tmall daily runner, not
+ * called by anything in this batch. Mirrors `decide()` the same way:
+ * 1. `active = this.slots.get(storeKey)`: any slot already under that exact
+ *    store key blocks (`store_execution_active`), regardless of origin.
+ * 2. Otherwise, `others` is only the `legacy` slot if one exists
+ *    (identity.key !== "legacy"); blocks only when that legacy slot is not
+ *    task-queue-origin (a real n8n jackyun/jd execution) -- a legacy slot
+ *    this scheduler's own jd-group task put there (taskQueue===true) does
+ *    not block a Tmall-store claim, per the carve-out. */
+export function tmallGroupClaimWouldBeRefused(health: HelperHealth, storeKey: string): boolean {
+  const slots = health.storeExecutions ?? [];
+  if (slots.some(slot => slot.storeKey === storeKey)) return true; // step 1: this exact store's slot already exists.
+  return slots.some(slot => slot.storeKey === null && slot.taskQueue !== true); // step 2: legacy slot held by a non-task-queue (n8n) workflow.
 }
 
 /** Backend "is anything due" check (plan B `claim` contract), across every
@@ -235,11 +271,11 @@ export function legacySlotBusyWithNonTaskQueueWork(health: HelperHealth): boolea
  * rule (any chain) to hand out. Returns the claimed task, or null when
  * nothing is due right now. `workerId` is a fixed per-helper identity so a
  * crashed/restarted helper reclaims cleanly rather than orphaning. */
-async function claimBackendTask(deps: SchedulerDependencies, backendBaseUrl: string): Promise<ClaimedTask | null> {
+async function claimBackendTask(deps: SchedulerDependencies, backendBaseUrl: string, excludeBrowserGroups: readonly string[]): Promise<ClaimedTask | null> {
   const response = await (deps.request ?? fetch)(`${backendBaseUrl}/api/workflow/autoimport/claim`, {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(15_000),
     headers: { accept: "application/json", "content-type": "application/json", origin: backendBaseUrl },
-    body: JSON.stringify({ workerId: "helper-5791" }),
+    body: JSON.stringify({ workerId: "helper-5791", ...(excludeBrowserGroups.length ? { excludeBrowserGroups } : {}) }),
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
@@ -286,7 +322,8 @@ async function claimAndRun(deps: SchedulerDependencies, executionId: string, tas
  * log) and never throws -- a caller runs this without awaiting (see
  * pollOnce's claim loop) so a slow/hung task never blocks claiming other
  * browserGroups this tick or any later tick; the caller's `inFlight` set
- * removal (its own `finally`) is what actually frees this task's group for
+ * removal (its own `finally`, keyed by this task's attemptId -- see
+ * InFlightAttempts) is what actually frees this attempt's budget slot for
  * the next claim, not this function returning. */
 async function runClaimedTask(deps: SchedulerDependencies, backendBaseUrl: string, log: (message: string) => void, task: ClaimedTask) {
   try {
@@ -303,7 +340,13 @@ async function runClaimedTask(deps: SchedulerDependencies, backendBaseUrl: strin
         await reportAbandon(deps, backendBaseUrl, task, "unknown_chain");
         return;
       }
-      // The coordination claim itself was refused/waiting: this attempt never started.
+      // The coordination claim itself was refused/waiting despite pollOnce's
+      // own excludeBrowserGroups prediction (jdGroupClaimWouldBeRefused):
+      // this is now only the narrow TOCTOU window between that /health read
+      // and this backend-granted claim actually reaching runInternalTask
+      // (e.g. a real n8n execution grabbed the slot in between) -- no longer
+      // the systemic "claim every tick while busy" pattern the prediction
+      // above replaced. This attempt never started.
       log(`[autoimport] abandoned (helper_busy) logicalRunId=${task.logicalRunId} attemptId=${task.attemptId}`);
       await reportAbandon(deps, backendBaseUrl, task, "helper_busy");
       return;
@@ -329,14 +372,25 @@ function claimFailureCode(error: unknown): string {
   return error instanceof ClaimFailedWithCode ? error.upstreamCode : "unknown";
 }
 
-/** browserGroups with a task this scheduler process is itself currently
- * running (see runClaimedTask), carried across poll ticks the same way
- * `backoff` is -- one instance per running scheduler, never shared. The
- * backend's own claim already refuses a second task for a group that has a
- * `running` logical run (see backend/workflow/autoimport.py's
- * running_groups exclusion), so this set's real job is only the global
- * `maxConcurrentTasks` cap across every group, not per-group correctness. */
-export type InFlightGroups = Set<string>;
+/** attemptIds this scheduler process is itself currently running (see
+ * runClaimedTask), carried across poll ticks the same way `backoff` is --
+ * one instance per running scheduler, never shared. Keyed by attemptId, not
+ * browserGroup (并行调度 反审 可选2): if the backend's own 15-minute
+ * heartbeat-stale reclaim returns a logical run to `pending_claim` while
+ * this process's original runClaimedTask call for that same attempt is
+ * still stuck (e.g. a hung HTTP call), a later tick can claim a *new*
+ * attempt for the *same* group while the old one is still running --
+ * tracking by group alone would make that second add() a no-op (masking
+ * the true in-flight count) and the first attempt's eventual finally()
+ * delete the group marker out from under the second, still-running one. A
+ * Set of attemptIds has neither problem: every concurrently running attempt
+ * gets its own entry regardless of its group, and each attempt's own
+ * finally() only ever removes its own entry. The backend's own claim
+ * already refuses a second task for a group that has a `running` logical
+ * run (see backend/workflow/autoimport.py's running_groups exclusion), so
+ * this set's real job is only the global `maxConcurrentTasks` cap across
+ * every group, never per-group correctness. */
+export type InFlightAttempts = Set<string>;
 
 /** One poll cycle's claim loop: while fewer than `maxConcurrentTasks` tasks
  * are in flight in this process, claims one task and starts running it
@@ -348,7 +402,7 @@ export type InFlightGroups = Set<string>;
  * helper hiccup never crashes the helper process. Exported (alongside
  * newClaimBackoffState) so a test can drive exactly one claim loop without
  * waiting out the real 10-second `setInterval` in startAutoimportScheduler. */
-export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState, inFlight: InFlightGroups) {
+export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState, inFlight: InFlightAttempts) {
   const log = deps.log ?? (() => undefined);
   try {
     while (inFlight.size < maxConcurrentTasks) {
@@ -358,9 +412,19 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
       // claim call entirely this tick rather than making (and likely failing)
       // another request every 10 seconds.
       if (Date.now() < backoff.nextAllowedClaimAt) return;
+      // 并行调度 反审 应修1 (方案.md §3 item 3): predict, from this same
+      // `/health` read, every browserGroup whose helper slot claim would be
+      // refused right now (see jdGroupClaimWouldBeRefused's own doc for the
+      // exact admission this mirrors) -- excluded *before* ever asking the
+      // backend to claim, so a group that cannot actually run never spends
+      // an AutomationAttempt or the abandon retry delay on work that was
+      // never going to start. Every chain in CHAIN_ROUTES today shares
+      // legacySlotBrowserGroup ("jd"); a future Tmall-store group would add
+      // its own `tmallGroupClaimWouldBeRefused(health, storeKey)` check here.
+      const excludeBrowserGroups = jdGroupClaimWouldBeRefused(health) ? [legacySlotBrowserGroup] : [];
       let task: ClaimedTask | null;
       try {
-        task = await claimBackendTask(deps, backendBaseUrl);
+        task = await claimBackendTask(deps, backendBaseUrl, excludeBrowserGroups);
       } catch (error) {
         const code = claimFailureCode(error);
         backoff.currentDelayMs = backoff.currentDelayMs === 0 ? claimBackoffInitialMs : Math.min(backoff.currentDelayMs * 2, claimBackoffMaxMs);
@@ -376,21 +440,14 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
         log(`[autoimport] claim recovered after previously failing with code=${backoff.lastLoggedCode}`);
       }
       backoff.currentDelayMs = 0; backoff.nextAllowedClaimAt = 0; backoff.lastLoggedCode = null;
-      if (!task) return; // Nothing else due this tick.
-      // 并行调度 (方案.md §3 item 3): every chain in browserGroup "jd" shares
-      // the helper's one `legacy` slot (see legacySlotBrowserGroup), so a
-      // claim the backend granted purely from its own DB state can still be
-      // impossible to actually run right now if a *real* n8n jackyun/jd
-      // workflow currently owns that slot (taskQueue absent/false in
-      // /health's storeExecutions). A different browserGroup's claim is
-      // unaffected -- only abandon this one task, keep claiming others.
-      if (task.browserGroup === legacySlotBrowserGroup && legacySlotBusyWithNonTaskQueueWork(health)) {
-        log(`[autoimport] abandoned (helper_busy) logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} reason=legacy_slot_occupied_by_non_task_queue_workflow`);
-        await reportAbandon(deps, backendBaseUrl, task, "helper_busy");
-        continue; // The group never actually started; keep claiming within this same tick.
-      }
-      inFlight.add(task.browserGroup);
-      void runClaimedTask(deps, backendBaseUrl, log, task).finally(() => { inFlight.delete(task.browserGroup); });
+      if (!task) return; // Nothing else due (or every due group was excluded) this tick.
+      // 并行调度 反审 可选2: keyed by attemptId (see InFlightAttempts), not
+      // browserGroup, so a later tick's new attempt for the same group (the
+      // backend's own 15-minute heartbeat-stale reclaim already returned the
+      // prior one to pending_claim) is tracked independently of whether this
+      // process's own call for the earlier attempt has actually finished yet.
+      inFlight.add(task.attemptId);
+      void runClaimedTask(deps, backendBaseUrl, log, task).finally(() => { inFlight.delete(task.attemptId); });
     }
   } catch (error) {
     log(`[autoimport] poll cycle error: ${error instanceof Error ? error.message : String(error)}`);
@@ -417,7 +474,7 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   if (!deps.runInternalTask) { console.error("[autoimport] scheduler not started: AUTOIMPORT_SCHEDULER_RUN_INTERNAL_TASK_MISSING"); return { stop: () => undefined }; }
   const backendBaseUrl = deps.backendBaseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
   const backoff = newClaimBackoffState();
-  const inFlight: InFlightGroups = new Set();
+  const inFlight: InFlightAttempts = new Set();
   let running = false;
   const timer = setInterval(() => {
     if (running) return; // One tick's claim loop at a time (the tasks it started keep running independently).
