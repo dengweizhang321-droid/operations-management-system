@@ -12,7 +12,7 @@ import {
   type MultiStoreOptions,
   type Step,
 } from "../jd-multi-store-runner";
-import { contiguousJdMissingRanges, normalizeJdLocalBaseUrl, readJdDailyCoverage, type JdDailyDimension } from "../jd-n8n-pipeline";
+import { contiguousJdMissingRanges, normalizeJdLocalBaseUrl, readJdDailyCoverage, verifyPublishedBatch, type JdDailyDimension } from "../jd-n8n-pipeline";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only
  * business requests (no body) to the claimed worker thread. The scheduler
@@ -98,7 +98,7 @@ export type SourceReportStatus = "imported" | "duplicate" | "failed";
 export type FinalOutcome = "finished" | "failed" | "needs_human";
 export type ReportSourceEvent = {
   kind: "source"; logicalRunId: string; attemptId: string; source: JdProductsSource; status: SourceReportStatus;
-  stage: string; errorClass?: string; rawFileSha256?: string; rowCount?: number; batchId?: string;
+  stage: string; errorClass?: string; rowCount?: number; batchId?: string;
 };
 export type ReportFinalEvent = {
   kind: "final"; logicalRunId: string; attemptId: string; outcome: FinalOutcome; errorClass?: string;
@@ -125,45 +125,78 @@ class LockBusyAbandon extends Error {
   constructor() { super("JD_PRODUCTS_AUTOIMPORT_LOCK_BUSY"); }
 }
 
+/** 反审 阻断5: `item.stderr` is the raw subprocess stderr's last 2000 chars
+ * (`tools/jd-multi-store-runner.ts`'s `stderrSummary`), which can still
+ * contain many of the script's own progress `console.error` lines ahead of
+ * the actual terminating error -- matching against the *whole* blob risks a
+ * progress log line that merely mentions "安全验证"/"登录" (e.g. a step
+ * description) wrongly upgrading an unrelated final error (a timeout, say)
+ * to needs_human, or an unrelated earlier line coincidentally matching a
+ * lock-busy prefix. Only the subprocess's own final uncaught-rejection dump
+ * (`error.stack ?? error.message`, printed last by `tools/jackyun-ware-
+ * export.ts`'s/`tools/jdsz-product-detail-export.ts`'s own top-level
+ * `main().catch`) is authoritative: a `.stack` string's first line is
+ * `Error: <message>` or `Error [Name]: <message>` (every following line is
+ * an indented `    at ...` call frame, never another `Error:` line), so the
+ * *last* line in the tail matching that shape marks where the real
+ * terminating error's own message starts -- only text from that point
+ * onward (the message line itself; stack frames contribute nothing to
+ * classification) is passed on. When no such line exists (a bare `.message`
+ * fallback, or in tests that pass a short literal error string with no
+ * stack at all), the whole trimmed text is treated as the message, since
+ * there is nothing more specific to narrow to. */
+export function lastErrorLine(stderr: string | undefined): string {
+  if (!stderr) return "";
+  const trimmed = stderr.trim();
+  if (!trimmed) return "";
+  const lines = trimmed.split(/\r?\n/);
+  const errorLinePattern = /^Error(?:\s*\[[^\]]*\])?:\s*/;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!.trim();
+    if (errorLinePattern.test(line)) return line.replace(errorLinePattern, "");
+  }
+  // No recognizable `Error:` line at all -- fall back to the last non-empty
+  // line (never the whole multi-line blob) so an unrelated earlier progress
+  // line still cannot leak into classification.
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!.trim();
+    if (line) return line;
+  }
+  return "";
+}
+
 /** 方案.md §3 item 4: "锁在子进程里拿...执行器从子进程 stderr 识别
- * `isJdChromiumRunLockBusyError` 的三个固定前缀". The subprocess's own
- * top-level `.catch` prints `error.stack ?? error.message` to stderr on an
- * uncaught rejection (see `tools/jackyun-ware-export.ts`/
- * `tools/jdsz-product-detail-export.ts`'s own `main().catch` wiring), so the
- * parent process never sees a thrown `Error` object here -- only the
- * subprocess's captured stderr text, matched line-by-line against the exact
- * same fixed prefixes `isJdChromiumRunLockBusyError` checks (reused from
- * `lib/jd/chromium-run-lock.ts`, not re-typed, so the two checks cannot
- * drift). A `.stack` string typically starts with `Error: <message>` --
- * matching is deliberately done against every line, not just the first, and
- * tolerates an optional leading `Error: `/`Error [Name]: ` so both the stack
- * form and a plain `.message` fallback are recognized. */
+ * `isJdChromiumRunLockBusyError` 的三个固定前缀". Matched only against the
+ * final error line (`lastErrorLine`, see its own docstring for why) against
+ * the exact same fixed prefixes `isJdChromiumRunLockBusyError` checks
+ * (reused from `lib/jd/chromium-run-lock.ts`, not re-typed, so the two
+ * checks cannot drift). */
 export function stderrIndicatesLockBusy(stderr: string | undefined) {
-  if (!stderr) return false;
-  return stderr.split(/\r?\n/).some((line) => {
-    const trimmed = line.trim().replace(/^Error(?:\s*\[[^\]]*\])?:\s*/, "");
-    return lockBusyMessagePrefixes.some((prefix) => trimmed.startsWith(prefix));
-  });
+  const line = lastErrorLine(stderr);
+  if (!line) return false;
+  return lockBusyMessagePrefixes.some((prefix) => line.startsWith(prefix));
 }
 
 /** Session-level error classification shared by every source (方案.md §3 item
  * 5): 验证码/安全验证/登录失效/店铺身份不符 → needs_human; everything else →
- * ordinary retryable failure. Operates on the subprocess's captured stderr
- * text (see `stderrIndicatesLockBusy`'s own docstring for why this cannot be
- * an `instanceof`/`.message` check against a real `Error` object here).
- * Reuses `isJdManualVerificationFailure` (captures captcha/slider/SMS/
- * security-check/missing-login/unconfirmed-auto-submit) verbatim, and adds an
- * explicit check for the one store-identity-mismatch phrase the daily export
- * paths actually throw (`lib/jd/product-detail-store-identity.ts`'s
+ * ordinary retryable failure. Matched only against the final error line
+ * (`lastErrorLine`) -- see its own docstring for why this cannot be an
+ * `instanceof`/`.message` check against a real `Error` object, nor a scan of
+ * the whole stderr tail, here. Reuses `isJdManualVerificationFailure`
+ * (captures captcha/slider/SMS/security-check/missing-login/unconfirmed-
+ * auto-submit) verbatim, and adds an explicit check for the one store-
+ * identity-mismatch phrase the daily export paths actually throw
+ * (`lib/jd/product-detail-store-identity.ts`'s
  * `assertJdProductDetailStoreIdentity`) -- deliberately the same narrow,
  * non-suffix-driven approach every other chain's runner uses: an ordinary
  * contract/timing failure whose message happens to contain "身份" (e.g. "SKU
  * 导出页签不唯一或身份不匹配", a DOM-contract failure, not an actual wrong
  * store) must not be misclassified here, so only the exact phrase is matched. */
 export function stderrNeedsHuman(stderr: string | undefined) {
-  if (!stderr) return false;
-  if (/京东商智店铺身份不一致/.test(stderr)) return true;
-  return isJdManualVerificationFailure(stderr);
+  const line = lastErrorLine(stderr);
+  if (!line) return false;
+  if (/京东商智店铺身份不一致/.test(line)) return true;
+  return isJdManualVerificationFailure(line);
 }
 
 function errorCodeFromStderr(stderr: string | undefined) {
@@ -212,7 +245,7 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
 }
 
 type SourceOutcome = {
-  status: SourceReportStatus; stage: string; errorClass?: string; rawFileSha256?: string; rowCount: number; batchId?: string;
+  status: SourceReportStatus; stage: string; errorClass?: string; rowCount: number; batchId?: string;
   needsHuman?: boolean;
 };
 
@@ -244,11 +277,17 @@ async function runProductMaster(
   options: RunnerDependencies, store: JdStore, baseUrl: string, attemptDir: string, heartbeat: Heartbeat, attemptHasProgress: () => boolean,
 ): Promise<SourceOutcome> {
   const auditDirectory = path.join(attemptDir, "product_master");
+  // 反审 阻断4: `MultiStoreOptions` (ReturnType<typeof parseRunnerArgs> & ...)
+  // always carries non-optional startDate/endDate -- `jdChildArgs` never reads
+  // either for `jd_product_master` (see tools/jd-multi-store-runner.ts), so
+  // these two are inert for this call; they exist only to satisfy the shared
+  // option shape without widening it just for this one caller.
+  const defaults = shanghaiDefaultRange(options.now ?? new Date());
   let outcome: Awaited<ReturnType<typeof runMultiStore>>;
   try {
     outcome = await withSubprocessHeartbeat(heartbeat, () => (options.run ?? runMultiStore)({
       mode: "master", storeKey: store.storeKey, dryRun: false, silentNoWindow: true,
-      baseUrl, auditDirectory,
+      baseUrl, auditDirectory, startDate: defaults.startDate, endDate: defaults.endDate,
     } satisfies MultiStoreOptions, [store]));
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
@@ -260,10 +299,23 @@ async function runProductMaster(
   // progress yet -- see `attemptHasProgress` (方案.md §3 item 4: "本次
   // attempt 尚无任何来源进展 -> abandon；已有进展 -> 剩余来源记普通失败").
   if (item?.status !== "completed" && stderrIndicatesLockBusy(item?.stderr) && !attemptHasProgress()) throw new LockBusyAbandon();
-  return outcomeFromAudit(item, "jd_product_master", store);
+  const outcomeResult = outcomeFromAudit(item, "jd_product_master", store, {});
+  if (outcomeResult.status === "failed") return outcomeResult;
+  return verifyAndFinalize(options, baseUrl, store, "jd_product_master", item!, outcomeResult, {});
 }
 
-function outcomeFromAudit(item: AuditItem | undefined, step: Step, store: JdStore): SourceOutcome {
+/** 反审 阻断1: `validateStepResult`'s own `requested` parameter decides which
+ * date range a daily step's `dateMin`/`dateMax` are checked against -- when
+ * omitted, it silently falls back to "this Shanghai month's 1st through
+ * yesterday" (`shanghaiDefaultRange()`), which is only correct when the
+ * attempt's own gap happens to span that exact range. Every caller here
+ * must pass the *actual* range this specific `runMultiStore` call was asked
+ * to import (the current contiguous missing range for a daily source, or
+ * today's default range for product_master, which never checks dates at
+ * all) -- never leave it to the implicit default, or a daily attempt that
+ * only had a one-day gap (e.g. only yesterday missing) would be wrongly
+ * rejected as a date-range mismatch. */
+function outcomeFromAudit(item: AuditItem | undefined, step: Step, store: JdStore, requested: { startDate?: string; endDate?: string }): SourceOutcome {
   if (!item) return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_FAILED", rowCount: 0 };
   if (item.status !== "completed") {
     return {
@@ -271,14 +323,35 @@ function outcomeFromAudit(item: AuditItem | undefined, step: Step, store: JdStor
       needsHuman: stderrNeedsHuman(item.stderr),
     };
   }
-  const invalid = validateStepResult(step, { importResult: item.importResult }, store, {});
+  const invalid = validateStepResult(step, { importResult: item.importResult }, store, requested);
   if (invalid) return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_FAILED", rowCount: 0 };
   return {
     status: (item.importResult?.status === "duplicate" ? "duplicate" : "imported"),
-    stage: step, rawFileSha256: typeof item.importResult?.rawFileHash === "string" ? item.importResult.rawFileHash as string : undefined,
+    stage: step,
     rowCount: typeof item.rowCount === "number" ? item.rowCount : 0,
     batchId: item.batchId,
   };
+}
+
+/** 反审 阻断2: re-reads the just-published batch independently over HTTP
+ * (`verifyPublishedBatch`, the exact function `verifyJdN8nPlan` already uses
+ * for the legacy n8n C-stage recheck -- only moved, never changed) before
+ * this source counts as done. A verify failure is reported as an ordinary
+ * ((retryable)) failure, never silently accepted as success just because
+ * `outcomeFromAudit`/`validateStepResult` already passed. */
+async function verifyAndFinalize(
+  options: RunnerDependencies, baseUrl: string, store: JdStore, step: Step, item: AuditItem, outcome: SourceOutcome,
+  requested: { startDate?: string; endDate?: string },
+): Promise<SourceOutcome> {
+  try {
+    await verifyPublishedBatch({
+      baseUrl, store, step, item, startDate: requested.startDate ?? "", endDate: requested.endDate ?? "",
+      request: options.request ?? fetch,
+    });
+  } catch {
+    return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_BATCH_VERIFY_FAILED", rowCount: outcome.rowCount, batchId: outcome.batchId };
+  }
+  return outcome;
 }
 
 /** Runs one daily source (`sku_daily`/`spu_daily`) for one store end to end
@@ -298,13 +371,21 @@ async function runDailySource(
   baseUrl: string, attemptDir: string, heartbeat: Heartbeat, now: Date, attemptHasProgress: () => boolean,
 ): Promise<SourceOutcome> {
   const defaults = shanghaiDefaultRange(now);
-  const coverage = await readJdDailyCoverage({ baseUrl, store, dimension, startDate: defaults.startDate, endDate: defaults.endDate, request: options.request ?? fetch });
+  const step: Step = dimension === "sku" ? "jd_sku_daily" : "spu_daily";
+  // 反审 阻断3: the opening coverage read must not be allowed to escape this
+  // source and abort the whole attempt (reportRunnerFailure would then never
+  // run any later source at all) -- a read failure here only fails this one
+  // source; the loop in runJdProductsAutoimportTaskUnguarded still moves on.
+  let coverage: Awaited<ReturnType<typeof readJdDailyCoverage>>;
+  try {
+    coverage = await readJdDailyCoverage({ baseUrl, store, dimension, startDate: defaults.startDate, endDate: defaults.endDate, request: options.request ?? fetch });
+  } catch {
+    return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
+  }
   if (coverage.missingDates.length === 0) {
     return { status: "duplicate", stage: "no_gap", rowCount: 0 };
   }
   const ranges = contiguousJdMissingRanges(coverage.missingDates);
-  const step: Step = dimension === "sku" ? "jd_sku_daily" : "spu_daily";
-  let lastRawFileSha256: string | undefined;
   let lastBatchId: string | undefined;
   let totalRowCount = 0;
   let rangeFailureCode: string | undefined;
@@ -335,21 +416,26 @@ async function runDailySource(
     if (item?.status !== "completed" && stderrIndicatesLockBusy(item?.stderr) && noProgressYet()) {
       throw new LockBusyAbandon();
     }
-    const rangeOutcome = outcomeFromAudit(item, step, store);
+    // 反审 阻断1: this specific range's own startDate/endDate, never the
+    // implicit month-to-yesterday default -- see outcomeFromAudit's docstring.
+    let rangeOutcome = outcomeFromAudit(item, step, store, range);
+    if (rangeOutcome.status !== "failed") {
+      // 反审 阻断2: precise-batch recheck before this range counts as done.
+      rangeOutcome = await verifyAndFinalize(options, baseUrl, store, step, item!, rangeOutcome, range);
+    }
     if (rangeOutcome.status === "failed") {
       rangeFailureCode = rangeOutcome.errorClass;
       rangeNeedsHuman = Boolean(rangeOutcome.needsHuman);
       break;
     }
     anyRangeImported = true;
-    lastRawFileSha256 = rangeOutcome.rawFileSha256 ?? lastRawFileSha256;
     lastBatchId = rangeOutcome.batchId ?? lastBatchId;
     totalRowCount += rangeOutcome.rowCount;
   }
   if (rangeFailureCode) {
     return {
       status: "failed", stage: step, errorClass: rangeFailureCode, needsHuman: rangeNeedsHuman,
-      rawFileSha256: lastRawFileSha256, rowCount: totalRowCount, batchId: lastBatchId,
+      rowCount: totalRowCount, batchId: lastBatchId,
     };
   }
   // Re-check coverage once every range has been attempted (方案.md §3 item 2
@@ -363,9 +449,9 @@ async function runDailySource(
     gapRemaining = true;
   }
   if (gapRemaining) {
-    return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_GAP_REMAINING", rawFileSha256: lastRawFileSha256, rowCount: totalRowCount, batchId: lastBatchId };
+    return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_GAP_REMAINING", rowCount: totalRowCount, batchId: lastBatchId };
   }
-  return { status: "imported", stage: step, rawFileSha256: lastRawFileSha256, rowCount: totalRowCount, batchId: lastBatchId };
+  return { status: "imported", stage: step, rowCount: totalRowCount, batchId: lastBatchId };
 }
 
 /**
@@ -416,23 +502,32 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
   // so this leading call only matters for whatever a coverage read takes before that.
   await options.heartbeat();
 
-  let anyImported = false;
+  let anySucceeded = false;
+  // 反审 阻断6: "本次 attempt 已有来源进展" for the lock-busy abandon-vs-
+  // ordinary-failure decision must mean real work actually happened this
+  // attempt (an imported/duplicate outcome backed by a real batch id from a
+  // real subprocess call) -- a `duplicate`/`no_gap` outcome (no subprocess
+  // ever started, nothing to import) must not count as progress, or a
+  // product_master source that happened to run before a lock-busy sku_daily
+  // would wrongly turn an abandon into an ordinary failure even though the
+  // shared lock was never actually used by anything this attempt did.
+  let anyRealProgress = false;
   let anyFailed = false;
   let needsHumanErrorClass: string | undefined;
   for (const source of task.sources) {
     let outcome: SourceOutcome;
     try {
       if (source === "product_master") {
-        outcome = await runProductMaster(options, store, baseUrl, attemptDir, options.heartbeat, () => anyImported);
+        outcome = await runProductMaster(options, store, baseUrl, attemptDir, options.heartbeat, () => anyRealProgress);
       } else {
-        outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, baseUrl, attemptDir, options.heartbeat, now, () => anyImported);
+        outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, baseUrl, attemptDir, options.heartbeat, now, () => anyRealProgress);
       }
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
       // `runProductMaster`/`runDailySource` only ever throw `LockBusyAbandon`
       // once they have already confirmed (via the `attemptHasProgress`
-      // callback passed in above) that no source in this attempt has
-      // imported anything yet -- so by construction `anyImported` is still
+      // callback passed in above) that no source in this attempt has made
+      // real progress yet -- so by construction `anyRealProgress` is still
       // false here; propagate straight out to runJdProductsAutoimportTask's
       // own catch, which reports `abandon reason=lock_busy` (方案.md §3 item
       // 4). A later source never gets the chance to run once this fires.
@@ -450,22 +545,23 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
       if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
       await options.report({
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
-        stage: outcome.stage, errorClass: outcome.errorClass, rawFileSha256: outcome.rawFileSha256, rowCount: outcome.rowCount,
+        stage: outcome.stage, errorClass: outcome.errorClass, rowCount: outcome.rowCount,
         ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
       });
     } else {
-      anyImported = true;
+      anySucceeded = true;
+      if (outcome.stage !== "no_gap") anyRealProgress = true;
       await options.report({
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: outcome.status,
-        stage: outcome.stage, rawFileSha256: outcome.rawFileSha256, rowCount: outcome.rowCount,
+        stage: outcome.stage, rowCount: outcome.rowCount,
         ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
       });
     }
   }
 
-  const outcome: FinalOutcome = needsHumanErrorClass ? "needs_human" : !anyFailed ? "finished" : anyImported ? "finished" : "failed";
+  const outcome: FinalOutcome = needsHumanErrorClass ? "needs_human" : !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
   const finalErrorClass = needsHumanErrorClass ?? (anyFailed ? "JD_PRODUCTS_AUTOIMPORT_FAILED" : undefined);
   await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
     ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
-  return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anyImported, failedSources: anyFailed };
+  return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };
 }

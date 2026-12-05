@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { importSkuFile } from "../tools/jackyun-ware-export";
+import { importJdProductDetailFile } from "../tools/jdsz-product-detail-export";
 import type { JdStore } from "../lib/jd/store-registry";
 import { validateStepResult, type AuditItem, type MultiStoreOptions, type RunnerAudit } from "../tools/jd-multi-store-runner";
 import { shanghaiDefaultRange } from "../tools/jd-multi-store-runner";
@@ -85,7 +88,16 @@ function emptyAudit(overrides: Partial<RunnerAudit> = {}): RunnerAudit {
   };
 }
 
-function completedItem(step: AuditItem["step"], patch: Partial<AuditItem> = {}): AuditItem {
+/** 反审 阻断1: `dateMin`/`dateMax` must come from the *actual* `startDate`/
+ * `endDate` the runner asked this call to import (`options`), never a fixed
+ * literal -- a hardcoded "2026-12-01..2026-12-04" would happen to match
+ * whatever range `validateStepResult`'s own implicit default
+ * (`shanghaiDefaultRange()`) falls back to when the runner forgets to pass
+ * `requested`, silently masking exactly that bug. Daily steps (`jd_sku_daily`/
+ * `spu_daily`) always carry `options.startDate`/`options.endDate` (the
+ * runner always passes a concrete range for them); `jd_product_master` never
+ * checks dates at all, so it gets none. */
+function completedItem(step: AuditItem["step"], options: Partial<Pick<MultiStoreOptions, "startDate" | "endDate">>, patch: Partial<AuditItem> = {}): AuditItem {
   const base: AuditItem = {
     storeKey: "jd-yiyong-director", shopName: "志高商用设备旗舰店", step, status: "completed",
     batchId: `batch-${step}`, rowCount: 3,
@@ -93,7 +105,7 @@ function completedItem(step: AuditItem["step"], patch: Partial<AuditItem> = {}):
       status: "imported", batchId: `batch-${step}`, rowCount: 3, source: step === "jd_product_master" ? "jd_product_master" : "jd_sku_daily",
       dataset: step === "jd_product_master" ? "product_master" : step === "jd_sku_daily" ? "sku_daily" : "spu_daily",
       platform: "京东", shopName: "志高商用设备旗舰店", batchStatus: "completed", warningCount: 0,
-      ...(step !== "jd_product_master" ? { dateMin: "2026-12-01", dateMax: "2026-12-04" } : {}),
+      ...(step !== "jd_product_master" ? { dateMin: options.startDate, dateMax: options.endDate } : {}),
     },
   };
   return { ...base, ...patch };
@@ -103,23 +115,32 @@ function failedItem(step: AuditItem["step"], patch: Partial<AuditItem> = {}): Au
   return { storeKey: "jd-yiyong-director", shopName: "志高商用设备旗舰店", step, status: "failed", error: "boom", ...patch };
 }
 
-/** Builds an injectable `run` (typed `typeof runMultiStore`) that returns one
- * fixed audit item per call, in call order, and records every call's options
- * for assertion. Mirrors the real `runMultiStore`'s own `{ ok, auditPath, audit }`
- * return shape so the runner's own `outcomeFromAudit`/`validateStepResult`
- * code path is exercised exactly as it would be against the real subprocess
- * pipeline (item.status/importResult/stderr), never a hand-rolled shortcut. */
-function fakeRun(items: AuditItem[]) {
+/** Builds an injectable `run` (typed `typeof runMultiStore`) that calls one
+ * builder per invocation (in call order) with that call's *real* options, so
+ * a fixture's `dateMin`/`dateMax` genuinely reflects what the runner asked
+ * for instead of a value hardcoded ahead of time -- see `completedItem`'s own
+ * docstring for why a fixed literal would silently hide the exact
+ * month-vs-range bug this suite now covers. Mirrors the real `runMultiStore`'s
+ * own `{ ok, auditPath, audit }` return shape so the runner's own
+ * `outcomeFromAudit`/`validateStepResult` code path is exercised exactly as
+ * it would be against the real subprocess pipeline (item.status/
+ * importResult/stderr), never a hand-rolled shortcut. */
+function fakeRun(builders: Array<(options: MultiStoreOptions) => AuditItem>) {
   const calls: MultiStoreOptions[] = [];
   let index = 0;
   const run = (async (options: MultiStoreOptions) => {
     calls.push(options);
-    const item = items[index];
+    const builder = builders[index];
     index += 1;
-    if (!item) throw new Error("fakeRun called more times than items provided");
+    if (!builder) throw new Error("fakeRun called more times than builders provided");
+    const item = builder(options);
     return { ok: item.status === "completed", auditPath: "unused", audit: emptyAudit({ mode: options.mode, items: [item] }) };
   }) as unknown as typeof import("../tools/jd-multi-store-runner").runMultiStore;
   return { run, calls, callCount: () => index };
+}
+
+function fakeRunFixed(items: AuditItem[]) {
+  return fakeRun(items.map((item) => () => item));
 }
 
 function noGapCoverageRequest(): typeof fetch {
@@ -225,14 +246,60 @@ test("京东商品自动导入：stderrNeedsHuman 识别验证码/安全验证/�
   assert.equal(stderrNeedsHuman("京东下载中心任务在 10 分钟内未生成完成。"), false);
 });
 
+/** `verifyPublishedBatch`'s own GET `/api/netshop/import?...` request --
+ * reused by every test below so a completed item's precise-batch recheck
+ * (反审 阻断2) is genuinely exercised instead of silently short-circuited.
+ * `fails` lets a test target one specific batchId's recheck for a dedicated
+ * verify-failure case without having to fake every other call too. */
+function verifyBatchRequest(store_: JdStore, fails: Set<string> = new Set()): typeof fetch {
+  return (async (input) => {
+    const url = new URL(String(input));
+    const batchId = url.searchParams.get("batchId")!;
+    if (fails.has(batchId)) return Response.json({ items: [] });
+    const source = url.searchParams.get("source");
+    const dataset = source === "jd_product_master" ? "product_master" : url.pathname.includes("spu") ? "spu_daily" : "sku_daily";
+    return Response.json({
+      items: [{
+        id: batchId, status: "completed", source, dataset, platform: "京东", shopName: store_.shopName,
+        warningCount: 0, rowCount: 3, dateMin: url.searchParams.get("dateMin") ?? undefined, dateMax: url.searchParams.get("dateMax") ?? undefined,
+      }],
+    });
+  }) as typeof fetch;
+}
+
+/** Composes a coverage-read `typeof fetch` with `verifyBatchRequest` so a
+ * daily-source test can answer both `GET /api/netshop/product-performance`
+ * (coverage) and `GET /api/netshop/import` (precise-batch recheck) through
+ * one injected `request`. `rowCount`/`batchDataset`/`batchSource` let the
+ * verify leg echo back exactly what a given test's audit item actually
+ * reports, since `verifyPublishedBatch` requires `batch.rowCount ===
+ * item.rowCount` and `batch.dataset`/`batch.source` to match the step. */
+function withVerify(coverage: typeof fetch, store_: JdStore, batches: Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>): typeof fetch {
+  return (async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/netshop/import" && (init === undefined || !init.method || init.method === "GET")) {
+      const batchId = url.searchParams.get("batchId")!;
+      const batch = batches.get(batchId);
+      if (!batch) return Response.json({ items: [] });
+      return Response.json({
+        items: [{
+          id: batchId, status: "completed", source: batch.source, dataset: batch.dataset, platform: "京东", shopName: store_.shopName,
+          warningCount: 0, rowCount: batch.rowCount, dateMin: batch.dateMin, dateMax: batch.dateMax,
+        }],
+      });
+    }
+    return coverage(input, init);
+  }) as typeof fetch;
+}
+
 test("京东商品自动导入：三个来源全部成功时各自回报 imported，final finished", async () => {
   const h = harness();
-  const items = [
-    completedItem("jd_product_master"),
-  ];
-  const { run } = fakeRun(items);
+  const s = store();
+  const items = [completedItem("jd_product_master", {})];
+  const { run } = fakeRunFixed(items);
   const result = await runJdProductsAutoimportTask(task({ sources: ["product_master"] }), {
-    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    request: verifyBatchRequest(s),
   });
   assert.equal(result.outcome, "finished");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
@@ -260,13 +327,19 @@ test("京东商品自动导入：sku_daily/spu_daily 无缺口时直接回报 du
 
 test("京东商品自动导入：sku_daily 有缺口、下载导入并回查无缺口后回报 imported", async () => {
   const h = harness();
+  const s = store();
   const defaults = shanghaiDefaultRange(new Date("2026-12-05T03:00:00+08:00"));
   const missingFrom = `${defaults.endDate.slice(0, 8)}01`;
-  const items = [completedItem("jd_sku_daily", { batchId: "batch-sku", rowCount: 5 })];
-  const { run, calls } = fakeRun(items);
+  const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+  const { run, calls } = fakeRun([(options) => {
+    const item = completedItem("jd_sku_daily", options, { batchId: "batch-sku", rowCount: 5 });
+    batches.set("batch-sku", { rowCount: 5, dataset: "sku_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
+    return item;
+  }]);
   const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
-    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
-    now: new Date("2026-12-05T03:00:00+08:00"), request: gapThenClosedCoverageRequest(missingFrom, defaults.endDate),
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    now: new Date("2026-12-05T03:00:00+08:00"),
+    request: withVerify(gapThenClosedCoverageRequest(missingFrom, defaults.endDate), s, batches),
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.mode, "sku-daily");
@@ -280,14 +353,65 @@ test("京东商品自动导入：sku_daily 有缺口、下载导入并回查无�
   assert.equal(sourceEvents[0]?.rowCount, 5);
 });
 
+test("京东商品自动导入：本月只缺昨天一天时 sku_daily 仍能按该缺口区间通过日期回查（回归：不能落回整月默认区间）", async () => {
+  // 反审 阻断1 regression: when the only gap this month is a single day
+  // (yesterday), the contiguous missing range the runner actually asks
+  // runMultiStore to import is exactly [yesterday, yesterday] -- a much
+  // narrower window than validateStepResult's own implicit default
+  // ("this Shanghai month's 1st through yesterday"), so outcomeFromAudit
+  // must pass that *exact* range, never the implicit default, or this
+  // case would be wrongly rejected as a date-range mismatch.
+  const h = harness();
+  const s = store();
+  const now = new Date("2026-12-05T03:00:00+08:00");
+  const defaults = shanghaiDefaultRange(now);
+  const yesterday = defaults.endDate; // Only the final day of the month-to-date range is missing.
+  const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+  const { run, calls } = fakeRun([(options) => {
+    const item = completedItem("spu_daily", options, { batchId: "batch-spu-yesterday", rowCount: 2 });
+    batches.set("batch-spu-yesterday", { rowCount: 2, dataset: "spu_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
+    return item;
+  }]);
+  const coverage: typeof fetch = (async (input) => {
+    const url = new URL(String(input));
+    const startDate = url.searchParams.get("startDate")!;
+    const endDate = url.searchParams.get("endDate")!;
+    const dimension = url.searchParams.get("dimension") as "sku" | "spu";
+    const expected = allDates(startDate, endDate);
+    // First call: only yesterday missing. Recheck: fully covered.
+    const missing = calls.length === 0 ? expected.filter((date) => date === yesterday) : [];
+    const actual = expected.filter((date) => !missing.includes(date));
+    return Response.json({
+      dimension, dataset: dimension === "sku" ? "sku_daily" : "spu_daily",
+      requestedPeriod: { startDate, endDate }, coverage: { actualDates: actual, missingDates: missing, truncated: false },
+    });
+  }) as typeof fetch;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["spu_daily"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    now, request: withVerify(coverage, s, batches),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.startDate, yesterday);
+  assert.equal(calls[0]?.endDate, yesterday); // A single-day range, not the whole month.
+  assert.equal(result.outcome, "finished");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents[0]?.status, "imported", JSON.stringify(sourceEvents[0]));
+  assert.equal(sourceEvents[0]?.batchId, "batch-spu-yesterday");
+});
+
 test("京东商品自动导入：导入后重读覆盖仍有缺口时算失败，不算完成", async () => {
   const h = harness();
+  const s = store();
   const defaults = shanghaiDefaultRange(new Date("2026-12-05T03:00:00+08:00"));
   const missingFrom = `${defaults.endDate.slice(0, 8)}01`;
-  const items = [completedItem("jd_sku_daily", { batchId: "batch-sku", rowCount: 5 })];
-  const { run } = fakeRun(items);
+  const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+  const { run } = fakeRun([(options) => {
+    const item = completedItem("jd_sku_daily", options, { batchId: "batch-sku", rowCount: 5 });
+    batches.set("batch-sku", { rowCount: 5, dataset: "sku_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
+    return item;
+  }]);
   // Coverage never closes: first and recheck reads both report the same gap.
-  const request: typeof fetch = async (input) => {
+  const coverage: typeof fetch = async (input) => {
     const url = new URL(String(input));
     const startDate = url.searchParams.get("startDate")!;
     const endDate = url.searchParams.get("endDate")!;
@@ -301,8 +425,8 @@ test("京东商品自动导入：导入后重读覆盖仍有缺口时算失败�
     });
   };
   const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
-    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
-    now: new Date("2026-12-05T03:00:00+08:00"), request,
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    now: new Date("2026-12-05T03:00:00+08:00"), request: withVerify(coverage, s, batches),
   });
   assert.equal(result.outcome, "failed");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
@@ -313,7 +437,7 @@ test("京东商品自动导入：导入后重读覆盖仍有缺口时算失败�
 test("京东商品自动导入：锁忙且本次 attempt 尚无任何来源进展时 abandon lock_busy", async () => {
   const h = harness();
   const items = [failedItem("jd_product_master", { stderr: "吉客云已有任务正在执行：runId=x，purpose=product-master，pid=1。" })];
-  const { run } = fakeRun(items);
+  const { run } = fakeRunFixed(items);
   const result = await runJdProductsAutoimportTask(task({ sources: ["product_master"] }), {
     root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
   });
@@ -326,25 +450,30 @@ test("京东商品自动导入：锁忙且本次 attempt 尚无任何来源进�
 
 test("京东商品自动导入：锁忙但本次 attempt 已有来源进展时记普通失败，继续后续来源", async () => {
   const h = harness();
-  const items = [
-    completedItem("jd_product_master"),
-    failedItem("jd_sku_daily", { stderr: "吉客云执行锁获取失败。" }),
-  ];
-  const { run } = fakeRun(items);
+  const s = store();
+  const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+  const { run } = fakeRun([
+    (options) => {
+      const item = completedItem("jd_product_master", options);
+      batches.set(item.batchId!, { rowCount: item.rowCount!, dataset: "product_master", source: "jd_product_master" });
+      return item;
+    },
+    () => failedItem("jd_sku_daily", { stderr: "吉客云执行锁获取失败。" }),
+  ]);
+  const coverage: typeof fetch = (async (input) => {
+    const url = new URL(String(input));
+    const startDate = url.searchParams.get("startDate")!;
+    const endDate = url.searchParams.get("endDate")!;
+    const dimension = url.searchParams.get("dimension") as "sku" | "spu";
+    const expected = allDates(startDate, endDate);
+    return Response.json({
+      dimension, dataset: dimension === "sku" ? "sku_daily" : "spu_daily",
+      requestedPeriod: { startDate, endDate }, coverage: { actualDates: [], missingDates: expected, truncated: false },
+    });
+  }) as typeof fetch;
   const result = await runJdProductsAutoimportTask(task({ sources: ["product_master", "sku_daily"] }), {
-    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
-    now: new Date("2026-12-05T03:00:00+08:00"),
-    request: (async (input) => {
-      const url = new URL(String(input));
-      const startDate = url.searchParams.get("startDate")!;
-      const endDate = url.searchParams.get("endDate")!;
-      const dimension = url.searchParams.get("dimension") as "sku" | "spu";
-      const expected = allDates(startDate, endDate);
-      return Response.json({
-        dimension, dataset: dimension === "sku" ? "sku_daily" : "spu_daily",
-        requestedPeriod: { startDate, endDate }, coverage: { actualDates: [], missingDates: expected, truncated: false },
-      });
-    }) as typeof fetch,
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    now: new Date("2026-12-05T03:00:00+08:00"), request: withVerify(coverage, s, batches),
   });
   assert.equal(result.outcome, "finished"); // product_master imported, sku_daily failed -> still "finished" (partial).
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
@@ -361,7 +490,7 @@ test("京东商品自动导入：锁忙但本次 attempt 已有来源进展时�
 test("京东商品自动导入：登录失效/验证码/店铺身份不符归 needs_human 分类", async () => {
   const h = harness();
   const items = [failedItem("jd_product_master", { stderr: "waiting_login：京东商家后台尚未登录，请在专用浏览器中完成验证。" })];
-  const { run } = fakeRun(items);
+  const { run } = fakeRunFixed(items);
   const result = await runJdProductsAutoimportTask(task({ sources: ["product_master"] }), {
     root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
   });
@@ -372,13 +501,38 @@ test("京东商品自动导入：登录失效/验证码/店铺身份不符归 ne
   assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_LOGIN_MANUAL_ACTION");
 });
 
+test("京东商品自动导入：进度日志含登录字样但最终报错是超时 -> 普通失败而非 needs_human（反审 阻断5）", async () => {
+  // The subprocess's own stderr tail can contain earlier progress lines
+  // (e.g. a step description mentioning "登录"/"安全验证") ahead of the
+  // actual terminating error -- only the final `Error:` line may decide
+  // needs_human vs ordinary failure.
+  const h = harness();
+  const stderr = [
+    "[progress] 开始登录流程，等待安全验证页面是否出现",
+    "[progress] 登录完成，开始查询商品",
+    "Error: 京东下载中心任务在 10 分钟内未生成完成。",
+    "    at waitForDownloadTask (/app/tools/jdsz-product-detail-export.ts:830:9)",
+    "    at main (/app/tools/jdsz-product-detail-export.ts:960:30)",
+  ].join("\n");
+  const items = [failedItem("jd_product_master", { stderr })];
+  const { run } = fakeRunFixed(items);
+  const result = await runJdProductsAutoimportTask(task({ sources: ["product_master"] }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
+  });
+  assert.equal(result.outcome, "failed"); // Not needs_human, despite the earlier progress lines mentioning login/security-check.
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents[0]?.status, "failed");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+});
+
 test("京东商品自动导入：只重跑未完成来源（claim 已排除已完成来源，不受影响地只执行 task.sources）", async () => {
   const h = harness();
-  const items = [completedItem("jd_product_master")];
-  const { run, callCount } = fakeRun(items);
+  const s = store();
+  const items = [completedItem("jd_product_master", {})];
+  const { run, callCount } = fakeRunFixed(items);
   const result = await runJdProductsAutoimportTask(
     task({ sources: ["product_master"], completedSources: ["sku_daily", "spu_daily"] }),
-    { root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run },
+    { root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run, request: verifyBatchRequest(s) },
   );
   assert.equal(callCount(), 1); // Only product_master ran; sku_daily/spu_daily were never attempted here.
   assert.equal(result.outcome, "finished");
@@ -389,7 +543,7 @@ test("京东商品自动导入：只重跑未完成来源（claim 已排除已�
 
 test("京东商品自动导入：AttemptNotCurrent 立即停止且不再回报", async () => {
   const h = harness();
-  const { run } = fakeRun([completedItem("jd_product_master")]);
+  const { run } = fakeRunFixed([completedItem("jd_product_master", {})]);
   await assert.rejects(
     () => runJdProductsAutoimportTask(task({ sources: ["product_master"] }), {
       root: process.cwd(), store: store(), report: h.report,
@@ -403,7 +557,7 @@ test("京东商品自动导入：AttemptNotCurrent 立即停止且不再回报",
 
 test("京东商品自动导入：任务店铺与受控账号不一致时拒绝", async () => {
   const h = harness();
-  const { run } = fakeRun([completedItem("jd_product_master")]);
+  const { run } = fakeRunFixed([completedItem("jd_product_master", {})]);
   await assert.rejects(
     runJdProductsAutoimportTask(task({ accountKey: "jd-chudian-weizhang" }), {
       root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
@@ -416,9 +570,255 @@ test("京东商品自动导入：真实 runMultiStore 审计项与 validateStepR
   // Exercises the exact same validateStepResult the real subprocess pipeline
   // uses (tools/jd-multi-store-runner.ts), with a real-shaped completed
   // audit item -- not a stand-in.
-  const item = completedItem("jd_sku_daily");
+  const item = completedItem("jd_sku_daily", { startDate: "2026-12-01", endDate: "2026-12-04" });
   const invalid = validateStepResult("jd_sku_daily", { importResult: item.importResult }, store(), { startDate: "2026-12-01", endDate: "2026-12-04" });
   assert.equal(invalid, null);
   const mismatched = validateStepResult("jd_sku_daily", { importResult: item.importResult }, store({ shopName: "另一店" }), { startDate: "2026-12-01", endDate: "2026-12-04" });
   assert.match(mismatched ?? "", /identity or status/);
+});
+
+test("京东商品自动导入：精确批次回查失败（反审 阻断2）时记普通失败，不当作已完成", async () => {
+  const h = harness();
+  const s = store();
+  const { run } = fakeRunFixed([completedItem("jd_product_master", {})]);
+  const result = await runJdProductsAutoimportTask(task({ sources: ["product_master"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    // verifyBatchRequest's `fails` set makes the GET /api/netshop/import
+    // recheck return an empty item list for this exact batchId -- the same
+    // shape a real "批次已被覆盖/未找到" response would have.
+    request: verifyBatchRequest(s, new Set(["batch-jd_product_master"])),
+  });
+  assert.equal(result.outcome, "failed");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents.length, 1);
+  assert.equal(sourceEvents[0]?.status, "failed");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_BATCH_VERIFY_FAILED");
+});
+
+test("京东商品自动导入：sku_daily 精确批次回查失败时该来源记普通失败（日数据同样需要回查）", async () => {
+  const h = harness();
+  const s = store();
+  const defaults = shanghaiDefaultRange(new Date("2026-12-05T03:00:00+08:00"));
+  const missingFrom = `${defaults.endDate.slice(0, 8)}01`;
+  const { run } = fakeRun([(options) => completedItem("jd_sku_daily", options, { batchId: "batch-sku-unverifiable" })]);
+  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    now: new Date("2026-12-05T03:00:00+08:00"),
+    // No batch registered for "batch-sku-unverifiable" at all -- the verify
+    // leg of `withVerify` falls through to `{ items: [] }`, the same shape
+    // `verifyPublishedBatch` treats as "无法读取精确导入批次".
+    request: withVerify(gapThenClosedCoverageRequest(missingFrom, defaults.endDate), s, new Map()),
+  });
+  assert.equal(result.outcome, "failed");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents[0]?.status, "failed");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_BATCH_VERIFY_FAILED");
+});
+
+test("京东商品自动导入：开头读覆盖失败只让本来源记失败，继续跑下一来源（反审 阻断3）", async () => {
+  const h = harness();
+  const s = store();
+  const items = [completedItem("jd_product_master", {})];
+  const { run, callCount } = fakeRunFixed(items);
+  const request: typeof fetch = (async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/netshop/import") return verifyBatchRequest(s)(input);
+    // Every coverage read fails (sku_daily and spu_daily both hit this).
+    return new Response("boom", { status: 500 });
+  }) as typeof fetch;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["product_master", "sku_daily", "spu_daily"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run, request,
+    now: new Date("2026-12-05T03:00:00+08:00"),
+  });
+  // product_master still ran and succeeded; sku_daily/spu_daily's own
+  // coverage-read failure never stopped it from being attempted, nor
+  // stopped spu_daily after sku_daily's own coverage read also failed.
+  assert.equal(callCount(), 1); // Only product_master ever reached runMultiStore.
+  assert.equal(result.outcome, "finished"); // Partial: one succeeded, two failed.
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents.length, 3);
+  assert.equal(sourceEvents.find((event) => event.source === "product_master")?.status, "imported");
+  for (const source of ["sku_daily", "spu_daily"] as const) {
+    const event = sourceEvents.find((candidate) => candidate.source === source);
+    assert.equal(event?.status, "failed", source);
+    assert.equal(event?.errorClass, "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", source);
+  }
+});
+
+test("京东商品自动导入：多区间下载中途覆盖回查失败不影响其余来源（反审 阻断3，中途失败场景）", async () => {
+  // Two non-contiguous missing ranges; the first range's own download
+  // succeeds, the second range's runMultiStore call itself throws (a
+  // programming/IO error, not a lock-busy stderr) -- the source's own
+  // range loop must record that as an ordinary range failure and still let
+  // a *different* source run afterwards (the coverage read happens once per
+  // source, not per range, so this is really testing that a range-level
+  // throw from `run` propagates as this source's failure without ever
+  // escaping to abort the whole attempt).
+  const h = harness();
+  const s = store();
+  const now = new Date("2026-12-05T03:00:00+08:00");
+  const defaults = shanghaiDefaultRange(now);
+  const day1 = `${defaults.endDate.slice(0, 8)}01`;
+  const day3 = `${defaults.endDate.slice(0, 8)}03`;
+  let callIndex = 0;
+  const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+  const run = (async (options: MultiStoreOptions) => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      const item = completedItem("jd_sku_daily", options, { batchId: "batch-range-1" });
+      batches.set("batch-range-1", { rowCount: 3, dataset: "sku_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
+      return { ok: true, auditPath: "unused", audit: emptyAudit({ mode: options.mode, items: [item] }) };
+    }
+    throw new Error("子进程启动失败：模拟 IO 错误");
+  }) as unknown as typeof import("../tools/jd-multi-store-runner").runMultiStore;
+  const coverage: typeof fetch = (async (input) => {
+    const url = new URL(String(input));
+    const startDate = url.searchParams.get("startDate")!;
+    const endDate = url.searchParams.get("endDate")!;
+    const dimension = url.searchParams.get("dimension") as "sku" | "spu";
+    const expected = allDates(startDate, endDate);
+    const missing = expected.filter((date) => date === day1 || date === day3); // Two separate one-day gaps -> two ranges.
+    const actual = expected.filter((date) => !missing.includes(date));
+    return Response.json({
+      dimension, dataset: dimension === "sku" ? "sku_daily" : "spu_daily",
+      requestedPeriod: { startDate, endDate }, coverage: { actualDates: actual, missingDates: missing, truncated: false },
+    });
+  }) as typeof fetch;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
+    now, request: withVerify(coverage, s, batches),
+  });
+  assert.equal(callIndex, 2); // Range 1 (succeeded) then range 2 (threw) -- the loop stopped there, never a third call.
+  assert.equal(result.outcome, "failed"); // The source's own range loop never completed all ranges.
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents.length, 1);
+  assert.equal(sourceEvents[0]?.status, "failed");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+});
+
+test("京东商品自动导入：sku_daily/spu_daily 的 no_gap 完成不计入 attemptHasProgress 的\"已有进展\"（反审 阻断6）", async () => {
+  // A no_gap "nothing to import" outcome must never make a later source's
+  // lock contention look like an ordinary failure instead of an abandon --
+  // no subprocess ever actually touched the shared Chromium lock for the
+  // no_gap source.
+  const h = harness();
+  const items = [failedItem("jd_sku_daily", { stderr: "吉客云已有任务正在执行：runId=x，purpose=product-detail，pid=1。" })];
+  const { run } = fakeRun([
+    () => { throw new Error("unused -- spu_daily reports no_gap without ever calling run"); },
+  ]);
+  // spu_daily has no gap at all (reports duplicate/no_gap without calling
+  // run); sku_daily has a gap and its own runMultiStore call reports
+  // lock-busy stderr. Order matters: spu_daily (no_gap) runs first.
+  let skuCallIndex = 0;
+  const actualRun = (async (options: MultiStoreOptions) => {
+    skuCallIndex += 1;
+    const item = items[0]!;
+    return { ok: false, auditPath: "unused", audit: emptyAudit({ mode: options.mode, items: [item] }) };
+  }) as unknown as typeof import("../tools/jd-multi-store-runner").runMultiStore;
+  void run; // Only actualRun is used below; `run` from fakeRun above is unused in this scenario.
+  const coverage: typeof fetch = (async (input) => {
+    const url = new URL(String(input));
+    const startDate = url.searchParams.get("startDate")!;
+    const endDate = url.searchParams.get("endDate")!;
+    const dimension = url.searchParams.get("dimension") as "sku" | "spu";
+    const expected = allDates(startDate, endDate);
+    // spu_daily (checked first in jdProductsSources order after product_master
+    // is excluded below) has no gap; sku_daily has a full-range gap.
+    const missing = dimension === "spu" ? [] : expected;
+    const actual = expected.filter((date) => !missing.includes(date));
+    return Response.json({
+      dimension, dataset: dimension === "sku" ? "sku_daily" : "spu_daily",
+      requestedPeriod: { startDate, endDate }, coverage: { actualDates: actual, missingDates: missing, truncated: false },
+    });
+  }) as typeof fetch;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["spu_daily", "sku_daily"] }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run: actualRun,
+    now: new Date("2026-12-05T03:00:00+08:00"), request: coverage,
+  });
+  assert.equal(skuCallIndex, 1);
+  // spu_daily's no_gap completion must not have counted as progress -- the
+  // sku_daily lock-busy failure is still abandon-eligible, not an ordinary
+  // failure, and the whole attempt reports abandoned (not finished/failed).
+  assert.deepEqual(result, { outcome: "abandoned", reason: "lock_busy" });
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  // spu_daily's own duplicate/no_gap report was already sent before sku_daily
+  // aborted the whole attempt -- per-source reports already sent are not
+  // retracted by a later abandon.
+  assert.equal(sourceEvents.length, 1);
+  assert.equal(sourceEvents[0]?.source, "spu_daily");
+  assert.equal(sourceEvents[0]?.status, "duplicate");
+  const abandonEvents = h.events.filter((event): event is ReportAbandonEvent => event.kind === "abandon");
+  assert.equal(abandonEvents.length, 1);
+});
+
+// --- Real downloaded file: exercises the actual subprocess import request
+// construction (multipart form built from real file bytes) with only the
+// HTTP call itself stubbed -- per 方案 反审 item 8. The fixture files are
+// read-only copies of real past downloads (never committed to the repo);
+// set TERUISI_JD_PRODUCTS_FIXTURE_DIR to the directory containing them
+// (product-master-real.xlsx / sku-daily-real.xlsx) to run these. Skipped
+// (not failed) when the directory or files are absent, since they only
+// exist on this machine's own prior download history.
+const fixtureDir = process.env.TERUISI_JD_PRODUCTS_FIXTURE_DIR;
+
+async function fixturePath(name: string): Promise<string | null> {
+  if (!fixtureDir) return null;
+  const full = `${fixtureDir.replace(/[\\/]+$/, "")}/${name}`;
+  try { await readFile(full); return full; } catch { return null; }
+}
+
+test("京东商品自动导入：真实商品主数据下载文件经 importSkuFile 真实解析与多部分表单构造（导入 HTTP 用替身）", { skip: !fixtureDir }, async () => {
+  const filePath = await fixturePath("product-master-real.xlsx");
+  if (!filePath) { return; } // Fixture file itself missing on this machine -- skip without failing.
+  const captured: { form: FormData | undefined } = { form: undefined };
+  const request = (async (_input: string | URL | Request, init?: RequestInit) => {
+    captured.form = init!.body as FormData;
+    return Response.json({
+      ok: true, status: "imported", message: "ok",
+      batch: {
+        id: "batch-real-master", source: "jd_product_master", dataset: "product_master", platform: "京东",
+        shopName: "志高商用厨电旗舰店", status: "completed", warningCount: 0, rowCount: 1,
+      },
+    }, { status: 201 });
+  }) as typeof fetch;
+  const result = await importSkuFile("http://localhost:3000", filePath, "志高商用厨电旗舰店", request);
+  assert.equal(result.status, "imported");
+  assert.equal(result.batchId, "batch-real-master");
+  if (!captured.form) throw new Error("request stub was never called");
+  const file = captured.form.get("file") as File;
+  const realBytes = await readFile(filePath);
+  const formBytes = new Uint8Array(await file.arrayBuffer());
+  // The real file's own bytes reached the multipart form unmodified -- this
+  // is not a synthetic/trimmed fixture standing in for the real download.
+  assert.equal(formBytes.byteLength, realBytes.byteLength);
+  assert.deepEqual(formBytes, new Uint8Array(realBytes));
+});
+
+test("京东商品自动导入：真实商智 SKU 分天下载文件经 importJdProductDetailFile 真实解析与多部分表单构造（导入 HTTP 用替身）", { skip: !fixtureDir }, async () => {
+  const filePath = await fixturePath("sku-daily-real.xlsx");
+  if (!filePath) { return; } // Fixture file itself missing on this machine -- skip without failing.
+  const captured: { form: FormData | undefined } = { form: undefined };
+  const request = (async (_input: string | URL | Request, init?: RequestInit) => {
+    captured.form = init!.body as FormData;
+    return Response.json({
+      ok: true, status: "imported", message: "ok",
+      batch: {
+        id: "batch-real-sku", source: "jd_sku_daily", dataset: "sku_daily", platform: "京东",
+        shopName: "志高商用设备旗舰店", status: "completed", warningCount: 0, rowCount: 1,
+        dateMin: "2026-07-21", dateMax: "2026-07-21",
+      },
+    }, { status: 201 });
+  }) as typeof fetch;
+  const result = await importJdProductDetailFile(
+    { baseUrl: "http://localhost:3000", shopName: "志高商用设备旗舰店", dimension: "SKU", startDate: "2026-07-21", endDate: "2026-07-21" },
+    filePath, request,
+  );
+  assert.equal(result.status, "imported");
+  assert.equal(result.batchId, "batch-real-sku");
+  if (!captured.form) throw new Error("request stub was never called");
+  const file = captured.form.get("file") as File;
+  const realBytes = await readFile(filePath);
+  const formBytes = new Uint8Array(await file.arrayBuffer());
+  assert.equal(formBytes.byteLength, realBytes.byteLength);
+  assert.deepEqual(formBytes, new Uint8Array(realBytes));
 });

@@ -581,7 +581,11 @@ export async function verifyJdN8nPlan(plan: JdN8nPlan, options: VerifyOptions = 
   }
 }
 
-async function verifyPublishedBatch({
+/** Exported for `tools/autoimport/jd-products-runner.ts`, which reuses this
+ * exact precise-batch recheck (only moved, never changed) after each
+ * completed audit item (方案.md jd-products-task-queue-20261205 反审: "精确批次
+ * 回查不能漏"). */
+export async function verifyPublishedBatch({
   baseUrl,
   store,
   step,
