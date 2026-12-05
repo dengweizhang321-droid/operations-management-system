@@ -6,20 +6,25 @@ import { jdCustomerServiceStores } from "../lib/jd/customer-service-stores";
 import catalog from "../lib/imports/chain-catalog.generated.json";
 import { scheduleErrorLabel } from "../lib/ai/schedule-presentation";
 
-test("customer-service monitoring binds exactly one registered workflow to each store", () => {
+test("customer-service monitoring binds exactly one task-queue rule to each store", () => {
   const rules = catalog.rules.filter(rule => rule.chainKey === "jd_customer_service");
   assert.equal(rules.length, 4);
-  // Independently stated per 线上实际 (store, time-of-day), not copied from the file under test.
-  const liveSchedule: Record<string, string> = {
-    JdCustomerService2026: "5 9 * * *",
-    JdCustomerServiceCutMeat2026: "5 10 * * *",
-    JdCustomerServiceChudian2026: "25 9 * * *",
-    JdCustomerServiceDishwasher2026: "45 9 * * *",
+  // Independently stated per 线上实际 (store, ruleKey, time-of-day), not copied
+  // from the file under test.
+  const liveSchedule: Record<string, { storeKey: string; cron: string }> = {
+    "autoimport-jd-cs-equipment-daily": { storeKey: "jd-yiyong-director", cron: "5 9 * * *" },
+    "autoimport-jd-cs-cutmeat-daily": { storeKey: "jd-maidehao-operator1", cron: "5 10 * * *" },
+    "autoimport-jd-cs-chudian-daily": { storeKey: "jd-chudian-weizhang", cron: "25 9 * * *" },
+    "autoimport-jd-cs-dishwasher-daily": { storeKey: "jd-cuizhiwang-dengweizhang", cron: "45 9 * * *" },
   };
   for (const store of jdCustomerServiceStores) {
-    const rule = rules.find(rule => rule.workflowId === store.workflowId);
+    const rule = rules.find(rule => rule.entityKeys.includes(store.storeKey));
+    const expected = Object.entries(liveSchedule).find(([, v]) => v.storeKey === store.storeKey)![1];
+    assert.equal(rule?.workflowId, Object.entries(liveSchedule).find(([, v]) => v.storeKey === store.storeKey)![0]);
     assert.deepEqual(rule?.entityKeys, [store.storeKey]);
-    assert.deepEqual(rule?.schedules, [liveSchedule[store.workflowId]]);
+    assert.deepEqual(rule?.schedules, [expected.cron]);
+    assert.equal(rule?.source, "autoimport");
+    assert.equal(rule?.definitionFile, "backend/workflow/autoimport_rules.json");
   }
   assert.match(scheduleErrorLabel("provider_subscription_invalid"), /订阅.*密钥.*权限/);
   assert.match(scheduleErrorLabel("provider_error"), /模型服务拒绝/);
@@ -45,18 +50,19 @@ test("every chain's entities run at a unique time of day, and the definition fil
   }
   // Cross-check with an independent per-source read, so a stale generated file
   // that merely echoes its own prior (wrong) output cannot pass silently.
-  for (const [workflowId, fileName, expectedCron] of [
-    ["JdCustomerService2026", "jd-customer-service-daily.workflow.json", "5 9 * * *"],
-    ["JdCustomerServiceCutMeat2026", "jd-customer-service-cut-meat-daily.candidate.workflow.json", "5 10 * * *"],
-    ["JdCustomerServiceChudian2026", "jd-customer-service-chudian-daily.candidate.workflow.json", "25 9 * * *"],
-    ["JdCustomerServiceDishwasher2026", "jd-customer-service-dishwasher-daily.candidate.workflow.json", "45 9 * * *"],
+  const autoimportRules = JSON.parse(await readFile(new URL("../backend/workflow/autoimport_rules.json", import.meta.url), "utf8")).rules;
+  for (const [ruleKey, expectedCron] of [
+    ["jd-cs-equipment-daily", "5 9 * * *"],
+    ["jd-cs-cutmeat-daily", "5 10 * * *"],
+    ["jd-cs-chudian-daily", "25 9 * * *"],
+    ["jd-cs-dishwasher-daily", "45 9 * * *"],
   ]) {
-    const definition = JSON.parse(await readFile(new URL(`../automation/n8n/${fileName}`, import.meta.url), "utf8"));
-    assert.equal(definition.id, workflowId);
-    const trigger = definition.nodes.find((node: { type: string }) => node.type === "n8n-nodes-base.scheduleTrigger");
-    assert.equal(trigger.parameters.rule.interval[0].expression, expectedCron, fileName);
-    const catalogRule = catalog.rules.find(rule => rule.workflowId === workflowId);
-    assert.deepEqual(catalogRule?.schedules, [expectedCron], fileName);
+    const rule = autoimportRules.find((r: { ruleKey: string }) => r.ruleKey === ruleKey);
+    assert.ok(rule, `autoimport_rules.json 缺少 ${ruleKey}`);
+    const [hour, minute] = rule.schedule.at.split(":");
+    assert.equal(`${Number(minute)} ${Number(hour)} * * *`, expectedCron, ruleKey);
+    const catalogRule = catalog.rules.find(rule => rule.workflowId === `autoimport-${ruleKey}`);
+    assert.deepEqual(catalogRule?.schedules, [expectedCron], ruleKey);
   }
 });
 import { normalizeShellLocation } from "../app/shell/navigation-contract";
@@ -108,7 +114,12 @@ test("display catalog matches allowlisted workflow definitions without bundling 
   const catalog = JSON.parse(text);
   assert.deepEqual(catalog, await buildImportChainCatalog());
   const backend = JSON.parse(await readFile(new URL("../backend/workflow/import_chain_catalog.json", import.meta.url), "utf8"));
-  assert.deepEqual(backend.workflowIds, catalog.rules.map((r: { workflowId: string }) => r.workflowId));
+  // Task-queue rules (source: "autoimport") have no n8n workflow row at all;
+  // they are monitored separately via autoimportRuleKeys, not workflowIds.
+  const n8nRules = catalog.rules.filter((r: { source?: string }) => r.source !== "autoimport");
+  assert.deepEqual(backend.workflowIds, n8nRules.map((r: { workflowId: string }) => r.workflowId));
+  assert.deepEqual(backend.autoimportRuleKeys, catalog.rules.filter((r: { source?: string }) => r.source === "autoimport")
+    .map((r: { workflowId: string }) => r.workflowId.replace(/^autoimport-/, "")));
   assert.deepEqual(backend.manualCompletion, await buildManualCompletionContracts(catalog));
   assert.equal(new Set(catalog.rules.map((r: { workflowId: string }) => r.workflowId)).size, catalog.rules.length);
   const jdRule = catalog.rules.find((r: { chainKey: string }) => r.chainKey === "jd");
@@ -129,7 +140,7 @@ test("matrix renders workflows across columns and shops down rows", () => {
   const html = renderToStaticMarkup(createElement(ImportChainRulesView, { currentUser: null }));
   const head = html.match(/<thead>([\s\S]*?)<\/thead>/)?.[1] || "";
   const body = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || "";
-  assert.match(head, /n8n 工作流/);
+  assert.match(head, /工作流/);
   assert.match(head, /京东 · 商品数据/);
   assert.match(head, /京东 · 入仓库存/);
   assert.match(head, /天猫 · 入仓库存/);

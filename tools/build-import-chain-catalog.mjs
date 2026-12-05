@@ -1,5 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { applyTmallDirectDailyPolicy } from "../lib/netshop/tmall-direct-daily-policy-runtime.mjs";
+import { jdCustomerServiceStores } from "../lib/jd/customer-service-stores.ts";
 
 const root = new URL("../", import.meta.url);
 const read = async (path) => JSON.parse((await readFile(new URL(path, root), "utf8")).replace(/^\uFEFF/, ""));
@@ -39,14 +40,22 @@ export async function buildImportChainCatalog() {
   await add("jd_market", [market.storeKey], "jd-market-ranking-daily.chromium-silent-copy");
   await add("jd_promotion", ["jd-yiyong-director"], "jd-promotion-daily");
   await add("jd_promotion", ["jd-maidehao-operator1"], "jd-promotion-cut-meat-20260813-14");
-  for (const [storeKey, file] of [
-    ["jd-yiyong-director", "jd-customer-service-daily"],
-    ["jd-maidehao-operator1", "jd-customer-service-cut-meat-daily.candidate"],
-    ["jd-chudian-weizhang", "jd-customer-service-chudian-daily.candidate"],
-    ["jd-cuizhiwang-dengweizhang", "jd-customer-service-dishwasher-daily.candidate"],
-  ]) {
+  // Customer service now runs on the backend task queue (no n8n definition
+  // file to read); rules are generated from autoimport_rules.json instead.
+  const autoimportRules = (await read("backend/workflow/autoimport_rules.json")).rules;
+  const customerServiceRules = autoimportRules.filter((r) => r.chain === "jd_customer_service");
+  for (const storeKey of jdCustomerServiceStores.map((s) => s.storeKey)) {
     if (!jd.some(store => store.storeKey === storeKey)) throw new Error(`Missing customer-service store: ${storeKey}`);
-    await add("jd_customer_service", [storeKey], file);
+    const rule = customerServiceRules.find((r) => r.accountKey === storeKey);
+    if (!rule) throw new Error(`Missing autoimport rule for customer-service store: ${storeKey}`);
+    const store = jdCustomerServiceStores.find((s) => s.storeKey === storeKey);
+    const [hour, minute] = rule.schedule.at.split(":");
+    rules.push({
+      chainKey: "jd_customer_service", entityKeys: [storeKey], workflowId: `autoimport-${rule.ruleKey}`,
+      name: `京东${store.shopName}客服聊天记录下载导入（任务表，${rule.schedule.at}，30天）`,
+      timezone: "Asia/Shanghai", schedules: [`${Number(minute)} ${Number(hour)} * * *`],
+      definitionFile: "backend/workflow/autoimport_rules.json", source: "autoimport",
+    });
   }
   for (const s of tmall) {
     const file = `${s.storeKey}-seven-day-gap-loop`;
@@ -63,7 +72,8 @@ export async function buildImportChainCatalog() {
 // Server-only completion contract: never send executable node parameters to clients.
 export async function buildManualCompletionContracts(catalog) {
   const stageOrder = { jackyun: "ABCDE", jd: "ABC", jd_market: "ABC", jd_promotion: "ABC", jd_customer_service: "ABC", tmall: "ABCPM", jd_logistics: "ABCD", tmall_warehouse: "ABC" };
-  return Object.fromEntries(await Promise.all(catalog.rules.map(async (rule) => {
+  const n8nRules = catalog.rules.filter((rule) => rule.source !== "autoimport");
+  return Object.fromEntries(await Promise.all(n8nRules.map(async (rule) => {
     const definition = await read(rule.definitionFile);
     const inventory = ["jd_logistics", "tmall_warehouse"].includes(rule.chainKey);
     const previous = rule.chainKey === "tmall" ? await read(`automation/n8n/${rule.entityKeys[0]}${
@@ -107,5 +117,10 @@ export async function buildManualCompletionContracts(catalog) {
 if (process.argv[1] && import.meta.url === (await import("node:url")).pathToFileURL(process.argv[1]).href) {
   const catalog = await buildImportChainCatalog();
   await writeFile(new URL("lib/imports/chain-catalog.generated.json", root), `${JSON.stringify(catalog, null, 2)}\n`);
-  await writeFile(new URL("backend/workflow/import_chain_catalog.json", root), `${JSON.stringify({ workflowIds: catalog.rules.map(r => r.workflowId), manualCompletion: await buildManualCompletionContracts(catalog) }, null, 2)}\n`);
+  const n8nRules = catalog.rules.filter((r) => r.source !== "autoimport");
+  const autoimportRuleKeys = catalog.rules.filter((r) => r.source === "autoimport").map((r) => r.workflowId.replace(/^autoimport-/, ""));
+  await writeFile(new URL("backend/workflow/import_chain_catalog.json", root), `${JSON.stringify({
+    workflowIds: n8nRules.map(r => r.workflowId), autoimportRuleKeys,
+    manualCompletion: await buildManualCompletionContracts(catalog),
+  }, null, 2)}\n`);
 }

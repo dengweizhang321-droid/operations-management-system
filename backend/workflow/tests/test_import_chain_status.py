@@ -11,15 +11,17 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 from unittest.mock import patch
 
-from django.test import RequestFactory, SimpleTestCase, override_settings
+from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone as django_timezone
 
 from sales.tests.factories import TEST_SECRET, signed_headers
+from workflow.automation_models import AutomationAttempt, AutomationLogicalRun
 from workflow.import_chain_status import CATALOG, MAX_ROWS, read_today_status
 from workflow.import_chain_views import today_status
 from workflow.errors import WorkflowApiError
 
 
-class ImportChainStatusTests(SimpleTestCase):
+class ImportChainStatusTests(TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -102,7 +104,15 @@ from teruisi_backend import n8n_status_config
 n8n_status_config.sys = types.SimpleNamespace(platform='win32')
 resolved = runpy.run_module('teruisi_backend.settings')['N8N_STATUS_DATABASE_PATH']
 from django.conf import settings
-settings.configure(N8N_STATUS_DATABASE_PATH=resolved)
+# The autoimport projection (added 2026-12-05) also reads AutomationLogicalRun
+# via the ORM, which needs the app registry; give this otherwise-bare child
+# process the minimal in-memory DB/app config that needs, nothing else.
+settings.configure(N8N_STATUS_DATABASE_PATH=resolved, INSTALLED_APPS=["django.contrib.contenttypes", "workflow"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}, USE_TZ=True)
+import django
+django.setup()
+from django.core.management import call_command
+call_command("migrate", "workflow", verbosity=0)
 from workflow.import_chain_status import read_today_status
 from datetime import datetime, timezone
 result = read_today_status(now=datetime(2026,9,10,2,tzinfo=timezone.utc))
@@ -149,27 +159,6 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
                 self.manual(workflow=workflow, mutate=mutate)
             item = next(x for x in self.read()["items"] if x["workflowId"] == workflow)
             self.assertFalse(item["completedToday"])
-
-    def test_customer_service_four_stores_are_isolated_and_require_complete_manual_verification(self):
-        ids = [i for i in self.ids if i.startswith("JdCustomerService")]
-        self.assertEqual(len(ids), 4)
-        self.manual(workflow=ids[0])
-        def missing_verification(root, definition):
-            runs = root["resultData"]["runData"]
-            for name in list(runs):
-                if name.startswith("C·"):
-                    del runs[name]
-        self.manual(workflow=ids[1], mutate=missing_verification)
-        self.add(workflow=ids[2], status="error")
-        with closing(sqlite3.connect(self.path)) as conn, conn:
-            conn.execute('UPDATE workflow_entity SET active=0 WHERE id=?', [ids[3]])
-        results = {i["workflowId"]: i for i in self.read()["items"]}
-        self.assertTrue(results[ids[0]]["completedToday"])
-        self.assertEqual(results[ids[0]]["completedMode"], "manual")
-        self.assertFalse(results[ids[1]]["completedToday"])
-        self.assertEqual(results[ids[2]]["state"], "failed")
-        self.assertFalse(results[ids[3]]["active"])
-        self.assertFalse(results[ids[3]]["completedToday"])
 
     def loop_manual(self, *, cycles=7, mutate=None):
         workflow = "TmallLiliDaily2026"
@@ -286,6 +275,8 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
         before = hashlib.sha256(self.path.read_bytes()).hexdigest()
         response = self.read()
         for item in response["items"]:
+            if item["workflowId"] not in self.ids:
+                continue  # autoimport items have no n8n execution to complete here
             self.assertEqual(item["state"], "completed")
             self.assertEqual(item["completedMode"], "manual")
             self.assertEqual(item["executionMode"], "manual")
@@ -422,3 +413,158 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
                 response = today_status(factory.get(route, headers=signed_headers(route)))
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response["Cache-Control"], "no-store")
+
+
+CUSTOMER_SERVICE_EQUIPMENT_RULE = {
+    "ruleKey": "jd-cs-equipment-daily",
+    "chain": "jd_customer_service",
+    "accountKey": "jd-yiyong-director",
+    "sources": ["rolling_window"],
+    "schedule": {"kind": "daily", "at": "09:05"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+# The real catalog's autoimportRuleKeys has all 4 stores; load_rules() must
+# resolve every one of them or _autoimport_today_items raises _unavailable().
+_OTHER_CUSTOMER_SERVICE_RULES = [
+    {"ruleKey": "jd-cs-cutmeat-daily", "chain": "jd_customer_service", "accountKey": "jd-maidehao-operator1",
+     "sources": ["rolling_window"], "schedule": {"kind": "daily", "at": "10:05"},
+     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True},
+    {"ruleKey": "jd-cs-chudian-daily", "chain": "jd_customer_service", "accountKey": "jd-chudian-weizhang",
+     "sources": ["rolling_window"], "schedule": {"kind": "daily", "at": "09:25"},
+     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True},
+    {"ruleKey": "jd-cs-dishwasher-daily", "chain": "jd_customer_service", "accountKey": "jd-cuizhiwang-dengweizhang",
+     "sources": ["rolling_window"], "schedule": {"kind": "daily", "at": "09:45"},
+     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True},
+]
+
+
+class AutoimportTodayStatusTests(TestCase):
+    """read_today_status's additional task-queue projection (方案第4阶段清理清单
+    §1 item 2): reads AutomationLogicalRun/AutomationAttempt only (no n8n
+    tables) for every ruleKey in import_chain_catalog.json's
+    autoimportRuleKeys, independent of the n8n execution_entity read above."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.n8n_path = Path(self.temp.name) / "n8n.sqlite3"
+        self.ids = json.loads(CATALOG.read_text(encoding="utf8"))["workflowIds"]
+        with closing(sqlite3.connect(self.n8n_path)) as conn, conn:
+            conn.execute('CREATE TABLE workflow_entity(id TEXT, active INTEGER, isArchived INTEGER)')
+            conn.execute('CREATE TABLE execution_entity(id INTEGER PRIMARY KEY, workflowId TEXT, status TEXT, startedAt TEXT, stoppedAt TEXT, createdAt TEXT, deletedAt TEXT, mode TEXT)')
+            conn.execute('CREATE TABLE execution_data(executionId INTEGER PRIMARY KEY, workflowData TEXT, data TEXT)')
+            conn.executemany('INSERT INTO workflow_entity VALUES (?,1,0)', [(i,) for i in self.ids])
+        self.setting = override_settings(N8N_STATUS_DATABASE_PATH=str(self.n8n_path))
+        self.setting.enable()
+        self.addCleanup(self.setting.disable)
+        self.rules_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.rules_dir.cleanup)
+        rules_path = Path(self.rules_dir.name) / "autoimport_rules.json"
+        rules_path.write_text(json.dumps({"rules": [CUSTOMER_SERVICE_EQUIPMENT_RULE, *_OTHER_CUSTOMER_SERVICE_RULES]}), encoding="utf-8")
+        patcher = patch("workflow.autoimport._rules_path", return_value=rules_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.now = datetime(2026, 12, 5, 2, 0, tzinfo=timezone.utc)  # 2026-12-05 10:00 Beijing
+
+    def item(self, rule_key="jd-cs-equipment-daily"):
+        result = read_today_status(now=self.now)
+        return next(i for i in result["items"] if i["workflowId"] == f"autoimport-{rule_key}")
+
+    def make_run(self, *, overall_status="pending_claim", plan_summary=None, plan_date=None):
+        plan_date = plan_date or self.now.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        return AutomationLogicalRun.objects.create(
+            chain_key="jd_customer_service", subject_key="jd-yiyong-director", plan_date=plan_date,
+            business_range={}, trigger_source="schedule", overall_status=overall_status,
+            plan_summary={"ruleKey": "jd-cs-equipment-daily", **(plan_summary or {})},
+        )
+
+    def make_attempt(self, run, *, started_at=None, finished_at=None):
+        return AutomationAttempt.objects.create(
+            logical_run=run, stage="claim",
+            started_at=started_at or django_timezone.now(), finished_at=finished_at,
+        )
+
+    def test_no_run_today_is_no_record(self):
+        item = self.item()
+        self.assertEqual(item["state"], "no_record")
+        self.assertFalse(item["completedToday"])
+        self.assertEqual(item["origin"], "autoimport")
+        self.assertTrue(item["active"])
+        self.assertNotIn("partial", item)
+        self.assertNotIn("needsHuman", item)
+
+    def test_run_for_a_different_rule_key_is_no_record(self):
+        # Same chain/subject/day, but plan_summary.ruleKey does not match --
+        # must not be mistaken for this rule's own run.
+        self.make_run(plan_summary={"ruleKey": "some-other-rule"})
+        self.assertEqual(self.item()["state"], "no_record")
+
+    def test_pending_claim_and_running_states(self):
+        run = self.make_run(overall_status="pending_claim")
+        self.assertEqual(self.item()["state"], "pending")
+        run.overall_status = "running"
+        run.save(update_fields=["overall_status"])
+        item = self.item()
+        self.assertEqual(item["state"], "running")
+        self.assertFalse(item["completedToday"])
+
+    def test_finished_fully_succeeded_is_completed(self):
+        run = self.make_run(overall_status="finished", plan_summary={"finalOutcome": "finished"})
+        self.make_attempt(run, started_at=datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc),
+                          finished_at=datetime(2026, 12, 5, 1, 30, tzinfo=timezone.utc))
+        item = self.item()
+        self.assertEqual(item["state"], "completed")
+        self.assertTrue(item["completedToday"])
+        self.assertEqual(item["completedAt"], "2026-12-05T09:30:00+08:00")
+        self.assertEqual(item["executionId"], str(run.logical_run_id))
+        self.assertNotIn("partial", item)
+
+    def test_finished_partial_is_completed_with_partial_flag(self):
+        run = self.make_run(overall_status="finished", plan_summary={"finalOutcome": "partial"})
+        self.make_attempt(run, finished_at=django_timezone.now())
+        item = self.item()
+        self.assertEqual(item["state"], "completed")
+        self.assertTrue(item["completedToday"])
+        self.assertTrue(item["partial"])
+
+    def test_failed_is_failed(self):
+        self.make_run(overall_status="failed", plan_summary={"finalOutcome": "failed"})
+        item = self.item()
+        self.assertEqual(item["state"], "failed")
+        self.assertFalse(item["completedToday"])
+        self.assertNotIn("needsHuman", item)
+
+    def test_needs_human_is_failed_with_needs_human_flag(self):
+        self.make_run(overall_status="needs_human", plan_summary={"needsHumanReason": "JD_CUSTOMER_SERVICE_LOGIN_MANUAL_ACTION"})
+        item = self.item()
+        self.assertEqual(item["state"], "failed")
+        self.assertTrue(item["needsHuman"])
+        self.assertFalse(item["completedToday"])
+
+    def test_disabled_rule_reports_active_false(self):
+        rules_path = Path(self.rules_dir.name) / "autoimport_rules.json"
+        rules_path.write_text(json.dumps({"rules": [{**CUSTOMER_SERVICE_EQUIPMENT_RULE, "enabled": False}, *_OTHER_CUSTOMER_SERVICE_RULES]}), encoding="utf-8")
+        self.assertFalse(self.item()["active"])
+
+    def test_n8n_items_and_autoimport_items_coexist_in_one_response(self):
+        self.make_run(overall_status="finished", plan_summary={"finalOutcome": "finished"})
+        result = read_today_status(now=self.now)
+        workflow_ids = {i["workflowId"] for i in result["items"]}
+        self.assertTrue(set(self.ids).issubset(workflow_ids))
+        self.assertIn("autoimport-jd-cs-equipment-daily", workflow_ids)
+        n8n_item = next(i for i in result["items"] if i["workflowId"] == self.ids[0])
+        self.assertNotIn("origin", n8n_item)
+
+    def test_n8n_failure_still_raises_without_touching_autoimport_read(self):
+        # Spec says keep the simplest behaviour: an n8n-side failure still
+        # raises before the autoimport projection is even attempted.
+        with override_settings(N8N_STATUS_DATABASE_PATH=""):
+            with self.assertRaises(WorkflowApiError):
+                read_today_status(now=self.now)
+
+    def test_missing_rule_definition_for_a_monitored_key_is_unavailable(self):
+        rules_path = Path(self.rules_dir.name) / "autoimport_rules.json"
+        rules_path.write_text(json.dumps({"rules": []}), encoding="utf-8")
+        with self.assertRaises(WorkflowApiError):
+            read_today_status(now=self.now)

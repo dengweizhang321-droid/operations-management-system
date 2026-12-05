@@ -94,6 +94,10 @@ def load_rules(path):
         if not valid_id(workflow) or workflow in seen:
             raise InspectionUnavailable("invalid_catalog_workflow")
         seen.add(workflow)
+        # Task-queue rules (方案第4阶段清理清单 §1a) have no n8n execution_entity
+        # row at all; this inspector only ever watches n8n schedules.
+        if rule.get("source") == "autoimport":
+            continue
         schedules = rule["schedules"]
         if not isinstance(schedules, list):
             raise InspectionUnavailable("invalid_catalog_schedules")

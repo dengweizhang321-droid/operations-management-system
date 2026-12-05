@@ -7,7 +7,6 @@ import { requestJson } from "@/lib/http/api-client";
 import { completedAtLabel, formatChainStatusTime, isCurrentChainDay, todayStatusLabel, validateTodayStatus, type ChainTodayResponse } from "@/lib/imports/chain-status";
 import { type CurrentUser } from "./module-view-shared";
 import { JackyunCloseControls } from "./jackyun-close-controls";
-import { JdCustomerServiceCloseControls } from "./jd-customer-service-close-controls";
 
 type Rule = typeof catalog.rules[number];
 
@@ -67,7 +66,7 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
       {statusError && <div className="import-monitor-error" role="alert">今日状态暂时无法核实：{statusError}</div>}
       <div className="data-table-wrap import-matrix-scroll" tabIndex={0} role="region" aria-label="链路与店铺规则矩阵，可横向滚动">
         <table className="data-table import-chain-matrix" data-column-filter-scope="none"><thead>
-          <tr><th rowSpan={2} scope="col">吉客云 / 店铺 / 库存主体</th><th colSpan={chains.length} scope="colgroup" className="import-matrix-group">n8n 工作流</th></tr>
+          <tr><th rowSpan={2} scope="col">吉客云 / 店铺 / 库存主体</th><th colSpan={chains.length} scope="colgroup" className="import-matrix-group">工作流</th></tr>
           <tr>{chains.map((chain) => <th scope="col" key={chain.key}><strong>{chain.label}</strong><small>{chain.modules.length} 个数据模块</small></th>)}</tr>
         </thead><tbody>{entities.map((entity) => <tr key={entity.key}>
           <th scope="row"><strong>{entity.name}</strong><small>{entity.platform}</small></th>
@@ -78,7 +77,9 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
               const label = todayStatusLabel(item);
               return <div className="import-rule-cell" key={rule.workflowId}>
               <span className={`import-run-badge is-${label.tone}`}>{loading && !currentStatus ? "读取今天状态…" : label.label}</span>
-              {item?.state === "failed" && <small>最近自动执行失败；完整手动补跑成功后会更新状态，业务结果请查导入批次。</small>}
+              {item?.state === "failed" && !item.needsHuman && <small>最近自动执行失败；完整手动补跑成功后会更新状态，业务结果请查导入批次。</small>}
+              {item?.needsHuman && <small>需人工处理后在运行记录里重新排队</small>}
+              {item?.partial && <small>部分完成，缺的天数会按计划重试</small>}
               {item?.completedToday && <small>{completedAtLabel(item)} {formatChainStatusTime(item.completedAt || "", currentStatus?.timezone)}{item.state !== "completed" ? " · 后续执行状态见上" : ""}</small>}
               {rule.entityKeys.length > 1 && <small>共用 {rule.entityKeys.length} 店 · 整链状态</small>}
               <span>{rule.schedules.map(describeSchedule).join("、") || "手动触发"}</span>
@@ -86,7 +87,6 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
               <small>{item?.active === true ? "工作流已启用" : item?.active === false ? "工作流已停用" : "启停状态无法核实"}</small>
               <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: entity.key })}>查看规则 →</button>
               {chain.key === "jackyun" && <JackyunCloseControls currentUser={currentUser} />}
-              {chain.key === "jd_customer_service" && <JdCustomerServiceCloseControls currentUser={currentUser} />}
             </div>; }) : <span className="import-monitor-muted" title={entity.platform === chain.platform ? "仓库没有为此主体配置该链路" : "此链路不适用于该平台"}>{entity.platform === chain.platform ? "未配置" : "—"}</span>}</td>;
           })}
         </tr>)}</tbody></table>
@@ -97,15 +97,16 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
       {selection && selectedChain && <>
         <header><div><span className="import-monitor-muted">链路规则详情</span><h2 id="import-rule-title">{selectedChain.label}</h2><p>{selectedEntity?.name}</p></div><button type="button" className="secondary-button" onClick={() => setSelection(null)} aria-label="关闭规则详情">关闭</button></header>
         <div className="import-rule-dialog-body">
-          <dl className="import-run-facts"><div><dt>工作流</dt><dd>{selection.rule.name}</dd></div><div><dt>配置频率</dt><dd>{selection.rule.schedules.map(describeSchedule).join("、") || "手动触发"}</dd></div><div><dt>时区</dt><dd>{selection.rule.timezone === "local" || selection.rule.timezone === "Asia/Shanghai" ? "北京时间" : selection.rule.timezone}</dd></div><div><dt>今天执行状态</dt><dd>{todayStatusLabel(selectedStatus).label}{selectedStatus?.executionId ? ` · 执行 #${selectedStatus.executionId}` : ""}</dd></div><div><dt>完成时间</dt><dd>{selectedStatus?.completedAt ? `${completedAtLabel(selectedStatus)} ${formatChainStatusTime(selectedStatus.completedAt, currentStatus?.timezone)}` : "未查到完成记录"}</dd></div><div><dt>下次运行</dt><dd>在 n8n 查看已发布调度</dd></div>{selection.rule.masterIntervalDays && <div><dt>主数据更新周期</dt><dd>每 {selection.rule.masterIntervalDays} 天；到期情况由执行记录决定</dd></div>}</dl>
+          <dl className="import-run-facts"><div><dt>工作流</dt><dd>{selection.rule.name}</dd></div><div><dt>配置频率</dt><dd>{selection.rule.schedules.map(describeSchedule).join("、") || "手动触发"}</dd></div><div><dt>时区</dt><dd>{selection.rule.timezone === "local" || selection.rule.timezone === "Asia/Shanghai" ? "北京时间" : selection.rule.timezone}</dd></div><div><dt>今天执行状态</dt><dd>{todayStatusLabel(selectedStatus).label}{selectedStatus?.executionId ? ` · 执行 #${selectedStatus.executionId}` : ""}</dd></div><div><dt>完成时间</dt><dd>{selectedStatus?.completedAt ? `${completedAtLabel(selectedStatus)} ${formatChainStatusTime(selectedStatus.completedAt, currentStatus?.timezone)}` : "未查到完成记录"}</dd></div><div><dt>下次运行</dt><dd>{selection.rule.source === "autoimport" ? "按上方配置频率排队" : "在 n8n 查看已发布调度"}</dd></div>{selection.rule.masterIntervalDays && <div><dt>主数据更新周期</dt><dd>每 {selection.rule.masterIntervalDays} 天；到期情况由执行记录决定</dd></div>}</dl>
           <h3>数据模块</h3><div className="import-rule-modules">{selectedChain.modules.map((m) => <span key={m}>{m}</span>)}</div>
           {selectedChain.key === "jackyun" && <JackyunCloseControls currentUser={currentUser} />}
-          {selectedChain.key === "jd_customer_service" && <JdCustomerServiceCloseControls currentUser={currentUser} />}
           <h3>执行步骤</h3><ol className="import-rule-steps">{selectedChain.steps.map((step) => <li key={step}>{step}</li>)}</ol>
           <h3>共用此工作流的主体</h3><p>{catalog.entities.filter((e) => selection.rule.entityKeys.includes(e.key)).map((e) => e.name).join("、")}</p>
           <details className="import-rule-provenance"><summary>配置来源</summary><p>{selection.rule.definitionFile}</p><p>工作流 ID：{selection.rule.workflowId}</p><p>仓库定义不能证明当前已发布，也不能证明某次执行成功。</p></details>
         </div>
-        <footer>{canOpenN8n ? <><a className="secondary-button" href={`http://localhost:5678/workflow/${encodeURIComponent(selection.rule.workflowId)}/executions`} target="_blank" rel="noreferrer">在 n8n 查看运行记录 ↗</a><a className="primary-button" href={`http://localhost:5678/workflow/${encodeURIComponent(selection.rule.workflowId)}`} target="_blank" rel="noreferrer">打开 n8n 工作流 ↗</a></> : <span className="import-monitor-muted">操作员和管理员可打开 n8n 工作流。</span>}</footer>
+        <footer>{selection.rule.source === "autoimport"
+          ? <span className="import-monitor-muted">任务表运行 · 运行记录见数据导入 › 运行记录</span>
+          : canOpenN8n ? <><a className="secondary-button" href={`http://localhost:5678/workflow/${encodeURIComponent(selection.rule.workflowId)}/executions`} target="_blank" rel="noreferrer">在 n8n 查看运行记录 ↗</a><a className="primary-button" href={`http://localhost:5678/workflow/${encodeURIComponent(selection.rule.workflowId)}`} target="_blank" rel="noreferrer">打开 n8n 工作流 ↗</a></> : <span className="import-monitor-muted">操作员和管理员可打开 n8n 工作流。</span>}</footer>
       </>}
     </dialog>
   </div>;
