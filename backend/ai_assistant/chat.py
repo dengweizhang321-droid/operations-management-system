@@ -22,7 +22,7 @@ from . import (
 )
 from .configuration import MODEL_AVAILABLE_COLUMNS, model_record, resolve_model
 from .control_models import AiWriteReceipt
-from .model_capabilities import options as generation_options, fit_context, usage_numbers, MAX_REPLY_CHARACTERS, MAX_CHAT_SECONDS
+from .model_capabilities import options as generation_options, fit_context, usage_numbers, cost_cents, price_version as pricing_version, MAX_REPLY_CHARACTERS, MAX_CHAT_SECONDS
 from .policy import (
     AiError,
     canonical,
@@ -1208,7 +1208,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
            channel_guard=None, channel_time=None, on_event=None, scheduled_analysis=None):
     started_at = time.monotonic()
     execution = {"inputTokens": None, "outputTokens": None, "reasoningTokens": None, "providerCalls": 0, "usageReportedCalls": 0,
-                 "toolCalls": 0, "stopReason": "shortcut", "outputTruncated": False, "context": {}}
+                 "toolCalls": 0, "stopReason": "shortcut", "outputTruncated": False, "context": {}, "costCents": None}
     # Only the trusted Stream worker can supply these keyword arguments.
     surface = "dingtalk_chat" if dingtalk_session is not None else "ai_chat"
     if dingtalk_unbounded_total and dingtalk_session is None:
@@ -1777,6 +1777,15 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     for key, value in reported_usage.items():
                         if value is not None:
                             execution[key] = (execution.get(key) or 0) + value
+                    # B2: priced per dispatch (including a mid-turn stop/error path
+                    # that still reached this point) and accumulated the same way
+                    # as token counts, so a turn with several provider rounds sums
+                    # one whole-cent amount per round rather than re-deriving cost
+                    # from the turn's running token totals.
+                    round_cost = cost_cents(model, reported_usage)
+                    if round_cost is not None:
+                        execution["costCents"] = (execution.get("costCents") or 0) + round_cost
+                        execution["priceVersion"] = pricing_version(generation_options(model)["pricing"])
                     execution["stopReason"] = response.get("stopReason") or ("output_limit" if response.get("truncated") else "completed")
                     execution["outputTruncated"] = bool(response.get("truncated"))
                 except Exception as error:

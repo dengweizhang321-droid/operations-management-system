@@ -226,6 +226,12 @@ def _model(payload, op, principal):
     usage_with_context = dict(value.get("usage") or {})
     if isinstance(value.get("context"), dict):
         usage_with_context["context"] = value["context"]
+    # B2: priced the same way as Chat, from this dispatch's own usage only.
+    from .model_capabilities import cost_cents, options as generation_options, price_version as pricing_version, usage_numbers
+    round_cost = cost_cents(model, usage_numbers(value.get("usage")))
+    if round_cost is not None:
+        usage_with_context["costCents"] = round_cost
+        usage_with_context["priceVersion"] = pricing_version(generation_options(model)["pricing"])
     return result, usage_with_context, value.get("providerRequestId", "")
 
 

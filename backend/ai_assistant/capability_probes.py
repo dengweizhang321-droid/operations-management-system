@@ -44,13 +44,18 @@ def check_probe_intent(request_id, *, path, audit_name, intent, legacy_args):
 def fingerprint(model):
     # Version changes on every configuration save, including credential edits.
     # No credential bytes or credential digest enter the stored evidence.
+    # "pricing" is deliberately excluded from the hashed options: it is a
+    # billing concern, not a provider-endpoint capability, so configuring or
+    # changing a unit price must not itself read as "untested configuration"
+    # here (model.version already changes on every save regardless).
+    capability_options = {k: v for k, v in options(model).items() if k != "pricing"}
     return digest(canonical({"modelId": model.id, "modelVersion": model.version,
         "adapterVersion": PROVIDER_ADAPTER_VERSION, "protocol": model.protocol,
         "modelType": model.model_type, "modelName": model.model_name,
         "baseUrl": model.base_url, "maxTokens": model.max_tokens,
         "timeoutMs": model.timeout_ms, "reasoningMode": model.reasoning_mode,
         "temperatureMilli": model.temperature_milli, "maxToolRounds": model.max_tool_rounds,
-        "maxTotalToolCalls": model.max_total_tool_calls, "options": options(model)}))
+        "maxTotalToolCalls": model.max_total_tool_calls, "options": capability_options}))
 
 
 def stored(model):

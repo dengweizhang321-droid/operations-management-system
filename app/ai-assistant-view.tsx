@@ -59,6 +59,13 @@ type AiModelRecord = {
   updatedAt: string;
 };
 
+// B2: GET /api/ai/model-costs -- read-only last-N-days cost-by-model rollup (model_cost_summary.py).
+type AiModelCostSummaryItem = {
+  modelId: string; modelName: string; calls: number; pricedCalls: number; unpricedCalls: number;
+  inputTokens: number; outputTokens: number; cachedInputTokens: number; costCents: number;
+};
+type AiModelCostSummary = { days: number; timezone: string; truncated: boolean; rowCap: number; items: AiModelCostSummaryItem[] };
+
 type AiChannelRecord = {
   id: string;
   name: string;
@@ -561,6 +568,9 @@ function AiAssistantView({
   const [configurationLoaded, setConfigurationLoaded] = useState(false);
   const [configurationError, setConfigurationError] = useState("");
   const [configurationNotice, setConfigurationNotice] = useState("");
+  const [costSummaryState, setCostSummaryState] = useState<AiConfigurationState>("idle");
+  const [costSummary, setCostSummary] = useState<AiModelCostSummary | null>(null);
+  const [costSummaryError, setCostSummaryError] = useState("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [liveAnswer, setLiveAnswer] = useState<LiveAiAnswer | null>(null);
@@ -664,6 +674,21 @@ function AiAssistantView({
       if (configurationControllerRef.current === controller) configurationControllerRef.current = null;
     }
   }, [currentUser, isAdmin]);
+
+  const loadCostSummary = useCallback(async () => {
+    if (!isAdmin) { setCostSummary(null); setCostSummaryState("idle"); setCostSummaryError(""); return; }
+    setCostSummaryState("loading"); setCostSummaryError("");
+    try {
+      const response = await fetch("/api/ai/model-costs");
+      const payload = await response.json().catch(() => null) as (AiModelCostSummary & { error?: string }) | null;
+      if (!response.ok || !payload) throw new Error(payload?.error || "读取费用汇总失败");
+      setCostSummary(payload);
+      setCostSummaryState("ready");
+    } catch (reason) {
+      setCostSummaryError(reason instanceof Error ? reason.message : "读取费用汇总失败");
+      setCostSummaryState("error");
+    }
+  }, [isAdmin]);
 
   const loadConversations = useCallback(async (options: { page?: number; append?: boolean; q?: string; signal?: AbortSignal } = {}) => {
     const page = options.page ?? 1;
@@ -871,6 +896,11 @@ function AiAssistantView({
     if (!showManagement || !isAdmin || configurationState !== "idle") return;
     void loadConfiguration();
   }, [configurationState, isAdmin, loadConfiguration, showManagement]);
+
+  useEffect(() => {
+    if (!showManagement || !isAdmin || costSummaryState !== "idle") return;
+    void loadCostSummary();
+  }, [costSummaryState, isAdmin, loadCostSummary, showManagement]);
 
   useEffect(() => {
     if (!showChat) return;
