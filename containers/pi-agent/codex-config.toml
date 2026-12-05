@@ -1,0 +1,3 @@
+# Placeholder Codex config.toml template. Real content (model routing, MCP
+# server, feature flags) lands in a later construction step per the contract
+# section 2.3. Present here only so the Dockerfile COPY list is stable.

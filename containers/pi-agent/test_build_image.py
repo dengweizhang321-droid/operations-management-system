@@ -1,0 +1,184 @@
+"""Unit tests for the Codex runtime fetch/verify step in build_image.py.
+
+No network and no Docker/WSL here: everything is forged in memory. Real
+download, integrity and the real WSL docker build are exercised separately
+(see the step-1 construction note in CODEX-PILOT-CONTRACT.md section six).
+"""
+import base64
+import hashlib
+import importlib.util
+import io
+import tarfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+def _load_build_image():
+    path = Path(__file__).resolve().parent / 'build_image.py'
+    spec = importlib.util.spec_from_file_location('pi_agent_build_image', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+build_image = _load_build_image()
+
+
+CODEX_FILES = {
+    'codex': b'fake codex binary payload',
+    'codex-code-mode-host': b'fake code-mode-host payload',
+    'rg': b'fake ripgrep payload',
+}
+CODEX_PATHS = {
+    'codex': 'vendor/x86_64-unknown-linux-musl/bin/codex',
+    'codex-code-mode-host': 'vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host',
+    'rg': 'vendor/x86_64-unknown-linux-musl/codex-path/rg',
+}
+
+
+def integrity_of(raw):
+    return 'sha512-' + base64.b64encode(hashlib.sha512(raw).digest()).decode()
+
+
+def build_tarball(extra_members=()):
+    """Build a tgz shaped like the real Codex npm tarball: every real file is
+    prefixed with package/, plus any extra crafted members for attack tests."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+        for name, path in CODEX_PATHS.items():
+            data = CODEX_FILES[name]
+            info = tarfile.TarInfo(name='package/' + path)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        for member, data in extra_members:
+            if data is None:
+                archive.addfile(member)
+            else:
+                archive.addfile(member, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def lock_fixture(raw):
+    return {
+        'version': '0.172.0',
+        'integrity': integrity_of(raw),
+        'mirror': 'https://example.invalid/codex.tgz',
+        'binaries': {
+            name: {'path': path, 'sha256': hashlib.sha256(CODEX_FILES[name]).hexdigest()}
+            for name, path in CODEX_PATHS.items()
+        },
+    }
+
+
+class RuntimeLockShapeTests(unittest.TestCase):
+    def test_runtime_lock_has_codex_section_with_expected_shape(self):
+        import json
+        lock = json.loads((Path(__file__).resolve().parent / 'runtime-lock.json').read_text(encoding='utf-8'))
+        codex = lock['codex']
+        self.assertEqual(codex['version'], '0.172.0')
+        self.assertTrue(codex['integrity'].startswith('sha512-'))
+        self.assertTrue(codex['url'])
+        self.assertTrue(codex['mirror'])
+        for name in ('codex', 'codex-code-mode-host', 'rg'):
+            entry = codex['binaries'][name]
+            self.assertIn('path', entry)
+            self.assertRegex(entry['sha256'], r'^[0-9a-f]{64}$')
+
+    def test_required_labels_include_codex(self):
+        self.assertIn('teruisi.pi.codex', build_image.REQUIRED_LABELS)
+        self.assertEqual(build_image.REQUIRED_LABELS['teruisi.pi.codex'], '0.172.0')
+
+
+class FetchCodexBinariesTests(unittest.TestCase):
+    def _urlopen(self, raw):
+        return lambda *args, **kwargs: io.BytesIO(raw)
+
+    def test_rejects_integrity_mismatch(self):
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        codex['integrity'] = 'sha512-' + base64.b64encode(b'0' * 64).decode()
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'runtime_integrity_mismatch'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_binary_sha256_mismatch(self):
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        codex['binaries']['codex']['sha256'] = 'f' * 64
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'codex_binary_changed'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_missing_binary(self):
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        codex['binaries']['extra'] = {'path': 'vendor/x86_64-unknown-linux-musl/bin/extra', 'sha256': 'a' * 64}
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'codex_binary_changed'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_symlink_member(self):
+        symlink = tarfile.TarInfo(name='package/vendor/x86_64-unknown-linux-musl/bin/evil')
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = '/etc/passwd'
+        raw = build_tarball(extra_members=[(symlink, None)])
+        codex = lock_fixture(raw)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_hardlink_member(self):
+        hardlink = tarfile.TarInfo(name='package/vendor/x86_64-unknown-linux-musl/bin/evil')
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = 'package/vendor/x86_64-unknown-linux-musl/bin/codex'
+        raw = build_tarball(extra_members=[(hardlink, None)])
+        codex = lock_fixture(raw)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_absolute_path_member(self):
+        absolute = tarfile.TarInfo(name='/etc/evil')
+        data = b'evil'
+        absolute.size = len(data)
+        raw = build_tarball(extra_members=[(absolute, data)])
+        codex = lock_fixture(raw)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_parent_traversal_member(self):
+        traversal = tarfile.TarInfo(name='package/../../evil')
+        data = b'evil'
+        traversal.size = len(data)
+        raw = build_tarball(extra_members=[(traversal, data)])
+        codex = lock_fixture(raw)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_accepts_valid_tarball_and_returns_exact_bytes(self):
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            binaries = build_image.fetch_codex_binaries(codex)
+        self.assertEqual(set(binaries), set(CODEX_FILES))
+        for name, data in CODEX_FILES.items():
+            self.assertEqual(binaries[name], data)
+
+    def test_uses_cached_asset_directory_without_network(self):
+        import tempfile
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        with tempfile.TemporaryDirectory(prefix='pi-codex-asset-') as temp:
+            asset_directory = Path(temp)
+            cached = asset_directory / f'codex-{codex["version"]}-linux-x64-mirror.tgz'
+            cached.write_bytes(raw)
+            with patch.object(build_image.urllib.request, 'urlopen', side_effect=AssertionError('network should not be used')):
+                binaries = build_image.fetch_codex_binaries(codex, asset_directory)
+        self.assertEqual(binaries['codex'], CODEX_FILES['codex'])
+
+
+if __name__ == '__main__':
+    unittest.main()

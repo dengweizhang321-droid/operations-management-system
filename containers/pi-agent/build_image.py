@@ -15,13 +15,46 @@ import zipfile
 
 SOURCE_DIRS = ("containers/pi-agent", "backend/pi_runner/bundled_skills")
 IGNORED = {"__pycache__", "node_modules"}
-REQUIRED_LABELS = {"teruisi.pi.workspace": "2", "teruisi.pi.native-capabilities": "1", "teruisi.pi.local-restore": "1"}
+REQUIRED_LABELS = {"teruisi.pi.workspace": "2", "teruisi.pi.native-capabilities": "1", "teruisi.pi.local-restore": "1",
+    "teruisi.pi.codex": "0.172.0"}
 
 
 def checked(raw,integrity):
     actual='sha512-'+base64.b64encode(hashlib.sha512(raw).digest()).decode()
     if actual!=integrity:raise ValueError('runtime_integrity_mismatch')
     return raw
+
+
+def fetch_codex_binaries(codex,asset_directory=None):
+    """Download (or reuse a cached asset), verify sha512 integrity, then
+    extract and verify sha256 for exactly the three binaries listed in
+    runtime-lock.json's codex.binaries. Rejects symlinks, hardlinks,
+    absolute paths and `..` segments, same rule as node/npm archives."""
+    asset=asset_directory/f'codex-{codex["version"]}-linux-x64-mirror.tgz' if asset_directory else None
+    if asset and asset.is_file():raw=asset.read_bytes()
+    else:
+        with urllib.request.urlopen(codex['mirror'],timeout=120) as response:raw=response.read(200*1024*1024)
+    checked(raw,codex['integrity'])
+    if asset and not asset.exists():
+        asset.parent.mkdir(parents=True,exist_ok=True)
+        asset.write_bytes(raw)
+    binaries={}
+    with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as archive:
+        members=archive.getmembers()
+        if any(m.issym() or m.islnk() or m.name.startswith('/') or '..' in m.name.split('/') for m in members):raise ValueError('unsafe_runtime_archive')
+        wanted={'package/'+spec['path']:name for name,spec in codex['binaries'].items()}
+        found=set()
+        for member in members:
+            if member.name not in wanted:continue
+            name=wanted[member.name]
+            extracted=archive.extractfile(member)
+            if extracted is None:raise ValueError('unsafe_runtime_archive')
+            data=extracted.read()
+            if hashlib.sha256(data).hexdigest()!=codex['binaries'][name]['sha256']:raise ValueError('codex_binary_changed')
+            binaries[name]=data
+            found.add(name)
+        if found!=set(codex['binaries']):raise ValueError('codex_binary_changed')
+    return binaries
 
 
 def source_inputs(root):
@@ -75,10 +108,14 @@ def main():
     if len(uv_raw)!=lock['uv']['sizeBytes'] or hashlib.sha256(uv_raw).hexdigest()!=lock['uv']['sha256']:raise ValueError('uv_integrity_mismatch')
     with zipfile.ZipFile(io.BytesIO(uv_raw)) as archive:uv_binary=archive.read(lock['uv']['binaryPath'])
     if hashlib.sha256(uv_binary).hexdigest()!=lock['uv']['binarySha256']:raise ValueError('uv_binary_changed')
+    codex=lock['codex']
+    codex_binaries=fetch_codex_binaries(codex,args.asset_directory)
     with tempfile.TemporaryDirectory(prefix='pi-image-') as temp:
         context=Path(temp)
         (context/'.pi-build').mkdir()
         (context/'.pi-build'/'uv').write_bytes(uv_binary)
+        codex_target=context/'.pi-build'/'codex';codex_target.mkdir(parents=True)
+        for name,data in codex_binaries.items():(codex_target/name).write_bytes(data)
         # Every extracted entry is checked before extraction (no path traversal,
         # symlink or hardlink is accepted from an upstream package).
         for name,raw in assets.items():
@@ -110,7 +147,9 @@ def main():
         'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'labels':REQUIRED_LABELS,
         'piVersion':lock['piVersion'],'runtimeLockSha256':input_manifest['containers/pi-agent/runtime-lock.json'],
         'packageLockSha256':input_manifest['containers/pi-agent/package-lock.json'],'nodeVersion':lock['node']['version'],
-        'npmVersion':lock['npm']['version'],'uvVersion':lock['uv']['version'],'uvBinarySha256':lock['uv']['binarySha256'],'baseImage':lock['baseImage']}
+        'npmVersion':lock['npm']['version'],'uvVersion':lock['uv']['version'],'uvBinarySha256':lock['uv']['binarySha256'],'baseImage':lock['baseImage'],
+        'codexVersion':codex['version'],'codexIntegrity':codex['integrity'],
+        'codexBinarySha256':{name:spec['sha256'] for name,spec in codex['binaries'].items()}}
     with args.output.open('x',encoding='utf-8') as output:
         output.write(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result))
