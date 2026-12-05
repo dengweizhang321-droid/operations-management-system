@@ -286,7 +286,8 @@ test("与原模块规则一致的钉子：路径、命名、错误文案、ID �
   // The helper /health fields the probe depends on must keep their names.
   const helper = await readFile(new URL("../tools/tmall-isolated-helper.ts", import.meta.url), "utf8");
   for (const snippet of [
-    "return [...this.slots.values()].map(({ storeKey, workflow, executionId, status, stage }) => ({ storeKey, workflow, executionId, status, stage }));",
+    "return [...this.slots.values()].map(({ storeKey, workflow, executionId, status, stage, taskQueue }) =>",
+    "({ storeKey, workflow, executionId, status, stage, taskQueue: taskQueue === true }));",
     "storeExecutions: slots",
     'route === "/health"',
   ]) assert.ok(helper.includes(snippet), `helper 不再包含：${snippet}`);

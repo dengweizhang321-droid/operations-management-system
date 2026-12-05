@@ -21,13 +21,33 @@ const executionHeader = "x-teruisi-n8n-execution-id";
 const workflowHeader = "x-teruisi-workflow-key";
 const tmallRoutes = new Set(["/plan", "/plan-backfill", "/plan-seven-day-backfill-v1", "/next-day", "/fetch", "/import", "/promotion", "/promotion-direct-v1", "/product-master", "/product-master-direct-v1"]);
 const legacyPrefixes = ["/jd/", "/jd-market/", "/jd-promotion/", "/jd-promotion-cut-meat/", "/jd-logistics/", "/jd-products/", "/tmall-warehouse/", "/jackyun/"];
-export type SlotIdentity = { key: string; storeKey: string | null; workflow: string; executionId: string; scheduledAt?: string };
+export type SlotIdentity = { key: string; storeKey: string | null; workflow: string; executionId: string; scheduledAt?: string;
+  // True only for a slot opened through `runInternalTask` (the backend task-queue
+  // scheduler, never a real n8n execution through the HTTP front door -- see
+  // `isolatedRequestIdentity`, which never sets this). Used only to narrow the
+  // legacy/Tmall mutual exclusion below for two task-queue slots running side by
+  // side (方案.md tmall-daily-task-queue-20261205 §3 item 4); every n8n-origin
+  // slot keeps the exact original exclusion regardless of this flag.
+  taskQueue?: boolean };
 /** Type of `serveIsolatedHelper`'s returned `runInternalTask` (see there for the
  * full admission contract). Exported so a main-thread caller outside this module
  * (the autoimport scheduler) can type its own dependency on it without importing
- * the whole `serveIsolatedHelper` return shape. */
+ * the whole `serveIsolatedHelper` return shape.
+ *
+ * `options.slot` selects which pool slot the task runs under: omitted (or
+ * `{ workflow: "jd" }`-shaped, any non-"tmall" workflow) keeps the original
+ * behaviour -- every jd_* autoimport chain shares the one `legacy` slot,
+ * exactly as before this field existed. `{ workflow: "tmall", storeKey }`
+ * (reserved for the batch-2 Tmall daily runner) instead runs under that
+ * store's own slot, keyed and reported the same way a real n8n Tmall
+ * execution's slot already is (`storeKey` shows up in `/health`'s
+ * `storeExecutions`, same as `tools/tmall-admin-helper-probe.ts` already
+ * reads for the n8n path). `options.timeoutMs` overrides the hung-runner
+ * guard below (default unchanged: 40 minutes, matching jd's existing
+ * callers). */
 export type RunInternalTask = (
-  identity: Omit<SlotIdentity, "key" | "storeKey">, route: string, headers: Record<string, string>,
+  identity: Omit<SlotIdentity, "key" | "storeKey" | "taskQueue">, route: string, headers: Record<string, string>,
+  options?: { slot?: { workflow: "tmall"; storeKey: string }; timeoutMs?: number },
 ) => Promise<{ status: "granted"; response: { status: number; body: unknown } } | { status: "waiting" | "rejected"; reason?: string }>;
 export type HelperSlot = { port: number; token: string; stop: () => Promise<unknown> };
 export type SlotRecord = SlotIdentity & { status: "starting" | "running" | "closing" | "quarantined"; stage: string; ready: Promise<HelperSlot>;
@@ -162,9 +182,24 @@ export class IsolatedHelperSlots {
     if (this.draining()) return identity.scheduledAt
       ? { status: "waiting", reason: "maintenance_wait" }
       : { status: "rejected", reason: "maintenance_requires_plan_anchor_manual_action" };
-    // Preserve existing non-Tmall mutual exclusion. This change does not
-    // authorize JD/Jackyun to overlap their shared resources with Tmall.
-    if (identity.key === "legacy" ? this.slots.size > 0 : this.slots.has("legacy")) {
+    // Preserve existing non-Tmall mutual exclusion for every n8n-origin slot
+    // (legacy jd/jackyun workflows vs. Tmall n8n workflows). This change does
+    // not relax that: it only additionally allows a task-queue-origin legacy
+    // slot (a backend jd_* task, see runInternalTask below) and a
+    // task-queue-origin Tmall store slot (reserved for the batch-2 Tmall
+    // runner) to run side by side, since those two are a different resource
+    // pair (two independent Chromium profiles) from the historical n8n
+    // jackyun/jd <-> Tmall exclusion this check otherwise still enforces
+    // (方案.md tmall-daily-task-queue-20261205 §3 item 4: "仅当...任务表来源...
+    // 才允许同时存在，不要放宽 n8n 来源的互斥"). At this point `active` above is
+    // already known falsy, so "a legacy slot exists" is exactly `this.slots.
+    // has("legacy")` and "any slot exists" is exactly `this.slots.size > 0`,
+    // same as the original unconditional checks -- the carve-out below only
+    // ever skips a slot that is both task-queue-origin itself and paired
+    // with a task-queue-origin `identity`; any n8n-origin slot on either
+    // side still blocks exactly as before.
+    const others = identity.key === "legacy" ? [...this.slots.values()] : (this.slots.has("legacy") ? [this.slots.get("legacy")!] : []);
+    if (others.some(other => !(identity.taskQueue && other.taskQueue))) {
       return { status: "waiting", reason: "legacy_workflow_active" };
     }
     // Refuse new work rather than discard replay protection after a very long
@@ -216,7 +251,17 @@ export class IsolatedHelperSlots {
     return slot;
   }
   summary() {
-    return [...this.slots.values()].map(({ storeKey, workflow, executionId, status, stage }) => ({ storeKey, workflow, executionId, status, stage }));
+    // taskQueue (additive field, 方案.md tmall-daily-task-queue-20261205 §3
+    // item 3): lets a caller of /health (the autoimport scheduler) tell its
+    // own task-queue-origin slot apart from a real n8n execution's slot --
+    // e.g. the shared `legacy` slot being busy with a jackyun n8n workflow
+    // (taskQueue=false/absent) still means "do not claim another jd_* task
+    // this tick", but a legacy slot the scheduler itself put there
+    // (taskQueue=true) is not a reason to abandon a *different* browserGroup's
+    // claim. Always present (false, not omitted) so existing readers that
+    // destructure every field keep seeing a stable shape.
+    return [...this.slots.values()].map(({ storeKey, workflow, executionId, status, stage, taskQueue }) =>
+      ({ storeKey, workflow, executionId, status, stage, taskQueue: taskQueue === true }));
   }
   operatorBusy() { return this.closeReservation !== null; }
 
@@ -545,8 +590,17 @@ export async function serveIsolatedHelper(options: {
      * bookkeeping on the slot's `finish` callback. Only the admission path (skip the
      * n8n gate) differs, not the resulting slot's lifecycle.
      */
-    runInternalTask: (async (identity, route, headers) => {
-      const fullIdentity: SlotIdentity = { ...identity, key: "legacy", storeKey: null };
+    runInternalTask: (async (identity, route, headers, options) => {
+      // 并行调度 (方案.md tmall-daily-task-queue-20261205 §3 item 4): a
+      // `{ workflow: "tmall", storeKey }` caller (reserved for the batch-2
+      // Tmall daily runner) runs under that store's own slot, keyed and
+      // reported exactly like a real n8n Tmall execution's slot; every other
+      // caller keeps running under the one shared `legacy` slot, unchanged.
+      // `taskQueue: true` only narrows the legacy/Tmall exclusion above for
+      // two task-queue-origin slots -- it never affects the n8n front door.
+      const fullIdentity: SlotIdentity = options?.slot
+        ? { ...identity, key: options.slot.storeKey, storeKey: options.slot.storeKey, workflow: "tmall", taskQueue: true }
+        : { ...identity, key: "legacy", storeKey: null, taskQueue: true };
       const decision = pool.claim(fullIdentity);
       if (decision.status !== "granted") return { status: decision.status, reason: decision.reason };
       // Mirrors the HTTP front door's own `/coordination/claim` handling above
@@ -580,11 +634,14 @@ export async function serveIsolatedHelper(options: {
       const slot = pool.admitBusiness(fullIdentity);
       if (!slot) return { status: "rejected", reason: "execution_not_claimed_or_store_mismatch" };
       // Bounded like the legacy n8n run call (30 min) plus headroom, so a hung
-      // runner cannot hold the shared slot and the scheduler forever.
+      // runner cannot hold its slot and the scheduler forever. Caller-overridable
+      // (options?.timeoutMs) for a chain whose own single-attempt budget differs
+      // from jd's 40-minute default (every existing jd_* caller is unaffected:
+      // none passes this option today).
       let timer: ReturnType<typeof setTimeout> | undefined;
       const response = await Promise.race([
         forwardInternal(route, headers, slot),
-        new Promise<{ status: number; body: unknown }>(resolve => { timer = setTimeout(() => resolve({ status: 504, body: { ok: false, error: "autoimport_internal_run_timeout" } }), 40 * 60_000); }),
+        new Promise<{ status: number; body: unknown }>(resolve => { timer = setTimeout(() => resolve({ status: 504, body: { ok: false, error: "autoimport_internal_run_timeout" } }), options?.timeoutMs ?? 40 * 60_000); }),
       ]).finally(() => clearTimeout(timer));
       // Release the slot right away (same route n8n calls last) instead of
       // waiting for the 2-minute inactivity reaper. Best effort.

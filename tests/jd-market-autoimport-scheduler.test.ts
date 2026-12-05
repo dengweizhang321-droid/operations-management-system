@@ -23,6 +23,7 @@ test("CHAIN_ROUTES: jd_market buildHeaders carries every field the runner's head
     planDate: "2026-12-04",
     sources: ["commercial_water_purifier", "commercial_cooking_machine"],
     completedSources: ["commercial_meat_cutter"],
+    browserGroup: "jd",
   });
   assert.ok(headers);
   assert.equal(headers?.["x-teruisi-autoimport-logical-run-id"], "11111111-1111-1111-1111-111111111111");

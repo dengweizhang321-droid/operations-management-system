@@ -27,6 +27,7 @@ test("CHAIN_ROUTES: jd_products buildHeaders carries every field the runner's he
     planDate: "2026-12-05",
     sources: ["product_master", "sku_daily", "spu_daily"],
     completedSources: [],
+    browserGroup: "jd",
   });
   assert.ok(headers);
   assert.equal(headers?.["x-teruisi-autoimport-logical-run-id"], "11111111-1111-1111-1111-111111111111");
@@ -50,6 +51,7 @@ test("CHAIN_ROUTES: jd_products buildHeaders joins only the still-pending source
     planDate: "2026-12-05",
     sources: ["sku_daily"],
     completedSources: ["product_master", "spu_daily"],
+    browserGroup: "jd",
   });
   assert.equal(headers?.["x-teruisi-autoimport-sources"], "sku_daily");
   assert.equal(headers?.["x-teruisi-autoimport-completed-sources"], "product_master,spu_daily");

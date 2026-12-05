@@ -213,6 +213,55 @@ test("legacy workflows retain shared exclusion; disabled/unknown stores cannot a
   assert.deepEqual(starts, ["legacy"]);
 });
 
+test("并行调度: two task-queue-origin slots (legacy jd + a Tmall store) run side by side", async () => {
+  const { pool, starts } = fixture();
+  const legacyTaskQueue = { key: "legacy", storeKey: null, workflow: "jd-logistics", executionId: "autoimport-1", taskQueue: true };
+  const first = pool.claim(legacyTaskQueue);
+  assert.equal(first.status, "granted");
+  await first.slot!.ready;
+  const tmallTaskQueue = { key: "tmall-lili", storeKey: "tmall-lili", workflow: "tmall", executionId: "autoimport-2", taskQueue: true };
+  const second = pool.claim(tmallTaskQueue);
+  assert.equal(second.status, "granted");
+  await second.slot!.ready;
+  assert.deepEqual(new Set(starts), new Set(["legacy", "tmall-lili"]));
+});
+
+test("并行调度: a task-queue-origin legacy slot still blocks an n8n-origin Tmall claim (no taskQueue flag)", async () => {
+  const { pool } = fixture();
+  const legacyTaskQueue = { key: "legacy", storeKey: null, workflow: "jd-logistics", executionId: "autoimport-1", taskQueue: true };
+  const first = pool.claim(legacyTaskQueue);
+  await first.slot!.ready;
+  // The Tmall claim here is n8n-origin (no taskQueue: true) -- the historical
+  // exclusion must still apply even though the legacy slot is task-queue-origin.
+  assert.equal(pool.claim(identity("tmall-lili", "100")).status, "waiting");
+});
+
+test("并行调度: an n8n-origin legacy slot still blocks a task-queue-origin Tmall claim", async () => {
+  const { pool } = fixture();
+  const legacyN8n = { key: "legacy", storeKey: null, workflow: "jackyun", executionId: "500" };
+  const first = pool.claim(legacyN8n);
+  await first.slot!.ready;
+  const tmallTaskQueue = { key: "tmall-lili", storeKey: "tmall-lili", workflow: "tmall", executionId: "autoimport-2", taskQueue: true };
+  assert.equal(pool.claim(tmallTaskQueue).status, "waiting");
+});
+
+test("并行调度: a task-queue-origin Tmall slot still blocks an n8n-origin legacy claim", async () => {
+  const { pool } = fixture();
+  const tmallTaskQueue = { key: "tmall-lili", storeKey: "tmall-lili", workflow: "tmall", executionId: "autoimport-2", taskQueue: true };
+  const first = pool.claim(tmallTaskQueue);
+  await first.slot!.ready;
+  const legacyN8n = { key: "legacy", storeKey: null, workflow: "jd", executionId: "2" };
+  assert.equal(pool.claim(legacyN8n).status, "waiting");
+});
+
+test("并行调度: summary() surfaces taskQueue (true for a task-queue-origin slot, false for an n8n-origin one)", async () => {
+  const { pool } = fixture();
+  const legacyTaskQueue = { key: "legacy", storeKey: null, workflow: "jd-logistics", executionId: "autoimport-1", taskQueue: true };
+  await pool.claim(legacyTaskQueue).slot!.ready;
+  const legacyN8nSummary = pool.summary();
+  assert.deepEqual(legacyN8nSummary.map(slot => ({ storeKey: slot.storeKey, taskQueue: slot.taskQueue })), [{ storeKey: null, taskQueue: true }]);
+});
+
 test("router rejects missing/array identities and never infers Tmall from a legacy route", () => {
   const headers = { "x-teruisi-n8n-execution-id": "123", "x-teruisi-tmall-store-key": "tmall-lili", "x-teruisi-workflow-key": "tmall" };
   assert.deepEqual(isolatedRequestIdentity("/coordination/claim", headers), identity("tmall-lili", "123"));

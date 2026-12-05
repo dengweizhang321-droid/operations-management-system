@@ -28,6 +28,7 @@ test("CHAIN_ROUTES: jd_customer_service buildHeaders carries every field the run
     planDate: "2026-12-05",
     sources: ["rolling_window"],
     completedSources: [],
+    browserGroup: "jd",
   });
   assert.ok(headers);
   assert.equal(headers?.["x-teruisi-autoimport-logical-run-id"], "11111111-1111-1111-1111-111111111111");

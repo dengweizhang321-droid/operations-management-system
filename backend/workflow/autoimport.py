@@ -165,6 +165,14 @@ def _chain_profile(chain: str) -> dict[str, object]:
 SOURCE_RE = re.compile(r"^[a-z_]{1,64}$")
 RULE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 WORKER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
+# 并行调度 (方案.md §3 item 1): the shared Chromium login directory a rule's
+# tasks must run under -- same group never runs two tasks at once, different
+# groups may run concurrently (scheduler caps the global total, see
+# tools/autoimport/scheduler.ts). A rule missing this field defaults to "jd"
+# (every existing chain's rule shares the one legacy Chromium profile), but
+# every rule in autoimport_rules.json is expected to set it explicitly.
+BROWSER_GROUP_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+DEFAULT_BROWSER_GROUP = "jd"
 
 
 def _rules_path() -> Path:
@@ -200,6 +208,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
     rule_key = entry.get("ruleKey")
     chain = entry.get("chain")
     account_key = entry.get("accountKey")
+    browser_group = entry.get("browserGroup", DEFAULT_BROWSER_GROUP)
     sources = entry.get("sources")
     schedule = entry.get("schedule")
     retry = entry.get("retry")
@@ -208,6 +217,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
         not isinstance(rule_key, str) or not RULE_KEY_RE.fullmatch(rule_key)
         or not isinstance(chain, str) or chain not in CHAIN_PROFILES
         or not isinstance(account_key, str) or not account_key
+        or not isinstance(browser_group, str) or not BROWSER_GROUP_RE.fullmatch(browser_group)
         or not isinstance(sources, list) or not sources
         or len(sources) != len(set(sources))
         or any(not isinstance(source, str) or not SOURCE_RE.fullmatch(source) for source in sources)
@@ -224,7 +234,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
     ):
         raise WorkflowApiError("自动导入规则条目字段无效", code="autoimport_rules_invalid", status=503)
     return {
-        "ruleKey": rule_key, "chain": chain, "accountKey": account_key,
+        "ruleKey": rule_key, "chain": chain, "accountKey": account_key, "browserGroup": browser_group,
         "sources": list(sources), "schedule": {"kind": "daily", "at": schedule["at"]},
         "retry": {
             "intervalMinutes": retry["intervalMinutes"], "until": retry["until"],
@@ -537,6 +547,33 @@ def _running_subjects_snapshot(chains: set[str]) -> set[str]:
     )
 
 
+def _running_browser_groups_snapshot(chains: set[str], rules_by_key: dict[str, dict[str, object]], *, locked: bool = False) -> set[str]:
+    """并行调度 (方案.md §3 item 2): read of which browserGroup values
+    currently have a `running` logical run, mirroring
+    _running_subjects_snapshot's own "cheap upfront filter, row-level
+    recheck closes the real race" split in tick_and_claim's candidate loop
+    below. A running row's group is derived from its own
+    plan_summary.ruleKey -> rules_by_key -> browserGroup (the same lookup
+    _retry_budget_exhausted already uses for that row's retry rule), not
+    from a column -- a row whose ruleKey no longer resolves (a rule
+    renamed/removed mid-day) is conservatively treated as occupying no
+    group rather than crashing this tick; _finalize_already_complete_run/
+    _reclaim_stale_running already handle that run's own lifecycle
+    independently of this snapshot. ``locked=True`` is tick_and_claim's own
+    row-level recheck immediately before claiming a candidate (its rows
+    must be locked in the same transaction, exactly like the equivalent
+    subject_key recheck next to it); the default (unlocked) is the cheap
+    upfront filter the candidate query itself is built from."""
+    queryset = AutomationLogicalRun.objects.select_for_update() if locked else AutomationLogicalRun.objects
+    groups: set[str] = set()
+    for plan_summary in queryset.filter(chain_key__in=chains, overall_status="running").values_list("plan_summary", flat=True):
+        rule_key = plan_summary.get("ruleKey") if isinstance(plan_summary, dict) else None
+        rule = rules_by_key.get(rule_key)
+        if rule is not None:
+            groups.add(rule["browserGroup"])
+    return groups
+
+
 def tick_and_claim(worker_id: str) -> dict[str, object] | None:
     """One `claim` call: runs the due-task/recovery/retry tick, then claims the
     oldest pending_claim task whose subject_key has no other task currently
@@ -557,6 +594,7 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
         _expire_stale_pending_tasks(now, today, rules)
         chains = {rule["chain"] for rule in rules}
         running_subjects = _running_subjects_snapshot(chains)
+        running_groups = _running_browser_groups_snapshot(chains, rules_by_key)
         # 阻断2 (任务指令 "领取只发 plan_date == 北京时间今天的任务"): an
         # earlier day's unfinished task was already retired to `failed` by
         # _expire_stale_pending_tasks above in this same tick, so this filter
@@ -579,6 +617,16 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
             not_before = _not_before_at(row)
             if not_before is not None and not_before > now:
                 continue
+            # 并行调度 (方案.md §3 item 2): a rule whose browserGroup already
+            # has a running task is skipped here -- a different group's rule
+            # is still eligible on this same tick, so the loop continues
+            # scanning rather than returning early. Unknown ruleKey (rule
+            # file changed mid-day) falls through to the existing "rule is
+            # None" guard further down, exactly as before this change.
+            row_rule_key = row.plan_summary.get("ruleKey") if isinstance(row.plan_summary, dict) else None
+            row_rule = rules_by_key.get(row_rule_key)
+            if row_rule is not None and row_rule["browserGroup"] in running_groups:
+                continue
             # 阻断 (反审 2026-12 第二轮): running_subjects above was read
             # without a lock, before this candidate's own row was locked by
             # select_for_update -- a second concurrent claim() call (two
@@ -599,6 +647,12 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
                 .exists()
             )
             if already_running:
+                continue
+            # Same defense-in-depth, for this candidate's browserGroup rather
+            # than its subject_key: closes the equivalent race window for the
+            # new group-level exclusion above (the upfront running_groups
+            # snapshot was also read without a lock).
+            if row_rule is not None and row_rule["browserGroup"] in _running_browser_groups_snapshot(chains, rules_by_key, locked=True):
                 continue
             # 阻断 (反审 2026-12 第二轮): every source already succeeded/
             # verified (e.g. report_source closed out every source but the
@@ -688,6 +742,10 @@ def tick_and_claim(worker_id: str) -> dict[str, object] | None:
             "planDate": candidate.plan_date.isoformat(),
             "sources": pending_sources,
             "completedSources": completed_sources,
+            # 并行调度 (方案.md §3 item 2): additive field so the scheduler can
+            # track its own per-group in-flight count without re-deriving the
+            # group from ruleKey/rules_by_key itself.
+            "browserGroup": rule["browserGroup"],
         }
 
 

@@ -200,6 +200,107 @@ class LoadRulesTests(TestCase):
                 autoimport.load_rules()
         self.assertEqual(context.exception.code, "autoimport_rules_invalid")
 
+    def test_browser_group_defaults_to_jd_when_absent(self):
+        rule = {key: value for key, value in RULES["rules"][0].items() if key != "browserGroup"}
+        with _rules_file({"rules": [rule]}):
+            rules = autoimport.load_rules()
+        self.assertEqual(rules[0]["browserGroup"], "jd")
+
+    def test_real_rules_file_has_browser_group_on_every_rule(self):
+        # The checked-in autoimport_rules.json (not the test module's inline
+        # RULES fixture) -- every one of the five already-migrated jd_* chains'
+        # rules must carry an explicit browserGroup="jd" (方案.md §3 item 1:
+        # one shared Chromium login directory for every jd_* chain/account).
+        rules = autoimport.load_rules()
+        self.assertTrue(rules)
+        self.assertEqual({rule["browserGroup"] for rule in rules}, {"jd"})
+
+    def test_rejects_invalid_browser_group(self):
+        for bad_group in ("", "JD", "1jd", "jd store", "jd/store"):
+            bad = {"rules": [{**RULES["rules"][0], "browserGroup": bad_group}]}
+            with _rules_file(bad):
+                with self.assertRaises(WorkflowApiError) as context:
+                    autoimport.load_rules()
+            self.assertEqual(context.exception.code, "autoimport_rules_invalid")
+
+
+class BrowserGroupParallelSchedulingTests(TestCase):
+    """并行调度 (方案.md §3 items 1-2): same browserGroup serializes (one
+    `running` task at a time across every chain/account in that group),
+    different browserGroups may both be `running` at once."""
+
+    def test_different_browser_groups_can_both_be_running_at_once(self):
+        tmall_rule = {
+            "ruleKey": "tmall-yijiu-daily", "chain": "jd_market", "accountKey": "tmall-yijiu",
+            "browserGroup": "tmall-yijiu", "sources": ["commercial_water_purifier"],
+            "schedule": {"kind": "daily", "at": "11:00"},
+            "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True,
+        }
+        rules = {"rules": [MARKET_RULE, tmall_rule]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 0)):
+            jd_claim = autoimport.tick_and_claim("helper-5791")
+            tmall_claim = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(jd_claim)
+        self.assertIsNotNone(tmall_claim)
+        self.assertEqual(jd_claim["ruleKey"], "jd-market-ranking-daily")
+        self.assertEqual(tmall_claim["ruleKey"], "tmall-yijiu-daily")
+        self.assertEqual(
+            {AutomationLogicalRun.objects.get(logical_run_id=c["logicalRunId"]).overall_status for c in (jd_claim, tmall_claim)},
+            {"running"},
+        )
+
+    def test_same_browser_group_different_chains_and_accounts_still_serializes(self):
+        # jd_logistics and jd_market both default to browserGroup "jd" here
+        # (via MARKET_RULE/LOGISTICS_RULE, distinct chains, distinct
+        # accountKeys) -- the group, not chain or subject_key, is what
+        # must block the second claim.
+        rules = {"rules": [LOGISTICS_RULE, MARKET_RULE]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            first = autoimport.tick_and_claim("helper-5791")
+            second = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        self.assertNotEqual(first["chain"], None)
+
+    def test_group_frees_up_for_the_next_claim_after_report_final(self):
+        rules = {"rules": [LOGISTICS_RULE, MARKET_RULE]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            first = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+            autoimport.report_final(first["logicalRunId"], first["attemptId"], {"kind": "final", "outcome": "failed"})
+            second = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first["logicalRunId"], second["logicalRunId"])
+
+    def test_group_frees_up_after_abandon(self):
+        # Single rule (no other rule sharing the group) isolates this test to
+        # the abandon-delay behaviour itself, unaffected by group freeing.
+        rules = {"rules": [MARKET_RULE]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            first = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_abandon(first["logicalRunId"], first["attemptId"], {"reason": "lock_busy"})
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))  # 5-minute abandon delay still applies
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 36)):
+            second = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(second)
+        self.assertEqual(second["logicalRunId"], first["logicalRunId"])
+
+    def test_group_frees_up_after_heartbeat_stale_reclaim(self):
+        # Single rule (no other rule sharing the group) isolates this test to
+        # the heartbeat-stale reclaim behaviour itself: the same logical run,
+        # not a different one, becomes claimable again once reclaimed.
+        rules = {"rules": [MARKET_RULE]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            first = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(first)
+        # Jump forward past HEARTBEAT_STALE_AFTER (15 minutes) with no
+        # heartbeat; _reclaim_stale_running returns the run to pending_claim
+        # and frees its group.
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 46)):
+            second = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(second)
+        self.assertEqual(second["logicalRunId"], first["logicalRunId"])
+
 
 class JdLogisticsUnchangedBehaviourTests(TestCase):
     """The pre-existing jd_logistics pilot's behaviour must be byte-identical
@@ -268,8 +369,14 @@ class JdPromotionRuleTests(TestCase):
     through the single aggregate `daily_gap` source."""
 
     def test_due_task_created_for_both_promotion_rules_with_daily_gap_module_key(self):
+        # Both promotion rules share browserGroup "jd" (方案.md §3 item 1: one
+        # shared Chromium login directory for every jd_* chain/account), so a
+        # second claim cannot be granted while the first is still `running` --
+        # finish the first (report_final) before the second becomes claimable.
         with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
             first = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+            autoimport.report_final(first["logicalRunId"], first["attemptId"], {"kind": "final", "outcome": "failed"})
             second = autoimport.tick_and_claim("helper-5791")
         self.assertIsNotNone(first)
         self.assertIsNotNone(second)
@@ -373,13 +480,17 @@ class JdPromotionRuleTests(TestCase):
 
     def test_both_promotion_rules_claim_once_each_never_twice(self):
         """Both equipment and cutmeat rules are due at the same instant and
-        each has a distinct accountKey (subject_key), so both get claimed on
-        the first two calls; a third call finds nothing left to claim. This
-        only verifies the backend's own per-subject_key exclusion -- the
-        scheduler's shared 'legacy' coordination slot (not exercised here) is
-        what actually serializes the two Chromium runs one after another."""
+        each has a distinct accountKey (subject_key), but both share
+        browserGroup "jd" (方案.md §3 item 1: one shared Chromium login
+        directory for every jd_* chain/account) -- so only one of them is
+        claimable at a time, never both at once, even though their
+        subject_keys differ. The second becomes claimable only once the
+        first's attempt has finished and freed the group; a third call then
+        finds nothing left to claim."""
         with _rules_file(PROMOTION_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 4, 11, 0)):
             first = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))  # group "jd" still busy
+            autoimport.report_final(first["logicalRunId"], first["attemptId"], {"kind": "final", "outcome": "failed"})
             second = autoimport.tick_and_claim("helper-5791")
             third = autoimport.tick_and_claim("helper-5791")
         self.assertIsNotNone(first)
@@ -529,8 +640,12 @@ class JdCustomerServiceRuleTests(TestCase):
     pairing, empty credential-risk set."""
 
     def test_due_task_created_for_both_rules_with_rolling_window_module_key(self):
+        # Both rules share browserGroup "jd" (方案.md §3 item 1), so the
+        # second becomes claimable only once the first's attempt finishes.
         with _rules_file(CUSTOMER_SERVICE_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 0)):
             first = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+            autoimport.report_final(first["logicalRunId"], first["attemptId"], {"kind": "final", "outcome": "failed"})
             second = autoimport.tick_and_claim("helper-5791")
         self.assertIsNotNone(first)
         self.assertIsNotNone(second)
@@ -655,8 +770,17 @@ class JdProductsRuleTests(TestCase):
         )
 
     def test_four_products_rules_claim_once_each_never_twice(self):
+        # All four rules share browserGroup "jd" (方案.md §3 item 1), so only
+        # one is ever claimable at a time; report_final each one before the
+        # next becomes claimable.
+        claims = []
         with _rules_file(PRODUCTS_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 0)):
-            claims = [autoimport.tick_and_claim("helper-5791") for _ in range(4)]
+            for _ in range(4):
+                claimed = autoimport.tick_and_claim("helper-5791")
+                self.assertIsNotNone(claimed)
+                self.assertIsNone(autoimport.tick_and_claim("helper-5791"))  # group "jd" still busy
+                autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "failed"})
+                claims.append(claimed)
             fifth = autoimport.tick_and_claim("helper-5791")
         self.assertTrue(all(claims))
         self.assertIsNone(fifth)
