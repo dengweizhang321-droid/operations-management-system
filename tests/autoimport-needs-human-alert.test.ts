@@ -29,7 +29,7 @@ function payload(args: readonly string[]) {
   return JSON.parse(Buffer.from(args[args.indexOf("-PayloadBase64") + 1], "base64").toString("utf8"));
 }
 
-test("launches the existing PS1/DWS transport with exact payload and hidden detached arguments", async () => {
+test("launches the existing PS1/DWS transport with exact payload and hidden non-detached arguments", async () => {
   const h = harness();
   const order: string[] = [];
   await withNeedsHumanAlert(task, async () => { order.push("accepted"); }, {
@@ -39,7 +39,7 @@ test("launches the existing PS1/DWS transport with exact payload and hidden deta
   assert.equal(h.calls[0].command, "pwsh.exe");
   assert.deepEqual(h.calls[0].args.slice(0, 7), ["-NoProfile", "-NonInteractive", "-File",
     path.join(process.cwd(), "tools", "n8n-manual-action-alert.ps1"), "-TaskQueue", "-Execute", "-PayloadBase64"]);
-  assert.deepEqual(h.calls[0].options, { windowsHide: true, detached: true, stdio: "ignore" });
+  assert.deepEqual(h.calls[0].options, { windowsHide: true, stdio: "ignore" });
   assert.deepEqual(payload(h.calls[0].args), { ...task, errorClass: human.errorClass });
   assert.equal(h.children[0].unrefs, 1);
   assert.ok((await readFile(h.calls[0].args[3], "utf8")).includes("[switch]$TaskQueue"));
@@ -132,4 +132,17 @@ test("real Tmall runner retains final when spawn fails; SOURCE_NOT_READY does no
     plan: async () => { throw new TmallPipelineError("SOURCE_NOT_READY", "SOURCE_NOT_READY：NO_DATA_ROWS"); } });
   assert.equal(failed.outcome, "failed");
   assert.equal(spawns, 1);
+});
+
+test("real pwsh spawn with the production options runs the task-queue preview (no -Execute, nothing sent)", { skip: process.platform !== "win32" }, async () => {
+  const { spawn } = await import("node:child_process");
+  const script = path.join(process.cwd(), "tools", "n8n-manual-action-alert.ps1");
+  const encoded = Buffer.from(JSON.stringify({ ...task, errorClass: "MANUAL_ACTION_CHALLENGE" }), "utf8").toString("base64");
+  const child = spawn("pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", script, "-TaskQueue", "-PayloadBase64", encoded],
+    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  child.stdout.on("data", chunk => { stdout += chunk; });
+  const code = await new Promise<number | null>(resolve => child.once("close", resolve));
+  assert.equal(code, 0);
+  assert.match(stdout, /local_preview/);
 });

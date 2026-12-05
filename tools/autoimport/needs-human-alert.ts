@@ -4,7 +4,7 @@ import path from "node:path";
 export type NeedsHumanTask = { ruleKey: string; planDate: string; logicalRunId: string; attemptId: string };
 type ReportEvent = { kind: string; outcome?: string; errorClass?: string };
 export type AlertSpawn = (command: string, args: readonly string[], options: {
-  windowsHide: true; detached: true; stdio: "ignore";
+  windowsHide: true; stdio: "ignore";
 }) => Pick<ChildProcess, "once" | "unref">;
 export type NeedsHumanAlertDependencies = {
   /** The helper's existing projectRoot. In the bundle its controlled rewrite
@@ -37,7 +37,7 @@ export async function notifyNeedsHuman(task: NeedsHumanTask, event: ReportEvent,
     }), "utf8").toString("base64");
     const child = (deps.spawn ?? spawn)("pwsh.exe", [
       "-NoProfile", "-NonInteractive", "-File", script, "-TaskQueue", "-Execute", "-PayloadBase64", payload,
-    ], { windowsHide: true, detached: true, stdio: "ignore" });
+    ], { windowsHide: true, stdio: "ignore" });
     child.once("error", logFailure);
     child.once("close", (code, signal) => { if (code !== 0 || signal) logFailure(); });
     child.unref();
