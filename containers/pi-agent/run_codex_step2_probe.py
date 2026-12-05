@@ -107,7 +107,14 @@ def main():
         call_number = turn_call_counts[turn_id]
         body = record['body']
         for tool in body.get('tools', []):
-            seen_tools.add(tool.get('name') if tool.get('type') == 'function' else '[%s]' % tool.get('type'))
+            if tool.get('type') == 'function':
+                seen_tools.add(tool.get('name'))
+            else:
+                # Namespace tools (e.g. mcp__teruisi, multi_agent_v1) are
+                # recorded as "namespace:<name>" so the summary can tell
+                # them apart from a flat function and check for the exact
+                # expected namespace name (check: mcp__teruisi present).
+                seen_tools.add('%s:%s' % (tool.get('type'), tool.get('name')))
         response_id = 'resp-' + uuid.uuid4().hex
         if call_number == 1:
             # First model call of this turn: instruct an exec_command call.
@@ -127,22 +134,25 @@ def main():
             write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
             return
         if call_number == 2:
-            # Second call of this turn: now ask the model to use the MCP
-            # tool once, still via a function_call (mcp__teruisi__<tool>),
-            # so the test can also observe the real MCP naming format
-            # (contract step 2, check c) and a non-trivial tools/call round.
-            mcp_tool_name = next((t['name'] for t in body.get('tools', []) if t.get('type') == 'function' and 'teruisi_ping' in t.get('name', '')), None)
-            if mcp_tool_name:
+            # Second call of this turn: ask the model to use the MCP tool
+            # once. Real Codex 0.172.0 exposes MCP tools as a single
+            # namespace entry {"type":"namespace","name":"mcp__teruisi",
+            # "tools":[{"type":"function","name":"<raw tool name>",...}]},
+            # not as flat mcp__teruisi__<tool> functions. The matching
+            # function_call therefore carries both "namespace" and the raw
+            # tool "name" (contract step 2, check c/corrected per the real
+            # MCP handshake fix).
+            namespace_tool = next((t for t in body.get('tools', []) if t.get('type') == 'namespace' and t.get('name') == 'mcp__teruisi'), None)
+            mcp_raw_tool_name = next((t['name'] for t in (namespace_tool or {}).get('tools', []) if 'teruisi_ping' in t.get('name', '')), None)
+            if mcp_raw_tool_name:
                 call_id = 'call-' + uuid.uuid4().hex
+                call_item = {'type': 'function_call', 'id': 'item-2', 'call_id': call_id, 'namespace': 'mcp__teruisi', 'name': mcp_raw_tool_name, 'arguments': '{}'}
                 events = [
                     {'event': 'response.created', 'data': {'type': 'response.created', 'response': {'id': response_id}}},
-                    {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0,
-                        'item': {'type': 'function_call', 'id': 'item-2', 'call_id': call_id, 'name': mcp_tool_name, 'arguments': '{}'}}},
-                    {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0,
-                        'item': {'type': 'function_call', 'id': 'item-2', 'call_id': call_id, 'name': mcp_tool_name, 'arguments': '{}'}}},
+                    {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0, 'item': call_item}},
+                    {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0, 'item': call_item}},
                     {'event': 'response.completed', 'data': {'type': 'response.completed', 'response': {'id': response_id,
-                        'output': [{'type': 'function_call', 'call_id': call_id, 'name': mcp_tool_name, 'arguments': '{}'}],
-                        'usage': {'input_tokens': 11, 'output_tokens': 4, 'total_tokens': 15}}}},
+                        'output': [call_item], 'usage': {'input_tokens': 11, 'output_tokens': 4, 'total_tokens': 15}}}},
                 ]
                 write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
                 return
@@ -253,7 +263,8 @@ def main():
     print('mcp calls:', mcp_call_count[0])
     print('tools seen by provider:', sorted(seen_tools))
     print('has web_search:', any('web_search' in t for t in seen_tools))
-    print('has multi_agent_v1 or [namespace]-shaped entries:', [t for t in seen_tools if 'multi_agent' in t or t.startswith('[')])
+    print('has multi_agent_v1 namespace:', any(t == 'namespace:multi_agent_v1' for t in seen_tools))
+    print('has mcp__teruisi namespace (check: namespace tool shape):', any(t == 'namespace:mcp__teruisi' for t in seen_tools))
     # check (d): any path other than /v1/responses and /mcp (notably
     # /v1/models, /v1/responses/compact) would show up here, since the
     # forwarder's only non-local_reject routes are those two.
@@ -268,9 +279,21 @@ def main():
         print(f'  turn {turn}: agent_message exact match to fake output_text concatenation ->', bool(matched))
     host_errors = [r for r in records if r.get('t') == 'host_error']
     print('host_error records:', host_errors)
+    mcp_tools_list_calls = [r for r in records if r.get('t') == 'http_request' and r.get('route') == 'mcp'
+        and (r.get('body') or {}).get('method') == 'tools/list']
+    print('mcp tools/list requests (check: Codex actually called tools/list):', len(mcp_tools_list_calls))
     mcp_tool_calls_made = [r for r in records if r.get('t') == 'http_request' and r.get('route') == 'mcp'
         and (r.get('body') or {}).get('method') == 'tools/call']
-    print('mcp tools/call requests (check c, naming format):', [c['body'] for c in mcp_tool_calls_made])
+    print('mcp tools/call requests (check: Codex dispatched the namespace call to MCP):', [c['body'] for c in mcp_tool_calls_made])
+    # Per the coordinator's real-hardware finding: the --json envelope type
+    # stays item.started/item.completed, and it is the nested item's own
+    # type that is "mcp_tool_call" (server/tool/arguments/result/status),
+    # the same pattern command_execution and agent_message already follow.
+    mcp_tool_call_events = [r for r in records if r.get('t') == 'codex_event'
+        and (r['event'].get('item') or {}).get('type') == 'mcp_tool_call']
+    print('mcp_tool_call-shaped codex_events (check: event stream has mcp_tool_call):', len(mcp_tool_call_events))
+    for event in mcp_tool_call_events:
+        print('  ', json.dumps(event)[:300])
     with open('step2-probe-records.jsonl', 'w', encoding='utf-8') as handle:
         for record in records:
             handle.write(json.dumps(record) + '\n')

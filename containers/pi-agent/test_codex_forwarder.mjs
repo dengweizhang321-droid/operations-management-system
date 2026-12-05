@@ -54,11 +54,47 @@ test('MCP initialize is answered locally without reaching the runner', async () 
     forwarder.beginTurn({ turnId: 't1', token: 'tok', onHttpRequest: () => assert.fail('initialize must not reach runner'), onLocalReject: () => {} });
     const res = await fetch(url(forwarder, '/mcp'), {
       method: 'POST', headers: { authorization: 'Bearer tok' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'initialize', params: {} }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
     });
     assert.equal(res.status, 200);
+    // mcp-session-id must be present (real WSL probe: the real Codex MCP
+    // client expects one on the initialize response).
+    assert.ok(res.headers.get('mcp-session-id'));
     const body = await res.json();
-    assert.deepEqual(body, { jsonrpc: '2.0', id: 7, result: { serverInfo: { name: 'teruisi', version: '1' }, capabilities: { tools: {} } } });
+    assert.deepEqual(body, { jsonrpc: '2.0', id: 7, result: { protocolVersion: '2025-06-18', serverInfo: { name: 'teruisi', version: '1' }, capabilities: { tools: { listChanged: false } } } });
+  });
+});
+
+test('MCP initialize defaults protocolVersion when the client omits it', async () => {
+  await withForwarder(async (forwarder) => {
+    forwarder.beginTurn({ turnId: 't1', token: 'tok', onHttpRequest: () => assert.fail('initialize must not reach runner'), onLocalReject: () => {} });
+    const res = await fetch(url(forwarder, '/mcp'), {
+      method: 'POST', headers: { authorization: 'Bearer tok' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    const body = await res.json();
+    assert.equal(body.result.protocolVersion, '2025-06-18');
+  });
+});
+
+test('MCP initialize issues a different session id on each turn', async () => {
+  await withForwarder(async (forwarder) => {
+    forwarder.beginTurn({ turnId: 't1', token: 'tok-1', onHttpRequest: () => {}, onLocalReject: () => {} });
+    const first = await fetch(url(forwarder, '/mcp'), {
+      method: 'POST', headers: { authorization: 'Bearer tok-1' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    const firstSessionId = first.headers.get('mcp-session-id');
+    forwarder.endTurn('t1');
+    forwarder.beginTurn({ turnId: 't2', token: 'tok-2', onHttpRequest: () => {}, onLocalReject: () => {} });
+    const second = await fetch(url(forwarder, '/mcp'), {
+      method: 'POST', headers: { authorization: 'Bearer tok-2' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    const secondSessionId = second.headers.get('mcp-session-id');
+    assert.ok(firstSessionId);
+    assert.ok(secondSessionId);
+    assert.notEqual(firstSessionId, secondSessionId);
   });
 });
 

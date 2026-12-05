@@ -108,7 +108,15 @@ export function start({ host = '127.0.0.1', port = 0, keepaliveIntervalMs = KEEP
     const id = rpc && typeof rpc === 'object' ? rpc.id : null;
     const method = rpc && typeof rpc === 'object' ? rpc.method : undefined;
     if (method === 'initialize') {
-      writeJson(res, 200, { jsonrpc: '2.0', id, result: { serverInfo: { name: 'teruisi', version: '1' }, capabilities: { tools: {} } } });
+      // MCP requires protocolVersion in the initialize result (echo the
+      // client's requested version, or the latest known one if it didn't
+      // send one); omitting it is why Codex silently dropped this server
+      // and never called tools/list in the first real-WSL probe.
+      // listChanged:false and a session id on the response header are
+      // both things the real Codex MCP client expects to see.
+      const protocolVersion = (rpc.params && rpc.params.protocolVersion) || '2025-06-18';
+      res.setHeader('mcp-session-id', randomUUID());
+      writeJson(res, 200, { jsonrpc: '2.0', id, result: { protocolVersion, serverInfo: { name: 'teruisi', version: '1' }, capabilities: { tools: { listChanged: false } } } });
       return;
     }
     if (method === 'notifications/initialized' || method === 'ping') { res.writeHead(202).end(); return; }

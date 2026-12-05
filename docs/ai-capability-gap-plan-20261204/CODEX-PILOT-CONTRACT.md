@@ -138,7 +138,7 @@ bearer_token_env_var = "TERUISI_LOCAL_TOKEN"
   2. `model_max_output_tokens` 这个字段名在 0.172.0 **完全不存在**（试过 `max_output_tokens`、`model_max_tokens`、`model_output_tokens_max`、`output_max_tokens`、`model.max_output_tokens` 等拼法均被拒绝或报类型错误）。`codex exec --json` 下该值无法通过 `-c` 控制；Django `model_relay` 已经在 Responses 请求体里原样传真实的 `max_output_tokens`（4.2 第 4 步），所以 `turn_start.model.maxTokens` 不再下发到 `-c`，不是能力缺口。
   3. 其余键名（`model_context_window`、`model_reasoning_effort`、`web_search`、`model_provider`、`model_providers.teruisi.*`、`features.*`、`project_doc_max_bytes`、`check_for_update_on_startup`、`hide_agent_reasoning`、`approval_policy`、`sandbox_mode`、`wire_api`、`env_key`、`stream_idle_timeout_ms`、`developer_instructions`）均用 `--strict-config` 核实存在、不报错。
   4. `[features].multi_agent` 在 0.172.0 已标记 deprecated（提示改用 `[agents].enabled`/`features.multi_agent_v2`），但仍然生效：实测工具列表里没有 `multi_agent_v1`（`--disable multi_agent` 配合 `-c features.multi_agent=false` 仍能关闭），deprecated 不等于失效，本次不改方案，留给完整接入阶段评估是否换新字段。
-  5. **MCP 工具暴露存疑，待确认（未解决，推翻 4.3 假设的可能性较高）：** 用真实 `codex exec --json` + 自建 Responses/MCP 假端点反复验证，`tools` 数组里始终只有 `exec_command`、`write_stdin`、`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`、`request_user_input`、`view_image`、`get_goal`、`create_goal`、`update_goal`（`tool_search` 禁用时还有，启用时多一个 `multi_agent_v1` namespace，其余不变）。无论 `features.tool_search` 开或关，Codex **都没有**对已声明 `capabilities.tools={}` 的 `[mcp_servers.teruisi]` 调用过 `tools/list`；手动让假端点直接返回一个 `function_call{name:"mcp__teruisi__teruisi_ping"}` 时，Codex 本地报 `error=unsupported call: mcp__teruisi__teruisi_ping` 并从未请求 `/mcp` 的 `tools/call`。`list_mcp_resources`/`read_mcp_resource` 是 MCP **resources** 原语（只读静态资源），不是 `tools/call` 原语。这意味着 4.3 节"`tools/list` 结果里的 MCP 工具以 `mcp__teruisi__<tool>` 形式出现、模型可直接函数调用"的假设，在 `exec --json` + `wire_api="responses"` 下目前找不到实测证据支持；不排除需要 `app-server`（D1 已停用）或另一种尚未试出的配置组合才能打开。**在找到确切方法前，不要按 4.3 现状实现 Django 的 MCP 转发，先由用户/Opus 决定：要继续试其他配置组合，还是把 MCP 工具能力移到完整接入阶段。**
+  5. **MCP 工具暴露，已解决（原因是转发程序的 initialize 握手不完整，不是 Codex 本身不支持）。** 最初用真实 `codex exec --json` + 自建 Responses/MCP 假端点反复验证时，`tools` 数组里始终只有 `exec_command`、`write_stdin`、`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`、`request_user_input`、`view_image`、`get_goal`、`create_goal`、`update_goal`，从未出现 MCP 业务工具，且 Codex 从未对 `[mcp_servers.teruisi]` 调用 `tools/list`。用户本机排查确认：转发程序 `initialize` 的结果**缺 `protocolVersion`**（MCP 规范要求必须有）且没有 `mcp-session-id` 响应头，Codex 因此把这个 MCP 服务器丢弃，从不进入下一步。补上 `protocolVersion`（回显请求值，缺省 `"2025-06-18"`）、`capabilities:{tools:{listChanged:false}}`、`mcp-session-id` 响应头后，Codex 正常走完 `initialize → notifications/initialized → GET /mcp（开 SSE，405 也能继续）→ tools/list → …→ DELETE` 整套握手。详见 `codex-forwarder.mjs` 的 `initialize` 处理和 4.2/4.3/3.6 的修正。
 
 ### 2.4 codex 命令行
 - 首轮：`codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --cd /workspace/work -c ... -`
@@ -241,7 +241,8 @@ runner → 容器（写 stdin）：
 | `turn.started` | `{type:'agent_start'}`，phase→running |
 | `item.started{item:{type:'command_execution',id,command}}` | `{type:'tool_execution_start', toolName:'exec_command', toolCallId:id, command:截断 4000 字}` |
 | `item.completed{item:{type:'command_execution',id,command,aggregated_output,exit_code,status}}` | `{type:'tool_execution_end', toolName:'exec_command', toolCallId:id, command:截断 4000, output:尾部截断 8000, exitCode, status}` |
-| `item.completed{item:{type:'mcp_tool_call',server,tool,status}}` | `{type:'tool_execution_end', toolName:'system_tool', name:tool, status}`；对应 started 映射为 start |
+| `item.started{item:{type:'mcp_tool_call',server,tool,arguments}}` | `{type:'tool_execution_start', toolName:'system_tool', name:tool, server, arguments}` |
+| `item.completed{item:{type:'mcp_tool_call',server,tool,arguments,result,error,status}}` | `{type:'tool_execution_end', toolName:'system_tool', name:tool, server, arguments, result, error, status}` |
 | `item.completed{item:{type:'file_change',changes:[{path,kind}]}}` | `{type:'tool_execution_end', toolName:'file_change', changes:前 50 条}` |
 | `item.completed{item:{type:'agent_message',text}}` | `{type:'assistant_message', text}` |
 | `item.*{item:{type:'reasoning'}}` | 丢弃（不落库，与 Pi 的 thinking 一致） |
@@ -249,6 +250,8 @@ runner → 容器（写 stdin）：
 | `turn.completed{usage}` | `{type:'codex_usage', usage}`（只作展示；账以 Django 为准，见 4.3） |
 | `turn.failed` / `error` | `{type:'error', code:'codex_turn_failed'}`，`self.error='codex_turn_failed'` |
 | 其他未知类型 | `{type:'codex_unmapped', codexType:<type 截断 64>}` |
+
+**`mcp_tool_call` 实测确认（2026-12-06，真实 WSL 容器 + 修复后的 MCP 握手，见第六节步骤 2）：** 用户本机实测并由本次 WSL 探针复现：`--json` 事件外层 type 仍是 `item.started`/`item.completed`（与 `command_execution`、`agent_message` 同一套包装），嵌套的 `item.type` 是 `mcp_tool_call`，带 `server`、`tool`、`arguments`、`result{content,structured_content}`、`error`、`status`。调用链路：模型发 `function_call{namespace:"mcp__teruisi",name:"<原始工具名>",arguments}` → Codex 本地先发 MCP 的 `tools/call`（`params.name` 是原始工具名，不带 `mcp__teruisi__` 前缀）→ 收到结果后才产生这一对 `item.started`/`item.completed` 事件，同一轮内再发一次 `/v1/responses` 带 `function_call_output`。
 
 `turn_exit` 到达时：
 - `aborted:true` → `error='aborted'`；
@@ -315,14 +318,12 @@ Django 侧对应关系不变：runner 回 `status:'unknown'` → worker `freeze(
 - 流结束却没有终态事件：抛 `InvalidProviderResponse("sse_terminal_order")`，dispatch 记 unknown，`freeze`。
 - 逐字旁路规则见 4.2a。
 
-`tool_policy` 放行规则：
-- `tools` 必须是列表，长度 ≤ 128；每项必须是对象，且 `type=="function"`。其他类型（`web_search`、`namespace`、`custom`、`local_shell`、`image_generation`、`tool_search` 等）一律拒绝，错误码 `pi_codex_tool_rejected`（403）。dispatch 状态记 completed + error_code，不调用供应商，是已知拒绝。
-- function 名称分两类：
-  - 内置白名单 `CODEX_BUILTIN = {"exec_command","write_stdin","request_user_input","view_image","get_goal","create_goal","update_goal"}`；
-  - MCP 名称，形如 `mcp__teruisi__<tool>`，其中 `<tool>` 必须属于本轮 `mcp` 目录（4.3 的 `tools/list` 结果）。确切格式以第六节步骤 2 抓包为准。
-  - 白名单外的名称一律拒绝。
+`tool_policy` 放行规则（第六节步骤 2 实测修正，2026-12-06：Codex 0.172.0 把 MCP 工具包成**一个 namespace**，不是逐个 `mcp__teruisi__<tool>` 形式的 function，见 4.3）：
+- `tools` 必须是列表，长度 ≤ 128；每项必须是对象，且 `type` 只能是 `"function"` 或 `"namespace"`。其他类型（`web_search`、`custom`、`local_shell`、`image_generation`、`tool_search` 等）一律拒绝，错误码 `pi_codex_tool_rejected`（403）。dispatch 状态记 completed + error_code，不调用供应商，是已知拒绝。
+- `type=="function"` 的名称必须属于内置白名单 `CODEX_BUILTIN = {"exec_command","write_stdin","request_user_input","view_image","get_goal","create_goal","update_goal"}`；白名单外的 function 一律拒绝。
+- `type=="namespace"` 只放行**恰好一个**，且 `name` 必须精确等于 `"mcp__teruisi"`；它的 `tools` 字段里每一项都必须是 `type=="function"`，且 `name` 必须属于本轮 `mcp` 目录（4.3 的 `tools/list` 结果，按原始工具名精确匹配，不加任何前缀）。校验失败（非法内层结构、工具名不在目录里）一律拒绝整个请求，不做"剔除部分"的降级处理。
+- 其它 namespace 一律拒绝，包括 `multi_agent_v1`（0.172.0 里是 namespace 类型，所以配置层仍要关掉 `features.multi_agent`，见 7.1，这条规则是双重保险，不是唯一防线）。
 - 只校验 schema 是对象（`passive(schema,32000)`），不重写描述和 schema。
-- `multi_agent_v1` 在 0.172.0 里是 namespace 类型，会被上面的规则拒绝，所以配置层必须关掉 `features.multi_agent`。见 7.1。
 
 ### 4.2a 逐字显示（用户已定：要逐字出现）
 
@@ -362,6 +363,8 @@ Django 侧对应关系不变：runner 回 `status:'unknown'` → worker `freeze(
 
 ### 4.3 MCP 入口（kind=`codex_mcp`）
 请求：`{...IDENTITY, kind:"codex_mcp", requestId, capability, admission, mcp:{method, params}}`
+
+**命名说明（第六节步骤 2 实测修正，2026-12-06）：** 这里的 `tools/list`/`tools/call` 是标准 MCP JSON-RPC，`name` 永远是本模块 `catalog()` 给出的原始工具名，不带任何前缀；这一层本身不需要改。需要改的是 Codex 那一侧怎么把这些工具交给模型——Codex 0.172.0 把它们包成**一个 namespace** `{"type":"namespace","name":"mcp__teruisi","tools":[{"type":"function","name":"<原始工具名>",...}]}` 发给模型，不是逐个 `mcp__teruisi__<tool>` 形式的 function；模型调用时的 `function_call` 带 `namespace:"mcp__teruisi"` 和原始 `name`，Codex 收到后才本地发出标准的 `tools/call{name:"<原始工具名>"}`。放行规则在 4.2 的 `tool_policy`。
 
 `mcp()` 处理：
 - `method=="tools/list"`：`_, readonly = catalog(principal)`，**不传 operation**，因此不包含 `pi_native` 代理树工具和 `pi_business` 工具。再用 `pi_selection.filter_catalog(readonly, pi_selection.for_operation(op))` 过滤，排除 `CODEX_MCP_EXCLUDED = {"get_pi_dataset_export"}`（文件类工具，见 7.4）。返回 `{"tools":[{"name","description"[:8000],"inputSchema"}]}`。
@@ -404,7 +407,7 @@ Django 侧对应关系不变：runner 回 `status:'unknown'` → worker `freeze(
 - `tool_execution_start/end` 在保留 `name` 的基础上扩展：
   - `toolName` 为 `exec_command` 时，追加 `command`（≤4000）、`exitCode`（int 或 null）、`output`（≤8000，尾部截断）、`status`；
   - 为 `file_change` 时，追加 `changes`（≤50 条，每条 `{path ≤512, kind}`）；
-  - 为 `system_tool` 时，追加 `tool`（≤160）。
+  - 为 `system_tool` 时，追加 `tool`（≤160）、`server`（≤160）、`arguments`（≤8 KiB，JSON 原样）、`result`（≤8 KiB，JSON 原样，`content`/`structured_content`）、`error`（≤2000，只记文本）、`status`。
   - 所有新字段都要先过 `passive(..., 64 KiB)`。
   - Pi 的事件里没有这些键，行为不变。
 - `codex_usage` 记为 `service.event(session,"usage",{"inputTokens","cachedInputTokens","outputTokens","reasoningTokens"}, current)`，只作展示。
@@ -412,7 +415,7 @@ Django 侧对应关系不变：runner 回 `status:'unknown'` → worker `freeze(
 - `codex_thread`、`codex_unmapped` 丢弃，不落 PiEvent。
 
 ### 4.8 测试（backend/ai_assistant/test_pi_codex.py，新增）
-- `tool_policy`：拒绝 web_search、namespace、custom，也拒绝不在白名单的 function；放行 7 个内置工具和本轮目录中的 `mcp__teruisi__*`；拒绝时不调用供应商（mock transport 断言没有调用）。
+- `tool_policy`：拒绝 web_search、custom、local_shell、image_generation、tool_search，也拒绝不在白名单的 function；放行 7 个内置工具和恰好一个 `name=="mcp__teruisi"` 的 namespace（内层 function 名称属于本轮目录）；拒绝 `multi_agent_v1` 及其它任何 namespace；namespace 内层出现目录外工具名或非 function 类型时整体拒绝；拒绝时不调用供应商（mock transport 断言没有调用）。
 - `model_relay`：
   - 非 Responses 条目被拒；
   - body 只改了 `model` 和 `stream`，其余字段逐字节相等；
@@ -514,7 +517,7 @@ Django 侧对应关系不变：runner 回 `status:'unknown'` → worker `freeze(
 | 7.15 | 逐字旁路每 0.25 秒写一次 PiEvent，Codex 一轮可能有几十个模型回合，事件表增长比 Pi 快 | `pi_public_text.py` | 节流参数与 Pi 相同，试点接受 | 否 |
 | 7.16 | 真实中转的 SSE 中 `output_item.added` 可能不在 delta 之前，或者缺少 `output_index` | 供应商差异 | 4.2a 遇到这种情况按 unknown 处理并冻结（安全但会中断）。步骤 7 的第一轮即可发现；如有必要，改为"缺 item 时按 output_index 隐式建 messageId" | 出现时再定 |
 | 7.13 | 方案表建议固定 0.174.0，探针用的是 0.172.0 | 方案第三节 | 契约固定 0.172.0 | 否（如要 0.174.0 需重跑探针） |
-| 7.17 | **新发现，未解决。** 第六节步骤 2 实测：无论 `features.tool_search` 开关如何，`codex exec --json`（`wire_api="responses"`）发给中转的 `tools` 数组里从未出现任何 `tools/list`/`tools/call` 来源的函数名；配置的 `[mcp_servers.teruisi]` 在 `initialize` 之外从未被请求过 `tools/list`。手动让假端点直接发一个 `function_call{name:"mcp__teruisi__<tool>"}`，Codex 本地判定 `unsupported call`，也没有转发到 `/mcp`。只有 MCP **resources** 原语（`list_mcp_resources`/`read_mcp_resource`/`list_mcp_resource_templates`）出现在工具表里，这是只读静态资源接口，不是业务工具调用接口 | 2.3 实测修正第 5 条、真实 WSL 探针与本机复现（codex-cli 0.172.0） | 4.3 节"MCP 工具以 `mcp__teruisi__<tool>` 形式暴露给模型"目前没有实测证据。**没有强行按 4.3 现状实现**：Django 层的 `pi_codex.mcp()` 处理函数和 `tool_policy` 里 MCP 名称放行逻辑是第 4 步的工作，建议第 4 步开工前先确认此问题的答案，否则可能做了不会被调用的代码路径 | **要用户/Opus 决定**：继续排查 0.172.0 的 MCP 暴露方式（可能需要查官方文档或换 app-server），还是把试点范围收缩为"不支持 MCP 业务工具，只用内置 exec_command 等"，第二种情况需要重新评估 4.3/4.8 的工作量 |
+| 7.17 | **已解决。** 最初发现：无论 `features.tool_search` 开关如何，`codex exec --json`（`wire_api="responses"`）发给中转的 `tools` 数组里从未出现任何 MCP 业务工具，配置的 `[mcp_servers.teruisi]` 在 `initialize` 之外从未被请求过 `tools/list`，只有 MCP resources 原语出现在工具表里 | 2.3 实测修正第 5 条、真实 WSL 探针与本机复现（codex-cli 0.172.0） | 根因是 `codex-forwarder.mjs` 的 `initialize` 结果缺 `protocolVersion`（MCP 规范要求必须有）且没有 `mcp-session-id` 响应头，Codex 把这个服务器直接丢弃，从不进入下一步。补上这两项后，Codex 正常完成 `initialize → notifications/initialized → GET /mcp → tools/list → …→ DELETE` 握手，并在模型决定调用时发出 MCP 的 `tools/call`。同时查清 MCP 工具的真实暴露形状：**不是** `mcp__teruisi__<tool>` 这种逐个 function，而是**一个 namespace** `{"type":"namespace","name":"mcp__teruisi","tools":[{"type":"function","name":"<原始工具名>",...}]}`；模型调用时 `function_call` 带 `namespace:"mcp__teruisi"` 和原始 `name`；对应事件是 `item.started`/`item.completed{item:{type:'mcp_tool_call',server,tool,arguments,result,error,status}}`。4.2 的 `tool_policy`、3.6 的事件映射、4.3 的描述已按实测改正，不再假设逐个 function 命名 | 已解决，不需要用户决定 |
 
 ## 八、工作量估计
 
