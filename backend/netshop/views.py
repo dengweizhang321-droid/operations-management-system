@@ -166,6 +166,20 @@ def product_insights_detail(request: HttpRequest) -> JsonResponse:
         return _error(error, "商品经营详情读取失败")
 
 
+@require_GET
+def jd_sku_erp_lookup(request: HttpRequest) -> JsonResponse:
+    from .jd_sku_erp_lookup import read_jd_sku_erp_lookup, validate_lookup_query
+    try:
+        principal = _principal(request)
+        _platforms(principal, ["京东"])
+        shop_name = request.GET.get("shopName")
+        spec = validate_lookup_query(request.GET.getlist("skuId"), shop_name)
+        payload = read_jd_sku_erp_lookup(spec)
+        return _json(payload, revision=payload["sourceRevision"])
+    except Exception as error:
+        return _error(error, "京东SKU对应ERP货品查询失败")
+
+
 def _json(
     payload: object,
     status: int = 200,

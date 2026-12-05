@@ -1,7 +1,8 @@
 "use client";
+import { useEffect, useState } from "react";
 import type { AiGenerationOptions } from "@/lib/ai/model-generation";
 
-export default function AiModelGenerationFields({ value, protocol, maxTokens, onMaxTokensChange, onChange, temperatureMilli, onTemperatureChange }: { value: AiGenerationOptions; protocol: string; maxTokens?: number; onMaxTokensChange?: (value: number) => void; temperatureMilli: number; onTemperatureChange: (value: number) => void; onChange: (value: AiGenerationOptions) => void }) {
+export default function AiModelGenerationFields({ value, protocol, maxTokens, onMaxTokensChange, onChange, temperatureMilli, onTemperatureChange, onPricingValidityChange }: { value: AiGenerationOptions; protocol: string; maxTokens?: number; onMaxTokensChange?: (value: number) => void; temperatureMilli: number; onTemperatureChange: (value: number) => void; onChange: (value: AiGenerationOptions) => void; onPricingValidityChange?: (valid: boolean) => void }) {
   function set<K extends keyof AiGenerationOptions>(key: K, next: AiGenerationOptions[K]) { onChange({ ...value, [key]: next }); }
   const anthropic = protocol === "anthropic";
   const responses = !anthropic && value.openaiApiMode === "responses";
@@ -38,5 +39,61 @@ export default function AiModelGenerationFields({ value, protocol, maxTokens, on
     {value.reasoningFormat === "anthropic_budget" && <label><span>思考预算 Token</span><input type="number" min={1} step={1} value={value.thinkingBudgetTokens} onChange={e => set("thinkingBudgetTokens", Number(e.target.value))} /><small>可自由填写；必须小于最大输出，给最终正文留出空间。</small></label>}
     {!anthropic && !responses && <label className="checkbox-field"><input type="checkbox" checked={value.includeStreamUsage} onChange={e => set("includeStreamUsage", e.target.checked)} /><span>请求流式 Token 用量</span><small>端点须支持 stream_options.include_usage；未返回用量时显示“未报告”。</small></label>}
     <label className="ai-model-system-prompt"><span>附加系统提示词</span><textarea rows={3} maxLength={8000} value={value.systemPrompt} placeholder="业务背景、分析重点、回复风格…" onChange={e => set("systemPrompt", e.target.value)} /><small>适用于该模型的业务背景与风格；系统数据权限和工具规则始终生效。</small></label>
+    <AiModelPricingFields value={value.pricing} onChange={pricing => onChange({ ...value, pricing })} onValidityChange={onPricingValidityChange} />
   </>;
+}
+
+// B2: inputPerMillion and outputPerMillion are a pair -- both empty means
+// "not priced" (submits no pricing key at all, identical to today's
+// behavior); both filled is the only other accepted state. One filled and
+// the other empty is never silently treated as a 0 rate -- it is flagged,
+// left uncommitted (onChange is not called, so the parent's pricing value
+// stays at whatever it last was -- not what the visible input boxes show),
+// and reported via onValidityChange(false) so the caller can actually
+// block form submission on it; an inline error alone does not stop a
+// submit that reads the parent's stale committed value. Cached-read and
+// cache-write rates are each independently optional: empty means "use
+// inputPerMillion for that component" (see cost_exact_cents() on the
+// backend), not "not priced".
+function AiModelPricingFields({ value, onChange, onValidityChange }: { value: AiGenerationOptions["pricing"]; onChange: (next: AiGenerationOptions["pricing"]) => void; onValidityChange?: (valid: boolean) => void }) {
+  const [inputText, setInputText] = useState(value?.inputPerMillion != null ? String(value.inputPerMillion) : "");
+  const [outputText, setOutputText] = useState(value?.outputPerMillion != null ? String(value.outputPerMillion) : "");
+  const [cachedText, setCachedText] = useState(value?.cachedInputPerMillion != null ? String(value.cachedInputPerMillion) : "");
+  const [cacheWriteText, setCacheWriteText] = useState(value?.cacheWritePerMillion != null ? String(value.cacheWritePerMillion) : "");
+  function commit(nextInput: string, nextOutput: string, nextCached: string, nextCacheWrite: string) {
+    const inputEmpty = !nextInput.trim();
+    const outputEmpty = !nextOutput.trim();
+    const mixed = inputEmpty !== outputEmpty;
+    onValidityChange?.(!mixed);
+    if (inputEmpty && outputEmpty) { onChange(null); return; }
+    if (mixed) return; // Wait for the other required field before committing.
+    const parsed = (text: string) => Number(text);
+    onChange({
+      currency: "CNY",
+      inputPerMillion: parsed(nextInput),
+      outputPerMillion: parsed(nextOutput),
+      cachedInputPerMillion: nextCached.trim() === "" ? null : parsed(nextCached),
+      cacheWritePerMillion: nextCacheWrite.trim() === "" ? null : parsed(nextCacheWrite),
+    });
+  }
+  const mixedRequired = (!inputText.trim()) !== (!outputText.trim());
+  // The caller (parent form) tracks validity across remounts; this
+  // component always remounts fresh (keyed on which model is being
+  // edited) seeded from already-valid stored data, so report "valid" once
+  // on mount to clear any stale false left over from a previous edit
+  // target the user abandoned mid-correction.
+  useEffect(() => { onValidityChange?.(!mixedRequired); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return <div className="ai-model-section-title">
+    <strong>单价（元 / 百万 Token，可选）</strong>
+    <small>输入单价和输出单价必须同时留空（表示不计价）或同时填写；缓存读取与缓存写入可单独留空，表示按输入单价计。</small>
+    {mixedRequired && <p role="alert" className="inventory-feedback inventory-feedback-error">输入单价和输出单价必须同时填写，不能只填一项；留空视为不计价，保存按钮已停用直到修正。</p>}
+    <label><span>输入单价</span><input type="number" min={0} step={0.0001} placeholder="留空表示不计价" value={inputText}
+      onChange={e => { setInputText(e.target.value); commit(e.target.value, outputText, cachedText, cacheWriteText); }} /></label>
+    <label><span>输出单价</span><input type="number" min={0} step={0.0001} placeholder="留空表示不计价" value={outputText}
+      onChange={e => { setOutputText(e.target.value); commit(inputText, e.target.value, cachedText, cacheWriteText); }} /></label>
+    <label><span>缓存读取单价</span><input type="number" min={0} step={0.0001} placeholder="留空按输入单价计" value={cachedText}
+      onChange={e => { setCachedText(e.target.value); commit(inputText, outputText, e.target.value, cacheWriteText); }} /></label>
+    <label><span>缓存写入单价</span><input type="number" min={0} step={0.0001} placeholder="留空按输入单价计" value={cacheWriteText}
+      onChange={e => { setCacheWriteText(e.target.value); commit(inputText, outputText, cachedText, e.target.value); }} /></label>
+  </div>;
 }

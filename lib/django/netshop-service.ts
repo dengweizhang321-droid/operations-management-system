@@ -14,6 +14,7 @@ export const NETSHOP_PROMOTION_INSIGHTS_PATH = "/api/netshop/promotion-insights"
 export const NETSHOP_PROMOTION_INSIGHTS_DETAIL_PATH = "/api/netshop/promotion-insights/detail";
 export const NETSHOP_PRODUCT_INSIGHTS_PATH = "/api/netshop/product-insights";
 export const NETSHOP_PRODUCT_INSIGHTS_DETAIL_PATH = "/api/netshop/product-insights/detail";
+export const NETSHOP_JD_SKU_ERP_LOOKUP_PATH = "/api/netshop/jd-sku-erp-lookup";
 export const NETSHOP_COMPARISON_INSIGHTS_PATH = "/api/netshop/comparison-insights";
 export const NETSHOP_STORE_PANORAMA_PATH = "/api/netshop/store-panorama";
 export const NETSHOP_OVERVIEW_PATH = "/api/netshop/overview";
@@ -41,6 +42,7 @@ const STATIC_PATHS = new Set([
   NETSHOP_PROMOTION_INSIGHTS_DETAIL_PATH,
   NETSHOP_PRODUCT_INSIGHTS_PATH,
   NETSHOP_PRODUCT_INSIGHTS_DETAIL_PATH,
+  NETSHOP_JD_SKU_ERP_LOOKUP_PATH,
   NETSHOP_COMPARISON_INSIGHTS_PATH,
   NETSHOP_STORE_PANORAMA_PATH,
   NETSHOP_PRODUCTS_PATH,

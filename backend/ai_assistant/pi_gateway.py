@@ -226,6 +226,22 @@ def _model(payload, op, principal):
     usage_with_context = dict(value.get("usage") or {})
     if isinstance(value.get("context"), dict):
         usage_with_context["context"] = value["context"]
+    # B2: priced from this one dispatch's own usage. Unlike Chat (whose
+    # execution_json already holds one accumulated total per turn, rounded
+    # once there), a Pi session can run many separate model dispatches, each
+    # its own row -- the cost summary (model_cost_summary.py) adds them back
+    # up across potentially many dispatches. Storing a per-dispatch
+    # ROUNDED cost would repeat the same "many cheap rounds round to zero"
+    # loss Chat's exact-accumulation fix avoids, just at the dispatch level
+    # instead of the round level. So this stores the exact fractional cent
+    # amount (4 decimal places -- plenty of precision for a per-million-
+    # token rate, and keeps usage_json small), and the summary accumulates
+    # those exact values across dispatches, rounding only once at the end.
+    from .model_capabilities import cost_exact_cents, options as generation_options, price_version as pricing_version, usage_numbers
+    exact_cost = cost_exact_cents(model, usage_numbers(value.get("usage")))
+    if exact_cost is not None:
+        usage_with_context["costExactCents"] = round(exact_cost, 4)
+        usage_with_context["priceVersion"] = pricing_version(generation_options(model)["pricing"])
     return result, usage_with_context, value.get("providerRequestId", "")
 
 

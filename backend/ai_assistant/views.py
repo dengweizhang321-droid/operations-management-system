@@ -243,6 +243,7 @@ def _dispatch(request, path=""):
             r"datasets(?:/[a-z][a-z0-9_]{0,63})?": {"GET"},
             r"datasets/[a-z][a-z0-9_]{0,63}/query": {"POST"},
             r"models|channels|space/(?:profiles|templates)": {"GET", "POST", "DELETE"},
+            r"model-costs": {"GET"},
             r"conversations": {"GET", "PATCH", "DELETE"},
             r"chat|memories|sandbox|agent-jobs|workflow-runs|space/jobs": {
                 "GET",
@@ -335,7 +336,7 @@ def _dispatch(request, path=""):
                 principal, write=writer and not (model_admin_read or chat_status_read) and
                     root not in {"consumer", "artifacts", "reports"}
             )
-        if root in {"models", "channels", "prompt-settings", "dingtalk-settings", "dingtalk-schedules", "market-v2-cap-approvals"} or parts[:2] in [
+        if root in {"models", "model-costs", "channels", "prompt-settings", "dingtalk-settings", "dingtalk-schedules", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
         ]:
@@ -761,6 +762,10 @@ def read(parts, params, principal):
                 "scope": principal.scope,
             },
         }
+    if root == "model-costs":
+        fields(params, set())
+        from . import model_cost_summary
+        return model_cost_summary.summary(principal)
     if root == "channels":
         return {
             "items": [

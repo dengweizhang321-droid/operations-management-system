@@ -74,7 +74,7 @@ def workspace_record(session, workspace):
 def usage_record(session):
     from .pi_models import PiDispatch
     from .models import AiModels
-    from .model_capabilities import options, usage_numbers
+    from .model_capabilities import options, round_cents, usage_numbers
     rows = list(PiDispatch.objects.filter(operation__session=session, operation__generation=session.generation, kind="model")
         .order_by("-created_at", "id").values("id", "operation_id", "status", "usage_json", "operation__model_id", "operation__model_version")[:101])
     model_ids = {row["operation__model_id"] for row in rows[:100]}
@@ -101,15 +101,36 @@ def usage_record(session):
                     "contextWindowTokens": win,
                     "contextPercent": min(100, round((est / win) * 100)),
                 }
+        # B2: costExactCents/priceVersion were written into usage_json at
+        # dispatch time (pi_gateway._model()), priced from that call's own
+        # usage with the model configuration in effect then -- read back
+        # here rather than recomputed, so an exported item always matches
+        # what was actually billed even if the model's price changes
+        # later. Stored as an exact (unrounded) fractional-cent amount so
+        # that summing several dispatches (the "cost" total below) and
+        # rounding once avoids losing money to repeated round-per-dispatch
+        # truncation; this one item's own displayed figure is rounded only
+        # for display. The existing "cost"/"costStatus" field names here
+        # predate B2 and are kept as-is; only their value (previously
+        # always None/"not_configured") now reflects a configured price.
+        item_exact_cost = raw_usage.get("costExactCents")
+        item_exact_cost = item_exact_cost if type(item_exact_cost) in (int, float) and not isinstance(item_exact_cost, bool) else None
         items.append({"dispatchId": row["id"], "operationId": row["operation_id"], "modelId": model_id,
             "modelVersion": row["operation__model_version"], "modelConfigName": model.name if model else None,
-            "modelName": model.model_name if model else None, "modelMetadataStatus": "matched_version" if model else "historical_version_unavailable", "status": row["status"], **measured, "cost": None,
-            "costStatus": "unknown" if row["status"] in {"sent", "unknown"} else "not_configured"})
+            "modelName": model.model_name if model else None, "modelMetadataStatus": "matched_version" if model else "historical_version_unavailable", "status": row["status"], **measured,
+            "cost": round_cents(item_exact_cost) if item_exact_cost is not None else None,
+            "costStatus": "unknown" if row["status"] in {"sent", "unknown"} else "priced" if item_exact_cost is not None else "not_configured",
+            "_exactCost": item_exact_cost})
     totals = {key: sum(item[key] for item in items if item[key] is not None) for key in ("inputTokens", "outputTokens", "reasoningTokens")}
+    priced_items = [item for item in items if item["_exactCost"] is not None]
+    total_exact_cost = sum(item["_exactCost"] for item in priced_items) if priced_items else None
+    for item in items:
+        del item["_exactCost"]
     return {"source": "django_model_dispatch_ledger", "window": "latest_100_dispatches", "hasMore": len(rows)>100, "items": items,
         "knownTokenTotals": totals, "missingUsageDispatches": sum(item["inputTokens"] is None or item["outputTokens"] is None for item in items),
         **({"latestContext": latest_context} if latest_context else {}),
-        "cost": None, "costStatus": "unknown" if any(item["status"] in {"sent", "unknown"} for item in items) else "not_configured"}
+        "cost": round_cents(total_exact_cost) if total_exact_cost is not None else None,
+        "costStatus": "unknown" if any(item["status"] in {"sent", "unknown"} for item in items) else "priced" if priced_items else "not_configured"}
 
 
 def _workspace(session):
