@@ -563,12 +563,10 @@ class ChatSkillMentionTests(TestCase):
         )
 
     def test_unknown_skill_mention_errors_without_dispatching(self):
-        # Review finding 1: an unknown/disabled/out-of-domain id depends on
-        # mutable library state, so it is checked after the replay receipt
-        # lookup (and so after the receipt and user message already exist) --
-        # unlike the pure-syntax errors (bad format, too many, duplicate,
-        # empty remaining question), which stay ahead of it. No provider call
-        # is ever made either way.
+        # An unknown/disabled/out-of-domain id depends on mutable library
+        # state, so it is checked after the replay receipt lookup -- but
+        # before the new receipt, user message and daily quota are written,
+        # so a rejected mention leaves no conversation trace or quota use.
         patches = self.run_chat([])
         with patches[0], patches[1], patches[2], patches[3] as http:
             with self.assertRaises(AiError) as caught:
@@ -578,6 +576,8 @@ class ChatSkillMentionTests(TestCase):
                 )
             self.assertEqual(caught.exception.code, "invalid_request")
             self.assertEqual(http.call_count, 0)
+        self.assertFalse(m.AiChatRequestReceipts.objects.filter(client_request_id="skill-unknown").exists())
+        self.assertFalse(m.AiConversationMessages.objects.filter(content__contains="问题").exists())
 
     def test_out_of_domain_skill_mention_errors(self):
         # Review finding 2: a named skill bypassing keyword matching must not

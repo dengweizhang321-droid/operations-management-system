@@ -1397,6 +1397,17 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 raise AiError("当前模型不支持该思考强度")
             from .pi_workspace import effective_model
             model = effective_model(model, thinking_level)
+        skill_library_snapshot = None
+        if mentioned_skill_ids is not None and not shortcut:
+            # Validate /skill: mentions after the replay lookup above but
+            # before the receipt, user message and daily quota are written,
+            # so a rejected mention leaves no trace and costs no quota.
+            from . import report_library
+            skill_library_snapshot = report_library.snapshot()
+            report_library.validate_skill_mentions(
+                mentioned_skill_ids,
+                [entry for entry in transport.catalog(principal, surface) if entry["name"] != PROMOTION_TOOL],
+                library=skill_library_snapshot)
         if not shortcut:
             transport.limit_request_budget(generation_options(model)["taskTimeoutMs"] / 1000)
             active = m.AiChatRequestReceipts.objects.filter(
@@ -1483,9 +1494,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                           promotion_locator=prior_state["locator"] if promotion_allowed and prior_state else None))
             from . import prompt_settings, report_library
             guidance_snapshot = prompt_settings.snapshot()
-            library_snapshot = report_library.snapshot()
-            if scheduled_analysis is None and dingtalk_session is None:
-                report_library.validate_skill_mentions(mentioned_skill_ids, eligible_tools, library=library_snapshot)
+            library_snapshot = skill_library_snapshot or report_library.snapshot()
             used_guidance_domains = set()
             total = 0
             per_tool = {}
