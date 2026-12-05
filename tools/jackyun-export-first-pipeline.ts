@@ -64,7 +64,10 @@ export type JackyunExportFirstPlan = JackyunDateContext & {
   exportTransport?: typeof jackyunWebSessionTransport | typeof jackyunDirectTransport | typeof jackyunApiTransport;
   completedAt?: string;
 };
-type Policy = {
+// Exported for the same reason as `paths` above (方案.md
+// jackyun-daily-task-queue-20261206 §3): the shape `readBoundHandoff`/
+// `runImports`/`verifyImports` require as their `policy` parameter.
+export type Policy = {
   version: string;
   browser: { downloadDirectory: string; allowedDownloadHosts: string[]; controller: { profileDirectory: string } };
 };
@@ -93,7 +96,13 @@ export type ExportFirstDependencies = {
 };
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const nowOf = (deps: ExportFirstDependencies) => (deps.now?.() ?? new Date()).toISOString();
-function paths(root: string) {
+// Exported so `tools/autoimport/jackyun-daily-runner.ts` (plan B task-queue
+// executor, 方案.md jackyun-daily-task-queue-20261206) can compute the exact
+// same `outputs/jackyun-import-runs` / `outputs/jackyun-browser-events`
+// physical directories `runApiExports`/`runJackyunDownload`/`readBoundHandoff`
+// are hardwired to -- never a second, diverging path convention. Only the
+// export keyword changed here; the function body is unmoved and unchanged.
+export function paths(root: string) {
   return {
     outputRoot: path.join(root, "outputs", "jackyun-import-runs"),
     eventRoot: path.join(root, "outputs", "jackyun-browser-events"),
@@ -194,7 +203,12 @@ export function assertExportFirstAction(plan: JackyunExportFirstPlan, executionI
   if (!allowed[action]?.includes(plan.phase)) throw new Error("工作流阶段不匹配，已拒绝跳步或不明确的恢复。");
 }
 
-async function readBoundHandoff(root: string, plan: JackyunExportFirstPlan, policy: Policy, module: JackyunModule) {
+// Exported for the same reason as `paths` above (方案.md
+// jackyun-daily-task-queue-20261206 §3 item 1/3): the task-queue runner's own
+// "already downloaded, handoff checks out" per-module skip reuses this exact
+// validation, never a re-typed copy. Only the export keyword changed; body
+// unmoved and unchanged.
+export async function readBoundHandoff(root: string, plan: JackyunExportFirstPlan, policy: Policy, module: JackyunModule) {
   const rawHandoff = await readFile(handoffPath(root, plan, module));
   const handoff = JSON.parse(rawHandoff.toString("utf8").replace(/^\uFEFF/, "")) as BrowserHandoff;
   if (!isDeepStrictEqual(jackyunDateContext(handoff), jackyunDateContext(plan)) || handoff.schemaVersion !== 2 || handoff.runId !== plan.runId || handoff.module !== module
@@ -268,7 +282,12 @@ export async function verifyFreshRestartHandoff(root: string, plan: JackyunExpor
   return (await readBoundHandoff(root, plan, policy, module)).handoff;
 }
 
-async function runImports(root: string, plan: JackyunExportFirstPlan, policy: Policy, dryRun: boolean, deps: ExportFirstDependencies, importRecovery?: ImportRecoveryBinding) {
+// Exported for the same reason as `paths` above (方案.md
+// jackyun-daily-task-queue-20261206 §3 item 3): the task-queue runner's
+// "dry-run validate -> real import" per-module step reuses this exact
+// sequence (五表严格顺序 + 库存成本源). Only the export keyword changed; body
+// unmoved and unchanged.
+export async function runImports(root: string, plan: JackyunExportFirstPlan, policy: Policy, dryRun: boolean, deps: ExportFirstDependencies, importRecovery?: ImportRecoveryBinding) {
   // This full revalidation happens before the first upload, including on retries.
   const bound = new Map<JackyunModule, BrowserHandoff>();
   for (const moduleKey of jackyunExportOrder) bound.set(moduleKey, (await readBoundHandoff(root, plan, policy, moduleKey)).handoff);
@@ -325,7 +344,12 @@ export async function verifyJackyunPreparedImports(root: string, plan: JackyunEx
   }
 }
 
-async function verifyImports(root: string, plan: JackyunExportFirstPlan, policy: Policy, deps: ExportFirstDependencies) {
+// Exported for the same reason as `paths` above (方案.md
+// jackyun-daily-task-queue-20261206 §3 item 3): the task-queue runner's final
+// recheck reuses this exact `verifyJackyunModuleArtifact` +
+// `verifyPublishedJackyunBatches` sequence. Only the export keyword changed;
+// body unmoved and unchanged.
+export async function verifyImports(root: string, plan: JackyunExportFirstPlan, policy: Policy, deps: ExportFirstDependencies) {
   const runDirectory = path.join(paths(root).outputRoot, plan.runId);
   const manifest = await readJsonFile<{ modules: Record<JackyunModule, JackyunArtifactManifestModule> }>(path.join(runDirectory, "run-manifest.json"));
   const modules = [];
