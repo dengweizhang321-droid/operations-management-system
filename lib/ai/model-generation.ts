@@ -4,6 +4,19 @@ export const MAX_AI_CHAT_SECONDS = 1_000_000;
 export const AI_CHAT_RELAY_TIMEOUT_MS = null;
 export const MAX_AI_REPLY_CHARACTERS = 524288;
 export const MAX_AI_STREAM_BYTES = 32 * 1024 * 1024;
+// B2: optional per-model unit price, CNY per million tokens. Omitted or null
+// means "not priced" -- leaving this out of a save must not change the
+// backend's stored generation options or its capability-probe fingerprint
+// (see model_capabilities.py's options()/validate()).
+export type AiModelPricing = {
+  currency: "CNY";
+  inputPerMillion: number;
+  outputPerMillion: number;
+  cachedInputPerMillion: number | null;
+  // Anthropic-only cache-write rate (cache_creation_input_tokens). Null means
+  // "use inputPerMillion for this component" -- see cost_exact_cents().
+  cacheWritePerMillion: number | null;
+};
 export type AiGenerationOptions = {
   openaiApiMode?: "chat_completions" | "responses";
   structuredOutputSupport?: "none" | "json_schema";
@@ -13,6 +26,7 @@ export type AiGenerationOptions = {
   reasoningFormat: "default" | "thinking" | "reasoning_effort" | "anthropic_budget" | "anthropic_adaptive";
   reasoningEffort: "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   thinkingBudgetTokens: number; includeStreamUsage: boolean; systemPrompt: string;
+  pricing?: AiModelPricing | null;
 };
 export const DEFAULT_AI_GENERATION: AiGenerationOptions = {
   contextWindowTokens: 128000, taskTimeoutMs: MAX_AI_CHAT_SECONDS * 1000, outputTokenParameter: "max_tokens",
@@ -38,6 +52,9 @@ export type AiExecutionInfo = {
   cachedInputTokens?: number | null; cacheWriteTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;
   stopReason?: string; outputTruncated?: boolean;
+  // B2: whole CNY cents for this turn's priced provider calls, or null when
+  // the model has no configured price (or no call reported usable usage).
+  costCents?: number | null; priceVersion?: string;
   // execution_json is capped at 16384 bytes by ai_execution_bound
   // (ai_assistant/migrations/0009_model_generation_capabilities.py:10). When the
   // citations do not fit, prompt_settings.fit_evidence() first drops each rule's

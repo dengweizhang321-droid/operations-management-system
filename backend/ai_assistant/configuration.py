@@ -111,6 +111,9 @@ def model_record(row, *, available=False):
     result["capabilityProbe"] = capability_probes.record(row)
     if capability_probes.stored(row):
         result["lastTestResult"] = capability_probes.summary(row)
+    thinking_levels = capability_probes.thinking_levels_record(row)
+    if thinking_levels is not None:
+        result["thinkingLevelsProbe"] = thinking_levels
     return result
 
 

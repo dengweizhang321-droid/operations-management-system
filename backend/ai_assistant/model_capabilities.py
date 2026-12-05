@@ -2,7 +2,7 @@
 import json
 import math
 import re
-from .policy import AiError, canonical, fields, integer, text, choice, boolean
+from .policy import AiError, canonical, digest, fields, integer, text, choice, boolean
 
 MAX_REPLY_CHARACTERS = 524288
 MAX_PROVIDER_BYTES = 8 * 1024 * 1024
@@ -19,14 +19,66 @@ DEFAULTS = {
 }
 
 
+PRICING_CURRENCIES = {"CNY"}
+
+
+def _pricing_decimal_places_ok(value):
+    # Reject beyond 4 decimal places without binary-float rounding noise:
+    # round-trip through str() at 4 digits and compare as text, not value.
+    return float(f"{value:.4f}") == value
+
+
+def validate_pricing(value):
+    """Optional per-model unit price, in CNY per million tokens.
+
+    None (the key absent or explicitly null) means "not priced" and must
+    leave every existing digest and behavior unchanged -- validate() only
+    calls this when the caller actually sent the key.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"currency", "inputPerMillion", "outputPerMillion", "cachedInputPerMillion", "cacheWritePerMillion"}:
+        raise AiError("模型单价结构无效")
+    if value["currency"] not in PRICING_CURRENCIES:
+        raise AiError("模型单价币种无效")
+    result = {"currency": value["currency"]}
+    for key in ("inputPerMillion", "outputPerMillion"):
+        amount = value[key]
+        if type(amount) not in (int, float) or isinstance(amount, bool) or amount < 0 or amount != amount or amount in (float("inf"), float("-inf")):
+            raise AiError(f"模型单价 {key} 无效")
+        if not _pricing_decimal_places_ok(amount):
+            raise AiError(f"模型单价 {key} 最多 4 位小数")
+        result[key] = amount
+    # cachedInputPerMillion (cache reads) and cacheWritePerMillion (cache
+    # writes, Anthropic only) are each optional -- null means "use
+    # inputPerMillion for this component" (see cost_exact_cents()).
+    for key in ("cachedInputPerMillion", "cacheWritePerMillion"):
+        rate = value[key]
+        if rate is not None:
+            if type(rate) not in (int, float) or isinstance(rate, bool) or rate < 0 or rate != rate or rate in (float("inf"), float("-inf")):
+                raise AiError(f"模型单价 {key} 无效")
+            if not _pricing_decimal_places_ok(rate):
+                raise AiError(f"模型单价 {key} 最多 4 位小数")
+        result[key] = rate
+    return result
+
+
 def options(model):
     try:
         value = json.loads(getattr(model, "generation_options_json", "{}"))
-        if not isinstance(value, dict) or set(value) - (set(DEFAULTS) | {"openaiApiMode"}): raise ValueError()
+        if not isinstance(value, dict) or set(value) - (set(DEFAULTS) | {"openaiApiMode", "pricing"}): raise ValueError()
         # Older saves used the database boolean helper and persisted JSON 0/1.
         # Normalize only that stored legacy representation, not request input.
         if type(value.get("includeStreamUsage")) is int and value["includeStreamUsage"] in (0, 1):
             value["includeStreamUsage"] = bool(value["includeStreamUsage"])
+        # "pricing" is intentionally NOT defaulted here the way every other
+        # key is: a model that never configured a price must round-trip
+        # through options() -> validate() (the save path re-validates
+        # body.get("generationOptions", options(row)) when the caller omits
+        # generationOptions) without ever gaining a literal "pricing": None
+        # in its stored JSON, or every such untouched save would change its
+        # row and invalidate the untouched-config guarantee. Callers read it
+        # with cfg.get("pricing"), which is None either way when absent.
         return {**DEFAULTS, "taskTimeoutMs": 260000, **value}  # Preserve pre-option configurations.
     except (ValueError, TypeError) as error:
         raise AiError("模型生成参数损坏，请重新保存配置", "invalid_request", 400) from error
@@ -35,8 +87,14 @@ def options(model):
 def validate(value, *, protocol, max_tokens, reasoning_mode):
     if not isinstance(value, dict):
         raise AiError("生成参数必须为对象")
-    fields(value, set(DEFAULTS) | {"openaiApiMode"})
-    result = {**DEFAULTS, **value}
+    fields(value, set(DEFAULTS) | {"openaiApiMode", "pricing"})
+    # Only touch the key when the caller actually sent it. Writing a literal
+    # "pricing": None into every saved row would change the canonical JSON
+    # (and therefore the capability-probe fingerprint digest) for every model
+    # that never configured a price -- forbidden by this change's contract.
+    has_pricing = "pricing" in value
+    pricing_input = value.get("pricing")
+    result = {**DEFAULTS, **{k: v for k, v in value.items() if k != "pricing"}}
     api_mode = choice(value.get("openaiApiMode", "chat_completions"), ["chat_completions", "responses"], "OpenAI 请求协议")
     if api_mode == "responses" and protocol != "openai_compatible":
         raise AiError("Responses 仅适用于 OpenAI 协议")
@@ -54,6 +112,8 @@ def validate(value, *, protocol, max_tokens, reasoning_mode):
     result["includeStreamUsage"] = bool(boolean(result["includeStreamUsage"], "流式用量统计"))
     result["systemPrompt"] = text(result["systemPrompt"], "附加系统提示词", 8000, empty=True)
     result["structuredOutputSupport"] = choice(result["structuredOutputSupport"], ["none", "json_schema"], "正文结构化输出支持")
+    if has_pricing:
+        result["pricing"] = validate_pricing(pricing_input)
     reserve = max(2048, math.ceil(result["contextWindowTokens"] * .05))
     if max_tokens + reserve + 1024 > result["contextWindowTokens"]:
         raise AiError("上下文窗口须容纳最大输出、安全余量及至少 1024 Token 输入空间")
@@ -252,6 +312,90 @@ def fit_context(model, transcript, system, tools):
         raise AiError("当前问题与工具结果超过上下文预算，请增大上下文窗口、减小输出额度或缩小查询范围", "ai_context_budget_exceeded", 400)
     return frames, {"estimatedInputTokens": used, "contextWindowTokens": window, "reservedOutputTokens": model.max_tokens,
                     "droppedMessages": dropped, "tokenCountMethod": "utf8-estimate"}
+
+
+def price_version(pricing):
+    """First 12 hex chars of the pricing config's digest; stable identity for a rate."""
+    return digest(canonical(pricing))[:12]
+
+
+def cost_exact_cents(model, usage):
+    """Cost of one provider call, in exact (unrounded) CNY cents, or None when unpriced.
+
+    `usage` is the already-extracted usage_numbers() result for this call
+    (protocol-specific raw usage has already been reduced to inputTokens/
+    outputTokens/cachedInputTokens/cacheWriteTokens by that point). Protocols
+    disagree on whether inputTokens already contains the cached-read tokens:
+
+    - Anthropic: usage.input_tokens is ADDITIVE -- it excludes
+      cache_read_input_tokens and cache_creation_input_tokens entirely (each
+      is its own separate counter). inputTokens here is therefore already
+      the non-cached portion; billing it again as "non-cached" does not
+      double count. cache_creation_input_tokens (cacheWriteTokens) is its
+      own, separately billed quantity on this protocol -- a prefix the
+      model writes into the cache for later reuse -- priced at
+      cacheWritePerMillion (falling back to inputPerMillion when that rate
+      is not configured), and added into the total alongside the other
+      components.
+    - OpenAI-compatible (Chat Completions prompt_tokens / Responses
+      input_tokens): the cached subset is INCLUDED in the total -- it is
+      reported again, broken out, inside prompt_tokens_details.cached_tokens
+      / input_tokens_details.cached_tokens. Billing all of inputTokens as
+      non-cached here would double-charge the cached slice, so it must be
+      subtracted first. This protocol has no separate cache-write charge in
+      its usage shape; if a future endpoint ever reports cacheWriteTokens
+      here too, it is billed the same way as on Anthropic (additively, at
+      cacheWritePerMillion/inputPerMillion) rather than silently dropped.
+
+    Output tokens are never split by cache status on either protocol and are
+    always billed in full at outputPerMillion.
+
+    Returns the exact fractional cent amount (a float), not rounded. Callers
+    that bill a single call in isolation round once via cost_cents(); a
+    caller accumulating several calls into one receipt (chat.py's per-round
+    loop) should sum this exact value across calls and round only once when
+    writing the stored total, so a turn with many cheap rounds does not lose
+    money to repeated round-to-nearest-cent truncation.
+    """
+    cfg = options(model)
+    pricing = cfg.get("pricing")
+    if not isinstance(pricing, dict):
+        return None
+    input_tokens = usage.get("inputTokens") or 0
+    output_tokens = usage.get("outputTokens") or 0
+    cached_tokens = usage.get("cachedInputTokens") or 0
+    cache_write_tokens = usage.get("cacheWriteTokens") or 0
+    non_cached_input = input_tokens if model.protocol == "anthropic" else max(0, input_tokens - cached_tokens)
+    cached_rate = pricing["cachedInputPerMillion"] if pricing["cachedInputPerMillion"] is not None else pricing["inputPerMillion"]
+    cache_write_rate = pricing.get("cacheWritePerMillion")
+    cache_write_rate = cache_write_rate if cache_write_rate is not None else pricing["inputPerMillion"]
+
+    def exact_cents(tokens, rate_per_million):
+        if tokens <= 0 or rate_per_million <= 0:
+            return 0.0
+        return tokens * rate_per_million / 1_000_000 * 100
+
+    return (exact_cents(non_cached_input, pricing["inputPerMillion"])
+            + exact_cents(cached_tokens, cached_rate)
+            + exact_cents(cache_write_tokens, cache_write_rate)
+            + exact_cents(output_tokens, pricing["outputPerMillion"]))
+
+
+def round_cents(exact_cents):
+    """Round-half-up to the nearest whole cent; amounts here are never negative."""
+    return math.floor(exact_cents + 0.5)
+
+
+def cost_cents(model, usage):
+    """Cost of one provider call, rounded to whole CNY cents, or None when unpriced.
+
+    Thin wrapper over cost_exact_cents() for callers that bill exactly one
+    call and do not need to accumulate a fractional remainder across several
+    calls first (see cost_exact_cents()'s docstring for the accumulation
+    case, and round_cents() for the rounding rule itself).
+    """
+    exact = cost_exact_cents(model, usage)
+    return None if exact is None else round_cents(exact)
 
 
 def usage_numbers(usage):
