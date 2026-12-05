@@ -283,28 +283,47 @@ class PiDispatchCostTests(TestCase):
             request_digest="digest", response_json=canonical(deadline), status="completed", completed_at=now)
         return op
 
-    def test_usage_record_surfaces_cost_once_usage_json_carries_costCents(self):
+    def test_usage_record_surfaces_cost_once_usage_json_carries_costExactCents(self):
+        # Review point 3: Pi stores the UNROUNDED per-dispatch amount
+        # (costExactCents); usage_record() rounds the per-item display value
+        # and separately rounds the session total once, from the exact sum.
         from . import pi_workspace
         op = self.make_operation()
         self.model.generation_options_json = canonical({"pricing": PRICING})
         self.model.save(update_fields=["generation_options_json"])
         PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="model", request_id="priced",
             request_digest="digest", status="completed",
-            usage_json=canonical({"prompt_tokens": 1000, "completion_tokens": 100, "costCents": 55, "priceVersion": price_version(PRICING)}))
+            usage_json=canonical({"prompt_tokens": 1000, "completion_tokens": 100, "costExactCents": 55.4, "priceVersion": price_version(PRICING)}))
         PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="model", request_id="unpriced",
             request_digest="digest", status="completed",
             usage_json=canonical({"prompt_tokens": 10, "completion_tokens": 5}))
         usage = pi_workspace.usage_record(op.session)
-        priced_item = next(item for item in usage["items"] if item["cost"] == 55)
-        self.assertEqual(priced_item["cost"], 55)
+        priced_item = next(item for item in usage["items"] if item["cost"] == round_cents(55.4))
+        self.assertEqual(priced_item["cost"], round_cents(55.4))
         self.assertEqual(priced_item["costStatus"], "priced")
         unpriced_item = next(item for item in usage["items"] if item["cost"] is None)
         self.assertIsNone(unpriced_item["cost"])
         self.assertEqual(unpriced_item["costStatus"], "not_configured")
-        self.assertEqual(usage["cost"], 55)
+        self.assertEqual(usage["cost"], round_cents(55.4))
         self.assertEqual(usage["costStatus"], "priced")
 
-    def test_pi_model_dispatch_usage_gains_cost_cents_when_priced(self):
+    def test_usage_record_total_rounds_the_exact_sum_once_not_the_rounded_items(self):
+        # Two dispatches each worth 0.4 cent individually round to 0, but
+        # their exact sum (0.8) still rounds to 1 -- the session total must
+        # reflect that, not sum(item["cost"]) which would give 0.
+        from . import pi_workspace
+        op = self.make_operation()
+        self.model.generation_options_json = canonical({"pricing": PRICING})
+        self.model.save(update_fields=["generation_options_json"])
+        for i in range(2):
+            PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="model", request_id=f"half-{i}",
+                request_digest="digest", status="completed",
+                usage_json=canonical({"prompt_tokens": 1, "completion_tokens": 0, "costExactCents": 0.4}))
+        usage = pi_workspace.usage_record(op.session)
+        self.assertTrue(all(item["cost"] == 0 for item in usage["items"]))
+        self.assertEqual(usage["cost"], 1)
+
+    def test_pi_model_dispatch_usage_gains_cost_exact_cents_when_priced(self):
         from . import pi_gateway
         self.model.generation_options_json = canonical({"pricing": PRICING})
         self.model.save(update_fields=["generation_options_json"])
@@ -325,8 +344,9 @@ class PiDispatchCostTests(TestCase):
              patch.object(provider, "turn", return_value=fixed_response):
             state_for.return_value = type("S", (), {"root_session_id": op.session_id, "mode": "execute"})()
             result, usage, request_id = pi_gateway._model({"requestId": "r1", "kind": "model", "args": {}}, op, self.owner)
-        expected = round(400 * PRICING["inputPerMillion"] / 1_000_000 * 100) + round(20 * PRICING["outputPerMillion"] / 1_000_000 * 100)
-        self.assertEqual(usage["costCents"], expected)
+        expected = cost_exact_cents(self.model, {"inputTokens": 400, "outputTokens": 20, "cachedInputTokens": None})
+        self.assertNotIn("costCents", usage)
+        self.assertAlmostEqual(usage["costExactCents"], round(expected, 4))
         self.assertEqual(usage["priceVersion"], price_version(PRICING))
 
 
@@ -347,12 +367,12 @@ class CostSummaryTests(TestCase):
             result_json=canonical(payload),
         )
 
-    def make_pi_dispatch(self, model_id, cost_cents_value, input_tokens=200, output_tokens=60, cached=0):
+    def make_pi_dispatch(self, model_id, cost_exact_cents_value, input_tokens=200, output_tokens=60, cached=0):
         session = PiSession.objects.create(id=uid("pi-session"), owner_email=self.owner.email,
-            client_request_id="req", request_digest="digest", actor_role="analyst")
-        op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id="req",
+            client_request_id=uid("req"), request_digest="digest", actor_role="analyst")
+        op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=uid("req"),
             request_digest="digest", epoch=1, generation=1, seq=1, actor_role="analyst", model_id=model_id)
-        usage = {"costCents": cost_cents_value, "inputTokens": input_tokens, "outputTokens": output_tokens, "cachedInputTokens": cached}
+        usage = {"costExactCents": cost_exact_cents_value, "inputTokens": input_tokens, "outputTokens": output_tokens, "cachedInputTokens": cached}
         PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="model", request_id="r",
             request_digest="d", status="completed", usage_json=canonical(usage))
 
@@ -369,8 +389,12 @@ class CostSummaryTests(TestCase):
         item = next(i for i in result["items"] if i["modelId"] == self.model.id)
         self.assertEqual(item["chatTurns"], 2)
         self.assertEqual(item["piDispatches"], 1)
-        self.assertEqual(item["pricedCalls"], 2)
-        self.assertEqual(item["unpricedCalls"], 1)
+        # Review point 4: priced/unpriced counts are split Chat vs. Pi, same
+        # as chatTurns/piDispatches, instead of one merged pair.
+        self.assertEqual(item["chatPricedCalls"], 1)
+        self.assertEqual(item["chatUnpricedCalls"], 1)
+        self.assertEqual(item["piPricedCalls"], 1)
+        self.assertEqual(item["piUnpricedCalls"], 0)
         self.assertEqual(item["costCents"], 165)
         self.assertFalse(result["truncated"])
         self.assertEqual(result["timezone"], "Asia/Shanghai")
@@ -379,6 +403,30 @@ class CostSummaryTests(TestCase):
         self.assertTrue(result["scope"]["onlySucceededCalls"])
         self.assertEqual(result["scope"]["chatUnit"], "turn")
         self.assertEqual(result["scope"]["piUnit"], "dispatch")
+
+    def test_pi_exact_costs_are_summed_before_rounding(self):
+        # Review point 3: several cheap Pi dispatches, each individually
+        # below half a cent, must not each round to zero before summing.
+        for _ in range(3):
+            self.make_pi_dispatch(self.model.id, 0.4)
+        result = model_cost_summary.summary(support.ADMIN)
+        item = next(i for i in result["items"] if i["modelId"] == self.model.id)
+        # 3 * 0.4 = 1.2 exact cents -> rounds to 1, not 0 (what summing
+        # three individually-rounded-to-zero dispatches would give).
+        self.assertEqual(item["costCents"], 1)
+        self.assertEqual(item["piPricedCalls"], 3)
+
+    def test_chat_integer_cost_cents_and_pi_exact_cost_cents_are_summed_correctly_together(self):
+        self.make_receipt(self.model.id, 10)  # Chat: already-rounded whole cents.
+        session = PiSession.objects.create(id=uid("pi-session"), owner_email=self.owner.email,
+            client_request_id="req", request_digest="digest", actor_role="analyst")
+        op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id="req",
+            request_digest="digest", epoch=1, generation=1, seq=1, actor_role="analyst", model_id=self.model.id)
+        PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="model", request_id="r",
+            request_digest="d", status="completed", usage_json=canonical({"costExactCents": 5.6}))
+        result = model_cost_summary.summary(support.ADMIN)
+        item = next(i for i in result["items"] if i["modelId"] == self.model.id)
+        self.assertEqual(item["costCents"], round_cents(10 + 5.6))
 
     def test_window_excludes_rows_older_than_requested_days(self):
         self.make_receipt(self.model.id, 100)
@@ -437,3 +485,35 @@ class CostSummaryTests(TestCase):
         # well-formed row next to it is still counted.
         self.assertEqual(item["costCents"], 20)
         self.assertEqual(item["chatTurns"], 1)
+        # Review point 4: the Cast query's DatabaseError must be caught
+        # inside a savepoint, not a bare transaction -- otherwise this
+        # function's OWN subsequent Pi-side query (still inside the same
+        # summary() call) would also fail with "current transaction is
+        # aborted" on PostgreSQL. summary() completing without raising, and
+        # including the Pi aggregation this model also has, is the proof
+        # the connection stayed usable after the caught failure.
+        self.make_pi_dispatch(self.model.id, 7)
+        result_again = model_cost_summary.summary(support.ADMIN)
+        item_again = next(i for i in result_again["items"] if i["modelId"] == self.model.id)
+        self.assertEqual(item_again["piDispatches"], 1)
+        self.assertEqual(item_again["costCents"], 27)
+
+    def test_chat_executions_savepoint_isolates_cast_failure_from_caller_transaction(self):
+        # A more direct check at the _chat_executions() level: call it
+        # twice inside one explicit outer transaction (mirroring how a view
+        # might wrap this), with a malformed row forcing the fallback path
+        # on the first call. The second call must still see the database in
+        # a clean state and succeed.
+        from django.db import transaction as _transaction
+        from .model_cost_summary import _chat_executions, _window_start
+        m.AiChatRequestReceipts.objects.create(
+            id="corrupt-row-direct", owner_email=self.owner.email, client_request_id=uid("client"),
+            request_digest="digest", status="succeeded", model_id=self.model.id,
+            result_json="{not valid",
+        )
+        self.make_receipt(self.model.id, 15)
+        with _transaction.atomic():
+            first = _chat_executions(_window_start(7))
+            second = _chat_executions(_window_start(7))
+        self.assertEqual(len(first), 2)
+        self.assertEqual(len(second), 2)

@@ -166,11 +166,18 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertIn("thinkingLevels", stored)
         self.assertNotIn("thinkingLevels", before_record)
 
-    def test_model_version_change_between_levels_preserves_completed_levels_as_aborted(self):
-        # Review point 5: every level completed before the version changed
-        # already made a real, billed request -- those results must be kept
-        # (not discarded by raising), marked aborted, with a closing audit.
+    def test_model_version_change_between_levels_does_not_attach_results_to_the_new_version(self):
+        # Review point 1 (second round): the NEW version's row was never
+        # actually exercised by this probe run -- attaching the completed
+        # levels' evidence to it as last_test_result would misrepresent it
+        # as tested. The completed levels must survive only in the audit
+        # log (as a summary), and the row's last_test_result must be
+        # whatever it already was (untouched by this run).
         self.model = leveled_model()
+        with patch.object(provider, "turn", return_value=ok_response(reasoning_tokens=9)):
+            probes.run(self.model, support.ADMIN, "thinking-levels-baseline", "connection")
+        self.model.refresh_from_db()
+        last_test_result_before = self.model.last_test_result
         call_count = []
         def change_after_first(*args, **kwargs):
             call_count.append(1)
@@ -184,12 +191,32 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertEqual(len(result["thinkingLevels"]["levels"]), 1)
         self.assertEqual(result["thinkingLevels"]["levels"][0]["status"], "ok")
         self.assertEqual(result["thinkingLevels"]["aborted"], "model_version_changed")
-        self.assertIn("已保留", result["message"])
+        self.assertFalse(result["thinkingLevels"]["saved"])
+        self.assertIn("未保存", result["message"])
+        # The new-version row's last_test_result is exactly what it was
+        # before this probe ran -- untouched, not overwritten with this
+        # run's evidence.
         self.model.refresh_from_db()
+        self.assertEqual(self.model.last_test_result, last_test_result_before)
         stored = json.loads(self.model.last_test_result)
-        self.assertEqual(stored["thinkingLevels"]["aborted"], "model_version_changed")
-        self.assertEqual(len(stored["thinkingLevels"]["levels"]), 1)
+        self.assertNotIn("thinkingLevels", stored)
+        self.assertEqual(stored["connection"]["status"], "passed")
+        # The completed level's evidence (level, status, token count)
+        # survives only in the closing audit entry.
         self.assertEqual(closing_audit_status("thinking-levels-version"), ["stopped_unknown"])
+        closing = m.AiToolAuditLogs.objects.filter(request_id="thinking-levels-version", tool_name="model_probe").exclude(status="started").get()
+        # The summary lives in arguments_json, not a result payload --
+        # AiToolAuditLogs has no column that stores `result` verbatim
+        # (chat.audit() only ever stores digest(result)), so this is the
+        # only place the completed-level evidence is actually recoverable.
+        closing_arguments = json.loads(closing.arguments_json)
+        self.assertEqual(closing_arguments["aborted"], "model_version_changed")
+        self.assertEqual(len(closing_arguments["completedLevels"]), 1)
+        self.assertEqual(closing_arguments["completedLevels"][0]["status"], "ok")
+        # Named reasoningCount, not reasoningTokens: chat.audit()'s redact()
+        # blanks any key matching /token/i to guard real secrets, which
+        # would otherwise erase this harmless count too.
+        self.assertEqual(closing_arguments["completedLevels"][0]["reasoningCount"], 1)
 
     def test_non_admin_cannot_dispatch_thinking_levels_probe(self):
         self.model = leveled_model()
@@ -221,9 +248,12 @@ class ThinkingLevelProbeTests(TestCase):
         stale_record = configuration.model_record(self.model)
         self.assertNotIn("thinkingLevelsProbe", stale_record)
 
-    def test_max_tokens_is_capped_well_below_the_models_configured_value(self):
-        # Review point 6: the probe's own output budget must not send the
-        # model's full configured max_tokens on every level.
+    def test_max_tokens_is_flat_2048_for_non_budget_formats_not_a_tiny_shrinking_constant(self):
+        # Review point 2: the removed THINKING_PROBE_MAX_TOKENS=64 collapsed
+        # every non-anthropic_budget level to the same tiny cap, suppressing
+        # the very difference between levels the probe exists to detect.
+        # The replacement is flat (same for every level) and large enough
+        # (2048) to let a higher level actually use more of it.
         self.model = leveled_model()
         self.model.max_tokens = 65536
         self.model.save(update_fields=["max_tokens"])
@@ -232,9 +262,49 @@ class ThinkingLevelProbeTests(TestCase):
             seen_max_tokens.append(leveled_model_arg.max_tokens)
             return ok_response(reasoning_tokens=1)
         with patch.object(provider, "turn", side_effect=capture):
-            probes.run(self.model, support.ADMIN, "thinking-levels-max-tokens", "thinking_levels")
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-max-tokens", "thinking_levels")
         self.assertTrue(seen_max_tokens)
+        self.assertTrue(all(value == 2048 for value in seen_max_tokens))
         self.assertTrue(all(value < self.model.max_tokens for value in seen_max_tokens))
+        # Review point 2: the actual max_tokens used is recorded per level.
+        self.assertTrue(all(entry["maxTokens"] == 2048 for entry in result["thinkingLevels"]["levels"]))
+
+    def test_max_tokens_is_capped_at_the_models_own_configured_value_when_smaller(self):
+        self.model = leveled_model()
+        self.model.max_tokens = 500  # Smaller than the flat 2048 cap.
+        self.model.save(update_fields=["max_tokens"])
+        seen_max_tokens = []
+        def capture(leveled_model_arg, *args, **kwargs):
+            seen_max_tokens.append(leveled_model_arg.max_tokens)
+            return ok_response(reasoning_tokens=1)
+        with patch.object(provider, "turn", side_effect=capture):
+            probes.run(self.model, support.ADMIN, "thinking-levels-small-max-tokens", "thinking_levels")
+        self.assertTrue(all(value == 500 for value in seen_max_tokens))
+
+    def test_truncated_level_is_marked_and_excluded_from_suspected_ignored(self):
+        # Review point 2: a level cut off by its own max_tokens cap before
+        # finishing is not a trustworthy read on how much it actually
+        # thinks -- it must be flagged truncated and excluded from the
+        # suspectedIgnored comparison, not measured as a low value.
+        self.model = leveled_model()
+        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        def truncated_response(reasoning_tokens):
+            response = ok_response(reasoning_tokens=reasoning_tokens)
+            response["truncated"] = True
+            return response
+        # "off" (the lowest level) is truncated with a tiny reported count;
+        # without exclusion this would make every other, much higher level
+        # look fine by comparison, or conversely a truncated HIGH level
+        # could wrongly look like "didn't think more". Here the truncated
+        # level is the lowest and reports an artificially low count; the
+        # real (non-truncated) lowest-vs-highest comparison must use "minimal"
+        # vs "max" instead and correctly find them increasing.
+        responses = [truncated_response(1)] + [ok_response(reasoning_tokens=(i + 1) * 100) for i in range(len(levels) - 1)]
+        with patch.object(provider, "turn", side_effect=responses):
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-truncated", "thinking_levels")
+        off_entry = result["thinkingLevels"]["levels"][0]
+        self.assertTrue(off_entry["truncated"])
+        self.assertFalse(result["thinkingLevels"]["suspectedIgnored"])
 
     def test_anthropic_budget_level_keeps_enough_room_for_its_own_thinking_budget(self):
         # The probe's max_tokens cap must never fall at or below the
@@ -262,3 +332,7 @@ class ThinkingLevelProbeTests(TestCase):
             # value in cfg that is irrelevant to this invariant.
             if reasoning_format == "anthropic_budget":
                 self.assertGreater(max_tokens, budget)
+                # Review point 2: anthropic_budget keeps its existing rule
+                # exactly -- the budget plus the fixed reply margin, capped
+                # at the model's own max_tokens.
+                self.assertEqual(max_tokens, min(self.model.max_tokens, budget + probes.THINKING_PROBE_BUDGET_REPLY_MARGIN))

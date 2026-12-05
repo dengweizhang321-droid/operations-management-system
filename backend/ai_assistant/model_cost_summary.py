@@ -11,11 +11,13 @@ single session's subagents.
 import json
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
+from django.db import DatabaseError, transaction
 from django.db.models import JSONField
 from django.db.models.fields.json import KeyTransform
 from django.db.models.functions import Cast
 from django.utils import timezone
 from . import models as m
+from .model_capabilities import round_cents
 from .pi_models import PiDispatch
 from .policy import current_principal, integer
 
@@ -33,8 +35,10 @@ def _window_start(days):
 
 def _bucket(totals, model_id):
     return totals.setdefault(model_id, {
-        "chatTurns": 0, "piDispatches": 0, "pricedCalls": 0, "unpricedCalls": 0,
-        "inputTokens": 0, "outputTokens": 0, "cachedInputTokens": 0, "costCents": 0,
+        "chatTurns": 0, "piDispatches": 0,
+        "chatPricedCalls": 0, "chatUnpricedCalls": 0, "piPricedCalls": 0, "piUnpricedCalls": 0,
+        "inputTokens": 0, "outputTokens": 0, "cachedInputTokens": 0,
+        "exactCostCents": 0.0,  # Accumulated unrounded; rounded once when building `items` below.
     })
 
 
@@ -42,12 +46,21 @@ def _add_usage(bucket, usage, *, kind):
     if not isinstance(usage, dict):
         return
     bucket["chatTurns" if kind == "chat" else "piDispatches"] += 1
-    cost = usage.get("costCents")
-    if type(cost) is int:
-        bucket["pricedCalls"] += 1
-        bucket["costCents"] += cost
+    # Chat stores one already-rounded whole-cent total per turn
+    # (chat.py accumulates cost_exact_cents() across a turn's rounds and
+    # rounds once there -- see its own fix). Pi stores the unrounded
+    # per-dispatch amount (pi_gateway._model()'s costExactCents) because a
+    # session can have many dispatches, each its own row here; rounding
+    # each one before this sum would repeat the same "many cheap calls
+    # round to zero" loss on the Pi side. Either way this bucket keeps
+    # a running EXACT total and rounds only once, in `items` below.
+    cost = usage.get("costCents") if kind == "chat" else usage.get("costExactCents")
+    priced_key, unpriced_key = ("chatPricedCalls", "chatUnpricedCalls") if kind == "chat" else ("piPricedCalls", "piUnpricedCalls")
+    if type(cost) in (int, float) and not isinstance(cost, bool):
+        bucket[priced_key] += 1
+        bucket["exactCostCents"] += cost
     else:
-        bucket["unpricedCalls"] += 1
+        bucket[unpriced_key] += 1
     for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
         value = usage.get(key)
         if type(value) is int and value >= 0:
@@ -88,11 +101,19 @@ def _chat_executions(cutoff):
         .filter(status="succeeded", created_at__gte=cutoff, model_id__isnull=False)
         .order_by("-created_at"))
     try:
-        rows = (base.annotate(_rj=Cast("result_json", JSONField()))
-                    .annotate(execution=KeyTransform("execution", "_rj"))
-                    .values("model_id", "execution")[:ROWS_CAP])
-        pairs = [(row["model_id"], row["execution"]) for row in rows.iterator(chunk_size=500)]
-    except Exception:
+        # A savepoint, not a bare try/except: on PostgreSQL a DatabaseError
+        # mid-transaction leaves the whole connection's transaction aborted
+        # until rolled back, which would also fail the plain fallback query
+        # right below. atomic() used as a context manager here creates a
+        # savepoint (this function always runs inside the request's own
+        # transaction) and rolls back only to it on error, leaving the
+        # connection usable for the fallback.
+        with transaction.atomic():
+            rows = (base.annotate(_rj=Cast("result_json", JSONField()))
+                        .annotate(execution=KeyTransform("execution", "_rj"))
+                        .values("model_id", "execution")[:ROWS_CAP])
+            pairs = [(row["model_id"], row["execution"]) for row in rows.iterator(chunk_size=500)]
+    except DatabaseError:
         pairs = []
         for row in base.values("model_id", "result_json")[:ROWS_CAP].iterator(chunk_size=500):
             try:
@@ -136,9 +157,10 @@ def summary(principal, days=7):
     items = [{
         "modelId": model_id, "modelName": names.get(model_id, model_id),
         "chatTurns": bucket["chatTurns"], "piDispatches": bucket["piDispatches"],
-        "pricedCalls": bucket["pricedCalls"], "unpricedCalls": bucket["unpricedCalls"],
+        "chatPricedCalls": bucket["chatPricedCalls"], "chatUnpricedCalls": bucket["chatUnpricedCalls"],
+        "piPricedCalls": bucket["piPricedCalls"], "piUnpricedCalls": bucket["piUnpricedCalls"],
         "inputTokens": bucket["inputTokens"], "outputTokens": bucket["outputTokens"], "cachedInputTokens": bucket["cachedInputTokens"],
-        "costCents": bucket["costCents"],
+        "costCents": round_cents(bucket["exactCostCents"]) if bucket["chatPricedCalls"] or bucket["piPricedCalls"] else 0,
     } for model_id, bucket in totals.items()]
     items.sort(key=lambda item: (-item["costCents"], -(item["chatTurns"] + item["piDispatches"])))
     return {

@@ -179,8 +179,15 @@ THINKING_PROBE_PROMPT = "小明有 3 个苹果，又买了 4 个，之后吃掉 
 # A one-shot "reply with a digit" prompt needs no reasoning at all, so a
 # model could pass every level without ever actually thinking. This small
 # two-step arithmetic question needs at least a step of reasoning to answer
-# correctly, while staying short enough to keep each level's real cost small.
-THINKING_PROBE_MAX_TOKENS = 64
+# correctly.
+# max_tokens for the probe's own synthetic request, kept well below the
+# model's configured max_tokens to bound real spend. 2048 (not a tiny
+# constant) so a genuinely higher reasoning level actually has room to
+# produce more completion/reasoning tokens than a lower one -- a floor
+# too close to the answer's own length would suppress exactly the
+# difference between levels the probe exists to detect.
+THINKING_PROBE_NON_BUDGET_MAX_TOKENS = 2048
+THINKING_PROBE_BUDGET_REPLY_MARGIN = 256  # Headroom for the final answer after anthropic_budget's own thinking budget.
 
 
 def _thinking_levels_probe(model, principal, request_id):
@@ -231,14 +238,20 @@ def _thinking_levels_probe(model, principal, request_id):
             # Cap this synthetic probe's own output budget well below the
             # model's configured max_tokens (never mutated on the real row --
             # this is the same in-memory copy pattern effective_model()
-            # itself uses). Must stay above anthropic_budget's own
-            # thinkingBudgetTokens (already validated < the ORIGINAL
-            # max_tokens inside effective_model(), not this smaller one) so
-            # the probe request body stays internally consistent; other
-            # reasoning formats have no fixed token reservation to respect.
+            # itself uses). anthropic_budget reserves its own fixed thinking
+            # budget per level (already validated < the ORIGINAL max_tokens
+            # inside effective_model(), not this smaller one), so that
+            # format keeps its existing budget-plus-reply-margin rule; every
+            # other reasoning format has no fixed token reservation to
+            # respect and gets a flat, level-independent cap -- flat so a
+            # genuinely higher level still has room to use more of it than a
+            # lower one, which a per-level-shrinking cap would suppress.
             cfg = options(leveled)
-            budget_floor = cfg["thinkingBudgetTokens"] + 256 if cfg["reasoningFormat"] == "anthropic_budget" else 0
-            leveled.max_tokens = min(model.max_tokens, max(THINKING_PROBE_MAX_TOKENS, budget_floor, 256))
+            if cfg["reasoningFormat"] == "anthropic_budget":
+                leveled.max_tokens = min(model.max_tokens, cfg["thinkingBudgetTokens"] + THINKING_PROBE_BUDGET_REPLY_MARGIN)
+            else:
+                leveled.max_tokens = min(model.max_tokens, THINKING_PROBE_NON_BUDGET_MAX_TOKENS)
+            entry["maxTokens"] = leveled.max_tokens
             with transport.request_budget(options(model)["taskTimeoutMs"] / 1000):
                 result = provider.turn(leveled, [{"role": "user", "content": THINKING_PROBE_PROMPT}], "思考档测试", [])
             usage = result.get("usage") if isinstance(result, dict) else None
@@ -249,8 +262,16 @@ def _thinking_levels_probe(model, principal, request_id):
                     value = detail.get("reasoning_tokens", detail.get("thinking_tokens"))
                     if type(value) is int and 0 <= value <= 100_000_000:
                         reasoning = value
-            entry.update(status="ok", reasoningTokens=reasoning)
-            reasoning_by_level[level] = reasoning
+            truncated = bool(result.get("truncated")) if isinstance(result, dict) else False
+            entry.update(status="ok", reasoningTokens=reasoning, truncated=truncated)
+            # A truncated level's reasoning-token count (or lack of one) is
+            # not a trustworthy read on how much this level actually
+            # thinks -- the response was cut off before finishing, by
+            # max_tokens rather than by the model choosing to stop. Exclude
+            # it from the suspectedIgnored comparison below rather than
+            # measuring an artifact of the cap.
+            if not truncated:
+                reasoning_by_level[level] = reasoning
         except AiError as error:
             known = probe_outcome_known(error)
             entry.update(status="rejected" if known else "error",
@@ -278,13 +299,41 @@ def run(model, principal, request_id, mode):
     if mode == "thinking_levels":
         current_principal(principal, write=True, admin=True)
         per_level, suspected_ignored, stopped_early, aborted_reason = _thinking_levels_probe(model, principal, request_id)
+        if aborted_reason:
+            # The configuration changed mid-probe. Whatever row/version
+            # exists now was never actually exercised by THIS probe run --
+            # attaching these levels' results to it as last_test_result
+            # would misrepresent the new configuration as tested. Keep the
+            # already-paid-for evidence only in the audit log (a per-level
+            # summary: level/status/reasoningTokens), with aborted set, and
+            # leave whatever last_test_result the current row already has
+            # completely untouched.
+            with mutation(principal):
+                # The completed-level summary goes into `arguments`, not
+                # `result`: chat.audit() only ever stores a one-way digest
+                # of `result` (AiToolAuditLogs has no result payload column
+                # at all), so putting it there would make this evidence
+                # unrecoverable. `arguments` is stored verbatim (redacted by
+                # key name, then truncated past 4000 chars) as
+                # arguments_json -- the only place on this row a reader can
+                # actually read the data back from. The reasoning-token
+                # count is named "reasoningCount" here (not
+                # "reasoningTokens") because chat.audit()'s redact() blanks
+                # any key matching /token/i to guard real secrets, and would
+                # otherwise erase this harmless count too.
+                chat.audit(principal, request_id, "model_probe", "stopped_unknown",
+                           arguments={"modelId": model.id, "mode": "thinking_levels", "providerCalls": len(per_level),
+                                      "aborted": aborted_reason,
+                                      "completedLevels": [{"level": entry["level"], "status": entry["status"],
+                                                            "reasoningCount": entry.get("reasoningTokens")} for entry in per_level]})
+            current = configuration.resolve_model(model.id)
+            return {"ok": True, "message": f"模型配置在测试过程中发生变化，已完成 {len(per_level)} 个档位的结果未保存，其余档位未测试",
+                    "capabilityProbe": record(current),
+                    "thinkingLevels": {"testedAt": timezone.now().isoformat(), "levels": per_level,
+                                        "stoppedEarly": stopped_early, "suspectedIgnored": suspected_ignored,
+                                        "aborted": aborted_reason, "saved": False}}
         with mutation(principal):
-            # The model row may have moved to a new version (aborted_reason
-            # set) or even been deleted; either way, store this probe's
-            # already-paid-for evidence against whatever row/version exists
-            # now rather than discarding it. A fresh resolve (not model.id
-            # + model.version) finds the current row when the version moved.
-            current = configuration.resolve_model(model.id) if aborted_reason else m.AiModels.objects.filter(id=model.id, version=model.version).first()
+            current = m.AiModels.objects.filter(id=model.id, version=model.version).first()
             if not current:
                 raise AiError("模型配置已变化，本次测试不适用于当前配置", "model_version_changed", 409)
             value = stored(current)
@@ -296,26 +345,19 @@ def run(model, principal, request_id, mode):
                 "stoppedEarly": stopped_early,
                 "suspectedIgnored": suspected_ignored,
                 **({"suspectedIgnoredReason": "最高档位的思考/推理 Token 数未超过最低档位，疑似该端点未按请求档位实际生效。"} if suspected_ignored else {}),
-                **({"aborted": aborted_reason} if aborted_reason else {}),
             }
             current.last_test_result = canonical(value)
             current.last_tested_at = timezone.now()
             current.save(update_fields=["last_test_result", "last_tested_at"])
             # "stopped_unknown" (not "succeeded") when the loop ended on an
-            # ambiguous outcome or a version change mid-probe -- either way
-            # the probe did not run to completion the way a normal pass/fail
-            # test does, and that distinction matters for anyone reading the
-            # audit log rather than the stored result.
-            audit_status = "stopped_unknown" if stopped_early or aborted_reason else "succeeded"
+            # ambiguous outcome -- the probe did not run to completion the
+            # way a normal pass/fail test does, and that distinction matters
+            # for anyone reading the audit log rather than the stored result.
+            audit_status = "stopped_unknown" if stopped_early else "succeeded"
             chat.audit(principal, request_id, "model_probe", audit_status,
                        arguments={"modelId": model.id, "mode": "thinking_levels", "providerCalls": len(per_level)},
-                       result={"levels": len(per_level), "stoppedEarly": stopped_early, "suspectedIgnored": suspected_ignored,
-                               "aborted": aborted_reason})
-        message = "逐个思考档实测完成"
-        if aborted_reason:
-            message = f"模型配置在测试过程中发生变化，已保留 {len(per_level)} 个已完成档位的结果，其余档位未测试"
-        elif stopped_early:
-            message += "（已在未知结果处停止）"
+                       result={"levels": len(per_level), "stoppedEarly": stopped_early, "suspectedIgnored": suspected_ignored})
+        message = "逐个思考档实测完成" + ("（已在未知结果处停止）" if stopped_early else "")
         return {"ok": True, "message": message,
                 "capabilityProbe": record(current), "thinkingLevels": value["thinkingLevels"]}
     if not isinstance(mode, str) or mode not in KINDS:
