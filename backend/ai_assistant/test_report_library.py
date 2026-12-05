@@ -302,6 +302,73 @@ class ReportLibraryTests(TestCase):
         with mutation(self.admin): library.pin("child-job", "忽略", None, [], parent_id="pinned-job")
         self.assertEqual(workflows.execution_guidance("child-job"), before)
 
+    def test_skill_mention_parses_strips_and_feeds_selected_ids(self):
+        ids, remaining = library.parse_skill_mentions("/skill:shop-diagnosis 请复盘本周店铺表现")
+        self.assertEqual(ids, ["shop-diagnosis"])
+        self.assertEqual(remaining, "请复盘本周店铺表现")
+        prompt, proof = library.guidance(remaining, None, [], ids)
+        self.assertIn("网店经营诊断", prompt)
+        self.assertEqual([s["id"] for s in proof["skills"]], ["shop-diagnosis"])
+
+    def test_skill_mention_multiple_in_one_message(self):
+        ids, remaining = library.parse_skill_mentions(
+            "/skill:shop-diagnosis /skill:inventory-diagnosis 综合看看店铺和库存")
+        self.assertEqual(ids, ["shop-diagnosis", "inventory-diagnosis"])
+        self.assertEqual(remaining, "综合看看店铺和库存")
+
+    def test_skill_mention_more_than_three_rejected(self):
+        with self.assertRaises(AiError):
+            library.parse_skill_mentions(
+                "/skill:shop-diagnosis /skill:inventory-diagnosis /skill:promotion-diagnosis /skill:shop-diagnosis-2 问题")
+
+    def test_skill_mention_duplicate_rejected(self):
+        with self.assertRaises(AiError):
+            library.parse_skill_mentions("/skill:shop-diagnosis /skill:shop-diagnosis 问题")
+
+    def test_skill_mention_unknown_id_syntax_accepts_state_check_rejects(self):
+        # Review finding 1: whether an id names a real skill depends on
+        # mutable library state, so parse_skill_mentions (pure syntax, called
+        # ahead of the replay receipt lookup) must not check it -- only
+        # validate_skill_mentions (called after) does, and raises.
+        ids, remaining = library.parse_skill_mentions("/skill:not-a-real-skill 问题")
+        self.assertEqual(ids, ["not-a-real-skill"])
+        self.assertEqual(remaining, "问题")
+        with self.assertRaises(AiError):
+            library.validate_skill_mentions(ids, fixtures.CATALOG)
+
+    def test_skill_mention_disabled_skill_rejected_by_validate_not_parse(self):
+        item = deepcopy(library.DEFAULTS["skills"][0]); item["enabled"] = False
+        self.save("skills", item)
+        ids, remaining = library.parse_skill_mentions("/skill:shop-diagnosis 问题")
+        self.assertEqual(ids, ["shop-diagnosis"])
+        with self.assertRaises(AiError):
+            library.validate_skill_mentions(ids, fixtures.CATALOG)
+
+    def test_skill_mention_out_of_domain_rejected_by_validate(self):
+        # Review finding 2: a named skill must satisfy the same domain check
+        # as guidance()'s own keyword-matching branch, not bypass it.
+        ids, _ = library.parse_skill_mentions("/skill:shop-diagnosis 问题")
+        domainless_tools = [{**fixtures.CATALOG[0], "name": "get_data_freshness"}]
+        with self.assertRaises(AiError):
+            library.validate_skill_mentions(ids, domainless_tools)
+        netshop_tools = [{**fixtures.CATALOG[0], "name": "get_netshop_performance"}]
+        library.validate_skill_mentions(ids, netshop_tools)  # does not raise
+
+    def test_skill_mention_empty_question_rejected(self):
+        with self.assertRaises(AiError):
+            library.parse_skill_mentions("/skill:shop-diagnosis")
+        with self.assertRaises(AiError):
+            library.parse_skill_mentions("/skill:shop-diagnosis   ")
+
+    def test_skill_mention_malformed_id_rejected(self):
+        with self.assertRaises(AiError):
+            library.parse_skill_mentions("/skill:Shop-Diagnosis 问题")
+
+    def test_no_mention_returns_prompt_unchanged(self):
+        ids, remaining = library.parse_skill_mentions("正常提问，不带技能点名")
+        self.assertIsNone(ids)
+        self.assertEqual(remaining, "正常提问，不带技能点名")
+
     def test_draft_final_render_and_malformed_report(self):
         row, sections = self.completed_fixture()
         self.assertEqual(reports.content(row), sections)

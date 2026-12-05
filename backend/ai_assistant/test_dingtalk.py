@@ -129,6 +129,20 @@ class DingTalkTests(TestCase):
                 knowledge.assert_not_called()
                 self.assertFalse(m.AiArtifacts.objects.exists())
 
+    def test_dingtalk_does_not_parse_skill_mention_prefix(self):
+        # Review finding 3: /skill: naming is a web Chat composer affordance;
+        # DingTalk users have no such menu and would be typing the literal
+        # text, so chat.answer must leave it untouched there (not strip it,
+        # not reject an id that happens to collide with a real skill slug).
+        receipt = self.accept(text={"content": "/skill:shop-diagnosis 看看店铺情况"})
+        with patch.object(chat.transport, "catalog", return_value=catalog()), patch.object(chat.transport, "execute_tool", return_value={"ok": True, "data": {"through": "2026-09-08"}}), patch.object(provider, "decrypt", return_value="test"), patch.object(provider, "bounded_json", return_value=wire("openai_compatible", answer="已查询。")), patch.object(chat.memory, "recall"), patch.object(chat.knowledge, "context"):
+            self.step()
+            self.step()
+        row = m.AiDingTalkReceipt.objects.get(pk=receipt)
+        self.assertEqual(row.status, "sent")
+        message = m.AiConversationMessages.objects.get(conversation_id=row.session.conversation_id, role="user")
+        self.assertEqual(message.content, "/skill:shop-diagnosis 看看店铺情况")
+
     def test_followup_reuses_only_its_session_and_web_cannot_inject_history(self):
         self.accept()
         with patch.object(chat.transport, "catalog", return_value=catalog()), patch.object(chat.transport, "execute_tool", return_value={"ok": True}), patch.object(provider, "decrypt", return_value="test"), patch.object(provider, "bounded_json", return_value=wire("openai_compatible", answer="第一次回答")):

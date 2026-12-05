@@ -56,6 +56,15 @@ PROMOTION_SYSTEM = """\n京东推广深度诊断与后续对象追问使用 get_
 PROMOTION_CONTEXT_TAG = "verified_promotion_context"
 PROMOTION_TOOL = "get_jd_promotion_diagnostic"
 PROMOTION_SHOP = "志高商用设备旗舰店"
+# B3: Chat-only suggestion tool. The handler performs no action, so the only
+# thing to extract from a successful call is the task/reason the model wrote,
+# for the frontend's handoff card. Keep each piece well under the 16384-byte
+# execution_json CHECK (EXECUTION_MAX_BYTES below) on its own: unlike
+# guidance's fit_evidence, there is no further shrink step for this field, so
+# an oversized value is dropped entirely rather than forcing the whole turn to
+# fail with payload_too_large.
+AGENT_HANDOFF_TOOL = "propose_agent_handoff"
+AGENT_HANDOFF_MAX_BYTES = 8000
 # Mirrors the ai_execution_bound CHECK on ai_conversation_messages.execution_json
 # in migrations/0009_model_generation_capabilities.py:10.
 EXECUTION_MAX_BYTES = 16384
@@ -124,6 +133,32 @@ def _promotion_evidence(results, expected_locator):
                                       if isinstance(item, dict)]}
         if len(canonical(evidence).encode()) <= 8192:
             return evidence
+    return None
+
+
+def _agent_handoff(results):
+    """B3: extract the latest successful propose_agent_handoff call's task/reason.
+
+    The tool itself never acts; this only surfaces its arguments as data for
+    the frontend's "hand off to Agent" card. Oversized text is dropped (not
+    truncated): a confirmation card that silently shows a cut-off task would
+    mislead whoever reviews it before handing it to Agent.
+    """
+    for name, result in reversed(results):
+        if name != AGENT_HANDOFF_TOOL:
+            continue
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return None
+        data = result.get("data")
+        if not isinstance(data, dict):
+            return None
+        task, reason = data.get("task"), data.get("reason")
+        if not isinstance(task, str) or not task.strip() or not isinstance(reason, str) or not reason.strip():
+            return None
+        card = {"task": task, "reason": reason}
+        if len(canonical(card).encode()) > AGENT_HANDOFF_MAX_BYTES:
+            return None
+        return card
     return None
 
 
@@ -227,10 +262,12 @@ def _fit_execution(execution):
     PostgreSQL enforces octet_length(execution_json)<=16384 (together with
     jsonb_typeof='object') in migrations/0009_model_generation_capabilities.py:10.
     Every other member of this dict is a number, a short enum or already
-    byte-bounded (promotionEvidence <=8192 at :112), so the only member that
-    scales with administrator configuration is "guidance": each cited rule costs
-    up to 1152 bytes because prompt_settings.validate() counts characters, not
-    bytes (prompt_settings.py:48-50). 14 Chinese rules already exceed the CHECK.
+    byte-bounded (promotionEvidence <=8192 at :112, agentHandoff <=8000 at
+    AGENT_HANDOFF_MAX_BYTES -- both dropped whole rather than truncated by
+    their own extractor), so the only member that scales with administrator
+    configuration is "guidance": each cited rule costs up to 1152 bytes
+    because prompt_settings.validate() counts characters, not bytes
+    (prompt_settings.py:48-50). 14 Chinese rules already exceed the CHECK.
 
     The citation list is NOT write-only: app/ai-chat-workbench.tsx renders the
     rule names to the user (:52, :152). prompt_settings.fit_evidence() therefore
@@ -248,6 +285,13 @@ def _fit_execution(execution):
     # 可选的 toolSteps 优先退让，避免挤压必须记录的业务口径与推广依据
     if "toolSteps" in working:
         working.pop("toolSteps", None)
+        encoded = canonical(working)
+        if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
+            return encoded, working
+    # agentHandoff (B3) is a suggestion the user can still ask for again next
+    # turn; it gives way before the business-authoritative guidance citations.
+    if "agentHandoff" in working:
+        working.pop("agentHandoff", None)
         encoded = canonical(working)
         if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
             return encoded, working
@@ -579,6 +623,14 @@ def listing(params, principal):
         ).filter(
             status="enabled", model_type__in=["text", "vision"]
         ).order_by("-is_default_text_model", "-updated_at")[:100]
+    ]
+    # B5: enabled report-library skills, for the composer's /skill: menu. Text
+    # guidance only (report_library.py:1); no admin-only detail (body, keywords,
+    # domains) is exposed to the ordinary non-admin Chat users this list serves.
+    from . import report_library
+    result["skills"] = [
+        {"id": s["id"], "name": s["name"], "description": s["description"]}
+        for s in report_library.snapshot()["config"]["skills"] if s["enabled"]
     ]
     return result
 
@@ -1234,6 +1286,10 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         prompt = "请查看并分析附带的图片"
     else:
         prompt = text(raw_message, "消息", 12000)
+    mentioned_skill_ids = None
+    if scheduled_analysis is None and dingtalk_session is None:
+        from . import report_library
+        mentioned_skill_ids, prompt = report_library.parse_skill_mentions(prompt)
     if "title" in body:
         text(body["title"], "标题", 120)
     if "pageContext" in body:
@@ -1260,6 +1316,14 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         normalized.append({"dingtalkSession": dingtalk_session.id, "businessDate": (channel_time or timezone.now()).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()})
     if scheduled_analysis is not None:
         normalized.append({"scheduledAnalysis": digest(canonical(scheduled_analysis))})
+    # B5 fix: the stripped /skill: prefix is otherwise invisible to the
+    # digest (it only sees the remaining question), so a retry of the same
+    # clientRequestId with a different mention (or none at all) over the
+    # same remaining text must not silently replay the first call's result.
+    # Appended only when present so a plain (no mention) request keeps its
+    # pre-existing digest.
+    if mentioned_skill_ids is not None:
+        normalized.append({"mentionedSkillIds": mentioned_skill_ids})
     # Appended only when non-default so legacy requests keep their digest.
     conversation_settings = {
         key: value for key, value in (
@@ -1333,6 +1397,17 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 raise AiError("当前模型不支持该思考强度")
             from .pi_workspace import effective_model
             model = effective_model(model, thinking_level)
+        skill_library_snapshot = None
+        if mentioned_skill_ids is not None and not shortcut:
+            # Validate /skill: mentions after the replay lookup above but
+            # before the receipt, user message and daily quota are written,
+            # so a rejected mention leaves no trace and costs no quota.
+            from . import report_library
+            skill_library_snapshot = report_library.snapshot()
+            report_library.validate_skill_mentions(
+                mentioned_skill_ids,
+                [entry for entry in transport.catalog(principal, surface) if entry["name"] != PROMOTION_TOOL],
+                library=skill_library_snapshot)
         if not shortcut:
             transport.limit_request_budget(generation_options(model)["taskTimeoutMs"] / 1000)
             active = m.AiChatRequestReceipts.objects.filter(
@@ -1419,7 +1494,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                           promotion_locator=prior_state["locator"] if promotion_allowed and prior_state else None))
             from . import prompt_settings, report_library
             guidance_snapshot = prompt_settings.snapshot()
-            library_snapshot = report_library.snapshot()
+            library_snapshot = skill_library_snapshot or report_library.snapshot()
             used_guidance_domains = set()
             total = 0
             per_tool = {}
@@ -1520,7 +1595,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     frames[-1]["content"] += "\n<verified_promotion_diagnostic>" + canonical(promotion_data).replace("<", "\\u003c") + "</verified_promotion_diagnostic>"
                     if promotion_data["status"] != "complete":
                         finish_only = True
-            skill_prompt, skill_evidence = ("", {}) if scheduled_analysis is not None else report_library.guidance(prompt, effective_context, eligible_tools, library=library_snapshot)
+            skill_prompt, skill_evidence = ("", {}) if scheduled_analysis is not None else report_library.guidance(prompt, effective_context, eligible_tools, mentioned_skill_ids, library=library_snapshot)
             execution["skills"] = skill_evidence
             if settings_applicable:
                 execution["conversationSettings"] = {
@@ -1992,6 +2067,9 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             promotion_evidence = _promotion_evidence(results, promotion_report)
             if promotion_evidence:
                 execution["promotionEvidence"] = promotion_evidence
+            agent_handoff = _agent_handoff(results)
+            if agent_handoff:
+                execution["agentHandoff"] = agent_handoff
             message = append(conv.id, "assistant", reply, shortcut or "message")
             execution["durationMs"] = int((time.monotonic() - started_at) * 1000)
             # Bind the returned dict to the stored one: the caller renders these
