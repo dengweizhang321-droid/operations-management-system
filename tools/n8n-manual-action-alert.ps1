@@ -3,13 +3,106 @@
 param(
   [Parameter(Mandatory)][ValidateLength(1,8192)][ValidatePattern('^[A-Za-z0-9+/]+={0,2}$')][string]$PayloadBase64,
   [switch]$Execute,
+  [switch]$TaskQueue,
   [string]$StateRoot=(Join-Path $env:LOCALAPPDATA 'TERUISI\n8n-manual-action-alert')
 )
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 
-function Invoke-ManualActionAlert([string]$EncodedPayload,[bool]$SendEnabled,[string]$AlertRoot){
+function Get-TaskQueueAlertContent($Payload){
+  # Claim response: autoimport.py returns ruleKey/planDate/logicalRunId/attemptId;
+  # automation_models.py stores UUIDField IDs and DateField plan_date.
+  $fields=@('ruleKey','planDate','logicalRunId','attemptId','errorClass')
+  if($Payload -isnot [pscustomobject] -or @($Payload.PSObject.Properties).Count -ne $fields.Count -or @($Payload.PSObject.Properties.Name|Where-Object {$_ -cnotin $fields}).Count){throw 'invalid_payload'}
+  if($Payload.ruleKey -isnot [string] -or $Payload.ruleKey -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}\z'){throw 'invalid_payload'}
+  $date=[DateTime]::MinValue
+  if($Payload.planDate -isnot [string] -or $Payload.planDate -cnotmatch '^\d{4}-\d{2}-\d{2}\z' -or -not [DateTime]::TryParseExact($Payload.planDate,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date)){throw 'invalid_payload'}
+  foreach($id in @($Payload.logicalRunId,$Payload.attemptId)){
+    if($id -isnot [string] -or $id -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'){throw 'invalid_payload'}
+  }
+  if($Payload.errorClass -isnot [string] -or $Payload.errorClass.Length -gt 512){throw 'invalid_payload'}
+  # Invalid free text is normalized too; only static table text can be shown.
+  $code=if($Payload.errorClass -cmatch '^[A-Z][A-Z0-9_]{0,119}\z'){$Payload.errorClass}else{'UNKNOWN_REASON'}
+  $taskRules=@{
+    'jd-logistics-daily'='京东物流 / 志高商用设备旗舰店'
+    'jd-promotion-equipment-daily'='京东推广 / 志高商用设备旗舰店'
+    'jd-promotion-cutmeat-daily'='京东推广 / 志高切肉机旗舰店'
+    'jd-market-ranking-daily'='京东市场榜单 / 志高商用洗碗机旗舰店'
+    'jd-cs-equipment-daily'='京东客服 / 志高商用设备旗舰店'
+    'jd-cs-chudian-daily'='京东客服 / 志高商用厨电旗舰店'
+    'jd-cs-dishwasher-daily'='京东客服 / 志高商用洗碗机旗舰店'
+    'jd-cs-cutmeat-daily'='京东客服 / 志高切肉机旗舰店'
+    'jd-products-equipment-daily'='京东商品 / 志高商用设备旗舰店'
+    'jd-products-chudian-daily'='京东商品 / 志高商用厨电旗舰店'
+    'jd-products-cutmeat-daily'='京东商品 / 志高切肉机旗舰店'
+    'jd-products-dishwasher-daily'='京东商品 / 志高商用洗碗机旗舰店'
+    'tmall-yijiu-daily'='天猫每日导入 / 天猫-志高亿玖专卖店'
+    'tmall-lili-daily'='天猫每日导入 / 天猫-志高丽力专卖店'
+    'tmall-tuofeng-daily'='天猫每日导入 / 天猫-志高拓丰专卖店'
+    'tmall-cuizhiwang-daily'='天猫每日导入 / 天猫-志高炊之王专卖店'
+    'tmall-masitu-daily'='天猫每日导入 / 天猫-志高马思图专卖店'
+    'tmall-yiyong-daily'='天猫每日导入 / 天猫-志高亿用专卖店'
+  }
+  $taskHints=@{
+    'generic'=@('本轮任务已暂停，需要人工核查','到运行记录查看该任务，核查店铺登录、验证或活动清单，按原恢复入口处理')
+    'challenge'=@('出现验证码或安全验证，需要人工在页面上通过','打开该店铺的浏览器，人工完成验证码或安全验证')
+    'credential'=@('本机加密凭据缺失、损坏或被平台拒绝','核对并重新录入该店铺的本机凭据，确认平台接受后再恢复')
+    'locked'=@('登录或操作被平台限流、暂时锁定','等待平台限制解除，避免反复尝试登录或提交')
+    'identity'=@('页面店铺或账号身份与计划不符','核对任务绑定店铺与当前登录身份，使用该店铺对应的浏览器')
+    'submitUnknown'=@('业务点击或提交结果未决，远端可能已受理','先核查远端任务与本地活动清单，按原恢复入口处理，禁止直接重复提交')
+    'session'=@('登录态缺失或已失效，需要人工登录','打开该店铺的浏览器完成人工登录，确认进入目标店铺页面')
+    'loginPending'=@('登录状态在限定时间内未能确认','打开该店铺的浏览器，核查登录页面和控件，完成登录或验证')
+    'content'=@('已下载文件或汇总内容未通过校验','核对该店铺本地活动清单与已下载文件，按原恢复入口处理，避免重复下载或提交')
+    'source'=@('来源数据尚未就绪','核查来源平台的数据发布时间，确认数据已就绪后再恢复')
+    'loginGate'=@('店铺登录或身份验证需要人工处理','打开该店铺的浏览器核查登录和身份验证；遇验证码则完成验证，凭据被拒则重新录入，锁定则等待解除')
+    'customerGate'=@('登录闸发现验证码、凭据被拒或临时锁定','打开该店铺的浏览器核查登录闸；完成验证码、重新录入被拒凭据，或等待平台解除锁定')
+    'taskLost'=@('下载任务已失败、丢失或存在多个候选，无法自动恢复','核对该店铺下载中心与本地活动清单，按原恢复入口处理，禁止猜测接管或重复建任务')
+  }
+  $taskReasons=@{
+    'TERMINAL_MANUAL_ACTION'='generic'
+    'MANUAL_ACTION_CHALLENGE'='challenge'
+    'MANUAL_ACTION_CREDENTIAL'='credential'
+    'MANUAL_ACTION_LOCKED'='locked'
+    'MANUAL_ACTION_IDENTITY'='identity'
+    'MANUAL_ACTION_SUBMIT_UNKNOWN'='submitUnknown'
+    'MANUAL_ACTION_SOURCE_NOT_READY'='source'
+    'MANUAL_ACTION_SESSION_ABSENT'='session'
+    'MANUAL_ACTION_LOGIN_PENDING'='loginPending'
+    'MANUAL_ACTION_CONTENT_INVALID'='content'
+    'JD_LOGISTICS_LOGIN_CHALLENGE_MANUAL_ACTION'='challenge'
+    'JD_LOGISTICS_LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION'='credential'
+    'JD_LOGISTICS_LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION'='credential'
+    'JD_LOGISTICS_LOGIN_LOCKED_MANUAL_ACTION'='locked'
+    'JD_LOGISTICS_LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION'='submitUnknown'
+    'JD_LOGISTICS_LOGIN_NOT_COMPLETED_MANUAL_ACTION'='loginPending'
+    'JD_LOGISTICS_LOGIN_FORM_NOT_READY_MANUAL_ACTION'='loginPending'
+    'JD_LOGISTICS_LOGIN_CONTROL_AMBIGUOUS'='loginPending'
+    'JD_LOGISTICS_LOGIN_ORIGIN_REJECTED'='identity'
+    'JD_LOGISTICS_LOGIN_STORE_MISMATCH'='identity'
+    'JD_LOGISTICS_LOGIN_REQUIRED'='session'
+    'JD_PROMOTION_LOGIN_MANUAL_ACTION'='loginGate'
+    'JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION'='taskLost'
+    'JD_PROMOTION_DOWNLOAD_TASK_UNRESOLVED_MANUAL_ACTION'='submitUnknown'
+    'JD_MARKET_LOGIN_MANUAL_ACTION'='loginGate'
+    'JD_PRODUCTS_LOGIN_MANUAL_ACTION'='loginGate'
+    'PAGE_STORE_IDENTITY_MISMATCH_MANUAL_ACTION'='identity'
+    'STORE_REGISTRY_MISMATCH_MANUAL_ACTION'='identity'
+    'PLAN_STORE_IDENTITY_MISMATCH_MANUAL_ACTION'='identity'
+    'JD_IDENTITY_RATE_LIMIT_MANUAL_ACTION'='locked'
+    'LOGIN_GATE_MANUAL_ACTION'='customerGate'
+  }
+  # Deliberate difference from n8n v1/v2: unknown task-table codes still
+  # alert with fixed generic wording; automatic monitoring must not drop them.
+  $label=if($taskRules.ContainsKey($Payload.ruleKey)){$taskRules[$Payload.ruleKey]}else{'自动导入任务（未登记链路/店铺）'}
+  $kind=if($taskReasons.ContainsKey($code)){$taskReasons[$code]}else{'generic'}
+  $hint=$taskHints[$kind]
+  $key=Get-WatchTextHash ("task-queue-v1|$($Payload.ruleKey)|$($Payload.planDate)|$($Payload.logicalRunId)|$($Payload.attemptId)")
+  $message=@('【运营自动化】需要人工处理',('流程：'+$label),('上海时间：'+[DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd HH:mm:ss')),('原因：'+$hint[0]),('请你处理：'+$hint[1]),'下一步：处理后到 运行记录 点「重新排队」') -join "`n"
+  return @{key=$key;message=$message}
+}
+
+function Invoke-ManualActionAlert([string]$EncodedPayload,[bool]$SendEnabled,[string]$AlertRoot,[bool]$TaskQueueMode=$false){
   # Function scope contains the watchdog's script parameters and variables.
   # FunctionsOnly returns before Status/Check/install/state operations.
   . (Join-Path $PSScriptRoot 'operations-system-watchdog.ps1') -FunctionsOnly -Action Status
@@ -48,9 +141,13 @@ function Invoke-ManualActionAlert([string]$EncodedPayload,[bool]$SendEnabled,[st
     retry_reservation_result_unknown_manual_action=@('重试名额预留结果未知','核查是否已有重试被受理；禁止直接再次派发')
     retry_already_reserved_or_unverified_manual_action=@('名额已被占用或校验不通过','核查已有 execution 和预留证据，再决定恢复方式')
   }
-  $payload=[Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($EncodedPayload))|ConvertFrom-Json
+  $decodedPayload=[Text.UTF8Encoding]::new($false,$true).GetString([Convert]::FromBase64String($EncodedPayload))
+  $payload=if($TaskQueueMode){ConvertFrom-Json -InputObject $decodedPayload -NoEnumerate}else{$decodedPayload|ConvertFrom-Json}
   if($payload -isnot [pscustomobject]){throw 'invalid_payload'}
-  if($payload.version -eq 2){
+  if($TaskQueueMode){
+    $taskContent=Get-TaskQueueAlertContent $payload
+    $key=$taskContent.key;$message=$taskContent.message
+  }elseif($payload.version -eq 2){
     # The external read-only monitor has no execution ID when a schedule never ran.
     # Keep a separate schema/key; never fabricate an execution for the v1 sender.
     $fields=@('version','kind','workflowId','code','anchorEpoch','executionId')
@@ -141,7 +238,8 @@ function Invoke-ManualActionAlert([string]$EncodedPayload,[bool]$SendEnabled,[st
   }finally{if($held){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 try{
-  $result=Invoke-ManualActionAlert $PayloadBase64 ([bool]$Execute) $StateRoot
+  if($TaskQueue -and -not $PSBoundParameters.ContainsKey('StateRoot')){$StateRoot=Join-Path $env:LOCALAPPDATA 'TERUISI\autoimport-needs-human-alert'}
+  $result=Invoke-ManualActionAlert $PayloadBase64 ([bool]$Execute) $StateRoot ([bool]$TaskQueue)
   $exitCode=[int]$result.exitCode;$result.Remove('exitCode')
   $result|ConvertTo-Json -Compress -Depth 4
   exit $exitCode
