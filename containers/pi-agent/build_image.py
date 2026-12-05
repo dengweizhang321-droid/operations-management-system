@@ -15,8 +15,10 @@ import zipfile
 
 SOURCE_DIRS = ("containers/pi-agent", "backend/pi_runner/bundled_skills")
 IGNORED = {"__pycache__", "node_modules"}
-REQUIRED_LABELS = {"teruisi.pi.workspace": "2", "teruisi.pi.native-capabilities": "1", "teruisi.pi.local-restore": "1",
-    "teruisi.pi.codex": "0.172.0"}
+# teruisi.pi.codex is intentionally absent here: its expected value is read
+# from runtime-lock.json's codex.version at verification time (see main()),
+# not hardcoded a second time alongside the Dockerfile ARG/LABEL plumbing.
+REQUIRED_LABELS = {"teruisi.pi.workspace": "2", "teruisi.pi.native-capabilities": "1", "teruisi.pi.local-restore": "1"}
 
 
 def checked(raw,integrity):
@@ -41,8 +43,13 @@ def fetch_codex_binaries(codex,asset_directory=None):
     binaries={}
     with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as archive:
         members=archive.getmembers()
-        if any(m.issym() or m.islnk() or m.name.startswith('/') or '..' in m.name.split('/') for m in members):raise ValueError('unsafe_runtime_archive')
+        if any(m.issym() or m.islnk() or m.isdev() or m.name.startswith('/') or '..' in m.name.split('/') for m in members):raise ValueError('unsafe_runtime_archive')
         wanted={'package/'+spec['path']:name for name,spec in codex['binaries'].items()}
+        names_seen={}
+        for member in members:
+            if member.name not in wanted:continue
+            names_seen[member.name]=names_seen.get(member.name,0)+1
+        if any(count>1 for count in names_seen.values()):raise ValueError('unsafe_runtime_archive')
         found=set()
         for member in members:
             if member.name not in wanted:continue
@@ -135,16 +142,20 @@ def main():
         with tarfile.open(tarpath,'w:gz',format=tarfile.GNU_FORMAT) as archive:
             for directory in ['.pi-build','containers','backend']:archive.add(context/directory,arcname=directory)
         process=subprocess.run(['wsl','-d',args.distribution,'--exec','/usr/bin/docker','build','--pull=false',
-            '--build-arg','PYTHON_BASE='+lock['baseImage'],'--file','containers/pi-agent/Dockerfile','--tag',args.tag,'-'],input=tarpath.read_bytes())
+            '--build-arg','PYTHON_BASE='+lock['baseImage'],'--build-arg','CODEX_VERSION='+codex['version'],
+            '--file','containers/pi-agent/Dockerfile','--tag',args.tag,'-'],input=tarpath.read_bytes())
         if process.returncode:raise ValueError('image_build_failed')
     raw=subprocess.check_output(['wsl','-d',args.distribution,'--exec','/usr/bin/docker','image','inspect',args.tag],timeout=20)
     inspected=json.loads(raw)[0]
     labels=inspected['Config'].get('Labels') or {}
+    # The codex label's expected value comes only from the lock (single
+    # source of truth); REQUIRED_LABELS never repeats the version string.
+    expected_labels={**REQUIRED_LABELS,'teruisi.pi.codex':codex['version']}
     if (not re.fullmatch(r'sha256:[a-f0-9]{64}',inspected.get('Id','')) or inspected.get('Os')!='linux'
-            or any(labels.get(key)!=value for key,value in REQUIRED_LABELS.items())):
+            or any(labels.get(key)!=value for key,value in expected_labels.items())):
         raise ValueError('pi_image_contract_unverified')
     result={'version':'teruisi-pi-image-build-v1','sourceCommit':args.source_commit,'sourceTree':args.source_tree,
-        'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'labels':REQUIRED_LABELS,
+        'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'labels':expected_labels,
         'piVersion':lock['piVersion'],'runtimeLockSha256':input_manifest['containers/pi-agent/runtime-lock.json'],
         'packageLockSha256':input_manifest['containers/pi-agent/package-lock.json'],'nodeVersion':lock['node']['version'],
         'npmVersion':lock['npm']['version'],'uvVersion':lock['uv']['version'],'uvBinarySha256':lock['uv']['binarySha256'],'baseImage':lock['baseImage'],

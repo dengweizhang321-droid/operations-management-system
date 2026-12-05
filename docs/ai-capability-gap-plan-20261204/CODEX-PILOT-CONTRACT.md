@@ -27,7 +27,6 @@
 "codex": {
   "version": "0.172.0",
   "package": "@openai/codex",
-  "platformPackage": "@openai/codex-linux-x64",
   "platformVersion": "0.172.0-linux-x64",
   "registryMetadata": "https://registry.npmjs.org/@openai/codex/0.172.0-linux-x64",
   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz",
@@ -42,6 +41,7 @@
 ```
 - 版本**固定 0.172.0**（探针已测版本），不跟方案表里"建议 0.174.0"。升级另走镜像升级。
 - tarball 内实际路径以施工时 `tar -tzf` 为准，写入 `binaries.*.path`；`url`/`mirror` 的真实文件名同样以 `registryMetadata` 的 `dist.tarball` 为准。
+- 不单独维护 `platformPackage` 字段：npm registry 上没有独立的 `@openai/codex-linux-x64` 包，只有 `@openai/codex` 按平台打的版本号（即 `platformVersion`），`package` 已经是准确的包名，`platformPackage` 与之重复，不再写。
 
 ### 1.3 build_image.py 规则
 - 与 node/npm 相同：优先 `--asset-directory` 下 `codex-0.172.0-linux-x64-mirror.tgz`，否则从 `mirror` 下载，上限 200 MiB；`checked(raw, integrity)` 校验 sha512。

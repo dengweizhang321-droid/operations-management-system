@@ -1,6 +1,11 @@
 # Exact base and verified Node/npm tarballs are recorded in runtime-lock.json.
+# CODEX_VERSION is passed in by build_image.py from runtime-lock.json's
+# codex.version, the single source of truth; neither the version check below
+# nor the LABEL hardcodes the string a second or third time.
 ARG PYTHON_BASE
+ARG CODEX_VERSION
 FROM ${PYTHON_BASE}
+ARG CODEX_VERSION
 COPY --chmod=0755 .pi-build/node/bin/node /usr/local/bin/node
 COPY --chmod=0755 .pi-build/uv /usr/local/bin/uv
 COPY .pi-build/npm /opt/npm
@@ -13,12 +18,12 @@ COPY backend/pi_runner/bundled_skills /opt/pi/skill-bundles
 COPY --chmod=0755 .pi-build/codex/codex .pi-build/codex/codex-code-mode-host .pi-build/codex/rg /opt/codex/bin/
 RUN node --check /opt/pi/entrypoint.mjs && node --check /opt/pi/gateway-extension.mjs && node --check /opt/pi/native-capabilities.mjs && node --input-type=module -e "await import('/opt/pi/native-capabilities.mjs')" && python3 -c "import ast,pathlib; ast.parse(pathlib.Path('/opt/pi/plan-analysis.py').read_text())"
 RUN node --check /opt/pi/codex-host.mjs && node --check /opt/pi/codex-forwarder.mjs
-RUN /opt/codex/bin/codex --version | grep -qx 'codex-cli 0.172.0'
+RUN test -n "$CODEX_VERSION" && [ "$(/opt/codex/bin/codex --version)" = "codex-cli $CODEX_VERSION" ]
 RUN chmod -R a-w /opt/pi /opt/codex && mkdir -p /workspace && chown 65532:65532 /workspace
 USER 65532:65532
 WORKDIR /workspace
 LABEL teruisi.pi.workspace="2"
 LABEL teruisi.pi.native-capabilities="1"
 LABEL teruisi.pi.local-restore="1"
-LABEL teruisi.pi.codex="0.172.0"
+LABEL teruisi.pi.codex="${CODEX_VERSION}"
 ENTRYPOINT ["node", "/opt/pi/entrypoint.mjs"]

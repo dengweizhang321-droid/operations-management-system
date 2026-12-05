@@ -85,9 +85,12 @@ class RuntimeLockShapeTests(unittest.TestCase):
             self.assertIn('path', entry)
             self.assertRegex(entry['sha256'], r'^[0-9a-f]{64}$')
 
-    def test_required_labels_include_codex(self):
-        self.assertIn('teruisi.pi.codex', build_image.REQUIRED_LABELS)
-        self.assertEqual(build_image.REQUIRED_LABELS['teruisi.pi.codex'], '0.172.0')
+    def test_required_labels_do_not_hardcode_codex_version(self):
+        # teruisi.pi.codex is deliberately absent from the static constant:
+        # main() derives its expected value from runtime-lock.json's
+        # codex.version so the version string lives in exactly one place.
+        self.assertNotIn('teruisi.pi.codex', build_image.REQUIRED_LABELS)
+        self.assertIn('teruisi.pi.workspace', build_image.REQUIRED_LABELS)
 
 
 class FetchCodexBinariesTests(unittest.TestCase):
@@ -155,6 +158,33 @@ class FetchCodexBinariesTests(unittest.TestCase):
         raw = build_tarball(extra_members=[(traversal, data)])
         codex = lock_fixture(raw)
         with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_device_file_member(self):
+        device = tarfile.TarInfo(name='package/vendor/x86_64-unknown-linux-musl/bin/evil-device')
+        device.type = tarfile.CHRTYPE
+        device.devmajor = 1
+        device.devminor = 5
+        raw = build_tarball(extra_members=[(device, None)])
+        codex = lock_fixture(raw)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw)):
+            with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
+                build_image.fetch_codex_binaries(codex)
+
+    def test_rejects_duplicate_wanted_member_name(self):
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        # A second member reusing one of the wanted binary paths (same name
+        # the lock expects) must not be silently resolved by taking the
+        # last one in archive order; it has to be rejected outright.
+        duplicate = tarfile.TarInfo(name='package/' + CODEX_PATHS['codex'])
+        extra_data = b'a second, different payload for the same wanted path'
+        duplicate.size = len(extra_data)
+        raw_with_duplicate = build_tarball(extra_members=[(duplicate, extra_data)])
+        codex = lock_fixture(raw)
+        codex['integrity'] = integrity_of(raw_with_duplicate)
+        with patch.object(build_image.urllib.request, 'urlopen', self._urlopen(raw_with_duplicate)):
             with self.assertRaisesRegex(ValueError, 'unsafe_runtime_archive'):
                 build_image.fetch_codex_binaries(codex)
 

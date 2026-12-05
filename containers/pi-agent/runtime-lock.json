@@ -30,7 +30,6 @@
   "codex": {
     "version": "0.172.0",
     "package": "@openai/codex",
-    "platformPackage": "@openai/codex",
     "platformVersion": "0.172.0-linux-x64",
     "registryMetadata": "https://registry.npmjs.org/@openai/codex/0.172.0-linux-x64",
     "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz",
