@@ -1456,8 +1456,8 @@ export async function getAutomationRunStatusPageData(
   return { page: "workflow.automation", available: true, workflowKey, date: payload.date, checkedAt: payload.checkedAt,
     source: payload.source, timezone: payload.timezone,
     items: boundedRecords(payload.items.filter(item => ids.has(item.workflowId)), 11,
-      ["workflowId", "active", "state", "completedToday", "completedAt", "completedMode", "executionId", "executionMode", "startedAt", "finishedAt"]),
-    message: "仅北京时间今天自动触发或完整自动重试的 n8n 记录；共用工作流表示整链状态，手动调试不计入。" };
+      ["workflowId", "active", "state", "completedToday", "completedAt", "completedMode", "executionId", "executionMode", "startedAt", "finishedAt", "origin", "partial", "needsHuman"]),
+    message: "北京时间今天的自动运行状态：n8n 链路读自动触发或完整自动重试记录；origin=autoimport 的链路读后端任务表（partial=部分完成，needsHuman=需人工）。共用工作流表示整链状态，手动调试不计入。" };
 }
 
 function parseMarketSelections(value: unknown): MarketSelection[] {
