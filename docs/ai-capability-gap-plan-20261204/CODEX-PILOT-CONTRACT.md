@@ -129,11 +129,16 @@ url = "http://127.0.0.1:<端口>/mcp"
 bearer_token_env_var = "TERUISI_LOCAL_TOKEN"
 ```
 - 端口：host 用 `listen(0)` 取随机回环端口，再填进模板。
-- 关键项每轮还要用 `-c key=value` 在命令行重复一遍，因为命令行优先级最高：`web_search`、`model_provider`、`model_providers.teruisi.base_url`、`request_max_retries`、`stream_max_retries`、`features.multi_agent`、`features.image_generation`、`project_doc_max_bytes`。原因：卷对模型执行的命令可写，模型可能改 `config.toml`，见 7.6。
-- 每轮的模型元数据由 runner 在 `turn_start.model` 里下发，也走 `-c`：`model_context_window`、`model_max_output_tokens`，以及 `model_reasoning_effort`（thinkingLevel 属于 minimal/low/medium/high/xhigh 时才下发）。
+- 关键项每轮还要用 `-c key=value` 在命令行重复一遍，因为命令行优先级最高：`web_search`、`model_provider`、`model_providers.teruisi.base_url`、`model_providers.teruisi.request_max_retries`、`model_providers.teruisi.stream_max_retries`、`features.multi_agent`、`features.image_generation`、`project_doc_max_bytes`。原因：卷对模型执行的命令可写，模型可能改 `config.toml`，见 7.6。
+- 每轮的模型元数据由 runner 在 `turn_start.model` 里下发，也走 `-c`：`model_context_window`，以及 `model_reasoning_effort`（thinkingLevel 属于 minimal/low/medium/high/xhigh 时才下发）。
 - 固定开发者提示用 `-c developer_instructions="..."` 下发，只写容器相关的规则：Pi `--append-system-prompt` 的等价文本，加一句"业务数据只能用 teruisi MCP 工具读取"。**业务口径文本不放在容器里**，由 Django 追加（用户已定，见 4.2 第 4 步和 7.7）。
 - `multi_agent` 除了 `-c features.multi_agent=false`，还要再加 `--disable multi_agent`（`codex exec --help` 已确认有这个选项）。
-- 以上键名在 0.172.0 中是否存在、是否生效，在第六节步骤 2 逐项核实：用假端点抓到的请求体 `tools` 必须恰好等于 4.2 的放行表。键名不存在时以实测为准修改本节，不能静默忽略。
+- **第六节步骤 2 实测修正（2026-12-06，真实 WSL 容器 + 本机 codex-cli 0.172.0，`--strict-config` 核验）：**
+  1. `request_max_retries`、`stream_max_retries` 在 0.172.0 **没有顶层字段**，只存在于 `[model_providers.<name>]` 内；`-c request_max_retries=0`（顶层）会被判定为 `unknown configuration field` 或静默记为"忽略"。本节已改为 `model_providers.teruisi.request_max_retries`/`model_providers.teruisi.stream_max_retries`。
+  2. `model_max_output_tokens` 这个字段名在 0.172.0 **完全不存在**（试过 `max_output_tokens`、`model_max_tokens`、`model_output_tokens_max`、`output_max_tokens`、`model.max_output_tokens` 等拼法均被拒绝或报类型错误）。`codex exec --json` 下该值无法通过 `-c` 控制；Django `model_relay` 已经在 Responses 请求体里原样传真实的 `max_output_tokens`（4.2 第 4 步），所以 `turn_start.model.maxTokens` 不再下发到 `-c`，不是能力缺口。
+  3. 其余键名（`model_context_window`、`model_reasoning_effort`、`web_search`、`model_provider`、`model_providers.teruisi.*`、`features.*`、`project_doc_max_bytes`、`check_for_update_on_startup`、`hide_agent_reasoning`、`approval_policy`、`sandbox_mode`、`wire_api`、`env_key`、`stream_idle_timeout_ms`、`developer_instructions`）均用 `--strict-config` 核实存在、不报错。
+  4. `[features].multi_agent` 在 0.172.0 已标记 deprecated（提示改用 `[agents].enabled`/`features.multi_agent_v2`），但仍然生效：实测工具列表里没有 `multi_agent_v1`（`--disable multi_agent` 配合 `-c features.multi_agent=false` 仍能关闭），deprecated 不等于失效，本次不改方案，留给完整接入阶段评估是否换新字段。
+  5. **MCP 工具暴露存疑，待确认（未解决，推翻 4.3 假设的可能性较高）：** 用真实 `codex exec --json` + 自建 Responses/MCP 假端点反复验证，`tools` 数组里始终只有 `exec_command`、`write_stdin`、`list_mcp_resources`、`list_mcp_resource_templates`、`read_mcp_resource`、`request_user_input`、`view_image`、`get_goal`、`create_goal`、`update_goal`（`tool_search` 禁用时还有，启用时多一个 `multi_agent_v1` namespace，其余不变）。无论 `features.tool_search` 开或关，Codex **都没有**对已声明 `capabilities.tools={}` 的 `[mcp_servers.teruisi]` 调用过 `tools/list`；手动让假端点直接返回一个 `function_call{name:"mcp__teruisi__teruisi_ping"}` 时，Codex 本地报 `error=unsupported call: mcp__teruisi__teruisi_ping` 并从未请求 `/mcp` 的 `tools/call`。`list_mcp_resources`/`read_mcp_resource` 是 MCP **resources** 原语（只读静态资源），不是 `tools/call` 原语。这意味着 4.3 节"`tools/list` 结果里的 MCP 工具以 `mcp__teruisi__<tool>` 形式出现、模型可直接函数调用"的假设，在 `exec --json` + `wire_api="responses"` 下目前找不到实测证据支持；不排除需要 `app-server`（D1 已停用）或另一种尚未试出的配置组合才能打开。**在找到确切方法前，不要按 4.3 现状实现 Django 的 MCP 转发，先由用户/Opus 决定：要继续试其他配置组合，还是把 MCP 工具能力移到完整接入阶段。**
 
 ### 2.4 codex 命令行
 - 首轮：`codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --cd /workspace/work -c ... -`
@@ -509,6 +514,7 @@ Django 侧对应关系不变：runner 回 `status:'unknown'` → worker `freeze(
 | 7.15 | 逐字旁路每 0.25 秒写一次 PiEvent，Codex 一轮可能有几十个模型回合，事件表增长比 Pi 快 | `pi_public_text.py` | 节流参数与 Pi 相同，试点接受 | 否 |
 | 7.16 | 真实中转的 SSE 中 `output_item.added` 可能不在 delta 之前，或者缺少 `output_index` | 供应商差异 | 4.2a 遇到这种情况按 unknown 处理并冻结（安全但会中断）。步骤 7 的第一轮即可发现；如有必要，改为"缺 item 时按 output_index 隐式建 messageId" | 出现时再定 |
 | 7.13 | 方案表建议固定 0.174.0，探针用的是 0.172.0 | 方案第三节 | 契约固定 0.172.0 | 否（如要 0.174.0 需重跑探针） |
+| 7.17 | **新发现，未解决。** 第六节步骤 2 实测：无论 `features.tool_search` 开关如何，`codex exec --json`（`wire_api="responses"`）发给中转的 `tools` 数组里从未出现任何 `tools/list`/`tools/call` 来源的函数名；配置的 `[mcp_servers.teruisi]` 在 `initialize` 之外从未被请求过 `tools/list`。手动让假端点直接发一个 `function_call{name:"mcp__teruisi__<tool>"}`，Codex 本地判定 `unsupported call`，也没有转发到 `/mcp`。只有 MCP **resources** 原语（`list_mcp_resources`/`read_mcp_resource`/`list_mcp_resource_templates`）出现在工具表里，这是只读静态资源接口，不是业务工具调用接口 | 2.3 实测修正第 5 条、真实 WSL 探针与本机复现（codex-cli 0.172.0） | 4.3 节"MCP 工具以 `mcp__teruisi__<tool>` 形式暴露给模型"目前没有实测证据。**没有强行按 4.3 现状实现**：Django 层的 `pi_codex.mcp()` 处理函数和 `tool_policy` 里 MCP 名称放行逻辑是第 4 步的工作，建议第 4 步开工前先确认此问题的答案，否则可能做了不会被调用的代码路径 | **要用户/Opus 决定**：继续排查 0.172.0 的 MCP 暴露方式（可能需要查官方文档或换 app-server），还是把试点范围收缩为"不支持 MCP 业务工具，只用内置 exec_command 等"，第二种情况需要重新评估 4.3/4.8 的工作量 |
 
 ## 八、工作量估计
 

@@ -1,3 +1,48 @@
-# Placeholder Codex config.toml template. Real content (model routing, MCP
-# server, feature flags) lands in a later construction step per the contract
-# section 2.3. Present here only so the Dockerfile COPY list is stable.
+# Read-only Codex config.toml template (contract section 2.3). codex-host.mjs
+# copies this file to $CODEX_HOME/config.toml at the start of every turn,
+# substituting two placeholder tokens below with values generated
+# in-process: a PORT token becomes the forwarder's loopback port for this
+# turn, and a DEVELOPER-INSTRUCTIONS token becomes the fixed container-only
+# developer prompt (codex-host.mjs's DEVELOPER_INSTRUCTIONS constant),
+# already TOML-escaped before substitution. This file itself is never
+# written to; the copy in $CODEX_HOME is the one Codex actually reads, and
+# it is overwritten before every turn even if a model-writable volume
+# altered it in between.
+model = "operation-model"
+model_provider = "teruisi"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+web_search = "disabled"
+project_doc_max_bytes = 0
+check_for_update_on_startup = false
+hide_agent_reasoning = true
+developer_instructions = {{DEVELOPER_INSTRUCTIONS}}
+
+[model_providers.teruisi]
+name = "teruisi"
+base_url = "http://127.0.0.1:{{PORT}}/v1"
+env_key = "TERUISI_LOCAL_TOKEN"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+stream_idle_timeout_ms = 3600000
+
+[features]
+multi_agent = false
+image_generation = false
+apps = false
+plugins = false
+remote_plugin = false
+browser_use = false
+browser_use_external = false
+in_app_browser = false
+computer_use = false
+hooks = false
+tool_suggest = false
+skill_search = false
+network_proxy = false
+api_key_model_discovery = false
+
+[mcp_servers.teruisi]
+url = "http://127.0.0.1:{{PORT}}/mcp"
+bearer_token_env_var = "TERUISI_LOCAL_TOKEN"

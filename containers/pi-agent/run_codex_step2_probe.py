@@ -1,0 +1,280 @@
+"""One-off real WSL Docker probe for contract step 2 (codex-bridge-v1).
+
+Not part of the shipped container image or runner; this is a throwaway
+verification script run once from the repo root, matching
+containers/pi-agent/run_real_wsl.py's style of talking to WSL docker via
+subprocess, and server.py's `container_args()` flags verbatim (that method
+itself is never imported or modified here -- the flags are copied by hand
+per the contract's explicit instruction for the step-2 probe).
+
+Acts as the fake runner: sends runner_init{engine:"codex"}, then a
+turn_start, replies to http_request records with a scripted Responses SSE
+(first turn calls exec_command echo ok, second turn is plain text) and one
+MCP tools/list + tools/call round, then aborts a third (deliberately
+hanging) turn and checks `docker top` for leftover processes. Finally
+resumes with the first turn's thread_id.
+"""
+import argparse
+import json
+import re
+import subprocess
+import threading
+import time
+import uuid
+
+
+DISTRIBUTION = 'TERUISI-Pandas'
+
+
+def docker(*args, timeout=30, check=True):
+    process = subprocess.run(['wsl', '-d', DISTRIBUTION, '--exec', '/usr/bin/docker', *args],
+        capture_output=True, timeout=timeout)
+    if check and process.returncode != 0:
+        raise RuntimeError('docker %s failed: %s' % (args, process.stderr.decode(errors='replace')))
+    return process.stdout.decode(errors='replace'), process.stderr.decode(errors='replace')
+
+
+class LineReader(threading.Thread):
+    def __init__(self, stream, on_line):
+        super().__init__(daemon=True)
+        self.stream = stream
+        self.on_line = on_line
+
+    def run(self):
+        buffer = b''
+        while True:
+            # read(65536) on a buffered pipe blocks until 65536 bytes are
+            # actually available or EOF -- wrong for a line protocol where a
+            # single record (e.g. host_ready) is a few dozen bytes. read1()
+            # returns as soon as at least one underlying read syscall has
+            # data, which is what a byte-stream line reader needs here.
+            chunk = self.stream.read1(65536)
+            if not chunk:
+                break
+            buffer += chunk
+            while b'\n' in buffer:
+                line, buffer = buffer.split(b'\n', 1)
+                if line:
+                    self.on_line(line)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--image', default='pi-codex-probe:step2')
+    parser.add_argument('--container', default='pi-codex-probe-step2-run')
+    parser.add_argument('--volume', default='pi-codex-probe-step2-vol')
+    args = parser.parse_args()
+
+    # Exact flags from backend/pi_runner/server.py Broker.container_args(),
+    # minus --name/--label (those are session-identity specific) and using
+    # --rm for a one-off probe instead of the runner's create+start+dispose
+    # lifecycle. Everything isolation-relevant is unchanged.
+    docker('volume', 'rm', '-f', args.volume, check=False)
+    docker('rm', '-f', args.container, check=False)
+    run_args = ['run', '-i', '--name', args.container,
+        '--network=none', '--read-only', '--user=65532:65532', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+        '--cpus=1', '--memory=1g', '--memory-swap=1g', '--pids-limit=128', '--ulimit=nofile=256:256', '--ulimit=core=0:0', '--ulimit=fsize=67108864:67108864',
+        '--log-driver=none', '--ipc=private', '--cgroupns=private', '--shm-size=16m', '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777',
+        '--mount', 'type=volume,src=' + args.volume + ',dst=/workspace', '--workdir=/workspace', args.image]
+
+    process = subprocess.Popen(['wsl', '-d', DISTRIBUTION, '--exec', '/usr/bin/docker', *run_args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    records = []
+    lock = threading.Lock()
+    seen_tools = set()
+    seen_local_rejects = []
+    responses_call_count = [0]
+    mcp_call_count = [0]
+    thread_id_holder = {}
+
+    def write(record):
+        line = (json.dumps(record) + '\n').encode('utf-8')
+        try:
+            process.stdin.write(line)
+            process.stdin.flush()
+        except OSError as error:
+            print('WRITE FAILED:', error, 'process poll:', process.poll())
+            raise
+
+    turn_call_counts = {}
+    turn_text_fragments = {}
+
+    def respond_responses(record):
+        responses_call_count[0] += 1
+        turn_id = record['turnId']
+        turn_call_counts[turn_id] = turn_call_counts.get(turn_id, 0) + 1
+        call_number = turn_call_counts[turn_id]
+        body = record['body']
+        for tool in body.get('tools', []):
+            seen_tools.add(tool.get('name') if tool.get('type') == 'function' else '[%s]' % tool.get('type'))
+        response_id = 'resp-' + uuid.uuid4().hex
+        if call_number == 1:
+            # First model call of this turn: instruct an exec_command call.
+            # Codex executes it locally, then calls back with
+            # function_call_output appended -- that is call_number == 2.
+            call_id = 'call-' + uuid.uuid4().hex
+            events = [
+                {'event': 'response.created', 'data': {'type': 'response.created', 'response': {'id': response_id}}},
+                {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0,
+                    'item': {'type': 'function_call', 'id': 'item-1', 'call_id': call_id, 'name': 'exec_command', 'arguments': json.dumps({'cmd': ['echo', 'ok']})}}},
+                {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0,
+                    'item': {'type': 'function_call', 'id': 'item-1', 'call_id': call_id, 'name': 'exec_command', 'arguments': json.dumps({'cmd': ['echo', 'ok']})}}},
+                {'event': 'response.completed', 'data': {'type': 'response.completed', 'response': {'id': response_id,
+                    'output': [{'type': 'function_call', 'call_id': call_id, 'name': 'exec_command', 'arguments': json.dumps({'cmd': ['echo', 'ok']})}],
+                    'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15}}}},
+            ]
+            write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
+            return
+        if call_number == 2:
+            # Second call of this turn: now ask the model to use the MCP
+            # tool once, still via a function_call (mcp__teruisi__<tool>),
+            # so the test can also observe the real MCP naming format
+            # (contract step 2, check c) and a non-trivial tools/call round.
+            mcp_tool_name = next((t['name'] for t in body.get('tools', []) if t.get('type') == 'function' and 'teruisi_ping' in t.get('name', '')), None)
+            if mcp_tool_name:
+                call_id = 'call-' + uuid.uuid4().hex
+                events = [
+                    {'event': 'response.created', 'data': {'type': 'response.created', 'response': {'id': response_id}}},
+                    {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0,
+                        'item': {'type': 'function_call', 'id': 'item-2', 'call_id': call_id, 'name': mcp_tool_name, 'arguments': '{}'}}},
+                    {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0,
+                        'item': {'type': 'function_call', 'id': 'item-2', 'call_id': call_id, 'name': mcp_tool_name, 'arguments': '{}'}}},
+                    {'event': 'response.completed', 'data': {'type': 'response.completed', 'response': {'id': response_id,
+                        'output': [{'type': 'function_call', 'call_id': call_id, 'name': mcp_tool_name, 'arguments': '{}'}],
+                        'usage': {'input_tokens': 11, 'output_tokens': 4, 'total_tokens': 15}}}},
+                ]
+                write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
+                return
+        # Final answer: stream output_text deltas, then response.completed.
+        final_text = 'the command printed ok'
+        turn_text_fragments[turn_id] = final_text
+        events = [
+            {'event': 'response.created', 'data': {'type': 'response.created', 'response': {'id': response_id}}},
+            {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0,
+                'item': {'type': 'message', 'id': 'msg-1', 'role': 'assistant', 'content': []}}},
+            {'event': 'response.output_text.delta', 'data': {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'the command printed '}},
+            {'event': 'response.output_text.delta', 'data': {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'ok'}},
+            {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0,
+                'item': {'type': 'message', 'id': 'msg-1', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': final_text}]}}},
+            {'event': 'response.completed', 'data': {'type': 'response.completed', 'response': {'id': response_id,
+                'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': final_text}]}],
+                'usage': {'input_tokens': 12, 'output_tokens': 6, 'total_tokens': 18}}}},
+        ]
+        write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
+
+    def respond_mcp(record):
+        mcp_call_count[0] += 1
+        body = record['body']
+        method = body.get('method')
+        if method == 'tools/list':
+            write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'application/json',
+                'json': {'tools': [{'name': 'teruisi_ping', 'description': 'Replies pong', 'inputSchema': {'type': 'object', 'properties': {}}}]}})
+            return
+        if method == 'tools/call':
+            write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'application/json',
+                'json': {'content': [{'type': 'text', 'text': 'pong'}], 'isError': False}})
+            return
+        write({'t': 'http_response', 'reqId': record['reqId'], 'status': 400, 'contentType': 'application/json', 'json': {'error': 'unexpected_mcp_method'}})
+
+    def on_line(raw):
+        try:
+            record = json.loads(raw.decode('utf-8'))
+        except Exception:
+            print('NON-JSON STDOUT LINE:', raw[:500])
+            return
+        with lock:
+            records.append(record)
+        print('HOST>', json.dumps(record)[:400])
+        if record.get('t') == 'http_request':
+            if record.get('route') == 'responses':
+                respond_responses(record)
+            elif record.get('route') == 'mcp':
+                respond_mcp(record)
+        elif record.get('t') == 'local_reject':
+            seen_local_rejects.append((record.get('method'), record.get('path')))
+        elif record.get('t') == 'codex_event':
+            event = record.get('event') or {}
+            if event.get('type') == 'thread.started':
+                thread_id_holder[record['turnId']] = event.get('thread_id')
+
+    def on_stderr(raw):
+        print('STDERR>', raw.decode(errors='replace')[:400])
+
+    LineReader(process.stdout, on_line).start()
+    LineReader(process.stderr, on_stderr).start()
+
+    def wait_for(predicate, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with lock:
+                match = next((r for r in records if predicate(r)), None)
+            if match:
+                return match
+            time.sleep(0.1)
+        raise TimeoutError('timed out waiting for predicate')
+
+    write({'type': 'runner_init', 'engine': 'codex', 'sessionId': 'conversation', 'skillIds': [], 'skillVersion': '1.0.0'})
+    host_ready = wait_for(lambda r: r.get('t') == 'host_ready')
+    print('\n=== host_ready ===', host_ready)
+
+    write({'t': 'turn_start', 'turnId': 'probe-turn-1', 'threadId': None,
+        'prompt': 'Run `echo ok` using exec_command, then also call the teruisi_ping MCP tool once, then tell me the result in one sentence.',
+        'model': {'contextWindow': 128000, 'maxTokens': 4096}})
+    wait_for(lambda r: r.get('t') == 'turn_exit' and r.get('turnId') == 'probe-turn-1', timeout=90)
+    thread_id = thread_id_holder.get('probe-turn-1')
+    print('\n=== turn 1 thread_id ===', thread_id)
+
+    # --- abort probe: a turn whose scripted response never answers, so the
+    # codex child would otherwise hang forever; abort must end it (and any
+    # exec_command grandchildren) with no leftovers.
+    write({'t': 'turn_start', 'turnId': 'probe-turn-abort', 'threadId': None,
+        'prompt': 'Run exec_command with a command that sleeps for a long time, then answer.', 'model': {}})
+    time.sleep(2)
+    write({'t': 'abort', 'turnId': 'probe-turn-abort'})
+    wait_for(lambda r: r.get('t') == 'turn_exit' and r.get('turnId') == 'probe-turn-abort', timeout=30)
+    time.sleep(1)
+    top_out, _ = docker('top', args.container, check=False)
+    print('\n=== docker top after abort ===\n', top_out)
+
+    # --- resume probe: second turn with the first turn's thread_id.
+    write({'t': 'turn_start', 'turnId': 'probe-turn-resume', 'threadId': thread_id,
+        'prompt': 'Resumed: did you remember the previous answer? Reply in one short sentence.', 'model': {}})
+    wait_for(lambda r: r.get('t') == 'turn_exit' and r.get('turnId') == 'probe-turn-resume', timeout=90)
+
+    process.stdin.close()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+    print('\n=== SUMMARY ===')
+    print('responses calls:', responses_call_count[0])
+    print('mcp calls:', mcp_call_count[0])
+    print('tools seen by provider:', sorted(seen_tools))
+    print('has web_search:', any('web_search' in t for t in seen_tools))
+    print('has multi_agent_v1 or [namespace]-shaped entries:', [t for t in seen_tools if 'multi_agent' in t or t.startswith('[')])
+    # check (d): any path other than /v1/responses and /mcp (notably
+    # /v1/models, /v1/responses/compact) would show up here, since the
+    # forwarder's only non-local_reject routes are those two.
+    print('local_reject paths (whitelist-boundary evidence for check d):', seen_local_rejects)
+    agent_messages = [r['event']['item']['text'] for r in records if r.get('t') == 'codex_event'
+        and (r.get('event') or {}).get('type') == 'item.completed'
+        and (r['event'].get('item') or {}).get('type') == 'agent_message']
+    print('agent_message texts:', agent_messages)
+    print('fake SSE final text fragments per turn (for check e):', turn_text_fragments)
+    for turn, expected in turn_text_fragments.items():
+        matched = [m for m in agent_messages if m == expected]
+        print(f'  turn {turn}: agent_message exact match to fake output_text concatenation ->', bool(matched))
+    host_errors = [r for r in records if r.get('t') == 'host_error']
+    print('host_error records:', host_errors)
+    mcp_tool_calls_made = [r for r in records if r.get('t') == 'http_request' and r.get('route') == 'mcp'
+        and (r.get('body') or {}).get('method') == 'tools/call']
+    print('mcp tools/call requests (check c, naming format):', [c['body'] for c in mcp_tool_calls_made])
+    with open('step2-probe-records.jsonl', 'w', encoding='utf-8') as handle:
+        for record in records:
+            handle.write(json.dumps(record) + '\n')
+
+
+if __name__ == '__main__':
+    main()

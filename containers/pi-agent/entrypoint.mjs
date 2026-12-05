@@ -10,7 +10,22 @@ import path from 'node:path';
 let bootstrap='';const byte=Buffer.alloc(1);
 while(true) {if(readSync(0,byte,0,1,null)!==1) throw Error('runner_init_required');if(byte[0]===10) break;bootstrap+=byte.toString('utf8');if(bootstrap.length>16384)throw Error('runner_init_limit');}
 const init=JSON.parse(bootstrap);
-if(init.type!=='runner_init'||Object.keys(init).sort().join(',')!=='sessionId,skillIds,skillVersion,type'||!/^[A-Za-z0-9_-]{1,128}$/.test(init.sessionId)) throw Error('runner_init_required');
+const initKeys=Object.keys(init).sort().join(',');
+if(init.type!=='runner_init'||(initKeys!=='sessionId,skillIds,skillVersion,type'&&initKeys!=='engine,sessionId,skillIds,skillVersion,type')
+  ||!/^[A-Za-z0-9_-]{1,128}$/.test(init.sessionId)) throw Error('runner_init_required');
+if(init.engine!==undefined&&init.engine!=='pi'&&init.engine!=='codex') throw Error('runner_init_required');
+if(init.engine==='codex') {
+  // Codex engine: skip skill-bundle verification and the Pi RPC process
+  // entirely. codex-host.mjs owns stdio and the whole lifecycle from here.
+  // Its init() only sets up listeners (stdin, the forwarder's HTTP
+  // server) and returns immediately -- the event loop, not this await,
+  // is what keeps the container alive. codex-host.mjs calls process.exit
+  // itself once stdin genuinely reaches EOF. The entire Pi path below
+  // (skill verification, settings.json, spawning the Pi RPC child) is
+  // skipped outright for this engine, not merely raced against it.
+  const {init: startCodexHost, createForwarderFactory} = await import('/opt/pi/codex-host.mjs');
+  await startCodexHost(init, {startForwarder: createForwarderFactory('/opt/pi/codex-forwarder.mjs')});
+} else {
 const selection={version:init.skillVersion,ids:init.skillIds};
 if(!/^\d+\.\d+\.\d+$/.test(selection.version)) throw Error('invalid_skill_version');
 const root = `/opt/pi/skill-bundles/${selection.version}`;
@@ -59,3 +74,4 @@ const child = spawn(process.execPath,args,{cwd:'/workspace/work',stdio:'inherit'
 for (const signal of ['SIGTERM','SIGINT']) process.on(signal,()=>child.kill(signal));
 child.on('error',()=>process.exit(70));
 child.on('exit',code=>process.exit(code??70));
+}
