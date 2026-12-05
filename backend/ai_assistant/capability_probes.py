@@ -219,7 +219,7 @@ def _thinking_levels_probe(model, principal, request_id):
     for level in levels:
         with mutation(principal):
             current_principal(principal, write=True, admin=True)
-            current = configuration.resolve_model(model.id)
+            current = configuration.resolve_probe_model(model.id)
             if current.version != model.version:
                 # The configuration changed mid-probe (another admin edit,
                 # or this same edit racing a second tab). Every level
@@ -330,7 +330,7 @@ def run(model, principal, request_id, mode):
                                       "aborted": aborted_reason,
                                       "completedLevels": [{"level": entry["level"], "status": entry["status"],
                                                             "reasoningCount": entry.get("reasoningTokens")} for entry in per_level]})
-            current = configuration.resolve_model(model.id)
+            current = configuration.resolve_probe_model(model.id)
             return {"ok": True, "message": f"模型配置在测试过程中发生变化，已完成 {len(per_level)} 个档位的结果未保存，其余档位未测试",
                     "capabilityProbe": record(current),
                     "thinkingLevels": {"testedAt": timezone.now().isoformat(), "levels": per_level,
@@ -378,7 +378,7 @@ def run(model, principal, request_id, mode):
         nonlocal invocation_id
         with mutation(principal):
             current_principal(principal, write=True, admin=True)
-            current = configuration.resolve_model(model.id)
+            current = configuration.resolve_probe_model(model.id)
             if current.version != model.version:
                 raise AiError("模型配置已变化，请重新测试", "model_version_changed", 409)
             if contract:

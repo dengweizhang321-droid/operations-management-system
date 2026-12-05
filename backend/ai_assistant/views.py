@@ -291,7 +291,10 @@ def _dispatch(request, path=""):
         }
         credential_read = root == "consumer" and payload.get("operation") in {
             "model-runtime", "model-list"}
-        model_admin_read = root == "models" and request.method == "GET"
+        # Cost summary aggregates chat receipts and Pi dispatch ledgers, which
+        # only the writer role may read (the reader role is deliberately
+        # denied those tables), so it is routed like the model admin GET.
+        model_admin_read = root in {"models", "model-costs"} and request.method == "GET"
         chat_status_read = path == "chat" and request.method == "GET" and "clientRequestId" in request.GET
         report_detail_shape = (request.method == "GET" and
             re.fullmatch(r"reports/[A-Za-z0-9_-]{1,160}", endpoint) is not None)
@@ -862,7 +865,7 @@ def mutate(parts, params, payload, principal, request_id, method):
             mode = payload.get("testMode", "connection")
             required = {"id", "action", "expectedVersion", "clientRequestId"} if mode == "structured_output" else {"id", "action"}
             fields(payload, required | {"testMode"}, required)
-            model = configuration.resolve_model(payload["id"])
+            model = configuration.resolve_probe_model(payload["id"])
             if mode == "structured_output":
                 cas(model, payload["expectedVersion"])
             from . import capability_probes
