@@ -134,3 +134,24 @@ wire_api = "responses"
 | 一般 | 身份判断正确，可复用 Pi 的工具判定 | 维持 |
 | 建议 | 补风险：内存和进程上限、只读文件系统、提示词长、令牌有效期、会话文件可被改 | 已补进风险表和第 3 点 |
 | 建议 | 评估 `codex app-server` | 写进第 5 点 |
+
+## 七、本机探针结果（2026-12-06）
+
+用户在 AI 管理页实测：现有 GPT 中转接口按 Responses 协议**普通连接、非流式工具闭环、SSE 工具闭环均通过**（模型 `gpt-6.2-sol`）。试点第一步不需要格式转换层。
+
+本机用 `codex-cli 0.172.0` 对接本地假 Responses 端点（不发真实请求）实测：
+
+| 项 | 结果 | 对方案的影响 |
+| --- | --- | --- |
+| 自定义 provider | `model_provider` + `[model_providers.x] base_url/env_key/wire_api="responses"` 可用；请求打到 `<base_url>/responses`，带 `Authorization: Bearer <env_key 的值>`，`Accept: text/event-stream` | 第二节第 1 点的配置写法成立 |
+| 请求体 | `stream:true`、`store:false`、`tool_choice:"auto"`、`parallel_tool_calls:true`、`include:["reasoning.encrypted_content"]`、`reasoning:{summary:"auto"}`、`prompt_cache_key=线程 id` | Django 入口需原样透传这些字段；`store:false` 下不会用 previous_response_id |
+| 工具 | `exec_command`、`write_stdin`、`request_user_input`、`view_image`、`multi_agent_v1`（namespace）、`get/create/update_goal`、托管 `web_search` | Pi 网关"只放行业务工具"的规则要为这组 Codex 内置工具另定放行表 |
+| 关闭托管联网 | 顶层 `web_search = "disabled"` 后请求里不再带 `web_search`（写在 provider 表下会被忽略并报警告） | 第二节第 1 点"关掉托管工具"可行；Django 入口仍需兜底拒绝非 function 类型 |
+| 工具闭环 | 模型返回 `function_call(exec_command)` → Codex 本地执行 → 下一请求带 `function_call_output` → 模型回答，全程正常 | 无需改 Codex |
+| `--json` 事件 | `thread.started{thread_id}`、`turn.started`、`item.started/completed`（`command_execution` 含 command/aggregated_output/exit_code，`agent_message` 含 text，`error`）、`turn.completed{usage: input/cached_input/cache_write_input/output/reasoning_output tokens}` | 第二节第 5 点的事件转换可以按这组类型写；用量字段可直接入账 |
+| 续接 | `codex exec resume <thread_id> "<下一句>"` 带全部历史，`prompt_cache_key` 不变 | 会话 id 用 `thread_id`；缓存可跨轮命中 |
+| 非交互 | 必须把 stdin 接到空（否则等待 stdin 直到超时）；`--skip-git-repo-check`、`--dangerously-bypass-approvals-and-sandbox` 可用 | 启动器写法确定 |
+| 规模 | 每轮固定开销约 2.1 万字符开发者提示 + 2.0 万字符工具定义（约 1 万 token）；单线程 CODEX_HOME 约 3.2MB | 风险表"提示词长"成立，对比任务时记费用；卷空间不是问题 |
+| 模型元数据 | 未知模型名会报"Model metadata not found"并用默认值 | 配置里补 `model_context_window` 等，或接受默认 |
+
+尚未验证（需要在容器里做）：容器内 Linux 版 Codex 在只读根文件系统、非 root、`--network=none` 下能否启动；`CODEX_HOME` 指向卷后的写入；1GB 内存是否够。
