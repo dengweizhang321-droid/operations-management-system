@@ -13,9 +13,13 @@ export const netshopJdSkuErpLookupInputSchema = {
   type: "object",
   properties: {
     skuIds: {
-      type: "array", minItems: 1, maxItems: MAX_SKU_IDS, uniqueItems: true,
+      // uniqueItems is not implemented by this project's JSON Schema subset
+      // (validateSchemaNode has no such check); duplicates are rejected
+      // explicitly below instead of relying on a schema keyword that would
+      // silently pass them through.
+      type: "array", minItems: 1, maxItems: MAX_SKU_IDS,
       items: { type: "string", pattern: "^\\d{1,20}$" },
-      description: "京东SKU ID，1-20个，每个仅限数字、长度1-20位。",
+      description: "京东SKU ID，1-20个，每个仅限数字、长度1-20位，不能重复。",
     },
     shopName: { type: "string", minLength: 1, maxLength: 100, description: "可选，精确京东店铺名；省略时查当前账号可见的全部京东店铺，同一SKU在多店均有主数据时逐店返回。" },
   },
@@ -41,8 +45,10 @@ export async function lookupErpGoodsByJdSkuForAi(args: Record<string, unknown>, 
   const query = new URLSearchParams();
   try {
     validateToolArguments(args, netshopJdSkuErpLookupInputSchema);
+    const skuIds = args.skuIds as string[];
+    if (new Set(skuIds).size !== skuIds.length) throw new RegistryToolError("invalid_arguments", "skuIds 不能重复");
     netshopPlatformsForPrincipal(context.principal, ["京东"]);
-    for (const skuId of args.skuIds as string[]) query.append("skuId", skuId);
+    for (const skuId of skuIds) query.append("skuId", skuId);
     if (typeof args.shopName === "string") query.set("shopName", args.shopName);
   } catch (error) {
     if (error instanceof RegistryToolError) throw error;

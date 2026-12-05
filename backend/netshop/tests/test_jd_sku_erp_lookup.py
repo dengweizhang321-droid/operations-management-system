@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from unittest.mock import patch
 
 from django.db.models import F
 from django.test import TestCase
@@ -39,20 +40,24 @@ class JdSkuErpLookupTests(TestCase):
         )
         return batch_id
 
-    def master_batch(self, *, shop="京东旗舰店", snapshot="2026-11-01", status="completed"):
+    def master_batch(self, *, shop="京东旗舰店", snapshot="2026-11-01", status="completed", row_count=0, completed_at=None):
         self.batch_counter += 1
         batch_id = f"master-batch-{self.batch_counter}"
         NetshopImportBatch.objects.create(
             id=batch_id, source="jd_product_master", dataset="product_master", platform="京东",
             shop_name=shop, file_name="master.xlsx", file_size_bytes=1,
             file_hash=f"{self.batch_counter:064x}", raw_file_hash="f" * 64, content_hash="1" * 64,
-            scope_key="2" * 64, status=status, row_count=1, snapshot_date=snapshot,
-            created_at=timezone.now().isoformat(), completed_at=timezone.now().isoformat(),
+            scope_key="2" * 64, status=status, row_count=row_count, snapshot_date=snapshot,
+            created_at=timezone.now().isoformat(), completed_at=completed_at or timezone.now().isoformat(),
         )
         return batch_id
 
     def master_row(self, *, sku_id, shop="京东旗舰店", batch_id=None, merchant_code="ERP-001", snapshot="2026-11-01", raw_extra=None):
+        # Every row created under a batch_id must be reflected in that
+        # batch's declared row_count, or the lookup's catalog-identity row
+        # count check (mirroring query.py product_catalog) will fail closed.
         batch_id = batch_id or self.master_batch(shop=shop, snapshot=snapshot)
+        NetshopImportBatch.objects.filter(id=batch_id).update(row_count=F("row_count") + 1)
         raw_json = {} if raw_extra is None else dict(raw_extra)
         if merchant_code is not None:
             raw_json["SKU商家编码"] = merchant_code
@@ -84,6 +89,12 @@ class JdSkuErpLookupTests(TestCase):
     def test_rejects_non_numeric_sku(self):
         with self.assertRaises(NetshopApiError):
             validate_lookup_query(["12a34"], None)
+
+    def test_rejects_fullwidth_digit_sku(self):
+        # isdigit() would accept full-width digits (e.g. "１２３"); the
+        # pattern must stay ASCII-only, matching the Worker-side schema.
+        with self.assertRaises(NetshopApiError):
+            validate_lookup_query(["１２３"], None)
 
     def test_rejects_duplicate_sku(self):
         with self.assertRaises(NetshopApiError):
@@ -189,20 +200,88 @@ class JdSkuErpLookupTests(TestCase):
         result = self.lookup(["6006006"])
         self.assertEqual(result["results"][0]["status"], "no_merchant_code")
 
-    def test_sku_not_in_master(self):
-        result = self.lookup(["7007007"])
+    def test_sku_not_in_master_when_shop_has_a_snapshot_but_not_this_sku(self):
+        self.master_row(sku_id="7007007", merchant_code="X")
+        result = self.lookup(["0000000"])
         row = result["results"][0]
         self.assertEqual(row["status"], "sku_not_in_master")
         self.assertIsNone(row["masterSnapshot"])
+        self.assertIn("note", row)
 
-    def test_sku_not_in_master_when_only_stale_batch_exists(self):
+    def test_no_master_snapshot_when_no_completed_batch_exists_at_all(self):
+        result = self.lookup(["7007007"])
+        self.assertEqual(result["status"], "no_master_snapshot")
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["searchedShops"], [])
+        self.assertIn("note", result)
+
+    def test_no_master_snapshot_when_named_shop_has_no_completed_batch(self):
+        # A different shop has a snapshot, but the requested shopName has none.
+        self.master_row(sku_id="7007007", shop="京东旗舰店", merchant_code="X")
+        result = self.lookup(["7007007"], shop_name="京东自营店")
+        self.assertEqual(result["status"], "no_master_snapshot")
+        self.assertEqual(result["results"], [])
+
+    def test_stale_batch_row_is_invisible_once_a_newer_batch_exists_for_the_shop(self):
+        # A row published under a shop's older batch must not surface once a
+        # newer completed batch exists for that shop: _latest_master_batches
+        # (reusing query._latest_batches, the same helper the product catalog
+        # uses) always selects the newest batch per shop, so the stale row's
+        # SKU is simply absent from the current snapshot.
         stale_batch = self.master_batch(shop="京东旗舰店", snapshot="2026-01-01")
         self.master_row(sku_id="7007008", shop="京东旗舰店", batch_id=stale_batch, merchant_code="X", snapshot="2026-01-01")
         # Newer completed batch for the same shop supersedes the stale one;
-        # the stale row's SKU must not resolve as current.
-        self.master_batch(shop="京东旗舰店", snapshot="2026-11-01")
+        # it has its own (different) SKU, so 7007008 is absent from it.
+        newer_batch = self.master_batch(shop="京东旗舰店", snapshot="2026-11-01")
+        self.master_row(sku_id="9999999", shop="京东旗舰店", batch_id=newer_batch, merchant_code="Y", snapshot="2026-11-01")
         result = self.lookup(["7007008"])
         self.assertEqual(result["results"][0]["status"], "sku_not_in_master")
+
+    def test_selects_same_batch_as_product_catalog_when_backfilled_snapshot_is_older(self):
+        # query.product_catalog's _latest_batches orders by -completed_at (not
+        # -snapshot_date). A later-completed backfill of an earlier calendar
+        # snapshot_date must not make this tool disagree with the catalog
+        # about which batch is "current".
+        from datetime import timedelta
+        earlier_completed = timezone.now() - timedelta(days=1)
+        later_completed = timezone.now()
+        newer_snapshot_batch = self.master_batch(shop="京东旗舰店", snapshot="2026-11-05", completed_at=earlier_completed.isoformat())
+        self.master_row(sku_id="7007011", shop="京东旗舰店", batch_id=newer_snapshot_batch, merchant_code="FROM-NEWER-SNAPSHOT")
+        backfilled_older_snapshot_batch = self.master_batch(shop="京东旗舰店", snapshot="2026-10-01", completed_at=later_completed.isoformat())
+        self.master_row(sku_id="7007012", shop="京东旗舰店", batch_id=backfilled_older_snapshot_batch, merchant_code="FROM-BACKFILL")
+        result = self.lookup(["7007011", "7007012"])
+        statuses = {row["skuId"]: row["status"] for row in result["results"]}
+        # The batch with the later completed_at (the backfill) is selected
+        # regardless of its older snapshot_date, so its own SKU resolves...
+        self.assertEqual(statuses["7007012"], "not_found_in_erp")
+        # ...and the superseded batch's SKU is absent from the snapshot.
+        self.assertEqual(statuses["7007011"], "sku_not_in_master")
+
+    def test_incomplete_snapshot_row_count_mismatch_returns_503(self):
+        batch_id = self.master_batch(shop="京东旗舰店", snapshot="2026-11-01", row_count=5)
+        self.master_row(sku_id="7007009", shop="京东旗舰店", batch_id=batch_id, merchant_code="X")
+        # master_row already bumped row_count by 1 (to 6); force it back down
+        # to simulate a batch whose declared row_count no longer matches the
+        # facts actually published under it (the same inconsistency
+        # query.product_catalog guards against).
+        NetshopImportBatch.objects.filter(id=batch_id).update(row_count=99)
+        with self.assertRaises(NetshopApiError) as caught:
+            self.lookup(["7007009"])
+        self.assertEqual(caught.exception.status, 503)
+
+    def test_revision_changing_between_before_and_after_read_returns_503(self):
+        self.master_row(sku_id="7007010", merchant_code="ERP-001")
+        import netshop.jd_sku_erp_lookup as module
+        calls = {"count": 0}
+
+        def changing_revision():
+            calls["count"] += 1
+            return (f"rev-{calls['count']}", "erp-rev")
+
+        with patch.object(module, "_combined_revision", side_effect=changing_revision):
+            with self.assertRaises(NetshopApiError) as caught:
+                read_jd_sku_erp_lookup(validate_lookup_query(["7007010"], None))
+        self.assertEqual(caught.exception.status, 503)
 
     # ---- multi-shop ----
 
