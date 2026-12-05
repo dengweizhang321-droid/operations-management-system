@@ -255,6 +255,21 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertTrue(response.json()["ok"])
         self.assertIn("thinkingLevels", response.json())
 
+    def test_disabled_model_can_be_probed_but_not_used_at_runtime(self):
+        # A new configuration is usually saved disabled until it has been
+        # tested; the admin probe must still reach it.
+        from . import configuration
+        self.model = leveled_model()
+        self.model.status = "disabled"
+        self.model.save(update_fields=["status"])
+        with patch.object(provider, "turn", return_value=ok_response()):
+            response = self.call("/api/ai/models", {"action": "test", "id": self.model.id, "testMode": "connection"},
+                                 principal=support.ADMIN)
+        self.assertEqual(response.status_code, 200, response.content)
+        with self.assertRaises(AiError) as caught:
+            configuration.resolve_model(self.model.id)
+        self.assertEqual(caught.exception.code, "not_found")
+
     def test_model_list_surfaces_current_result_and_hides_stale_one(self):
         from . import configuration
         self.model = leveled_model()

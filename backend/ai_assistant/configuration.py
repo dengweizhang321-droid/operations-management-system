@@ -136,6 +136,23 @@ def resolve_model(model_id=None):
     return row
 
 
+def resolve_probe_model(model_id):
+    """Admin capability probes may target a disabled model.
+
+    A newly added configuration is often kept disabled until it has been
+    tested, so the probe cannot require status="enabled" the way runtime
+    model resolution (resolve_model) does. Only the admin probe path uses
+    this; Chat, Pi and scheduled work keep the enabled-only resolver.
+    """
+    row = m.AiModels.objects.filter(
+        id=identifier(model_id), model_type__in=["text", "vision"]
+    ).first()
+    if not row:
+        raise AiError("模型配置不存在", "not_found", 404)
+    endpoint(row.base_url)
+    return row
+
+
 def model_has_active_execution(model_ids):
     return (
         m.AiAgentJobs.objects.filter(model_id__in=model_ids,

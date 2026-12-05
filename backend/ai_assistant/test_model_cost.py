@@ -452,6 +452,22 @@ class CostSummaryTests(TestCase):
         response = self.call("/api/ai/model-costs", method="GET", principal=self.owner)
         self.assertEqual(response.status_code, 403)
 
+    def test_summary_is_served_by_the_writer_role_not_the_reader(self):
+        # Production splits AI HTTP across ai_reader and ai_writer processes.
+        # The reader database role cannot SELECT ai_pi_dispatches /
+        # ai_chat_request_receipts, so this GET must route to the writer.
+        # The default "development" test role accepts both and hid this.
+        self.make_receipt(self.model.id, 5)
+        with override_settings(DJANGO_PROCESS_ROLE="ai_reader"):
+            response = self.call("/api/ai/model-costs", method="GET", principal=support.ADMIN)
+        self.assertEqual(response.status_code, 403, response.content)
+        # The writer additionally requires an activated write authority (a
+        # PostgreSQL cutover fixture); only the role routing is asserted here.
+        from . import views
+        with override_settings(DJANGO_PROCESS_ROLE="ai_writer"), patch.object(views, "authority", return_value=None):
+            response = self.call("/api/ai/model-costs", method="GET", principal=support.ADMIN)
+        self.assertEqual(response.status_code, 200, response.content)
+
     def test_full_reply_text_is_never_pulled_into_python_memory(self):
         # Review point 2: result_json carries the full model reply (up to
         # MAX_REPLY_CHARACTERS). The query-level JSON key extraction must
