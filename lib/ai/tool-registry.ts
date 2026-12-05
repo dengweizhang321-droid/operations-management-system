@@ -45,6 +45,7 @@ import { getNetshopPerformanceForAi } from "@/lib/netshop/ai-tool";
 import { getNetshopInsightsContextForAi, netshopInsightsContextInputSchema, NETSHOP_INSIGHTS_CONTEXT_TOOL_NAME, NETSHOP_INSIGHTS_AI_TIMEOUT_MS, NETSHOP_INSIGHTS_AI_MAX_CHARACTERS } from "@/lib/ai/netshop-insights-context-tool";
 import { getNetshopPromotionInsightsForAi, getNetshopPromotionObjectDetailForAi, netshopPromotionInsightsInputSchema, netshopPromotionDetailInputSchema, NETSHOP_PROMOTION_INSIGHTS_TOOL_NAME, NETSHOP_PROMOTION_DETAIL_TOOL_NAME, NETSHOP_PROMOTION_AI_TIMEOUT_MS, NETSHOP_PROMOTION_AI_MAX_CHARACTERS } from "@/lib/ai/netshop-promotion-insights-tool";
 import { getNetshopProductInsightsForAi, netshopProductInsightsInputSchema, NETSHOP_PRODUCT_INSIGHTS_TOOL_NAME, NETSHOP_PRODUCT_INSIGHTS_AI_TIMEOUT_MS, NETSHOP_PRODUCT_INSIGHTS_AI_MAX_CHARACTERS } from "@/lib/ai/netshop-product-insights-tool";
+import { lookupErpGoodsByJdSkuForAi, netshopJdSkuErpLookupInputSchema, NETSHOP_JD_SKU_ERP_LOOKUP_TOOL_NAME, NETSHOP_JD_SKU_ERP_LOOKUP_AI_TIMEOUT_MS, NETSHOP_JD_SKU_ERP_LOOKUP_AI_MAX_CHARACTERS } from "@/lib/ai/netshop-jd-sku-erp-lookup-tool";
 import { getJdPromotionDiagnosticForChat } from "@/lib/ai/promotion-diagnostic-tool";
 import { getNetshopAnalysisRecords } from "@/lib/netshop/analysis-tool";
 import { getSalesAnalysisRecords } from "@/lib/sales/analysis-tool";
@@ -1219,6 +1220,19 @@ export const aiToolRegistry = [
     scopePolicy: "principal_scope",
     execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test"], timeoutMs: NETSHOP_PRODUCT_INSIGHTS_AI_TIMEOUT_MS, maxResultCharacters: NETSHOP_PRODUCT_INSIGHTS_AI_MAX_CHARACTERS, maxCallsPerRequest: 3 },
     handler: getNetshopProductInsightsForAi,
+  },
+  {
+    name: NETSHOP_JD_SKU_ERP_LOOKUP_TOOL_NAME,
+    title: "京东SKU对应ERP货品/组合查询",
+    shortDescription: "按京东SKU ID精确查ERP货品编号或组合装；查不到就如实说查不到，不得推测或编造编号。",
+    description: "只读查询京东SKU ID对应的ERP货品编号或组合装，仅使用京东商品主数据当前快照中\"SKU商家编码\"字段原值（去除首尾空白）与ERP精确匹配，不使用目录页catalog_code（该来源混合三种原始字段，不是ERP映射证据）、不模糊匹配、不猜测、不编造编号。每个SKU先在当前已完成的京东商品主数据最新快照中查找（省略shopName时查当前账号可见的全部京东店铺，同一SKU在多店均有主数据时逐店返回一条结果）：主数据没有该SKU时status=sku_not_in_master；有SKU但\"SKU商家编码\"为空时status=no_merchant_code；取得商家编码后先精确匹配ERP货品主数据product_code，命中status=goods并返回erpProductCode/erpProductName/specification/barcode；货品未命中再精确匹配ERP组合装parent_code，命中status=combo并返回组合代码、组合名及全部子件（erpProductCode/erpProductName/quantity）；两者都未命中status=not_found_in_erp并原样返回merchantCode。每条结果带masterSnapshot（店铺、快照日期、导入批次）与erpSource（ERP主数据最近导入批次，含批次创建/完成时间）。skuIds限1-20个纯数字字符串；shopName可选，省略时不代表该SKU只属于一个店。不读取历史快照、不读取catalog_code、不返回任何推测结果。",
+    inputSchema: netshopJdSkuErpLookupInputSchema,
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: allRoles,
+    scopePolicy: "principal_scope",
+    execution: { ...dingTalkReadOnlyExecution, timeoutMs: NETSHOP_JD_SKU_ERP_LOOKUP_AI_TIMEOUT_MS, maxResultCharacters: NETSHOP_JD_SKU_ERP_LOOKUP_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    handler: lookupErpGoodsByJdSkuForAi,
   },
   {
     name: NETSHOP_INSIGHTS_CONTEXT_TOOL_NAME,
