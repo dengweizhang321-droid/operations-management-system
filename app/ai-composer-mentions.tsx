@@ -20,12 +20,6 @@ const SLASH_COMMANDS: ComposerSuggestion[] = [
   { id: "cmd-help", trigger: "/", label: "/help 查看可用工具", hint: "列出当前账号有权调用的系统只读查询工具", badge: "快捷", apply: { kind: "replace", text: "帮助" } },
 ];
 
-const BUILTIN_SKILL_SHORTCUTS: ComposerSuggestion[] = [
-  { id: "builtin-review", trigger: "/", label: "/技能:月度经营复盘", hint: "按店铺与品类复盘净销售额、销量与大毛利率变化", badge: "技能", apply: { kind: "replace", text: "请按店铺与品类复盘本期净销售额、销量与大毛利率变化：" } },
-  { id: "builtin-stock", trigger: "/", label: "/技能:多仓库存预警", hint: "盘点京东仓、天猫履约仓、广东仓与自营仓缺货风险", badge: "技能", apply: { kind: "replace", text: "请核对京东仓、天猫履约仓、广东仓与自营仓的紧急补货与缺货预警 SKU：" } },
-  { id: "builtin-promo", trigger: "/", label: "/技能:推广投产诊断", hint: "拆分重点店铺推广花费、成交与投产比异常", badge: "技能", apply: { kind: "replace", text: "请诊断近 7 天重点店铺推广花费与投产比异常原因：" } },
-];
-
 const AT_MENTIONS: ComposerSuggestion[] = [
   { id: "at-freshness", trigger: "@", label: "@数据水位", hint: "先核对销售、库存与网店最新同步截止日期", badge: "口径", apply: { kind: "insert", text: "请先核对当前系统数据新鲜度与截止日期，再" } },
   { id: "at-sales", trigger: "@", label: "@销售分析", hint: "按 ERP 销售品类与店铺口径查询净销售额、销量与大毛利率", badge: "模块", apply: { kind: "insert", text: "【销售分析范围】" } },
@@ -75,9 +69,7 @@ export function ComposerSuggestionMenu({
       badge: "技能",
       apply: { kind: "replace", text: `/skill:${skill.id} ` },
     }));
-    const slashPool = skillCommands.length > 0
-      ? [...skillCommands, ...SLASH_COMMANDS]
-      : [...BUILTIN_SKILL_SHORTCUTS, ...SLASH_COMMANDS];
+    const slashPool = [...skillCommands, ...SLASH_COMMANDS];
     const pool = trigger.trigger === "/" ? slashPool : AT_MENTIONS;
     if (!trigger.keyword) return pool.slice(0, 8);
     const kw = trigger.keyword;

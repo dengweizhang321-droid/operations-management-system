@@ -24,7 +24,12 @@ export function defaultJdManualVerifyWindowMarkerPath(root?: string) {
  * (not a translated/paraphrased string) is deliberately narrower than
  * catching every Error from this call: any failure inside `operation` itself
  * (the real export work) must never be mistaken for a lock-busy abandon. */
-const lockBusyMessagePrefixes = [
+// Exported so `tools/autoimport/jd-products-runner.ts` can recognize the same
+// fixed prefixes inside a *child process's* stderr text (its own subprocess
+// takes this lock itself and prints an uncaught rejection's `.stack` --
+// "Error: <message>\n    at ..." -- to stderr on exit, never a structured
+// `Error` object the parent process could `instanceof`-check directly).
+export const lockBusyMessagePrefixes = [
   "吉客云已有任务正在执行：",
   "吉客云执行锁损坏、仍在初始化或包含无法验证的恢复证据，已拒绝自动运行。",
   "吉客云执行锁获取失败。",

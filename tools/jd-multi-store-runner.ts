@@ -13,7 +13,15 @@ export type Step = "jd_product_master" | "jd_sku_daily" | "spu_daily";
 type AuditStatus = "planned" | "running" | "completed" | "failed";
 export type AuditItem = { storeKey: string; shopName: string; step: Step; status: AuditStatus; savedPath?: string; batchId?: string; rowCount?: number; /** The already validated, non-sensitive import proof for a later independent n8n C-stage recheck. */ importResult?: Record<string, unknown>; durationMs?: number; error?: string; stderr?: string };
 export type RunnerAudit = { version: 1; baseUrl: string; startedAt: string; updatedAt: string; mode: string; dryRun: boolean; silentNoWindow?: boolean; startDate?: string; endDate?: string; storeKeys: string[]; items: AuditItem[] };
-export type MultiStoreOptions = ReturnType<typeof parseRunnerArgs> & { baseUrl?: string; resumeAuditPath?: string };
+export type MultiStoreOptions = ReturnType<typeof parseRunnerArgs> & { baseUrl?: string; resumeAuditPath?: string;
+  /** Overrides the default `outputs/jd-multi-store-runner` audit directory
+   * (absolute path). Added for `tools/autoimport/jd-products-runner.ts`
+   * (方案.md jd-products-task-queue-20261205 §3 item 3: "审计目录参数化"),
+   * which writes under `outputs/autoimport/jd-products/...` instead; every
+   * existing caller omits this and keeps the original directory and
+   * `resumeAuditPath` contract unchanged. */
+  auditDirectory?: string;
+};
 export const JD_PIPELINE_RESULT_SENTINEL = "@@JD_PIPELINE_RESULT@@";
 
 export function parseRunnerArgs(argv: string[]) {
@@ -189,10 +197,11 @@ export async function runMultiStore(options: MultiStoreOptions, stores?: JdStore
   const selected = resolvedOptions.storeKey ? enabled.filter((store) => store.storeKey === resolvedOptions.storeKey) : enabled;
   if (resolvedOptions.storeKey && selected.length !== 1) throw new Error(`未找到启用的京东店铺注册键: ${resolvedOptions.storeKey}`);
   if (!selected.length) throw new Error("没有启用的京东店铺，拒绝空运行");
-  await mkdir(auditDir, { recursive: true });
+  const resolvedAuditDir = resolvedOptions.auditDirectory ? path.resolve(resolvedOptions.auditDirectory) : auditDir;
+  await mkdir(resolvedAuditDir, { recursive: true });
   const baseUrl = (resolvedOptions.baseUrl ?? defaultBaseUrl).replace(/\/$/, "");
-  const auditPath = resolvedOptions.resumeAuditPath ? path.resolve(resolvedOptions.resumeAuditPath) : path.join(auditDir, `run-${Date.now()}.json`);
-  if (!inside(auditDir, auditPath) || !/^run-\d+\.json$/.test(path.basename(auditPath))) throw new Error("恢复审计路径不属于受控 runner 输出目录");
+  const auditPath = resolvedOptions.resumeAuditPath ? path.resolve(resolvedOptions.resumeAuditPath) : path.join(resolvedAuditDir, `run-${Date.now()}.json`);
+  if (!inside(resolvedAuditDir, auditPath) || !/^run-\d+\.json$/.test(path.basename(auditPath))) throw new Error("恢复审计路径不属于受控 runner 输出目录");
   let audit: RunnerAudit;
   if (resolvedOptions.resumeAuditPath) {
     audit = await readJsonFile<RunnerAudit>(auditPath);

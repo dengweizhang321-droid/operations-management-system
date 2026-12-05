@@ -8,7 +8,7 @@ import AiPiRecovery, { type PiRecovery } from "./ai-pi-recovery";
 
 export type WorkspacePanel = "chat" | "files" | "terminal";
 /** Read-only mirror of mode/thinking state so the composer can show it; submits still go through `submit`. */
-export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean; contextPercent?: number | null };
+export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean; contextPercent?: number | null; contextUsedTokens?: number | null; contextWindowTokens?: number | null; contextCachedTokens?: number | null };
 export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string) => Promise<boolean>; reconnect: () => void; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
 type Control = { id: string; clientRequestId: string; controlSeq: number; command: string; status: string; result?: Record<string, unknown>; errorCode?: string };
 type Entry = { path: string; name?: string; type?: string; kind?: string; sizeBytes?: number; sha256?: string };
@@ -50,6 +50,29 @@ function extractPiContextPercent(usage: Record<string, unknown>, stats: Record<s
     return Math.min(100, Math.round((latestItem.inputTokens / fallbackWindowTokens) * 100));
   }
   return null;
+}
+/** Raw token figures behind the context percentage, for the persistent detail panel (not the composer badge, which stays percent-only). */
+function extractPiContextTokens(usage: Record<string, unknown>, stats: Record<string, unknown>, fallbackWindowTokens?: number): { used: number | null; window: number | null; cached: number | null } {
+  const items = Array.isArray(usage.items) ? usage.items.map(object) : [];
+  const latestItem = items.find(item => item.status === "completed" && typeof item.inputTokens === "number" && item.inputTokens >= 0);
+  // The dispatch ledger is the only source for cached-read tokens: neither
+  // latestContext nor stats/usage carry it, so every branch below falls
+  // back to the latest completed dispatch item for this figure.
+  const cached = typeof latestItem?.cachedInputTokens === "number" ? latestItem.cachedInputTokens : null;
+  const latestCtx = object(usage.latestContext);
+  if (typeof latestCtx.estimatedInputTokens === "number" && typeof latestCtx.contextWindowTokens === "number") {
+    return { used: latestCtx.estimatedInputTokens, window: latestCtx.contextWindowTokens, cached };
+  }
+  for (const source of [stats, usage]) {
+    const ctx = object(source.context);
+    const used = [ctx.estimatedInputTokens, source.estimatedInputTokens, source.contextTokens, source.inputTokens, source.promptTokens].find(v => typeof v === "number" && Number.isFinite(v) && v >= 0) as number | undefined;
+    const windowTokens = [ctx.contextWindowTokens, source.contextWindowTokens, source.contextWindow, source.maxContextTokens, fallbackWindowTokens].find(v => typeof v === "number" && Number.isFinite(v) && v > 0) as number | undefined;
+    if (used !== undefined && windowTokens !== undefined) return { used, window: windowTokens, cached };
+  }
+  if (latestItem && typeof latestItem.inputTokens === "number") {
+    return { used: latestItem.inputTokens, window: typeof fallbackWindowTokens === "number" && fallbackWindowTokens > 0 ? fallbackWindowTokens : null, cached };
+  }
+  return { used: null, window: typeof fallbackWindowTokens === "number" && fallbackWindowTokens > 0 ? fallbackWindowTokens : null, cached: null };
 }
 function renderHistoryTree(value: unknown, leafId: string, forkMessages: Record<string, unknown>[], disabled: boolean, submit: WorkspaceHandle["submit"], depth = 0): React.ReactNode {
   if (!Array.isArray(value) || depth > 20) return null;
@@ -275,11 +298,12 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
   const hasRunningBash = Array.isArray(state.bashRuns) && state.bashRuns.some(run => ["accepted", "running"].includes(String(object(run).status)));
   const fallbackWindowTokens = snapshot?.recovery?.contextBudget?.contextWindowTokens;
   const contextPercent = extractPiContextPercent(object(snapshot?.workspace.usage), object(state.stats), fallbackWindowTokens);
+  const contextTokens = extractPiContextTokens(object(snapshot?.workspace.usage), object(state.stats), fallbackWindowTokens);
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   useEffect(() => {
-    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent });
-  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent]);
+    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent, contextUsedTokens: contextTokens.used, contextWindowTokens: contextTokens.window, contextCachedTokens: contextTokens.cached });
+  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent, contextTokens.used, contextTokens.window, contextTokens.cached]);
   const forkMessages = (Array.isArray(history.forkMessages) ? history.forkMessages : Array.isArray(state.forkMessages) ? state.forkMessages : []).map(object);
   const effects = Array.isArray(state.uiEffects) ? state.uiEffects.map(object) : [];
   const liveStatuses = new Map<string, string>();

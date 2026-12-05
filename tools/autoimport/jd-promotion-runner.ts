@@ -39,6 +39,61 @@ function validDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
 }
 
+/** Splits [startDate, endDate] into consecutive calendar-month segments (each
+ * no longer than one natural month): the first segment runs from startDate to
+ * that month's last day (or endDate if sooner), each middle segment is a full
+ * calendar month, and the last segment ends at endDate. A long-lived store's
+ * promotionInitialStartDate-to-yesterday coverage query can span many months
+ * (jd-yiyong-director's ~5-month range took ~8s and tripped the backend's
+ * HTTP 503), so fetchJdPromotionCoverage below is called once per segment
+ * instead of once over the whole range; exported for direct unit testing. */
+export function jdPromotionCoverageMonthSegments(startDate: string, endDate: string): Array<{ startDate: string; endDate: string }> {
+  if (!validDate(startDate) || !validDate(endDate) || startDate > endDate) {
+    throw new Error("京准通推广覆盖分段区间无效");
+  }
+  const segments: Array<{ startDate: string; endDate: string }> = [];
+  let cursorStart = startDate;
+  while (cursorStart <= endDate) {
+    const year = Number(cursorStart.slice(0, 4));
+    const month = Number(cursorStart.slice(5, 7));
+    const lastDayOfMonth = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+    const segmentEnd = lastDayOfMonth < endDate ? lastDayOfMonth : endDate;
+    segments.push({ startDate: cursorStart, endDate: segmentEnd });
+    cursorStart = new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10);
+  }
+  return segments;
+}
+
+/** Fetches fetchJdPromotionCoverage once per calendar-month segment of
+ * [startDate, endDate] (see jdPromotionCoverageMonthSegments above), serially
+ * (never in parallel -- this runs against the same rate-limited backend route
+ * the day-loop export also depends on), merging and de-duplicating the
+ * returned covered dates. assertJdPromotionCoveragePayload already validates
+ * each response strictly against the segment's own requested range, so a
+ * backend bug returning dates outside that segment still throws there before
+ * reaching this merge. Any segment's failure (network, 503, malformed
+ * payload) propagates immediately -- the caller's existing try/catch (or lack
+ * thereof) around the whole scan decides the outcome; this never swallows an
+ * error or returns a partial merge on failure. */
+async function fetchJdPromotionCoverageChunked(options: {
+  baseUrl: string;
+  store: Pick<JdStore, "shopName">;
+  startDate: string;
+  endDate: string;
+  request?: typeof fetch;
+}): Promise<string[]> {
+  const segments = jdPromotionCoverageMonthSegments(options.startDate, options.endDate);
+  const covered = new Set<string>();
+  for (const segment of segments) {
+    const dates = await fetchJdPromotionCoverage({
+      baseUrl: options.baseUrl, store: options.store,
+      startDate: segment.startDate, endDate: segment.endDate, request: options.request,
+    });
+    for (const date of dates) covered.add(date);
+  }
+  return [...covered].sort();
+}
+
 export const jdPromotionAutoimportSource = "daily_gap" as const;
 
 export type JdPromotionAutoimportTask = {
@@ -266,7 +321,7 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "finished" });
     return { outcome: "finished" as const, importedDates: [], failedDates: [] };
   }
-  const coverage = await fetchJdPromotionCoverage({ baseUrl, store, startDate: scannedStartDate, endDate: yesterday, request: options.request });
+  const coverage = await fetchJdPromotionCoverageChunked({ baseUrl, store, startDate: scannedStartDate, endDate: yesterday, request: options.request });
   // 单轮缺口上限沿用现有常量 (maximumMissingDatesPerRun = 31)，不传 maximumDates 覆盖。
   const missing = planJdPromotionMissingDates({ startDate: scannedStartDate, endDate: yesterday, coveredDates: coverage });
   if (missing.dates.length === 0) {
@@ -367,7 +422,7 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
     finalGapRemaining = true;
   } else {
     try {
-      const recheckCoverage = await fetchJdPromotionCoverage({ baseUrl, store, startDate: scannedStartDate, endDate: yesterday, request: options.request });
+      const recheckCoverage = await fetchJdPromotionCoverageChunked({ baseUrl, store, startDate: scannedStartDate, endDate: yesterday, request: options.request });
       const recheck = planJdPromotionMissingDates({
         startDate: scannedStartDate, endDate: yesterday, coveredDates: recheckCoverage,
         maximumDates: Math.max(1, missing.dates.length + missing.deferredDateCount),

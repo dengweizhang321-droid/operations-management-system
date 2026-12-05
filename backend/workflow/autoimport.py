@@ -10,8 +10,8 @@ automation_modules 行" -- module_key here is a plain string field, not a
 foreign key into that registry table).
 
 Multiple chains share this module (``jd_logistics``, ``jd_promotion``,
-``jd_market``, ``jd_customer_service``), each backed by one or more rules in
-autoimport_rules.json. Every behaviour that
+``jd_market``, ``jd_customer_service``, ``jd_products``), each backed by one
+or more rules in autoimport_rules.json. Every behaviour that
 differs per chain -- the module_key prefix, which error classes are a
 "credential risk" that must additionally stamp noAutoRetry, and which
 sources must be re-offered together for a shared daily notice -- is isolated
@@ -135,6 +135,20 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # are not further subdivided into a "凭据风险、永不重试" tier either --
         # 方案.md §3 item 5 only distinguishes needs_human from ordinary
         # retryable failure for this chain, so this set stays empty;
+        # needs_human itself already never auto-retries.
+        "credentialRiskErrorClasses": frozenset(),
+    },
+    "jd_products": {
+        # Three independent sources per store (product_master/sku_daily/
+        # spu_daily); no shared daily-notice pairing is defined for this
+        # chain (docs/jd-products-task-queue-20261205/方案.md does not
+        # mention a notify step at all).
+        "notifyPair": (),
+        # jd_products's needs_human code
+        # (tools/autoimport/jd-products-runner.ts's JD_PRODUCTS_LOGIN_MANUAL_
+        # ACTION) is not further subdivided into a "凭据风险、永不重试" tier
+        # either -- 方案.md §3 item 5 only distinguishes needs_human from
+        # ordinary retryable failure for this chain, so this set stays empty;
         # needs_human itself already never auto-retries.
         "credentialRiskErrorClasses": frozenset(),
     },

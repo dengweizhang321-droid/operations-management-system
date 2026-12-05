@@ -79,6 +79,42 @@
       "schedule": { "kind": "daily", "at": "10:05" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
       "enabled": true
+    },
+    {
+      "ruleKey": "jd-products-equipment-daily",
+      "chain": "jd_products",
+      "accountKey": "jd-yiyong-director",
+      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "schedule": { "kind": "daily", "at": "10:00" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-products-chudian-daily",
+      "chain": "jd_products",
+      "accountKey": "jd-chudian-weizhang",
+      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "schedule": { "kind": "daily", "at": "10:06" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-products-cutmeat-daily",
+      "chain": "jd_products",
+      "accountKey": "jd-maidehao-operator1",
+      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "schedule": { "kind": "daily", "at": "10:12" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "jd-products-dishwasher-daily",
+      "chain": "jd_products",
+      "accountKey": "jd-cuizhiwang-dengweizhang",
+      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "schedule": { "kind": "daily", "at": "10:18" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
     }
   ]
 }

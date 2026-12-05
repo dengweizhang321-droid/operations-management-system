@@ -24,7 +24,7 @@ export type JdHelperRoute = "/jd/plan" | "/jd/run" | "/jd/verify";
 export type JdProfileStatus = "ready" | "missing" | "invalid";
 export type JdDailyDimension = "sku" | "spu";
 
-type JdDailyCoverage = {
+export type JdDailyCoverage = {
   storeKey: string;
   dimension: JdDailyDimension;
   actualDates: string[];
@@ -141,7 +141,11 @@ type JdCoveragePayload = {
   coverage?: { actualDates?: unknown; missingDates?: unknown; truncated?: unknown };
 };
 
-async function readJdDailyCoverage({
+/** Exported for `tools/autoimport/jd-products-runner.ts`, which reuses this
+ * exact coverage read (only moved, never changed) to re-read SKU/SPU daily
+ * coverage before and after each attempt's download+import (方案.md
+ * jd-products-task-queue-20261205 §3 item 2). */
+export async function readJdDailyCoverage({
   baseUrl,
   store,
   dimension,
@@ -577,7 +581,11 @@ export async function verifyJdN8nPlan(plan: JdN8nPlan, options: VerifyOptions = 
   }
 }
 
-async function verifyPublishedBatch({
+/** Exported for `tools/autoimport/jd-products-runner.ts`, which reuses this
+ * exact precise-batch recheck (only moved, never changed) after each
+ * completed audit item (方案.md jd-products-task-queue-20261205 反审: "精确批次
+ * 回查不能漏"). */
+export async function verifyPublishedBatch({
   baseUrl,
   store,
   step,

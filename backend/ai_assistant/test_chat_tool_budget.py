@@ -516,6 +516,156 @@ class ChatToolBudgetTests(TestCase):
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class ChatSkillMentionTests(TestCase):
+    """B5: `/skill:<id>` lets a Chat message name a report-library skill
+    directly instead of relying on keyword auto-matching."""
+
+    user = support.AiDomainTests.user
+    run_chat = ChatToolBudgetTests.run_chat
+
+    def setUp(self):
+        support.AiDomainTests.setUp(self)
+        self.entries = deepcopy(support.CATALOG)
+        # Review finding 2: a named skill must still satisfy its domains
+        # against the account's actual tool domains. get_data_freshness alone
+        # (CATALOG's only fixture tool) is deliberately domain-less, so give
+        # this account a netshop- and inventory-domain tool too, the same way
+        # a real analyst/operator/admin account would have one.
+        self.entries.append({**support.CATALOG[0], "name": "get_netshop_performance", "title": "网店表现"})
+        self.entries.append({**support.CATALOG[0], "name": "get_inventory_health", "title": "库存健康"})
+
+    def test_named_skill_is_applied_and_prefix_stripped_from_history(self):
+        responses = [wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")]
+        patches = self.run_chat(responses)
+        with patches[0], patches[1], patches[2], patches[3] as http:
+            result = chat.answer(
+                {"clientRequestId": "skill-hit", "message": "/skill:shop-diagnosis 请复盘本周店铺表现"},
+                self.owner, "skill-hit",
+            )
+        self.assertEqual(result["outcome"], "answered")
+        self.assertEqual(result["execution"]["skills"]["skills"], [{"id": "shop-diagnosis", "name": "网店经营诊断"}])
+        user_message = m.AiConversationMessages.objects.get(conversation_id=result["conversationId"], role="user")
+        self.assertEqual(user_message.content, "请复盘本周店铺表现")
+        self.assertNotIn("/skill:", canonical(http.call_args_list[0].args[1]["messages"]))
+
+    def test_multiple_named_skills_all_applied(self):
+        responses = [wire("openai_compatible", answer="已综合两项方法完成回答。")]
+        patches = self.run_chat(responses)
+        with patches[0], patches[1], patches[2], patches[3]:
+            result = chat.answer(
+                {"clientRequestId": "skill-multi", "message": "/skill:shop-diagnosis /skill:inventory-diagnosis 综合看看店铺和库存"},
+                self.owner, "skill-multi",
+            )
+        self.assertEqual(result["outcome"], "answered")
+        self.assertEqual(
+            {s["id"] for s in result["execution"]["skills"]["skills"]},
+            {"shop-diagnosis", "inventory-diagnosis"},
+        )
+
+    def test_unknown_skill_mention_errors_without_dispatching(self):
+        # An unknown/disabled/out-of-domain id depends on mutable library
+        # state, so it is checked after the replay receipt lookup -- but
+        # before the new receipt, user message and daily quota are written,
+        # so a rejected mention leaves no conversation trace or quota use.
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3] as http:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-unknown", "message": "/skill:not-a-real-skill 问题"},
+                    self.owner, "skill-unknown",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertEqual(http.call_count, 0)
+        self.assertFalse(m.AiChatRequestReceipts.objects.filter(client_request_id="skill-unknown").exists())
+        self.assertFalse(m.AiConversationMessages.objects.filter(content__contains="问题").exists())
+
+    def test_out_of_domain_skill_mention_errors(self):
+        # Review finding 2: a named skill bypassing keyword matching must not
+        # also bypass the domain check -- only tools the account actually has
+        # authorize a skill whose domains those tools cover.
+        self.entries[:] = [support.CATALOG[0]]  # drop the netshop/inventory tools added in setUp
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3]:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-out-of-domain", "message": "/skill:shop-diagnosis 问题"},
+                    self.owner, "skill-out-of-domain",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIn("业务领域", str(caught.exception))
+
+    def test_disabled_skill_mention_errors(self):
+        from . import report_library
+        item = deepcopy(report_library.DEFAULTS["skills"][0])
+        item["enabled"] = False
+        report_library.save({"kind": "skills", "item": item, "expectedVersion": 0}, self.user("skill-admin@example.invalid", "admin", None))
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3]:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-disabled", "message": "/skill:shop-diagnosis 问题"},
+                    self.owner, "skill-disabled",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_replaying_same_client_id_with_different_mention_is_conflict(self):
+        # Review finding 1 (digest): the stripped /skill: prefix is otherwise
+        # invisible to the request digest (it only ever sees the remaining
+        # question), so a retry under the same clientRequestId that adds,
+        # removes or changes a mention over the same remaining text must be
+        # treated as a different message, not replayed or silently reused.
+        patches = self.run_chat([wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")])
+        with patches[0], patches[1], patches[2], patches[3]:
+            chat.answer(
+                {"clientRequestId": "skill-replay-digest", "message": "/skill:shop-diagnosis 问题"},
+                self.owner, "skill-replay-digest",
+            )
+        with self.assertRaises(AiError) as caught:
+            chat.answer({"clientRequestId": "skill-replay-digest", "message": "问题"}, self.owner, "replay-no-prefix")
+        self.assertEqual(caught.exception.code, "conflict")
+        with self.assertRaises(AiError) as caught:
+            chat.answer(
+                {"clientRequestId": "skill-replay-digest", "message": "/skill:inventory-diagnosis 问题"},
+                self.owner, "replay-different-prefix",
+            )
+        self.assertEqual(caught.exception.code, "conflict")
+
+    def test_replaying_succeeded_request_ignores_skill_disabled_afterward(self):
+        # Review finding 1 (replay ordering): once a request has already
+        # succeeded, replaying the exact same clientRequestId must return the
+        # stored result unconditionally -- a skill being disabled afterward
+        # must never turn an already-succeeded replay into a 400.
+        from . import report_library
+        body = {"clientRequestId": "skill-replay-success", "message": "/skill:shop-diagnosis 问题"}
+        patches = self.run_chat([wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")])
+        with patches[0], patches[1], patches[2], patches[3]:
+            first = chat.answer(body, self.owner, "skill-replay-success")
+        item = deepcopy(report_library.DEFAULTS["skills"][0])
+        item["enabled"] = False
+        report_library.save({"kind": "skills", "item": item, "expectedVersion": 0}, self.user("skill-admin@example.invalid", "admin", None))
+        replay = chat.answer(body, self.owner, "replay-after-disable")
+        self.assertEqual(replay, first)
+
+    def test_empty_question_after_skill_mention_errors(self):
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3]:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-empty", "message": "/skill:shop-diagnosis"},
+                    self.owner, "skill-empty",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIn("请在技能后输入问题", str(caught.exception))
+
+    def test_skill_mention_does_not_collide_with_help_or_new_shortcuts(self):
+        with patch.object(chat.transport, "catalog", return_value=self.entries):
+            result = chat.answer({"clientRequestId": "shortcut-help", "message": "/help"}, self.owner, "shortcut-help")
+            self.assertEqual(result["outcome"], "help")
+            result = chat.answer({"clientRequestId": "shortcut-new", "message": "/new"}, self.owner, "shortcut-new")
+            self.assertEqual(result["outcome"], "context_reset")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class ChatGuidanceWideningTests(TestCase):
     """A tool call that widens guidance domains mid-turn must reach the next round."""
     user = support.AiDomainTests.user

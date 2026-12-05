@@ -13,6 +13,9 @@ import { jdMarketAutoimportRoute, jdMarketAutoimportAccountKeyHeader, jdMarketAu
 import { jdCustomerServiceAutoimportRoute, jdCustomerServiceAutoimportAccountKeyHeader, jdCustomerServiceAutoimportAttemptIdHeader, jdCustomerServiceAutoimportChainHeader,
   jdCustomerServiceAutoimportCompletedSourcesHeader, jdCustomerServiceAutoimportLogicalRunIdHeader, jdCustomerServiceAutoimportPlanDateHeader, jdCustomerServiceAutoimportRuleKeyHeader,
   jdCustomerServiceAutoimportSourcesHeader, type JdCustomerServiceAutoimportTask } from "./jd-customer-service-runner";
+import { jdProductsAutoimportRoute, jdProductsAutoimportAccountKeyHeader, jdProductsAutoimportAttemptIdHeader, jdProductsAutoimportChainHeader,
+  jdProductsAutoimportCompletedSourcesHeader, jdProductsAutoimportLogicalRunIdHeader, jdProductsAutoimportPlanDateHeader, jdProductsAutoimportRuleKeyHeader,
+  jdProductsAutoimportSourcesHeader, type JdProductsAutoimportTask } from "./jd-products-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
@@ -130,6 +133,26 @@ export const CHAIN_ROUTES: Record<string, {
         [jdCustomerServiceAutoimportSourcesHeader]: customerServiceTask.sources.join(","),
         [jdCustomerServiceAutoimportCompletedSourcesHeader]: customerServiceTask.completedSources.join(","),
         [customerServiceStoreHeader]: customerServiceTask.accountKey,
+      };
+    },
+  },
+  jd_products: {
+    // Gets its own helper workflow slot ("jd-products"), the same shape as
+    // jd-market/jd-promotion/jd-logistics -- unlike jd_customer_service, the
+    // legacy n8n `/jd/plan|run|verify` path (jd_product_master + SKU/SPU
+    // daily, tools/jd-n8n-pipeline.ts) already occupies the shared `jd` slot
+    // with the exact same business this chain also runs, so the two must not
+    // collide while both exist side by side (方案.md jd-products-task-queue-
+    // 20261205 "暂停旧工作流...上线前另行授权执行").
+    workflowKey: "jd-products", route: jdProductsAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const productsTask = task as unknown as JdProductsAutoimportTask;
+      return {
+        [jdProductsAutoimportLogicalRunIdHeader]: productsTask.logicalRunId, [jdProductsAutoimportAttemptIdHeader]: productsTask.attemptId,
+        [jdProductsAutoimportRuleKeyHeader]: productsTask.ruleKey, [jdProductsAutoimportChainHeader]: productsTask.chain,
+        [jdProductsAutoimportAccountKeyHeader]: productsTask.accountKey, [jdProductsAutoimportPlanDateHeader]: productsTask.planDate,
+        [jdProductsAutoimportSourcesHeader]: productsTask.sources.join(","),
+        [jdProductsAutoimportCompletedSourcesHeader]: productsTask.completedSources.join(","),
       };
     },
   },
@@ -293,7 +316,7 @@ export type AutoimportScheduler = { stop: () => void };
 /** Starts the 10-second poller. No-op (returns a stop() that does nothing) when
  * `TERUISI_AUTOIMPORT_POLLER=off`. Must be called from the helper's main thread,
  * after `serveIsolatedHelper` is already listening on `deps.helperPort`. Polls
- * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion, jd_market, jd_customer_service) --
+ * across every chain configured in CHAIN_ROUTES (jd_logistics, jd_promotion, jd_market, jd_customer_service, jd_products) --
  * there is exactly one poller, not one per chain, matching the single shared
  * `legacy` coordination slot and global Chromium lock every chain's tasks run
  * under. */
