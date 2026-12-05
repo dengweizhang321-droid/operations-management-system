@@ -16,7 +16,7 @@ export function preIntegrationCatalog(entries: readonly AiToolEntry[]): AiToolEn
   // budget and audit tests. Historical fixtures retain the original entries;
   // production policy hashes always include these new declarations.
   // propose_agent_handoff (B3: Chat-only "hand off to Agent" suggestion card)
-  // is covered by tests/ai-tool-calling.test.ts's registry/catalog assertions;
+  // has its own surface-exposure test in tests/ai-tool-handoff-surface.test.ts;
   // it predates none of the frozen ai_chat fixtures below.
   return entries.filter(entry => !["get_bi_cockpit", "get_jd_promotion_diagnostic", "get_netshop_insights_context", "get_netshop_product_insights", "get_netshop_promotion_insights", "get_netshop_promotion_object_detail", "propose_agent_handoff"].includes(entry.name))
     // shortDescription (MCP tools/list byte-size trim) postdates every frozen

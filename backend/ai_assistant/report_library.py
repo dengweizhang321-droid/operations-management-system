@@ -35,16 +35,23 @@ for scene, name in SCENES.items():
 SKILL_MENTION = re.compile(r"/skill:(\S+)\s*")
 
 
-def parse_skill_mentions(prompt, library=None):
-    """Strip leading `/skill:<id>` tokens from a Chat message.
+def parse_skill_mentions(prompt):
+    """Strip leading `/skill:<id>` tokens from a Chat message. Pure syntax only.
 
     Returns (skill_ids, remaining_prompt). skill_ids is None when the message
     does not start with a mention (keyword auto-matching keeps its current
-    behavior unchanged). Raises AiError for a malformed id, an id that does
-    not reference an enabled skill, more than 3 mentions, or an empty
-    remaining question -- never silently drops them the way guidance()'s own
-    selected_ids filter does, since that filter is meant for trusted callers
-    (pin/workflows), not free-text user input.
+    behavior unchanged). Raises AiError for a malformed id, more than 3
+    mentions, a duplicate, or an empty remaining question -- these never
+    depend on library state, so they must be checked before the replay
+    receipt lookup (chat.py) the same way every other syntax error on the raw
+    request body is, or a stale clientRequestId retry after a transient
+    network failure would get a different error on every attempt.
+
+    Whether each id actually names an enabled, in-domain skill depends on
+    mutable library state and must NOT be checked here: validate_skill_mentions
+    does that, after the replay receipt lookup, so a skill being disabled
+    between the original call and a retry never breaks replay of an already
+    succeeded request.
     """
     remaining = prompt.strip()
     match = SKILL_MENTION.match(remaining)
@@ -59,13 +66,31 @@ def parse_skill_mentions(prompt, library=None):
         raise AiError("一次最多点名 3 个技能")
     if len(set(ids)) != len(ids):
         raise AiError("技能标识不能重复")
-    enabled = {s["id"] for s in (library or snapshot())["config"]["skills"] if s["enabled"]}
-    missing = [value for value in ids if value not in enabled]
-    if missing:
-        raise AiError(f"技能不存在或未启用：{'、'.join(missing)}", "invalid_request", 400)
     if not remaining:
         raise AiError("请在技能后输入问题", "invalid_request", 400)
     return ids, remaining
+
+
+def validate_skill_mentions(skill_ids, tools, library=None):
+    """Check that each /skill: mention names an enabled, in-domain skill.
+
+    Called after the replay receipt lookup (chat.py) so a skill being
+    disabled or moved out of the account's tool domains after the original
+    call succeeded never blocks replaying that already-stored result. Uses
+    the same allowed-domain computation as guidance()'s own keyword-matching
+    branch, including the dataset-tools-open-every-domain rule.
+    """
+    if skill_ids is None:
+        return
+    library = library or snapshot()
+    by_id = {s["id"]: s for s in library["config"]["skills"]}
+    missing = [value for value in skill_ids if value not in by_id or not by_id[value]["enabled"]]
+    if missing:
+        raise AiError(f"技能不存在或未启用：{'、'.join(missing)}", "invalid_request", 400)
+    allowed = _allowed_domains(tools)
+    out_of_domain = [value for value in skill_ids if not set(by_id[value]["domains"]) & allowed]
+    if out_of_domain:
+        raise AiError("当前账号无法使用该技能所属的业务领域", "invalid_request", 400)
 
 
 def slug(value):
@@ -179,11 +204,16 @@ def save(body, principal, *, candidate_publication=False):
     return {"item": snapshot(expected+1)}
 
 
-def guidance(question, context, tools, selected_ids=None, library=None):
-    library = library or snapshot()
+def _allowed_domains(tools):
     allowed = prompt_settings.tool_domains(tools)
     if any(t["name"] in {"query_system_dataset", "describe_system_datasets", "get_system_dataset_records"} for t in tools):
         allowed |= set(prompt_settings.DOMAINS)  # Guidance only; each dataset still enforces its own principal.
+    return allowed
+
+
+def guidance(question, context, tools, selected_ids=None, library=None):
+    library = library or snapshot()
+    allowed = _allowed_domains(tools)
     query = question.lower() + " " + str((context or {}).get("module", ""))
     skills = [s for s in library["config"]["skills"] if s["enabled"]
               and (s["id"] in selected_ids if selected_ids is not None else

@@ -92,7 +92,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   full_access: "完全访问权限",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, embedded = false, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Applied once per nonce via the effect below; never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; embedded?: boolean; composerModeControl?: ReactNode }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, onHandoffApplied, embedded = false, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; onHandoffApplied?: () => void; embedded?: boolean; composerModeControl?: ReactNode }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -110,7 +110,6 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [businessActions, setBusinessActions] = useState<string[]>([]);
   const [draft, setDraft] = useState(initialContextPrompt);
-  const appliedHandoffNonce = useRef<number | null>(null);
   const [scope, setScope] = useState({ warehouses: "", channels: "", platforms: "" });
   const [allowedScope, setAllowedScope] = useState<PiScope>(null);
   const [shopPlatform] = useState<"京东" | "天猫">("京东");
@@ -160,15 +159,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   useEffect(() => { pinned.current = true; }, [sessionId]);
-  // B3: apply a Chat handoff once per nonce; never overwrites a draft the
-  // user is already editing except on the handoff itself, and never sends.
+  // B3: append a Chat handoff to whatever draft is already there (never
+  // overwrite it), then let the caller clear handoffTask -- that is what
+  // stops this effect from re-applying the same handoff, including across a
+  // remount that would reset an in-component ref back to its initial value.
+  // Never sends.
   useEffect(() => {
-    if (!handoffTask || handoffTask.nonce === appliedHandoffNonce.current) return;
-    appliedHandoffNonce.current = handoffTask.nonce;
-    setDraft(handoffTask.text);
+    if (!handoffTask) return;
+    setDraft(current => current.trim() ? `${current}\n\n——以下为 Chat 交接的任务——\n\n${handoffTask.text}` : handoffTask.text);
     setPanel("chat");
     draftInputRef.current?.focus();
-  }, [handoffTask]);
+    onHandoffApplied?.();
+  }, [handoffTask, onHandoffApplied]);
   useEffect(() => {
     const body = messageBody.current;
     if (!body) return;

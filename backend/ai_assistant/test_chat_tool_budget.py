@@ -526,6 +526,13 @@ class ChatSkillMentionTests(TestCase):
     def setUp(self):
         support.AiDomainTests.setUp(self)
         self.entries = deepcopy(support.CATALOG)
+        # Review finding 2: a named skill must still satisfy its domains
+        # against the account's actual tool domains. get_data_freshness alone
+        # (CATALOG's only fixture tool) is deliberately domain-less, so give
+        # this account a netshop- and inventory-domain tool too, the same way
+        # a real analyst/operator/admin account would have one.
+        self.entries.append({**support.CATALOG[0], "name": "get_netshop_performance", "title": "网店表现"})
+        self.entries.append({**support.CATALOG[0], "name": "get_inventory_health", "title": "库存健康"})
 
     def test_named_skill_is_applied_and_prefix_stripped_from_history(self):
         responses = [wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")]
@@ -556,6 +563,12 @@ class ChatSkillMentionTests(TestCase):
         )
 
     def test_unknown_skill_mention_errors_without_dispatching(self):
+        # Review finding 1: an unknown/disabled/out-of-domain id depends on
+        # mutable library state, so it is checked after the replay receipt
+        # lookup (and so after the receipt and user message already exist) --
+        # unlike the pure-syntax errors (bad format, too many, duplicate,
+        # empty remaining question), which stay ahead of it. No provider call
+        # is ever made either way.
         patches = self.run_chat([])
         with patches[0], patches[1], patches[2], patches[3] as http:
             with self.assertRaises(AiError) as caught:
@@ -565,7 +578,21 @@ class ChatSkillMentionTests(TestCase):
                 )
             self.assertEqual(caught.exception.code, "invalid_request")
             self.assertEqual(http.call_count, 0)
-        self.assertFalse(m.AiConversationMessages.objects.filter(role="user").exists())
+
+    def test_out_of_domain_skill_mention_errors(self):
+        # Review finding 2: a named skill bypassing keyword matching must not
+        # also bypass the domain check -- only tools the account actually has
+        # authorize a skill whose domains those tools cover.
+        self.entries[:] = [support.CATALOG[0]]  # drop the netshop/inventory tools added in setUp
+        patches = self.run_chat([])
+        with patches[0], patches[1], patches[2], patches[3]:
+            with self.assertRaises(AiError) as caught:
+                chat.answer(
+                    {"clientRequestId": "skill-out-of-domain", "message": "/skill:shop-diagnosis 问题"},
+                    self.owner, "skill-out-of-domain",
+                )
+            self.assertEqual(caught.exception.code, "invalid_request")
+            self.assertIn("业务领域", str(caught.exception))
 
     def test_disabled_skill_mention_errors(self):
         from . import report_library
@@ -580,6 +607,44 @@ class ChatSkillMentionTests(TestCase):
                     self.owner, "skill-disabled",
                 )
             self.assertEqual(caught.exception.code, "invalid_request")
+
+    def test_replaying_same_client_id_with_different_mention_is_conflict(self):
+        # Review finding 1 (digest): the stripped /skill: prefix is otherwise
+        # invisible to the request digest (it only ever sees the remaining
+        # question), so a retry under the same clientRequestId that adds,
+        # removes or changes a mention over the same remaining text must be
+        # treated as a different message, not replayed or silently reused.
+        patches = self.run_chat([wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")])
+        with patches[0], patches[1], patches[2], patches[3]:
+            chat.answer(
+                {"clientRequestId": "skill-replay-digest", "message": "/skill:shop-diagnosis 问题"},
+                self.owner, "skill-replay-digest",
+            )
+        with self.assertRaises(AiError) as caught:
+            chat.answer({"clientRequestId": "skill-replay-digest", "message": "问题"}, self.owner, "replay-no-prefix")
+        self.assertEqual(caught.exception.code, "conflict")
+        with self.assertRaises(AiError) as caught:
+            chat.answer(
+                {"clientRequestId": "skill-replay-digest", "message": "/skill:inventory-diagnosis 问题"},
+                self.owner, "replay-different-prefix",
+            )
+        self.assertEqual(caught.exception.code, "conflict")
+
+    def test_replaying_succeeded_request_ignores_skill_disabled_afterward(self):
+        # Review finding 1 (replay ordering): once a request has already
+        # succeeded, replaying the exact same clientRequestId must return the
+        # stored result unconditionally -- a skill being disabled afterward
+        # must never turn an already-succeeded replay into a 400.
+        from . import report_library
+        body = {"clientRequestId": "skill-replay-success", "message": "/skill:shop-diagnosis 问题"}
+        patches = self.run_chat([wire("openai_compatible", answer="已按网店经营诊断方法完成回答。")])
+        with patches[0], patches[1], patches[2], patches[3]:
+            first = chat.answer(body, self.owner, "skill-replay-success")
+        item = deepcopy(report_library.DEFAULTS["skills"][0])
+        item["enabled"] = False
+        report_library.save({"kind": "skills", "item": item, "expectedVersion": 0}, self.user("skill-admin@example.invalid", "admin", None))
+        replay = chat.answer(body, self.owner, "replay-after-disable")
+        self.assertEqual(replay, first)
 
     def test_empty_question_after_skill_mention_errors(self):
         patches = self.run_chat([])

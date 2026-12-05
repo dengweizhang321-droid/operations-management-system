@@ -325,15 +325,34 @@ class ReportLibraryTests(TestCase):
         with self.assertRaises(AiError):
             library.parse_skill_mentions("/skill:shop-diagnosis /skill:shop-diagnosis 问题")
 
-    def test_skill_mention_unknown_id_rejected(self):
+    def test_skill_mention_unknown_id_syntax_accepts_state_check_rejects(self):
+        # Review finding 1: whether an id names a real skill depends on
+        # mutable library state, so parse_skill_mentions (pure syntax, called
+        # ahead of the replay receipt lookup) must not check it -- only
+        # validate_skill_mentions (called after) does, and raises.
+        ids, remaining = library.parse_skill_mentions("/skill:not-a-real-skill 问题")
+        self.assertEqual(ids, ["not-a-real-skill"])
+        self.assertEqual(remaining, "问题")
         with self.assertRaises(AiError):
-            library.parse_skill_mentions("/skill:not-a-real-skill 问题")
+            library.validate_skill_mentions(ids, fixtures.CATALOG)
 
-    def test_skill_mention_disabled_skill_rejected(self):
+    def test_skill_mention_disabled_skill_rejected_by_validate_not_parse(self):
         item = deepcopy(library.DEFAULTS["skills"][0]); item["enabled"] = False
         self.save("skills", item)
+        ids, remaining = library.parse_skill_mentions("/skill:shop-diagnosis 问题")
+        self.assertEqual(ids, ["shop-diagnosis"])
         with self.assertRaises(AiError):
-            library.parse_skill_mentions("/skill:shop-diagnosis 问题")
+            library.validate_skill_mentions(ids, fixtures.CATALOG)
+
+    def test_skill_mention_out_of_domain_rejected_by_validate(self):
+        # Review finding 2: a named skill must satisfy the same domain check
+        # as guidance()'s own keyword-matching branch, not bypass it.
+        ids, _ = library.parse_skill_mentions("/skill:shop-diagnosis 问题")
+        domainless_tools = [{**fixtures.CATALOG[0], "name": "get_data_freshness"}]
+        with self.assertRaises(AiError):
+            library.validate_skill_mentions(ids, domainless_tools)
+        netshop_tools = [{**fixtures.CATALOG[0], "name": "get_netshop_performance"}]
+        library.validate_skill_mentions(ids, netshop_tools)  # does not raise
 
     def test_skill_mention_empty_question_rejected(self):
         with self.assertRaises(AiError):

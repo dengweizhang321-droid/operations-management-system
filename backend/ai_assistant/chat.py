@@ -1287,7 +1287,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
     else:
         prompt = text(raw_message, "消息", 12000)
     mentioned_skill_ids = None
-    if scheduled_analysis is None:
+    if scheduled_analysis is None and dingtalk_session is None:
         from . import report_library
         mentioned_skill_ids, prompt = report_library.parse_skill_mentions(prompt)
     if "title" in body:
@@ -1316,6 +1316,14 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         normalized.append({"dingtalkSession": dingtalk_session.id, "businessDate": (channel_time or timezone.now()).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()})
     if scheduled_analysis is not None:
         normalized.append({"scheduledAnalysis": digest(canonical(scheduled_analysis))})
+    # B5 fix: the stripped /skill: prefix is otherwise invisible to the
+    # digest (it only sees the remaining question), so a retry of the same
+    # clientRequestId with a different mention (or none at all) over the
+    # same remaining text must not silently replay the first call's result.
+    # Appended only when present so a plain (no mention) request keeps its
+    # pre-existing digest.
+    if mentioned_skill_ids is not None:
+        normalized.append({"mentionedSkillIds": mentioned_skill_ids})
     # Appended only when non-default so legacy requests keep their digest.
     conversation_settings = {
         key: value for key, value in (
@@ -1476,6 +1484,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             from . import prompt_settings, report_library
             guidance_snapshot = prompt_settings.snapshot()
             library_snapshot = report_library.snapshot()
+            if scheduled_analysis is None and dingtalk_session is None:
+                report_library.validate_skill_mentions(mentioned_skill_ids, eligible_tools, library=library_snapshot)
             used_guidance_domains = set()
             total = 0
             per_tool = {}

@@ -1,6 +1,6 @@
 "use client";
 
-import { Component, lazy, Suspense, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { AiConversationShell } from "./ai-conversation-shell";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 
@@ -19,9 +19,11 @@ class ModeBoundary extends Component<{ children: ReactNode; control: ReactNode }
 export default function AiConversationWorkspace({ onModuleViewChange, ...props }: ComponentProps<typeof Chat> & { onModuleViewChange?: (view: ModuleViewKey<"ai">) => void }) {
   const [mode, setMode] = useState<Mode>("chat");
   const [agentVisited, setAgentVisited] = useState(false);
-  // B3: set only by a Chat "交给 Agent" card; Agent applies it once (via its
-  // own effect keyed on this value) and never again overwrites a draft the
-  // user is editing. Not sent automatically.
+  // B3: set only by a Chat "交给 Agent" card. Agent appends it to (never
+  // overwrites) whatever draft the user already has, then calls
+  // handoffApplied below, which clears this back to null -- that clearing,
+  // not a nonce comparison inside Agent, is what prevents the same handoff
+  // from being applied twice. Never sent automatically.
   const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number } | null>(null);
   const storageKey = `ai-conversation-mode:${props.currentUser?.email ?? "anonymous"}`;
   useEffect(() => {
@@ -38,6 +40,11 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
     setHandoffTask({ text: payload.task, nonce: Date.now() });
     changeMode("agent");
   };
+  // Tracking "applied" here (not in a ref inside Agent) survives Agent
+  // remounting -- e.g. after ModeBoundary recovers from an error -- which
+  // would otherwise reset an in-component ref back to null and let the same
+  // nonce be applied a second time.
+  const handoffApplied = useCallback(() => setHandoffTask(null), []);
   const control = <div className="ai-conversation-mode" role="group" aria-label="对话模式">
     <button type="button" aria-pressed={mode === "chat"} onClick={() => changeMode("chat")}>对话</button>
     <button type="button" aria-pressed={mode === "agent"} onClick={() => changeMode("agent")}>智能体</button>
@@ -47,7 +54,7 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
       <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} onHandoffToAgent={handoffToAgent} /></Suspense></ModeBoundary>
     </div>
     {agentVisited && <div className="ai-conversation-surface" hidden={mode !== "agent"}>
-      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask} embedded composerModeControl={control} /></Suspense></ModeBoundary>
+      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask} onHandoffApplied={handoffApplied} embedded composerModeControl={control} /></Suspense></ModeBoundary>
     </div>}
   </AiConversationShell></div>;
 }
