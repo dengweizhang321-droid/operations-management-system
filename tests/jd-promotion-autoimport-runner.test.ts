@@ -11,6 +11,7 @@ import {
   AttemptNotCurrent,
   dailyAutoimportRunId,
   jdPromotionAutoimportSource,
+  jdPromotionCoverageMonthSegments,
   parseJdPromotionAutoimportTaskHeaders,
   runJdPromotionAutoimportTask,
   type JdPromotionAutoimportTask,
@@ -28,6 +29,9 @@ import {
 } from "../tools/autoimport/jd-promotion-runner";
 
 const testShopName = "志高商用设备旗舰店";
+// Matches store()'s promotionInitialStartDate below -- every gap scan's
+// chunked coverage fetch starts its first calendar-month segment here.
+const testScanStartDate = "2026-07-01";
 
 function store(overrides: Partial<JdStore> = {}): JdStore {
   return {
@@ -110,19 +114,28 @@ type Harness = {
  * (via writeDailyExportResult below) -- never a fixed/guessed shape -- so the
  * runner's published-batch recheck is exercised honestly instead of being
  * satisfied by a response that merely happens to look plausible. */
-function harness(coverage: (startDate: string, endDate: string) => string[]): Harness {
+function harness(coverage: (startDate: string, endDate: string, scanIndex: number) => string[]): Harness {
   const events: RecordedEvent[] = [];
   let heartbeatCount = 0;
   const batches = new Map<string, RegisteredBatch>();
   const report = async (event: RecordedEvent) => { events.push(event); };
   const heartbeat = async () => { heartbeatCount += 1; };
+  // The runner now fetches coverage in calendar-month chunks (see
+  // jdPromotionCoverageMonthSegments), so one logical gap scan or final
+  // recheck issues several overview requests, not one. scanIndex counts
+  // logical scans (1 = the opening gap scan, 2 = the final recheck), detected
+  // by each scan's first chunk request always starting at the store's fixed
+  // promotionInitialStartDate -- the same point every scan's segmentation
+  // restarts from.
+  let scanIndex = 0;
   const request: typeof fetch = async (input) => {
     const url = String(input);
     if (url.includes("promotion-performance/overview")) {
       const parsed = new URL(url);
       const startDate = parsed.searchParams.get("startDate")!;
       const endDate = parsed.searchParams.get("endDate")!;
-      return coverageResponse(startDate, endDate, coverage(startDate, endDate));
+      if (startDate === testScanStartDate) scanIndex += 1;
+      return coverageResponse(startDate, endDate, coverage(startDate, endDate, scanIndex));
     }
     if (url.includes("/api/netshop/import")) {
       const parsed = new URL(url);
@@ -185,7 +198,7 @@ async function writeDailyExportResult(root: string, h: Harness, date: string, ba
 }
 
 test("京准通推广任务队列：缺口为空时直接完成，不启动浏览器", async () => {
-  const h = harness(() => allDates("2026-07-01", "2026-12-03"));
+  const h = harness((startDate, endDate) => allDates(startDate, endDate)); // Fully covered -- no gap in any chunk.
   let exporterCalled = false;
   const result = await runJdPromotionAutoimportTask(task(), {
     root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(),
@@ -206,10 +219,8 @@ test("京准通推广任务队列：全部日期成功后一次性回报 source 
   const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-full-"));
   try {
     const missingDates = ["2026-12-01", "2026-12-02"];
-    let coverageCallCount = 0;
-    const h = harness((startDate, endDate) => {
-      coverageCallCount += 1;
-      return coverageCallCount === 1
+    const h = harness((startDate, endDate, scanIndex) => {
+      return scanIndex === 1
         ? allDates(startDate, endDate).filter((date) => !missingDates.includes(date))
         : allDates(startDate, endDate);
     });
@@ -242,10 +253,8 @@ test("京准通推广任务队列：部分日期失败（普通错误）时回�
   const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-partial-"));
   try {
     const missingDates = ["2026-12-01", "2026-12-02", "2026-12-03"];
-    let coverageCallCount = 0;
-    const h = harness((startDate, endDate) => {
-      coverageCallCount += 1;
-      if (coverageCallCount === 1) return allDates(startDate, endDate).filter((date) => !missingDates.includes(date));
+    const h = harness((startDate, endDate, scanIndex) => {
+      if (scanIndex === 1) return allDates(startDate, endDate).filter((date) => !missingDates.includes(date));
       // Final re-check: 12-01 and 12-03 succeeded and are now covered; 12-02 (the failing date) is still missing.
       return allDates(startDate, endDate).filter((date) => date !== "2026-12-02");
     });
@@ -346,10 +355,8 @@ test("京准通推广任务队列：最终 coverage 回查失败不当作补齐�
   const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-recheck-failed-"));
   try {
     const missingDates = ["2026-12-01"];
-    let coverageCallCount = 0;
-    const h = harness((startDate, endDate) => {
-      coverageCallCount += 1;
-      if (coverageCallCount === 1) return allDates(startDate, endDate).filter((date) => !missingDates.includes(date));
+    const h = harness((startDate, endDate, scanIndex) => {
+      if (scanIndex === 1) return allDates(startDate, endDate).filter((date) => !missingDates.includes(date));
       throw new Error("网络错误：覆盖回查失败");
     });
     const result = await runJdPromotionAutoimportTask(task(), {
@@ -374,10 +381,8 @@ test("京准通推广任务队列：全部日期成功且回查确认补齐时�
   const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-imported-"));
   try {
     const missingDates = ["2026-12-01", "2026-12-02"];
-    let coverageCallCount = 0;
-    const h = harness((startDate, endDate) => {
-      coverageCallCount += 1;
-      return coverageCallCount === 1
+    const h = harness((startDate, endDate, scanIndex) => {
+      return scanIndex === 1
         ? allDates(startDate, endDate).filter((date) => !missingDates.includes(date))
         : allDates(startDate, endDate); // Final re-check confirms the gap is now fully closed.
     });
@@ -517,4 +522,116 @@ test("京准通推广任务队列：header 解析只接受 daily_gap 单一来�
   assert.equal(parseJdPromotionAutoimportTaskHeaders({ ...headers, [jdPromotionAutoimportChainHeader]: "jd_logistics" }), null);
   assert.equal(parseJdPromotionAutoimportTaskHeaders({ ...headers, [jdPromotionAutoimportAccountKeyHeader]: "jd-chudian-weizhang" }), null);
   assert.equal(parseJdPromotionAutoimportTaskHeaders({ ...headers, [jdPromotionAutoimportCompletedSourcesHeader]: "daily_gap" }), null);
+});
+
+test("京准通推广覆盖分段：跨月范围按自然月切分，首尾段按请求区间截断", () => {
+  assert.deepEqual(jdPromotionCoverageMonthSegments("2026-07-01", "2026-12-04"), [
+    { startDate: "2026-07-01", endDate: "2026-07-31" },
+    { startDate: "2026-08-01", endDate: "2026-08-31" },
+    { startDate: "2026-09-01", endDate: "2026-09-30" },
+    { startDate: "2026-10-01", endDate: "2026-10-31" },
+    { startDate: "2026-11-01", endDate: "2026-11-30" },
+    { startDate: "2026-12-01", endDate: "2026-12-04" },
+  ]);
+});
+
+test("京准通推广覆盖分段：单月内范围只产生一段，起止都不越过请求区间", () => {
+  assert.deepEqual(jdPromotionCoverageMonthSegments("2026-12-15", "2026-12-20"), [
+    { startDate: "2026-12-15", endDate: "2026-12-20" },
+  ]);
+  // Starting and ending on the same single day still yields exactly one segment.
+  assert.deepEqual(jdPromotionCoverageMonthSegments("2026-12-15", "2026-12-15"), [
+    { startDate: "2026-12-15", endDate: "2026-12-15" },
+  ]);
+});
+
+test("京准通推广覆盖分段：跨年范围正确续段到下一年", () => {
+  assert.deepEqual(jdPromotionCoverageMonthSegments("2026-11-20", "2027-01-10"), [
+    { startDate: "2026-11-20", endDate: "2026-11-30" },
+    { startDate: "2026-12-01", endDate: "2026-12-31" },
+    { startDate: "2027-01-01", endDate: "2027-01-10" },
+  ]);
+});
+
+test("京准通推广覆盖分段：区间无效时拒绝", () => {
+  assert.throws(() => jdPromotionCoverageMonthSegments("2026-12-10", "2026-12-01"));
+  assert.throws(() => jdPromotionCoverageMonthSegments("not-a-date", "2026-12-01"));
+  assert.throws(() => jdPromotionCoverageMonthSegments("2026-12-01", "not-a-date"));
+});
+
+test("京准通推广任务队列：开头扫描按月分段查询，缺口按各段起止日期合并后正确", async () => {
+  // 07-01..12-03 spans 6 calendar-month segments (see the dedicated segment
+  // test above). Only 2026-12-01 (in the final, truncated segment) is
+  // missing; every other segment reports itself fully covered. If the
+  // segments' results were not merged correctly (e.g. only the last
+  // segment's result were kept, or overlap/boundary dates were dropped),
+  // this would see either a wrong missing set or a validation error for a
+  // date outside some segment's own requested range.
+  const requestedSegments: Array<{ startDate: string; endDate: string }> = [];
+  const h = harness((startDate, endDate) => {
+    requestedSegments.push({ startDate, endDate });
+    return allDates(startDate, endDate).filter((date) => date !== "2026-12-01");
+  });
+  const result = await runJdPromotionAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-02T03:00:00+08:00"), store: store(),
+    report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+    exporter: async () => { throw new Error("京准通推广下载超时"); },
+  });
+  assert.deepEqual(requestedSegments, jdPromotionCoverageMonthSegments("2026-07-01", "2026-12-01"));
+  assert.equal(result.outcome, "failed");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.equal(sourceEvents[0]?.status, "failed");
+});
+
+test("京准通推广任务队列：开头扫描某一段查询失败时整次扫描失败，不吞错不出部分结果", async () => {
+  const h = harness((startDate) => {
+    if (startDate === "2026-09-01") throw new Error("HTTP 503：京准通推广覆盖查询超时");
+    return [];
+  });
+  let exporterCalled = false;
+  await assert.rejects(
+    () => runJdPromotionAutoimportTask(task(), {
+      root: process.cwd(), now: new Date("2026-12-02T03:00:00+08:00"), store: store(),
+      report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+      exporter: async () => { exporterCalled = true; throw new Error("不应调用导出"); },
+    }),
+    /HTTP 503/,
+  );
+  assert.equal(exporterCalled, false);
+  // The opening scan failing before any date is attempted is a plain crash:
+  // reportRunnerFailure still sends exactly one final report (needs_human or
+  // failed depending on the error), but never a source report (see this
+  // runner's module doc on reportRunnerFailure).
+  assert.equal(h.events.filter((event) => event.kind === "source").length, 0);
+  const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
+  assert.equal(finalEvents.length, 1);
+  assert.equal(finalEvents[0]?.outcome, "failed");
+});
+
+test("京准通推广任务队列：最终复核某一段查询失败时记 partial，不当作补齐确认", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jd-promotion-autoimport-recheck-chunk-failed-"));
+  try {
+    const missingDates = ["2026-12-01"];
+    const h = harness((startDate, endDate, scanIndex) => {
+      if (scanIndex === 1) return allDates(startDate, endDate).filter((date) => !missingDates.includes(date));
+      // Final recheck: the early segments (Jul-Nov) succeed, but the one
+      // containing the actually-imported date throws -- the recheck must
+      // not merge the earlier segments' success into a confirmed closure.
+      if (startDate === "2026-12-01") throw new Error("网络错误：覆盖回查该段失败");
+      return allDates(startDate, endDate);
+    });
+    const result = await runJdPromotionAutoimportTask(task(), {
+      root: process.cwd(), now: new Date("2026-12-02T03:00:00+08:00"), store: store(),
+      report: h.report, heartbeat: h.heartbeat, request: h.request, profileStatus: async () => "ready" as const,
+      exporter: async (exportOptions) => writeDailyExportResult(root, h, exportOptions.startDate, `batch-${exportOptions.startDate}`),
+    });
+    assert.equal(result.outcome, "finished");
+    const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+    assert.equal(sourceEvents.length, 1);
+    assert.equal(sourceEvents[0]?.status, "partial");
+    assert.equal(sourceEvents[0]?.successDateCount, 1);
+    assert.equal(sourceEvents[0]?.failedDateCount, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
