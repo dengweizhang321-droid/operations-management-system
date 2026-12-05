@@ -97,12 +97,49 @@ CUSTOMER_SERVICE_CUTMEAT_RULE = {
     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
     "enabled": True,
 }
+PRODUCTS_EQUIPMENT_RULE = {
+    "ruleKey": "jd-products-equipment-daily",
+    "chain": "jd_products",
+    "accountKey": "jd-yiyong-director",
+    "sources": ["product_master", "sku_daily", "spu_daily"],
+    "schedule": {"kind": "daily", "at": "10:00"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+PRODUCTS_CHUDIAN_RULE = {
+    "ruleKey": "jd-products-chudian-daily",
+    "chain": "jd_products",
+    "accountKey": "jd-chudian-weizhang",
+    "sources": ["product_master", "sku_daily", "spu_daily"],
+    "schedule": {"kind": "daily", "at": "10:06"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+PRODUCTS_CUTMEAT_RULE = {
+    "ruleKey": "jd-products-cutmeat-daily",
+    "chain": "jd_products",
+    "accountKey": "jd-maidehao-operator1",
+    "sources": ["product_master", "sku_daily", "spu_daily"],
+    "schedule": {"kind": "daily", "at": "10:12"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
+PRODUCTS_DISHWASHER_RULE = {
+    "ruleKey": "jd-products-dishwasher-daily",
+    "chain": "jd_products",
+    "accountKey": "jd-cuizhiwang-dengweizhang",
+    "sources": ["product_master", "sku_daily", "spu_daily"],
+    "schedule": {"kind": "daily", "at": "10:18"},
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    "enabled": True,
+}
 # Used for tests that only care about one chain at a time: a due jd_logistics
 # task would otherwise be claimed ahead of the promotion task under test
 # (both rules are due by the mid-morning instants these tests freeze time at),
 # since tick_and_claim orders purely by created_at across every chain.
 RULES = {"rules": [LOGISTICS_RULE, PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE, MARKET_RULE,
-                   CUSTOMER_SERVICE_EQUIPMENT_RULE, CUSTOMER_SERVICE_CUTMEAT_RULE]}
+                   CUSTOMER_SERVICE_EQUIPMENT_RULE, CUSTOMER_SERVICE_CUTMEAT_RULE,
+                   PRODUCTS_EQUIPMENT_RULE, PRODUCTS_CHUDIAN_RULE, PRODUCTS_CUTMEAT_RULE, PRODUCTS_DISHWASHER_RULE]}
 PROMOTION_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
 # Isolates a test to the single equipment rule/subject so the (unrelated,
 # different-subject) cutmeat rule cannot be claimed instead and mask what
@@ -111,6 +148,8 @@ EQUIPMENT_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE]}
 MARKET_ONLY_RULES = {"rules": [MARKET_RULE]}
 CUSTOMER_SERVICE_ONLY_RULES = {"rules": [CUSTOMER_SERVICE_EQUIPMENT_RULE, CUSTOMER_SERVICE_CUTMEAT_RULE]}
 CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES = {"rules": [CUSTOMER_SERVICE_EQUIPMENT_RULE]}
+PRODUCTS_ONLY_RULES = {"rules": [PRODUCTS_EQUIPMENT_RULE, PRODUCTS_CHUDIAN_RULE, PRODUCTS_CUTMEAT_RULE, PRODUCTS_DISHWASHER_RULE]}
+PRODUCTS_EQUIPMENT_ONLY_RULES = {"rules": [PRODUCTS_EQUIPMENT_RULE]}
 
 
 @contextmanager
@@ -147,10 +186,12 @@ class LoadRulesTests(TestCase):
         with _rules_file():
             rules = autoimport.load_rules()
         self.assertEqual({rule["chain"] for rule in rules},
-                          {"jd_logistics", "jd_promotion", "jd_market", "jd_customer_service"})
+                          {"jd_logistics", "jd_promotion", "jd_market", "jd_customer_service", "jd_products"})
         self.assertEqual({rule["ruleKey"] for rule in rules},
                           {"jd-logistics-daily", "jd-promotion-equipment-daily", "jd-promotion-cutmeat-daily",
-                           "jd-market-ranking-daily", "jd-cs-equipment-daily", "jd-cs-cutmeat-daily"})
+                           "jd-market-ranking-daily", "jd-cs-equipment-daily", "jd-cs-cutmeat-daily",
+                           "jd-products-equipment-daily", "jd-products-chudian-daily", "jd-products-cutmeat-daily",
+                           "jd-products-dishwasher-daily"})
 
     def test_rejects_unknown_chain(self):
         bad = {"rules": [{**RULES["rules"][0], "chain": "jd_unknown_chain"}]}
@@ -589,6 +630,170 @@ class JdCustomerServiceRuleTests(TestCase):
 
     def test_customer_service_rule_has_no_notify_pair_and_empty_credential_risk_set(self):
         profile = autoimport._chain_profile("jd_customer_service")
+        self.assertEqual(profile["notifyPair"], ())
+        self.assertEqual(profile["credentialRiskErrorClasses"], frozenset())
+
+
+class JdProductsRuleTests(TestCase):
+    """New jd_products rules (docs/jd-products-task-queue-20261205/方案.md §3
+    item 1): three independent sources per store (product_master/sku_daily/
+    spu_daily), same claim/report/finalize shape as jd_market's independent
+    per-source rows -- all/some/none succeeded maps to finished/finished
+    (partial)/failed, no notify pairing, empty credential-risk set."""
+
+    def test_due_task_created_with_three_sources_and_jd_products_module_keys(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["chain"], "jd_products")
+        self.assertEqual(claimed["ruleKey"], "jd-products-equipment-daily")
+        self.assertEqual(sorted(claimed["sources"]), sorted(PRODUCTS_EQUIPMENT_RULE["sources"]))
+        results = AutomationModuleResult.objects.filter(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(
+            sorted(result.module_key for result in results),
+            sorted(f"jd_products.{source}" for source in PRODUCTS_EQUIPMENT_RULE["sources"]),
+        )
+
+    def test_four_products_rules_claim_once_each_never_twice(self):
+        with _rules_file(PRODUCTS_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 0)):
+            claims = [autoimport.tick_and_claim("helper-5791") for _ in range(4)]
+            fifth = autoimport.tick_and_claim("helper-5791")
+        self.assertTrue(all(claims))
+        self.assertIsNone(fifth)
+        self.assertEqual(
+            {claim["ruleKey"] for claim in claims},
+            {"jd-products-equipment-daily", "jd-products-chudian-daily", "jd-products-cutmeat-daily", "jd-products-dishwasher-daily"},
+        )
+
+    def test_all_three_sources_succeeded_is_finished_complete(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+
+    def test_no_gap_duplicate_sources_still_count_as_fully_succeeded(self):
+        # product_master always reports imported/duplicate (never "no gap");
+        # sku_daily/spu_daily report duplicate with stage=no_gap when the
+        # runner found no coverage gap at all (方案.md §3 item 2) -- either
+        # way, "duplicate" must still count toward fully_succeeded the same
+        # as "imported" (backend/workflow/automation_models.py's
+        # import_status="succeeded" is set for both in report_source).
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "duplicate", "stage": "no_gap", "rowCount": 0,
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+
+    def test_one_of_three_failed_is_finished_partial_not_fully_succeeded(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            sources = claimed["sources"]
+            for source in sources[:-1]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": sources[-1], "status": "failed", "stage": "jd_sku_daily",
+                "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "finished", "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+
+    def test_zero_of_three_succeeded_is_failed(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed", "stage": "jd_product_master",
+                    "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        self.assertEqual(run.plan_summary["finalOutcome"], "failed")
+
+    def test_needs_human_never_auto_retried_even_after_retry_interval_elapses(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "needs_human", "errorClass": "JD_PRODUCTS_LOGIN_MANUAL_ACTION",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "needs_human")
+        # jd_products's credentialRiskErrorClasses is empty, so needs_human
+        # never stamps noAutoRetry -- it is already excluded from
+        # _requeue_due_retries by overall_status alone.
+        self.assertIsNone(run.plan_summary.get("noAutoRetry"))
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 14, 0)):
+            autoimport.tick_and_claim("helper-5791")
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "needs_human")
+
+    def test_ordinary_failure_is_requeued_after_retry_interval(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed", "stage": "jd_product_master",
+                    "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 30)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNone(retried)  # Before retry.intervalMinutes (60) elapses, nothing else is due.
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "failed")
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 1)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried["ruleKey"], "jd-products-equipment-daily")
+        # Retry only re-offers the sources that failed last time (all three, here).
+        self.assertEqual(sorted(retried["sources"]), sorted(PRODUCTS_EQUIPMENT_RULE["sources"]))
+
+    def test_partial_retry_only_re_offers_the_still_failed_sources(self):
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            sources = claimed["sources"]
+            for source in sources[:-1]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "imported", "rowCount": 1,
+                })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": sources[-1], "status": "failed", "stage": "jd_sku_daily",
+                "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "finished", "errorClass": "JD_PRODUCTS_AUTOIMPORT_FAILED",
+            })
+        with _rules_file(PRODUCTS_EQUIPMENT_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 1)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried["sources"], [sources[-1]])
+        self.assertEqual(sorted(retried["completedSources"]), sorted(sources[:-1]))
+
+    def test_products_rule_has_no_notify_pair_and_empty_credential_risk_set(self):
+        profile = autoimport._chain_profile("jd_products")
         self.assertEqual(profile["notifyPair"], ())
         self.assertEqual(profile["credentialRiskErrorClasses"], frozenset())
 

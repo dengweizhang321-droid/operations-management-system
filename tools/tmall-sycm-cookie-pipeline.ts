@@ -125,6 +125,8 @@ import { jdMarketAutoimportRoute, parseJdMarketAutoimportTaskHeaders, runJdMarke
   type ReportAbandonEvent as JdMarketReportAbandonEvent, type ReportFinalEvent as JdMarketReportFinalEvent, type ReportSourceEvent as JdMarketReportSourceEvent } from "./autoimport/jd-market-runner";
 import { jdCustomerServiceAutoimportRoute, parseJdCustomerServiceAutoimportTaskHeaders, runJdCustomerServiceAutoimportTask, AttemptNotCurrent as JdCustomerServiceAttemptNotCurrent,
   type ReportAbandonEvent as JdCustomerServiceReportAbandonEvent, type ReportFinalEvent as JdCustomerServiceReportFinalEvent, type ReportSourceEvent as JdCustomerServiceReportSourceEvent } from "./autoimport/jd-customer-service-runner";
+import { jdProductsAutoimportRoute, jdProductsHelperRequestError, parseJdProductsAutoimportTaskHeaders, runJdProductsAutoimportTask, AttemptNotCurrent as JdProductsAttemptNotCurrent,
+  type ReportAbandonEvent as JdProductsReportAbandonEvent, type ReportFinalEvent as JdProductsReportFinalEvent, type ReportSourceEvent as JdProductsReportSourceEvent } from "./autoimport/jd-products-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
@@ -199,7 +201,7 @@ const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 type PipelineCommand = "master" | "plan" | "fetch" | "import" | "promotion" | "serve";
 export type HelperStage = "ready" | "planned" | "fetched" | "imported" | "promoted" | "running" | "executed" | "verified" | "notifying" | "completed" | "failed";
 export type HelperRoute = "/plan" | "/plan-backfill" | typeof tmallSevenDayBackfillRoute | "/next-day" | "/fetch" | "/import" | "/promotion" | "/product-master" | TmallDirectPmRoute;
-export type CoordinatedWorkflow = "tmall" | "jackyun" | "jd" | "jd-market" | "jd-promotion" | "jd-logistics" | "tmall-warehouse";
+export type CoordinatedWorkflow = "tmall" | "jackyun" | "jd" | "jd-market" | "jd-promotion" | "jd-logistics" | "jd-products" | "tmall-warehouse";
 export type CookieSourceStatus = "ready" | "missing" | "invalid";
 export type TmallProfileStatus = "ready" | "missing" | "invalid";
 
@@ -952,7 +954,7 @@ export function normalizeN8nExecutionId(value: string | string[] | undefined) {
 }
 
 export function parseWorkflowCoordinationKey(value: string | string[] | undefined): CoordinatedWorkflow | null {
-  return typeof value === "string" && ["tmall", "jackyun", "jd", "jd-market", "jd-promotion", "jd-logistics", "tmall-warehouse"].includes(value)
+  return typeof value === "string" && ["tmall", "jackyun", "jd", "jd-market", "jd-promotion", "jd-logistics", "jd-products", "tmall-warehouse"].includes(value)
     ? value as CoordinatedWorkflow
     : null;
 }
@@ -1422,6 +1424,7 @@ async function serveCommand(argv: string[]) {
   let claimedJdMarketExecutionId: string | null = null;
   let claimedJdPromotionExecutionId: string | null = null;
   let claimedJdLogisticsExecutionId: string | null = null;
+  let claimedJdProductsExecutionId: string | null = null;
   let inactivityReaper: ReturnType<typeof createHelperInactivityReaper> | null = null;
   const server = createServer(async (request, response) => {
     const reply = (status: number, payload: unknown) => {
@@ -1483,6 +1486,8 @@ async function serveCommand(argv: string[]) {
                 : requestedWorkflow === "tmall-warehouse" ? claimedTmallWarehouseExecutionId
                 : requestedWorkflow === "jd-logistics"
                   ? claimedJdLogisticsExecutionId
+                : requestedWorkflow === "jd-products"
+                  ? claimedJdProductsExecutionId
                 : null;
       const decision = workflowClaimDecision({
         stage,
@@ -1527,6 +1532,7 @@ async function serveCommand(argv: string[]) {
         if (coordinatedWorkflow === "jd-market") claimedJdMarketExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "jd-promotion") claimedJdPromotionExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "jd-logistics") claimedJdLogisticsExecutionId = coordinatedExecutionId;
+        if (coordinatedWorkflow === "jd-products") claimedJdProductsExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "tmall-warehouse") claimedTmallWarehouseExecutionId = coordinatedExecutionId;
         inactivityReaper?.arm();
       }
@@ -1559,8 +1565,9 @@ async function serveCommand(argv: string[]) {
     const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify", jdMarketAutoimportRoute];
     const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
     const jdLogisticsRoutes = ["/jd-logistics/plan", "/jd-logistics/run", "/jd-logistics/verify", "/jd-logistics/notify", "/jd-logistics/release", jdLogisticsAutoimportRoute];
+    const jdProductsRoutes = [jdProductsAutoimportRoute];
     const tmallWarehouseRoutes = ["/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
-    if (request.method !== "POST" || ![...tmallRoutes, ...jackyunRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
+    if (request.method !== "POST" || ![...tmallRoutes, ...jackyunRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
       reply(404, { ok: false, error: "not_found" });
       return;
     }
@@ -1571,8 +1578,9 @@ async function serveCommand(argv: string[]) {
     const isJdMarket = jdMarketRoutes.includes(request.url ?? "");
     const isJdPromotion = jdPromotionRoutes.includes(request.url ?? "");
     const isJdLogistics = jdLogisticsRoutes.includes(request.url ?? "");
+    const isJdProducts = jdProductsRoutes.includes(request.url ?? "");
     const isTmallWarehouse = tmallWarehouseRoutes.includes(request.url ?? "");
-    const workflow = isJackyun ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
+    const workflow = isJackyun ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
     if (activeWorkflow && activeWorkflow !== workflow) {
       reply(409, { ok: false, error: "workflow_conflict", activeWorkflow });
       return;
@@ -1590,6 +1598,8 @@ async function serveCommand(argv: string[]) {
       ? warehouseHelperError(stage, busy, request.url!, requestExecutionId, claimedTmallWarehouseExecutionId)
       : isJdLogistics
       ? jdLogisticsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdLogisticsExecutionId)
+      : isJdProducts
+      ? jdProductsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdProductsExecutionId)
       : isJdCustomerService
       ? customerServiceHelperError(stage, busy, request.url!, requestExecutionId, claimedJdExecutionId, restoreCustomerServiceVerify)
       : isJackyunExportFirst
@@ -1635,8 +1645,8 @@ async function serveCommand(argv: string[]) {
     busy = true;
     let tmallBrowserClosure: Awaited<ReturnType<typeof closeTmallWorkflowBrowser>> | null = null;
     try {
-      if ((isJd || isJdCustomerService || isJdMarket || isJdPromotion || isJdLogistics)
-        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute || request.url === jdMarketAutoimportRoute || request.url === jdCustomerServiceAutoimportRoute)) {
+      if ((isJd || isJdCustomerService || isJdMarket || isJdPromotion || isJdLogistics || isJdProducts)
+        && (request.url?.endsWith("/plan") || request.url === jdLogisticsAutoimportRoute || request.url === jdPromotionAutoimportRoute || request.url === jdMarketAutoimportRoute || request.url === jdCustomerServiceAutoimportRoute || request.url === jdProductsAutoimportRoute)) {
         // Fail before any plan state exists while a manual verification window
         // still owns the shared Chromium user-data root; the hourly retry can
         // repeat this cleanly once the operator has closed the window.
@@ -1943,6 +1953,40 @@ async function serveCommand(argv: string[]) {
             reply(200, { ok: true, workflow: "jd-market", ...result });
           } catch (error) {
             if (error instanceof JdMarketAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jd-market", outcome: "abandoned_attempt_not_current" }); }
+            else throw error;
+          }
+        }
+        inactivityReaper?.arm();
+      } else if (request.url === jdProductsAutoimportRoute) {
+        const task = parseJdProductsAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
+        if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
+        else {
+          stage = "running";
+          const autoimportBaseUrl = process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+          const autoimportApi = async (path: string, body: unknown) => {
+            const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
+              headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
+            if (response.status === 409) {
+              // Mirrors jd-logistics-runner's/jd-promotion-runner's/jd-market-
+              // runner's own handlers above: only the specific
+              // `attempt_not_current` upstream code means this attempt has
+              // been superseded and must stop with no further reports at all.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new JdProductsAttemptNotCurrent();
+              throw new Error("JD_PRODUCTS_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
+            if (!response.ok) throw new Error("JD_PRODUCTS_AUTOIMPORT_BACKEND_CALL_FAILED");
+          };
+          try {
+            const result = await runJdProductsAutoimportTask(task, {
+              root: projectRoot,
+              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdProductsReportSourceEvent | JdProductsReportFinalEvent | JdProductsReportAbandonEvent),
+              heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
+            });
+            stage = "completed";
+            reply(200, { ok: true, workflow: "jd-products", ...result });
+          } catch (error) {
+            if (error instanceof JdProductsAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jd-products", outcome: "abandoned_attempt_not_current" }); }
             else throw error;
           }
         }
