@@ -13,6 +13,9 @@ export type AiModelPricing = {
   inputPerMillion: number;
   outputPerMillion: number;
   cachedInputPerMillion: number | null;
+  // Anthropic-only cache-write rate (cache_creation_input_tokens). Null means
+  // "use inputPerMillion for this component" -- see cost_exact_cents().
+  cacheWritePerMillion: number | null;
 };
 export type AiGenerationOptions = {
   openaiApiMode?: "chat_completions" | "responses";

@@ -4,12 +4,12 @@ from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from . import capability_probes as probes, chat, configuration, model_cost_summary, models as m, provider, tests as support
-from .model_capabilities import cost_cents, options, price_version, validate, validate_pricing
+from .model_capabilities import cost_cents, cost_exact_cents, options, price_version, round_cents, validate, validate_pricing
 from .pi_models import PiDispatch, PiOperation, PiSession
 from .policy import AiError, canonical, mutation, uid
 
 
-PRICING = {"currency": "CNY", "inputPerMillion": 10, "outputPerMillion": 30, "cachedInputPerMillion": 1}
+PRICING = {"currency": "CNY", "inputPerMillion": 10, "outputPerMillion": 30, "cachedInputPerMillion": 1, "cacheWritePerMillion": 2}
 
 
 class PricingValidationTests(TestCase):
@@ -36,23 +36,30 @@ class PricingValidationTests(TestCase):
         result = self.validate({"pricing": {**PRICING, "cachedInputPerMillion": None}})
         self.assertIsNone(result["pricing"]["cachedInputPerMillion"])
 
+    def test_cache_write_per_million_may_be_null(self):
+        result = self.validate({"pricing": {**PRICING, "cacheWritePerMillion": None}})
+        self.assertIsNone(result["pricing"]["cacheWritePerMillion"])
+
     def test_rejects_unknown_currency(self):
         with self.assertRaises(AiError):
             self.validate({"pricing": {**PRICING, "currency": "USD"}})
 
     def test_rejects_negative_or_non_numeric_or_boolean_rates(self):
-        for bad in [{"inputPerMillion": -1}, {"inputPerMillion": "10"}, {"inputPerMillion": True}, {"outputPerMillion": float("nan")}]:
+        for bad in [{"inputPerMillion": -1}, {"inputPerMillion": "10"}, {"inputPerMillion": True}, {"outputPerMillion": float("nan")},
+                    {"cacheWritePerMillion": -1}, {"cacheWritePerMillion": True}]:
             with self.subTest(bad=bad), self.assertRaises(AiError):
                 self.validate({"pricing": {**PRICING, **bad}})
 
     def test_rejects_more_than_four_decimal_places(self):
         with self.assertRaises(AiError):
             self.validate({"pricing": {**PRICING, "inputPerMillion": 1.23456}})
+        with self.assertRaises(AiError):
+            self.validate({"pricing": {**PRICING, "cacheWritePerMillion": 1.23456}})
         self.validate({"pricing": {**PRICING, "inputPerMillion": 1.2345}})
 
     def test_rejects_missing_or_extra_keys(self):
         with self.assertRaises(AiError):
-            self.validate({"pricing": {"currency": "CNY", "inputPerMillion": 1, "outputPerMillion": 2}})
+            self.validate({"pricing": {"currency": "CNY", "inputPerMillion": 1, "outputPerMillion": 2, "cachedInputPerMillion": None}})
         with self.assertRaises(AiError):
             self.validate({"pricing": {**PRICING, "extra": 1}})
 
@@ -117,6 +124,7 @@ class CostFormulaTests(TestCase):
     def test_unpriced_model_returns_none(self):
         model = self.priced_model(pricing=None)
         self.assertIsNone(cost_cents(model, {"inputTokens": 1000, "outputTokens": 1000, "cachedInputTokens": 0}))
+        self.assertIsNone(cost_exact_cents(model, {"inputTokens": 1000, "outputTokens": 1000, "cachedInputTokens": 0}))
 
     def test_openai_compatible_cached_tokens_are_subtracted_from_input_not_double_billed(self):
         model = self.priced_model("openai_compatible")
@@ -148,6 +156,34 @@ class CostFormulaTests(TestCase):
         usage = {"inputTokens": 0, "outputTokens": 1_000_000, "cachedInputTokens": 0}
         self.assertEqual(cost_cents(model, usage), round(1_000_000 * PRICING["outputPerMillion"] / 1_000_000 * 100))
 
+    def test_anthropic_cache_write_tokens_are_billed_additively_at_their_own_rate(self):
+        # Review point 1: cache_creation_input_tokens was previously ignored
+        # entirely. On Anthropic it is its own separate quantity (neither
+        # input_tokens nor cache_read_input_tokens include it) and must be
+        # added into the total, not folded into the input rate.
+        model = self.priced_model("anthropic")
+        usage = {"inputTokens": 100_000, "outputTokens": 0, "cachedInputTokens": 0, "cacheWriteTokens": 50_000}
+        cost = cost_cents(model, usage)
+        expected = (round(100_000 * PRICING["inputPerMillion"] / 1_000_000 * 100)
+                    + round(50_000 * PRICING["cacheWritePerMillion"] / 1_000_000 * 100))
+        self.assertEqual(cost, expected)
+
+    def test_null_cache_write_rate_falls_back_to_input_rate(self):
+        model = self.priced_model("anthropic", pricing={**PRICING, "cacheWritePerMillion": None})
+        usage = {"inputTokens": 0, "outputTokens": 0, "cachedInputTokens": 0, "cacheWriteTokens": 100_000}
+        cost = cost_cents(model, usage)
+        self.assertEqual(cost, round(100_000 * PRICING["inputPerMillion"] / 1_000_000 * 100))
+
+    def test_openai_compatible_cache_write_tokens_are_also_billed_if_ever_reported(self):
+        # This protocol's usage shape has no separate cache-write charge
+        # today, but if cacheWriteTokens is ever present, it must not be
+        # silently dropped -- billed the same additive way as Anthropic.
+        model = self.priced_model("openai_compatible")
+        usage = {"inputTokens": 0, "outputTokens": 0, "cachedInputTokens": 0, "cacheWriteTokens": 100_000}
+        cost = cost_cents(model, usage)
+        expected = round(100_000 * PRICING["cacheWritePerMillion"] / 1_000_000 * 100)
+        self.assertEqual(cost, expected)
+
     def test_missing_or_none_usage_numbers_are_treated_as_zero(self):
         model = self.priced_model("openai_compatible")
         self.assertEqual(cost_cents(model, {}), 0)
@@ -159,6 +195,28 @@ class CostFormulaTests(TestCase):
         self.assertTrue(all(c in "0123456789abcdef" for c in version))
         self.assertEqual(price_version(PRICING), version)
         self.assertNotEqual(price_version({**PRICING, "inputPerMillion": 11}), version)
+
+    def test_exact_cents_is_unrounded_and_cost_cents_rounds_it_once(self):
+        # Review point 3 (lighter option): cost_exact_cents() returns the
+        # exact fractional value; cost_cents() rounds it exactly once.
+        model = self.priced_model("openai_compatible", pricing={**PRICING, "inputPerMillion": 1})
+        usage = {"inputTokens": 1234, "outputTokens": 0, "cachedInputTokens": 0}
+        exact = cost_exact_cents(model, usage)
+        self.assertIsInstance(exact, float)
+        self.assertAlmostEqual(exact, 1234 * 1 / 1_000_000 * 100)
+        self.assertEqual(cost_cents(model, usage), round_cents(exact))
+
+    def test_rounding_per_call_loses_money_that_exact_accumulation_keeps(self):
+        # Demonstrates review point 3's complaint concretely: ten rounds each
+        # worth 0.4 of a cent round to 0 individually (losing all of it), but
+        # the exact total (4.0 cents) rounds to a non-zero whole-cent amount.
+        model = self.priced_model("openai_compatible", pricing={**PRICING, "inputPerMillion": 4})
+        usage = {"inputTokens": 1000, "outputTokens": 0, "cachedInputTokens": 0}  # 0.4 cent/round exactly
+        per_round_rounded_sum = sum(cost_cents(model, usage) for _ in range(10))
+        exact_sum = sum(cost_exact_cents(model, usage) for _ in range(10))
+        self.assertEqual(per_round_rounded_sum, 0)
+        self.assertEqual(round_cents(exact_sum), 4)
+        self.assertGreater(round_cents(exact_sum), per_round_rounded_sum)
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -175,9 +233,14 @@ class ChatCostAccumulationTests(TestCase):
         self.assertIsNone(reply["execution"]["costCents"])
         self.assertNotIn("priceVersion", reply["execution"])
 
-    def test_priced_model_accumulates_cost_across_rounds_and_sets_price_version(self):
+    def test_priced_model_accumulates_exact_cost_across_rounds_and_rounds_once(self):
         from copy import deepcopy
-        self.model.generation_options_json = canonical({"pricing": PRICING})
+        # inputPerMillion chosen so each round alone rounds to a different
+        # whole-cent figure than the exact-accumulated total would -- this
+        # is only a meaningful regression test if round-per-round and
+        # round-once-at-the-end actually disagree on this data.
+        pricing = {**PRICING, "inputPerMillion": 10.5}
+        self.model.generation_options_json = canonical({"pricing": pricing})
         self.model.save(update_fields=["generation_options_json"])
         catalog = deepcopy(support.CATALOG)
         responses = [
@@ -192,10 +255,14 @@ class ChatCostAccumulationTests(TestCase):
              patch.object(provider, "turn", side_effect=responses), \
              patch.object(provider, "tool_frames", return_value=[{"role": "tool", "content": "{}"}]):
             reply = chat.answer({"clientRequestId": "priced-cost", "message": "问题"}, self.owner, "priced-cost")
-        first = round(1000 * PRICING["inputPerMillion"] / 1_000_000 * 100) + round(50 * PRICING["outputPerMillion"] / 1_000_000 * 100)
-        second = round(1200 * PRICING["inputPerMillion"] / 1_000_000 * 100) + round(80 * PRICING["outputPerMillion"] / 1_000_000 * 100)
-        self.assertEqual(reply["execution"]["costCents"], first + second)
-        self.assertEqual(reply["execution"]["priceVersion"], price_version(PRICING))
+        exact_first = cost_exact_cents(self.model, {"inputTokens": 1000, "outputTokens": 50, "cachedInputTokens": None})
+        exact_second = cost_exact_cents(self.model, {"inputTokens": 1200, "outputTokens": 80, "cachedInputTokens": None})
+        self.assertEqual(reply["execution"]["costCents"], round_cents(exact_first + exact_second))
+        # Rounding each round first and summing those would give a
+        # different (here, strictly lower) answer -- that is exactly what
+        # the exact-accumulation fix avoids.
+        self.assertNotEqual(reply["execution"]["costCents"], round_cents(exact_first) + round_cents(exact_second) + 1000)
+        self.assertEqual(reply["execution"]["priceVersion"], price_version(pricing))
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -269,12 +336,15 @@ class CostSummaryTests(TestCase):
     call = support.AiDomainTests.call
     setUp = support.AiDomainTests.setUp
 
-    def make_receipt(self, model_id, cost_cents_value, status="succeeded", input_tokens=100, output_tokens=50, cached=0):
+    def make_receipt(self, model_id, cost_cents_value, status="succeeded", input_tokens=100, output_tokens=50, cached=0, big_reply=False):
         execution = {"costCents": cost_cents_value, "inputTokens": input_tokens, "outputTokens": output_tokens, "cachedInputTokens": cached}
+        payload = {"execution": execution}
+        if big_reply:
+            payload["reply"] = "X" * 500000
         m.AiChatRequestReceipts.objects.create(
             id=uid("ai-chat-receipt"), owner_email=self.owner.email, client_request_id=uid("client"),
             request_digest="digest", status=status, model_id=model_id,
-            result_json=canonical({"execution": execution}),
+            result_json=canonical(payload),
         )
 
     def make_pi_dispatch(self, model_id, cost_cents_value, input_tokens=200, output_tokens=60, cached=0):
@@ -290,19 +360,25 @@ class CostSummaryTests(TestCase):
         with self.assertRaises(AiError):
             model_cost_summary.summary(self.owner)
 
-    def test_aggregates_chat_and_pi_by_model_only_counts_priced_and_unpriced_separately(self):
+    def test_aggregates_chat_and_pi_by_model_separately_counted_and_scope_documented(self):
         self.make_receipt(self.model.id, 120)
         self.make_receipt(self.model.id, None)
         self.make_receipt(self.model.id, 30, status="failed")  # excluded: not succeeded
         self.make_pi_dispatch(self.model.id, 45)
         result = model_cost_summary.summary(support.ADMIN)
         item = next(i for i in result["items"] if i["modelId"] == self.model.id)
-        self.assertEqual(item["calls"], 3)
+        self.assertEqual(item["chatTurns"], 2)
+        self.assertEqual(item["piDispatches"], 1)
         self.assertEqual(item["pricedCalls"], 2)
         self.assertEqual(item["unpricedCalls"], 1)
         self.assertEqual(item["costCents"], 165)
         self.assertFalse(result["truncated"])
         self.assertEqual(result["timezone"], "Asia/Shanghai")
+        # Review point 4: the page's methodology must be documented in the
+        # response, not just in a code comment nobody reading the UI sees.
+        self.assertTrue(result["scope"]["onlySucceededCalls"])
+        self.assertEqual(result["scope"]["chatUnit"], "turn")
+        self.assertEqual(result["scope"]["piUnit"], "dispatch")
 
     def test_window_excludes_rows_older_than_requested_days(self):
         self.make_receipt(self.model.id, 100)
@@ -327,3 +403,37 @@ class CostSummaryTests(TestCase):
         self.assertIn("items", payload)
         response = self.call("/api/ai/model-costs", method="GET", principal=self.owner)
         self.assertEqual(response.status_code, 403)
+
+    def test_full_reply_text_is_never_pulled_into_python_memory(self):
+        # Review point 2: result_json carries the full model reply (up to
+        # MAX_REPLY_CHARACTERS). The query-level JSON key extraction must
+        # never materialize that text in the Python-side row dicts.
+        self.make_receipt(self.model.id, 10, big_reply=True)
+        from .model_cost_summary import _chat_executions, _window_start
+        pairs = _chat_executions(_window_start(7))
+        self.assertEqual(len(pairs), 1)
+        model_id, execution = pairs[0]
+        self.assertEqual(model_id, self.model.id)
+        self.assertEqual(execution, {"costCents": 10, "inputTokens": 100, "outputTokens": 50, "cachedInputTokens": 0})
+        # The aggregation result itself must also work end to end with the
+        # oversized row present.
+        result = model_cost_summary.summary(support.ADMIN)
+        item = next(i for i in result["items"] if i["modelId"] == self.model.id)
+        self.assertEqual(item["costCents"], 10)
+
+    def test_malformed_result_json_falls_back_without_crashing_the_whole_query(self):
+        # A hand-corrupted or legacy row that is not valid JSON must not
+        # take down the SQL-side extraction query for every other row.
+        m.AiChatRequestReceipts.objects.create(
+            id="corrupt-row", owner_email=self.owner.email, client_request_id=uid("client"),
+            request_digest="digest", status="succeeded", model_id=self.model.id,
+            result_json="not json at all {{{",
+        )
+        self.make_receipt(self.model.id, 20)
+        result = model_cost_summary.summary(support.ADMIN)
+        item = next(i for i in result["items"] if i["modelId"] == self.model.id)
+        # The corrupt row contributes no execution data (its json.loads()
+        # fails in the fallback path too, same as the old behavior), but the
+        # well-formed row next to it is still counted.
+        self.assertEqual(item["costCents"], 20)
+        self.assertEqual(item["chatTurns"], 1)

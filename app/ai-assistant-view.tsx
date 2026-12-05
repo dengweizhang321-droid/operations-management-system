@@ -66,10 +66,14 @@ type AiModelRecord = {
 
 // B2: GET /api/ai/model-costs -- read-only last-N-days cost-by-model rollup (model_cost_summary.py).
 type AiModelCostSummaryItem = {
-  modelId: string; modelName: string; calls: number; pricedCalls: number; unpricedCalls: number;
+  modelId: string; modelName: string; chatTurns: number; piDispatches: number; pricedCalls: number; unpricedCalls: number;
   inputTokens: number; outputTokens: number; cachedInputTokens: number; costCents: number;
 };
-type AiModelCostSummary = { days: number; timezone: string; truncated: boolean; rowCap: number; items: AiModelCostSummaryItem[] };
+type AiModelCostSummary = {
+  days: number; timezone: string; truncated: boolean; rowCap: number;
+  scope: { onlySucceededCalls: boolean; chatUnit: string; piUnit: string };
+  items: AiModelCostSummaryItem[];
+};
 
 type AiChannelRecord = {
   id: string;
@@ -1592,16 +1596,17 @@ function AiAssistantView({
         <div className="ai-config-list">{modelItems.length === 0 && <p className="soft-text">暂无模型配置。新增并测试成功后，小特才能对话。</p>}{modelItems.map((item) => <div key={item.id} className="ai-config-card"><div><strong>{item.name}</strong><small>{aiModelTypeLabel(item.modelType)} · {item.protocol === "anthropic" ? "Anthropic" : item.generationOptions?.openaiApiMode === "responses" ? "OpenAI Responses" : "OpenAI 兼容"} · {item.modelName} · 密钥 {item.apiKeySuffix || "未配置"}</small>{<small>输出 {item.maxTokens} · 上下文 {(item.generationOptions?.contextWindowTokens ?? DEFAULT_AI_GENERATION.contextWindowTokens).toLocaleString()} · 推理 {item.reasoningMode === "disabled" ? "关闭" : item.generationOptions?.reasoningFormat && item.generationOptions.reasoningFormat !== "default" ? "自定义" : "供应商默认"} · 温度 {item.generationOptions?.temperatureMode === "default" ? "供应商默认" : (item.temperatureMilli / 1000).toFixed(2)} · 工具 {item.maxToolRounds} 轮/{item.maxTotalToolCalls} 次</small>}<small>{item.isDefaultTextModel ? "默认对话模型 · " : ""}{item.lastTestedAt ? `最近测试：${formatDateTime(item.lastTestedAt)} · ${item.lastTestResult || "完成"}` : "尚未测试"}</small><small>非流式工具闭环：{capabilityProbeLabel(item.capabilityProbe?.nonStreaming.status)} · SSE 工具闭环：{capabilityProbeLabel(item.capabilityProbe?.sse.status)}。</small><small>Skill 原生 JSON Schema：{capabilityProbeLabel(item.capabilityProbe?.structuredOutput?.status)}</small>{item.thinkingLevelsProbe && <small className={item.thinkingLevelsProbe.suspectedIgnored ? "ai-thinking-levels-warning" : undefined}>逐档思考实测（{formatDateTime(item.thinkingLevelsProbe.testedAt)}）：{item.thinkingLevelsProbe.levels.map(entry => `${entry.level}=${entry.status === "ok" ? (entry.reasoningTokens ?? "—") : entry.status}`).join("、")}{item.thinkingLevelsProbe.stoppedEarly && "（已在未知结果处停止）"}{item.thinkingLevelsProbe.suspectedIgnored && `；疑似未生效：${item.thinkingLevelsProbe.suspectedIgnoredReason ?? ""}`}</small>}</div><span className={`status ${item.status === "enabled" ? "status-success" : "status-warning"}`}>{item.status === "enabled" ? "启用" : "停用"}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => editModel(item)}>编辑</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.isDefaultTextModel} onClick={() => void setDefaultModel(item)}>{item.isDefaultTextModel ? "当前默认" : "设为默认"}</button><button type="button" className="row-action" disabled={busyConfigId === `model:${item.id}`} onClick={() => void testConfiguration("model", item.id)}>{busyConfigId === `model:${item.id}` ? "测试中…" : item.modelType === "vision" ? "测试图片识别" : "测试普通连接"}</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_json")}>测试非流式工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_sse")}>测试 SSE 工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.generationOptions?.structuredOutputSupport !== "json_schema"} onClick={() => void testConfiguration("model", item.id, "structured_output", item.version)}>测试 Skill 原生 JSON Schema</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled"} title="会对每个档位各发一次请求，产生真实供应商费用" onClick={() => void testConfiguration("model", item.id, "thinking_levels")}>{busyConfigId === `model:${item.id}` ? "测试中…" : "测思考档"}</button><button type="button" className="row-action danger" disabled={busyConfigId === `model:${item.id}`} onClick={() => void deleteConfiguration("model", item.id, item.name, item.version)}>删除</button></div></div>)}</div>
       </article>
       <article className="panel ai-admin-card data-refresh-region" aria-busy={costSummaryState === "loading"}>
-        <div className="section-header"><div><h3>近 7 天费用（按模型）</h3><p>只读汇总，来自 Django 模型派发账本与 Pi 用量记录；未计价的模型或调用计入“未计价次数”。</p></div><button type="button" className="secondary-button" onClick={() => void loadCostSummary()} disabled={costSummaryState === "loading"}>{costSummaryState === "loading" ? "刷新中…" : "刷新费用"}</button></div>
+        <div className="section-header"><div><h3>近 7 天费用（按模型）</h3><p>只读汇总，来自 Django 模型派发账本与 Pi 用量记录。只统计成功完成的轮次或派发；失败或中断的轮次费用不计入。Chat 按“轮”计（一次完整的 Chat 回答，可能内部多次调用模型但只有一个总金额），Pi 按“次派发”计（单次模型调用）；未计价的模型或调用计入“未计价次数”。</p></div><button type="button" className="secondary-button" onClick={() => void loadCostSummary()} disabled={costSummaryState === "loading"}>{costSummaryState === "loading" ? "刷新中…" : "刷新费用"}</button></div>
         {costSummaryState === "error" && <p role="alert" className="inventory-feedback inventory-feedback-error">{costSummaryError}</p>}
         {costSummary && (
           <table className="ai-cost-summary-table">
-            <thead><tr><th>模型</th><th>调用次数</th><th>输入 Token</th><th>输出 Token</th><th>缓存 Token</th><th>金额（元）</th><th>未计价次数</th></tr></thead>
+            <thead><tr><th>模型</th><th>Chat 轮数</th><th>Pi 派发数</th><th>输入 Token</th><th>输出 Token</th><th>缓存 Token</th><th>金额（元）</th><th>未计价次数</th></tr></thead>
             <tbody>
-              {costSummary.items.length === 0 && <tr><td colSpan={7} className="soft-text">近 {costSummary.days} 天内没有可统计的调用。</td></tr>}
+              {costSummary.items.length === 0 && <tr><td colSpan={8} className="soft-text">近 {costSummary.days} 天内没有可统计的调用。</td></tr>}
               {costSummary.items.map(item => <tr key={item.modelId}>
                 <td>{item.modelName}</td>
-                <td>{item.calls.toLocaleString()}</td>
+                <td>{item.chatTurns.toLocaleString()}</td>
+                <td>{item.piDispatches.toLocaleString()}</td>
                 <td>{item.inputTokens.toLocaleString()}</td>
                 <td>{item.outputTokens.toLocaleString()}</td>
                 <td>{item.cachedInputTokens.toLocaleString()}</td>

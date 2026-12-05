@@ -37,7 +37,7 @@ def validate_pricing(value):
     """
     if value is None:
         return None
-    if not isinstance(value, dict) or set(value) != {"currency", "inputPerMillion", "outputPerMillion", "cachedInputPerMillion"}:
+    if not isinstance(value, dict) or set(value) != {"currency", "inputPerMillion", "outputPerMillion", "cachedInputPerMillion", "cacheWritePerMillion"}:
         raise AiError("模型单价结构无效")
     if value["currency"] not in PRICING_CURRENCIES:
         raise AiError("模型单价币种无效")
@@ -49,13 +49,17 @@ def validate_pricing(value):
         if not _pricing_decimal_places_ok(amount):
             raise AiError(f"模型单价 {key} 最多 4 位小数")
         result[key] = amount
-    cached = value["cachedInputPerMillion"]
-    if cached is not None:
-        if type(cached) not in (int, float) or isinstance(cached, bool) or cached < 0 or cached != cached or cached in (float("inf"), float("-inf")):
-            raise AiError("模型单价 cachedInputPerMillion 无效")
-        if not _pricing_decimal_places_ok(cached):
-            raise AiError("模型单价 cachedInputPerMillion 最多 4 位小数")
-    result["cachedInputPerMillion"] = cached
+    # cachedInputPerMillion (cache reads) and cacheWritePerMillion (cache
+    # writes, Anthropic only) are each optional -- null means "use
+    # inputPerMillion for this component" (see cost_exact_cents()).
+    for key in ("cachedInputPerMillion", "cacheWritePerMillion"):
+        rate = value[key]
+        if rate is not None:
+            if type(rate) not in (int, float) or isinstance(rate, bool) or rate < 0 or rate != rate or rate in (float("inf"), float("-inf")):
+                raise AiError(f"模型单价 {key} 无效")
+            if not _pricing_decimal_places_ok(rate):
+                raise AiError(f"模型单价 {key} 最多 4 位小数")
+        result[key] = rate
     return result
 
 
@@ -315,36 +319,43 @@ def price_version(pricing):
     return digest(canonical(pricing))[:12]
 
 
-def cost_cents(model, usage):
-    """Cost of one provider call, in whole CNY cents, or None when unpriced.
+def cost_exact_cents(model, usage):
+    """Cost of one provider call, in exact (unrounded) CNY cents, or None when unpriced.
 
     `usage` is the already-extracted usage_numbers() result for this call
     (protocol-specific raw usage has already been reduced to inputTokens/
-    outputTokens/cachedInputTokens by that point). Protocols disagree on
-    whether inputTokens already contains the cached-read tokens:
+    outputTokens/cachedInputTokens/cacheWriteTokens by that point). Protocols
+    disagree on whether inputTokens already contains the cached-read tokens:
 
     - Anthropic: usage.input_tokens is ADDITIVE -- it excludes
       cache_read_input_tokens and cache_creation_input_tokens entirely (each
       is its own separate counter). inputTokens here is therefore already
       the non-cached portion; billing it again as "non-cached" does not
-      double count.
+      double count. cache_creation_input_tokens (cacheWriteTokens) is its
+      own, separately billed quantity on this protocol -- a prefix the
+      model writes into the cache for later reuse -- priced at
+      cacheWritePerMillion (falling back to inputPerMillion when that rate
+      is not configured), and added into the total alongside the other
+      components.
     - OpenAI-compatible (Chat Completions prompt_tokens / Responses
       input_tokens): the cached subset is INCLUDED in the total -- it is
       reported again, broken out, inside prompt_tokens_details.cached_tokens
       / input_tokens_details.cached_tokens. Billing all of inputTokens as
       non-cached here would double-charge the cached slice, so it must be
-      subtracted first.
+      subtracted first. This protocol has no separate cache-write charge in
+      its usage shape; if a future endpoint ever reports cacheWriteTokens
+      here too, it is billed the same way as on Anthropic (additively, at
+      cacheWritePerMillion/inputPerMillion) rather than silently dropped.
 
     Output tokens are never split by cache status on either protocol and are
     always billed in full at outputPerMillion.
 
-    Rounding: each of the three components (non-cached input, cached input,
-    output) is priced as tokens * rate_per_million / 1_000_000 yuan, converted
-    to cents (* 100) and rounded half-up to the nearest whole cent,
-    independently; the three whole-cent amounts are then summed. Rounding
-    each component before summing (rather than summing fractional yuan
-    first) keeps the result reproducible from the stored per-call usage
-    numbers alone.
+    Returns the exact fractional cent amount (a float), not rounded. Callers
+    that bill a single call in isolation round once via cost_cents(); a
+    caller accumulating several calls into one receipt (chat.py's per-round
+    loop) should sum this exact value across calls and round only once when
+    writing the stored total, so a turn with many cheap rounds does not lose
+    money to repeated round-to-nearest-cent truncation.
     """
     cfg = options(model)
     pricing = cfg.get("pricing")
@@ -353,19 +364,38 @@ def cost_cents(model, usage):
     input_tokens = usage.get("inputTokens") or 0
     output_tokens = usage.get("outputTokens") or 0
     cached_tokens = usage.get("cachedInputTokens") or 0
+    cache_write_tokens = usage.get("cacheWriteTokens") or 0
     non_cached_input = input_tokens if model.protocol == "anthropic" else max(0, input_tokens - cached_tokens)
     cached_rate = pricing["cachedInputPerMillion"] if pricing["cachedInputPerMillion"] is not None else pricing["inputPerMillion"]
+    cache_write_rate = pricing.get("cacheWritePerMillion")
+    cache_write_rate = cache_write_rate if cache_write_rate is not None else pricing["inputPerMillion"]
 
-    def cents(tokens, rate_per_million):
+    def exact_cents(tokens, rate_per_million):
         if tokens <= 0 or rate_per_million <= 0:
-            return 0
-        exact_cents = tokens * rate_per_million / 1_000_000 * 100
-        return math.floor(exact_cents + 0.5)  # Round-half-up; amounts are never negative.
+            return 0.0
+        return tokens * rate_per_million / 1_000_000 * 100
 
-    total = (cents(non_cached_input, pricing["inputPerMillion"])
-             + cents(cached_tokens, cached_rate)
-             + cents(output_tokens, pricing["outputPerMillion"]))
-    return total
+    return (exact_cents(non_cached_input, pricing["inputPerMillion"])
+            + exact_cents(cached_tokens, cached_rate)
+            + exact_cents(cache_write_tokens, cache_write_rate)
+            + exact_cents(output_tokens, pricing["outputPerMillion"]))
+
+
+def round_cents(exact_cents):
+    """Round-half-up to the nearest whole cent; amounts here are never negative."""
+    return math.floor(exact_cents + 0.5)
+
+
+def cost_cents(model, usage):
+    """Cost of one provider call, rounded to whole CNY cents, or None when unpriced.
+
+    Thin wrapper over cost_exact_cents() for callers that bill exactly one
+    call and do not need to accumulate a fractional remainder across several
+    calls first (see cost_exact_cents()'s docstring for the accumulation
+    case, and round_cents() for the rounding rule itself).
+    """
+    exact = cost_exact_cents(model, usage)
+    return None if exact is None else round_cents(exact)
 
 
 def usage_numbers(usage):

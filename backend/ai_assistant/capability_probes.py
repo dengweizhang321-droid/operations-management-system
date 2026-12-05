@@ -175,7 +175,12 @@ def tool_roundtrip(model, *, streaming, before_call):
             raise InvalidProviderResponse("probe_final_answer", stage="capability", protocol=model.protocol, mode=mode)
 
 
-THINKING_PROBE_PROMPT = "回复数字1"
+THINKING_PROBE_PROMPT = "小明有 3 个苹果，又买了 4 个，之后吃掉 2 个，还剩多少个？只回复数字，不要解释。"
+# A one-shot "reply with a digit" prompt needs no reasoning at all, so a
+# model could pass every level without ever actually thinking. This small
+# two-step arithmetic question needs at least a step of reasoning to answer
+# correctly, while staying short enough to keep each level's real cost small.
+THINKING_PROBE_MAX_TOKENS = 64
 
 
 def _thinking_levels_probe(model, principal, request_id):
@@ -187,10 +192,14 @@ def _thinking_levels_probe(model, principal, request_id):
     rule the other probes follow via dispatch_budget()/record_attempt(), but
     applied across levels here instead of within one.
 
-    Returns (per_level, suspected_ignored, stopped_early); never raises for
-    an individual level's own failure -- only a hard local/config problem
-    (budget exhausted, version changed) propagates, matching the other
-    probes' error handling in run().
+    Returns (per_level, suspected_ignored, stopped_early, aborted_reason).
+    aborted_reason is "model_version_changed" when the configuration changed
+    between two levels -- the loop stops immediately but the already-paid-
+    for per_level results up to that point are still returned, never
+    discarded. Never raises for an individual level's own failure; only a
+    hard local/config problem before any request in a level (budget
+    exhausted) propagates, matching the other probes' error handling in
+    run().
     """
     from . import chat, configuration, provider, transport
     from .pi_native import thinking_levels_for_model
@@ -199,12 +208,18 @@ def _thinking_levels_probe(model, principal, request_id):
     per_level = []
     reasoning_by_level = {}
     stopped_early = False
+    aborted_reason = None
     for level in levels:
         with mutation(principal):
             current_principal(principal, write=True, admin=True)
             current = configuration.resolve_model(model.id)
             if current.version != model.version:
-                raise AiError("模型配置已变化，请重新测试", "model_version_changed", 409)
+                # The configuration changed mid-probe (another admin edit,
+                # or this same edit racing a second tab). Every level
+                # completed so far already made a real, billed request --
+                # keep those results rather than raising and losing them.
+                aborted_reason = "model_version_changed"
+                break
             chat.dispatch_budget(principal.email.lower(), model.id)
             chat.audit(principal, request_id, "model_probe", "started",
                        arguments={"modelId": model.id, "mode": "thinking_levels", "level": level,
@@ -213,6 +228,17 @@ def _thinking_levels_probe(model, principal, request_id):
         entry = {"level": level}
         try:
             leveled = effective_model(model, level)
+            # Cap this synthetic probe's own output budget well below the
+            # model's configured max_tokens (never mutated on the real row --
+            # this is the same in-memory copy pattern effective_model()
+            # itself uses). Must stay above anthropic_budget's own
+            # thinkingBudgetTokens (already validated < the ORIGINAL
+            # max_tokens inside effective_model(), not this smaller one) so
+            # the probe request body stays internally consistent; other
+            # reasoning formats have no fixed token reservation to respect.
+            cfg = options(leveled)
+            budget_floor = cfg["thinkingBudgetTokens"] + 256 if cfg["reasoningFormat"] == "anthropic_budget" else 0
+            leveled.max_tokens = min(model.max_tokens, max(THINKING_PROBE_MAX_TOKENS, budget_floor, 256))
             with transport.request_budget(options(model)["taskTimeoutMs"] / 1000):
                 result = provider.turn(leveled, [{"role": "user", "content": THINKING_PROBE_PROMPT}], "思考档测试", [])
             usage = result.get("usage") if isinstance(result, dict) else None
@@ -236,42 +262,61 @@ def _thinking_levels_probe(model, principal, request_id):
                 break
             continue
         per_level.append({**entry, "durationMs": int((timezone.now() - started).total_seconds() * 1000)})
+    # suspectedIgnored compares only the lowest and highest LEVELS with a
+    # measured reasoning-token count (not the lowest/highest token counts),
+    # ignoring whatever happens in between -- a provider that reports
+    # non-monotonic middle levels but a genuinely higher top level should
+    # not be flagged. Needs at least two measured levels to mean anything.
     measured = [(level, reasoning_by_level[level]) for level in levels
                 if level in reasoning_by_level and reasoning_by_level[level] is not None]
-    suspected_ignored = False
-    if len(measured) >= 2:
-        values = [value for _, value in measured]
-        suspected_ignored = len(set(values)) == 1 or any(
-            later <= earlier for earlier, later in zip(values, values[1:]))
-    return per_level, suspected_ignored, stopped_early
+    suspected_ignored = len(measured) >= 2 and measured[-1][1] <= measured[0][1]
+    return per_level, suspected_ignored, stopped_early, aborted_reason
 
 
 def run(model, principal, request_id, mode):
     from . import chat, configuration, models as m, provider, transport
     if mode == "thinking_levels":
         current_principal(principal, write=True, admin=True)
-        per_level, suspected_ignored, stopped_early = _thinking_levels_probe(model, principal, request_id)
+        per_level, suspected_ignored, stopped_early, aborted_reason = _thinking_levels_probe(model, principal, request_id)
         with mutation(principal):
-            current = m.AiModels.objects.filter(id=model.id, version=model.version).first()
+            # The model row may have moved to a new version (aborted_reason
+            # set) or even been deleted; either way, store this probe's
+            # already-paid-for evidence against whatever row/version exists
+            # now rather than discarding it. A fresh resolve (not model.id
+            # + model.version) finds the current row when the version moved.
+            current = configuration.resolve_model(model.id) if aborted_reason else m.AiModels.objects.filter(id=model.id, version=model.version).first()
             if not current:
                 raise AiError("模型配置已变化，本次测试不适用于当前配置", "model_version_changed", 409)
             value = stored(current)
-            if value.get("fingerprint") != fingerprint(model):
+            if value.get("fingerprint") != fingerprint(current):
                 value = {}
-            value.update(kind="provider-capabilities-v1", fingerprint=fingerprint(model), adapterVersion=PROVIDER_ADAPTER_VERSION)
+            value.update(kind="provider-capabilities-v1", fingerprint=fingerprint(current), adapterVersion=PROVIDER_ADAPTER_VERSION)
             value["thinkingLevels"] = {
                 "testedAt": timezone.now().isoformat(), "levels": per_level,
                 "stoppedEarly": stopped_early,
                 "suspectedIgnored": suspected_ignored,
-                **({"suspectedIgnoredReason": "各档位思考/推理 Token 数相同或未随档位升高增多，疑似该端点未按请求档位实际生效。"} if suspected_ignored else {}),
+                **({"suspectedIgnoredReason": "最高档位的思考/推理 Token 数未超过最低档位，疑似该端点未按请求档位实际生效。"} if suspected_ignored else {}),
+                **({"aborted": aborted_reason} if aborted_reason else {}),
             }
             current.last_test_result = canonical(value)
             current.last_tested_at = timezone.now()
             current.save(update_fields=["last_test_result", "last_tested_at"])
-            chat.audit(principal, request_id, "model_probe", "succeeded",
+            # "stopped_unknown" (not "succeeded") when the loop ended on an
+            # ambiguous outcome or a version change mid-probe -- either way
+            # the probe did not run to completion the way a normal pass/fail
+            # test does, and that distinction matters for anyone reading the
+            # audit log rather than the stored result.
+            audit_status = "stopped_unknown" if stopped_early or aborted_reason else "succeeded"
+            chat.audit(principal, request_id, "model_probe", audit_status,
                        arguments={"modelId": model.id, "mode": "thinking_levels", "providerCalls": len(per_level)},
-                       result={"levels": len(per_level), "stoppedEarly": stopped_early, "suspectedIgnored": suspected_ignored})
-        return {"ok": True, "message": "逐个思考档实测完成" + ("（已在未知结果处停止）" if stopped_early else ""),
+                       result={"levels": len(per_level), "stoppedEarly": stopped_early, "suspectedIgnored": suspected_ignored,
+                               "aborted": aborted_reason})
+        message = "逐个思考档实测完成"
+        if aborted_reason:
+            message = f"模型配置在测试过程中发生变化，已保留 {len(per_level)} 个已完成档位的结果，其余档位未测试"
+        elif stopped_early:
+            message += "（已在未知结果处停止）"
+        return {"ok": True, "message": message,
                 "capabilityProbe": record(current), "thinkingLevels": value["thinkingLevels"]}
     if not isinstance(mode, str) or mode not in KINDS:
         raise AiError("模型测试模式无效")

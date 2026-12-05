@@ -20,8 +20,18 @@ def ok_response(reasoning_tokens=None):
     usage = {"prompt_tokens": 10, "completion_tokens": 5}
     if reasoning_tokens is not None:
         usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
-    return {"text": "1", "calls": [], "frame": {"role": "assistant", "content": "1"},
+    return {"text": "5", "calls": [], "frame": {"role": "assistant", "content": "5"},
             "usage": usage, "stopReason": "stop", "truncated": False, "providerRequestId": "fixture"}
+
+
+def closing_audit_status(request_id):
+    """The one terminal audit entry _thinking_levels_probe()/run() writes for the whole probe run.
+
+    Each level writes its own "started" row via chat.audit() before its
+    request; those are per-level progress markers, not the run's outcome.
+    """
+    return list(m.AiToolAuditLogs.objects.filter(request_id=request_id, tool_name="model_probe")
+        .exclude(status="started").values_list("status", flat=True))
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -47,9 +57,14 @@ class ThinkingLevelProbeTests(TestCase):
                           [i * 100 for i in range(len(levels))])
         self.assertFalse(result["thinkingLevels"]["suspectedIgnored"])
         self.assertFalse(result["thinkingLevels"]["stoppedEarly"])
-        # Each call used a short probe prompt, not a real business question.
+        self.assertNotIn("aborted", result["thinkingLevels"])
+        # Each call used a short probe prompt that needs real reasoning
+        # (review point 6), not a one-shot "reply with a digit" that any
+        # model could pass without thinking at all.
         prompt = turn.call_args_list[0].args[1][0]["content"]
         self.assertEqual(prompt, probes.THINKING_PROBE_PROMPT)
+        # A completed-to-the-end probe audits as succeeded, not stopped_unknown.
+        self.assertEqual(closing_audit_status("thinking-levels-1"), ["succeeded"])
 
     def test_identical_reasoning_tokens_across_levels_are_flagged_suspected_ignored(self):
         self.model = leveled_model()
@@ -59,12 +74,24 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertTrue(result["thinkingLevels"]["suspectedIgnored"])
         self.assertIn("suspectedIgnoredReason", result["thinkingLevels"])
 
-    def test_non_increasing_reasoning_tokens_are_flagged_suspected_ignored(self):
+    def test_only_lowest_and_highest_measured_level_are_compared(self):
+        # Review point 6: a non-monotonic MIDDLE level must not trigger the
+        # flag on its own -- only comparing the lowest and highest measured
+        # levels. Here the middle dips below the lowest level, but the
+        # highest level still clears it, so this must NOT be flagged.
         self.model = leveled_model()
         levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-        decreasing = [ok_response(reasoning_tokens=1000 - i * 10) for i in range(len(levels))]
-        with patch.object(provider, "turn", side_effect=decreasing):
-            result = probes.run(self.model, support.ADMIN, "thinking-levels-decreasing", "thinking_levels")
+        tokens = [100, 90, 10, 50, 80, 150, 200]  # low[2]=10 dips below off[0]=100, but max[6]=200 > off[0]=100.
+        with patch.object(provider, "turn", side_effect=[ok_response(reasoning_tokens=t) for t in tokens]):
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-middle-dip", "thinking_levels")
+        self.assertFalse(result["thinkingLevels"]["suspectedIgnored"])
+
+    def test_highest_not_exceeding_lowest_is_flagged_even_with_varied_middle(self):
+        self.model = leveled_model()
+        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        tokens = [100, 50, 200, 30, 150, 10, 90]  # max[6]=90 <= off[0]=100, regardless of the middle swings.
+        with patch.object(provider, "turn", side_effect=[ok_response(reasoning_tokens=t) for t in tokens]):
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-flat-ends", "thinking_levels")
         self.assertTrue(result["thinkingLevels"]["suspectedIgnored"])
 
     def test_strictly_increasing_reasoning_tokens_are_not_flagged(self):
@@ -73,6 +100,16 @@ class ThinkingLevelProbeTests(TestCase):
         increasing = [ok_response(reasoning_tokens=i * 1000) for i in range(len(levels))]
         with patch.object(provider, "turn", side_effect=increasing):
             result = probes.run(self.model, support.ADMIN, "thinking-levels-increasing", "thinking_levels")
+        self.assertFalse(result["thinkingLevels"]["suspectedIgnored"])
+
+    def test_fewer_than_two_measured_levels_cannot_be_flagged(self):
+        self.model = leveled_model()
+        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        # Only the first level reports a usable reasoning-token count; the
+        # rest report None (provider didn't include usage detail).
+        responses = [ok_response(reasoning_tokens=50)] + [ok_response(reasoning_tokens=None) for _ in levels[1:]]
+        with patch.object(provider, "turn", side_effect=responses):
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-one-measured", "thinking_levels")
         self.assertFalse(result["thinkingLevels"]["suspectedIgnored"])
 
     def test_known_rejection_at_one_level_continues_to_remaining_levels(self):
@@ -92,6 +129,7 @@ class ThinkingLevelProbeTests(TestCase):
         rejected = result["thinkingLevels"]["levels"][2]
         self.assertEqual(rejected["status"], "rejected")
         self.assertEqual(rejected["httpStatus"], 400)
+        self.assertEqual(closing_audit_status("thinking-levels-reject"), ["succeeded"])
 
     def test_unknown_outcome_stops_remaining_levels_without_further_requests(self):
         self.model = leveled_model()
@@ -109,6 +147,9 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertTrue(result["thinkingLevels"]["stoppedEarly"])
         self.assertEqual(len(result["thinkingLevels"]["levels"]), 3)
         self.assertEqual(result["thinkingLevels"]["levels"][2]["status"], "error")
+        # Review point 5: an unknown-outcome stop is not a clean pass --
+        # the closing audit must say so, not "succeeded".
+        self.assertEqual(closing_audit_status("thinking-levels-unknown"), ["stopped_unknown"])
 
     def test_stored_under_its_own_key_without_touching_other_four_probe_results(self):
         self.model = leveled_model()
@@ -125,20 +166,30 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertIn("thinkingLevels", stored)
         self.assertNotIn("thinkingLevels", before_record)
 
-    def test_model_version_change_between_levels_stops_with_known_error(self):
+    def test_model_version_change_between_levels_preserves_completed_levels_as_aborted(self):
+        # Review point 5: every level completed before the version changed
+        # already made a real, billed request -- those results must be kept
+        # (not discarded by raising), marked aborted, with a closing audit.
         self.model = leveled_model()
-        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-        def change_then_respond(*args, **kwargs):
-            m.AiModels.objects.filter(id=self.model.id).update(version=self.model.version + 1)
-            return ok_response(reasoning_tokens=1)
-        with patch.object(provider, "turn", side_effect=change_then_respond) as turn:
-            with self.assertRaises(AiError) as caught:
-                probes.run(self.model, support.ADMIN, "thinking-levels-version", "thinking_levels")
-        self.assertEqual(caught.exception.code, "model_version_changed")
-        # The first level's own request already completed (and changed the
-        # version as a side effect); the version check at the start of the
-        # second level's iteration is what raises, before a second request.
+        call_count = []
+        def change_after_first(*args, **kwargs):
+            call_count.append(1)
+            if len(call_count) == 1:
+                m.AiModels.objects.filter(id=self.model.id).update(version=self.model.version + 1)
+            return ok_response(reasoning_tokens=len(call_count))
+        with patch.object(provider, "turn", side_effect=change_after_first) as turn:
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-version", "thinking_levels")
         self.assertEqual(turn.call_count, 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["thinkingLevels"]["levels"]), 1)
+        self.assertEqual(result["thinkingLevels"]["levels"][0]["status"], "ok")
+        self.assertEqual(result["thinkingLevels"]["aborted"], "model_version_changed")
+        self.assertIn("已保留", result["message"])
+        self.model.refresh_from_db()
+        stored = json.loads(self.model.last_test_result)
+        self.assertEqual(stored["thinkingLevels"]["aborted"], "model_version_changed")
+        self.assertEqual(len(stored["thinkingLevels"]["levels"]), 1)
+        self.assertEqual(closing_audit_status("thinking-levels-version"), ["stopped_unknown"])
 
     def test_non_admin_cannot_dispatch_thinking_levels_probe(self):
         self.model = leveled_model()
@@ -169,3 +220,45 @@ class ThinkingLevelProbeTests(TestCase):
         self.model.save(update_fields=["version"])
         stale_record = configuration.model_record(self.model)
         self.assertNotIn("thinkingLevelsProbe", stale_record)
+
+    def test_max_tokens_is_capped_well_below_the_models_configured_value(self):
+        # Review point 6: the probe's own output budget must not send the
+        # model's full configured max_tokens on every level.
+        self.model = leveled_model()
+        self.model.max_tokens = 65536
+        self.model.save(update_fields=["max_tokens"])
+        seen_max_tokens = []
+        def capture(leveled_model_arg, *args, **kwargs):
+            seen_max_tokens.append(leveled_model_arg.max_tokens)
+            return ok_response(reasoning_tokens=1)
+        with patch.object(provider, "turn", side_effect=capture):
+            probes.run(self.model, support.ADMIN, "thinking-levels-max-tokens", "thinking_levels")
+        self.assertTrue(seen_max_tokens)
+        self.assertTrue(all(value < self.model.max_tokens for value in seen_max_tokens))
+
+    def test_anthropic_budget_level_keeps_enough_room_for_its_own_thinking_budget(self):
+        # The probe's max_tokens cap must never fall at or below the
+        # thinking budget effective_model() picks for a given level, or the
+        # request body becomes internally inconsistent.
+        self.model = m.AiModels.objects.create(
+            id="thinking-model-anthropic", name="thinking-anthropic", protocol="anthropic", model_type="text",
+            model_name="fixture", base_url="https://api.openai.com/v1", api_key_encrypted="encrypted-fixture",
+            api_key_suffix="ture", status="enabled", max_tokens=65536,
+            generation_options_json=canonical({"reasoningFormat": "anthropic_budget", "temperatureMode": "default", "thinkingBudgetTokens": 4096}),
+        )
+        seen = []
+        def capture(leveled_model_arg, *args, **kwargs):
+            import json as _json
+            cfg = _json.loads(leveled_model_arg.generation_options_json)
+            seen.append((cfg.get("reasoningFormat"), cfg.get("thinkingBudgetTokens"), leveled_model_arg.max_tokens))
+            return ok_response(reasoning_tokens=1)
+        with patch.object(provider, "turn", side_effect=capture):
+            probes.run(self.model, support.ADMIN, "thinking-levels-anthropic-budget", "thinking_levels")
+        self.assertTrue(seen)
+        for reasoning_format, budget, max_tokens in seen:
+            # thinkingBudgetTokens is only a live reservation when this
+            # level actually kept anthropic_budget mode -- "off" switches
+            # back to "default" and leaves a stale thinkingBudgetTokens
+            # value in cfg that is irrelevant to this invariant.
+            if reasoning_format == "anthropic_budget":
+                self.assertGreater(max_tokens, budget)

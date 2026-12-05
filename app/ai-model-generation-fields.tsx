@@ -43,30 +43,45 @@ export default function AiModelGenerationFields({ value, protocol, maxTokens, on
   </>;
 }
 
-// B2:留空表示不计价；三个框全空时提交不带 pricing 键，与当前"未配置单价"行为完全一致。
-// cachedInputPerMillion 单独留空表示"缓存读取按输入单价计"，不是"不计价"。
+// B2: inputPerMillion and outputPerMillion are a pair -- both empty means
+// "not priced" (submits no pricing key at all, identical to today's
+// behavior); both filled is the only other accepted state. One filled and
+// the other empty is never silently treated as a 0 rate -- it is flagged
+// and left uncommitted (onChange is not called) until resolved. Cached-read
+// and cache-write rates are each independently optional: empty means "use
+// inputPerMillion for that component" (see cost_exact_cents() on the
+// backend), not "not priced".
 function AiModelPricingFields({ value, onChange }: { value: AiGenerationOptions["pricing"]; onChange: (next: AiGenerationOptions["pricing"]) => void }) {
   const [inputText, setInputText] = useState(value?.inputPerMillion != null ? String(value.inputPerMillion) : "");
   const [outputText, setOutputText] = useState(value?.outputPerMillion != null ? String(value.outputPerMillion) : "");
   const [cachedText, setCachedText] = useState(value?.cachedInputPerMillion != null ? String(value.cachedInputPerMillion) : "");
-  function commit(nextInput: string, nextOutput: string, nextCached: string) {
-    if (!nextInput.trim() && !nextOutput.trim() && !nextCached.trim()) { onChange(null); return; }
-    const parsed = (text: string) => { const n = Number(text); return text.trim() !== "" && Number.isFinite(n) ? n : 0; };
+  const [cacheWriteText, setCacheWriteText] = useState(value?.cacheWritePerMillion != null ? String(value.cacheWritePerMillion) : "");
+  function commit(nextInput: string, nextOutput: string, nextCached: string, nextCacheWrite: string) {
+    const inputEmpty = !nextInput.trim();
+    const outputEmpty = !nextOutput.trim();
+    if (inputEmpty && outputEmpty) { onChange(null); return; }
+    if (inputEmpty || outputEmpty) return; // Mixed: wait for the other required field before committing.
+    const parsed = (text: string) => Number(text);
     onChange({
       currency: "CNY",
       inputPerMillion: parsed(nextInput),
       outputPerMillion: parsed(nextOutput),
       cachedInputPerMillion: nextCached.trim() === "" ? null : parsed(nextCached),
+      cacheWritePerMillion: nextCacheWrite.trim() === "" ? null : parsed(nextCacheWrite),
     });
   }
+  const mixedRequired = (!inputText.trim()) !== (!outputText.trim());
   return <div className="ai-model-section-title">
     <strong>单价（元 / 百万 Token，可选）</strong>
-    <small>三项全部留空表示不计价，费用仪表盘显示“未计价”；缓存读取单独留空表示按输入单价计。</small>
+    <small>输入单价和输出单价必须同时留空（表示不计价）或同时填写；缓存读取与缓存写入可单独留空，表示按输入单价计。</small>
+    {mixedRequired && <p role="alert" className="inventory-feedback inventory-feedback-error">输入单价和输出单价必须同时填写，不能只填一项；留空视为不计价。</p>}
     <label><span>输入单价</span><input type="number" min={0} step={0.0001} placeholder="留空表示不计价" value={inputText}
-      onChange={e => { setInputText(e.target.value); commit(e.target.value, outputText, cachedText); }} /></label>
+      onChange={e => { setInputText(e.target.value); commit(e.target.value, outputText, cachedText, cacheWriteText); }} /></label>
     <label><span>输出单价</span><input type="number" min={0} step={0.0001} placeholder="留空表示不计价" value={outputText}
-      onChange={e => { setOutputText(e.target.value); commit(inputText, e.target.value, cachedText); }} /></label>
+      onChange={e => { setOutputText(e.target.value); commit(inputText, e.target.value, cachedText, cacheWriteText); }} /></label>
     <label><span>缓存读取单价</span><input type="number" min={0} step={0.0001} placeholder="留空按输入单价计" value={cachedText}
-      onChange={e => { setCachedText(e.target.value); commit(inputText, outputText, e.target.value); }} /></label>
+      onChange={e => { setCachedText(e.target.value); commit(inputText, outputText, e.target.value, cacheWriteText); }} /></label>
+    <label><span>缓存写入单价</span><input type="number" min={0} step={0.0001} placeholder="留空按输入单价计" value={cacheWriteText}
+      onChange={e => { setCacheWriteText(e.target.value); commit(inputText, outputText, cachedText, e.target.value); }} /></label>
   </div>;
 }

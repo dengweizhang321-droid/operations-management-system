@@ -22,7 +22,7 @@ from . import (
 )
 from .configuration import MODEL_AVAILABLE_COLUMNS, model_record, resolve_model
 from .control_models import AiWriteReceipt
-from .model_capabilities import options as generation_options, fit_context, usage_numbers, cost_cents, price_version as pricing_version, MAX_REPLY_CHARACTERS, MAX_CHAT_SECONDS
+from .model_capabilities import options as generation_options, fit_context, usage_numbers, cost_exact_cents, round_cents, price_version as pricing_version, MAX_REPLY_CHARACTERS, MAX_CHAT_SECONDS
 from .policy import (
     AiError,
     canonical,
@@ -1209,6 +1209,13 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
     started_at = time.monotonic()
     execution = {"inputTokens": None, "outputTokens": None, "reasoningTokens": None, "providerCalls": 0, "usageReportedCalls": 0,
                  "toolCalls": 0, "stopReason": "shortcut", "outputTruncated": False, "context": {}, "costCents": None}
+    # B2: accumulated as an exact (unrounded) fractional-cent running total
+    # across every provider round in this turn, and rounded to a whole cent
+    # only once -- into execution["costCents"] -- when the turn ends. Summing
+    # fractional cents first (rather than rounding each round to the nearest
+    # whole cent and summing those) avoids a cheap model's turn losing money
+    # to repeated round-to-nearest-cent truncation across many rounds.
+    exact_cost_cents_total = None
     # Only the trusted Stream worker can supply these keyword arguments.
     surface = "dingtalk_chat" if dingtalk_session is not None else "ai_chat"
     if dingtalk_unbounded_total and dingtalk_session is None:
@@ -1778,13 +1785,13 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         if value is not None:
                             execution[key] = (execution.get(key) or 0) + value
                     # B2: priced per dispatch (including a mid-turn stop/error path
-                    # that still reached this point) and accumulated the same way
-                    # as token counts, so a turn with several provider rounds sums
-                    # one whole-cent amount per round rather than re-deriving cost
-                    # from the turn's running token totals.
-                    round_cost = cost_cents(model, reported_usage)
-                    if round_cost is not None:
-                        execution["costCents"] = (execution.get("costCents") or 0) + round_cost
+                    # that still reached this point), accumulated as an exact
+                    # fractional-cent running total and rounded once below when
+                    # the turn ends (see exact_cost_cents_total's comment above).
+                    round_exact_cost = cost_exact_cents(model, reported_usage)
+                    if round_exact_cost is not None:
+                        exact_cost_cents_total = (exact_cost_cents_total or 0.0) + round_exact_cost
+                        execution["costCents"] = round_cents(exact_cost_cents_total)
                         execution["priceVersion"] = pricing_version(generation_options(model)["pricing"])
                     execution["stopReason"] = response.get("stopReason") or ("output_limit" if response.get("truncated") else "completed")
                     execution["outputTruncated"] = bool(response.get("truncated"))
