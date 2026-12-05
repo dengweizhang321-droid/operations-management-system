@@ -60,6 +60,8 @@
 
 施工方案：[AI 助理任务、Skill 与自动工作流施工方案](../ai-assistant-capability-plan-20261028/PLAN.md) · [方案审查与交付记录](../ai-assistant-capability-plan-20261028/REVIEW.md) · [能力修复施工方案](../ai-assistant-capability-plan-20261028/FIXPLAN.md)（v2方案文档，未实施）。
 
+能力补齐（2026-12-04，对照同事系统方案）：[AI 助理能力补齐施工方案](../ai-capability-gap-plan-20261204/PLAN.md) · [Codex 第二引擎试点方案](../ai-capability-gap-plan-20261204/CODEX-PILOT.md)（实施状态见方案开头）。
+
 统一施工入口：[AI 助理统一施工方案 v3.1](../ai-assistant-unified-plan-20261029/PLAN.md) · [审查与交付记录](../ai-assistant-unified-plan-20261029/REVIEW.md)（进度见方案正文）。
 
 本轮补充：[Chat/Pi统一界面、能力接线与真实验收](../pi-unified-chat-20261020/REPORT.md)（未合并；真实投递验收按停止指令中止）。
