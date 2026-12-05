@@ -77,9 +77,16 @@ function fakeRequest(options: { healthQueue: HelperHealth[]; claimQueue: Array<F
   return { request, calls };
 }
 
-function deps(request: typeof fetch, runInternalTask?: SchedulerDependencies["runInternalTask"]): { deps: SchedulerDependencies; logs: string[] } {
+// The six real stores (backend/workflow/autoimport_rules.json's tmall_daily
+// rules) -- matches what `tools/tmall-sycm-cookie-pipeline.ts`'s real
+// `serveCommand` passes (every enabled Tmall store's storeKey from
+// `loadTmallStores()`), not a magic number of stores this suite invented on
+// its own.
+const defaultTmallStoreKeys = ["tmall-yijiu", "tmall-lili", "tmall-tuofeng", "tmall-cuizhiwang", "tmall-masitu", "tmall-yiyong"];
+
+function deps(request: typeof fetch, runInternalTask?: SchedulerDependencies["runInternalTask"], tmallStoreKeys: readonly string[] = defaultTmallStoreKeys): { deps: SchedulerDependencies; logs: string[] } {
   const logs: string[] = [];
-  return { deps: { helperPort: 15791, request, log: message => logs.push(message), runInternalTask }, logs };
+  return { deps: { helperPort: 15791, request, log: message => logs.push(message), runInternalTask, tmallStoreKeys }, logs };
 }
 
 test("并行调度: pollOnce claims and runs different browserGroups concurrently within one tick", async () => {
@@ -173,7 +180,13 @@ test("并行调度: pollOnce never exceeds maxConcurrentTasks in-flight tasks in
   assert.equal(inFlight.size, maxConcurrentTasks);
 });
 
-test("并行调度 反审 应修1: a legacy slot held by a real n8n workflow excludes the jd group from the claim request itself -- no claim, no abandon, but a different group still claims", async () => {
+test("并行调度 反审 应修1 / 反审 2026-12 第 2 轮 应修6: a legacy slot held by a real n8n workflow excludes the jd group AND every Tmall store's own group from the claim request itself -- no claim, no abandon for either", async () => {
+  // 反审 2026-12 第 2 轮 应修6 correction: a non-task-queue legacy slot
+  // (tools/tmall-isolated-helper.ts's decide()) blocks every Tmall store's
+  // claim too, not only jd's -- there is no "a different group still
+  // claims" case while the legacy slot is held by a real (non-task-queue)
+  // n8n workflow; this test previously (incorrectly) expected a Tmall
+  // group to still claim here. It no longer does.
   const started: string[] = [];
   const runInternalTask: SchedulerDependencies["runInternalTask"] = async identity => {
     started.push(identity.executionId);
@@ -186,7 +199,7 @@ test("并行调度 反审 应修1: a legacy slot held by a real n8n workflow exc
     healthQueue: [healthBody({ storeExecutions: [{ storeKey: null, workflow: "jackyun", taskQueue: false }] })],
     claimQueue: [
       task({ logicalRunId: "run-jd", browserGroup: "jd" }),
-      task({ logicalRunId: "run-tmall-lili", browserGroup: "tmall-lili", chain: "jd_market" }),
+      task({ logicalRunId: "run-tmall-lili", browserGroup: "tmall-lili", chain: "tmall_daily", accountKey: "tmall-lili" }),
       null,
     ],
   });
@@ -194,10 +207,10 @@ test("并行调度 反审 应修1: a legacy slot held by a real n8n workflow exc
   await pollOnce(schedulerDeps, "http://localhost:3000", newClaimBackoffState(), new Set());
   const claimCalls = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/claim"));
   assert.ok(claimCalls.every(call => (call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes("jd")));
+  assert.ok(claimCalls.every(call => (call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes("tmall-lili")));
   const abandoned = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/report"));
-  assert.deepEqual(abandoned, []); // No abandon call at all: the jd task was never claimed in the first place.
-  // The jd-group task was never run; the other group still claimed and ran normally.
-  assert.deepEqual(started, ["autoimport-run-tmall-lili-run-tmall-lili-attempt"]);
+  assert.deepEqual(abandoned, []); // No abandon call at all: neither task was ever claimed in the first place.
+  assert.deepEqual(started, []); // Neither the jd-group task nor the Tmall-group task was ever run.
 });
 
 test("并行调度 反审 应修1: a jd-group task that is still returned despite exclusion (TOCTOU) is abandoned as helper_busy, not run", async () => {
@@ -338,6 +351,42 @@ test("并行调度: a Tmall store with no slot at all in /health is never exclud
   const claimCalls = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/claim"));
   assert.ok(claimCalls.every(call => !(call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.length));
   assert.deepEqual(started, ["autoimport-run-tmall-yijiu-run-tmall-yijiu-attempt"]);
+});
+
+test("反审 2026-12 第 2 轮 应修6: a legacy slot held by a non-task-queue n8n workflow (jackyun) excludes EVERY configured Tmall store's group, even one with no slot at all yet in /health", async () => {
+  // tools/tmall-isolated-helper.ts's decide(): for a Tmall identity, `others`
+  // is `[legacy slot]` when one exists; any non-task-queue slot in `others`
+  // blocks -- this refuses every Tmall store's claim at the pool level, not
+  // only stores /health already happens to report a slot for. Before 应修6,
+  // the scheduler's own prediction only checked storeKeys already present
+  // in storeExecutions, so a store with no slot yet would still be claimed
+  // and then abandoned(helper_busy) -- this test asserts that never happens.
+  const started: string[] = [];
+  const runInternalTask: SchedulerDependencies["runInternalTask"] = async identity => {
+    started.push(identity.executionId);
+    return { status: "granted", response: { status: 200, body: { outcome: "finished" } } };
+  };
+  const { request, calls } = fakeRequest({
+    // No Tmall store has any slot at all -- only the legacy slot, held by a
+    // real n8n jackyun execution (taskQueue absent).
+    healthQueue: [healthBody({ storeExecutions: [{ storeKey: null, workflow: "jackyun", taskQueue: false }] })],
+    claimQueue: [
+      task({ logicalRunId: "run-tmall-yijiu", browserGroup: "tmall-yijiu", chain: "tmall_daily", accountKey: "tmall-yijiu" }),
+      task({ logicalRunId: "run-tmall-lili", browserGroup: "tmall-lili", chain: "tmall_daily", accountKey: "tmall-lili" }),
+      task({ logicalRunId: "run-jd", browserGroup: "jd" }),
+      null,
+    ],
+  });
+  const { deps: schedulerDeps } = deps(request, runInternalTask);
+  await pollOnce(schedulerDeps, "http://localhost:3000", newClaimBackoffState(), new Set());
+  const claimCalls = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/claim"));
+  for (const storeKey of defaultTmallStoreKeys) {
+    assert.ok(claimCalls.every(call => (call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes(storeKey)), storeKey);
+  }
+  assert.ok(claimCalls.every(call => (call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes("jd")));
+  const abandoned = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/report"));
+  assert.deepEqual(abandoned, []); // Nothing was ever claimed in the first place -- no abandon call for any excluded group.
+  assert.deepEqual(started, []); // Every due task this tick's fake backend had queued belonged to an excluded group.
 });
 
 test("并行调度: maintenance drain stops the claim loop entirely, even with in-flight budget remaining", async () => {

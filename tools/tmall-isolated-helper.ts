@@ -38,13 +38,13 @@ export type SlotIdentity = { key: string; storeKey: string | null; workflow: str
  * `{ workflow: "jd" }`-shaped, any non-"tmall" workflow) keeps the original
  * behaviour -- every jd_* autoimport chain shares the one `legacy` slot,
  * exactly as before this field existed. `{ workflow: "tmall", storeKey }`
- * (reserved for the batch-2 Tmall daily runner) instead runs under that
+ * (used by the Tmall daily task-queue runner) instead runs under that
  * store's own slot, keyed and reported the same way a real n8n Tmall
  * execution's slot already is (`storeKey` shows up in `/health`'s
- * `storeExecutions`, same as `tools/tmall-admin-helper-probe.ts` already
- * reads for the n8n path). `options.timeoutMs` overrides the hung-runner
- * guard below (default unchanged: 40 minutes, matching jd's existing
- * callers). */
+ * `storeExecutions`, same as the admin helper's own closure-probe tooling
+ * already reads for the n8n path). `options.timeoutMs` overrides the
+ * hung-runner guard below (default unchanged: 40 minutes, matching jd's
+ * existing callers). */
 export type RunInternalTask = (
   identity: Omit<SlotIdentity, "key" | "storeKey" | "taskQueue">, route: string, headers: Record<string, string>,
   options?: { slot?: { workflow: "tmall"; storeKey: string }; timeoutMs?: number },

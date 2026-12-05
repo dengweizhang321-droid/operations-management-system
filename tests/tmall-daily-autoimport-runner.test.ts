@@ -14,6 +14,8 @@ import {
   classifyTmallDailyFailure,
   parseTmallDailyAutoimportTaskHeaders,
   runTmallDailyAutoimportTask,
+  tmallDailyAutoimportRequiresTaskQueueOrigin,
+  withStageHeartbeat,
   tmallDailyAutoimportAccountKeyHeader,
   tmallDailyAutoimportAttemptIdHeader,
   tmallDailyAutoimportChainHeader,
@@ -116,6 +118,12 @@ test("天猫每日自动导入：tmallDailyHelperRequestError 只在已领取、
   assert.deepEqual(tmallDailyHelperRequestError(false, "/plan", "exec-1", "exec-1"), { error: "tmall_daily_stage_mismatch" });
 });
 
+test("天猫每日自动导入：tmallDailyAutoimportRequiresTaskQueueOrigin 只放行 taskQueue===true 的本店槽（反审 2026-12 第 2 轮 可选8）", () => {
+  assert.equal(tmallDailyAutoimportRequiresTaskQueueOrigin(true), false); // Spawned via runInternalTask's own options.slot path.
+  assert.equal(tmallDailyAutoimportRequiresTaskQueueOrigin(false), true); // A real n8n-origin slot must never reach this route.
+  assert.equal(tmallDailyAutoimportRequiresTaskQueueOrigin(undefined), true); // isolatedRequestIdentity's own HTTP-origin identity never sets this field.
+});
+
 test("天猫每日自动导入：截止日按计划日锚定，重试跨零点窗口不动", () => {
   assert.equal(tmallDailyDeadlineDate("2026-12-05"), "2026-12-04");
   // Anchored at Shanghai noon on planDate -- never real "now" -- so a retry
@@ -136,14 +144,38 @@ test("天猫每日自动导入：classifyTmallDailyFailure 把 SOURCE_NOT_READY 
   assert.equal(plainMessage.errorClass, "TMALL_DAILY_SOURCE_NOT_READY");
 });
 
-test("天猫每日自动导入：classifyTmallDailyFailure 识别 waiting_login/report_submitting/batch_submitting/内容不符 为需人工", () => {
-  assert.equal(classifyTmallDailyFailure(new Error("waiting_login：天猫店铺独立浏览器尚未登录千牛，请先在该浏览器完成登录后重试")).needsHuman, true);
-  assert.equal(classifyTmallDailyFailure(new Error("推广报表提交结果未决，必须人工核对原任务，禁止自动重放")).needsHuman, false); // No literal "report_submitting" token in this sentence.
-  assert.equal(classifyTmallDailyFailure(new Error("活动清单停在 report_submitting，必须人工核对")).needsHuman, true);
-  assert.equal(classifyTmallDailyFailure(new Error("活动清单停在 batch_submitting，必须人工核对")).needsHuman, true);
+test("天猫每日自动导入：classifyTmallDailyFailure 用真实中文文案识别提交未决/身份不符/风控/登录超时/内容不符为需人工（反审 2026-12 第 2 轮 阻断1/阻断2）", () => {
+  // tools/tmall-promotion-export.ts:2798 (报表恢复清单) -- real production
+  // text, not a synthetic "report_submitting" token.
+  assert.equal(classifyTmallDailyFailure(new Error("推广报表提交结果未决，必须人工核对原任务，禁止自动重放")).needsHuman, true);
+  // tools/tmall-direct-promotion-export.ts:512/515/518 (direct P 恢复清单).
+  assert.equal(classifyTmallDailyFailure(new Error("推广直连建任务响应未决，必须人工按活动清单核对 taskId，禁止自动重提")).needsHuman, true);
+  assert.equal(classifyTmallDailyFailure(new Error("推广直连恢复清单处于 report_submitted 但缺少 taskId，禁止重新创建任务")).needsHuman, true);
+  // NOTE: "禁止重新下载或创建任务" (downloaded/importing resume guard) is not
+  // matched by the shared canonical terminalFailurePatterns' "禁止重建" literal
+  // (different wording) -- a real gap in the reused upstream list this
+  // runner intentionally does not patch around (反审 2026-12 第 2 轮: "分类
+  // 直接复用 terminalFailurePatterns...不复制正则"); flagged for the shared
+  // list's own maintainers rather than duplicated here.
+  // tools/tmall-direct-product-master-export.ts:721 (direct M 提交未决).
+  assert.equal(classifyTmallDailyFailure(new Error("MTOP 商品导出停在提交响应未决阶段，必须人工核对导出记录，禁止自动重提")).needsHuman, true);
+  // tools/tmall-product-master-export.ts:1750 / tools/tmall-promotion-export.ts:839/847 (店铺身份不符).
+  assert.equal(classifyTmallDailyFailure(new Error('shop_identity_mismatch：页面未显示受控店铺"亿玖"，已停止导出')).needsHuman, true);
+  assert.equal(classifyTmallDailyFailure(new Error('shop_identity_mismatch：商品报表页面未显示受控店铺"亿玖"，已停止推广导出')).needsHuman, true);
+  // tools/tmall-sycm-cookie-pipeline.ts:390 (Cookie 登录身份与店铺不一致).
+  assert.equal(classifyTmallDailyFailure(new Error("Cookie 登录身份与注册店铺不一致，已阻止跨店下载")).needsHuman, true);
+  // tools/tmall-direct-product-master-export.ts:402 (MTOP 风控/限流).
+  assert.equal(classifyTmallDailyFailure(new Error("天猫 MTOP 触发风控或限流（RGV587_FAIL）")).needsHuman, true);
+  // tools/tmall-product-master-export.ts:1787 (登录状态加载超时).
+  assert.equal(classifyTmallDailyFailure(new Error("等待千牛登录状态加载超时")).needsHuman, true);
+  // tools/tmall-sycm-cookie-pipeline.ts tmallImportTerminalMessage (导入未全部完成或覆盖回查未命中).
+  assert.equal(classifyTmallDailyFailure(new Error("导入未全部完成或覆盖回查未命中，详见结果清单")).needsHuman, true);
+  // Content-mismatch / completeness failures (直连 P/M 分批回读、活动清单证据).
   assert.equal(classifyTmallDailyFailure(new Error("天猫商品报表缺少有效商品 ID")).needsHuman, true);
   assert.equal(classifyTmallDailyFailure(new Error("商品 ID 集合与提交批次不一致")).needsHuman, true);
   assert.equal(classifyTmallDailyFailure(new Error("与活动清单证据数量不一致")).needsHuman, true);
+  // waiting_login (DPAPI 自动登录/验证码/凭据被拒) stays needs_human.
+  assert.equal(classifyTmallDailyFailure(new Error("waiting_login：天猫店铺独立浏览器尚未登录千牛，请先在该浏览器完成登录后重试")).needsHuman, true);
 });
 
 test("天猫每日自动导入：classifyTmallDailyFailure 把超时、502/503/504、网络、下载失败归为普通失败", () => {
@@ -279,7 +311,7 @@ test("天猫每日自动导入：身份核验阶段 waiting_login 需人工且�
   const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
   assert.equal(finalEvents.length, 1);
   assert.equal(finalEvents[0]?.outcome, "needs_human");
-  assert.equal(finalEvents[0]?.errorClass, "TMALL_DAILY_LOGIN_MANUAL_ACTION");
+  assert.equal(finalEvents[0]?.errorClass, "MANUAL_ACTION_SESSION_ABSENT");
 });
 
 test("天猫每日自动导入：SOURCE_NOT_READY 走普通失败（不是 needs_human），final failed", async () => {
@@ -295,7 +327,15 @@ test("天猫每日自动导入：SOURCE_NOT_READY 走普通失败（不是 needs
   assert.equal(result.outcome, "failed");
   if (result.outcome === "failed" || result.outcome === "finished") assert.equal((result as { errorClass?: string }).errorClass, "TMALL_DAILY_AUTOIMPORT_FAILED");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
-  assert.ok(sourceEvents.every(event => event.status !== "failed" || event.errorClass === "TMALL_DAILY_SOURCE_NOT_READY"));
+  // 反审 2026-12 第 2 轮 应修3/4: product_daily (the side the loop actually
+  // failed on) keeps the specific SOURCE_NOT_READY classification;
+  // promotion_daily (never reached this attempt, since the B/C step for the
+  // very first gap day already threw) is independently re-derived from the
+  // post-loop coverage recheck instead -- it never ran, so it gets the
+  // generic gap-remaining classification, not SOURCE_NOT_READY.
+  assert.equal(sourceEvents.find(event => event.source === "product_daily")?.errorClass, "TMALL_DAILY_SOURCE_NOT_READY");
+  assert.ok(sourceEvents.find(event => event.source === "promotion_daily")?.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING"));
+  assert.ok(sourceEvents.every(event => event.status === "failed"));
   const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
   assert.equal(finalEvents[0]?.outcome, "failed");
 });
@@ -343,6 +383,166 @@ test("天猫每日自动导入：2 天上限 -- 每个 attempt 最多补 2 个�
   assert.equal(result.outcome, "failed"); // Coverage never closes -- remaining gap after the attempt's own 2 days.
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.ok(sourceEvents.every(event => event.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING")));
+});
+
+test("天猫每日自动导入：反审 2026-12 第 2 轮 应修3 -- B/C 成功但 P 失败时，重读覆盖证实商品日仍有缺口才算失败，不提前标 imported", async () => {
+  // Two gap days; day 1's B/C succeeds (closing day 1's product coverage)
+  // but its own P fails -- the loop breaks there, day 2 is never attempted.
+  // product_daily must NOT be reported imported just because day 1's B/C
+  // happened to succeed: the post-loop recheck still shows day 2 missing.
+  const h = harness();
+  const s = store();
+  const now = new Date("2026-12-05T03:00:00+08:00");
+  void now;
+  const closedProductDates = new Set<string>(); // Days whose B/C actually ran and succeeded.
+  let promotionCallCount = 0;
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], planDate: "2026-12-05" }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
+    fetchCoverage: async () => ({ productDailyDates: [...closedProductDates], promotionDates: [] }), // Promotion never closes at all.
+    plan: async (argv: string[]) => {
+      const businessDate = argv[argv.indexOf("--start-date") + 1]!;
+      closedProductDates.add(businessDate); // B/C for this day succeeds.
+      return { ok: true, stage: "plan", planPath: "unused", planPathBase64: "plan-base64", dates: [], startDate: businessDate, endDate: businessDate, promotionDates: [], truncated: false } as never;
+    },
+    fetch: async () => ({ ok: true, stage: "fetch", manifestPath: "unused", manifestPathBase64: "manifest-base64", downloaded: 1, rows: 1, reusedExistingFiles: 0 }) as never,
+    import: async () => ({ ok: true, stage: "import", resultPath: "unused", dates: [], counts: {}, targetDateCount: 1, processedDateCount: 1, coverageConfirmed: true, batches: [{ businessDate: "2026-12-04", batchId: "batch-1", rowCount: 1, status: "imported", storeKey: s.storeKey }] }) as never,
+    runPromotion: async () => { promotionCallCount += 1; throw new Error("天猫推广阶段超过 10 分钟未完成，已失败关闭"); },
+    closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
+  });
+  // Only the first gap day's P was ever attempted -- the loop broke there,
+  // so the second gap day's own B+C never ran at all.
+  assert.equal(promotionCallCount, 1);
+  assert.equal(closedProductDates.size, 1);
+  assert.equal(result.outcome, "failed");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  // product_daily must be reported failed (gap remaining: the second gap
+  // day's own coverage never closed), never imported just because the one
+  // day that did run happened to succeed on its B/C half.
+  assert.equal(sourceEvents.find(event => event.source === "product_daily")?.status, "failed");
+  assert.ok(sourceEvents.find(event => event.source === "product_daily")?.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING"));
+  assert.equal(sourceEvents.find(event => event.source === "promotion_daily")?.status, "failed");
+});
+
+test("天猫每日自动导入：反审 2026-12 第 2 轮 应修4 -- 商品日与推广日的缺口判定互相独立，一边缺口不拖累另一边", async () => {
+  const h = harness();
+  const s = store();
+  // promotion_daily never closes; product_daily closes as soon as the one
+  // gap day's own B/C runs (and no P is ever attempted since the fake
+  // coverage never shows a product gap on the very first read already --
+  // this isolates the "only promotion has a remaining gap" case).
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], planDate: "2026-12-05" }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
+    fetchCoverage: async () => ({
+      // Product fully covered from the very first read (no product gap at
+      // all); promotion is missing every day in the window.
+      productDailyDates: ["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"],
+      promotionDates: [],
+    }),
+    plan: async (argv: string[]) => {
+      const businessDate = argv[argv.indexOf("--start-date") + 1]!;
+      return { ok: true, stage: "plan", planPath: "unused", planPathBase64: "plan-base64", dates: [], startDate: businessDate, endDate: businessDate, promotionDates: [], truncated: false } as never;
+    },
+    fetch: async () => ({ ok: true, stage: "fetch", manifestPath: "unused", manifestPathBase64: "manifest-base64", downloaded: 0, rows: 0, reusedExistingFiles: 0 }) as never,
+    import: async () => ({ ok: true, stage: "import", resultPath: "unused", dates: [], counts: {}, targetDateCount: 0, processedDateCount: 0, coverageConfirmed: true, batches: [] }) as never,
+    runPromotion: async () => ({ ok: true }) as never, // Succeeds, but the fake coverage never reflects that -- simulates a stuck promotion pipeline.
+    closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
+  });
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  // product_daily has no remaining gap at all -> imported, even though
+  // promotion_daily still has a full-window gap.
+  assert.equal(sourceEvents.find(event => event.source === "product_daily")?.status, "imported");
+  assert.equal(sourceEvents.find(event => event.source === "promotion_daily")?.status, "failed");
+  assert.ok(sourceEvents.find(event => event.source === "promotion_daily")?.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING"));
+  // Partial: one source succeeded, the other failed -> overall "finished" (partial).
+  assert.equal(result.outcome, "finished");
+});
+
+test("天猫每日自动导入：反审 2026-12 第 2 轮 应修5 -- product_daily 已出现 needs_human 时 product_master 不再跑，直接记 failed 并沿用同一 errorClass", async () => {
+  const h = harness();
+  const s = store();
+  let runProductMasterCalls = 0;
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily", "product_master"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
+    fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
+    plan: async () => { throw new Error('shop_identity_mismatch：页面未显示受控店铺"亿玖"，已停止导出'); },
+    runProductMaster: async () => { runProductMasterCalls += 1; return { ok: true, stage: "product_master", status: "imported", storeKey: s.storeKey, shopName: s.shopName, snapshotDate: "2026-12-04", batchId: "batch-m", rowCount: 1, warningCount: 0, browserClosure: { ok: true, status: "closed" } } as never; },
+    closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
+  });
+  assert.equal(runProductMasterCalls, 0); // M was never attempted -- the session is already suspect.
+  assert.equal(result.outcome, "needs_human");
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  const productMasterEvent = sourceEvents.find(event => event.source === "product_master");
+  assert.equal(productMasterEvent?.status, "failed");
+  assert.equal(productMasterEvent?.stage, "skipped_needs_human");
+  if (result.outcome === "needs_human") assert.equal(productMasterEvent?.errorClass, result.errorClass);
+});
+
+test("天猫每日自动导入：withStageHeartbeat -- work() 本身成功结束时，期间 ticker 捕获的 409 在 work() 结束后才抛出（反审 2026-12 第 2 轮 可选10）", async () => {
+  let heartbeatCalls = 0;
+  const heartbeat = async () => {
+    heartbeatCalls += 1;
+    if (heartbeatCalls >= 2) throw new AttemptNotCurrent(); // The first periodic tick (after the leading call) hits 409.
+  };
+  let workFinished = false;
+  await assert.rejects(
+    () => withStageHeartbeat(heartbeat, async () => {
+      // Outlive at least one ticker tick (5ms interval in this test) before
+      // resolving -- the long-running stage itself is never interrupted
+      // mid-flight, only the *next* call to withStageHeartbeat sees the 409.
+      await new Promise(resolve => setTimeout(resolve, 30));
+      workFinished = true;
+      return "stage result";
+    }, 5),
+    AttemptNotCurrent,
+  );
+  assert.equal(workFinished, true); // work() ran to completion despite the mid-stage 409.
+});
+
+test("天猫每日自动导入：withStageHeartbeat -- work() 自身失败时优先抛出 work() 的错误，不被 ticker 的陈旧捕获掩盖", async () => {
+  let heartbeatCalls = 0;
+  const heartbeat = async () => {
+    heartbeatCalls += 1;
+    if (heartbeatCalls >= 2) throw new AttemptNotCurrent();
+  };
+  await assert.rejects(
+    () => withStageHeartbeat(heartbeat, async () => {
+      await new Promise(resolve => setTimeout(resolve, 30));
+      throw new Error("天猫推广阶段超过 10 分钟未完成，已失败关闭");
+    }, 5),
+    /天猫推广阶段超过/,
+  );
+});
+
+test("天猫每日自动导入：runTmallDailyAutoimportTask 端到端 -- 一次 withStageHeartbeat 的起始心跳已是 409 时，该阶段的 work() 整体不被调用，也不再回报", async () => {
+  // heartbeatCalls: #1 top-level leading call, #2 ensureSession's own
+  // withStageHeartbeat leading call, #3 the daily gap loop's own
+  // withStageHeartbeat leading call (wrapping plan+fetch+import) -- 409 on
+  // call #3 means `plan` itself is never invoked at all (the leading
+  // `await heartbeat()` inside withStageHeartbeat throws before `work()`
+  // is ever called).
+  const h = harness();
+  const s = store();
+  let heartbeatCalls = 0;
+  let planCalls = 0;
+  await assert.rejects(
+    () => runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
+      root: process.cwd(), store: s, report: h.report,
+      heartbeat: async () => {
+        heartbeatCalls += 1;
+        if (heartbeatCalls >= 3) throw new AttemptNotCurrent();
+      },
+      ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
+      fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
+      plan: async () => { planCalls += 1; throw new Error("must not be reached: the leading heartbeat for this stage already threw 409"); },
+      closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
+    }),
+    AttemptNotCurrent,
+  );
+  assert.equal(planCalls, 0);
+  assert.equal(h.events.length, 0);
 });
 
 test("天猫每日自动导入：AttemptNotCurrent 立即停止且不再回报", async () => {

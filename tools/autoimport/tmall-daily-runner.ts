@@ -19,6 +19,7 @@ import {
 import { planTmallDailyGaps } from "../tmall-daily-gap-plan";
 import { fetchTmallPromotionCoverage } from "../tmall-promotion-export";
 import { TmallAlimamaLoginInspectionError } from "../tmall-saved-login";
+import { terminalFailurePatterns, terminalAlertReason } from "../n8n-hourly-retry-policy.mjs";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only
  * business requests (no body) to the claimed worker thread, into this store's
@@ -67,6 +68,18 @@ export type TmallDailySource = (typeof tmallDailySources)[number];
  * store's Tmall slot. Unlike the n8n A/B/C/P/N/M stage machine, there is no
  * `stage` precondition beyond "claimed and idle" -- the whole attempt runs
  * inside this one call. */
+/** 反审 2026-12 第 2 轮 可选8: `/tmall/autoimport-run` must only ever run in a
+ * worker slot `runInternalTask` itself spawned via its `options.slot` path
+ * (the backend task-queue scheduler) -- a worker whose slot was instead
+ * claimed over HTTP (the same front door a real n8n execution uses, where
+ * `isolatedRequestIdentity` never sets `taskQueue`) must reject this route
+ * outright rather than silently run an autoimport task whose claim never
+ * actually came from the scheduler. `taskQueue` here is the worker's own
+ * `workerData.identity.taskQueue` (set once at spawn, never per-request). */
+export function tmallDailyAutoimportRequiresTaskQueueOrigin(taskQueue: boolean | undefined): boolean {
+  return taskQueue !== true;
+}
+
 export function tmallDailyHelperRequestError(busy: boolean, route: string, executionId: string | null, owner: string | null) {
   if (!executionId || !/^[A-Za-z0-9._:-]{1,128}$/.test(executionId)) return { error: "missing_or_invalid_execution_id" as const };
   if (!owner) return { error: "execution_not_claimed" as const, expected: "/coordination/claim" as const };
@@ -175,48 +188,23 @@ export function tmallDailyDeadlineDate(planDate: string): string {
   return tmallShanghaiDateOnly(shifted);
 }
 
-/** 方案.md §4 item 4 "需人工" list, adapted from
- * `tools/n8n-hourly-retry-policy.mjs`'s `terminalFailurePatterns` to this
- * runner's own narrower vocabulary (every string this runner can actually
- * see: `waiting_login`-prefixed errors from `tmall-saved-login.ts`/
- * `tmall-product-master-export.ts`/`tmall-promotion-export.ts`/
- * `tmall-direct-product-master-export.ts`, the `report_submitting`/
- * `batch_submitting` undecided-submission guards, and the direct P/M
- * deterministic-content-check failures). Matched only against the error's
- * own message (never a stack trace scan) -- every Tmall export function in
- * this codebase already throws a single-line `Error` with no multi-line
- * stack content baked into the message itself, unlike the JD chains' own
- * subprocess-stderr-tail problem (see jd-products-runner.ts's
- * `lastErrorLine` for why that one needs it).
- *
- * `SOURCE_NOT_READY` is deliberately NOT in this list (方案.md §4 item 4:
- * "SOURCE_NOT_READY（NO_DATA_ROWS/MISSING_EXPECTED_DATES，改为普通失败）") --
- * `classifyTmallDailyFailure` below checks for it first and always returns
- * ordinary-failure before this function is ever consulted for that error. */
-const tmallDailyNeedsHumanPatterns: readonly RegExp[] = [
-  // tools/tmall-saved-login.ts / tools/tmall-product-master-export.ts /
-  // tools/tmall-promotion-export.ts / tools/tmall-direct-product-master-export.ts:
-  // DPAPI auto-login failed, session absent, captcha/security verification,
-  // credential rejected or locked.
-  /waiting_login/u,
-  // tools/tmall-promotion-export.ts / tools/tmall-direct-promotion-export.ts:
-  // report submit result undecided -- remote may already have accepted the
-  // click; an automatic resend could duplicate the report request.
-  /report_submitting/u,
-  // tools/tmall-direct-product-master-export.ts: batch submit result
-  // undecided -- same "remote may already have accepted it" reasoning as
-  // report_submitting, for the MTOP batch export instead.
-  /batch_submitting/u,
-  // tools/tmall-promotion-export.ts prepareTmallPromotionRows (丽力) / tools/
-  // tmall-direct-product-master-export.ts batch readback (拓丰) / direct P/M
-  // active-manifest evidence mismatch: a deterministic content check on an
-  // already-downloaded file failed -- retrying without human inspection
-  // would just fail identically every time while re-risking a captcha.
-  /天猫商品报表计划维度包含非商品主体|天猫商品报表缺少有效商品\s*ID|商品\s*ID\s*集合与提交批次不一致|与活动清单证据(?:数量)?不一致/u,
-  // tools/tmall-sycm-cookie-pipeline.ts classifySycmInspectionErrors: a
-  // genuinely malformed/corrupted XLS (not the SOURCE_NOT_READY carve-out).
-  /生意参谋 XLS 内容校验失败/u,
-];
+// 反审 2026-12 第 2 轮 阻断1/阻断2: the needs_human/ordinary boolean decision
+// is the exact same reviewed `terminalFailurePatterns` test
+// `classifyHourlyRetryFailure` already applies to every other data-download/
+// import workflow (tools/n8n-hourly-retry-policy.mjs) -- reused verbatim
+// (imported, never copied) so this runner's own Chinese-text vocabulary
+// (身份不符/风控/登录状态加载超时/导入未全部完成或覆盖回查未命中/文件校验未通过/
+// 内容完整性错误/report_submitting/batch_submitting/旧版或不同协议的活动清单等)
+// cannot drift from that single reviewed source. Only the one
+// `source[_ -]?not[_ -]?ready|...` pattern is excluded (方案.md §4 item 4
+// "SOURCE_NOT_READY（NO_DATA_ROWS/MISSING_EXPECTED_DATES，改为普通失败）"),
+// matched by its exact pattern-source string rather than by index, so a
+// future reordering of the upstream array cannot silently exclude the wrong
+// entry.
+const sourceNotReadyPatternSource = "source[_ -]?not[_ -]?ready|来源数据未就绪|数据源未就绪|日期.*disabled";
+const tmallDailyTerminalPatterns: readonly RegExp[] = terminalFailurePatterns
+  .filter((source) => source !== sourceNotReadyPatternSource)
+  .map((source) => new RegExp(source, "iu"));
 
 type ClassifiedFailure = { errorClass: string; needsHuman: boolean };
 
@@ -229,35 +217,78 @@ type ClassifiedFailure = { errorClass: string; needsHuman: boolean };
  * "source not ready" needs_human classification in
  * `tools/n8n-hourly-retry-policy.mjs`. `TmallAlimamaLoginInspectionError`
  * (阿里妈妈登录核验) is also always needs_human regardless of its message
- * text, since it is a typed, already-narrow signal on its own. */
+ * text, since it is a typed, already-narrow signal on its own.
+ *
+ * `errorClass` for a needs_human failure is `terminalAlertReason`'s own
+ * stable reason code, uppercased (e.g. `MANUAL_ACTION_CHALLENGE`,
+ * `MANUAL_ACTION_SUBMIT_UNKNOWN`, `MANUAL_ACTION_IDENTITY`,
+ * `TERMINAL_MANUAL_ACTION` for the generic fallback) -- never the raw
+ * message -- so 第 3 批 (needs_human DingTalk notice) can map this code to
+ * operator-facing wording the same way the existing hourly-retry alert
+ * already does, without re-deriving its own classification.
+ * `terminalAlertReason` itself must NOT be used to decide needs_human vs
+ * ordinary (see its own import-site docstring in n8n-hourly-retry-policy.mjs):
+ * it is only ever consulted here *after* `tmallDailyTerminalPatterns` has
+ * already confirmed this message is terminal. */
 export function classifyTmallDailyFailure(error: unknown): ClassifiedFailure {
   const message = error instanceof Error ? error.message : String(error);
   if ((error instanceof TmallPipelineError && error.code === "SOURCE_NOT_READY") || /^SOURCE_NOT_READY[：:]/u.test(message)) {
     return { errorClass: "TMALL_DAILY_SOURCE_NOT_READY", needsHuman: false };
   }
-  if (error instanceof TmallAlimamaLoginInspectionError) {
-    return { errorClass: "TMALL_DAILY_LOGIN_MANUAL_ACTION", needsHuman: true };
+  // 反审 2026-12 第 2 轮 阻断2: `shop_identity_mismatch：` is this codebase's
+  // own stable error-code prefix for a wrong-store page (tools/tmall-product-
+  // master-export.ts assertTmallSellerShop / tools/tmall-promotion-export.ts
+  // assertStoreIdentity/assertAlimamaIdentity), already matched by prefix
+  // elsewhere (tools/tmall-alimama-login.ts). The shared canonical
+  // `terminalFailurePatterns`' own identity pattern
+  // (`identity(?: mismatch| invalid)`, requiring a literal space) does not
+  // match this snake_case code, so it is checked here explicitly -- the same
+  // typed/coded-signal treatment as `TmallAlimamaLoginInspectionError`,
+  // never a patch to the shared canonical list itself.
+  if (error instanceof TmallAlimamaLoginInspectionError || /^shop_identity_mismatch[：:]/u.test(message)) {
+    return { errorClass: "MANUAL_ACTION_IDENTITY", needsHuman: true };
   }
-  if (tmallDailyNeedsHumanPatterns.some((pattern) => pattern.test(message))) {
-    return { errorClass: "TMALL_DAILY_LOGIN_MANUAL_ACTION", needsHuman: true };
+  if (tmallDailyTerminalPatterns.some((pattern) => pattern.test(message))) {
+    return { errorClass: terminalAlertReason(message).toUpperCase(), needsHuman: true };
   }
   return { errorClass: tmallDailyGenericFailureCode, needsHuman: false };
 }
 
 /** Heartbeats once immediately, then once a minute while `work` runs (方案.md
  * §4 item 4: "每阶段开始前一次，运行期间每分钟一次") -- mirrors every other
- * chain runner's `withSubprocessHeartbeat`. A ticker tick that throws
- * AttemptNotCurrent is swallowed (best-effort); only the leading heartbeat
- * call and `work`'s own internal heartbeat calls (if any) are allowed to
- * actually stop this stage via a thrown AttemptNotCurrent. */
-async function withStageHeartbeat<T>(heartbeat: Heartbeat, work: () => Promise<T>): Promise<T> {
+ * chain runner's `withSubprocessHeartbeat`.
+ *
+ * 反审 2026-12 第 2 轮 可选10: a ticker tick's own 409 `AttemptNotCurrent`
+ * used to be swallowed outright -- meaning a mid-stage reclaim could go
+ * unnoticed until whatever later call happened to heartbeat again, letting
+ * this attempt keep working (and eventually `report`) long after the
+ * backend had already handed this logical run to a different attempt. A
+ * long stage already in flight still cannot be aborted mid-call (B/C/P/M
+ * have no cooperative cancellation point this runner can reach into), so
+ * the ticker's own 409 is captured rather than swallowed, and re-thrown
+ * once `work()` settles -- stopping the *next* stage from ever starting,
+ * with no further report, matching every other AttemptNotCurrent contract
+ * in this file. A `work()` that itself throws (any error, including its
+ * own AttemptNotCurrent from a leading `heartbeat()` call inside it) still
+ * takes priority: the ticker's stale capture is only surfaced when `work()`
+ * itself did not already throw. `intervalMs` is only ever overridden by a
+ * test (the real interval is always the default 60 seconds). */
+export async function withStageHeartbeat<T>(heartbeat: Heartbeat, work: () => Promise<T>, intervalMs = 60_000): Promise<T> {
   await heartbeat();
-  const timer = setInterval(() => { void heartbeat().catch(() => undefined); }, 60_000);
+  let tickerStop: AttemptNotCurrent | null = null;
+  const timer = setInterval(() => {
+    void heartbeat().catch((error: unknown) => {
+      if (error instanceof AttemptNotCurrent) tickerStop = error;
+    });
+  }, intervalMs);
+  let result: T;
   try {
-    return await work();
+    result = await work();
   } finally {
     clearInterval(timer);
   }
+  if (tickerStop) throw tickerStop;
+  return result;
 }
 
 type RunnerDependencies = {
@@ -356,7 +387,7 @@ async function runProductAndPromotionDaily(
       promotion: { status: "failed", stage: "coverage_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: 0 },
     };
   }
-  let gaps = planTmallDailyGaps({
+  const gaps = planTmallDailyGaps({
     startDate: windowStart, endDate: deadlineDate,
     productDailyDates: coverage.productDailyDates, promotionDates: coverage.promotionDates,
     maximumDays: maximumGapDaysThisAttempt,
@@ -370,8 +401,15 @@ async function runProductAndPromotionDaily(
 
   let totalRowCount = 0;
   let lastBatchId: string | undefined;
-  let failure: ClassifiedFailure | null = null;
-  let failureStage = "";
+  // 反审 2026-12 第 2 轮 应修3/应修4: the loop below may stop early on either
+  // side's failure, but completion is *never* decided from "did the loop
+  // reach the end without throwing" -- it is always re-derived from a fresh
+  // coverage re-read after the loop, independently per source (应修4: never
+  // a union of both missing-date sets). A loop failure only supplies the
+  // stage/errorClass/needsHuman to report if that source's own recheck still
+  // shows a gap; it never substitutes for the recheck itself.
+  let loopFailure: ClassifiedFailure | null = null;
+  let loopFailureSide: "product_daily" | "promotion_daily" | null = null;
   for (const businessDate of gaps.selectedDates) {
     try {
       await withStageHeartbeat(heartbeat, async () => {
@@ -385,8 +423,8 @@ async function runProductAndPromotionDaily(
       });
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      failure = classifyTmallDailyFailure(error);
-      failureStage = "product_daily";
+      loopFailure = classifyTmallDailyFailure(error);
+      loopFailureSide = "product_daily";
       break;
     }
     try {
@@ -396,53 +434,67 @@ async function runProductAndPromotionDaily(
       ));
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      failure = classifyTmallDailyFailure(error);
-      failureStage = "promotion_daily";
+      loopFailure = classifyTmallDailyFailure(error);
+      loopFailureSide = "promotion_daily";
       break;
     }
   }
 
-  if (failure) {
-    return {
-      product: failureStage === "product_daily"
-        ? { status: "failed", stage: "product_daily", errorClass: failure.errorClass, needsHuman: failure.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
-        : { status: "imported", stage: "product_daily", rowCount: totalRowCount, batchId: lastBatchId },
-      promotion: { status: "failed", stage: "promotion_daily", errorClass: failure.errorClass, needsHuman: failure.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
-    };
-  }
-
   // 方案.md §4 item 2 "结束后重读覆盖无缺口才算完成" -- the *full* seven-day
-  // window, not just the days this attempt happened to touch, since a
+  // window, not just the days this attempt happened to touch, since an
   // earlier attempt's partial progress plus this attempt's own 2-day budget
-  // may still not cover every gap in the window.
+  // may still not cover every gap in the window. Re-read unconditionally
+  // (success or failure above) -- a loop break on one side must not skip the
+  // other side's own completeness check (应修3).
   let recheck: Awaited<ReturnType<typeof fetchTmallPromotionCoverage>>;
   try {
     recheck = await readCoverage();
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
+    // A failed recheck leaves completeness genuinely unknown for both sides
+    // -- never silently treated as "no gap". If the loop itself already
+    // failed on a specific side, that side keeps its own more specific
+    // errorClass/needsHuman; the other side (never reached by the loop
+    // failure) falls back to the recheck's own failure classification.
     const classified = classifyTmallDailyFailure(error);
     return {
-      product: { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
-      promotion: { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
+      product: loopFailureSide === "product_daily"
+        ? { status: "failed", stage: "product_daily", errorClass: loopFailure!.errorClass, needsHuman: loopFailure!.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
+        : { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
+      promotion: loopFailureSide === "promotion_daily"
+        ? { status: "failed", stage: "promotion_daily", errorClass: loopFailure!.errorClass, needsHuman: loopFailure!.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
+        : { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
     };
   }
-  gaps = planTmallDailyGaps({
+  const recheckGaps = planTmallDailyGaps({
     startDate: windowStart, endDate: deadlineDate,
     productDailyDates: recheck.productDailyDates, promotionDates: recheck.promotionDates,
     maximumDays: maximumGapDaysThisAttempt,
   });
-  const remaining = [...new Set([...gaps.missingProductDates, ...gaps.missingPromotionDates])].sort();
-  if (remaining.length > 0) {
-    const errorClass = `TMALL_DAILY_GAP_REMAINING:${remaining.join(",")}`.slice(0, 120);
-    return {
-      product: { status: "failed", stage: "product_daily", errorClass, rowCount: totalRowCount, batchId: lastBatchId },
-      promotion: { status: "failed", stage: "promotion_daily", errorClass, rowCount: totalRowCount, batchId: lastBatchId },
-    };
-  }
-  return {
-    product: { status: "imported", stage: "product_daily", rowCount: totalRowCount, batchId: lastBatchId },
-    promotion: { status: "imported", stage: "promotion_daily", rowCount: totalRowCount, batchId: lastBatchId },
-  };
+  // 应修4: each source's own completion is decided only from its own
+  // missing-date set -- a remaining promotion gap must never fail
+  // product_daily (and vice versa).
+  const productGapRemaining = recheckGaps.missingProductDates.length > 0;
+  const promotionGapRemaining = recheckGaps.missingPromotionDates.length > 0;
+  const product: SourceOutcome = productGapRemaining
+    ? {
+        status: "failed", stage: "product_daily", rowCount: totalRowCount, batchId: lastBatchId,
+        errorClass: loopFailureSide === "product_daily"
+          ? loopFailure!.errorClass
+          : `TMALL_DAILY_GAP_REMAINING:${recheckGaps.missingProductDates.join(",")}`.slice(0, 120),
+        needsHuman: loopFailureSide === "product_daily" ? loopFailure!.needsHuman : false,
+      }
+    : { status: "imported", stage: "product_daily", rowCount: totalRowCount, batchId: lastBatchId };
+  const promotion: SourceOutcome = promotionGapRemaining
+    ? {
+        status: "failed", stage: "promotion_daily", rowCount: totalRowCount, batchId: lastBatchId,
+        errorClass: loopFailureSide === "promotion_daily"
+          ? loopFailure!.errorClass
+          : `TMALL_DAILY_GAP_REMAINING:${recheckGaps.missingPromotionDates.join(",")}`.slice(0, 120),
+        needsHuman: loopFailureSide === "promotion_daily" ? loopFailure!.needsHuman : false,
+      }
+    : { status: "imported", stage: "promotion_daily", rowCount: totalRowCount, batchId: lastBatchId };
+  return { product, promotion };
 }
 
 /** 方案.md §1/§4 item 2: the planner always looks at a fixed near-七日 window
@@ -567,20 +619,35 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
       }
     }
     if (task.sources.includes("product_master")) {
-      const outcome = await runProductMaster(options, store, options.heartbeat);
-      if (outcome.status === "failed") {
+      if (needsHumanErrorClass) {
+        // 反审 2026-12 第 2 轮 应修5: a daily source already needs a human
+        // (a session-level cause: wrong-store page, captcha, credential
+        // rejected/locked, login state unresolved...) -- the shared
+        // Chromium/千牛 session this store's M stage would also log back
+        // into is already suspect, so running M here would just repeat the
+        // same wall while re-risking a captcha/lockout. product_master is
+        // reported failed under the exact same errorClass, never attempted.
         anyFailed = true;
-        if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
         await options.report({
           kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "product_master", status: "failed",
-          stage: outcome.stage, errorClass: outcome.errorClass, rowCount: outcome.rowCount,
+          stage: "skipped_needs_human", errorClass: needsHumanErrorClass, rowCount: 0,
         });
       } else {
-        anySucceeded = true;
-        await options.report({
-          kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "product_master", status: outcome.status,
-          stage: outcome.stage, rowCount: outcome.rowCount,
-        });
+        const outcome = await runProductMaster(options, store, options.heartbeat);
+        if (outcome.status === "failed") {
+          anyFailed = true;
+          if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
+          await options.report({
+            kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "product_master", status: "failed",
+            stage: outcome.stage, errorClass: outcome.errorClass, rowCount: outcome.rowCount,
+          });
+        } else {
+          anySucceeded = true;
+          await options.report({
+            kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "product_master", status: outcome.status,
+            stage: outcome.stage, rowCount: outcome.rowCount,
+          });
+        }
       }
     }
   } catch (error) {

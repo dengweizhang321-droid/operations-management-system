@@ -192,14 +192,16 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # 方案's own §5 is a separate batch-3 task-table-wide notifier, not a
         # per-chain notifyPair re-offer).
         "notifyPair": (),
-        # tmall_daily's needs_human code
-        # (tools/autoimport/tmall-daily-runner.ts's
-        # TMALL_DAILY_LOGIN_MANUAL_ACTION) is not further subdivided into a
-        # "凭据风险、永不重试" tier either -- 方案.md §4 item 5 only distinguishes
-        # needs_human from ordinary retryable failure (including
-        # SOURCE_NOT_READY, which is deliberately ordinary, not needs_human)
-        # for this chain, so this set stays empty; needs_human itself already
-        # never auto-retries.
+        # tmall_daily's needs_human codes (tools/autoimport/tmall-daily-
+        # runner.ts's classifyTmallDailyFailure: MANUAL_ACTION_* reason codes
+        # reused verbatim from tools/n8n-hourly-retry-policy.mjs's
+        # terminalAlertReason, plus MANUAL_ACTION_IDENTITY for this
+        # codebase's own shop_identity_mismatch prefix) are not further
+        # subdivided into a "凭据风险、永不重试" tier either -- 方案.md §4 item 5
+        # only distinguishes needs_human from ordinary retryable failure
+        # (including SOURCE_NOT_READY, which is deliberately ordinary, not
+        # needs_human) for this chain, so this set stays empty; needs_human
+        # itself already never auto-retries.
         "credentialRiskErrorClasses": frozenset(),
     },
 }

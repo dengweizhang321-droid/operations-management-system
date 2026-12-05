@@ -25,7 +25,19 @@ export const hourlyRetryTargets = [
   { workflowId: "JdLogisticsDaily2026", fileName: "jd-logistics-daily.workflow.json" },
 ];
 
-const terminalFailurePatterns = [
+// Exported (反审 2026-12 tmall-daily-task-queue-20261205 批次 2 第 2 轮) so a
+// non-n8n caller (tools/autoimport/tmall-daily-runner.ts) can reuse the exact
+// same reviewed needs_human-vs-ordinary boolean test this file's own
+// classifyHourlyRetryFailure already applies, without copying the regex
+// text into a second, driftable list. Every regex source string here is
+// matched with the "iu" flags, exactly as classifyHourlyRetryFailure does
+// below -- a caller must not change that. terminalAlertReason (below) is the
+// separate, non-boolean "given this is already terminal, which reason code"
+// function; it must never be used to decide retry vs not (it returns a
+// fallback code, "terminal_manual_action", for literally any unmatched
+// text, so treating its return value as "needs_human" would misclassify
+// every ordinary retryable failure too).
+export const terminalFailurePatterns = [
   "JACKYUN_OSS_DOWNLOAD_|JACKYUN_API_RESUME_MANUAL_ACTION|JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED",
   "maintenance_requires_plan_anchor|execution_plan_anchor_changed|coordination_wait_expired|manual_action|maintenance_wait",
   "challenge_present|waiting_login",

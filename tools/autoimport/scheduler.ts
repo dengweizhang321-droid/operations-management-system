@@ -223,8 +223,10 @@ export const CHAIN_ROUTES: Record<string, {
 };
 
 /** 方案.md tmall-daily-task-queue-20261205 §4 item 2 "超时上限按天猫任务单独设定
- * （例如 70 分钟，常量）". */
-export const tmallDailyAutoimportTimeoutMs = 70 * 60_000;
+ * （例如 70 分钟，常量）" -- 反审 2026-12 第 2 轮 可选9: widened to 90 minutes
+ * (两个缺口日各自 B+C+P，每个 P 又有自己的 10 分钟硬超时，加上可能紧接着跑的 M)
+ * for extra headroom over the worst-case 2-gap-day-plus-M attempt. */
+export const tmallDailyAutoimportTimeoutMs = 90 * 60_000;
 
 export type SchedulerDependencies = {
   helperPort: number;
@@ -236,6 +238,21 @@ export type SchedulerDependencies = {
    * `tools/tmall-isolated-helper.ts`). Required to actually run a claimed task;
    * only omitted in tests that exercise the claim/health/backoff logic alone. */
   runInternalTask?: RunInternalTask;
+  /** 反审 2026-12 第 2 轮 应修6: every enabled Tmall store's own storeKey (the
+   * same `allowedStores` set `serveIsolatedHelper`'s caller already builds
+   * from `loadTmallStores()`), used to predict `tmallGroupClaimWouldBeRefused`
+   * for *every* Tmall store -- not only the ones `/health` already reports a
+   * slot for. A legacy slot held by a non-task-queue n8n workflow (e.g.
+   * jackyun) refuses every Tmall store's claim at the pool level
+   * (`tools/tmall-isolated-helper.ts`'s `decide()`: `others` for a Tmall
+   * identity is `[legacy slot]` when one exists, and any non-task-queue
+   * slot in `others` blocks), including a store that has never had a slot
+   * at all -- restricting the prediction to stores already seen in
+   * `storeExecutions` would miss exactly that case and fall back to the old
+   * "claim then abandon(helper_busy)" pattern for every excluded store.
+   * Never hardcoded; omitted (empty) only in tests that do not exercise this
+   * exclusion. */
+  tmallStoreKeys?: readonly string[];
 };
 
 /** Thrown by claimBackendTask for a claim call that failed with a specific,
@@ -457,24 +474,27 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
       // another request every 10 seconds.
       if (Date.now() < backoff.nextAllowedClaimAt) return;
       // 并行调度 反审 应修1 (方案.md §3 item 3 / tmall-daily-task-queue-20261205
-      // §4 item 2): predict, from this same `/health` read, every
-      // browserGroup whose helper slot claim would be refused right now --
-      // excluded *before* ever asking the backend to claim, so a group that
-      // cannot actually run never spends an AutomationAttempt or the abandon
-      // retry delay on work that was never going to start. The `jd` group
-      // (every jd_* chain) uses `jdGroupClaimWouldBeRefused`; each Tmall
-      // store's own group (browserGroup === storeKey for tmall_daily's
-      // rules) uses `tmallGroupClaimWouldBeRefused(health, storeKey)`
-      // instead -- only every storeKey this same `/health` read already
-      // reports a slot for needs checking at all: an absent slot can never
-      // be refused (tmallGroupClaimWouldBeRefused's own step 1 requires an
-      // existing slot under that exact key), so a Tmall store with no slot
-      // at all is simply never excluded here.
-      const tmallStoreKeysWithSlots = [...new Set((health.storeExecutions ?? [])
-        .map(slot => slot.storeKey).filter((storeKey): storeKey is string => storeKey !== null))];
+      // §4 item 2); 反审 2026-12 第 2 轮 应修6: predict, from this same
+      // `/health` read, every browserGroup whose helper slot claim would be
+      // refused right now -- excluded *before* ever asking the backend to
+      // claim, so a group that cannot actually run never spends an
+      // AutomationAttempt or the abandon retry delay on work that was never
+      // going to start. The `jd` group (every jd_* chain) uses
+      // `jdGroupClaimWouldBeRefused`; each Tmall store's own group
+      // (browserGroup === storeKey for tmall_daily's rules) uses
+      // `tmallGroupClaimWouldBeRefused(health, storeKey)` instead -- checked
+      // for *every configured Tmall store* (`deps.tmallStoreKeys`), not only
+      // the ones `/health` already reports a slot for: a legacy slot held by
+      // a non-task-queue n8n workflow (e.g. jackyun) refuses every Tmall
+      // store's claim at the pool level (tools/tmall-isolated-helper.ts's
+      // `decide()`), including a store that has never had a slot at all --
+      // restricting this prediction to stores already seen in
+      // `storeExecutions` would miss exactly that case and fall back to the
+      // old "claim then abandon(helper_busy)" pattern for every excluded
+      // store (see `SchedulerDependencies.tmallStoreKeys`'s own docstring).
       const excludeBrowserGroups = [
         ...(jdGroupClaimWouldBeRefused(health) ? [legacySlotBrowserGroup] : []),
-        ...tmallStoreKeysWithSlots.filter(storeKey => tmallGroupClaimWouldBeRefused(health, storeKey)),
+        ...(deps.tmallStoreKeys ?? []).filter(storeKey => tmallGroupClaimWouldBeRefused(health, storeKey)),
       ];
       let task: ClaimedTask | null;
       try {

@@ -126,7 +126,7 @@ import { jdCustomerServiceAutoimportRoute, parseJdCustomerServiceAutoimportTaskH
   type ReportAbandonEvent as JdCustomerServiceReportAbandonEvent, type ReportFinalEvent as JdCustomerServiceReportFinalEvent, type ReportSourceEvent as JdCustomerServiceReportSourceEvent } from "./autoimport/jd-customer-service-runner";
 import { jdProductsAutoimportRoute, jdProductsHelperRequestError, parseJdProductsAutoimportTaskHeaders, runJdProductsAutoimportTask, AttemptNotCurrent as JdProductsAttemptNotCurrent,
   type ReportAbandonEvent as JdProductsReportAbandonEvent, type ReportFinalEvent as JdProductsReportFinalEvent, type ReportSourceEvent as JdProductsReportSourceEvent } from "./autoimport/jd-products-runner";
-import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, parseTmallDailyAutoimportTaskHeaders, runTmallDailyAutoimportTask, AttemptNotCurrent as TmallDailyAttemptNotCurrent,
+import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, tmallDailyAutoimportRequiresTaskQueueOrigin, parseTmallDailyAutoimportTaskHeaders, runTmallDailyAutoimportTask, AttemptNotCurrent as TmallDailyAttemptNotCurrent,
   type ReportAbandonEvent as TmallDailyReportAbandonEvent, type ReportFinalEvent as TmallDailyReportFinalEvent, type ReportSourceEvent as TmallDailyReportSourceEvent } from "./autoimport/tmall-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
@@ -1376,7 +1376,8 @@ async function serveCommand(argv: string[]) {
     // `tools/tmall-isolated-helper.ts`), so it is never a second coordination
     // mechanism and is still mutually exclusive with any concurrent n8n
     // execution.
-    startAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log: message => process.stderr.write(`${message}\n`) });
+    startAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log: message => process.stderr.write(`${message}\n`),
+      tmallStoreKeys: stores.map(store => store.storeKey) });
     return result;
   }
   if (workerData?.protocol === jackyunCredentialProbeProtocol) {
@@ -1980,6 +1981,24 @@ async function serveCommand(argv: string[]) {
         // execution. tmallDailyHelperRequestError already confirmed this is
         // a fresh claim for `claimedTmallExecutionId`/`claimedTmallStoreKey`
         // before this branch is ever reached.
+        //
+        // 反审 2026-12 第 2 轮 可选8: this worker only ever exists because
+        // some caller already won `pool.claim` for this exact slot -- but a
+        // local caller that itself first calls `/coordination/claim` over
+        // HTTP (the same front door a real n8n execution uses) and then
+        // calls this route would reach here too, since `isolatedRequestIdentity`
+        // never sets `taskQueue` from an HTTP request. `slotIdentity.taskQueue`
+        // is `true` only when this exact worker was spawned via
+        // `runInternalTask`'s own in-process `options.slot` path (the backend
+        // task-queue scheduler) -- reject any other caller explicitly, rather
+        // than silently running an autoimport task whose claim never actually
+        // came from the scheduler.
+        if (tmallDailyAutoimportRequiresTaskQueueOrigin(slotIdentity.taskQueue)) {
+          reply(403, { ok: false, error: "tmall_daily_autoimport_requires_task_queue_origin" });
+          inactivityReaper?.clear();
+          scheduleOneShotServerClose(server, 500);
+          return;
+        }
         const task = parseTmallDailyAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
         if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
         else {
