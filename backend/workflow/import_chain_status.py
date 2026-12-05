@@ -205,7 +205,10 @@ def _autoimport_item(rule_key, rule, today):
         partial = isinstance(run.plan_summary, dict) and run.plan_summary.get("finalOutcome") == "partial"
         item["state"] = "completed"
         item["completedToday"] = True
-        item["completedAt"] = _autoimport_instant(attempt.finished_at) if attempt else None
+        # The front-end validator requires completedAt whenever completedToday
+        # is true; a run finalized without a finished attempt (all sources
+        # already complete) falls back to the run's own last update time.
+        item["completedAt"] = _autoimport_instant((attempt.finished_at if attempt else None) or run.updated_at)
         if partial:
             item["partial"] = True
     elif status == "needs_human":
