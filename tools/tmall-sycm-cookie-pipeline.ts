@@ -129,6 +129,7 @@ import { jdProductsAutoimportRoute, jdProductsHelperRequestError, parseJdProduct
 import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, tmallDailyAutoimportRequiresTaskQueueOrigin, parseTmallDailyAutoimportTaskHeaders, runTmallDailyAutoimportTask, AttemptNotCurrent as TmallDailyAttemptNotCurrent,
   type ReportAbandonEvent as TmallDailyReportAbandonEvent, type ReportFinalEvent as TmallDailyReportFinalEvent, type ReportSourceEvent as TmallDailyReportSourceEvent } from "./autoimport/tmall-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
+import { withNeedsHumanAlert } from "./autoimport/needs-human-alert";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
 import { tmallWarehouseProfileStatus } from "./tmall-warehouse-export";
@@ -1683,7 +1684,7 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runJdCustomerServiceAutoimportTask(task, {
               root: projectRoot,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdCustomerServiceReportSourceEvent | JdCustomerServiceReportFinalEvent | JdCustomerServiceReportAbandonEvent),
+              report: withNeedsHumanAlert<JdCustomerServiceReportSourceEvent | JdCustomerServiceReportFinalEvent | JdCustomerServiceReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
@@ -1810,7 +1811,7 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runJdLogisticsAutoimportTask(task, {
               root: projectRoot,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent),
+              report: withNeedsHumanAlert<ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
@@ -1868,7 +1869,7 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runJdPromotionAutoimportTask(task, {
               root: projectRoot,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdPromotionReportSourceEvent | JdPromotionReportFinalEvent | JdPromotionReportAbandonEvent),
+              report: withNeedsHumanAlert<JdPromotionReportSourceEvent | JdPromotionReportFinalEvent | JdPromotionReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
@@ -1927,7 +1928,7 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runJdMarketAutoimportTask(task, {
               root: projectRoot, config: marketConfig,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdMarketReportSourceEvent | JdMarketReportFinalEvent | JdMarketReportAbandonEvent),
+              report: withNeedsHumanAlert<JdMarketReportSourceEvent | JdMarketReportFinalEvent | JdMarketReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
@@ -1961,7 +1962,7 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runJdProductsAutoimportTask(task, {
               root: projectRoot,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies JdProductsReportSourceEvent | JdProductsReportFinalEvent | JdProductsReportAbandonEvent),
+              report: withNeedsHumanAlert<JdProductsReportSourceEvent | JdProductsReportFinalEvent | JdProductsReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
@@ -2022,7 +2023,7 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runTmallDailyAutoimportTask(task, {
               root: projectRoot,
-              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies TmallDailyReportSourceEvent | TmallDailyReportFinalEvent | TmallDailyReportAbandonEvent),
+              report: withNeedsHumanAlert<TmallDailyReportSourceEvent | TmallDailyReportFinalEvent | TmallDailyReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)),
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
