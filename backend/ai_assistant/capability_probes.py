@@ -66,6 +66,20 @@ def stored(model):
         return {}
 
 
+def thinking_levels_record(model):
+    """The thinking_levels probe's own stored result, or None when absent/stale.
+
+    Kept separate from record()/summary() by design (task requirement: the
+    other four probes' storage and display shape is unchanged). A stale
+    result (configuration edited or adapter upgraded since the probe ran) is
+    not surfaced as current -- same staleness rule the other four probes use.
+    """
+    value = stored(model)
+    current = value.get("fingerprint") == fingerprint(model) and value.get("adapterVersion") == PROVIDER_ADAPTER_VERSION
+    result = value.get("thinkingLevels")
+    return result if current and isinstance(result, dict) else None
+
+
 def record(model):
     value = stored(model)
     current = value.get("fingerprint") == fingerprint(model) and value.get("adapterVersion") == PROVIDER_ADAPTER_VERSION
@@ -161,8 +175,104 @@ def tool_roundtrip(model, *, streaming, before_call):
             raise InvalidProviderResponse("probe_final_answer", stage="capability", protocol=model.protocol, mode=mode)
 
 
+THINKING_PROBE_PROMPT = "回复数字1"
+
+
+def _thinking_levels_probe(model, principal, request_id):
+    """One short real request per thinking_levels_for_model() level, in order.
+
+    Stops at the first level whose outcome is unknown (probe_outcome_known()
+    false) rather than continuing to a level that might re-send a dispatch
+    the provider already received -- same "unknown means stop, don't retry"
+    rule the other probes follow via dispatch_budget()/record_attempt(), but
+    applied across levels here instead of within one.
+
+    Returns (per_level, suspected_ignored, stopped_early); never raises for
+    an individual level's own failure -- only a hard local/config problem
+    (budget exhausted, version changed) propagates, matching the other
+    probes' error handling in run().
+    """
+    from . import chat, configuration, provider, transport
+    from .pi_native import thinking_levels_for_model
+    from .pi_workspace import effective_model
+    levels = thinking_levels_for_model(model)
+    per_level = []
+    reasoning_by_level = {}
+    stopped_early = False
+    for level in levels:
+        with mutation(principal):
+            current_principal(principal, write=True, admin=True)
+            current = configuration.resolve_model(model.id)
+            if current.version != model.version:
+                raise AiError("模型配置已变化，请重新测试", "model_version_changed", 409)
+            chat.dispatch_budget(principal.email.lower(), model.id)
+            chat.audit(principal, request_id, "model_probe", "started",
+                       arguments={"modelId": model.id, "mode": "thinking_levels", "level": level,
+                                  "adapterVersion": PROVIDER_ADAPTER_VERSION})
+        started = timezone.now()
+        entry = {"level": level}
+        try:
+            leveled = effective_model(model, level)
+            with transport.request_budget(options(model)["taskTimeoutMs"] / 1000):
+                result = provider.turn(leveled, [{"role": "user", "content": THINKING_PROBE_PROMPT}], "思考档测试", [])
+            usage = result.get("usage") if isinstance(result, dict) else None
+            reasoning = None
+            if isinstance(usage, dict):
+                detail = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+                if isinstance(detail, dict):
+                    value = detail.get("reasoning_tokens", detail.get("thinking_tokens"))
+                    if type(value) is int and 0 <= value <= 100_000_000:
+                        reasoning = value
+            entry.update(status="ok", reasoningTokens=reasoning)
+            reasoning_by_level[level] = reasoning
+        except AiError as error:
+            known = probe_outcome_known(error)
+            entry.update(status="rejected" if known else "error",
+                         errorCode=error.code,
+                         httpStatus=error.diagnostics.get("httpStatus") if isinstance(getattr(error, "diagnostics", None), dict) else None)
+            per_level.append({**entry, "durationMs": int((timezone.now() - started).total_seconds() * 1000)})
+            if not known:
+                stopped_early = True
+                break
+            continue
+        per_level.append({**entry, "durationMs": int((timezone.now() - started).total_seconds() * 1000)})
+    measured = [(level, reasoning_by_level[level]) for level in levels
+                if level in reasoning_by_level and reasoning_by_level[level] is not None]
+    suspected_ignored = False
+    if len(measured) >= 2:
+        values = [value for _, value in measured]
+        suspected_ignored = len(set(values)) == 1 or any(
+            later <= earlier for earlier, later in zip(values, values[1:]))
+    return per_level, suspected_ignored, stopped_early
+
+
 def run(model, principal, request_id, mode):
     from . import chat, configuration, models as m, provider, transport
+    if mode == "thinking_levels":
+        current_principal(principal, write=True, admin=True)
+        per_level, suspected_ignored, stopped_early = _thinking_levels_probe(model, principal, request_id)
+        with mutation(principal):
+            current = m.AiModels.objects.filter(id=model.id, version=model.version).first()
+            if not current:
+                raise AiError("模型配置已变化，本次测试不适用于当前配置", "model_version_changed", 409)
+            value = stored(current)
+            if value.get("fingerprint") != fingerprint(model):
+                value = {}
+            value.update(kind="provider-capabilities-v1", fingerprint=fingerprint(model), adapterVersion=PROVIDER_ADAPTER_VERSION)
+            value["thinkingLevels"] = {
+                "testedAt": timezone.now().isoformat(), "levels": per_level,
+                "stoppedEarly": stopped_early,
+                "suspectedIgnored": suspected_ignored,
+                **({"suspectedIgnoredReason": "各档位思考/推理 Token 数相同或未随档位升高增多，疑似该端点未按请求档位实际生效。"} if suspected_ignored else {}),
+            }
+            current.last_test_result = canonical(value)
+            current.last_tested_at = timezone.now()
+            current.save(update_fields=["last_test_result", "last_tested_at"])
+            chat.audit(principal, request_id, "model_probe", "succeeded",
+                       arguments={"modelId": model.id, "mode": "thinking_levels", "providerCalls": len(per_level)},
+                       result={"levels": len(per_level), "stoppedEarly": stopped_early, "suspectedIgnored": suspected_ignored})
+        return {"ok": True, "message": "逐个思考档实测完成" + ("（已在未知结果处停止）" if stopped_early else ""),
+                "capabilityProbe": record(current), "thinkingLevels": value["thinkingLevels"]}
     if not isinstance(mode, str) or mode not in KINDS:
         raise AiError("模型测试模式无效")
     current_principal(principal, write=True, admin=True)
