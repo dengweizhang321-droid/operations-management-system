@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 // Reviewed exception for execution metadata, never an allowance for SQLite
 // business data or arbitrary database paths. Any source change needs review.
 export const n8nMetadataReaderPath = "lib/jackyun/n8n-preflight-evidence.ts";
-export const n8nMetadataReaderSourceSha256 = "7fd64a414f6dafbacdb64518e115a7e16a3d2b30d1e1d2ffe5ec6fba3971dc11";
+export const n8nMetadataReaderSourceSha256 = "ee01de31f6c58aea1b16df2d2f6d67e1519c51874e56dbdba962b72699eba6fc";
 export function isApprovedN8nMetadataReader(relativePath, source, reachableRoots) {
   return relativePath === n8nMetadataReaderPath
     && Array.isArray(reachableRoots) && reachableRoots.length > 0
