@@ -16,18 +16,6 @@ const generators: Array<{ command: string[]; outputs: string[] }> = [
   { command: ["tools/generate-jackyun-export-first-workflow.mjs"], outputs: ["jackyun-five-dataset-daily.workflow.json"] },
   { command: ["tools/generate-jackyun-export-first-workflow.mjs", "--direct-http"], outputs: ["jackyun-five-dataset-http.workflow.json"] },
   { command: ["tools/generate-jackyun-export-first-workflow.mjs", "--api-only"], outputs: ["jackyun-five-dataset-api.workflow.json"] },
-  {
-    command: ["tools/generate-jd-customer-service-workflow.mjs", "--release"],
-    outputs: ["jd-customer-service-daily.candidate.workflow.json", "jd-customer-service-daily.workflow.json"],
-  },
-  {
-    command: ["--import", "tsx", "tools/generate-jd-customer-service-store-workflows.ts"],
-    outputs: [
-      "jd-customer-service-chudian-daily.candidate.workflow.json",
-      "jd-customer-service-cut-meat-daily.candidate.workflow.json",
-      "jd-customer-service-dishwasher-daily.candidate.workflow.json",
-    ],
-  },
 ];
 
 for (const { command, outputs } of generators) {
@@ -51,21 +39,3 @@ for (const { command, outputs } of generators) {
   });
 }
 
-test("customer-service store candidates keep their own live schedule and retry webhook", async () => {
-  const expected: Array<[string, string, string]> = [
-    ["jd-customer-service-daily.workflow.json", "5 9 * * *", "每天 09:05 执行"],
-    ["jd-customer-service-chudian-daily.candidate.workflow.json", "25 9 * * *", "每天 09:25 执行"],
-    ["jd-customer-service-dishwasher-daily.candidate.workflow.json", "45 9 * * *", "每天 09:45 执行"],
-    ["jd-customer-service-cut-meat-daily.candidate.workflow.json", "5 10 * * *", "每天 10:05 执行"],
-  ];
-  const paths = new Set<string>();
-  for (const [fileName, cron, name] of expected) {
-    const workflow = JSON.parse(await readFile(new URL(fileName, committedDirectory), "utf8"));
-    const trigger = workflow.nodes.find((node: { type: string }) => node.type === "n8n-nodes-base.scheduleTrigger");
-    assert.equal(trigger.parameters.rule.interval[0].expression, cron, fileName);
-    assert.equal(trigger.name, name, fileName);
-    assert.equal(workflow.settings.timezone, "Asia/Shanghai", fileName);
-    paths.add(workflow.meta.hourlyRetryPolicy.webhookPath);
-  }
-  assert.equal(paths.size, expected.length);
-});

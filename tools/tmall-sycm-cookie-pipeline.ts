@@ -1,10 +1,9 @@
-import { customerServiceRecoveryHeader, parseCustomerServiceRecoveryHeader } from "./jd-customer-service-source-recovery";
 import { createHash, randomUUID } from "node:crypto";
 import { customerServiceStore, customerServiceStoreHeader, customerServiceStoreContextError } from "../lib/jd/customer-service-stores";
 import { JdCustomerServiceWorkflowError } from "../lib/jd/customer-service-workflow";
 import { defaultJdChromiumRunLockDirectory } from "../lib/jd/chromium-run-lock";
 import { assertNoJdManualVerifyWindowOpen, jdManualVerifyWindowMarkerPath } from "../lib/jd/manual-verify-window";
-import { customerServiceHelperError, planCustomerServiceRun, runCustomerServicePlan, verifyCustomerServicePlan, restoreAndVerifyCustomerServicePlan, publicCustomerServicePlan, type CustomerServiceN8nPlan } from "./jd-customer-service-n8n-pipeline";
+import { customerServiceHelperError } from "./jd-customer-service-n8n-pipeline";
 import { execFile as execFileCallback } from "node:child_process";
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -1414,7 +1413,6 @@ async function serveCommand(argv: string[]) {
   let tmallWarehousePlan: WarehousePlan | null = null;
   let tmallWarehouseCleanupFailed = false;
   let claimedTmallWarehouseExecutionId: string | null = null;
-  let jdCustomerServicePlan: CustomerServiceN8nPlan | null = null;
   let claimedTmallExecutionId: string | null = null;
   let claimedTmallStoreKey: string | null = null;
   let tmallBrowserMayBeOpen = false;
@@ -1560,7 +1558,7 @@ async function serveCommand(argv: string[]) {
     ];
     const jackyunExportFirstRoutes = jackyunExportFirstActions.map(action => `${jackyunExportFirstPrefix}${action}`);
     const jackyunRoutes = ["/jackyun/plan", "/jackyun/run", "/jackyun/verify", ...jackyunExportFirstRoutes];
-    const jdCustomerServiceRoutes = ["/jd/customer-service/plan", "/jd/customer-service/run", "/jd/customer-service/verify", jdCustomerServiceAutoimportRoute];
+    const jdCustomerServiceRoutes = [jdCustomerServiceAutoimportRoute];
     const jdRoutes = ["/jd/plan", "/jd/run", "/jd/verify", ...jdCustomerServiceRoutes];
     const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify", jdMarketAutoimportRoute];
     const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
@@ -1590,10 +1588,6 @@ async function serveCommand(argv: string[]) {
     const requestTmallStoreKey = workflow === "tmall"
       ? normalizeTmallStoreKey(request.headers[tmallStoreKeyHeader])
       : null;
-    const restoreCustomerServiceVerify = isJdCustomerService && request.url === "/jd/customer-service/verify"
-      && stage === "ready" && !jdCustomerServicePlan && !busy && activeWorkflow === "jd"
-      && requestExecutionId === claimedJdExecutionId && claimedJdCustomerServiceStoreKey !== null
-      && request.headers[customerServiceStoreHeader] === claimedJdCustomerServiceStoreKey;
     const requestStateError = isTmallWarehouse
       ? warehouseHelperError(stage, busy, request.url!, requestExecutionId, claimedTmallWarehouseExecutionId)
       : isJdLogistics
@@ -1601,7 +1595,7 @@ async function serveCommand(argv: string[]) {
       : isJdProducts
       ? jdProductsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdProductsExecutionId)
       : isJdCustomerService
-      ? customerServiceHelperError(stage, busy, request.url!, requestExecutionId, claimedJdExecutionId, restoreCustomerServiceVerify)
+      ? customerServiceHelperError(stage, busy, request.url!, requestExecutionId, claimedJdExecutionId)
       : isJackyunExportFirst
       ? (!requestExecutionId ? { error: "missing_or_invalid_execution_id" }
         : !claimedJackyunExecutionId ? { error: "execution_not_claimed", expected: "/coordination/claim" }
@@ -1623,7 +1617,7 @@ async function serveCommand(argv: string[]) {
             ? jdPromotionHelperRequestError(stage as "ready" | JdPromotionN8nStage, busy, route as JdPromotionHelperRoute, requestExecutionId, claimedJdPromotionExecutionId)
         : helperRequestError(stage, busy, route as HelperRoute, requestExecutionId, claimedTmallExecutionId);
     const stateError = requestStateError ?? (isJdCustomerService
-      ? customerServiceStoreContextError(request.headers[customerServiceStoreHeader], claimedJdCustomerServiceStoreKey ?? jdCustomerServicePlan?.storeKey ?? (jdCustomerServicePlan ? "jd-yiyong-director" : undefined))
+      ? customerServiceStoreContextError(request.headers[customerServiceStoreHeader], claimedJdCustomerServiceStoreKey ?? undefined)
       : null) ?? (workflow === "tmall"
       ? tmallStoreContextError(requestTmallStoreKey, claimedTmallStoreKey)
         ?? tmallDirectPmProtocolError({
@@ -1686,33 +1680,6 @@ async function serveCommand(argv: string[]) {
           }
         }
         inactivityReaper?.arm();
-      } else if (isJdCustomerService) {
-        if (restoreCustomerServiceVerify) {
-          const result = await restoreAndVerifyCustomerServicePlan(projectRoot, requestExecutionId!, claimedJdCustomerServiceStoreKey!);
-          stage = "completed";
-          reply(200, result);
-          scheduleOneShotServerClose(server, 500);
-        } else if (request.url === "/jd/customer-service/plan") {
-          jdCustomerServicePlan = await planCustomerServiceRun(projectRoot, requestExecutionId!, planTime, customerServiceStore(request.headers[customerServiceStoreHeader]).storeKey, parseCustomerServiceRecoveryHeader(request.headers[customerServiceRecoveryHeader]));
-          claimedJdCustomerServiceStoreKey = jdCustomerServicePlan.storeKey ?? "jd-yiyong-director";
-          stage = "planned";
-          reply(200, publicCustomerServicePlan(jdCustomerServicePlan));
-          inactivityReaper?.arm();
-        } else {
-          if (!jdCustomerServicePlan) throw new Error("CUSTOMER_SERVICE_PLAN_MISSING_MANUAL_ACTION");
-          if (request.url === "/jd/customer-service/run") {
-            stage = "running";
-            const result = await runCustomerServicePlan(projectRoot, jdCustomerServicePlan);
-            stage = "executed";
-            reply(200, result);
-            inactivityReaper?.arm();
-          } else {
-            const result = await verifyCustomerServicePlan(projectRoot, jdCustomerServicePlan);
-            stage = "completed";
-            reply(200, result);
-            scheduleOneShotServerClose(server, 500);
-          }
-        }
       } else if (isJackyunExportFirst) {
         assertJackyunCloseAdmission(projectRoot, requestExecutionId!);
         const action = request.url!.slice(jackyunExportFirstPrefix.length);

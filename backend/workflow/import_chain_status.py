@@ -10,7 +10,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.db import DatabaseError
 
+from .automation_models import AutomationLogicalRun
+from .autoimport import load_rules
 from .errors import WorkflowApiError
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -166,6 +169,71 @@ def summarize_workflow(workflow_id, active, rows):
             "finishedAt": latest["stoppedAt"] if latest else None}
 
 
+def _autoimport_instant(value):
+    if value is None:
+        return None
+    return value.astimezone(BEIJING).isoformat()
+
+
+_AUTOIMPORT_STATE = {
+    "pending_claim": "pending", "queued": "pending", "running": "running",
+    "failed": "failed", "result_unknown": "failed", "needs_human": "failed",
+}
+
+
+def _autoimport_item(rule_key, rule, today):
+    """Read-only projection of one autoimport rule's today status (方案 1a):
+    only AutomationLogicalRun/AutomationAttempt are read here (SELECT only,
+    already granted to the workflow reader role), never node payloads or
+    anything n8n-specific. Shape matches the n8n item exactly, plus the
+    optional origin/partial/needsHuman fields."""
+    run = AutomationLogicalRun.objects.filter(
+        chain_key=rule["chain"], subject_key=rule["accountKey"], plan_date=today,
+        trigger_source="schedule",
+    ).first()
+    base = {"workflowId": f"autoimport-{rule_key}", "active": bool(rule["enabled"]), "origin": "autoimport",
+             "completedToday": False, "completedAt": None, "completedMode": None,
+             "executionId": None, "executionMode": None, "startedAt": None, "finishedAt": None}
+    if run is None or not isinstance(run.plan_summary, dict) or run.plan_summary.get("ruleKey") != rule_key:
+        return {**base, "state": "no_record"}
+    status = run.overall_status
+    attempt = run.attempts.order_by("-created_at").first()
+    item = {**base, "executionId": str(run.logical_run_id),
+             "startedAt": _autoimport_instant(attempt.started_at) if attempt else None,
+             "finishedAt": _autoimport_instant(attempt.finished_at) if attempt else None}
+    if status == "finished":
+        partial = isinstance(run.plan_summary, dict) and run.plan_summary.get("finalOutcome") == "partial"
+        item["state"] = "completed"
+        item["completedToday"] = True
+        # The front-end validator requires completedAt whenever completedToday
+        # is true; a run finalized without a finished attempt (all sources
+        # already complete) falls back to the run's own last update time.
+        item["completedAt"] = _autoimport_instant((attempt.finished_at if attempt else None) or run.updated_at)
+        if partial:
+            item["partial"] = True
+    elif status == "needs_human":
+        item["state"] = "failed"
+        item["needsHuman"] = True
+    else:
+        item["state"] = _AUTOIMPORT_STATE.get(status, "unknown")
+    return item
+
+
+def _autoimport_today_items(today):
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    rule_keys = catalog.get("autoimportRuleKeys", [])
+    if not rule_keys:
+        return []
+    rules_by_key = {rule["ruleKey"]: rule for rule in load_rules()}
+    items = []
+    for rule_key in rule_keys:
+        rule = rules_by_key.get(rule_key)
+        if rule is None:
+            raise _unavailable()
+        items.append(_autoimport_item(rule_key, rule, today))
+    return items
+
+
 def read_today_status(*, now=None):
     now = now or datetime.now(timezone.utc)
     local_day = now.astimezone(BEIJING).date()
@@ -237,11 +305,20 @@ def read_today_status(*, now=None):
                               "startedAt": None, "finishedAt": None})
             else:
                 items.append(summarize_workflow(workflow_id, workflows[workflow_id], [dict(r) for r in rows if r["workflowId"] == workflow_id]))
-        return {"date": local_day.isoformat(), "timezone": "Asia/Shanghai", "checkedAt": now.astimezone(BEIJING).isoformat(),
-                "dayStart": start.isoformat(), "dayEnd": end.isoformat(),
-                "source": "synthetic_n8n" if synthetic else "n8n_execution_metadata", "items": items}
     except (sqlite3.Error, ValueError, TypeError, OSError):
         raise _unavailable() from None
     finally:
         if connection:
             connection.close()
+    # Task-queue rules carry no n8n execution row at all; read them separately
+    # (SELECT-only, teruisi_workflow_reader already has it) and append their
+    # items in the same response. An n8n read failure above already raised
+    # _unavailable() before reaching here; this ORM read failing raises the
+    # same shape of error without touching the n8n projection above.
+    try:
+        items.extend(_autoimport_today_items(local_day))
+    except (DatabaseError, ValueError, TypeError):
+        raise _unavailable() from None
+    return {"date": local_day.isoformat(), "timezone": "Asia/Shanghai", "checkedAt": now.astimezone(BEIJING).isoformat(),
+            "dayStart": start.isoformat(), "dayEnd": end.isoformat(),
+            "source": "synthetic_n8n" if synthetic else "n8n_execution_metadata", "items": items}

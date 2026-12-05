@@ -4,6 +4,9 @@ export type ChainTodayItem = {
   workflowId: string; active: boolean | null; state: ChainTodayState; completedToday: boolean;
   completedAt: string | null; completedMode?: ChainExecutionMode | null;
   executionId: string | null; executionMode?: ChainExecutionMode | null; startedAt: string | null; finishedAt: string | null;
+  // Task-queue rules carry no n8n execution; the overall response source
+  // stays the n8n value, but these items identify themselves this way.
+  origin?: "autoimport"; partial?: boolean; needsHuman?: boolean;
 };
 export type ChainTodayResponse = { date: string; timezone: "local" | "Asia/Shanghai"; dayStart?: string; dayEnd?: string; checkedAt: string; source: "n8n_execution_metadata" | "synthetic_n8n"; items: ChainTodayItem[] };
 
@@ -60,5 +63,8 @@ export function validateTodayStatus(value: ChainTodayResponse): boolean {
       && (i.executionMode === undefined || i.executionMode === null || ["trigger", "webhook", "manual"].includes(i.executionMode))
       && (i.executionMode !== "manual" || (i.state === "completed" && i.completedMode === "manual"))
       && (i.completedToday ? i.completedAt !== null && Number.isFinite(Date.parse(i.completedAt)) : i.completedAt === null)
-      && (i.state !== "completed" || i.completedToday)));
+      && (i.state !== "completed" || i.completedToday)
+      && (i.origin === undefined || i.origin === "autoimport")
+      && (i.partial === undefined || typeof i.partial === "boolean")
+      && (i.needsHuman === undefined || typeof i.needsHuman === "boolean")));
 }

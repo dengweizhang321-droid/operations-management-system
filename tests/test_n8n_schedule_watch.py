@@ -173,6 +173,29 @@ class InspectionTests(unittest.TestCase):
             self.assertEqual(rule["timezone"], "Asia/Shanghai")
             watch.schedule_start(rule, watch.instant("2026-11-02T16:16:00Z"))
 
+    def test_autoimport_rules_are_skipped_entirely(self):
+        # Task-queue rules (source: "autoimport") have no n8n execution_entity
+        # row at all; load_rules must drop them before any schedule or
+        # existence check ever runs, or every day reports "missing_execution".
+        self.catalog.write_text(json.dumps({"rules": [
+            {"workflowId": "daily", "timezone": "Asia/Shanghai", "schedules": ["10 0 * * *"]},
+            {"workflowId": "autoimport-jd-cs-equipment-daily", "timezone": "Asia/Shanghai",
+             "schedules": ["5 9 * * *"], "source": "autoimport"},
+        ]}), encoding="utf-8")
+        scheduled = watch.load_rules(self.catalog)
+        self.assertEqual([r["workflowId"] for r in scheduled], ["daily"])
+        report = self.run_at()
+        workflow_ids = {item["workflowId"] for item in report["scheduled"]}
+        self.assertNotIn("autoimport-jd-cs-equipment-daily", workflow_ids)
+
+    def test_only_autoimport_rules_is_no_scheduled_workflows(self):
+        self.catalog.write_text(json.dumps({"rules": [
+            {"workflowId": "autoimport-jd-cs-equipment-daily", "timezone": "Asia/Shanghai",
+             "schedules": ["5 9 * * *"], "source": "autoimport"},
+        ]}), encoding="utf-8")
+        with self.assertRaisesRegex(watch.InspectionUnavailable, "no_scheduled_workflows"):
+            self.run_at()
+
     def test_readonly_query_only_and_no_file_creation(self):
         before = hashlib.sha256(self.db.read_bytes()).hexdigest()
         connection = watch.open_metadata(self.db)
