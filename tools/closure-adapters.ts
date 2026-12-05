@@ -4,7 +4,9 @@ import { ClosureRefusal, assertConfirmMode, readControlFile, sha256 } from "../l
 import { inspectJdLogisticsZeroEffect } from "./jd-logistics-zero-effect-closure";
 import {
   TMALL_DIRECT_MASTER_ABANDON_ACTION,
+  TMALL_DIRECT_MASTER_ITEMSET_ABANDON_ACTION,
   abandonTmallDirectMasterBatchContentMismatch,
+  abandonTmallDirectMasterItemsetChanged,
   activeAuditPath,
   defaultDirectAuditDirectory,
   type AbandonOptions,
@@ -54,8 +56,8 @@ const jdLogistics: ClosureAdapter = {
 const masterDirectory = (args: ClosureArgs) => path.resolve(args.auditDirectory ?? defaultDirectAuditDirectory());
 const tmallDirectMaster: ClosureAdapter = {
   name: "tmall-direct-master",
-  description: "天猫直连货品批次内容串单作废（先 --dry-run，再 --confirm --expect-sha256 <活动清单摘要> --reason）",
-  mutating: new Set([TMALL_DIRECT_MASTER_ABANDON_ACTION]),
+  description: "天猫直连货品：批次内容串单 / 恢复期间商品集合变化作废（先 --dry-run，再 --confirm --expect-sha256 <活动清单摘要> --reason）",
+  mutating: new Set([TMALL_DIRECT_MASTER_ABANDON_ACTION, TMALL_DIRECT_MASTER_ITEMSET_ABANDON_ACTION]),
   actions: {
     [TMALL_DIRECT_MASTER_ABANDON_ACTION]: async ({ args, deps }) => {
       const storeKey = needStore(args);
@@ -67,6 +69,21 @@ const tmallDirectMaster: ClosureAdapter = {
         if (activeSha !== args.expectSha256) fail("sha256_mismatch", "活动清单字节与 --expect-sha256 不一致（已变化），拒绝处理，请重新 --dry-run");
       }
       const result = await abandonTmallDirectMasterBatchContentMismatch({
+        storeKey, reason: args.reason ?? "", operatorConfirmed: args.confirmed, dryRun: args.dryRun,
+        auditDirectory: args.auditDirectory, ...deps.master,
+      });
+      return { ...result, ...(args.dryRun && activeSha ? { expectSha256: activeSha } : {}) };
+    },
+    [TMALL_DIRECT_MASTER_ITEMSET_ABANDON_ACTION]: async ({ args, deps }) => {
+      const storeKey = needStore(args);
+      const bytes = await readControlFile(activeAuditPath(storeKey, masterDirectory(args)), 4 * 1024 * 1024,
+        reason => fail(reason, "活动清单不是普通单链接文件或已变化"));
+      const activeSha = bytes ? sha256(bytes) : null;
+      if (args.confirmed) {
+        if (!activeSha) fail("no_active_audit", "当前店铺不存在可作废的直连货品活动清单");
+        if (activeSha !== args.expectSha256) fail("sha256_mismatch", "活动清单字节与 --expect-sha256 不一致（已变化），拒绝处理，请重新 --dry-run");
+      }
+      const result = await abandonTmallDirectMasterItemsetChanged({
         storeKey, reason: args.reason ?? "", operatorConfirmed: args.confirmed, dryRun: args.dryRun,
         auditDirectory: args.auditDirectory, ...deps.master,
       });
