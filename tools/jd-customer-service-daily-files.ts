@@ -18,7 +18,7 @@ export function customerServicePairParseDetailCode(error: unknown) {
   return code && parseDetailCodes.has(code) ? code : "PAIR_FORMAT_INVALID";
 }
 function fingerprints(parsed: CustomerServiceParseResult) {
-  return parsed.conversations.map(fingerprint).sort();
+  return parsed.conversations.map(row => fingerprint(row)).sort();
 }
 function fingerprint(row: CustomerServiceParseResult["conversations"][number], ignoreMatch = false) {
   // The daily workbook resets row numbers. These are not business values.
