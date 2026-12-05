@@ -19,6 +19,9 @@ import { jdProductsAutoimportRoute, jdProductsAutoimportAccountKeyHeader, jdProd
 import { tmallDailyAutoimportRoute, tmallDailyAutoimportAccountKeyHeader, tmallDailyAutoimportAttemptIdHeader, tmallDailyAutoimportChainHeader,
   tmallDailyAutoimportCompletedSourcesHeader, tmallDailyAutoimportLogicalRunIdHeader, tmallDailyAutoimportPlanDateHeader, tmallDailyAutoimportRuleKeyHeader,
   tmallDailyAutoimportSourcesHeader, tmallDailyAutoimportStoreKeyHeader, type TmallDailyAutoimportTask } from "./tmall-daily-runner";
+import { jackyunDailyAutoimportRoute, jackyunDailyAutoimportAccountKeyHeader, jackyunDailyAutoimportAttemptIdHeader, jackyunDailyAutoimportChainHeader,
+  jackyunDailyAutoimportCompletedSourcesHeader, jackyunDailyAutoimportLogicalRunIdHeader, jackyunDailyAutoimportPlanDateHeader, jackyunDailyAutoimportRuleKeyHeader,
+  jackyunDailyAutoimportSourcesHeader, type JackyunDailyAutoimportTask } from "./jackyun-daily-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
@@ -69,14 +72,28 @@ const autoimportNotProvisionedCode = "autoimport_not_provisioned";
 // once in this one scheduler process (天猫每槽内存上限 512MB -- the budget is
 // per-process, not per-group).
 export const maxConcurrentTasks = 3;
-// Every chain routed through CHAIN_ROUTES below runs under the shared
-// `legacy` helper slot (jd_logistics/jd_promotion/jd_market/jd_customer_
-// service/jd_products all claim `{ workflow: <key> }` with no `slot` option,
-// which runInternalTask maps to the one legacy slot regardless of
-// workflowKey) -- so every rule in browserGroup "jd" needs that same slot to
-// be free of a *real n8n* occupant (jackyun or a legacy n8n jd workflow)
-// before it can actually run, even once the backend has granted the claim.
+// Every chain routed through CHAIN_ROUTES below except tmall_daily runs under
+// the shared `legacy` helper slot (jd_logistics/jd_promotion/jd_market/
+// jd_customer_service/jd_products/jackyun_daily all claim `{ workflow: <key> }`
+// with no `slot` option, which runInternalTask maps to the one legacy slot
+// regardless of workflowKey) -- so every rule in browserGroup "jd" (every
+// jd_* chain) or "jackyun" (jackyun_daily) needs that same single slot to be
+// free of a *real n8n* occupant (jackyun or a legacy n8n jd workflow) before
+// it can actually run, even once the backend has granted the claim. Two
+// different legacy-slot browserGroups never run at once either, for the same
+// reason: the backend's own running_groups exclusion treats them as
+// independent groups (so it would grant both), but the helper pool underneath
+// has only the one `legacy` key -- this scheduler's own prediction below
+// (`jdGroupClaimWouldBeRefused`) and the generic abandon(helper_busy) fallback
+// in `runClaimedTask` are what keep the second one from failing outright
+// (see `legacySlotBrowserGroups` below).
 const legacySlotBrowserGroup = "jd";
+// 方案.md jackyun-daily-task-queue-20261206 §4: jackyun_daily's own rule uses
+// browserGroup "jackyun" (not "jd"), but still shares the one legacy helper
+// slot above -- both values must be excluded together whenever that slot is
+// unavailable, or the backend could still grant a jackyun_daily claim while
+// `jdGroupClaimWouldBeRefused` only ever named "jd".
+const legacySlotBrowserGroups = [legacySlotBrowserGroup, "jackyun"] as const;
 
 /** Raw claim response shape (backend/workflow/autoimport.py's tick_and_claim
  * return dict, as it crosses the wire through app/api/workflow/autoimport/
@@ -219,6 +236,35 @@ export const CHAIN_ROUTES: Record<string, {
     // default: up to two gap days' worth of B+C+P (each P has its own
     // 10-minute hard timeout) plus a possible M run in the same attempt.
     runOptions: (task) => ({ slot: { workflow: "tmall", storeKey: task.accountKey }, timeoutMs: tmallDailyAutoimportTimeoutMs }),
+  },
+  jackyun_daily: {
+    // Shares the `jd` legacy helper slot with every jd_* chain above (方案.md
+    // jackyun-daily-task-queue-20261206 §4 "进 legacy 槽") -- no `runOptions`,
+    // so `runInternalTask`'s default branch applies (`key: "legacy"`).
+    // `workflowKey: "jackyun"` is required, not a free choice: every route
+    // starting with `/jackyun/` (including this new one,
+    // `jackyunDailyAutoimportRoute`) is hardcoded to resolve to workflow
+    // "jackyun" by `isolatedRequestIdentity` (tools/tmall-isolated-helper.ts)
+    // regardless of what the caller passes -- the spawned worker's own
+    // `slotIdentity.workflow` (set from this exact value) must match that
+    // same resolution on every subsequent request, or the worker's own
+    // identity recheck (incomingIdentity.workflow !== slotIdentity.workflow)
+    // rejects it with 403. This never collides with a real n8n Jackyun
+    // execution: the legacy `/jackyun/plan|run|verify|export-first/*` routes
+    // stay on their own fixed workflowId-bound admission path in the worker
+    // (isJackyun/isJackyunExportFirst in tools/tmall-sycm-cookie-pipeline.ts),
+    // untouched by this new route.
+    workflowKey: "jackyun", route: jackyunDailyAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const jackyunTask = task as unknown as JackyunDailyAutoimportTask;
+      return {
+        [jackyunDailyAutoimportLogicalRunIdHeader]: jackyunTask.logicalRunId, [jackyunDailyAutoimportAttemptIdHeader]: jackyunTask.attemptId,
+        [jackyunDailyAutoimportRuleKeyHeader]: jackyunTask.ruleKey, [jackyunDailyAutoimportChainHeader]: jackyunTask.chain,
+        [jackyunDailyAutoimportAccountKeyHeader]: jackyunTask.accountKey, [jackyunDailyAutoimportPlanDateHeader]: jackyunTask.planDate,
+        [jackyunDailyAutoimportSourcesHeader]: jackyunTask.sources.join(","),
+        [jackyunDailyAutoimportCompletedSourcesHeader]: jackyunTask.completedSources.join(","),
+      };
+    },
   },
 };
 
@@ -492,8 +538,13 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
       // `storeExecutions` would miss exactly that case and fall back to the
       // old "claim then abandon(helper_busy)" pattern for every excluded
       // store (see `SchedulerDependencies.tmallStoreKeys`'s own docstring).
+      // jackyunDailyGroupClaimWouldBeRefused reuses the exact same legacy-slot
+      // prediction as jdGroupClaimWouldBeRefused (jackyun_daily and every
+      // jd_* chain share the one `legacy` pool key) -- both legacy-slot
+      // browserGroups ("jd" and "jackyun") are excluded together whenever
+      // that one slot is unavailable (see legacySlotBrowserGroups above).
       const excludeBrowserGroups = [
-        ...(jdGroupClaimWouldBeRefused(health) ? [legacySlotBrowserGroup] : []),
+        ...(jdGroupClaimWouldBeRefused(health) ? legacySlotBrowserGroups : []),
         ...(deps.tmallStoreKeys ?? []).filter(storeKey => tmallGroupClaimWouldBeRefused(health, storeKey)),
       ];
       let task: ClaimedTask | null;

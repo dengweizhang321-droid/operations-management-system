@@ -128,6 +128,8 @@ import { jdProductsAutoimportRoute, jdProductsHelperRequestError, parseJdProduct
   type ReportAbandonEvent as JdProductsReportAbandonEvent, type ReportFinalEvent as JdProductsReportFinalEvent, type ReportSourceEvent as JdProductsReportSourceEvent } from "./autoimport/jd-products-runner";
 import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, tmallDailyAutoimportRequiresTaskQueueOrigin, parseTmallDailyAutoimportTaskHeaders, runTmallDailyAutoimportTask, AttemptNotCurrent as TmallDailyAttemptNotCurrent,
   type ReportAbandonEvent as TmallDailyReportAbandonEvent, type ReportFinalEvent as TmallDailyReportFinalEvent, type ReportSourceEvent as TmallDailyReportSourceEvent } from "./autoimport/tmall-daily-runner";
+import { jackyunDailyAutoimportRoute, jackyunDailyHelperRequestError, parseJackyunDailyAutoimportTaskHeaders, runJackyunDailyAutoimportTask, AttemptNotCurrent as JackyunDailyAttemptNotCurrent,
+  type ReportAbandonEvent as JackyunDailyReportAbandonEvent, type ReportFinalEvent as JackyunDailyReportFinalEvent, type ReportSourceEvent as JackyunDailyReportSourceEvent } from "./autoimport/jackyun-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { withNeedsHumanAlert } from "./autoimport/needs-human-alert";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
@@ -1562,6 +1564,20 @@ async function serveCommand(argv: string[]) {
     ];
     const jackyunExportFirstRoutes = jackyunExportFirstActions.map(action => `${jackyunExportFirstPrefix}${action}`);
     const jackyunRoutes = ["/jackyun/plan", "/jackyun/run", "/jackyun/verify", ...jackyunExportFirstRoutes];
+    // 方案.md jackyun-daily-task-queue-20261206 §4: the task-queue autoimport
+    // route for the shared Jackyun legacy slot. Listed separately from
+    // `jackyunRoutes` above (never driving the legacy plan/run/verify/export-
+    // first stage machine `jackyunHelperRequestError`/`isJackyunExportFirst`
+    // below use for a real n8n execution) -- dispatched as a single self-
+    // contained route, the same shape as `jdProductsAutoimportRoute`/
+    // `jdCustomerServiceAutoimportRoute`. Still resolves to `workflow:
+    // "jackyun"` via `isJackyunDaily`/`workflow` below (required: every
+    // `/jackyun/`-prefixed route is hardcoded to that workflow by
+    // `isolatedRequestIdentity`, see CHAIN_ROUTES.jackyun_daily's own
+    // docstring in tools/autoimport/scheduler.ts), so it still shares the one
+    // legacy pool slot with every real n8n Jackyun execution and every jd_*
+    // autoimport chain -- never a second, independent slot.
+    const jackyunDailyRoutes = [jackyunDailyAutoimportRoute];
     const jdCustomerServiceRoutes = [jdCustomerServiceAutoimportRoute];
     const jdRoutes = ["/jd/plan", "/jd/run", "/jd/verify", ...jdCustomerServiceRoutes];
     const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify", jdMarketAutoimportRoute];
@@ -1577,11 +1593,12 @@ async function serveCommand(argv: string[]) {
     // `workflow: "tmall"` via `tmallDailyRoutes.includes` below, the same as
     // every real n8n Tmall route.
     const tmallDailyRoutes = [tmallDailyAutoimportRoute];
-    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
+    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunRoutes, ...jackyunDailyRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
       reply(404, { ok: false, error: "not_found" });
       return;
     }
     const isJackyun = jackyunRoutes.includes(request.url ?? "");
+    const isJackyunDaily = jackyunDailyRoutes.includes(request.url ?? "");
     const isJackyunExportFirst = jackyunExportFirstRoutes.includes(request.url ?? "");
     const isJd = jdRoutes.includes(request.url ?? "");
     const isJdCustomerService = jdCustomerServiceRoutes.includes(request.url ?? "");
@@ -1591,7 +1608,7 @@ async function serveCommand(argv: string[]) {
     const isJdProducts = jdProductsRoutes.includes(request.url ?? "");
     const isTmallWarehouse = tmallWarehouseRoutes.includes(request.url ?? "");
     const isTmallDaily = tmallDailyRoutes.includes(request.url ?? "");
-    const workflow = isJackyun ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
+    const workflow = isJackyun || isJackyunDaily ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
     if (activeWorkflow && activeWorkflow !== workflow) {
       reply(409, { ok: false, error: "workflow_conflict", activeWorkflow });
       return;
@@ -1611,6 +1628,17 @@ async function serveCommand(argv: string[]) {
       ? jdProductsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdProductsExecutionId)
       : isJdCustomerService
       ? customerServiceHelperError(stage, busy, request.url!, requestExecutionId, claimedJdExecutionId)
+      // 方案.md jackyun-daily-task-queue-20261206 §4: checked before
+      // isJackyunExportFirst/isJackyun below so this self-contained route
+      // never falls through into the legacy export-first/plan-run-verify
+      // stage machine's own state checks -- mirrors jdProductsHelperRequestError's
+      // own precedence among the jd_* chains above. Shares `claimedJackyunExecutionId`
+      // with the legacy n8n Jackyun path (both are set from the same
+      // `/coordination/claim` handling for `coordinatedWorkflow === "jackyun"`
+      // above; one worker process only ever claims one Jackyun identity at a
+      // time, real-n8n or task-queue).
+      : isJackyunDaily
+      ? jackyunDailyHelperRequestError(busy, request.url!, requestExecutionId, claimedJackyunExecutionId)
       : isJackyunExportFirst
       ? (!requestExecutionId ? { error: "missing_or_invalid_execution_id" }
         : !claimedJackyunExecutionId ? { error: "execution_not_claimed", expected: "/coordination/claim" }
@@ -1691,6 +1719,50 @@ async function serveCommand(argv: string[]) {
             reply(200, { ok: true, workflow: "jd-customer-service", ...result });
           } catch (error) {
             if (error instanceof JdCustomerServiceAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jd-customer-service", outcome: "abandoned_attempt_not_current" }); }
+            else throw error;
+          }
+        }
+        inactivityReaper?.arm();
+      } else if (isJackyunDaily) {
+        // 方案.md jackyun-daily-task-queue-20261206 §4: single self-contained
+        // route, same shape as jdProductsAutoimportRoute/jdCustomerServiceAutoimportRoute
+        // above -- never drives the legacy A(plan)/B(export-all)/C(validate)/
+        // D(import)/E(verify) stage machine the isJackyunExportFirst branch
+        // below uses for a real n8n execution, and never touches
+        // outputs/jackyun-export-first/active.json, recovery-control, or the
+        // operator-closure fence (assertJackyunCloseAdmission is only ever
+        // called from that other branch, and from the HTTP front door in
+        // tools/tmall-isolated-helper.ts -- never reached by this scheduler-
+        // only route, which runs exclusively through runInternalTask).
+        const task = parseJackyunDailyAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
+        if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
+        else {
+          stage = "running";
+          const autoimportBaseUrl = process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+          const autoimportApi = async (path: string, body: unknown) => {
+            const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
+              headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
+            if (response.status === 409) {
+              // Mirrors every other chain runner's own handler above: only
+              // the specific `attempt_not_current` upstream code means this
+              // attempt has been superseded and must stop with no further
+              // reports at all.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new JackyunDailyAttemptNotCurrent();
+              throw new Error("JACKYUN_DAILY_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
+            if (!response.ok) throw new Error("JACKYUN_DAILY_AUTOIMPORT_BACKEND_CALL_FAILED");
+          };
+          try {
+            const result = await runJackyunDailyAutoimportTask(task, {
+              root: projectRoot,
+              report: withNeedsHumanAlert<JackyunDailyReportSourceEvent | JackyunDailyReportFinalEvent | JackyunDailyReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event), {}),
+              heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
+            });
+            stage = "completed";
+            reply(200, { ok: true, workflow: "jackyun", ...result });
+          } catch (error) {
+            if (error instanceof JackyunDailyAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jackyun", outcome: "abandoned_attempt_not_current" }); }
             else throw error;
           }
         }
