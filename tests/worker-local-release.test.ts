@@ -1020,6 +1020,7 @@ test("immutable helper bundle keeps code immutable and mutable state at the prot
     ]);
     assert.deepEqual(evidence.immutableResourceUrlPaths, [
       "lib/jackyun/json-file.ts",
+      "tools/autoimport/needs-human-alert.ts",
       "tools/jd-secure-credential.ts",
       "tools/tmall-secure-credential.ts",
     ]);
@@ -1027,19 +1028,68 @@ test("immutable helper bundle keeps code immutable and mutable state at the prot
       "tools/jackyun-json-publish.ps1",
       "tools/jd-credential-vault.ps1",
       "tools/tmall-credential-vault.ps1",
+      "tools/n8n-manual-action-alert.ps1",
+      "tools/operations-system-watchdog.ps1",
+      "tools/process-deadline.ps1",
+      "tools/watchdog-install.ps1",
+      "tools/watchdog-driver-closure.ps1",
     ]);
     assert.deepEqual(evidence.resourceOutputFiles.map((item) => item.relativePath), [
       "jackyun-json-publish.ps1",
       "jd-credential-vault.ps1",
       "tmall-credential-vault.ps1",
+      "n8n-manual-action-alert.ps1",
+      "operations-system-watchdog.ps1",
+      "process-deadline.ps1",
+      "watchdog-install.ps1",
+      "watchdog-driver-closure.ps1",
     ]);
+    // Only the two credential vaults get the TERUISI_HELPER_MUTABLE_ROOT preamble:
+    // the needs_human alert resource closure (itself plus the three watchdog
+    // libraries it dot-sources) is a fixed pass-through, verified unchanged below.
+    const mutableRootRewritten = new Set(["jd-credential-vault.ps1", "tmall-credential-vault.ps1"]);
     for (const item of evidence.resourceOutputFiles) {
       const content = await readFile(path.join(buildOutput, item.relativePath), "utf8");
       if (item.relativePath === "jackyun-json-publish.ps1") assert.match(content, /MoveFileExW/);
-      else assert.match(content, /TERUISI_HELPER_MUTABLE_ROOT/);
+      else if (mutableRootRewritten.has(item.relativePath)) assert.match(content, /TERUISI_HELPER_MUTABLE_ROOT/);
       assert.doesNotMatch(content, /Split-Path -Parent \$PSScriptRoot.*(?:\.runtime|config)/);
     }
+    // The alert resource closure carries no project-tree-relative rewrite: its
+    // bytes are byte-identical to the checked-out source, and it must still
+    // contain the exact -FunctionsOnly dot-source/guard contract the builder
+    // checked before accepting it unchanged.
+    const alertOutput = await readFile(path.join(buildOutput, "n8n-manual-action-alert.ps1"), "utf8");
+    const alertSource = await readFile("tools/n8n-manual-action-alert.ps1", "utf8");
+    assert.equal(alertOutput, alertSource);
+    assert.match(alertOutput, /\. \(Join-Path \$PSScriptRoot 'operations-system-watchdog\.ps1'\) -FunctionsOnly -Action Status/);
+    const watchdogOutput = await readFile(path.join(buildOutput, "operations-system-watchdog.ps1"), "utf8");
+    const watchdogSource = await readFile("tools/operations-system-watchdog.ps1", "utf8");
+    assert.equal(watchdogOutput, watchdogSource);
+    assert.match(watchdogOutput, /if\(\$FunctionsOnly\)\{return\}/);
+    for (const name of ["process-deadline.ps1", "watchdog-install.ps1", "watchdog-driver-closure.ps1"]) {
+      assert.equal(await readFile(path.join(buildOutput, name), "utf8"), await readFile(path.join("tools", name), "utf8"));
+    }
     assert.equal(sha256Bytes(await readFile(output)), evidence.outputSha256);
+
+    // End-to-end preview of the packaged needs_human alert resource: the
+    // bundled n8n-manual-action-alert.ps1 dot-sources the bundled watchdog
+    // (sibling files, not the mutable main checkout) and reaches the
+    // task-queue preview path without -Execute.
+    const previewPayload = Buffer.from(JSON.stringify({
+      ruleKey: "tmall-yijiu-daily", planDate: "2026-12-05",
+      logicalRunId: "11111111-1111-4111-8111-111111111111", attemptId: "22222222-2222-4222-8222-222222222222",
+      errorClass: "MANUAL_ACTION_CHALLENGE",
+    }), "utf8").toString("base64");
+    const preview = spawnSync("pwsh.exe", [
+      "-NoProfile", "-NonInteractive", "-File", path.join(buildOutput, "n8n-manual-action-alert.ps1"),
+      "-TaskQueue", "-PayloadBase64", previewPayload,
+    ], { encoding: "utf8", windowsHide: true });
+    assert.equal(preview.status, 0, preview.stderr);
+    const previewResult = JSON.parse(preview.stdout.trim());
+    assert.equal(previewResult.status, "local_preview");
+    assert.equal(previewResult.executed, false);
+    assert.match(previewResult.message, /天猫每日导入 \/ 天猫-志高亿玖专卖店/);
+    assert.match(previewResult.message, /出现验证码或安全验证，需要人工在页面上通过/);
 
     // Run the generated bundle from beneath the repository so its package
     // externals resolve to the isolated package-lock closure.  Use an

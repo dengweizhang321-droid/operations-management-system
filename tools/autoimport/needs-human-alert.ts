@@ -1,5 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Immutable helper resource, not the mutable project root: build-worker-helper.mjs
+// rewrites this declaration to a sibling-relative URL so the bundled helper
+// always runs the exact script bytes it shipped with, never whatever a later
+// release left behind in the mutable main checkout (TERUISI_HELPER_MUTABLE_ROOT).
+// In dev/test (unbundled), this module's own URL is its real location under
+// tools/autoimport/, so the relative path resolves to the real tools/ script.
+const alertScript = fileURLToPath(new URL("../n8n-manual-action-alert.ps1", import.meta.url));
 
 export type NeedsHumanTask = { ruleKey: string; planDate: string; logicalRunId: string; attemptId: string };
 type ReportEvent = { kind: string; outcome?: string; errorClass?: string };
@@ -7,10 +15,6 @@ export type AlertSpawn = (command: string, args: readonly string[], options: {
   windowsHide: true; stdio: "ignore";
 }) => Pick<ChildProcess, "once" | "unref">;
 export type NeedsHumanAlertDependencies = {
-  /** The helper's existing projectRoot. In the bundle its controlled rewrite
-   * resolves TERUISI_HELPER_MUTABLE_ROOT to the protected source snapshot,
-   * whose tools directory contains this script and its watchdog libraries. */
-  root: string;
   spawn?: AlertSpawn;
   log?: (message: string) => void;
 };
@@ -29,14 +33,12 @@ export async function notifyNeedsHuman(task: NeedsHumanTask, event: ReportEvent,
     try { (deps.log ?? console.error)("[autoimport] needs_human alert process failed; no automatic retry"); } catch { /* best effort */ }
   };
   try {
-    if (!path.isAbsolute(deps.root)) throw new Error("invalid_helper_root");
-    const script = path.join(deps.root, "tools", "n8n-manual-action-alert.ps1");
     const payload = Buffer.from(JSON.stringify({
       ruleKey: task.ruleKey, planDate: task.planDate, logicalRunId: task.logicalRunId,
       attemptId: task.attemptId, errorClass: event.errorClass ?? "UNKNOWN_REASON",
     }), "utf8").toString("base64");
     const child = (deps.spawn ?? spawn)("pwsh.exe", [
-      "-NoProfile", "-NonInteractive", "-File", script, "-TaskQueue", "-Execute", "-PayloadBase64", payload,
+      "-NoProfile", "-NonInteractive", "-File", alertScript, "-TaskQueue", "-Execute", "-PayloadBase64", payload,
     ], { windowsHide: true, stdio: "ignore" });
     child.once("error", logFailure);
     child.once("close", (code, signal) => { if (code !== 0 || signal) logFailure(); });

@@ -162,7 +162,7 @@ export const salesRetirementMigrationSha256 = "f981a62efd0515a7f64dd9f174151b8cf
 // mutable-root, resource and health tests.  The trusted Django verifier uses
 // this as the build-code trust root; the candidate cannot self-certify a
 // weakened bundle builder.
-export const trustedHelperBuilderSha256 = "d92131f6bf5dbc5eb22c7d3b6925f31e22eff971859d80019a5921c7a0987d09";
+export const trustedHelperBuilderSha256 = "aa919e100f32600bde1a66b82276e700d5ce427e7d671ca03d24d742a3a7dd51";
 const trustedHelperBuilderByVersion = Object.freeze({
   "teruisi-worker-helper-build-v1": "ccf1e8252dce50b7cbe20fa84ea9dfa654b03ec689993d3504f469e7c366ad38",
   "teruisi-worker-helper-build-v2": trustedHelperBuilderSha256,
@@ -212,16 +212,29 @@ const requiredHelperMutableConfigPaths = Object.freeze([
   "config/tmall-store-accounts.json",
 ]);
 const requiredHelperImmutableResourceUrlPaths = Object.freeze([
+  "tools/autoimport/needs-human-alert.ts",
   "tools/jd-secure-credential.ts",
   "tools/tmall-secure-credential.ts",
 ]);
+// Order matches immutablePowerShellResources in build-worker-helper.mjs exactly:
+// validateResourceFiles compares resourceInputFiles/resourceOutputFiles positionally.
 const requiredHelperResourceInputPaths = Object.freeze([
   "tools/jd-credential-vault.ps1",
   "tools/tmall-credential-vault.ps1",
+  "tools/n8n-manual-action-alert.ps1",
+  "tools/operations-system-watchdog.ps1",
+  "tools/process-deadline.ps1",
+  "tools/watchdog-install.ps1",
+  "tools/watchdog-driver-closure.ps1",
 ]);
 const requiredHelperResourceOutputPaths = Object.freeze([
   "jd-credential-vault.ps1",
   "tmall-credential-vault.ps1",
+  "n8n-manual-action-alert.ps1",
+  "operations-system-watchdog.ps1",
+  "process-deadline.ps1",
+  "watchdog-install.ps1",
+  "watchdog-driver-closure.ps1",
 ]);
 export const workerLegacyGuardEntrypointPaths = Object.freeze([
   "package.json",

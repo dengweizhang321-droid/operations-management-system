@@ -27,6 +27,7 @@ const immutableResourceUrlDeclarations = new Map([
   ["lib/jackyun/json-file.ts", 'const nativePublisherScript = fileURLToPath(new URL("../../tools/jackyun-json-publish.ps1", import.meta.url));'],
   ["tools/jd-secure-credential.ts", 'const credentialScript = fileURLToPath(new URL("./jd-credential-vault.ps1", import.meta.url));'],
   ["tools/tmall-secure-credential.ts", 'const credentialScript = fileURLToPath(new URL("./tmall-credential-vault.ps1", import.meta.url));'],
+  ["tools/autoimport/needs-human-alert.ts", 'const alertScript = fileURLToPath(new URL("../n8n-manual-action-alert.ps1", import.meta.url));'],
 ]);
 const mutableRootDeclarations = new Map([
   ["tools/jackyun-api-export.ts", 'const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");'],
@@ -55,6 +56,11 @@ const immutablePowerShellResources = Object.freeze([
   { sourceRelativePath: "tools/jackyun-json-publish.ps1", outputRelativePath: "jackyun-json-publish.ps1" },
   { sourceRelativePath: "tools/jd-credential-vault.ps1", outputRelativePath: "jd-credential-vault.ps1" },
   { sourceRelativePath: "tools/tmall-credential-vault.ps1", outputRelativePath: "tmall-credential-vault.ps1" },
+  { sourceRelativePath: "tools/n8n-manual-action-alert.ps1", outputRelativePath: "n8n-manual-action-alert.ps1" },
+  { sourceRelativePath: "tools/operations-system-watchdog.ps1", outputRelativePath: "operations-system-watchdog.ps1" },
+  { sourceRelativePath: "tools/process-deadline.ps1", outputRelativePath: "process-deadline.ps1" },
+  { sourceRelativePath: "tools/watchdog-install.ps1", outputRelativePath: "watchdog-install.ps1" },
+  { sourceRelativePath: "tools/watchdog-driver-closure.ps1", outputRelativePath: "watchdog-driver-closure.ps1" },
 ]);
 
 function fail(message) {
@@ -132,8 +138,13 @@ export function rewriteControlledImportMeta(source, relativePath) {
     if (uses !== 1 || countExact(source, resourceDeclaration) !== 1) {
       fail(`immutable helper resource URL must be one exact sibling declaration: ${relativePath}`);
     }
-    return { source: relativePath === "lib/jackyun/json-file.ts"
-      ? source.replace(resourceDeclaration, 'const nativePublisherScript = fileURLToPath(new URL("./jackyun-json-publish.ps1", import.meta.url));') : source, neutralized: false };
+    if (relativePath === "lib/jackyun/json-file.ts") {
+      return { source: source.replace(resourceDeclaration, 'const nativePublisherScript = fileURLToPath(new URL("./jackyun-json-publish.ps1", import.meta.url));'), neutralized: false };
+    }
+    if (relativePath === "tools/autoimport/needs-human-alert.ts") {
+      return { source: source.replace(resourceDeclaration, 'const alertScript = fileURLToPath(new URL("./n8n-manual-action-alert.ps1", import.meta.url));'), neutralized: false };
+    }
+    return { source, neutralized: false };
   }
   const cliGuard = directCliGuards.get(relativePath);
   if (cliGuard) {
@@ -170,6 +181,39 @@ $projectRoot = [System.IO.Path]::GetFullPath($projectRoot)`;
     return source
       .replace(vault, `${preamble}\n$vaultRoot = Join-Path $projectRoot ".runtime\\tmall-credentials"`)
       .replace(registry, '$registryFile = Join-Path $projectRoot "config\\tmall-store-accounts.json"');
+  }
+  // The needs_human alert resource only ever runs the task-queue functions
+  // (Get-WatchTextHash/Write-WatchJson/Get-WatchRecipient/Invoke-WatchDws) via
+  // a dot-source of the watchdog in -FunctionsOnly mode, which returns before
+  // any project-tree-relative variable ($ProjectRoot/$ControlPath/$WorkerPath/
+  // $BackendRoot/$SupervisorPath/$DesiredPath/$MaintenancePath) is read. None
+  // of those variables are rewritten: a future call path that dereferences one
+  // of them must fail this exact-contract check instead of silently reading
+  // the stale $ProjectRoot='D:\运营管理系统' baked into the watchdog source.
+  if (relativePath === "tools/n8n-manual-action-alert.ps1") {
+    const dotSource = ". (Join-Path $PSScriptRoot 'operations-system-watchdog.ps1') -FunctionsOnly -Action Status";
+    if (!source.includes(dotSource)) fail(`immutable helper resource watchdog dot-source contract missing: ${relativePath}`);
+    return source;
+  }
+  if (relativePath === "tools/operations-system-watchdog.ps1") {
+    const dotSources = [
+      ". (Join-Path $PSScriptRoot 'process-deadline.ps1')",
+      ". (Join-Path $PSScriptRoot 'watchdog-install.ps1')",
+      ". (Join-Path $PSScriptRoot 'watchdog-driver-closure.ps1')",
+    ];
+    if (dotSources.some((line) => !source.includes(line)) || !source.includes("if($FunctionsOnly){return}")) {
+      fail(`immutable helper resource watchdog functions-only contract missing: ${relativePath}`);
+    }
+    return source;
+  }
+  if (relativePath === "tools/process-deadline.ps1" || relativePath === "tools/watchdog-install.ps1" || relativePath === "tools/watchdog-driver-closure.ps1") {
+    // Line-anchored and excludes comment lines (a leading '#' before the dot-source
+    // on the same line), so prose that merely mentions the Join-Path $PSScriptRoot
+    // dot-source shape (as watchdog-driver-closure.ps1 does, describing the pattern
+    // it statically analyzes) is not mistaken for this library itself dot-sourcing
+    // a sibling script.
+    if (/^[^\n#]*\.\s*\(Join-Path\s+\$PSScriptRoot/m.test(source)) fail(`immutable helper resource library must not dot-source a sibling: ${relativePath}`);
+    return source;
   }
   fail(`unexpected immutable PowerShell resource: ${relativePath}`);
 }

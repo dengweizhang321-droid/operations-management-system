@@ -14,7 +14,7 @@ const task: NeedsHumanTask = { ruleKey: "tmall-yijiu-daily", planDate: "2026-12-
 const human = { kind: "final", outcome: "needs_human", errorClass: "MANUAL_ACTION_CHALLENGE" };
 
 class FakeChild extends EventEmitter { unrefs = 0; unref() { this.unrefs += 1; } }
-function harness(root = process.cwd()) {
+function harness() {
   const calls: { command: string; args: readonly string[]; options: unknown }[] = [];
   const children: FakeChild[] = [];
   const logs: string[] = [];
@@ -23,7 +23,7 @@ function harness(root = process.cwd()) {
     const child = new FakeChild(); children.push(child);
     return child as unknown as ReturnType<AlertSpawn>;
   };
-  return { calls, children, logs, deps: { root, spawn, log: (text: string) => { logs.push(text); } } };
+  return { calls, children, logs, deps: { spawn, log: (text: string) => { logs.push(text); } } };
 }
 function payload(args: readonly string[]) {
   return JSON.parse(Buffer.from(args[args.indexOf("-PayloadBase64") + 1], "base64").toString("utf8"));
@@ -45,11 +45,16 @@ test("launches the existing PS1/DWS transport with exact payload and hidden non-
   assert.ok((await readFile(h.calls[0].args[3], "utf8")).includes("[switch]$TaskQueue"));
 });
 
-test("protected source root locates tools independently of the helper bundle or working directory", async () => {
-  const root = path.resolve(".runtime", "protected-source-fixture");
-  const h = harness(root);
-  await notifyNeedsHuman(task, human, h.deps);
-  assert.equal(h.calls[0].args[3], path.join(root, "tools", "n8n-manual-action-alert.ps1"));
+test("alert script path resolves via import.meta.url, independently of process.cwd()", async () => {
+  const h = harness();
+  const previousCwd = process.cwd();
+  process.chdir(path.parse(previousCwd).root);
+  try {
+    await notifyNeedsHuman(task, human, h.deps);
+  } finally {
+    process.chdir(previousCwd);
+  }
+  assert.equal(h.calls[0].args[3], path.join(previousCwd, "tools", "n8n-manual-action-alert.ps1"));
 });
 
 test("returns without waiting for spawn or exit; late failure only logs once and never alters accepted final", async () => {
@@ -78,7 +83,7 @@ test("synchronous spawn failure and a broken logger do not fail the report and d
   let spawns = 0;
   const accepted: unknown[] = [];
   await withNeedsHumanAlert(task, async event => { accepted.push(event); }, {
-    root: process.cwd(), spawn: () => { spawns += 1; throw new Error("secret"); }, log: () => { throw new Error("broken logger"); },
+    spawn: () => { spawns += 1; throw new Error("secret"); }, log: () => { throw new Error("broken logger"); },
   })(human);
   assert.equal(spawns, 1);
   assert.deepEqual(accepted, [human]);
@@ -119,7 +124,7 @@ test("real Tmall runner retains final when spawn fails; SOURCE_NOT_READY does no
   let spawns = 0;
   const events: (ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent)[] = [];
   const report = withNeedsHumanAlert<ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent>(runnerTask,
-    async event => { events.push(event); }, { root: process.cwd(), spawn: () => { spawns += 1; throw new Error("fake failure"); }, log: () => {} });
+    async event => { events.push(event); }, { spawn: () => { spawns += 1; throw new Error("fake failure"); }, log: () => {} });
   const deps = { root: process.cwd(), store, report, heartbeat: async () => {},
     ensureSession: async () => ({ ok: true as const, status: "authenticated" as const, authentication: "existing_session" as const, storeKey: store.storeKey, shopName: store.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
