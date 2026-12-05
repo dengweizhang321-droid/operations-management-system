@@ -274,7 +274,11 @@ def _thinking_levels_probe(model, principal, request_id):
                 reasoning_by_level[level] = reasoning
         except AiError as error:
             known = probe_outcome_known(error)
-            entry.update(status="rejected" if known else "error",
+            # A level that spent the whole max_tokens budget on reasoning and
+            # produced no answer text is a truncation, not an endpoint refusal.
+            output_limited = error.code == "provider_output_limit"
+            entry.update(status="truncated" if output_limited else "rejected" if known else "error",
+                         truncated=True if output_limited else entry.get("truncated", False),
                          errorCode=error.code,
                          httpStatus=error.diagnostics.get("httpStatus") if isinstance(getattr(error, "diagnostics", None), dict) else None)
             per_level.append({**entry, "durationMs": int((timezone.now() - started).total_seconds() * 1000)})

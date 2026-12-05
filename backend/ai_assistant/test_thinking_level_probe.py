@@ -131,6 +131,29 @@ class ThinkingLevelProbeTests(TestCase):
         self.assertEqual(rejected["httpStatus"], 400)
         self.assertEqual(closing_audit_status("thinking-levels-reject"), ["succeeded"])
 
+    def test_reasoning_only_output_limit_is_truncated_not_rejected(self):
+        self.model = leveled_model()
+        levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        exhausted = provider.EmptyProviderResponse(truncated=True, finish_reason="length", has_reasoning=True, usage={})
+        responses = [ok_response(reasoning_tokens=10 + i) if i != len(levels) - 1 else exhausted
+                     for i in range(len(levels))]
+
+        def side_effect(*args, **kwargs):
+            value = responses.pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        with patch.object(provider, "turn", side_effect=side_effect):
+            result = probes.run(self.model, support.ADMIN, "thinking-levels-output-limit", "thinking_levels")
+        last = result["thinkingLevels"]["levels"][-1]
+        self.assertEqual(last["status"], "truncated")
+        self.assertTrue(last["truncated"])
+        self.assertEqual(last["errorCode"], "provider_output_limit")
+        self.assertFalse(result["thinkingLevels"]["stoppedEarly"])
+        # The truncated top level must not make the highest-vs-lowest
+        # comparison look like "ignored": the next measured level is used.
+        self.assertFalse(result["thinkingLevels"]["suspectedIgnored"])
+
     def test_unknown_outcome_stops_remaining_levels_without_further_requests(self):
         self.model = leveled_model()
         levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
