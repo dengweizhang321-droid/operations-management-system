@@ -18,11 +18,27 @@ export function customerServicePairParseDetailCode(error: unknown) {
   return code && parseDetailCodes.has(code) ? code : "PAIR_FORMAT_INVALID";
 }
 function fingerprints(parsed: CustomerServiceParseResult) {
-  return parsed.conversations.map(row => {
-    // The daily workbook resets row numbers. These are not business values.
-    const business = Object.fromEntries(Object.entries(row).filter(([key]) => key !== "sourceRowNumber"));
-    return sha256(JSON.stringify(business));
-  }).sort();
+  return parsed.conversations.map(fingerprint).sort();
+}
+function fingerprint(row: CustomerServiceParseResult["conversations"][number], ignoreMatch = false) {
+  // The daily workbook resets row numbers. These are not business values.
+  const skip = new Set(["sourceRowNumber", ...(ignoreMatch ? ["matchStatus", "matchConfidence"] : [])]);
+  return sha256(JSON.stringify(Object.fromEntries(Object.entries(row).filter(([key]) => !skip.has(key)))));
+}
+// A chat-only row whose start lies within two minutes of a day boundary can
+// see session rows from the neighbouring day in the full-range parse (marked
+// ambiguous) but not in its own day file (chat_only). Only that match label
+// may differ; every other business value must still be identical.
+const midnightWindowSeconds = 120;
+function nearMidnight(value: string) {
+  const match = /^\d{4}-\d{2}-\d{2} (\d{2}):(\d{2}):(\d{2})/.exec(value);
+  if (!match) return false;
+  const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+  return seconds <= midnightWindowSeconds || seconds >= 86400 - midnightWindowSeconds;
+}
+function boundaryRelabelOnly(row: CustomerServiceParseResult["conversations"][number]) {
+  return (row.matchStatus === "ambiguous" || row.matchStatus === "chat_only") && !row.sourceRowNumber
+    && typeof row.chatStartedAt === "string" && nearMidnight(row.chatStartedAt);
 }
 export type CustomerServiceDailyFile = {
   date: string; sessionBytes: Uint8Array; chatBytes: Uint8Array;
@@ -118,6 +134,8 @@ export function buildCustomerServiceDailyFiles(sessionBytes: Uint8Array, chatByt
   if (!dates.length || dates.length > 30) reject("EMPTY_PAIR");
   const results: CustomerServiceDailyFile[] = [];
   const derivedFingerprints: string[] = [];
+  let boundaryRelabeledCount = 0;
+  const derivedRows: CustomerServiceParseResult["conversations"] = [];
   for (const date of dates) {
     const rows = rowsByDate.get(date); const logs = logsByDate.get(date);
     if (!rows?.length || !logs?.length) reject("UNPAIRED_SOURCE_DAY");
@@ -129,17 +147,28 @@ export function buildCustomerServiceDailyFiles(sessionBytes: Uint8Array, chatByt
     const normalizedBytes = Buffer.byteLength(JSON.stringify(parsed.conversations));
     if (normalizedBytes > 16 * 1024 * 1024 || daySessionBytes.length > 25 * 1024 * 1024 || dayChatBytes.length > 25 * 1024 * 1024)
       reject("DAILY_PAYLOAD_TOO_LARGE");
-    const values = fingerprints(parsed); derivedFingerprints.push(...values);
+    const values = fingerprints(parsed); derivedFingerprints.push(...values); derivedRows.push(...parsed.conversations);
     results.push({ date, sessionBytes: daySessionBytes, chatBytes: dayChatBytes,
       sessionSha256: sha256(daySessionBytes), chatSha256: sha256(dayChatBytes),
       contentSha256: sha256(JSON.stringify(values)), summary: parsed.summary,
       conversationCount: parsed.conversations.length, normalizedBytes });
   }
-  if (JSON.stringify(derivedFingerprints.sort()) !== JSON.stringify(fingerprints(full))) reject("DAILY_PARTITION_CHANGED_BUSINESS_VALUES");
+  if (JSON.stringify(derivedFingerprints.sort()) !== JSON.stringify(fingerprints(full))) {
+    // Retry the comparison with the match label ignored only for chat rows next
+    // to a day boundary. The daily files (what is imported) stay authoritative.
+    const relaxed = (rows: CustomerServiceParseResult["conversations"]) => rows.map(row => fingerprint(row, boundaryRelabelOnly(row))).sort();
+    if (JSON.stringify(relaxed(derivedRows)) !== JSON.stringify(relaxed(full.conversations))) reject("DAILY_PARTITION_CHANGED_BUSINESS_VALUES");
+    const strict = new Set(derivedRows.map(row => fingerprint(row)));
+    boundaryRelabeledCount = full.conversations.filter(row => !strict.has(fingerprint(row))).length;
+  }
   return { files: results, durationAnomalies: normalized.anomalies, normalizedSessionSha256: sha256(parsingBytes), sourceSessionSha256: sha256(sessionBytes), sourceChatSha256: sha256(chatBytes),
     summary: full.summary, conversationCount: full.conversations.length,
     // Count + raw start timestamps only (no customer content) -- evidence
     // that a day-boundary artifact was dropped, for operator/log reading.
     droppedLogBlockCount: droppedLogBlocks.length,
-    droppedLogBlockStartedAt: droppedLogBlocks.map(block => block.startedAt) };
+    droppedLogBlockStartedAt: droppedLogBlocks.map(block => block.startedAt),
+    // Chat-only rows next to a day boundary whose full-range match label
+    // (ambiguous) differs from their own day file's (chat_only); imported as
+    // in the day file.
+    boundaryRelabeledCount };
 }

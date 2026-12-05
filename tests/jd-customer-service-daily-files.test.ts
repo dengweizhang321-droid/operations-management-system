@@ -70,3 +70,21 @@ test("聊天记录全部会话块都晚于截止日：丢弃后为空对，仍�
   const log = bytes(separator + "synthetic01 2026-10-06 00:00:01\n单条消息\n");
   assert.throws(() => buildCustomerServiceDailyFiles(source, log, period));
 });
+test("零点前后只有配对标签不同的聊天行：以分天结果为准并计数，其他差异仍拒绝", () => {
+  // Mirrors the cut-meat store on 2026-12-05: two late-night session rows with
+  // no chat of their own make a 00:00:01 chat-only line ambiguous in the full
+  // range, while its own day file has no candidate and keeps it chat_only.
+  const source = workbook([
+    ["2026-09-06 10:00:00", "synthetic01", "one", 0],
+    ["2026-09-06 23:59:00", "synthetic02", "two", 0],
+    ["2026-09-06 23:59:30", "synthetic03", "three", 0],
+    ["2026-09-07 10:00:00", "synthetic04", "four", 0],
+  ]);
+  const log = bytes(separator + "synthetic01 2026-09-06 10:00:00\n测试1\n" + separator
+    + "synthetic04 2026-09-07 10:00:00\n测试4\n" + separator
+    + "不认识的顾客 2026-09-07 00:00:01\n只有一条\n");
+  const result = buildCustomerServiceDailyFiles(source, log, period);
+  assert.equal(result.boundaryRelabeledCount, 1);
+  assert.deepEqual(result.files.map(file => file.date), ["2026-09-06", "2026-09-07"]);
+  assert.equal(result.conversationCount, 5);
+});
