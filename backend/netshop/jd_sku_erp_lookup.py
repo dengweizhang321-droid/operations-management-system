@@ -22,8 +22,8 @@ from .query import _latest_batches, revision_value
 
 SKU_ID_PATTERN = re.compile(r"[0-9]{1,20}")
 NOTES = {
-    "goods": "已在ERP精确匹配到货品，以上为ERP权威数据，不得改写编号。",
-    "combo": "这是组合装；请把下面全部子件列出给用户，不要只报组合代码。",
+    "goods": "已在ERP精确匹配到货品，本条结果为ERP权威数据，不得改写编号。",
+    "combo": "这是组合装；请把本条结果中的全部子件列出给用户，不要只报组合代码。",
     "not_found_in_erp": "商家编码在ERP货品和组合装中均未精确匹配，禁止推测或编造ERP编号。",
     "no_merchant_code": "京东商品主数据未填写SKU商家编码，无法判断ERP对应关系，禁止推测。",
     "sku_not_in_master": "该SKU不在当前京东商品主数据最新快照中，禁止推测ERP对应关系。",
@@ -191,12 +191,14 @@ def _read_once(spec: dict[str, object]) -> dict[str, object]:
             })
             continue
         for row in sorted(matches, key=lambda item: item["shop_name"]):
-            owner = batch_by_shop[row["shop_name"]]
-            # rows is filtered to last_import_batch_id__in=batch_ids, and
-            # batch_by_shop/batch_ids come from the same _latest_master_batches
-            # call (one batch per shop), so the owning batch for this row's
-            # shop can only be this row's own batch.
-            assert owner.id == row["last_import_batch_id"]
+            owner = batch_by_shop.get(row["shop_name"])
+            # rows is filtered to the selected batches (one per shop), so a
+            # row's shop should always own exactly this row's batch. Check it
+            # explicitly: assert is skipped under python -O.
+            if owner is None or owner.id != row["last_import_batch_id"]:
+                raise NetshopApiError(
+                    "商品主数据快照店铺归属不一致，请稍后重试", code="service_unavailable", status=503,
+                )
             master_snapshot = {
                 "platform": PLATFORM, "shopName": row["shop_name"],
                 "snapshotDate": row["snapshot_date"],

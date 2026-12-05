@@ -41,7 +41,7 @@ beforeEach(() => {
       masterSnapshot: { platform: "京东", shopName: "京东旗舰店", snapshotDate: "2026-11-01", importBatchId: "b1" },
       status: "goods", merchantCode: "ERP-001", erpProductCode: "ERP-001", erpProductName: "家用净水器",
       specification: "标准版", barcode: "690000000111", erpSource: { batchId: "e1", completedAt: "2026-10-01T00:00:00Z", createdAt: "2026-10-01T00:00:00Z" },
-      note: "已在ERP精确匹配到货品，以上为ERP权威数据，不得改写编号。" }],
+      note: "已在ERP精确匹配到货品，本条结果为ERP权威数据，不得改写编号。" }],
   };
   revision = "1:aaaaaaaaaaaa";
   globalThis.fetch = async (input, init) => {
