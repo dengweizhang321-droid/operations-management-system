@@ -154,7 +154,7 @@ wire_api = "responses"
 | 规模 | 每轮固定开销约 2.1 万字符开发者提示 + 2.0 万字符工具定义（约 1 万 token）；单线程 CODEX_HOME 约 3.2MB | 风险表"提示词长"成立，对比任务时记费用；卷空间不是问题 |
 | 模型元数据 | 未知模型名会报"Model metadata not found"并用默认值 | 配置里补 `model_context_window` 等，或接受默认 |
 
-容器内实测（2026-12-06，一次性探针镜像，已删除）：以现有 Pi 镜像为底，加入 `@openai/codex@0.172.0-linux-x64` 的静态 musl 二进制（`codex` 约 2xxMB + `rg`，解包共 429MB），**完全按 `backend/pi_runner/server.py` 的 `container_args` 参数**运行（`--network=none --read-only --user=65532:65532 --cap-drop=ALL no-new-privileges --memory=1g --pids-limit=128`，tmpfs `/tmp` noexec，卷挂 `/workspace`），容器内起本地假 Responses 端点：
+容器内实测（2026-12-06，一次性探针镜像，已删除）：以现有 Pi 镜像为底，加入 `@openai/codex@0.172.0-linux-x64` 的静态 musl 二进制（`codex`、`codex-code-mode-host`、`rg`，解包共 429MB），**完全按 `backend/pi_runner/server.py` 的 `container_args` 参数**运行（`--network=none --read-only --user=65532:65532 --cap-drop=ALL no-new-privileges --memory=1g --pids-limit=128`，tmpfs `/tmp` noexec，卷挂 `/workspace`），容器内起本地假 Responses 端点：
 
 - Codex 正常启动、完成工具闭环，`exit 0`；命令以 `/usr/bin/bash -lc` 执行，身份 `uid=65532`，能写 `/workspace`。
 - `HOME`、`CODEX_HOME`、`TMPDIR` 全部指向卷内目录即可，只读根文件系统和 noexec `/tmp` 不影响。单线程 CODEX_HOME 约 1.9MB。
