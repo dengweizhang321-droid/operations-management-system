@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,10 +8,11 @@ import test from "node:test";
 import { createXlsxWorkbookBytes } from "../lib/imports/xlsx-write";
 import { jackyunModuleOrder, type JackyunModule } from "../lib/jackyun/post-download";
 import { jackyunExportFirstPolicyVersion } from "../lib/jackyun/run-contract";
-import { writeJsonAtomic, readJsonFileOr } from "../lib/jackyun/json-file";
+import { writeJsonAtomic, readJsonFileOr, readJsonFile } from "../lib/jackyun/json-file";
 import { jackyunApiTransport, type ApiTemplates } from "../lib/jackyun/api-plan";
 import { rollingJackyunSalesStartDate } from "../lib/jackyun/sales-period";
-import { importRecoveryScope } from "../lib/jackyun/publication-baseline";
+import { importRecoveryScope, recoveryUploadFingerprint } from "../lib/jackyun/publication-baseline";
+import { controlDigest } from "../lib/jackyun/recovery-control";
 import type { ApiExportOptions } from "../tools/jackyun-api-export";
 import type { JackyunDownloadRunOptions } from "../tools/jackyun-download-runner";
 import {
@@ -28,8 +29,13 @@ import {
   jackyunDailyHelperRequestError,
   jackyunDailyNeedsHuman,
   jackyunDailyRunId,
+  ensurePlan,
+  exportAllSources,
+  importAllSources,
+  readPolicy,
   jackyunDailySources,
   parseJackyunDailyAutoimportTaskHeaders,
+  reconcileStuckModuleImport,
   runJackyunDailyAutoimportTask,
   withTableHeartbeat,
   type JackyunDailyAutoimportTask,
@@ -725,191 +731,288 @@ test("吉客云每日自动导入：真实 12-06 五表 n8n-export-first-12213 �
   assert.equal(dryRunResult.status, "prepared");
 });
 
-/** 反审阻断1 测试: reproduces the coordinator's own real repro -- a real
- * `runJackyunDownload` real (non-dry-run) import against the real products
- * fixture file first fails (its `init` chunk-upload POST is sent to an
- * unreachable address, matching "不通地址" exactly), then retries the exact
- * same file+runId a second time with `recoverIncompleteModules: true` and a
- * real `expectedStateToken` obtained from a real `collectionPublicationBaseline`
- * call (its own two-module recovery-scope HTTP reads are faked, everything
- * else -- file hashing, xlsx parsing, chunk upload construction, Django
- * receipt validation -- is the real production code). Before 反审阻断1's fix,
- * the second attempt throws "已在本轮登记，但文件或输入参数契约不同...请使用
- * 新的 run id" (reproduced below by first asserting the no-recovery baseline
- * case still throws that way, then asserting the recovery-wired case does
- * not). */
-test("吉客云每日自动导入：真实 runJackyunDownload 对 products 的正式导入先失败（不通地址）后用恢复凭证重试同一文件，不再报契约不同", { skip: !realFixtureDir, timeout: 60_000 }, async (t) => {
-  if (!realFixtureDir) return;
+/** Shared setup for the 反审阻断1（方案乙）test scenarios below: copies the
+ * real products fixture file into a fresh temp root (never the original
+ * fixture location), writes a real raw-copy manifest entry + failed audit +
+ * import-checkpoint under `outputs/jackyun-import-runs/<runId>/` matching
+ * exactly what a real `runJackyunDownload` failure would have produced --
+ * only the Django-side state (`checkpoint.uploadId`, present or null) is the
+ * deliberately varied input each scenario test sets up differently. */
+async function productsStuckModuleFixture(t: { after: (fn: () => void | Promise<void>) => void }) {
+  if (!realFixtureDir) return null;
   const sourceRoot = realFixtureDir;
   const sourceExists = await readFile(path.join(sourceRoot, "plan.json"), "utf8").then(() => true, () => false);
-  if (!sourceExists) { return; }
-
-  const { readBoundHandoff, paths: exportFirstPaths } = await import("../tools/jackyun-export-first-pipeline");
+  if (!sourceExists) return null;
   const { jackyunExportFirstPolicyVersion: protocolVersion } = await import("../lib/jackyun/run-contract");
   const { jackyunApiTransport: apiTransport } = await import("../lib/jackyun/api-plan");
-  const { collectionPublicationBaseline } = await import("../lib/jackyun/publication-baseline");
-  const { runJackyunDownload: realRunJackyunDownload } = await import("../tools/jackyun-download-runner");
+  const { paths: exportFirstPaths } = await import("../tools/jackyun-export-first-pipeline");
+  const { prepareJackyunWorkbook } = await import("../lib/jackyun/post-download");
 
   const tempRoot = await mkdtemp("D:\\.codex\\tmp\\jackyun-test-");
   t.after(async () => { await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined); });
-  const newRunId = "n8n-export-first-test-retry";
+  const runId = "autoimport-jackyun-2026-12-06";
   const originalPlan = JSON.parse(await readFile(path.join(sourceRoot, "plan.json"), "utf8")) as {
     runDate: string; asOfDate: string; salesStartDate?: string; datePolicy?: string; timeZone?: string; createdAt: string;
   };
-  const downloadDirectory = path.join(tempRoot, "downloads");
-  const policyPath = path.join(tempRoot, "config", "jackyun-export-first-policy.json");
-  await mkdir(path.dirname(policyPath), { recursive: true });
-  await writeJsonAtomic(policyPath, {
-    version: protocolVersion,
-    browser: { downloadDirectory, allowedDownloadHosts: ["jackyun-shortterm.oss-cn-zhangjiakou.aliyuncs.com"], controller: { profileDirectory: path.join(tempRoot, "profile") } },
-  });
-  const policy = await readJsonFileOr<{ version: string; browser: { downloadDirectory: string; allowedDownloadHosts: string[]; controller: { profileDirectory: string } } } | null>(policyPath, null);
-  assert.ok(policy);
-
   const originalHandoffPath = path.join(sourceRoot, "browser-events", "01-products.json");
   const originalHandoff = JSON.parse(await readFile(originalHandoffPath, "utf8")) as { filePath: string } & Record<string, unknown>;
   const originalBytes = await readFile(originalHandoff.filePath);
-  const newFilePath = path.join(downloadDirectory, "jackyun", newRunId, "products", path.basename(originalHandoff.filePath));
-  await mkdir(path.dirname(newFilePath), { recursive: true });
-  await writeFile(newFilePath, originalBytes);
-  const eventRoot = path.join(tempRoot, "outputs", "jackyun-browser-events");
-  const newEventPath = path.join(eventRoot, newRunId, "01-products.json");
-  await mkdir(path.dirname(newEventPath), { recursive: true });
-  await writeJsonAtomic(newEventPath, { ...originalHandoff, runId: newRunId, filePath: newFilePath,
-    downloadProvenance: { ...(originalHandoff.downloadProvenance as Record<string, unknown>), runId: newRunId } });
+  const rawHash = sha256(originalBytes);
+  const prepared = prepareJackyunWorkbook("products", originalBytes);
+  const importHash = sha256(prepared.importBytes);
 
   const plan: import("../tools/jackyun-export-first-pipeline").JackyunExportFirstPlan = {
     datePolicy: originalPlan.datePolicy as "host_local_calendar_v1" | undefined, timeZone: originalPlan.timeZone,
-    version: 2, protocol: protocolVersion, executionId: newRunId, runId: newRunId,
+    version: 2, protocol: protocolVersion, executionId: runId, runId,
     runDate: originalPlan.runDate, asOfDate: originalPlan.asOfDate, salesStartDate: originalPlan.salesStartDate,
     baseUrl: "http://localhost:3000", createdAt: originalPlan.createdAt, phase: "exported",
     exports: {}, exportTransport: apiTransport,
   };
-  const productsHandoff = (await readBoundHandoff(tempRoot, plan, policy!, "products")).handoff as unknown as {
-    filePath: string; navigationIntentAt: string; queryIntentAt?: string; tableStableAt: string; exportIntentAt: string;
-    downloadEventAt: string; expectedSourceRows: number; downloadProvenance: unknown;
-  };
-  const outputRoot = exportFirstPaths(tempRoot).outputRoot;
-  const baseOptions = {
-    module: "products" as const, filePath: productsHandoff.filePath, runId: newRunId, policyVersion: protocolVersion,
-    exportStart: productsHandoff.exportIntentAt, expectedSourceRows: productsHandoff.expectedSourceRows,
-    baseUrl: "http://localhost:3000", outputRoot, downloadDirectory,
-    downloadProvenance: productsHandoff.downloadProvenance as never,
-    handoffEvidence: {
-      navigationIntentAt: productsHandoff.navigationIntentAt, queryIntentAt: productsHandoff.queryIntentAt,
-      tableStableAt: productsHandoff.tableStableAt, exportIntentAt: productsHandoff.exportIntentAt, downloadEventAt: productsHandoff.downloadEventAt,
-    },
-    allowedDownloadHosts: policy!.browser.allowedDownloadHosts, collectionDate: plan.runDate, collectionSalesEndDate: plan.asOfDate,
-  };
 
-  // `runJackyunDownload` has no injectable HTTP seam of its own
-  // (`fetchWithTimeout` calls the global `fetch` directly) -- the global is
-  // monkey-patched only around the one call below that needs a fake backend,
-  // and always restored via `t.after` even on failure.
-  // `jackyunDjangoImportReceipt`'s own check requires `totals.rawFileHash`
-  // to equal the *real* import-bytes sha256 (never the raw file's own
-  // bytes directly -- `prepareJackyunWorkbook` may transform products'
-  // bytes before upload) whenever `response.status === "imported"`; computed
-  // here the same way `runJackyunDownload` itself does.
-  const { prepareJackyunWorkbook } = await import("../lib/jackyun/post-download");
-  const realImportSha256 = sha256(prepareJackyunWorkbook("products", originalBytes).importBytes);
-  let uploadCommitted = false;
-  const chunkRequest = (async (input: string | URL | Request, init?: RequestInit) => {
+  const outputRoot = exportFirstPaths(tempRoot).outputRoot;
+  const runDirectory = path.join(outputRoot, runId);
+  const rawDirectory = path.join(runDirectory, "raw");
+  const auditDirectory = path.join(runDirectory, "audit");
+  const checkpointDirectory = path.join(runDirectory, "import-checkpoints");
+  await mkdir(rawDirectory, { recursive: true }); await mkdir(auditDirectory, { recursive: true }); await mkdir(checkpointDirectory, { recursive: true });
+  const rawCopyPath = path.join(rawDirectory, `products-${path.basename(originalHandoff.filePath)}`);
+  await writeFile(rawCopyPath, originalBytes);
+  const manifestPath = path.join(runDirectory, "run-manifest.json");
+  const inputContractHash = sha256(Buffer.from(`fixture-input-contract:${runId}:products:${rawHash}`));
+  await writeJsonAtomic(manifestPath, {
+    version: 1, runId, startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    strictOrder: jackyunModuleOrder,
+    modules: { products: { module: "products", status: "failed", sourcePath: rawCopyPath, sourceSha256: rawHash,
+      inputContractHash, startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), error: "FETCH_FAILED_FAKE" } },
+  });
+  await writeJsonAtomic(path.join(auditDirectory, "products.json"), {
+    version: 1, runId, module: "products", status: "failed",
+    source: { path: rawCopyPath, sha256: rawHash, inputContractHash }, error: { stage: "chunk_upload_and_import", message: "FETCH_FAILED_FAKE" },
+  });
+  return { tempRoot, runId, plan, rawHash, importHash, rawCopyPath, checkpointPath: path.join(checkpointDirectory, "products.json"), manifestPath };
+}
+
+/** 反审阻断1（方案乙）测试①: the checkpoint file was never written at all
+ * (coordinateWorkbookImport, and thus any real Django interaction, was
+ * never reached this attempt -- matches the coordinator's own scenario:
+ * "首轮某表正式导入时请求根本没到 Django"). `reconcileStuckModuleImport`
+ * must archive the stale failure without even calling Django. */
+test("吉客云每日自动导入：方案乙①首轮请求没到 Django（无检查点）→ 下一轮自动归档并按新表重导", { skip: !realFixtureDir, timeout: 30_000 }, async (t) => {
+  const fixture = await productsStuckModuleFixture(t);
+  if (!fixture) return;
+  let requestCalls = 0;
+  const request = (async () => { requestCalls += 1; throw new Error("must not call Django when there is no checkpoint at all"); }) as typeof fetch;
+  await reconcileStuckModuleImport(fixture.tempRoot, fixture.plan, "products", request);
+  assert.equal(requestCalls, 0);
+  const manifest = await readJsonFileOr<{ modules?: Record<string, unknown> } | null>(fixture.manifestPath, null);
+  assert.equal(manifest?.modules?.products, undefined);
+  const archivedDirectory = path.join((await import("../tools/jackyun-export-first-pipeline")).paths(fixture.tempRoot).outputRoot, fixture.runId, "products-archived");
+  const archivedEntries = await (await import("node:fs/promises")).readdir(archivedDirectory).catch(() => []);
+  assert.equal(archivedEntries.length, 1);
+});
+
+/** 反审阻断1（方案乙）测试①b: a checkpoint exists (`stage: "uploading"`,
+ * `uploadId: null`) -- `coordinateWorkbookImport` started but the chunk-init
+ * POST never reached Django -- and the real Django recovery-result query
+ * (faked here with the exact shape `backend/common/import_recovery.py`'s
+ * own `reconcile` returns for `no_durable_publication_proof`: both `audits`
+ * and `sessions` empty) confirms no session or audit exists. Must archive
+ * and retry as new. */
+test("吉客云每日自动导入：方案乙①有检查点但 uploadId 为空 + Django 返回 no_durable_publication_proof → 自动归档并按新表重导", { skip: !realFixtureDir, timeout: 30_000 }, async (t) => {
+  const fixture = await productsStuckModuleFixture(t);
+  if (!fixture) return;
+  const identity = { moduleKey: "products" as const, runId: fixture.runId, runDate: fixture.plan.runDate, asOfDate: fixture.plan.asOfDate,
+    fileName: path.basename(fixture.rawCopyPath), fileSizeBytes: (await stat(fixture.rawCopyPath)).size,
+    rawFileHash: fixture.importHash, fingerprint: `products:${fixture.importHash}` };
+  await writeJsonAtomic(fixture.checkpointPath, { version: "jackyun-import-checkpoint-v1", identity, identityDigest: controlDigest(identity), stage: "uploading", uploadId: null, batchId: null });
+  let sawResultQuery = false;
+  const request = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, "/api/imports/recovery");
+    assert.equal(url.searchParams.get("recovery"), "result");
+    sawResultQuery = true;
+    // Exact shape `backend/erp_reference/recovery.py`'s own `read_recovery`
+    // returns for `reconcile`'s own `{"status": "unknown", "reason":
+    // "no_durable_publication_proof"}` branch (both `audits` and `sessions`
+    // empty for this identity -- the real repro's own first-ever failure).
+    return Response.json({ ok: true, version: "import-recovery-query-v1", scope: importRecoveryScope("products", fixture.plan),
+      stateToken: "initial", rulesDigest: "a".repeat(64), status: "unknown", reason: "no_durable_publication_proof" });
+  }) as typeof fetch;
+  await reconcileStuckModuleImport(fixture.tempRoot, fixture.plan, "products", request);
+  assert.equal(sawResultQuery, true);
+  const manifest = await readJsonFileOr<{ modules?: Record<string, unknown> } | null>(fixture.manifestPath, null);
+  assert.equal(manifest?.modules?.products, undefined);
+  const checkpointExists = await stat(fixture.checkpointPath).then(() => true, () => false);
+  assert.equal(checkpointExists, false);
+});
+
+/** 反审阻断1（方案乙）测试②: a checkpoint exists *with* a real `uploadId`
+ * (Django's chunk-init POST *did* succeed and return a session id before
+ * this attempt failed afterwards -- e.g. the chunk PUT or complete call
+ * itself then failed). Per the brief's own conservative requirement, this
+ * must never be archived-and-retried as new, even if Django's own
+ * recovery-result query for that exact identity somehow also reports
+ * `no_durable_publication_proof` (a session that existed and later expired
+ * past the 24h TTL and was swept -- indistinguishable from "never existed"
+ * from Django's side alone). */
+test("吉客云每日自动导入：方案乙②本地已拿到过 uploadId → 不按新表重导，即使 Django 结果查询也报 no_durable_publication_proof", { skip: !realFixtureDir, timeout: 30_000 }, async (t) => {
+  const fixture = await productsStuckModuleFixture(t);
+  if (!fixture) return;
+  const identity = { moduleKey: "products" as const, runId: fixture.runId, runDate: fixture.plan.runDate, asOfDate: fixture.plan.asOfDate,
+    fileName: path.basename(fixture.rawCopyPath), fileSizeBytes: (await stat(fixture.rawCopyPath)).size,
+    rawFileHash: fixture.importHash, fingerprint: `products:${fixture.importHash}` };
+  await writeJsonAtomic(fixture.checkpointPath, { version: "jackyun-import-checkpoint-v1", identity, identityDigest: controlDigest(identity),
+    stage: "complete_intent", uploadId: "11111111-1111-1111-1111-111111111111", batchId: null });
+  let requestCalls = 0;
+  const request = (async () => {
+    requestCalls += 1;
+    return Response.json({ ok: true, version: "import-recovery-query-v1", scope: importRecoveryScope("products", fixture.plan),
+      stateToken: "initial", rulesDigest: "a".repeat(64), status: "unknown", reason: "no_durable_publication_proof" });
+  }) as typeof fetch;
+  await reconcileStuckModuleImport(fixture.tempRoot, fixture.plan, "products", request);
+  // Never even asks Django once a real uploadId is already known locally --
+  // see this function's own docstring for why that is the conservative,
+  // never-archive case regardless of what Django would say.
+  assert.equal(requestCalls, 0);
+  const manifest = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(fixture.manifestPath, null);
+  assert.equal(manifest?.modules?.products?.status, "failed");
+  const checkpointExists = await stat(fixture.checkpointPath).then(() => true, () => false);
+  assert.equal(checkpointExists, true);
+});
+
+/** 反审阻断1（方案乙）测试②b: inventory's own explicit server-proven
+ * rejection (`status: "rejected_upload"`, the one case
+ * `backend/inventory/recovery.py`'s own `rejected_upload_proof` can report)
+ * -- still safe to archive-and-retry even though a session genuinely
+ * existed, since `recorded_rejection`'s own contract guarantees nothing can
+ * ever commit through a rejected session afterwards. Uses a checkpoint with
+ * `uploadId: null` (never locally confirmed) deliberately, to isolate this
+ * from 测试②'s own "uploadId known locally" case -- inventory's module-
+ * specific `rejected_upload` branch is reachable with or without a locally-
+ * known uploadId; only the *module* (inventory) and Django's own `status`
+ * matter for this specific safe-to-archive branch. */
+test("吉客云每日自动导入：方案乙②inventory 被 Django 明确拒收（rejected_upload）→ 按新表重导；products 等域没有该通道", { skip: !realFixtureDir, timeout: 30_000 }, async (t) => {
+  const fixture = await productsStuckModuleFixture(t);
+  if (!fixture) return;
+  const inventoryManifestPath = fixture.manifestPath;
+  const manifest = await readJsonFile<{ modules: Record<string, unknown> }>(inventoryManifestPath);
+  manifest.modules = { inventory: { module: "inventory", status: "failed", sourcePath: fixture.rawCopyPath, sourceSha256: fixture.rawHash,
+    inputContractHash: sha256(Buffer.from("fixture-inventory-contract")), startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), error: "REJECTED_FAKE" } };
+  await writeJsonAtomic(inventoryManifestPath, manifest);
+  const { paths: exportFirstPaths } = await import("../tools/jackyun-export-first-pipeline");
+  const checkpointPath = path.join(exportFirstPaths(fixture.tempRoot).outputRoot, fixture.runId, "import-checkpoints", "inventory.json");
+  const identity = { moduleKey: "inventory" as const, runId: fixture.runId, runDate: fixture.plan.runDate, asOfDate: fixture.plan.asOfDate,
+    fileName: "inventory.xlsx", fileSizeBytes: 1024, rawFileHash: fixture.importHash, fingerprint: `inventory:stock:${fixture.plan.runDate}:${fixture.importHash}` };
+  await writeJsonAtomic(checkpointPath, { version: "jackyun-import-checkpoint-v1", identity, identityDigest: controlDigest(identity), stage: "uploading", uploadId: null, batchId: null });
+  const request = (async () => Response.json({ ok: true, version: "import-recovery-query-v1", scope: importRecoveryScope("inventory", fixture.plan),
+    stateToken: "initial", rulesDigest: "a".repeat(64), status: "rejected_upload", uploadId: "22222222-2222-2222-2222-222222222222", uploadStatus: "completed" })) as typeof fetch;
+  await reconcileStuckModuleImport(fixture.tempRoot, fixture.plan, "inventory", request);
+  const afterManifest = await readJsonFileOr<{ modules?: Record<string, unknown> } | null>(inventoryManifestPath, null);
+  assert.equal(afterManifest?.modules?.inventory, undefined);
+});
+
+/** 反审阻断1（方案乙）测试④: an ambiguous Django result this runner cannot
+ * resolve on its own (`session_without_publication_proof` -- the only
+ * terminal state products/combos/sales's own domains can ever report for a
+ * completed-but-unmatched session, since they never pass
+ * `rejected_upload_proof` to `reconcile`) is never archived, and the module
+ * stays `"failed"` so the next attempt's normal retry path surfaces the
+ * bucket-C classification via `coordinateWorkbookImport`'s own existing
+ * handling. */
+test("吉客云每日自动导入：方案乙④products 遇到 session_without_publication_proof（无法证明是否已拒收）→ 不按新表重导，保持失败待普通重试路径分类", { skip: !realFixtureDir, timeout: 30_000 }, async (t) => {
+  const fixture = await productsStuckModuleFixture(t);
+  if (!fixture) return;
+  const identity = { moduleKey: "products" as const, runId: fixture.runId, runDate: fixture.plan.runDate, asOfDate: fixture.plan.asOfDate,
+    fileName: path.basename(fixture.rawCopyPath), fileSizeBytes: (await stat(fixture.rawCopyPath)).size,
+    rawFileHash: fixture.importHash, fingerprint: `products:${fixture.importHash}` };
+  await writeJsonAtomic(fixture.checkpointPath, { version: "jackyun-import-checkpoint-v1", identity, identityDigest: controlDigest(identity), stage: "uploading", uploadId: null, batchId: null });
+  const request = (async () => Response.json({ ok: true, version: "import-recovery-query-v1", scope: importRecoveryScope("products", fixture.plan),
+    stateToken: "initial", rulesDigest: "a".repeat(64), status: "unknown", reason: "session_without_publication_proof" })) as typeof fetch;
+  await reconcileStuckModuleImport(fixture.tempRoot, fixture.plan, "products", request);
+  const manifest = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(fixture.manifestPath, null);
+  assert.equal(manifest?.modules?.products?.status, "failed");
+});
+
+/** 反审阻断1（方案乙）C 兜底: the import-stage manual-action bucket is
+ * classified needs_human with the fixed errorClass, distinct from the
+ * login/session bucket. */
+test("吉客云每日自动导入：方案乙C 兜底 -- 导入阶段 *_MANUAL_ACTION 判需人工，errorClass 固定前缀", () => {
+  for (const message of [
+    "JACKYUN_IMPORT_RESULT_MANUAL_ACTION：原提交结果无法确认，缺少精确持久审计或上传会话；禁止再次提交，请核查原请求。",
+    "JACKYUN_RULES_CHANGED_MANUAL_ACTION：原执行器或校验规则已变化，禁止混用旧准备文件；请核查原规则和当前版本。",
+    "JACKYUN_RESULT_SUPERSEDED_MANUAL_ACTION：原文件历史导入成功，但已被后续批次替代；禁止旧数据重新覆盖，请核查当前批次。",
+    "JACKYUN_SCOPE_VERSION_MANUAL_ACTION：原采集范围版本或处理规则已变化，禁止恢复旧数据；请核对当前批次和规则",
+  ]) {
+    assert.equal(jackyunDailyNeedsHuman(new Error(message)), true, message);
+  }
+});
+
+/** 反审阻断1（方案乙）测试③: `collectionPublicationBaseline` reports
+ * `JACKYUN_RULES_CHANGED_MANUAL_ACTION` (simulating a mid-day deployment)
+ * while nothing has committed yet and no module holds a pending import-
+ * checkpoint -- safe to archive the stale baseline file and recapture.
+ * Drives the real `exportAllSources`/`importAllSources` (fake `runApi`/
+ * `runDownload`, never a real network call) so the baseline file this test
+ * reads back is the real one `collectionPublicationBaseline` itself writes,
+ * not a hand-built fixture. */
+test("吉客云每日自动导入：方案乙③规则版本变化且本轮尚无表导入成功 → 归档旧基线并重新采集后继续", { timeout: 30_000 }, async (t) => {
+  const f = await fixture();
+  t.after(f.teardown);
+  const planDate = "2026-12-06";
+  const asOfDate = "2026-12-05";
+  const salesStartDate = rollingJackyunSalesStartDate(asOfDate);
+  const policy = await readPolicy(f.root);
+  const plan = await ensurePlan(f.root, planDate, jackyunDailyRunId(planDate), new Date(at(0)), policy, { profileReady: async () => true });
+  const heartbeat = async () => undefined;
+  await exportAllSources(f.root, plan, policy, {
+    root: f.root, report: async () => undefined, heartbeat,
+    runApi: fakeRunApi({ downloadDirectory: f.downloadDirectory }),
+  }, heartbeat);
+
+  let rulesEpoch = "epoch-a";
+  const requestWithRules = (async (input: string | URL | Request) => {
     const url = new URL(String(input));
     if (url.pathname === "/api/imports/recovery") {
-      const recoveryKind = url.searchParams.get("recovery");
-      // `collectionPublicationBaseline` reads the scope for every one of the
-      // five modules (building the whole plan's baseline, not just
-      // products); each module's own `scope` must match
-      // `importRecoveryScope(moduleKey, plan)` exactly, and its own
-      // `rulesDigest` must stay stable across the two calls
-      // `collectionPublicationBaseline` itself makes (create, then the
-      // later cross-check read) for the same module.
-      const moduleKey = (url.searchParams.get("module") ?? "products") as JackyunModule;
-      if (recoveryKind === "scope") {
-        return Response.json({ ok: true, version: "import-recovery-query-v1", status: "ready",
-          scope: importRecoveryScope(moduleKey, plan), stateToken: "initial", rulesDigest: sha256(Buffer.from(`fake-rules-digest:${moduleKey}`)) });
-      }
-      if (recoveryKind === "result") {
-        return Response.json(uploadCommitted
-          ? { ok: true, version: "import-recovery-query-v1", status: "committed_current", scope: importRecoveryScope(moduleKey, plan),
-              batch: { id: "batch-products-retry", sourceKey: "products", status: "completed", snapshotDate: null, totals: { contentHash: "c".repeat(64), rawFileHash: realImportSha256 } } }
-          : { ok: true, version: "import-recovery-query-v1", status: "uncommitted_upload", scope: importRecoveryScope(moduleKey, plan), uploadId: "fake-upload-retry-1" });
-      }
+      const moduleKey = (url.searchParams.get("module") ?? "") as JackyunModule;
+      const scope = importRecoveryScope(moduleKey, plan);
+      return Response.json({ ok: true, version: "import-recovery-query-v1", status: "ready", scope, stateToken: "initial",
+        rulesDigest: sha256(Buffer.from(`fake-rules-digest:${moduleKey}:${rulesEpoch}`)) });
     }
-    if (url.pathname === "/api/imports/recovery/finish") {
-      return Response.json({ ok: true, batch: { id: "batch-products-retry", sourceKey: "products", status: "completed", snapshotDate: null,
-        rowCount: productsHandoff.expectedSourceRows, totals: { contentHash: "c".repeat(64), rawFileHash: realImportSha256 } } });
-    }
-    if (url.pathname === "/api/imports/erp/chunks" && init?.method === "POST") {
-      const body = JSON.parse(String(init.body ?? "{}")) as { action?: string };
-      if (body.action === "init") return Response.json({ ok: true, upload: { id: "fake-upload-retry-1", receivedChunkIndexes: [] } });
-      if (body.action === "complete") {
-        uploadCommitted = true;
-        return Response.json({ ok: true, status: "imported", batch: { id: "batch-products-retry", sourceKey: "products", status: "completed", snapshotDate: null,
-          rowCount: productsHandoff.expectedSourceRows, totals: { contentHash: "c".repeat(64), rawFileHash: realImportSha256 } } });
-      }
-    }
-    if (url.pathname === "/api/imports/erp/chunks" && init?.method === "PUT") return Response.json({ ok: true });
-    throw new Error(`unexpected fake request in recovery test: ${url.pathname} ${init?.method ?? "GET"}`);
+    throw new Error(`unexpected fake request: ${url.pathname}`);
   }) as typeof fetch;
 
-  // `inputContract.baseUrl` (createJackyunInputContractHash's own input) is
-  // part of the exact-contract match a retry must reproduce -- `baseUrl`
-  // must stay the one real value across every attempt below, never swapped
-  // to simulate "unreachable" (that would make the retry's own contract
-  // legitimately different, not a reproduction of 反审阻断1's repro). The
-  // unreachable address instead only replaces the global `fetch` for the
-  // duration of the first attempt.
-  const realFetch = globalThis.fetch;
-  t.after(() => { globalThis.fetch = realFetch; });
+  // First import pass: every module's `runDownload` fails outright (no
+  // commit, and this fake never writes a real import-checkpoint file --
+  // confirmed by reading `fakeRunDownload`'s own dry-run/real branches
+  // above, neither ever calls `coordinateWorkbookImport`), establishing a
+  // real baseline file via `collectionPublicationBaseline`'s own
+  // `allowCapture: true` branch with `rulesEpoch = "epoch-a"`.
+  await assert.rejects(importAllSources(f.root, plan, policy, {
+    request: requestWithRules, now: new Date(at(0)), assertOwned: async () => undefined,
+    runDownload: async () => { throw new Error("FAKE_IMPORT_FAILED_everything"); },
+  }));
+  const { paths: exportFirstPaths } = await import("../tools/jackyun-export-first-pipeline");
+  const manifestPath = path.join(exportFirstPaths(f.root).outputRoot, plan.runId, "run-manifest.json");
+  const manifestAfterFirst = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(manifestPath, null);
+  assert.ok(!jackyunModuleOrder.some((m) => manifestAfterFirst?.modules?.[m]?.status === "completed"));
+  const baselinePath = path.join(f.root, "outputs/jackyun-export-first/publication-baselines", `${plan.runId}.json`);
+  assert.ok(await stat(baselinePath).then(() => true, () => false));
 
-  // First real (non-dry-run) import attempt: the chunk-upload `init` POST
-  // itself fails against a genuinely unreachable address (反审阻断1's own
-  // repro), with every other input (including `baseUrl`) identical to the
-  // later retry.
-  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => realFetch("http://127.0.0.1:1/unreachable", init)) as typeof fetch;
-  try {
-    await assert.rejects(
-      realRunJackyunDownload({ ...baseOptions, dryRun: false, baseUrl: "http://localhost:3000" }),
-      /fetch failed|ECONNREFUSED|request to .* failed/i,
-    );
-  } finally {
-    globalThis.fetch = realFetch;
-  }
-  const manifestPath = path.join(outputRoot, newRunId, "run-manifest.json");
-  const firstManifest = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(manifestPath, null);
-  assert.equal(firstManifest?.modules?.products?.status, "failed");
-
-  // Second attempt, no recovery wiring at all (`recoverIncompleteModules`
-  // unset, `expectedStateToken` unset): must still hit the pre-fix
-  // "已在本轮登记...请使用新的 run id" rejection -- proves this reproduction
-  // is the exact failure 反审阻断1 reported, not a different one.
-  await assert.rejects(
-    realRunJackyunDownload({ ...baseOptions, dryRun: false, baseUrl: "http://localhost:3000" }),
-    /已在本轮登记，但文件或输入参数契约不同|请使用新的 run id/,
-  );
-
-  // Third attempt: the real recovery wiring this fix adds. A real
-  // `collectionPublicationBaseline` call (its own `request` parameter faked;
-  // everything else real) supplies a real `expectedStateToken`, and
-  // `recoverIncompleteModules: true` unlocks `runJackyunDownload`'s own
-  // "verified bound complete retry" path for the identical already-failed
-  // file -- must no longer reject with the contract-mismatch message.
-  const baseline = await collectionPublicationBaseline(tempRoot, plan, {
-    allowCapture: true, request: chunkRequest, baseUrl: plan.baseUrl, assertOwned: async () => undefined, at: new Date().toISOString(),
-  });
-  globalThis.fetch = chunkRequest;
-  let retryResult: { status: string };
-  try {
-    retryResult = await realRunJackyunDownload({
-      ...baseOptions, dryRun: false, baseUrl: "http://localhost:3000",
-      recoveryAttempt: true, expectedStateToken: baseline.tokens.products, assertOwned: async () => undefined,
-    });
-  } finally {
-    globalThis.fetch = realFetch;
-  }
-  assert.equal(retryResult.status, "completed");
-  const secondManifest = await readJsonFileOr<{ modules?: Record<string, { status?: string }> } | null>(manifestPath, null);
-  assert.equal(secondManifest?.modules?.products?.status, "completed");
+  // Second import pass: the deployed rules digest changed ("epoch-b") --
+  // `collectionPublicationBaseline`'s own cross-check against the stale
+  // baseline throws `JACKYUN_RULES_CHANGED_MANUAL_ACTION`; since nothing
+  // committed and no checkpoint is pending, this must be archived and
+  // recaptured rather than escalated.
+  rulesEpoch = "epoch-b";
+  await assert.rejects(importAllSources(f.root, plan, policy, {
+    request: requestWithRules, now: new Date(at(0)), assertOwned: async () => undefined,
+    runDownload: async () => { throw new Error("FAKE_IMPORT_FAILED_everything_again"); },
+  }));
+  // The baseline file itself was recaptured (new content, not a throw) --
+  // the attempt's own failure past that point is only because this test's
+  // own `runDownload` fake still fails every module on purpose, not because
+  // the rules-changed condition itself escalated.
+  const recapturedBaseline = await readJsonFile<{ rules: { domains: Record<string, string> } }>(baselinePath);
+  const expectedDigest = sha256(Buffer.from(`fake-rules-digest:products:epoch-b`));
+  assert.equal(recapturedBaseline.rules.domains.products, expectedDigest);
 });

@@ -1,15 +1,18 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { jackyunApiTransport } from "../../lib/jackyun/api-plan";
 import { readJsonDurableOr as readJsonFileOr, writeJsonDurable as writeJsonAtomic, readJsonFile } from "../../lib/jackyun/json-file";
 import { withJackyunRunLock } from "../../lib/jackyun/run-lock";
 import { lockBusyMessagePrefixes } from "../../lib/jd/chromium-run-lock";
+import { controlDigest } from "../../lib/jackyun/recovery-control";
 import { jackyunDateContext, jackyunExportFirstPolicyVersion, newJackyunDateContext } from "../../lib/jackyun/run-contract";
-import type { JackyunModule } from "../../lib/jackyun/post-download";
+import { jackyunModuleOrder, type JackyunModule } from "../../lib/jackyun/post-download";
 import { rollingJackyunSalesStartDate } from "../../lib/jackyun/sales-period";
 import { recoveryProtocol, type RecoveryRequest } from "../../lib/jackyun/recovery-control";
-import { collectionPublicationBaseline } from "../../lib/jackyun/publication-baseline";
+import { collectionPublicationBaseline, importRecoveryQuery, importRecoveryScope } from "../../lib/jackyun/publication-baseline";
 import { classifyJackyunPreflightFailure } from "../../lib/jackyun/preflight-failure";
 import { isRetryableJackyunCredentialPreparationFailure } from "../../lib/jackyun/windows-dpapi";
 import { runApiExports, type ApiExportOptions } from "../jackyun-api-export";
@@ -23,6 +26,18 @@ import {
   type JackyunExportFirstPlan,
   type Policy,
 } from "../jackyun-export-first-pipeline";
+
+/** 反审阻断1（方案乙）: the on-disk shape `coordinateWorkbookImport`
+ * (lib/jackyun/import-coordination.ts) itself writes to
+ * `import-checkpoints/<module>.json` -- that module has no exported type for
+ * it (only this file's own private `ImportCheckpoint`), so this runner reads
+ * it with the same loose, locally-defined shape `lib/jackyun/operator-
+ * close.ts` already uses for the identical purpose, rather than exporting a
+ * new type from a file this batch does not otherwise touch. */
+type JackyunImportIdentity = { moduleKey: JackyunModule; runId: string; runDate: string; asOfDate: string; salesStartDate?: string;
+  fileName: string; fileSizeBytes: number; rawFileHash: string; fingerprint: string };
+type JackyunImportCheckpoint = { version: "jackyun-import-checkpoint-v1"; identity: JackyunImportIdentity; identityDigest: string;
+  stage: "uploading" | "complete_intent" | "committed"; uploadId: string | null; batchId: string | null };
 
 /** 反审阻断1 修复: a non-n8n `RecoveryRequest` of `kind: "new"` -- the only
  * variant that needs no execution-id fields at all (`parseRecoveryRequest`
@@ -209,6 +224,17 @@ function isJackyunRunLockBusyError(error: unknown) {
  * branch includes `API_SERVER_CLOCK_*`, which 方案.md §3 item 7's own table
  * requires as an *ordinary* failure here) and must never be consulted for
  * this runner's own needs_human decision. */
+// 反审阻断1（方案乙）C: the import-stage `*_MANUAL_ACTION` codes
+// `reconcileStuckModuleImport`/`importAllSources` cannot resolve themselves
+// (an ambiguous Django recovery result, a rules/scope version that changed
+// with a module already committed, or a historically-successful file since
+// superseded by a later batch) are a fixed fallback bucket -- always
+// needs_human, never retried hourly against the same unresolved ambiguity.
+const jackyunDailyImportManualActionPrefixes = [
+  "JACKYUN_IMPORT_RESULT_MANUAL_ACTION", "JACKYUN_RULES_CHANGED_MANUAL_ACTION",
+  "JACKYUN_RESULT_SUPERSEDED_MANUAL_ACTION", "JACKYUN_SCOPE_VERSION_MANUAL_ACTION",
+];
+
 export function jackyunDailyNeedsHuman(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   if (classifyJackyunPreflightFailure(message) === "automatic") return false;
@@ -220,6 +246,7 @@ export function jackyunDailyNeedsHuman(error: unknown): boolean {
   // failure is an operations-system infra problem, not a jackyun login
   // state, and stays ordinary.
   if (message === "吉客云专用浏览器未完成首次登录配置。") return true;
+  if (jackyunDailyImportManualActionPrefixes.some((prefix) => message.startsWith(prefix))) return true;
   return message.startsWith("waiting_login：") || message.startsWith("API_LOGIN_PAGE_NOT_UNIQUE")
     || message.startsWith("JACKYUN_HTTP_VERIFICATION_REQUIRED") || message.startsWith("JACKYUN_SESSION_RELOGIN_REQUIRED");
 }
@@ -242,8 +269,15 @@ function recognizedFailurePrefix(message: string): string | null {
  * needs_human failure keeps a fixed, non-message-derived code so the
  * downstream 钉钉提醒 (第 2 批) never has to parse free text. */
 function errorClassFor(error: unknown, needsHuman: boolean): string {
-  if (needsHuman) return "MANUAL_ACTION_LOGIN_REQUIRED";
   const message = error instanceof Error ? error.message : String(error);
+  if (needsHuman) {
+    // 反审阻断1（方案乙）C: the import-stage manual-action bucket keeps its
+    // own fixed code, distinct from the login/session bucket's
+    // `MANUAL_ACTION_LOGIN_REQUIRED` -- the 钉钉提醒 处理办法 differs (核对
+    // Django 导入结果/规则版本, not 打开专用浏览器登录).
+    if (jackyunDailyImportManualActionPrefixes.some((prefix) => message.startsWith(prefix))) return "MANUAL_ACTION_IMPORT_RESULT_UNKNOWN";
+    return "MANUAL_ACTION_LOGIN_REQUIRED";
+  }
   return recognizedFailurePrefix(message) ?? "JACKYUN_DAILY_AUTOIMPORT_FAILED";
 }
 
@@ -312,7 +346,7 @@ function policyFrom(raw: { version: string; browser: { downloadDirectory: string
  * every attempt, not only when a fresh plan is created: a policy file that
  * has drifted to an incompatible version must never silently let any step
  * (export, import, verify) proceed on stale assumptions. */
-async function readPolicy(root: string): Promise<Policy> {
+export async function readPolicy(root: string): Promise<Policy> {
   const policy = policyFrom(await readJsonFile<Policy>(path.join(root, "config", "jackyun-export-first-policy.json")));
   if (policy.version !== jackyunExportFirstPolicyVersion) throw new Error("导出策略版本不一致。");
   return policy;
@@ -346,7 +380,7 @@ async function ensureNewPlanReady(root: string, policy: Policy, options: Pick<Ru
   if (!response.ok) throw new Error("运营系统身份或只读数据健康检查未通过。");
 }
 
-async function ensurePlan(root: string, planDate: string, runId: string, now: Date, policy: Policy, options: Pick<RunnerDependencies, "profileReady" | "request">): Promise<DailyPlan> {
+export async function ensurePlan(root: string, planDate: string, runId: string, now: Date, policy: Policy, options: Pick<RunnerDependencies, "profileReady" | "request">): Promise<DailyPlan> {
   const planPath = runPlanPath(root, runId);
   const existing = await readJsonFileOr<DailyPlan | null>(planPath, null);
   if (existing) {
@@ -415,7 +449,7 @@ async function resetUnfinishedApiControllerState(root: string, runId: string) {
  * confirmed, mirroring the legacy n8n `export-all` action's own callbacks
  * byte-for-byte (see tools/jackyun-export-first-pipeline.ts's `action ===
  * "export-all"` branch). */
-async function exportAllSources(root: string, plan: DailyPlan, policy: Policy, deps: RunnerDependencies, heartbeat: Heartbeat) {
+export async function exportAllSources(root: string, plan: DailyPlan, policy: Policy, deps: RunnerDependencies, heartbeat: Heartbeat) {
   await resetUnfinishedApiControllerState(root, plan.runId);
   const eventDirectory = path.join(exportFirstPaths(root).eventRoot, plan.runId);
   const outputRoot = exportFirstPaths(root).outputRoot;
@@ -461,7 +495,185 @@ async function exportAllSources(root: string, plan: DailyPlan, policy: Policy, d
  * at all (`options.dryRun || options.expectedStateToken` at
  * tools/jackyun-download-runner.ts:817). `assertOwned` is required whenever
  * `recoveryRequest` is set (`collectionPublicationBaseline`'s own contract). */
-async function importAllSources(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "now" | "runDownload"> & { assertOwned: () => Promise<void> }) {
+function publicationBaselinePath(root: string, runId: string) {
+  // 反审阻断1（方案乙）D: fixed location `collectionPublicationBaseline`
+  // itself hardcodes -- documented in 方案.md §3.8.
+  return path.join(root, "outputs/jackyun-export-first/publication-baselines", `${runId}.json`);
+}
+
+/** 反审阻断1（方案乙）B: archives the current baseline file (if any) to a
+ * timestamped sibling path and lets the next `collectionPublicationBaseline(
+ * allowCapture: true)` call recreate it from scratch. Safe regardless of how
+ * many modules already committed this run: each module's own Django-side
+ * `state_token` (`ErpReferenceImportScopeHead`/`InventoryImportScopeHead`/
+ * `SalesImportScopeHead`, confirmed one row per module, never a single
+ * shared row) is untouched by a *sibling* module's own commit, and an
+ * already-`"completed"` module's own re-verification
+ * (`verifyRecordedWorkbookPublication`, called from `runJackyunDownload`'s
+ * own `existing.status === "completed"` branch) never reads
+ * `expectedStateToken` at all -- it replays the *stored* checkpoint
+ * identity's own `fingerprint` from that module's original successful
+ * commit, confirmed by reading every field `coordinateWorkbookImport`
+ * receives there. Archiving (never deleting) so the original dated baseline
+ * remains auditable. */
+async function archiveStaleBaseline(root: string, runId: string) {
+  const file = publicationBaselinePath(root, runId);
+  const info = await stat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return null; throw error; });
+  if (!info) return;
+  const archived = `${file}.rules-changed-${Date.now()}-${randomUUID()}.json`;
+  await rename(file, archived);
+}
+
+/** 反审阻断1（方案乙）A: when a not-yet-completed module's own retry can be
+ * proven to have never reached a durable Django state -- `coordinateWorkbookImport`
+ * never wrote its own `import-checkpoints/<module>.json` at all, or it did
+ * but never obtained a real `uploadId` back from the chunk-upload `init` POST
+ * (confirmed: `beforeComplete(uploadId)`, the only writer of a non-null
+ * `uploadId`, is only ever invoked by `performWorkbookUpload` *after* `init`
+ * already returned a real session id -- tools/jackyun-download-runner.ts's
+ * own `await beforeComplete(uploadId)` call site) -- *and* Django's own
+ * `/api/imports/recovery?recovery=result` independently confirms no session
+ * or audit exists for this exact file identity (`reason:
+ * "no_durable_publication_proof"`), this module's prior failure is archived
+ * and the module is retried as if it had never been attempted this run.
+ *
+ * 核实1 (`backend/common/import_recovery.py` reconcile 全部分支，约 :117-147):
+ * `no_durable_publication_proof` is reached only when both `audits` (completed
+ * import-attempt rows) *and* `sessions` (raw-upload-session rows) are empty
+ * for this exact query identity. A session that *did* exist but expired
+ * (`UPLOAD_TTL` = 24h of *no* chunk/complete activity,
+ * `backend/erp_reference/uploads.py` `cleanup_expired`) is deleted outright
+ * -- so `no_durable_publication_proof` cannot by itself distinguish "never
+ * submitted" from "submitted, session later expired and was swept, no
+ * conflicting activity in between". The *local* checkpoint's own `uploadId`
+ * closes this gap: `uploadId` is only ever written locally at the exact
+ * moment Django's own chunk-init POST already returned a real session id, so
+ * a locally-null `uploadId` means this attempt's own client process never
+ * received that id -- and since the retry schedule here is hourly within
+ * the same calendar day (far short of the 24h TTL), Django's session for
+ * that exact init call (if it was ever created) is still live and would
+ * show up as `uncommitted_upload`, never swept into
+ * `no_durable_publication_proof`, during this runner's own retry window.
+ * `uploadId` present locally (a real session id *was* once obtained) is
+ * therefore never treated as safe to archive-and-retry here, matching the
+ * brief's own requirement to stay conservative on that case.
+ *
+ * `inventory`'s own domain additionally supports an explicit server-proven
+ * rejection (`recorded_rejection`, `backend/inventory/recovery.py`'s own
+ * `rejected_upload_proof`) -- `reconcile`'s own docstring on
+ * `recorded_rejection` guarantees nothing can ever commit through a rejected
+ * (`status: "completed"`, no batch) session afterwards, so `status:
+ * "rejected_upload"` is equally safe to archive-and-retry for inventory.
+ * `erp_reference`/`sales` domains never pass `rejected_upload_proof` to
+ * `reconcile` at all (confirmed by reading `backend/erp_reference/recovery.py`
+ * and `backend/sales/recovery.py`), so for products/combos/sales a rejected
+ * session is indistinguishable from any other ambiguous terminal state
+ * (`reason: "session_without_publication_proof"`) and is never treated as
+ * safe here -- only inventory's own explicit `status: "rejected_upload"` is. */
+export async function reconcileStuckModuleImport(root: string, plan: DailyPlan, module: JackyunModule, request: typeof fetch): Promise<void> {
+  const manifestPath = path.join(exportFirstPaths(root).outputRoot, plan.runId, "run-manifest.json");
+  const manifest = await readJsonFileOr<{ modules?: Partial<Record<JackyunModule, { status?: string; sourcePath?: string; sourceSha256?: string }>> } | null>(manifestPath, null);
+  const manifestEntry = manifest?.modules?.[module];
+  if (manifestEntry?.status !== "failed") return;
+  const checkpointPath = path.join(exportFirstPaths(root).outputRoot, plan.runId, "import-checkpoints", `${module}.json`);
+  const checkpoint = await readJsonFileOr<JackyunImportCheckpoint | null>(checkpointPath, null);
+  if (checkpoint) {
+    // The stored checkpoint's own identity is corrupt or inconsistent -- this
+    // is a local data-integrity problem this reconciliation step discovered
+    // on its own, not an ambiguity `coordinateWorkbookImport` would surface
+    // on its own re-read (it would instead throw its own unrelated "原上传或
+    // 文件身份变化" message) -- escalated explicitly here with the bucket-C
+    // prefix instead of leaving it to surface as an unclassified message.
+    if (checkpoint.version !== "jackyun-import-checkpoint-v1" || !checkpoint.identity
+      || controlDigest(checkpoint.identity) !== checkpoint.identityDigest || checkpoint.identity.moduleKey !== module
+      || checkpoint.identity.runId !== plan.runId) {
+      throw new Error(`JACKYUN_IMPORT_RESULT_MANUAL_ACTION：${module} 原导入检查点身份异常，需要人工核查。`);
+    }
+    // A real `uploadId` was once obtained from Django for this identity --
+    // see this function's own docstring for why that rules out archiving.
+    // Falls through to the normal retry path, which already routes through
+    // `coordinateWorkbookImport`'s own (already bucket-C-classified)
+    // recovery-result query.
+    if (checkpoint.uploadId) return;
+  }
+  // No checkpoint at all (coordinateWorkbookImport, and thus any real Django
+  // interaction for this module's upload, was never reached this attempt --
+  // the failure happened earlier, e.g. workbook validation) is trivially
+  // safe without even asking Django; still probes the real identity below
+  // only when a checkpoint exists, since without one there is no rawFileHash/
+  // fileName/fileSizeBytes/fingerprint to query with in the first place.
+  if (!checkpoint) { await archiveStuckModule(root, plan, module, manifest, manifestEntry, checkpointPath); return; }
+  const identity = checkpoint.identity;
+  const query = importRecoveryQuery(module, plan, "result");
+  query.set("fileName", identity.fileName); query.set("fileSizeBytes", String(identity.fileSizeBytes));
+  query.set("rawFileHash", identity.rawFileHash); query.set("fingerprint", identity.fingerprint.startsWith("jky-recovery-v1:")
+    ? (module === "inventory" || module === "inventory_age" ? `inventory:${module === "inventory" ? "stock" : "age"}:${plan.runDate}:${identity.fingerprint}`
+      : module === "products" || module === "combos" ? `erp:${module}:${identity.fingerprint}` : identity.fingerprint)
+    : identity.fingerprint);
+  const response = await request(`${plan.baseUrl}/api/imports/recovery?${query}`, { cache: "no-store", signal: AbortSignal.timeout(30000) });
+  const result = await response.json().catch(() => null) as { ok?: boolean; version?: string; status?: string; reason?: string; scope?: unknown } | null;
+  if (!response.ok || !result || result.ok !== true || result.version !== "import-recovery-query-v1"
+    || !isDeepStrictEqual(result.scope, importRecoveryScope(module, plan))) {
+    throw new Error(`JACKYUN_IMPORT_RESULT_MANUAL_ACTION：${module} 原导入结果查询未通过精确文件和范围核验，需要人工核查。`);
+  }
+  const safeToArchive = result.status === "unknown" && result.reason === "no_durable_publication_proof"
+    || module === "inventory" && result.status === "rejected_upload";
+  if (!safeToArchive) return;
+  await archiveStuckModule(root, plan, module, manifest, manifestEntry, checkpointPath);
+}
+
+async function archiveStuckModule(
+  root: string, plan: DailyPlan, module: JackyunModule,
+  manifest: { modules?: Partial<Record<JackyunModule, unknown>> } | null, manifestEntry: unknown, checkpointPath: string,
+) {
+  const archiveDirectory = path.join(exportFirstPaths(root).outputRoot, plan.runId, `${module}-archived`, `${Date.now()}-${randomUUID()}`);
+  await mkdir(archiveDirectory, { recursive: true });
+  const auditPath = path.join(exportFirstPaths(root).outputRoot, plan.runId, "audit", `${module}.json`);
+  await writeJsonAtomic(path.join(archiveDirectory, "run-manifest-module.json"), manifestEntry);
+  for (const [name, source] of [["checkpoint.json", checkpointPath], ["audit.json", auditPath]] as const) {
+    const exists = await stat(source).then(() => true, () => false);
+    if (exists) await rename(source, path.join(archiveDirectory, name));
+  }
+  if (manifest) {
+    const manifestPath = path.join(exportFirstPaths(root).outputRoot, plan.runId, "run-manifest.json");
+    delete manifest.modules![module];
+    await writeJsonAtomic(manifestPath, manifest);
+  }
+}
+
+/** 反审阻断1 修复: a module whose *previous* attempt already uploaded and
+ * failed (`run-manifest.json` status `"failed"`, same file/same contract)
+ * must retry the exact same already-exported file through
+ * `runJackyunDownload`'s own "verified bound complete retry" path -- without
+ * this, a second attempt with the unchanged file hits "已在本轮登记，但文件
+ * 或输入参数契约不同；不能覆盖或按重复成功跳过。请使用新的 run id。" and the
+ * whole day is stuck (reproduced with the real products fixture against an
+ * unreachable address). `recoverIncompleteModules: true` plus a `kind: "new"`
+ * `recoveryRequest` (see its own docstring above) makes `runImports` compute
+ * a publication baseline (`collectionPublicationBaseline`, `allowCapture:
+ * true` -- a no-op re-read once the baseline file already exists, since
+ * `collectionPublicationBaseline` never consults `allowCapture` once a prior
+ * baseline is found) and thread its `expectedStateToken` through to every
+ * module's `runJackyunDownload` call, which is what unlocks the retry branch
+ * for the real (non-dry-run) pass; the dry-run pass does not need the token
+ * at all (`options.dryRun || options.expectedStateToken` at
+ * tools/jackyun-download-runner.ts:817). `assertOwned` is required whenever
+ * `recoveryRequest` is set (`collectionPublicationBaseline`'s own contract).
+ *
+ * 反审阻断1（方案乙）: before the real import pass, reconciles every
+ * not-yet-completed, previously-failed module against Django's own recovery
+ * query (`reconcileStuckModuleImport`) and archives+clears the ones proven
+ * to have never reached a durable Django state, so the retry below treats
+ * them as a first attempt rather than hitting the "contract differs" guard.
+ * If the publication baseline itself reports `JACKYUN_RULES_CHANGED_
+ * MANUAL_ACTION` (方案乙 B), and no module has committed this run yet, the
+ * stale baseline is archived and recaptured once; if any module has already
+ * committed, this is escalated to needs_human instead of silently
+ * recapturing (方案乙 C's own fallback bucket covers it). */
+export async function importAllSources(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "now" | "runDownload"> & { assertOwned: () => Promise<void> }) {
+  const request = deps.request ?? fetch;
+  for (const module of jackyunModuleOrder) await reconcileStuckModuleImport(root, plan, module, request);
+
   // 反审阻断1 修复 (续): `runImports` itself only ever reads an *existing*
   // publication baseline (`allowCapture: false`, hardcoded at
   // tools/jackyun-export-first-pipeline.ts:296) -- it never creates one.
@@ -471,9 +683,44 @@ async function importAllSources(root: string, plan: DailyPlan, policy: Policy, d
   // consults `allowCapture` once a prior baseline is found, confirmed by
   // reading its own `if (existing) { ...; return existing; }` branch), so
   // this is safe to call unconditionally on every attempt.
-  await collectionPublicationBaseline(root, plan, {
-    allowCapture: true, request: deps.request ?? fetch, baseUrl: plan.baseUrl, assertOwned: deps.assertOwned, at: (deps.now ?? new Date()).toISOString(),
-  });
+  try {
+    await collectionPublicationBaseline(root, plan, {
+      allowCapture: true, request, baseUrl: plan.baseUrl, assertOwned: deps.assertOwned, at: (deps.now ?? new Date()).toISOString(),
+    });
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.startsWith("JACKYUN_RULES_CHANGED_MANUAL_ACTION")) throw error;
+    // 反审阻断1（方案乙）B: safe to archive+recapture only when nothing has
+    // committed yet this run (an already-completed module's own future
+    // re-verification never reads the recaptured token at all, but a module
+    // mid-upload *right now* under the stale token would otherwise race with
+    // a fresh capture -- this runner never calls `importAllSources`
+    // concurrently with itself for the same plan, so "nothing committed yet"
+    // is checked from the manifest, not from any lock-timing assumption.
+    //
+    // A committed module is provably unaffected by recapturing (see this
+    // function's own earlier `archiveStaleBaseline` docstring), but a module
+    // still holding a *pending* import-checkpoint (reconciliation above left
+    // it untouched because it was not provably safe to archive -- e.g. it
+    // already obtained a real `uploadId`) is not: that checkpoint's own
+    // `identity.fingerprint` was computed from the *old* token, and
+    // `coordinateWorkbookImport` rejects a fingerprint mismatch outright
+    // ("原上传或文件身份变化，禁止覆盖导入记录。") on its very next call,
+    // regardless of what Django itself would say -- recapturing while any
+    // such checkpoint exists would turn a resolvable ambiguity into a purely
+    // local, unrecoverable one. So this only ever recaptures when *no*
+    // module has any import-checkpoint file at all left on disk.
+    const manifestPath = path.join(exportFirstPaths(root).outputRoot, plan.runId, "run-manifest.json");
+    const manifest = await readJsonFileOr<{ modules?: Partial<Record<JackyunModule, { status?: string }>> } | null>(manifestPath, null);
+    const anyCommitted = jackyunModuleOrder.some((module) => manifest?.modules?.[module]?.status === "completed");
+    const anyPendingCheckpoint = (await Promise.all(jackyunModuleOrder.map((module) =>
+      stat(path.join(exportFirstPaths(root).outputRoot, plan.runId, "import-checkpoints", `${module}.json`)).then(() => true, () => false),
+    ))).some(Boolean);
+    if (anyCommitted || anyPendingCheckpoint) throw error;
+    await archiveStaleBaseline(root, plan.runId);
+    await collectionPublicationBaseline(root, plan, {
+      allowCapture: true, request, baseUrl: plan.baseUrl, assertOwned: deps.assertOwned, at: (deps.now ?? new Date()).toISOString(),
+    });
+  }
   const dependencies = {
     root, now: () => deps.now ?? new Date(), request: deps.request, runDownload: deps.runDownload,
     assertOwned: deps.assertOwned, recoveryRequest: jackyunDailyRecoveryRequest, recoverIncompleteModules: true,
