@@ -184,6 +184,24 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # needs_human itself already never auto-retries.
         "credentialRiskErrorClasses": frozenset(),
     },
+    "tmall_daily": {
+        # Three independent sources per store (product_daily/promotion_daily/
+        # product_master); no shared daily-notice pairing is defined for this
+        # chain (docs/tmall-daily-task-queue-20261205/方案.md does not mention
+        # a notify step at all -- the needs_human DingTalk alert in that
+        # 方案's own §5 is a separate batch-3 task-table-wide notifier, not a
+        # per-chain notifyPair re-offer).
+        "notifyPair": (),
+        # tmall_daily's needs_human code
+        # (tools/autoimport/tmall-daily-runner.ts's
+        # TMALL_DAILY_LOGIN_MANUAL_ACTION) is not further subdivided into a
+        # "凭据风险、永不重试" tier either -- 方案.md §4 item 5 only distinguishes
+        # needs_human from ordinary retryable failure (including
+        # SOURCE_NOT_READY, which is deliberately ordinary, not needs_human)
+        # for this chain, so this set stays empty; needs_human itself already
+        # never auto-retries.
+        "credentialRiskErrorClasses": frozenset(),
+    },
 }
 
 

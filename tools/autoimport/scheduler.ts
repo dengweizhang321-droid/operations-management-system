@@ -16,6 +16,9 @@ import { jdCustomerServiceAutoimportRoute, jdCustomerServiceAutoimportAccountKey
 import { jdProductsAutoimportRoute, jdProductsAutoimportAccountKeyHeader, jdProductsAutoimportAttemptIdHeader, jdProductsAutoimportChainHeader,
   jdProductsAutoimportCompletedSourcesHeader, jdProductsAutoimportLogicalRunIdHeader, jdProductsAutoimportPlanDateHeader, jdProductsAutoimportRuleKeyHeader,
   jdProductsAutoimportSourcesHeader, type JdProductsAutoimportTask } from "./jd-products-runner";
+import { tmallDailyAutoimportRoute, tmallDailyAutoimportAccountKeyHeader, tmallDailyAutoimportAttemptIdHeader, tmallDailyAutoimportChainHeader,
+  tmallDailyAutoimportCompletedSourcesHeader, tmallDailyAutoimportLogicalRunIdHeader, tmallDailyAutoimportPlanDateHeader, tmallDailyAutoimportRuleKeyHeader,
+  tmallDailyAutoimportSourcesHeader, tmallDailyAutoimportStoreKeyHeader, type TmallDailyAutoimportTask } from "./tmall-daily-runner";
 
 /**
  * Main-thread poller mounted alongside `serveIsolatedHelper` (see
@@ -98,6 +101,15 @@ type ClaimedTask = {
 export const CHAIN_ROUTES: Record<string, {
   workflowKey: string; route: string;
   buildHeaders: (task: ClaimedTask) => Record<string, string> | null;
+  /** 并行调度 (方案.md tmall-daily-task-queue-20261205 §4 item 2): only
+   * `tmall_daily` sets this -- every jd_* chain omits it and keeps running
+   * under the one shared `legacy` slot exactly as before this field existed.
+   * `runInternalTask`'s own `options.slot` routes a tmall_daily task into
+   * that exact store's own Tmall slot (`workflow: "tmall", storeKey:
+   * task.accountKey`, the same slot key a real n8n execution for that store
+   * already uses), and `options.timeoutMs` overrides the hung-runner guard's
+   * default 40 minutes with this chain's own longer single-attempt budget. */
+  runOptions?: (task: ClaimedTask) => { slot?: { workflow: "tmall"; storeKey: string }; timeoutMs?: number };
 }> = {
   jd_logistics: {
     workflowKey: "jd-logistics", route: jdLogisticsAutoimportRoute,
@@ -180,7 +192,39 @@ export const CHAIN_ROUTES: Record<string, {
       };
     },
   },
+  tmall_daily: {
+    // Runs in the claimed store's own per-store Tmall helper slot (see
+    // runOptions below), the same slot the real n8n A/B/C/P/N/M execution
+    // for that store already runs in -- not the shared jd `legacy` slot
+    // every jd_* chain above uses. `workflowKey`/`route` still select which
+    // `isolatedRequestIdentity` workflow and HTTP route the claimed task
+    // dispatches to; `tmallRoutes` in tools/tmall-isolated-helper.ts already
+    // maps every route in that set (including this new one) to workflow
+    // "tmall".
+    workflowKey: "tmall", route: tmallDailyAutoimportRoute,
+    buildHeaders: (task): Record<string, string> | null => {
+      const tmallTask = task as unknown as TmallDailyAutoimportTask;
+      return {
+        [tmallDailyAutoimportLogicalRunIdHeader]: tmallTask.logicalRunId, [tmallDailyAutoimportAttemptIdHeader]: tmallTask.attemptId,
+        [tmallDailyAutoimportRuleKeyHeader]: tmallTask.ruleKey, [tmallDailyAutoimportChainHeader]: tmallTask.chain,
+        [tmallDailyAutoimportAccountKeyHeader]: tmallTask.accountKey, [tmallDailyAutoimportPlanDateHeader]: tmallTask.planDate,
+        [tmallDailyAutoimportSourcesHeader]: tmallTask.sources.join(","),
+        [tmallDailyAutoimportCompletedSourcesHeader]: tmallTask.completedSources.join(","),
+        // Required for the worker's own per-request isolatedRequestIdentity
+        // re-check (see tmallDailyAutoimportStoreKeyHeader's own docstring).
+        [tmallDailyAutoimportStoreKeyHeader]: tmallTask.accountKey,
+      };
+    },
+    // 方案.md §4 item 2 "超时上限按天猫任务单独设定" -- longer than jd's 40-minute
+    // default: up to two gap days' worth of B+C+P (each P has its own
+    // 10-minute hard timeout) plus a possible M run in the same attempt.
+    runOptions: (task) => ({ slot: { workflow: "tmall", storeKey: task.accountKey }, timeoutMs: tmallDailyAutoimportTimeoutMs }),
+  },
 };
+
+/** 方案.md tmall-daily-task-queue-20261205 §4 item 2 "超时上限按天猫任务单独设定
+ * （例如 70 分钟，常量）". */
+export const tmallDailyAutoimportTimeoutMs = 70 * 60_000;
 
 export type SchedulerDependencies = {
   helperPort: number;
@@ -309,7 +353,7 @@ async function claimAndRun(deps: SchedulerDependencies, executionId: string, tas
   const headers = chainRoute.buildHeaders(task);
   if (!headers) return { started: false as const, unknownChain: true as const };
   const fullHeaders: Record<string, string> = { [n8nExecutionIdHeader]: executionId, ...headers };
-  const result = await deps.runInternalTask!({ workflow: chainRoute.workflowKey, executionId }, chainRoute.route, fullHeaders);
+  const result = await deps.runInternalTask!({ workflow: chainRoute.workflowKey, executionId }, chainRoute.route, fullHeaders, chainRoute.runOptions?.(task));
   if (result.status !== "granted") return { started: false as const };
   // Once the internal claim was granted, the attempt has started: a non-ok response here
   // (worker crash, invalid headers, helper_slot_unavailable) is a real failure already reported
@@ -412,16 +456,26 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
       // claim call entirely this tick rather than making (and likely failing)
       // another request every 10 seconds.
       if (Date.now() < backoff.nextAllowedClaimAt) return;
-      // 并行调度 反审 应修1 (方案.md §3 item 3): predict, from this same
-      // `/health` read, every browserGroup whose helper slot claim would be
-      // refused right now (see jdGroupClaimWouldBeRefused's own doc for the
-      // exact admission this mirrors) -- excluded *before* ever asking the
-      // backend to claim, so a group that cannot actually run never spends
-      // an AutomationAttempt or the abandon retry delay on work that was
-      // never going to start. Every chain in CHAIN_ROUTES today shares
-      // legacySlotBrowserGroup ("jd"); a future Tmall-store group would add
-      // its own `tmallGroupClaimWouldBeRefused(health, storeKey)` check here.
-      const excludeBrowserGroups = jdGroupClaimWouldBeRefused(health) ? [legacySlotBrowserGroup] : [];
+      // 并行调度 反审 应修1 (方案.md §3 item 3 / tmall-daily-task-queue-20261205
+      // §4 item 2): predict, from this same `/health` read, every
+      // browserGroup whose helper slot claim would be refused right now --
+      // excluded *before* ever asking the backend to claim, so a group that
+      // cannot actually run never spends an AutomationAttempt or the abandon
+      // retry delay on work that was never going to start. The `jd` group
+      // (every jd_* chain) uses `jdGroupClaimWouldBeRefused`; each Tmall
+      // store's own group (browserGroup === storeKey for tmall_daily's
+      // rules) uses `tmallGroupClaimWouldBeRefused(health, storeKey)`
+      // instead -- only every storeKey this same `/health` read already
+      // reports a slot for needs checking at all: an absent slot can never
+      // be refused (tmallGroupClaimWouldBeRefused's own step 1 requires an
+      // existing slot under that exact key), so a Tmall store with no slot
+      // at all is simply never excluded here.
+      const tmallStoreKeysWithSlots = [...new Set((health.storeExecutions ?? [])
+        .map(slot => slot.storeKey).filter((storeKey): storeKey is string => storeKey !== null))];
+      const excludeBrowserGroups = [
+        ...(jdGroupClaimWouldBeRefused(health) ? [legacySlotBrowserGroup] : []),
+        ...tmallStoreKeysWithSlots.filter(storeKey => tmallGroupClaimWouldBeRefused(health, storeKey)),
+      ];
       let task: ClaimedTask | null;
       try {
         task = await claimBackendTask(deps, backendBaseUrl, excludeBrowserGroups);

@@ -127,6 +127,66 @@
       "schedule": { "kind": "daily", "at": "10:18" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
       "enabled": true
+    },
+    {
+      "ruleKey": "tmall-yijiu-daily",
+      "chain": "tmall_daily",
+      "accountKey": "tmall-yijiu",
+      "browserGroup": "tmall-yijiu",
+      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "schedule": { "kind": "daily", "at": "11:00" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "tmall-lili-daily",
+      "chain": "tmall_daily",
+      "accountKey": "tmall-lili",
+      "browserGroup": "tmall-lili",
+      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "schedule": { "kind": "daily", "at": "11:10" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "tmall-tuofeng-daily",
+      "chain": "tmall_daily",
+      "accountKey": "tmall-tuofeng",
+      "browserGroup": "tmall-tuofeng",
+      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "schedule": { "kind": "daily", "at": "11:20" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "tmall-cuizhiwang-daily",
+      "chain": "tmall_daily",
+      "accountKey": "tmall-cuizhiwang",
+      "browserGroup": "tmall-cuizhiwang",
+      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "schedule": { "kind": "daily", "at": "11:30" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "tmall-masitu-daily",
+      "chain": "tmall_daily",
+      "accountKey": "tmall-masitu",
+      "browserGroup": "tmall-masitu",
+      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "schedule": { "kind": "daily", "at": "11:40" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
+    },
+    {
+      "ruleKey": "tmall-yiyong-daily",
+      "chain": "tmall_daily",
+      "accountKey": "tmall-yiyong",
+      "browserGroup": "tmall-yiyong",
+      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "schedule": { "kind": "daily", "at": "11:50" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "enabled": true
     }
   ]
 }

@@ -126,6 +126,8 @@ import { jdCustomerServiceAutoimportRoute, parseJdCustomerServiceAutoimportTaskH
   type ReportAbandonEvent as JdCustomerServiceReportAbandonEvent, type ReportFinalEvent as JdCustomerServiceReportFinalEvent, type ReportSourceEvent as JdCustomerServiceReportSourceEvent } from "./autoimport/jd-customer-service-runner";
 import { jdProductsAutoimportRoute, jdProductsHelperRequestError, parseJdProductsAutoimportTaskHeaders, runJdProductsAutoimportTask, AttemptNotCurrent as JdProductsAttemptNotCurrent,
   type ReportAbandonEvent as JdProductsReportAbandonEvent, type ReportFinalEvent as JdProductsReportFinalEvent, type ReportSourceEvent as JdProductsReportSourceEvent } from "./autoimport/jd-products-runner";
+import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, parseTmallDailyAutoimportTaskHeaders, runTmallDailyAutoimportTask, AttemptNotCurrent as TmallDailyAttemptNotCurrent,
+  type ReportAbandonEvent as TmallDailyReportAbandonEvent, type ReportFinalEvent as TmallDailyReportFinalEvent, type ReportSourceEvent as TmallDailyReportSourceEvent } from "./autoimport/tmall-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
@@ -206,7 +208,7 @@ export type TmallProfileStatus = "ready" | "missing" | "invalid";
 
 type TmallPipelineErrorCode = "SOURCE_NOT_READY" | "INVALID_SOURCE_FILE" | "DOWNLOAD_FAILED";
 
-class TmallPipelineError extends Error {
+export class TmallPipelineError extends Error {
   readonly code: TmallPipelineErrorCode;
 
   constructor(code: TmallPipelineErrorCode, message: string) {
@@ -590,7 +592,7 @@ async function getActualDates(baseUrl: string, store: TmallStore, startDate: str
   return actualDates as string[];
 }
 
-async function planCommand(argv: string[]) {
+export async function planCommand(argv: string[]) {
   const storeKey = cliValue(argv, "--store-key") ?? "tmall-yijiu";
   const store = await getTmallStore(storeKey);
   const { startDate, endDate } = resolveTmallDailyPlanRange({
@@ -740,7 +742,7 @@ export function getTmallPromotionStageOptions(
   };
 }
 
-async function fetchCommand(argv: string[], expectedStoreKey?: string) {
+export async function fetchCommand(argv: string[], expectedStoreKey?: string) {
   const encodedPlan = cliValue(argv, "--plan-base64");
   if (!encodedPlan) throw new Error("fetch 阶段缺少 --plan-base64");
   const planPath = await artifactPathFromBase64(encodedPlan, "plan-");
@@ -806,7 +808,7 @@ async function fetchCommand(argv: string[], expectedStoreKey?: string) {
   };
 }
 
-async function importCommand(argv: string[], expectedStoreKey?: string) {
+export async function importCommand(argv: string[], expectedStoreKey?: string) {
   const encodedManifest = cliValue(argv, "--manifest-base64");
   if (!encodedManifest) throw new Error("import 阶段缺少 --manifest-base64");
   const manifestPath = await artifactPathFromBase64(encodedManifest, "manifest-");
@@ -1565,7 +1567,15 @@ async function serveCommand(argv: string[]) {
     const jdLogisticsRoutes = ["/jd-logistics/plan", "/jd-logistics/run", "/jd-logistics/verify", "/jd-logistics/notify", "/jd-logistics/release", jdLogisticsAutoimportRoute];
     const jdProductsRoutes = [jdProductsAutoimportRoute];
     const tmallWarehouseRoutes = ["/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
-    if (request.method !== "POST" || ![...tmallRoutes, ...jackyunRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
+    // 并行调度 (方案.md tmall-daily-task-queue-20261205 §4 item 2): the
+    // task-queue autoimport route for this store's own Tmall slot. Listed
+    // separately from `tmallRoutes` above (not a `HelperRoute`, and -- like
+    // `jdProductsAutoimportRoute` -- dispatched as a single self-contained
+    // route, never through the A/B/C/P/N/M stage machine) but still maps to
+    // `workflow: "tmall"` via `tmallDailyRoutes.includes` below, the same as
+    // every real n8n Tmall route.
+    const tmallDailyRoutes = [tmallDailyAutoimportRoute];
+    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
       reply(404, { ok: false, error: "not_found" });
       return;
     }
@@ -1578,6 +1588,7 @@ async function serveCommand(argv: string[]) {
     const isJdLogistics = jdLogisticsRoutes.includes(request.url ?? "");
     const isJdProducts = jdProductsRoutes.includes(request.url ?? "");
     const isTmallWarehouse = tmallWarehouseRoutes.includes(request.url ?? "");
+    const isTmallDaily = tmallDailyRoutes.includes(request.url ?? "");
     const workflow = isJackyun ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
     if (activeWorkflow && activeWorkflow !== workflow) {
       reply(409, { ok: false, error: "workflow_conflict", activeWorkflow });
@@ -1590,6 +1601,8 @@ async function serveCommand(argv: string[]) {
       : null;
     const requestStateError = isTmallWarehouse
       ? warehouseHelperError(stage, busy, request.url!, requestExecutionId, claimedTmallWarehouseExecutionId)
+      : isTmallDaily
+      ? tmallDailyHelperRequestError(busy, request.url!, requestExecutionId, claimedTmallExecutionId)
       : isJdLogistics
       ? jdLogisticsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdLogisticsExecutionId)
       : isJdProducts
@@ -1958,6 +1971,50 @@ async function serveCommand(argv: string[]) {
           }
         }
         inactivityReaper?.arm();
+      } else if (request.url === tmallDailyAutoimportRoute) {
+        // 并行调度 (方案.md tmall-daily-task-queue-20261205 §4 item 2): single
+        // self-contained route in this store's own Tmall worker thread --
+        // same shape as jdProductsAutoimportRoute above, never driving the
+        // A/B/C/P/N/M stage machine (tmallStageAfterRoute/helperRequestError)
+        // the rest of this `workflow === "tmall"` branch uses for a real n8n
+        // execution. tmallDailyHelperRequestError already confirmed this is
+        // a fresh claim for `claimedTmallExecutionId`/`claimedTmallStoreKey`
+        // before this branch is ever reached.
+        const task = parseTmallDailyAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
+        if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
+        else {
+          stage = "running";
+          tmallBrowserMayBeOpen = true;
+          const autoimportBaseUrl = process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
+          const autoimportApi = async (path: string, body: unknown) => {
+            const response = await fetch(`${autoimportBaseUrl}${path}`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
+              headers: { accept: "application/json", "content-type": "application/json", origin: autoimportBaseUrl }, body: JSON.stringify(body) });
+            if (response.status === 409) {
+              // Mirrors every other chain runner's own handler above: only
+              // the specific `attempt_not_current` upstream code means this
+              // attempt has been superseded and must stop with no further
+              // reports at all.
+              const responseBody = await response.json().catch(() => null) as { upstreamCode?: unknown } | null;
+              if (responseBody?.upstreamCode === "attempt_not_current") throw new TmallDailyAttemptNotCurrent();
+              throw new Error("TMALL_DAILY_AUTOIMPORT_BACKEND_CALL_CONFLICT");
+            }
+            if (!response.ok) throw new Error("TMALL_DAILY_AUTOIMPORT_BACKEND_CALL_FAILED");
+          };
+          try {
+            const result = await runTmallDailyAutoimportTask(task, {
+              root: projectRoot,
+              report: async event => autoimportApi(`/api/workflow/autoimport/report`, event satisfies TmallDailyReportSourceEvent | TmallDailyReportFinalEvent | TmallDailyReportAbandonEvent),
+              heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
+            });
+            stage = "completed";
+            reply(200, { ok: true, workflow: "tmall", ...result });
+          } catch (error) {
+            if (error instanceof TmallDailyAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "tmall", outcome: "abandoned_attempt_not_current" }); }
+            else throw error;
+          }
+        }
+        inactivityReaper?.clear();
+        scheduleOneShotServerClose(server, 500);
       } else if (request.url === "/jd/plan") {
         jdPlan = await planJdN8nRun({
           now: planTime,

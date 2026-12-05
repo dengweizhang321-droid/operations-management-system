@@ -252,11 +252,24 @@ class LoadRulesTests(TestCase):
     def test_real_rules_file_has_browser_group_on_every_rule(self):
         # The checked-in autoimport_rules.json (not the test module's inline
         # RULES fixture) -- every one of the five already-migrated jd_* chains'
-        # rules must carry an explicit browserGroup="jd" (方案.md §3 item 1:
-        # one shared Chromium login directory for every jd_* chain/account).
+        # rules carries an explicit browserGroup="jd" (方案.md jd-logistics-
+        # task-queue-20261203 §3 item 1: one shared Chromium login directory
+        # for every jd_* chain/account), and every tmall_daily rule carries
+        # its own store's browserGroup (方案.md tmall-daily-task-queue-
+        # 20261205 §3 item 1: one group per Tmall store, six stores).
         rules = autoimport.load_rules()
         self.assertTrue(rules)
-        self.assertEqual({rule["browserGroup"] for rule in rules}, {"jd"})
+        jd_groups = {rule["browserGroup"] for rule in rules if rule["chain"] != "tmall_daily"}
+        self.assertEqual(jd_groups, {"jd"})
+        tmall_groups = {rule["browserGroup"] for rule in rules if rule["chain"] == "tmall_daily"}
+        self.assertEqual(tmall_groups, {
+            "tmall-yijiu", "tmall-lili", "tmall-tuofeng", "tmall-cuizhiwang", "tmall-masitu", "tmall-yiyong",
+        })
+        # browserGroup === accountKey for every tmall_daily rule (方案.md §4
+        # item 1 "accountKey = storeKey，browserGroup = storeKey").
+        for rule in rules:
+            if rule["chain"] == "tmall_daily":
+                self.assertEqual(rule["browserGroup"], rule["accountKey"])
 
     def test_rejects_invalid_browser_group(self):
         for bad_group in ("", "JD", "1jd", "jd store", "jd/store"):

@@ -258,7 +258,12 @@ test("并行调度 反审 应修1: a Tmall slot held by this scheduler's own tas
   const { deps: schedulerDeps } = deps(request, runInternalTask);
   await pollOnce(schedulerDeps, "http://localhost:3000", newClaimBackoffState(), new Set());
   const claimCalls = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/claim"));
-  assert.ok(claimCalls.every(call => !(call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.length));
+  // "jd" itself is not excluded by a task-queue-origin Tmall slot (the
+  // carve-out this test is named for) -- tmall-daily-task-queue-20261205 §4
+  // item 2 separately excludes that exact busy store's own group
+  // ("tmall-lili"), which is correct and orthogonal to this test's claim:
+  // this scenario's queued task is for "jd" regardless.
+  assert.ok(claimCalls.every(call => !(call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes("jd")));
   const abandoned = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/report"));
   assert.deepEqual(abandoned, []);
   assert.deepEqual(started, ["autoimport-run-jd-run-jd-attempt"]);
@@ -288,6 +293,51 @@ test("tmallGroupClaimWouldBeRefused: blocked by this exact store's own slot, or 
   assert.equal(tmallGroupClaimWouldBeRefused(healthBody({ storeExecutions: [{ storeKey: null, workflow: "jackyun" }] }), "tmall-lili"), true);
   // Legacy slot held by this scheduler's own jd task-queue work does not block.
   assert.equal(tmallGroupClaimWouldBeRefused(healthBody({ storeExecutions: [{ storeKey: null, workflow: "jd-logistics", taskQueue: true }] }), "tmall-lili"), false);
+});
+
+test("并行调度 (tmall-daily-task-queue-20261205 §4 item 2): a busy Tmall store slot excludes exactly that store's own browserGroup from the claim request, a different store's group still claims", async () => {
+  const started: string[] = [];
+  const runInternalTask: SchedulerDependencies["runInternalTask"] = async identity => {
+    started.push(identity.executionId);
+    return { status: "granted", response: { status: 200, body: { outcome: "finished" } } };
+  };
+  const { request, calls } = fakeRequest({
+    // tmall-yijiu's own real n8n execution already holds that store's slot
+    // (taskQueue absent) -- its own browserGroup ("tmall-yijiu") must be
+    // excluded from the claim request itself, the same TOCTOU-avoidance the
+    // "jd" group already gets from jdGroupClaimWouldBeRefused.
+    healthQueue: [healthBody({ storeExecutions: [{ storeKey: "tmall-yijiu", workflow: "tmall", taskQueue: false }] })],
+    claimQueue: [
+      task({ logicalRunId: "run-tmall-yijiu", browserGroup: "tmall-yijiu", chain: "tmall_daily", accountKey: "tmall-yijiu" }),
+      task({ logicalRunId: "run-tmall-lili", browserGroup: "tmall-lili", chain: "tmall_daily", accountKey: "tmall-lili" }),
+      null,
+    ],
+  });
+  const { deps: schedulerDeps } = deps(request, runInternalTask);
+  await pollOnce(schedulerDeps, "http://localhost:3000", newClaimBackoffState(), new Set());
+  const claimCalls = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/claim"));
+  assert.ok(claimCalls.every(call => (call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes("tmall-yijiu")));
+  assert.ok(claimCalls.every(call => !(call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.includes("tmall-lili")));
+  const abandoned = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/report"));
+  assert.deepEqual(abandoned, []); // The excluded store's task was never offered by the fake backend at all; nothing to abandon.
+  assert.deepEqual(started, ["autoimport-run-tmall-lili-run-tmall-lili-attempt"]);
+});
+
+test("并行调度: a Tmall store with no slot at all in /health is never excluded (tmallGroupClaimWouldBeRefused's own step 1 requires an existing slot)", async () => {
+  const started: string[] = [];
+  const runInternalTask: SchedulerDependencies["runInternalTask"] = async identity => {
+    started.push(identity.executionId);
+    return { status: "granted", response: { status: 200, body: { outcome: "finished" } } };
+  };
+  const { request, calls } = fakeRequest({
+    healthQueue: [healthBody()], // No store slots at all.
+    claimQueue: [task({ logicalRunId: "run-tmall-yijiu", browserGroup: "tmall-yijiu", chain: "tmall_daily", accountKey: "tmall-yijiu" }), null],
+  });
+  const { deps: schedulerDeps } = deps(request, runInternalTask);
+  await pollOnce(schedulerDeps, "http://localhost:3000", newClaimBackoffState(), new Set());
+  const claimCalls = calls.filter(call => call.url.endsWith("/api/workflow/autoimport/claim"));
+  assert.ok(claimCalls.every(call => !(call.body as { excludeBrowserGroups?: string[] }).excludeBrowserGroups?.length));
+  assert.deepEqual(started, ["autoimport-run-tmall-yijiu-run-tmall-yijiu-attempt"]);
 });
 
 test("并行调度: maintenance drain stops the claim loop entirely, even with in-flight budget remaining", async () => {
