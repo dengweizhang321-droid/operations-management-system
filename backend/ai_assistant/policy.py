@@ -17,9 +17,19 @@ from .control_models import AiDataRevision, AiWriteAuthority
 
 
 class AiError(Exception):
-    def __init__(self, message="AI 请求无效", code="invalid_request", status=400):
+    def __init__(self, message="AI 请求无效", code="invalid_request", status=400, *, pre_dispatch=False):
         super().__init__(message)
         self.code, self.status = code, status
+        # Set only by callers that can prove this exact error was raised
+        # before any business call left the process (contract 4.4's "工具
+        # 名不在目录、参数校验失败、权限拒绝" row) -- never inferred from
+        # `code`/`status` alone, since the same access_denied/400 shapes are
+        # also used for genuinely unknown-effect failures elsewhere. Read
+        # only by pi_codex.mcp() to decide whether a tools/call refusal may
+        # settle as a normal MCP isError result instead of an unknown/
+        # freeze outcome; every other caller ignores it, so this is purely
+        # additive.
+        self.pre_dispatch = pre_dispatch
 
 
 def canonical(value):

@@ -268,7 +268,7 @@ def _tool(payload, op, principal):
         from .pi_models import PiExport
         if not PiExport.objects.filter(id=identifier(args.get("exportId")), operation=op).exists():
             raise AiError("导出不属于当前 Pi 操作", "access_denied", 403)
-    _, entries = catalog(principal, op)
+    all_entries, entries = catalog(principal, op)
     if name not in {entry["name"] for entry in entries}:
         raise AiError("Pi 工具不在当前授权目录", "access_denied", 403)
     from . import pi_native
@@ -305,10 +305,10 @@ def _tool(payload, op, principal):
             # an unknown write or authorize a second action identity.
             result = {"ok": False, "error": {"code": error.code, "message": "业务动作准备未完成，请查看原意图与动作卡。"}}
         return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
-    return _central_readonly(name, args, op, principal, payload["requestId"])
+    return _central_readonly(name, args, op, principal, payload["requestId"], catalog_entries=all_entries)
 
 
-def _central_readonly(name, args, op, principal, request_id):
+def _central_readonly(name, args, op, principal, request_id, *, catalog_entries=None):
     """The central-readonly-tool branch _tool() used to end with inline
     (contract 4.1: "把 `_tool` 末段... 抽成 `_central_readonly`"). Pulled
     out as its own function so pi_codex.mcp()'s tools/call (contract 4.3)
@@ -318,15 +318,40 @@ def _central_readonly(name, args, op, principal, request_id):
     principal rather than re-deriving a second copy of this logic. _tool()
     itself now only reaches here after its own pi_native/pi_business branches
     have already ruled themselves out, so Pi's own behavior is unchanged.
+
+    `catalog_entries` lets a caller that already paged through catalog()
+    once this same round (pi_gateway._tool, which needs the full entry list
+    itself to resolve name's branch before ever reaching here) hand that
+    same list back in instead of this function calling catalog() a second
+    time (second-review finding: _tool used to call catalog() once for its
+    own routing and _central_readonly called it again for the exact same
+    principal/op pair). pi_codex.mcp() has no earlier catalog() call of its
+    own to reuse, so it always leaves this None and gets the original
+    single internal catalog() call.
     """
     from . import pi_selection
-    selection = pi_selection.for_operation(op)
-    args = pi_selection.bind_arguments(name, args, selection, op.session_id)
+    try:
+        selection = pi_selection.for_operation(op)
+        args = pi_selection.bind_arguments(name, args, selection, op.session_id)
+    except AiError as error:
+        # Contract 4.4 / review finding: a rejection raised before any
+        # business call has left this process (shop-selection fencing,
+        # argument-shape validation) is a known result, not an unknown
+        # effect -- marked here, at the one place that actually knows this
+        # exception was raised ahead of transport.execute_tool below, so
+        # pi_codex.mcp() can settle it as an ordinary MCP isError result
+        # instead of letting it unwind into pi_gateway.execute()'s unknown/
+        # freeze path. _tool() (Pi's own caller) never inspects this flag --
+        # it still lets the same AiError propagate exactly as before, so
+        # Pi's behavior is unchanged.
+        error.pre_dispatch = True
+        raise
     # Catalog lookup may have blocked while the user stopped. No business call
     # has been sent yet, so this refusal is known rather than an unknown effect.
     service.principal_for_work(op)
-    all_entries, _ = catalog(principal, op)
-    readonly_catalog = [entry for entry in all_entries if "pi_agent" in entry.get("execution", {}).get("allowedSurfaces", [])]
+    if catalog_entries is None:
+        catalog_entries, _ = catalog(principal, op)
+    readonly_catalog = [entry for entry in catalog_entries if "pi_agent" in entry.get("execution", {}).get("allowedSurfaces", [])]
     result = transport.execute_tool(name, args, principal, surface="pi_agent", request_id=op.id,
         provider_call_id=request_id, policy_digest=digest(readonly_catalog),
         single_shop=selection is not None)

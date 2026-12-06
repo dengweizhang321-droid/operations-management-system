@@ -37,7 +37,15 @@ from .policy import AiError, canonical, passive
 # binary-capable export file, so it is excluded from the catalog Codex ever
 # sees -- not merely refused at call time, excluded, so it also never shows
 # up as something the model could plan around and then fail to use.
-CODEX_MCP_EXCLUDED = {"get_pi_dataset_export"}
+# start_pi_dataset_export is excluded alongside get_pi_dataset_export for
+# the same reason (review finding): it only ever hands back an exportId for
+# an async export whose completed file get_pi_dataset_export would
+# otherwise return -- with get_pi_dataset_export already excluded, letting
+# a Codex session start an export it can never retrieve through MCP would
+# just let the model plan around a dead end (burn the export quota/rows
+# budget on a result it can never see), the exact outcome excluding
+# get_pi_dataset_export alone was already meant to prevent.
+CODEX_MCP_EXCLUDED = {"start_pi_dataset_export", "get_pi_dataset_export"}
 
 # contract 4.2's tool_policy whitelist: the seven function tools Codex
 # 0.172.0's own exec runtime always offers (containers/pi-agent/codex-
@@ -355,8 +363,23 @@ def mcp(payload, op, principal):
     """
     service.principal_for_work(op)
     request = payload.get("mcp")
+    # Second-review fix (contract 4.4): every rejection below this point and
+    # down through the "MCP 方法不支持" branch used to `raise AiError(...)`.
+    # Each one is a known, well-formed refusal decided entirely in this
+    # process before any business call ever left it -- exactly the same
+    # "known rejection, not an unknown effect" category contract 4.4's own
+    # table already puts the out-of-catalog-name case (just below) in. A
+    # raised AiError here has no handler of its own: it unwinds straight
+    # into pi_gateway.execute()'s except block, which cannot tell a known,
+    # pre-dispatch refusal apart from a genuinely unknown provider/transport
+    # failure and freezes the whole session either way (self-inflicted
+    # denial of service on the very first malformed MCP request). Every one
+    # of these now returns a normal completed MCP result instead, the same
+    # way the out-of-catalog branch below already did and the same way
+    # _reject() already keeps model_relay's own known rejections out of
+    # that except block.
     if not isinstance(request, dict):
-        raise AiError("Codex MCP 请求无效", "pi_codex_mcp_method", 400)
+        return _mcp_method_error(), {}, ""
     method = request.get("method")
     if method == "tools/list":
         entries = mcp_catalog(principal, op)
@@ -367,10 +390,10 @@ def mcp(payload, op, principal):
     if method == "tools/call":
         params = request.get("params")
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
-            raise AiError("Codex MCP 调用无效", "pi_codex_mcp_method", 400)
+            return _mcp_call_error("Codex MCP 调用参数无效"), {}, ""
         name, arguments = params["name"], params.get("arguments", {})
         if not isinstance(arguments, dict):
-            raise AiError("Codex MCP 调用无效", "pi_codex_mcp_method", 400)
+            return _mcp_call_error("Codex MCP 调用参数无效"), {}, ""
         if name not in {entry["name"] for entry in mcp_catalog(principal, op)}:
             # A tool name outside the catalog this same call just re-derived
             # is a known, well-formed MCP refusal (contract 4.3: "返回 MCP
@@ -381,6 +404,7 @@ def mcp(payload, op, principal):
             return {"status": 200, "contentType": "application/json", "json": {
                 "content": [{"type": "text", "text": "工具不在授权目录"}], "isError": True}}, {}, ""
         from . import pi_native
+        from .policy import mutation
         # Contract 4.3: "按发起人身份、店铺选择和角色重新判断" -- re-verifies
         # the same supplied admission fence pi_gateway.execute() already
         # checked once for the whole codex_mcp dispatch, but this time
@@ -389,9 +413,77 @@ def mcp(payload, op, principal):
         # point parses it out of `mcp.params`). A tree/mode change between
         # the outer admission check and this specific call is still caught
         # here rather than only at the next gateway round.
-        pi_native.authorize(op, payload.get("admission"), kind="tool", name=name, lock=True)
+        #
+        # First-review fix: authorize(..., lock=True) runs a PostgreSQL
+        # SELECT FOR UPDATE and must execute inside a transaction. The
+        # gateway view (pi_views.py) does not wrap each request in one, so
+        # an un-wrapped call here raised TransactionManagementError on every
+        # tools/call -- caught by execute()'s own except block as an
+        # unknown result, freezing the session on every single MCP tool
+        # invocation. mutation() is the same bare transaction wrapper
+        # pi_gateway._tool (pi_gateway.py) already uses around its own
+        # authorize(..., lock=True) calls for the identical reason.
+        try:
+            with mutation():
+                pi_native.authorize(op, payload.get("admission"), kind="tool", name=name, lock=True)
+        except AiError as error:
+            # Second-review fix (contract 4.4): a permission refusal here is
+            # decided entirely inside authorize() itself, before
+            # _central_readonly ever calls transport.execute_tool below --
+            # no business call has left this process yet, so (like the
+            # out-of-catalog branch above) this is a known rejection, never
+            # an unknown effect. Scoped to AiError only: PiWorkCanceled (a
+            # user stop) is a subclass but must keep propagating through
+            # execute()'s own cancellation handling rather than settle as a
+            # tool-call error here.
+            if isinstance(error, service.PiWorkCanceled):
+                raise
+            return _mcp_call_error(str(error)), {}, ""
         service.principal_for_work(op)
-        result, _, _ = pi_gateway._central_readonly(name, arguments, op, principal, payload["requestId"])
+        try:
+            result, _, _ = pi_gateway._central_readonly(name, arguments, op, principal, payload["requestId"])
+        except AiError as error:
+            # pre_dispatch is set only by _central_readonly itself, only on
+            # the exact exceptions it raises before transport.execute_tool
+            # (shop-selection fencing, argument-shape validation) -- never
+            # inferred from code/status, since the same shapes are reused
+            # for genuinely unknown-effect failures (e.g. "Pi 工具审计不可
+            # 用") after the business call has already gone out. Anything
+            # without that flag re-raises unchanged and still freezes,
+            # exactly like today.
+            if not getattr(error, "pre_dispatch", False) or isinstance(error, service.PiWorkCanceled):
+                raise
+            return _mcp_call_error(str(error)), {}, ""
         return {"status": 200, "contentType": "application/json", "json": {
             "content": result["content"], "isError": result["details"].get("ok") is False}}, {}, ""
-    raise AiError("MCP 方法不支持", "pi_codex_mcp_method", 400)
+    # codex-forwarder.mjs (containers/pi-agent/codex-forwarder.mjs) already
+    # answers any method other than tools/list/tools/call itself (JSON-RPC
+    # "method not found") and never forwards one here -- this branch is
+    # unreachable in the real container wire path, kept only as defense in
+    # depth against a forwarder change or a malformed internal retry. Same
+    # reasoning as the isinstance(request, dict) check above: a completed,
+    # non-freezing result rather than a raise.
+    return _mcp_method_error(), {}, ""
+
+
+def _mcp_call_error(text):
+    """A tools/call result the real codex-forwarder.mjs route already knows
+    how to relay untouched (contract 4.3's own tools/call return shape) --
+    used by every pre-dispatch tools/call rejection in mcp() above so none
+    of them has to duplicate this shape inline.
+    """
+    return {"status": 200, "contentType": "application/json", "json": {
+        "content": [{"type": "text", "text": text}], "isError": True}}
+
+
+def _mcp_method_error():
+    """A request this module cannot even identify as tools/list or
+    tools/call (malformed `mcp` field, or a method codex-forwarder.mjs
+    should already have intercepted -- see its own call site above).
+    Contract 4.3's own return shape is only ever defined for tools/list and
+    tools/call; this has no tool-call content of its own to report, so it
+    reports the same plain error-code JSON model_relay's _reject() already
+    uses for its own pre-dispatch rejections instead of inventing a second
+    shape for the one other kind of known, pre-dispatch MCP refusal.
+    """
+    return {"status": 200, "contentType": "application/json", "json": {"error": "pi_codex_mcp_method"}}

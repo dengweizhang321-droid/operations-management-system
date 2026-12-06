@@ -210,11 +210,18 @@ def _codex_tool_event_extra(data):
     tool_name = data.get("toolName")
     if tool_name == "exec_command":
         command = data.get("command")
-        output = data.get("output")
+        output = data.get("output") if isinstance(data.get("output"), str) else ""
+        truncated = len(output) > _OUTPUT_FIELD_TAIL_LIMIT
         return {
             "command": (command if isinstance(command, str) else "")[:_COMMAND_FIELD_LIMIT],
             "exitCode": data.get("exitCode") if isinstance(data.get("exitCode"), int) else None,
-            "output": (output if isinstance(output, str) else "")[-_OUTPUT_FIELD_TAIL_LIMIT:],
+            "output": output[-_OUTPUT_FIELD_TAIL_LIMIT:],
+            # Second-review fix (contract 4.7 / 2): mirrors the same
+            # truncated/originalLength shape the system_tool arguments/
+            # result summary below now always attaches on overflow, so a
+            # reader cannot mistake a tail-clipped command output for the
+            # complete one.
+            **({"truncated": True, "originalLength": len(output)} if truncated else {}),
             "status": data.get("status"),
         }
     if tool_name == "file_change":
@@ -226,22 +233,12 @@ def _codex_tool_event_extra(data):
                     safe_changes.append({"path": str(change.get("path", ""))[:512], "kind": change.get("kind")})
         return {"changes": safe_changes}
     if tool_name == "system_tool":
-        from .policy import passive as _passive_system_tool_field
         arguments, result = data.get("arguments"), data.get("result")
-        # Contract 4.7: "arguments（≤8 KiB...）"/"result（≤8 KiB...）" -- a
-        # tighter per-field cap than the 64 KiB ingest() applies to the
-        # whole event afterward. Each is checked on its own (not merely
-        # relying on the outer 64 KiB check, which would let one of them
-        # eat the other's entire budget).
-        if arguments is not None:
-            _passive_system_tool_field(arguments, 8 * 1024)
-        if result is not None:
-            _passive_system_tool_field(result, 8 * 1024)
         return {
             "tool": str(data.get("name", "") or "")[:160],
             "server": str(data.get("server", "") or "")[:160],
-            "arguments": arguments,
-            "result": result,
+            "arguments": _system_tool_field_summary(arguments),
+            "result": _system_tool_field_summary(result),
             # Contract 4.7: "error（≤2000，只记文本）" -- unlike arguments/
             # result (kept as JSON), a tool-call error is recorded as text
             # only, never the original structured error object.
@@ -249,6 +246,38 @@ def _codex_tool_event_extra(data):
             "status": data.get("status"),
         }
     return {}
+
+
+# Second-review fix (contract 4.7 / 6): this used to run `policy.passive`
+# directly on the raw arguments/result JSON with an 8 KiB cap, which
+# *raises* past that cap -- an MCP tool result over 8 KiB (ordinary; the
+# contract's own review notes a real one can run to 40000 characters) made
+# this whole ingest() call fail, so the entire runner event batch (not just
+# this one tool_execution_end) was lost. ingest() has no per-event retry of
+# its own: a raised AiError here propagates out of ingest()'s surrounding
+# `with mutation():` block and the worker simply never advances past this
+# event. Second review finding (contract 6): even well under 8 KiB, storing
+# the full tool arguments/result on every system_tool event grows this
+# table faster than Pi's own (which only ever stores `name`) -- so this
+# keeps only a short, bounded preview rather than a near-8-KiB blob, with
+# the same truncation shape applied whether the cause is the 2000-character
+# preview cap or genuine size.
+_SYSTEM_TOOL_FIELD_PREVIEW_LIMIT = 2000
+
+
+def _system_tool_field_summary(value):
+    if value is None:
+        return None
+    from .policy import canonical as _canonical_system_tool_field
+    try:
+        encoded = _canonical_system_tool_field(value)
+    except (ValueError, TypeError):
+        # Not JSON-encodable at all (e.g. NaN) -- never let a malformed
+        # runner-reported value raise and lose the whole event batch.
+        encoded = str(value)
+    if len(encoded) <= _SYSTEM_TOOL_FIELD_PREVIEW_LIMIT:
+        return value
+    return {"truncated": True, "originalLength": len(encoded), "preview": encoded[:_SYSTEM_TOOL_FIELD_PREVIEW_LIMIT]}
 
 
 def ingest(op, result):

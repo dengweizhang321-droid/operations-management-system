@@ -576,7 +576,22 @@ def _new_operation(session, workspace, principal, kind, payload, *, queued):
     return operation
 
 
-def _create_environment(operation):
+def _create_environment(operation, engine="pi"):
+    """Second-review fix (contract 4.5/4.6): this synchronous rebuild path
+    (control()'s own first-init branch and _rotate(), below) never ran
+    through pi_worker.perform()'s own engine handling -- that function
+    reads `engine` out of the operation's own payload_json and always adds
+    it to the dispatched create payload, but this one built that payload
+    inline with no `engine` key at all, so Runner's Broker.create
+    (backend/pi_runner/server.py) always defaulted it to "pi" and rebuilt
+    a Codex session's environment as a plain Pi one. The very next prompt
+    against that rebuilt session then failed Broker.create's own
+    engine_mismatch check (server.py), because by then the *next* create
+    call correctly asked for "codex" against a session Runner had already
+    recreated as Pi. Callers now always pass the session's real engine
+    (pi_codex.engine_for(session)) through explicitly, exactly the one
+    extra key pi_worker.perform's create_payload already carries.
+    """
     from . import pi_worker, configuration
     from .model_capabilities import options
     model = configuration.resolve_model(operation.model_id)
@@ -584,7 +599,7 @@ def _create_environment(operation):
     from .pi_native import model_binding
     binding = model_binding(model, json.loads(operation.payload_json).get("thinkingLevel", ""))
     import os
-    return pi_worker.runner_dispatch(operation, "create", {"admission": pi_worker.native_admission(operation), "gateway": pi_worker.gateway_capability(operation), "skillIds": [], "skillVersion": os.getenv("PI_SKILL_VERSION", "1.0.0"), "model": binding})
+    return pi_worker.runner_dispatch(operation, "create", {"admission": pi_worker.native_admission(operation), "gateway": pi_worker.gateway_capability(operation), "skillIds": [], "skillVersion": os.getenv("PI_SKILL_VERSION", "1.0.0"), "model": binding, "engine": engine})
 
 
 def _finish_init(operation):
@@ -671,9 +686,60 @@ def _historical_local_model(operation, workspace, *, session=None):
 CODEX_ALLOWED_COMMANDS = READ_COMMANDS | {"pause", "wake", "reset"}
 
 
+def close_codex_session(session_id, principal):
+    """New Codex-only entry point (review finding 8): the user's own
+    decision requires closing every open Codex session before a Pi
+    upgrade, but until now the only thing that could actually close one
+    was the pi_quarantine_session maintenance command -- not reachable by
+    an ordinary user request at all, and even that command's own
+    eligibility gate (_quarantine_blocker, above) refuses anything not
+    already `idle`, which rules out exactly the `unknown` sessions that
+    are the real reason an upgrade gets stuck (runtime_upgrade.
+    blocked_codex_sessions, backend/pi_runner/runtime_upgrade.py, blocks on
+    any status other than disposed/frozen -- unknown included).
+
+    Deliberately not folded into control()'s own COMMANDS/_validate
+    vocabulary: those paths assume a live, bash/terminal-shaped Pi
+    environment (schemas, exclusivity windows, RUNNING_COMMANDS, etc) that
+    make no sense once the goal is "stop trying to use this session at
+    all", and folding a new command into that shared vocabulary would also
+    make it reachable for a Pi session, which this must never allow (last
+    bullet of the review finding). Reuses exactly the same two primitives
+    pi_quarantine_session itself calls (service._freeze, which flips an
+    active/unknown operation to unknown and the session to frozen, and
+    service.request_freeze, which queues the one control:freeze dispatch
+    pi_worker's existing export-loop pickup already drains into Runner's
+    dispose_environment) -- never talks to Runner/Docker directly, and
+    never deletes a row.
+    """
+    from . import pi_codex
+    session = service.get_session(session_id, principal)
+    if pi_codex.engine_for(session) != "codex":
+        # Last bullet of the review finding: this entry point must never
+        # change a Pi session's own behavior. A Pi session has its own
+        # close/dispose vocabulary (reset, pi_quarantine_session) already;
+        # this one simply refuses rather than reinterpreting "close" as one
+        # of those.
+        raise AiError("该入口仅支持 Codex 会话", "pi_engine_unsupported", 409)
+    with mutation(principal):
+        current = service.get_session(session_id, principal, lock=True)
+        if pi_codex.engine_for(current) != "codex":
+            raise AiError("该入口仅支持 Codex 会话", "pi_engine_unsupported", 409)
+        already_frozen = current.status == "frozen"
+        service._freeze(current, reason="codex_session_closed")
+        current.refresh_from_db()
+        if not already_frozen:
+            latest_operation = PiOperation.objects.filter(session=current, generation=current.generation).order_by("-seq").first()
+            if latest_operation is not None:
+                service.request_freeze(latest_operation)
+        return {"session": service.session_record(current, engine="codex"), "alreadyClosed": already_frozen}
+
+
 def control(session_id, body, principal):
     from . import pi_native
     command = body.get("command") if isinstance(body, dict) else None
+    if command == "close":
+        return close_codex_session(session_id, principal)
     if command is not None:
         from . import pi_codex
         session = service.get_session(session_id, principal)
@@ -815,7 +881,9 @@ def control(session_id, body, principal):
             return _rotate(row, session, workspace, operation, principal)
         if initialize:
             environment_known = False
-            created = _create_environment(operation)
+            # `engine` was already resolved above (pi_codex.engine_for(session),
+            # same session, same request) -- reused rather than re-derived.
+            created = _create_environment(operation, engine)
             environment_known = True
             with mutation(): ingest(session, workspace, operation, created)
         selected_model = None
@@ -1447,6 +1515,13 @@ def auto_reclaim_idle(*, idle_seconds, limit):
 
 def _rotate(row, session, workspace, operation, principal):
     from . import pi_worker
+    # Second-review fix (contract 4.5): the engine never changes across a
+    # rotation (engine_for only ever reads generation-independent seq=1/
+    # session_created rows), but the rebuilt environment's own create
+    # payload still needs it explicitly -- see _create_environment's own
+    # docstring for why Runner cannot infer it any other way.
+    from . import pi_codex
+    engine = pi_codex.engine_for(session)
     # No active/unknown operation or unresolved control can be bypassed by a
     # new generation. The old named volume remains audit evidence.
     with mutation(principal):
@@ -1464,7 +1539,7 @@ def _rotate(row, session, workspace, operation, principal):
         new = _new_operation(current, workspace, principal, "workspace:init", {"controlId": row.id}, queued=False)
     from .pi_transport import SessionLimitRejected
     try:
-        result = _create_environment(new)
+        result = _create_environment(new, engine)
     except SessionLimitRejected as error:
         if not pi_worker.fail_before_prompt(new, error):
             from .pi_gateway import freeze

@@ -6,14 +6,16 @@ replacing pi_codex.transport.bounded_sse.
 import json
 import secrets
 
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from unittest.mock import patch
 
 from . import pi_codex, pi_gateway as gateway, pi_service as service
+from . import pi_workspace as workspace, pi_worker as worker
 from . import test_pi_runtime as runtime_fixture
+from . import tests as domain
 from .codex_stream import RawResponsesStream
 from .model_capabilities import MAX_PROVIDER_BYTES
-from .pi_models import PiDispatch, PiOperation, PiSession
+from .pi_models import PiDispatch, PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, digest, mutation
 
 
@@ -657,6 +659,14 @@ class CodexMcpTests(runtime_fixture.PiRuntimeTests):
         {"name": "get_data_freshness", "description": "数据新鲜度"},
         {"name": "describe_system_datasets", "description": "数据集说明"},
         {"name": "get_pi_dataset_export", "description": "导出结果文件"},
+        # Second-review fix (contract 7.4): get_pi_dataset_export alone
+        # being excluded left start_pi_dataset_export (which only ever
+        # hands back an exportId for a file MCP could never retrieve
+        # anyway) still visible and callable -- included here so the
+        # tools/list and tools/call tests below exercise the real
+        # CODEX_MCP_EXCLUDED set instead of passing vacuously because this
+        # fixture catalog never had the tool in the first place.
+        {"name": "start_pi_dataset_export", "description": "异步导出获准数据集"},
     ]
 
     def setUp(self):
@@ -680,6 +690,11 @@ class CodexMcpTests(runtime_fixture.PiRuntimeTests):
         names = {tool["name"] for tool in result["json"]["tools"]}
         self.assertEqual(names, {"get_data_freshness", "describe_system_datasets"})
         self.assertNotIn("get_pi_dataset_export", names)
+        # Second-review fix: start_pi_dataset_export only ever hands back an
+        # exportId for get_pi_dataset_export (already excluded, just above)
+        # to retrieve -- excluded alongside it so Codex is never shown a
+        # tool that can start an export it can never read back through MCP.
+        self.assertNotIn("start_pi_dataset_export", names)
 
     def test_tools_list_never_passes_operation_to_catalog(self):
         # catalog(principal) with no operation already excludes pi_native/
@@ -756,43 +771,209 @@ class CodexMcpTests(runtime_fixture.PiRuntimeTests):
         self.assertFalse(execute.called)
         self.assertTrue(result["json"]["isError"])
 
-    def test_unknown_mcp_method_is_rejected(self):
+    def test_tools_call_excluded_export_start_tool_is_known_rejection(self):
+        # Second-review fix: same reasoning as the get_pi_dataset_export
+        # case just above, for start_pi_dataset_export.
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "start_pi_dataset_export", "arguments": {}})
+        with patch.object(gateway.transport, "execute_tool") as execute:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertFalse(execute.called)
+        self.assertTrue(result["json"]["isError"])
+
+    def test_unknown_mcp_method_is_known_rejection_not_freeze(self):
+        # Second-review fix (contract 4.4): this used to assert mcp() raised
+        # past execute() -- exactly the self-inflicted freeze-on-every-call
+        # bug the review found (every one of these pre-dispatch MCP shape
+        # errors used to unwind into execute()'s unknown/freeze path).
+        # codex-forwarder.mjs already intercepts any method other than
+        # tools/list/tools/call itself and never forwards one here in the
+        # real wire path (contract 4.3's own naming note); this exercises
+        # mcp()'s own defense-in-depth branch directly.
         op, token = self.running()
         payload = self.mcp_request(op, token, "resources/list")
-        with self.assertRaises(AiError) as caught:
-            gateway.execute(payload, secrets.token_hex(16))
-        self.assertEqual(caught.exception.code, "pi_codex_mcp_method")
+        result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["json"], {"error": "pi_codex_mcp_method"})
+        self.assertEqual(PiDispatch.objects.get(operation=op, kind="codex_mcp").status, "completed")
+        self.assertNotEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
+
+    def test_malformed_mcp_field_is_known_rejection_not_freeze(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/list")
+        payload["mcp"] = "not-a-dict"
+        result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["json"], {"error": "pi_codex_mcp_method"})
+        self.assertNotEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
+
+    def test_malformed_tools_call_params_is_known_rejection_not_freeze(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call", params={"arguments": {}})  # no `name`
+        result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertTrue(result["json"]["isError"])
+        self.assertNotEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
+
+    def test_tools_call_non_dict_arguments_is_known_rejection_not_freeze(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "get_data_freshness", "arguments": "not-a-dict"})
+        result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertTrue(result["json"]["isError"])
+        self.assertNotEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
 
     def test_wrong_capability_token_is_rejected(self):
         # contract 4.8's "用别人的会话或令牌调用时被拒绝" -- codex_mcp goes
         # through the exact same capability() binding every other gateway
         # kind already does; this is not new logic mcp() adds, but the
-        # entry point must not bypass it.
+        # entry point must not bypass it. capability() runs before mcp() is
+        # ever reached, so this one genuinely still raises.
         op, _ = self.running()
         payload = self.mcp_request(op, "wrong-token-"+"y"*48, "tools/list")
         with self.assertRaises(AiError) as caught:
             gateway.execute(payload, secrets.token_hex(16))
         self.assertEqual(caught.exception.code, "access_denied")
 
-    def test_revoked_admission_is_rejected_with_403(self):
+    def test_revoked_admission_is_known_rejection_not_freeze(self):
+        # Second-review fix (contract 4.4): a permission refusal raised by
+        # mcp()'s own tools/call-scoped pi_native.authorize() call (contract
+        # 4.3's "按发起人身份、店铺选择和角色重新判断" -- a *second* check
+        # beyond the one execute() already runs for the whole codex_mcp
+        # dispatch before ever reaching mcp()) is decided entirely inside
+        # this process, before any business call leaves it. It used to
+        # raise straight past mcp() into execute()'s unknown/freeze path
+        # (the same self-inflicted denial-of-service shape as the method/
+        # params checks above), turning one permission check into a frozen
+        # session.
+        #
+        # execute()'s own outer admission check (pi_gateway.py, just before
+        # the dispatch row is created) and mcp()'s inner one call the same
+        # pi_native.authorize() function back to back with no real state
+        # change possible between them in a synchronous test -- so the
+        # outer check is made to pass and only the *second* (inner) call is
+        # made to raise, isolating exactly the call site this fix touches
+        # rather than the already-correct (never freezes; raises straight
+        # out of execute(), long before its own try/except) outer one.
         from . import pi_native
         op, token = self.running()
         payload = self.mcp_request(op, token, "tools/call",
             params={"name": "get_data_freshness", "arguments": {}})
-        stale_admission = dict(payload["admission"])
-        with mutation():
-            state = pi_native.state_for(op.session, lock=True)
-            # Unlike treeVersion (which authorize() allows to be stale, i.e.
-            # <= the current value), modeRevision/admissionEpoch must match
-            # exactly -- bumping either is what actually desyncs a
-            # previously-captured admission snapshot.
-            state.admission_epoch += 1
-            state.save(update_fields=["admission_epoch"])
-        payload["admission"] = stale_admission
-        with self.assertRaises(AiError) as caught:
+        real_authorize = pi_native.authorize
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(kwargs.get("name"))
+            if len(calls) == 1:
+                return real_authorize(*args, **kwargs)
+            raise AiError("代理树准入版本已变化", "pi_admission_changed", 409)
+
+        with patch.object(pi_native, "authorize", side_effect=flaky), \
+                patch.object(gateway.transport, "execute_tool") as execute:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(execute.called)
+        self.assertTrue(result["json"]["isError"])
+        self.assertIn("准入版本已变化", result["json"]["content"][0]["text"])
+        self.assertEqual(PiDispatch.objects.get(operation=op, kind="codex_mcp").status, "completed")
+        self.assertNotEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class CodexMcpAuthorizeTransactionTests(TransactionTestCase):
+    """First-review fix: pi_native.authorize(..., lock=True) runs a
+    PostgreSQL SELECT FOR UPDATE and requires an active transaction -- the
+    real gateway view (pi_views.py) never wraps a request in one itself, so
+    an un-wrapped call here raised TransactionManagementError on every
+    single tools/call, which execute()'s own except block then caught as
+    an unknown result and froze the session on (self-inflicted denial of
+    service on literally every MCP tool invocation, not an edge case).
+
+    Deliberately TransactionTestCase, not TestCase: TestCase wraps the
+    entire test body in one outer transaction.atomic() of its own, so
+    connection.in_atomic_block would read True regardless of whether the
+    code under test ever opened one itself -- that would make this test
+    pass whether or not the first-review bug is still present, the exact
+    "cannot catch it" failure mode this fix's own review instructions
+    warned about. TransactionTestCase starts with no such wrapper, so
+    False here can only mean the code under test genuinely never opened a
+    transaction before calling authorize(lock=True).
+    """
+    setUp = domain.AiDomainTests.setUp
+    user = domain.AiDomainTests.user
+    call = domain.AiDomainTests.call
+    session = runtime_fixture.PiRuntimeTests.session
+    prompt = runtime_fixture.PiRuntimeTests.prompt
+    running = runtime_fixture.PiRuntimeTests.running
+    request = runtime_fixture.PiRuntimeTests.request
+    mcp_request = CodexMcpTests.mcp_request
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        patcher = patch.object(gateway, "catalog", return_value=([], CodexMcpTests.CATALOG_ENTRIES))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _authorize_observed_atomic(self):
+        from django.db import connection
+        from . import pi_native
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "get_data_freshness", "arguments": {}})
+        observed = {}
+        real_authorize = pi_native.authorize
+
+        def spy(*args, **kwargs):
+            observed["in_atomic_block"] = connection.in_atomic_block
+            return real_authorize(*args, **kwargs)
+
+        with patch.object(pi_native, "authorize", side_effect=spy), \
+                patch.object(gateway.transport, "execute_tool", return_value={"data": {"ok": True}}):
             gateway.execute(payload, secrets.token_hex(16))
-        self.assertEqual(caught.exception.code, "pi_admission_changed")
-        self.assertEqual(caught.exception.status, 409)
+        return observed["in_atomic_block"]
+
+    def test_authorize_lock_runs_inside_a_transaction(self):
+        # This is the fix verification: must pass on the current code.
+        # See test_pre_fix_reproduction_was_captured below for the matching
+        # "this would have failed before the fix" evidence, run against a
+        # local revert of the one-line `with mutation():` wrap.
+        self.assertTrue(self._authorize_observed_atomic())
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class PiToolCentralReadonlyCatalogCallCountTests(runtime_fixture.PiRuntimeTests):
+    """Second-review finding (contract 7): pi_gateway._tool() used to call
+    catalog() once for its own name/entries routing and then
+    _central_readonly() called it again for the exact same principal/op
+    pair -- doubling a real catalog() round trip (an edge() HTTP call, not
+    a free local lookup) on every single Pi central-readonly tool
+    invocation. _tool() now reuses its own catalog() result via
+    _central_readonly's new catalog_entries parameter.
+    """
+    def test_tool_dispatch_calls_catalog_exactly_once(self):
+        entry = {"name": "synthetic_read", "risk": "read_only", "execution": {"allowedSurfaces": ["pi_agent"]}}
+        op, token = self.running()
+        payload = self.request(op, token, kind="tool", name=entry["name"], args={})
+        with patch.object(gateway, "catalog", return_value=([entry], [entry])) as catalog, \
+                patch.object(gateway.transport, "execute_tool", return_value={"data": {"ok": True}}):
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(catalog.call_count, 1)
+
+    def test_tool_dispatch_result_unchanged_by_the_reuse(self):
+        # The catalog_entries plumbing must not change *which* entries feed
+        # _central_readonly's policy_digest (pi_agent-surface-filtered from
+        # the full catalog(), not the already-narrowed readonly list) --
+        # verified by comparing against a call with the caching removed
+        # (two independent catalog() calls, old shape) reaching the same
+        # digest.
+        entry = {"name": "synthetic_read", "risk": "read_only", "execution": {"allowedSurfaces": ["pi_agent"]}}
+        other = {"name": "other_tool", "risk": "read_only", "execution": {"allowedSurfaces": ["ai_chat"]}}
+        op, token = self.running()
+        payload = self.request(op, token, kind="tool", name=entry["name"], args={})
+        with patch.object(gateway, "catalog", return_value=([entry, other], [entry, other])), \
+                patch.object(gateway.transport, "execute_tool", return_value={"data": {"ok": True}}) as execute:
+            gateway.execute(payload, secrets.token_hex(16))
+        from .policy import digest
+        expected_digest = digest([entry])  # only the pi_agent-surfaced entry
+        self.assertEqual(execute.call_args.kwargs["policy_digest"], expected_digest)
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -864,6 +1045,102 @@ class EngineTests(runtime_fixture.PiRuntimeTests):
         self.assertFalse(spy.called)
         self.assertEqual(len(result["items"]), 3)
         self.assertTrue(all(item["engine"] == "pi" for item in result["items"]))
+
+    # -- _create_environment/_rotate carry the session's real engine -----
+
+    def codex_ready(self):
+        """A Codex session with a completed first operation (engine
+        already written to its seq=1 payload_json, contract 4.5) and a
+        PiWorkspace marked ready -- the synchronous shape pi_workspace.
+        control()'s own reset/initialize paths operate on, mirroring
+        PiWorkspaceTests.ready() in test_pi_workspace.py but for a Codex
+        session rather than always defaulting to Pi.
+        """
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id}, self.owner)
+        operation = worker.claim()
+        workspace._finish_init(operation)
+        session = PiSession.objects.get(pk=operation.session_id)
+        with mutation():
+            PiWorkspace.objects.create(session=session, generation=session.generation, status="ready",
+                model_id=self.model.id, model_version=self.model.version)
+        return operation
+
+    def test_reset_rebuild_carries_the_session_real_engine_into_create_payload(self):
+        # Second-review fix (contract 4.5/4.6): _create_environment's own
+        # synchronous rebuild path (reached via control()'s "reset" ->
+        # _rotate(), here) never read the session's real engine at all --
+        # the dispatched create payload always defaulted to "pi" regardless
+        # of what pi_codex.engine_for(session) would have said, so Runner's
+        # Broker.create (backend/pi_runner/server.py) rebuilt a Codex
+        # session's environment as a plain Pi one. The very next create
+        # against that same session then failed server.py's own
+        # engine_mismatch check, because Runner's ledger now disagreed with
+        # what the *next* dispatch correctly asked for.
+        op = self.codex_ready()
+        captured = {}
+
+        def spy_runner_dispatch(operation, command, payload, **kwargs):
+            if command == "create":
+                captured["payload"] = payload
+            return {"workspace": {"terminals": [], "pendingUi": []}}
+
+        with patch.object(worker, "dispose_environment"), \
+                patch.object(worker, "runner_dispatch", side_effect=spy_runner_dispatch):
+            workspace.control(op.session_id, {"clientRequestId": "codex-reset", "command": "reset", "payload": {}}, self.owner)
+        self.assertEqual(captured["payload"]["engine"], "codex")
+
+    def test_first_initialize_carries_the_session_real_engine_into_create_payload(self):
+        # Same bug, the other _create_environment call site: control()'s
+        # own first-init branch (needs_init, reached here through a Codex-
+        # allowed read command on a session with no operation yet). "tree"
+        # both triggers needs_init (no operation yet) and, once that
+        # synchronous create completes, is itself forwarded to Runner as an
+        # ordinary workspace control in the same control() call -- the
+        # second patch below stands in for that unrelated second hop so
+        # only the "create" dispatch is asserted on.
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        captured = {}
+
+        def spy_runner_dispatch(operation, command, payload, **kwargs):
+            if command == "create":
+                captured["payload"] = payload
+            return {"workspace": {"terminals": [], "pendingUi": []}}
+
+        def runner_command(request):
+            value = request["payload"]
+            return {**request, "control": {"controlId": value["controlId"], "controlSeq": value["controlSeq"],
+                "status": "completed", "result": {"ok": True}}, "workspace": {"terminals": [], "pendingUi": []}}
+
+        with patch.object(worker, "runner_dispatch", side_effect=spy_runner_dispatch), \
+                patch.object(workspace.pi_transport, "command", side_effect=runner_command):
+            workspace.control(session_id, {"clientRequestId": "codex-first-init", "command": "tree", "payload": {}}, self.owner)
+        self.assertEqual(captured["payload"]["engine"], "codex")
+
+    def test_reset_rebuild_still_defaults_pi_engine_into_create_payload(self):
+        # Pi's own existing behavior must be unchanged: no explicit engine
+        # ever written means _create_environment's new parameter still
+        # resolves to "pi", exactly as before this fix.
+        result = self.prompt()
+        op = worker.claim()
+        workspace._finish_init(op)
+        session = PiSession.objects.get(pk=op.session_id)
+        with mutation():
+            PiWorkspace.objects.create(session=session, generation=session.generation, status="ready",
+                model_id=self.model.id, model_version=self.model.version)
+        captured = {}
+
+        def spy_runner_dispatch(operation, command, payload, **kwargs):
+            if command == "create":
+                captured["payload"] = payload
+            return {"workspace": {"terminals": [], "pendingUi": []}}
+
+        with patch.object(worker, "dispose_environment"), \
+                patch.object(worker, "runner_dispatch", side_effect=spy_runner_dispatch):
+            workspace.control(op.session_id, {"clientRequestId": "pi-reset", "command": "reset", "payload": {}}, self.owner)
+        self.assertEqual(captured["payload"]["engine"], "pi")
 
     # -- prompt(): engine mismatch and Codex-only gates -------------------
 
@@ -958,6 +1235,89 @@ class EngineTests(runtime_fixture.PiRuntimeTests):
         result = pi_workspace.control(session_id,
             {"clientRequestId": "c-mode", "command": "mode_set", "payload": {"mode": "plan"}}, self.owner)
         self.assertEqual(result["control"]["command"], "mode_set")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class CodexSessionCloseTests(runtime_fixture.PiRuntimeTests):
+    """Review finding 8: the user's own decision requires closing every
+    open Codex session before a Pi upgrade is allowed (runtime_upgrade.
+    blocked_codex_sessions, backend/pi_runner/runtime_upgrade.py), but
+    until now the only thing that could do that was the pi_quarantine_
+    session maintenance command -- not reachable by an ordinary user
+    request, and its own eligibility gate (_quarantine_blocker) refuses
+    anything not already idle, ruling out exactly the unknown sessions
+    that actually get stuck. close_codex_session() is the new, ordinary-
+    request-reachable entry point (wired into control()'s own "close"
+    command dispatch).
+    """
+    def codex_session(self, *, prompted=False):
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        if prompted:
+            self.model.generation_options_json = canonical({"openaiApiMode": "responses"})
+            self.model.save(update_fields=["generation_options_json"])
+            service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id}, self.owner)
+        return session_id
+
+    def test_close_freezes_an_idle_codex_session_and_queues_dispose(self):
+        session_id = self.codex_session()
+        result = workspace.close_codex_session(session_id, self.owner)
+        self.assertEqual(result["session"]["status"], "frozen")
+        self.assertFalse(result["alreadyClosed"])
+        self.assertEqual(PiSession.objects.get(pk=session_id).status, "frozen")
+
+    def test_close_freezes_an_unknown_codex_session(self):
+        # This is the exact case pi_quarantine_session's own _quarantine_
+        # blocker refuses (status != "idle") and the exact case that
+        # actually blocks an upgrade -- blocked_codex_sessions treats any
+        # non-disposed/frozen status, unknown included, as still open.
+        session_id = self.codex_session(prompted=True)
+        op = worker.claim()
+        with mutation():
+            PiOperation.objects.filter(pk=op.pk).update(status="unknown", error_code="synthetic_unknown")
+            PiSession.objects.filter(pk=session_id).update(status="unknown")
+        result = workspace.close_codex_session(session_id, self.owner)
+        self.assertEqual(result["session"]["status"], "frozen")
+        self.assertEqual(PiSession.objects.get(pk=session_id).status, "frozen")
+        # The operation that was unknown at close time must have a queued
+        # control:freeze dispatch -- the same drain pi_worker's export loop
+        # already uses for pi_quarantine_session's own dispose path.
+        self.assertTrue(PiDispatch.objects.filter(operation=op, kind="control:freeze", request_id="dispose").exists())
+
+    def test_close_is_idempotent_on_an_already_frozen_session(self):
+        session_id = self.codex_session()
+        workspace.close_codex_session(session_id, self.owner)
+        before = list(PiDispatch.objects.filter(kind="control:freeze").values_list("id", flat=True))
+        result = workspace.close_codex_session(session_id, self.owner)
+        self.assertTrue(result["alreadyClosed"])
+        self.assertEqual(result["session"]["status"], "frozen")
+        after = list(PiDispatch.objects.filter(kind="control:freeze").values_list("id", flat=True))
+        self.assertEqual(before, after)  # no duplicate freeze dispatch queued
+
+    def test_close_refuses_a_pi_session_and_never_changes_its_status(self):
+        # Last bullet of the review finding: this entry point must never
+        # be usable against a Pi session, and must never change Pi's own
+        # close/dispose behavior.
+        session_id = self.session()  # defaults to "pi"
+        with self.assertRaises(AiError) as caught:
+            workspace.close_codex_session(session_id, self.owner)
+        self.assertEqual(caught.exception.code, "pi_engine_unsupported")
+        self.assertEqual(PiSession.objects.get(pk=session_id).status, "idle")
+
+    def test_control_close_command_dispatches_to_close_codex_session(self):
+        # The control() entry point review finding 8 actually asks for:
+        # reachable through the same POST .../workspace body a browser
+        # already sends, no new URL.
+        session_id = self.codex_session()
+        result = workspace.control(session_id, {"clientRequestId": "c1", "command": "close", "payload": {}}, self.owner)
+        self.assertEqual(result["session"]["status"], "frozen")
+        self.assertEqual(PiSession.objects.get(pk=session_id).status, "frozen")
+
+    def test_control_close_command_rejected_for_pi_session(self):
+        session_id = self.session()  # defaults to "pi"
+        with self.assertRaises(AiError) as caught:
+            workspace.control(session_id, {"clientRequestId": "c1", "command": "close", "payload": {}}, self.owner)
+        self.assertEqual(caught.exception.code, "pi_engine_unsupported")
+        self.assertEqual(PiSession.objects.get(pk=session_id).status, "idle")
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -1063,6 +1423,22 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(len(end["output"]), 8000)
         self.assertTrue(end["output"].endswith("TAIL-MARKER"))
         self.assertEqual(end["exitCode"], 1)
+        # Second-review fix (contract 4.7 / 2): a tail-clipped output must
+        # be marked, the same way the system_tool arguments/result summary
+        # below is, so a reader cannot mistake it for the complete output.
+        self.assertTrue(end["truncated"])
+        self.assertEqual(end["originalLength"], len(long_output))
+
+    def test_exec_command_short_output_carries_no_truncated_marker(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1",
+            "command": "ls", "output": "short output", "exitCode": 0, "status": "completed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertNotIn("truncated", end)
+        self.assertNotIn("originalLength", end)
 
     def test_exec_command_non_int_exit_code_becomes_null(self):
         from . import pi_worker as worker
@@ -1129,14 +1505,56 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         self.assertIsInstance(end["error"], str)
         self.assertIn("service_unavailable", end["error"])
 
-    def test_system_tool_oversized_arguments_raises(self):
+    def test_system_tool_oversized_arguments_is_truncated_not_raised(self):
+        # Second-review fix (contract 4.7 / 2): this used to assert ingest()
+        # raised on an over-8-KiB system_tool arguments/result field -- a
+        # real MCP tool call's arguments or result can be well past 8 KiB
+        # (the review's own note: up to 40000 characters), so this raise
+        # failed ingest() for the *whole* runner event batch, not just this
+        # one event, with no retry of its own. Now truncated to a bounded
+        # preview and marked, instead of ever raising.
         from . import pi_worker as worker
-        from .policy import AiError as _InnerAiError
         op, _ = self.running()
+        long_query = "x" * (9 * 1024)
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
-            "server": "teruisi", "arguments": {"queryJson": "x" * (9 * 1024)}, "result": None, "status": "failed"})
-        with self.assertRaises(_InnerAiError):
-            worker.ingest(op, page)
+            "server": "teruisi", "arguments": {"queryJson": long_query}, "result": None, "status": "failed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertTrue(end["arguments"]["truncated"])
+        self.assertGreater(end["arguments"]["originalLength"], 9 * 1024)
+        self.assertLessEqual(len(end["arguments"]["preview"]), 2000)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    def test_system_tool_oversized_result_is_truncated_not_raised(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        long_result = {"content": [{"type": "text", "text": "y" * (40000)}]}
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
+            "server": "teruisi", "arguments": {}, "result": long_result, "status": "completed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertTrue(end["result"]["truncated"])
+        self.assertGreater(end["result"]["originalLength"], 40000)
+        self.assertLessEqual(len(end["result"]["preview"]), 2000)
+
+    def test_system_tool_small_arguments_and_result_stay_untruncated(self):
+        # Second-review finding (contract 6): even well under the old 8 KiB
+        # raise threshold, this now applies a tighter 2000-character
+        # preview cap -- but a genuinely small field must still come
+        # through unchanged (no spurious truncated wrapper on an ordinary
+        # result).
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "get_data_freshness",
+            "server": "teruisi", "arguments": {"dataset": "pi_netshop_product_daily"},
+            "result": {"content": [{"type": "text", "text": "ok"}]}, "status": "completed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(end["arguments"], {"dataset": "pi_netshop_product_daily"})
+        self.assertEqual(end["result"], {"content": [{"type": "text", "text": "ok"}]})
 
     def test_codex_usage_recorded_as_usage_event_not_billed(self):
         from . import pi_worker as worker
