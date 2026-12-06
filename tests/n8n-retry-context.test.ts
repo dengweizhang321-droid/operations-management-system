@@ -143,7 +143,4 @@ test("same-failure stop routes to manual action without reserving; every streak-
     assert.equal(result.out.contextStatus,"verified",label);
     assert.deepEqual(result.urls,["retry-context","retry-failure-streak","reserve-retry"],label);
   }
-  const jackyun=await run("J8kY2mQ5vR7sT4pN",()=>({statusCode:200,body:{ok:true,...good,workflowId:"J8kY2mQ5vR7sT4pN"}}));
-  assert.equal(jackyun.out.contextStatus,"verified");
-  assert.deepEqual(jackyun.urls,["retry-context","reserve-retry"],"Jackyun keeps its own budget and never asks the streak endpoint");
 });

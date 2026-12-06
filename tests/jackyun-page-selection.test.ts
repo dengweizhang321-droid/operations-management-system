@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { waitForUniqueJackyunLoginPage } from "../tools/jackyun-api-export";
-import { classifyHourlyRetryFailure } from "../tools/n8n-hourly-retry-policy.mjs";
+import { classifyHourlyRetryFailure, hourlyRetryTargets } from "../tools/n8n-hourly-retry-policy.mjs";
 
-// J8kY2mQ5vR7sT4pN: the n8n workflow id for the (now retired) Jackyun five-
-// dataset pipeline. Was exported as `jackyunWorkflowId` from the deleted
-// lib/jackyun/preflight-recovery.ts; inlined here since this test only needs
-// the literal id, not any of that module's removed recovery logic.
-const jackyunWorkflowId = "J8kY2mQ5vR7sT4pN";
+// The API_LOGIN_PAGE_NOT_UNIQUE/unclosed-run patterns are generic hourly-retry
+// terminal patterns, not specific to any one workflow; any registered target
+// exercises the same classification.
+const jackyunWorkflowId = hourlyRetryTargets[0]!.workflowId;
 
 test("login page selection waits for two stable observations", async () => {
   const page = { url: () => "https://web.jackyun.com/home/mainframe_web_horizontal.html" };

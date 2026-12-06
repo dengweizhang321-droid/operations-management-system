@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { isBoundDownloadResumeFailure } from "../lib/jackyun/download-failure";
 
 import {
   attachHourlyRetryTarget,
@@ -95,43 +94,6 @@ for (const [suite, workflowId, retry, messages] of [
   }
 }
 
-test("bound inventory download recovery agrees with emitted n8n code and never overrides terminal failures", () => {
-  const code = buildHourlyRetryErrorWorkflow().nodes.find(node => node.type === "n8n-nodes-base.code")!.parameters.jsCode;
-  assert.equal(typeof code, "string");
-  const execute = new Function("$input", code!);
-  const payload = (description: string, message = "HTTP 500", node = "B·接口校验与五表下载") => ({
-    workflow: { id: "J8kY2mQ5vR7sT4pN" }, execution: { id: "7380", mode: "trigger", lastNodeExecuted: node, error: { description, message } },
-  });
-  for (const cause of ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
-    "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "HTTP_408", "HTTP_429", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504"]) {
-    const description = `JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=${cause} attempts=3`;
-    assert.equal(isBoundDownloadResumeFailure(description), true);
-    const p = payload(description);
-    assert.equal(classifyHourlyRetryFailure(p).reason, "bound_download_resume_required");
-    assert.equal(execute({ all: () => [{ json: p }] }).length, 1);
-  }
-  // "fetch failed" on the Jackyun download node is an unverified, not a terminal, failure:
-  // the emitted code just continues without recording a droppedFailures entry.
-  assert.equal(classifyHourlyRetryFailure(payload("fetch failed")).retry, false);
-  assert.deepEqual(execute({ all: () => [{ json: payload("fetch failed") }] }), []);
-  // Everything else below matches a terminal failure pattern, which the emitted code now
-  // reports through droppedFailures/noRetryTarget for the 转人工发钉钉提醒 alert branch
-  // instead of silently dropping the item (see f2bbbc0b).
-  for (const p of [payload("JACKYUN_OSS_DOWNLOAD_RETRYABLE code=ECONNRESET attempts=3"),
-    payload("JACKYUN_API_RESUME_MANUAL_ACTION"), payload("JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=SECRET attempts=3"),
-    payload("JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=ECONNRESET attempts=4"),
-    payload("JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=ECONNRESET attempts=3", "challenge_present"),
-    payload("JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=ECONNRESET attempts=3", "HTTP 413"),
-    payload("JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=ECONNRESET attempts=3", "export_submitting"),
-    payload("JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=ECONNRESET attempts=3", "HTTP 500", "D·导入")]) {
-    assert.equal(classifyHourlyRetryFailure(p).retry, false);
-    const [emitted] = execute({ all: () => [{ json: p }] });
-    assert.equal(emitted?.json?.noRetryTarget, true);
-    assert.equal(emitted?.json?.droppedFailures?.[0]?.reason, "终局失败，不会自动重试");
-    assert.equal(emitted?.json?.droppedFailures?.[0]?.failedExecutionId, p.execution.id);
-  }
-});
-
 test("all registered data workflows route hourly retries through a new full execution", async () => {
   for (const retiredId of ["JdN8nM3uL7tI2026", "JdMarketDaily2026", "cF7wN8k2pQ5sR1vX", "20ZtTLAAbsx5KvTp"]) {
     assert.equal(hourlyRetryTargets.some(target => target.workflowId === retiredId), false);
@@ -162,9 +124,7 @@ test("all registered data workflows route hourly retries through a new full exec
     assert.equal(webhookPath, hourlyRetryWebhookPath(target.workflowId), target.fileName);
     assert.equal(paths.has(webhookPath!), false, target.fileName);
     paths.add(webhookPath!);
-    const boundJackyun = target.workflowId === "J8kY2mQ5vR7sT4pN" && (workflow.meta as Record<string, unknown>)?.jackyunRecovery === "jackyun-recovery-control-v1";
-    assert.equal(workflow.connections[hourlyRetryTriggerName]?.main?.[0]?.[0]?.node, boundJackyun ? "固定原执行计划时间" : "领取共享 helper", target.fileName);
-    if (boundJackyun) assert.equal(workflow.connections["固定原执行计划时间"]?.main?.[0]?.[0]?.node, "领取共享 helper", target.fileName);
+    assert.equal(workflow.connections[hourlyRetryTriggerName]?.main?.[0]?.[0]?.node, "领取共享 helper", target.fileName);
     assert.equal(workflow.nodes.some((node) => node.type === "n8n-nodes-base.executeWorkflowTrigger"), false, target.fileName);
   }
   assert.equal(paths.size, hourlyRetryTargets.length);
@@ -193,7 +153,7 @@ test("the shared error workflow waits exactly one hour and dispatches only to lo
   assert.equal(workflow.connections["转人工发钉钉提醒"]?.main?.[0]?.[0]?.node, "重试派发结果未知转人工");
   const retryBranchName = "本次可安全自动重试？";
   const retryBranch = workflow.nodes.find(node => node.name === retryBranchName);
-  assert.equal(workflow.nodes.length, 16);
+  assert.equal(workflow.nodes.length, 14);
   assert.equal(retryBranch?.type, "n8n-nodes-base.if");
   assert.equal(retryBranch?.parameters.conditions.conditions[0].leftValue, "={{ !!$json.retryPolicy && $json.noRetryTarget !== true }}");
   assert.deepEqual(workflow.connections["仅保留可安全自动重试的失败"]?.main, [[{ node: retryBranchName, type: "main", index: 0 }]]);
@@ -259,41 +219,6 @@ test("retry classification permits transient failures and stops unsafe or human-
   });
 });
 
-test("only an exact verified Jackyun preflight closure reaches the hourly retry", async () => {
-  const classifiers = await c1Classifiers();
-  const workflowId = hourlyRetryTargets[0]!.workflowId;
-  const payload = { workflow: { id: workflowId }, execution: { id: "8800", mode: "trigger", lastNodeExecuted: "B·接口校验与五表下载",
-    error: { message: "The service was not able to process your request", description: "JACKYUN_PREFLIGHT_RETRY_READY" } } };
-  assert.equal(classifyHourlyRetryFailure(payload).reason, "verified_preflight_retry");
-  assert.equal(classifyHourlyRetryFailure({ ...payload, execution: { ...payload.execution, lastNodeExecuted: "A·固定采集日和销售日期" } }).retry, false);
-  assert.equal(classifyHourlyRetryFailure({ ...payload, workflow: { id: hourlyRetryTargets[1]!.workflowId } }).retry, false);
-  assert.equal(classifyHourlyRetryFailure({ ...payload, execution: { ...payload.execution, error: { ...payload.execution.error, message: "credential rejected" } } }).retry, false);
-  assert.equal(classifyHourlyRetryFailure({ ...payload, execution: { ...payload.execution, error: { ...payload.execution.error, description: "JACKYUN_PREFLIGHT_RETRY_READY but uncertain" } } }).retry, false);
-  for (const mode of ["trigger", "webhook"]) {
-    const cases = [
-      { json: payload, retry: true },
-      { json: { ...payload, execution: { ...payload.execution, lastNodeExecuted: "A·固定采集日和销售日期" } }, retry: false },
-      { json: { ...payload, workflow: { id: hourlyRetryTargets[1]!.workflowId } }, retry: false },
-      { json: { ...payload, execution: { ...payload.execution, error: { ...payload.execution.error, message: "credential rejected" } } }, retry: false },
-      { json: { ...payload, execution: { ...payload.execution, error: { ...payload.execution.error, description: "JACKYUN_PREFLIGHT_RETRY_READY but uncertain" } } }, retry: false },
-      ...[...c1TerminalFailures, ...f2StructuralFailures].map(message => ({ json: { ...payload, execution: { ...payload.execution,
-        error: { ...payload.execution.error, message } } }, retry: false })),
-    ];
-    for (const entry of cases) {
-      const json = { ...entry.json, execution: { ...entry.json.execution, mode } };
-      const result = classifyHourlyRetryFailure(json);
-      assert.equal(result.retry, entry.retry);
-      assert.equal(result.reason, entry.retry ? "verified_preflight_retry" : "manual_intervention_required");
-      for (const execute of classifiers) {
-        const emitted = execute({ all: () => [{ json }] });
-        assert.equal(emitted.length, 1);
-        assert.equal(Boolean(emitted[0].json.retryPolicy), entry.retry);
-        assert.equal(emitted[0].json.noRetryTarget, entry.retry ? undefined : true);
-      }
-    }
-  }
-});
-
 test("live market receipt and pagewise completeness errors stop in the emitted n8n classifier", () => {
   const code = buildHourlyRetryErrorWorkflow().nodes.find(node => node.type === "n8n-nodes-base.code")!.parameters.jsCode;
   const execute = new Function("$input", code);
@@ -311,44 +236,6 @@ test("live market receipt and pagewise completeness errors stop in the emitted n
     assert.equal(emitted?.json?.droppedFailures?.[0]?.reason, "终局失败，不会自动重试");
     const transient = { ...json, execution: { ...json.execution, error: { description: "HTTP 503 service unavailable" } } };
     assert.equal(execute({ all: () => [{ json: transient }] }).length, 1);
-  }
-});
-
-test("live 4605 login challenge and other waiting-login failures never dispatch a retry", () => {
-  const workflowId = hourlyRetryTargets[0]!.workflowId;
-  const code = buildHourlyRetryErrorWorkflow().nodes.find(node => node.type === "n8n-nodes-base.code")!.parameters.jsCode;
-  const execute = new Function("$input", code);
-  for (const mode of ["trigger", "webhook"]) {
-    for (const description of [
-      "waiting_login：吉客云登录已停止（challenge_present）。",
-      "challenge_present",
-      "waiting_login：吉客云登录已停止（form_ambiguous）。",
-      "waiting_login：吉客云登录已停止（origin_mismatch）。",
-      "waiting_login：吉客云登录已停止（tenant_mismatch）。",
-    ]) {
-      const payload = { workflow: { id: workflowId }, execution: { id: "4605", mode,
-        lastNodeExecuted: "B·接口校验与五表下载",
-        error: { message: "The service was not able to process your request", description, httpCode: "500" } } };
-      assert.equal(classifyHourlyRetryFailure(payload).retry, false, description);
-      // Terminal pattern match on a whitelisted workflow: the emitted code now reports
-      // this through droppedFailures for the 转人工发钉钉提醒 alert branch.
-      const assertDropped = (result: unknown) => {
-        const [emitted] = result as Array<{ json?: { noRetryTarget?: boolean; droppedFailures?: Array<{ reason?: string }> } }>;
-        assert.equal(emitted?.json?.noRetryTarget, true, description);
-        assert.equal(emitted?.json?.droppedFailures?.[0]?.reason, "终局失败，不会自动重试", description);
-      };
-      assertDropped(execute({ all: () => [{ json: payload }] }));
-      // An exact closure marker must not override a simultaneous unsafe login error.
-      payload.execution.error = { message: description, description: "JACKYUN_PREFLIGHT_RETRY_READY", httpCode: "500" };
-      assert.equal(classifyHourlyRetryFailure(payload).retry, false, description);
-      assertDropped(execute({ all: () => [{ json: payload }] }));
-    }
-    for (const description of ["JACKYUN_PREFLIGHT_RETRY_READY", "HTTP 503 service unavailable"]) {
-      const payload = { workflow: { id: workflowId }, execution: { mode,
-        lastNodeExecuted: "B·接口校验与五表下载", error: { description } } };
-      assert.equal(classifyHourlyRetryFailure(payload).retry, true);
-      assert.equal(execute({ all: () => [{ json: payload }] }).length, 1);
-    }
   }
 });
 

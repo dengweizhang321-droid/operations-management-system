@@ -124,16 +124,6 @@ test("an uncertain API submission is durably fenced and resumes polling without 
   assert.equal(f.calls.filter(operation => operation === "inventoryCount").length, 1);
 });
 
-test("generated API n8n graph retains the validation barrier and disables automatic POST retries", async () => {
-  const workflow = JSON.parse(await readFile(new URL("../automation/n8n/jackyun-five-dataset-api.workflow.json", import.meta.url), "utf8"));
-  assert.equal(workflow.active, false);
-  const http = workflow.nodes.filter((node: { type: string; parameters?: { url?: string } }) => node.type === "n8n-nodes-base.httpRequest" && node.parameters?.url?.includes("/jackyun/export-first/"));
-  assert.equal(http.length, 5);
-  assert.ok(JSON.stringify(http).includes("plan-api"));
-  assert.ok(!JSON.stringify(http).includes("plan-direct-http"));
-  assert.ok(http.every((node: { retryOnFail?: boolean }) => !node.retryOnFail));
-});
-
 test("real API exporter emits a recoverable bound-download error and resumes with exactly one inventory POST", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "jackyun-api-get-retry-"));
   t.after(() => rm(root, { recursive: true, force: true }));

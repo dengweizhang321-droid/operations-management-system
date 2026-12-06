@@ -112,7 +112,7 @@ function Invoke-ManualActionAlert([string]$EncodedPayload,[bool]$SendEnabled,[st
   # FunctionsOnly returns before Status/Check/install/state operations.
   . (Join-Path $PSScriptRoot 'operations-system-watchdog.ps1') -FunctionsOnly -Action Status
   $workflows=@{
-    J8kY2mQ5vR7sT4pN='吉客云五表'; JdN8nM3uL7tI2026='京东多店铺'; JdN8nSilentCopy2026='京东多店铺静默'
+    JdN8nM3uL7tI2026='京东多店铺'; JdN8nSilentCopy2026='京东多店铺静默'
     JdMarketDaily2026='京东市场榜单'; JdMarketSilentCopy2026='京东市场榜单静默'
     JdPromotionDaily2026='京东推广设备店'; JdPromotionCutMeat2026='京东推广切肉机店'
     M4xY8kQ2vR6sT9pC='天猫亿久'; TmallLiliDaily2026='天猫丽力'; TmallTuofengDaily2026='天猫拓丰'
