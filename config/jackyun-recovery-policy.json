@@ -1,6 +1,0 @@
-{
-  "version": "jackyun-recovery-policy-v1",
-  "failureDelaysMinutes": [60, 120, 240],
-  "taskWaitPolls": 72,
-  "taskWaitMinutes": 360
-}

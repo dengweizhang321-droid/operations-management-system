@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFile, mkdir, mkdtemp, writeFile, rm, readdir, lstat } from "node:fs/promises";
+import { readFile, mkdtemp, rm, readdir, lstat } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { apiSha, permissionCanonical, buildApiParameters, prepareApiExport, readApiScope, type ApiTemplates } from "../lib/jackyun/api-plan";
 import { apiTaskWindowObserved, apiTaskWindowStart, assertApiServerClock, isJackyunServerClockFailure } from "../lib/jackyun/api-clock";
 import { JackyunHttpSession } from "../lib/jackyun/direct-http";
-import { inspectSubmittedApiTask, runApiExports, repairOriginalApiFile } from "../tools/jackyun-api-export";
+import { runApiExports } from "../tools/jackyun-api-export";
 import { selectNewWebSessionTask } from "../lib/jackyun/web-session-export";
 import { jackyunCaptureDate } from "../lib/jackyun/run-contract";
 
@@ -107,31 +107,6 @@ test("platform task observations use the same clock when the server is ahead of 
   assert.throws(() => apiTaskWindowObserved(clock, "2026-09-15T16:10:12.000Z"));
 });
 
-test("submitted API task inspection binds the original completed task without another export POST", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "jackyun-api-inspect-"));
-  const runId = "n8n-export-first-2285";
-  const directory = path.join(root, runId);
-  await mkdir(directory);
-  const clock = { requestStartedAt: "2026-09-15T16:10:12.891Z", receivedAt: "2026-09-15T16:10:13.099Z", serverDate: "2026-09-15T16:10:14.000Z" };
-  await writeFile(path.join(directory, "api-controller-state.json"), JSON.stringify({ version: 1, runId, transport: "session_api_v1",
-    runDate: "2026-09-16", asOfDate: "2026-09-15", templateSha256: apiSha(JSON.stringify(templates)), tenantId: "fixture",
-    modules: { inventory: { status: "submitted", serverClock: clock, preflightStartedAt: "2026-09-15T16:10:12.164Z",
-      queryIntentAt: "2026-09-15T16:10:12.164Z", queryCompletedAt: "2026-09-15T16:10:12.768Z", sourceRows: 25871,
-      payloadSha256: "a".repeat(64), querySha256: "b".repeat(64), permissionSha256: templates.permissionFieldsSha256,
-      templateSha256: apiSha(JSON.stringify(templates)), baselineIds: ["sys-100"], exportIntentAt: "2026-09-15T16:10:13.101Z" } } }));
-  const f = fake({ tasks: [{ id: "101", gmtCreate: Date.parse(clock.serverDate), taskTitle: "【成功】【导出任务-密文】分仓库存查询(25871条)",
-    taskStatus: 4, attachmentList: [{ attachmentUrl: "https://oss.example.invalid/inventory.xlsx?signature=fixture" }] }] });
-  const binding = await inspectSubmittedApiTask({ runId, outputRoot: root, allowedHosts: ["oss.example.invalid"] }, { http: f.http, tenantId: "fixture" });
-  assert.equal(binding.taskId, "sys-101");
-  assert.equal(binding.sourceRows, 25871);
-  assert.deepEqual(f.calls, ["tasks"]);
-  const rebound = await inspectSubmittedApiTask({ runId, outputRoot: root, allowedHosts: ["oss.example.invalid"], binding },
-    { http: f.http, tenantId: "fixture" });
-  assert.deepEqual(rebound, binding);
-  await assert.rejects(inspectSubmittedApiTask({ runId, outputRoot: root, allowedHosts: ["oss.example.invalid"],
-    binding: { ...binding, taskId: "sys-999" } }, { http: f.http, tenantId: "fixture" }), /替换/);
-});
-
 test("an uncertain API submission is durably fenced and resumes polling without replaying its POST", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jackyun-api-fence-"));
   const options = { runId: "api-fence-test", runDate: today, asOfDate: yesterday, outputRoot: root, eventRoot: root + "/events", downloadDirectory: root + "/downloads" };
@@ -194,17 +169,6 @@ test("real API exporter emits a recoverable bound-download error and resumes wit
   const completed = JSON.parse(await readFile(statePath, "utf8"));
   assert.equal(completed.modules.inventory.status, "handed_off");
   assert.equal(completed.modules.inventory.binding.taskId, binding.taskId);
-  const original = Buffer.from([0x50, 0x4b, 3, 4, 5, 6, 7, 8]);
-  const entry = completed.modules.inventory;
-  const eventPath = path.join(options.eventRoot, options.runId, "02-inventory.json"), originalEvent = await readFile(eventPath);
-  await writeFile(entry.filePath, "corrupt-workbook-evidence");
-  const repaired = await repairOriginalApiFile({ ...options, module: "inventory" }, { http: base.http, tenantId: "fixture",
-    download: { request: async () => new Response(original), sleep: async () => {} } });
-  assert.equal(repaired, true); assert.deepEqual(await readFile(entry.filePath), original);
-  assert.deepEqual(await readFile(eventPath), originalEvent); assert.equal(submissions, 1);
-  const repairs = await readdir(path.join(root, options.runId, "file-repairs/inventory"));
-  assert.equal(repairs.length, 1);
-  assert.equal(await readFile(path.join(root, options.runId, "file-repairs/inventory", repairs[0], "corrupt-original.xlsx"), "utf8"), "corrupt-workbook-evidence");
 });
 
 test("the server-clock assertion rejects drift, a reversed or wide window and a non-second server date", () => {

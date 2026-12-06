@@ -987,9 +987,6 @@ test("immutable helper bundle keeps code immutable and mutable state at the prot
       "lib/jackyun/run-lock.ts",
       "lib/jd/chromium-run-lock.ts",
       "tools/jackyun-api-export.ts",
-      "tools/jackyun-automation-runner.ts",
-      "tools/jackyun-browser-controller.ts",
-      "tools/jackyun-daily-runner.ts",
       "tools/jackyun-download-runner.ts",
       "tools/jackyun-n8n-pipeline.ts",
       "tools/jd-market-ranking-daily.ts",
@@ -1006,9 +1003,6 @@ test("immutable helper bundle keeps code immutable and mutable state at the prot
       "tools/tmall-sycm-cookie-pipeline.ts",
     ]);
     assert.deepEqual(evidence.importMetaNeutralizedPaths, [
-      "tools/jackyun-automation-runner.ts",
-      "tools/jackyun-browser-controller.ts",
-      "tools/jackyun-daily-runner.ts",
       "tools/jackyun-download-runner.ts",
       "tools/jd-multi-store-runner.ts",
       "tools/jd-promotion-export.ts",

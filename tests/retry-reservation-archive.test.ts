@@ -199,20 +199,16 @@ test("confirm appends an audit line and moves exact bytes", async () => {
   } finally { x.cleanup(); }
 });
 
-test("Jackyun retry budget still sees an archived original reservation", async () => {
-  const { reserveJackyunFailureRetry } = await import("../lib/jackyun/retry-budget");
+test("retry dispatch reservation sees an archived original reservation", async () => {
   const { retryDispatchReservationExists } = await import("../lib/jackyun/retry-dispatch-reservation");
   const x = setup();
   try {
     const workflowId = "J8kY2mQ5vR7sT4pN";
-    const context = { workflowId, originalExecutionId: "8548", failedExecutionId: "8548", originalScheduledAt: "2026-10-13T00:00:00.000Z" };
-    const options = { failedStoppedAt: "2026-10-13T00:00:10.000Z", now: "2026-10-13T01:00:10.000Z", lockDirectory: path.join(x.root, "lock") };
     assert.equal(retryDispatchReservationExists(x.root, workflowId, "8548"), false);
     const name = `${workflowId}-8548.json`;
     mkdirSync(path.join(x.directory, "archive", "2026-10"), { recursive: true });
     writeFileSync(path.join(x.directory, "archive", "2026-10", name), "{}");
     assert.equal(retryDispatchReservationExists(x.root, workflowId, "8548"), true);
-    await assert.rejects(reserveJackyunFailureRetry(x.root, context, "8550", options), /原版本已有重试派发记录/);
     // Top-level reservation is still seen too.
     writeFileSync(path.join(x.directory, `${workflowId}-8600.json`), "{}");
     assert.equal(retryDispatchReservationExists(x.root, workflowId, "8600"), true);

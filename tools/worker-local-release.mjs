@@ -177,9 +177,6 @@ const requiredHelperMutableRootRewrites = Object.freeze([
   "lib/jackyun/run-lock.ts",
   "lib/jd/chromium-run-lock.ts",
   "tools/jackyun-api-export.ts",
-  "tools/jackyun-automation-runner.ts",
-  "tools/jackyun-browser-controller.ts",
-  "tools/jackyun-daily-runner.ts",
   "tools/jackyun-download-runner.ts",
   "tools/jackyun-n8n-pipeline.ts",
   "tools/jd-market-ranking-daily.ts",
@@ -196,9 +193,6 @@ const requiredHelperMutableRootRewrites = Object.freeze([
   "tools/tmall-sycm-cookie-pipeline.ts",
 ]);
 const requiredHelperImportMetaNeutralizedPaths = Object.freeze([
-  "tools/jackyun-automation-runner.ts",
-  "tools/jackyun-browser-controller.ts",
-  "tools/jackyun-daily-runner.ts",
   "tools/jackyun-download-runner.ts",
   "tools/jd-multi-store-runner.ts",
   "tools/jd-promotion-export.ts",
