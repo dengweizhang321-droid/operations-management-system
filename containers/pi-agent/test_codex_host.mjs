@@ -14,6 +14,7 @@ import {
   init, buildCodexArgs, buildConfigOverrideArgs, renderConfigToml,
   createLineReader, DEVELOPER_INSTRUCTIONS, MAX_BRIDGE_RECORD,
   MCP_TOOL_TIMEOUT_SEC, MCP_STARTUP_TIMEOUT_MS, sweepStrayProcesses,
+  countZombieProcesses, ZOMBIE_COUNT_THRESHOLD,
 } from './codex-host.mjs';
 
 const CONFIG_TEMPLATE_PATH = path.resolve('codex-config.toml');
@@ -138,7 +139,7 @@ function waitFor(records, predicate, { timeoutMs = 10000, intervalMs = 20 } = {}
   });
 }
 
-async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderrLimit, readdir, ownPid, platform } = {}) {
+async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderrLimit, readdir, ownPid, platform, readFile, zombieThreshold } = {}) {
   const { forwarder: fakeForwarder, calls } = forwarder || makeFakeForwarder();
   const io = stdio || makeStdio();
   const exitCalls = [];
@@ -154,6 +155,8 @@ async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderr
     ...(readdir !== undefined ? { readdir } : {}),
     ...(ownPid !== undefined ? { ownPid } : {}),
     ...(platform !== undefined ? { platform } : {}),
+    ...(readFile !== undefined ? { readFile } : {}),
+    ...(zombieThreshold !== undefined ? { zombieThreshold } : {}),
     exit: (code) => exitCalls.push(code),
   });
   return { ...io, calls, exitCalls };
@@ -409,6 +412,66 @@ test('abort sweeps /proc even when codex itself exits quickly on SIGINT, well be
   } finally { cleanupFixture(fixture); }
 });
 
+test('an abort that leaves zombies over threshold is reported as host_error after turn_exit, and exits 70', async () => {
+  // Known-limitation wiring (contract section 2.6): since nothing can ever
+  // reap a sweep-killed reparented orphan from pure Node, the host's only
+  // recourse is to notice and report once the accumulated zombie count
+  // crosses a threshold. turn_exit for this aborted turn must still be
+  // written -- the threshold breach is a host-level fault independent of
+  // this turn's own outcome, not a reason to suppress it.
+  const fixture = makeFixture();
+  const fakeReaddir = () => ['1', '2', '3'];
+  const fakeReadFile = () => '1 (x) Z 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0'; // every entry a zombie
+  try {
+    const host = await startHost(fixture, { readdir: fakeReaddir, readFile: fakeReadFile, ownPid: 999999, platform: 'linux', zombieThreshold: 1 });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
+    await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
+    host.write({ t: 'abort', turnId: 'op-1' });
+    const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    assert.equal(exit.aborted, true);
+    const error = await waitFor(host.records, (r) => r.t === 'host_error');
+    assert.equal(error.code, 'codex_zombie_threshold_exceeded');
+    const turnExitIndex = host.records.findIndex((r) => r.t === 'turn_exit');
+    const hostErrorIndex = host.records.findIndex((r) => r.t === 'host_error');
+    assert.ok(turnExitIndex < hostErrorIndex, 'turn_exit must be written before the zombie-threshold host_error');
+    assert.deepEqual(host.exitCalls, [70]);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('an abort where /proc cannot be read for the zombie check is reported, never treated as zero zombies', async () => {
+  const fixture = makeFixture();
+  const fakeReaddir = (dir) => { if (dir === '/proc') throw new Error('EACCES'); return []; };
+  try {
+    const host = await startHost(fixture, { readdir: fakeReaddir, ownPid: 999999, platform: 'linux' });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
+    await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
+    host.write({ t: 'abort', turnId: 'op-1' });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    const error = await waitFor(host.records, (r) => r.t === 'host_error');
+    assert.equal(error.code, 'codex_proc_sweep_unreadable');
+    assert.deepEqual(host.exitCalls, [70]);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('an abort with zombies under threshold settles normally with no host_error', async () => {
+  const fixture = makeFixture();
+  const fakeReaddir = () => ['1'];
+  const fakeReadFile = () => '1 (node) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0';
+  try {
+    const host = await startHost(fixture, { readdir: fakeReaddir, readFile: fakeReadFile, ownPid: 999999, platform: 'linux', zombieThreshold: 32 });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
+    await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
+    host.write({ t: 'abort', turnId: 'op-1' });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(!host.records.some((r) => r.t === 'host_error'));
+    assert.deepEqual(host.exitCalls, []);
+  } finally { cleanupFixture(fixture); }
+});
+
 test('closing stdin kills the active codex child', async () => {
   const fixture = makeFixture();
   try {
@@ -576,6 +639,64 @@ test('sweepStrayProcesses returns an empty list when /proc cannot be read', () =
   const fakeReaddir = () => { throw new Error('EACCES'); };
   const result = sweepStrayProcesses(fakeReaddir, 42, 'linux', () => assert.fail('must not reach kill'));
   assert.deepEqual(result, []);
+});
+
+// Known-limitation coverage (contract section 2.6, second-review
+// follow-up): countZombieProcesses() is the reporting half of the zombie
+// problem sweepStrayProcesses() cannot itself solve (Node has no waitpid()
+// binding -- see the real-container measurement in codex-host.mjs's own
+// comment). These tests exercise only the pure PID-selection/parsing logic
+// with fakes; the actual real-zombie-accumulation claim is verified
+// separately against a real Linux container.
+test('countZombieProcesses counts only Z-state /proc entries, parsing stat the same way server.py does', () => {
+  const stats = {
+    '1': '1 (node) S 0 1 1 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0',
+    '7': '7 (sleep) Z 1 7 1 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0',
+    '9': '9 (a (b) c) Z 1 9 1 0 -1 4194560 100 0 0 0 0 0 0 0 20 0 1 0', // comm with nested parens
+    '13': '13 (bash) R 1 13 1 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0',
+  };
+  const fakeReaddir = () => Object.keys(stats);
+  const fakeReadFile = (path) => { const pid = path.match(/^\/proc\/(\d+)\/stat$/)[1]; return stats[pid]; };
+  assert.equal(countZombieProcesses(fakeReaddir, fakeReadFile, 'linux'), 2);
+});
+
+test('countZombieProcesses tolerates a pid disappearing between readdir and the stat read', () => {
+  const fakeReaddir = () => ['1', '2'];
+  const fakeReadFile = (path) => {
+    if (path === '/proc/1/stat') return '1 (node) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0';
+    throw new Error('ESRCH');
+  };
+  assert.equal(countZombieProcesses(fakeReaddir, fakeReadFile, 'linux'), 0);
+});
+
+test('countZombieProcesses returns null, never a silent zero, when /proc cannot be enumerated', () => {
+  const fakeReaddir = () => { throw new Error('EACCES'); };
+  const result = countZombieProcesses(fakeReaddir, () => assert.fail('must not reach readFile'), 'linux');
+  assert.equal(result, null);
+});
+
+test('countZombieProcesses is a no-op (0) on win32, matching sweepStrayProcesses', () => {
+  const result = countZombieProcesses(() => assert.fail('must not readdir on win32'), () => assert.fail('must not readFile on win32'), 'win32');
+  assert.equal(result, 0);
+});
+
+test('a real Linux container never reaps a sweep-killed reparented orphan: repeated setsid+sweep leaves one more zombie each round', { skip: process.platform !== 'linux' || !process.env.CODEX_HOST_ZOMBIE_PROBE }, async () => {
+  // Opt-in (CODEX_HOST_ZOMBIE_PROBE=1) real-process proof of the comment in
+  // codex-host.mjs: this spawns actual processes and signals actual PIDs,
+  // which only makes sense on a real Linux host/container, and only when
+  // explicitly asked for since it is not hermetic like the rest of this
+  // suite. The WSL/container measurement performed for the contract ran
+  // this same shape directly (not through node:test) and observed 1, 2, 3,
+  // 4, 5 zombies after five such rounds.
+  const { spawnSync: realSpawnSync } = await import('node:child_process');
+  const before = countZombieProcesses(readdirSync, readFileSync, 'linux');
+  realSpawnSync('sh', ['-c', 'setsid sleep 300 < /dev/null > /dev/null 2>&1 &']);
+  await new Promise((r) => setTimeout(r, 200));
+  const stray = sweepStrayProcesses(readdirSync, process.pid, 'linux');
+  assert.ok(stray.length >= 1, 'expected to find and signal the detached sleep');
+  await new Promise((r) => setTimeout(r, 200));
+  const after = countZombieProcesses(readdirSync, readFileSync, 'linux');
+  assert.ok(after > before, 'the sweep-killed orphan should remain an unreaped zombie');
 });
 
 // Contract section 2.8 asks for runner_init key-set coverage.

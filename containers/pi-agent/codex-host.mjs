@@ -266,6 +266,53 @@ export function sweepStrayProcesses(readdir, ownPid, platform = process.platform
   return killed;
 }
 
+// Second-review follow-up (known limitation, contract section 2.6): Node has
+// no binding for waitpid(2). A grandchild that detached from codex's process
+// group (PTY exec_command, or a model-started `setsid .. &`/`nohup .. &`
+// background job) gets reparented to this process once its own original
+// parent exits -- and this process IS the container's real PID 1
+// (entrypoint.mjs imports and runs codex-host.mjs in the same process; it
+// never forks a separate one for it). sweepStrayProcesses()'s SIGKILL above
+// genuinely terminates that reparented orphan, but nothing then reaps it:
+// libuv's SIGCHLD/wait() machinery only reaps processes Node itself
+// spawn()ed, and there is no userland syscall path to waitpid() an
+// arbitrary PID without a native addon. Measured on a real Linux container
+// (node:20-alpine, `docker run --pids-limit=128`, repeating `setsid sleep
+// 300 &` then sweep-killing it five times): each round left exactly one
+// more Z-state process behind -- 1, 2, 3, 4, 5 zombies after rounds 1
+// through 5, never reaped, each one permanently consuming one slot of
+// --pids-limit=128 until the whole container exits. Of the three
+// documented mitigations this picks reporting a threshold breach over the
+// other two: a native waitpid() binding needs node-gyp and a new
+// dependency (not permitted here), and routing the codex engine through
+// tini/dumb-init as real PID 1 would require changing ENTRYPOINT or
+// container_args, both frozen by contract. Counting and reporting is the
+// only option that touches neither.
+export const ZOMBIE_COUNT_THRESHOLD = 32; // headroom under --pids-limit=128 (section 2.6/container_args)
+
+// Reads /proc/<pid>/stat the same way server.py's process_inventory() does
+// (split on the last ')' to skip over a comm field that can itself contain
+// spaces or parentheses) and counts processes in Z (zombie) state. Returns
+// `null`, never a silent 0, when /proc itself cannot be enumerated -- a
+// read failure is evidence the host cannot see its own process tree, which
+// callers must treat as a fault, not as "no zombies found" (contract
+// section 2.6, second-review follow-up).
+export function countZombieProcesses(readdir, readFile, platform = process.platform) {
+  if (platform === 'win32') return 0;
+  let entries;
+  try { entries = readdir('/proc'); } catch { return null; }
+  let zombies = 0;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = readFile(`/proc/${name}/stat`, 'utf8');
+      const afterComm = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+      if (afterComm[0] === 'Z') zombies++;
+    } catch { /* pid exited between readdir and read; not a zombie anymore */ }
+  }
+  return zombies;
+}
+
 function randomToken() {
   return randomBytes(32).toString('hex');
 }
@@ -309,6 +356,8 @@ export async function init(bootstrapInit, deps = {}) {
     ownPid = process.pid,
     rm = rmSync,
     platform = process.platform,
+    readFile = readFileSync,
+    zombieThreshold = ZOMBIE_COUNT_THRESHOLD,
   } = deps;
   if (typeof startForwarder !== 'function') {
     throw new Error('codex_host_requires_forwarder');
@@ -338,6 +387,22 @@ export async function init(bootstrapInit, deps = {}) {
     if (currentTurn) killGroup(currentTurn.child, 'SIGKILL');
     forwarder.close();
     exit(70);
+  }
+
+  // Known limitation (contract section 2.6, second-review follow-up): a
+  // reparented orphan that sweepStrayProcesses() SIGKILLs can never be
+  // reaped from pure Node (see countZombieProcesses()'s own comment), so it
+  // becomes a permanent zombie counting against --pids-limit=128 for the
+  // rest of this container's life. Called once right after every sweep so
+  // the failure mode is "the host notices and reports it", never "the
+  // container silently runs out of PID slots". A /proc read failure here
+  // (countZombieProcesses returning null) is itself reported, not treated
+  // as zero -- the host cannot claim the fleet is healthy when it cannot
+  // even see its own process table.
+  function checkZombies() {
+    const zombies = countZombieProcesses(readdir, readFile, platform);
+    if (zombies === null) { sendHostError('codex_proc_sweep_unreadable'); return; }
+    if (zombies > zombieThreshold) { sendHostError('codex_zombie_threshold_exceeded'); }
   }
 
   function endTurn(turnId, { code = null, signal = null, aborted = false } = {}) {
@@ -421,6 +486,10 @@ export async function init(bootstrapInit, deps = {}) {
       // turn ends aborted, independent of how quickly codex itself exited.
       if (aborted) sweepStrayProcesses(readdir, ownPid, platform);
       endTurn(turnId, { code, signal, aborted });
+      // Checked after turn_exit so this turn's bookkeeping is always
+      // written first; a zombie-threshold breach is a host-level fault
+      // independent of whether this particular turn otherwise succeeded.
+      if (aborted) checkZombies();
     });
     writeRecord(stdout, { t: 'turn_accepted', turnId });
   }
@@ -435,11 +504,18 @@ export async function init(bootstrapInit, deps = {}) {
     const check = setInterval(() => {
       if (!currentTurn || currentTurn.turnId !== turnId || currentTurn.settled) { clearInterval(check); return; }
       if (now() >= deadline) {
-        // Only reached if codex ignored SIGINT; the /proc sweep itself
-        // now lives in the child's 'close' handler above, which runs on
-        // every aborted turn regardless of whether this deadline branch
-        // is ever reached at all.
+        // Only reached if codex ignored SIGINT. The child's 'close' handler
+        // above already sweeps /proc unconditionally for every aborted
+        // turn, independent of whether this deadline branch ever fires --
+        // but this SIGKILL is sent before that 'close' event necessarily
+        // arrives, and a codex that ignored SIGINT for the full grace
+        // window is exactly the case most likely to also leave a
+        // process-group-detached grandchild still running right now.
+        // Sweeping here too, instead of only waiting on 'close', closes
+        // that window instead of leaving it open for however long codex
+        // takes to actually finish exiting after SIGKILL.
         killGroup(currentTurn.child, 'SIGKILL');
+        sweepStrayProcesses(readdir, ownPid, platform);
         clearInterval(check);
       }
     }, Math.max(1, Math.min(100, abortGraceMs)));
