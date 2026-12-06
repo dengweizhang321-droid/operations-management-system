@@ -660,8 +660,26 @@ def _historical_local_model(operation, workspace, *, session=None):
     return snapshot["model"] if snapshot else None
 
 
+# Contract 4.1: "对 Codex 会话只放行 stop/dispose，其余返回
+# pi_engine_unsupported（409）" -- in this module's own command vocabulary
+# that is `pause` (stop) and `reset` (dispose/rebuild the environment);
+# `wake` is the paired resume for `pause` and is allowed for the same
+# reason read-only observation (READ_COMMANDS, already allowed below) is:
+# neither one runs any Pi-specific machinery a Codex session does not also
+# have (CodexSession.record_stop_history/verify_stopped_history, contract
+# 7.2, already stand in for Pi's own idle stop/resume path for it).
+CODEX_ALLOWED_COMMANDS = READ_COMMANDS | {"pause", "wake", "reset"}
+
+
 def control(session_id, body, principal):
     from . import pi_native
+    command = body.get("command") if isinstance(body, dict) else None
+    if command is not None:
+        from . import pi_codex
+        session = service.get_session(session_id, principal)
+        engine = pi_codex.engine_for(session)
+        if engine == "codex" and command not in CODEX_ALLOWED_COMMANDS:
+            raise AiError("Codex 环境不支持此工作区控制", "pi_engine_unsupported", 409)
     if isinstance(body, dict) and body.get("command") in pi_native.COMMANDS:
         return pi_native.control(session_id, body, principal)
     # Targeted messages retain the existing transport and queue semantics.

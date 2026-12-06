@@ -195,6 +195,62 @@ def gateway_capability(op):
     return {"url": url, "capability": token}
 
 
+# Contract 4.7: per-toolName extra fields ingest() mirrors into the public
+# tool_start/tool_end event, on top of the existing `name` (=toolName) key.
+# Pure function of the flat runner-event record (`data`, the same dict
+# ingest()'s own `kind`/`data` unpacking already produces) -- never touches
+# the DB or any lock itself; ingest() still runs every new field through
+# policy.passive(..., 64 KiB) before it is ever written, same as the
+# existing workspace_ui branch already does for its own effect dict.
+_COMMAND_FIELD_LIMIT = 4000
+_OUTPUT_FIELD_TAIL_LIMIT = 8000
+
+
+def _codex_tool_event_extra(data):
+    tool_name = data.get("toolName")
+    if tool_name == "exec_command":
+        command = data.get("command")
+        output = data.get("output")
+        return {
+            "command": (command if isinstance(command, str) else "")[:_COMMAND_FIELD_LIMIT],
+            "exitCode": data.get("exitCode") if isinstance(data.get("exitCode"), int) else None,
+            "output": (output if isinstance(output, str) else "")[-_OUTPUT_FIELD_TAIL_LIMIT:],
+            "status": data.get("status"),
+        }
+    if tool_name == "file_change":
+        changes = data.get("changes")
+        safe_changes = []
+        if isinstance(changes, list):
+            for change in changes[:50]:
+                if isinstance(change, dict):
+                    safe_changes.append({"path": str(change.get("path", ""))[:512], "kind": change.get("kind")})
+        return {"changes": safe_changes}
+    if tool_name == "system_tool":
+        from .policy import passive as _passive_system_tool_field
+        arguments, result = data.get("arguments"), data.get("result")
+        # Contract 4.7: "arguments（≤8 KiB...）"/"result（≤8 KiB...）" -- a
+        # tighter per-field cap than the 64 KiB ingest() applies to the
+        # whole event afterward. Each is checked on its own (not merely
+        # relying on the outer 64 KiB check, which would let one of them
+        # eat the other's entire budget).
+        if arguments is not None:
+            _passive_system_tool_field(arguments, 8 * 1024)
+        if result is not None:
+            _passive_system_tool_field(result, 8 * 1024)
+        return {
+            "tool": str(data.get("name", "") or "")[:160],
+            "server": str(data.get("server", "") or "")[:160],
+            "arguments": arguments,
+            "result": result,
+            # Contract 4.7: "error（≤2000，只记文本）" -- unlike arguments/
+            # result (kept as JSON), a tool-call error is recorded as text
+            # only, never the original structured error object.
+            "error": str(data.get("error", ""))[:2000] if data.get("error") is not None else None,
+            "status": data.get("status"),
+        }
+    return {}
+
+
 def ingest(op, result):
     from django.utils import timezone
     from .pi_models import PiOperation, PiSession
@@ -251,7 +307,10 @@ def ingest(op, result):
                         from .pi_public_text import record_runner_answer
                         record_runner_answer(session, current, txt)
             elif kind in {"tool_execution_start", "tool_execution_end"}:
-                service.event(session, "tool_start" if kind.endswith("start") else "tool_end", {"name": str(data.get("toolName", ""))[:160]}, current)
+                from .policy import passive as _passive_tool_event
+                event_data = {"name": str(data.get("toolName", ""))[:160], **_codex_tool_event_extra(data)}
+                _passive_tool_event(event_data, 64 * 1024)
+                service.event(session, "tool_start" if kind.endswith("start") else "tool_end", event_data, current)
             elif kind == "workspace_ui":
                 from .pi_workspace import public
                 from .policy import passive
@@ -260,6 +319,32 @@ def ingest(op, result):
                 service.event(session, "workspace_ui", effect, current)
             elif kind == "error":
                 service.event(session, "error", {"code": "pi_agent_error"}, current)
+            elif kind == "codex_usage":
+                # Contract 4.7: "只作展示" -- no billing happens here (that
+                # already happened in pi_codex.model_relay, contract 4.2
+                # step 6, against the real Responses usage object);
+                # codex_usage is Codex's own per-turn self-report, recorded
+                # purely for the page to show, never summed into cost.
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    service.event(session, "usage", {
+                        "inputTokens": usage.get("input_tokens"), "cachedInputTokens": usage.get("cached_input_tokens"),
+                        "outputTokens": usage.get("output_tokens"), "reasoningTokens": usage.get("reasoning_tokens")},
+                        current)
+            elif kind == "codex_zombie_alert":
+                # Contract 4.7: "只存档，不做别的处理" -- recorded as
+                # evidence only; it never changes operation/session status
+                # or triggers any other side effect here (map_event/
+                # CodexSession already decided this is non-fatal, contract
+                # 2.6's second-review item 3).
+                service.event(session, "codex_zombie_alert", {
+                    "code": data.get("code"), "count": data.get("count")}, current)
+            # codex_thread and codex_unmapped are dropped at the Runner
+            # itself (CodexSession._apply_codex_event, contract 4.7: "丢弃，
+            # 不落 PiEvent") and never reach this function's `kind` at all;
+            # reasoning items never even become a runner event (map_event's
+            # own "never falls to disk" branch) -- there is no `kind` value
+            # for either that this function would need to ignore here.
         session.save(update_fields=["runner_event_seq"])
         if result.get("workspace") or isinstance(result.get("state"), dict) and any(k in result["state"] for k in ("pendingUi", "controls", "terminals", "activities", "hasUnresolvedActivities")):
             from . import pi_workspace
@@ -626,6 +711,13 @@ def perform(op, stopped=None):
         payload = json.loads(op.payload_json)
         if op.kind == "workspace:compact":
             payload = {"fileIds": [], **payload, "skillIds": [item["id"] for item in json.loads(op.skills_json)]}
+        # Contract 4.6: the operation's own payload_json is the one source
+        # prompt() (contract 4.5) already wrote `engine` into -- read it
+        # straight, no re-derivation through engine_for()'s PiEvent fallback
+        # (that fallback only exists for a session that has never had a
+        # prompt sent at all, which can never be true for an operation this
+        # worker is already running).
+        engine = payload.get("engine", "pi")
         selected = json.loads(op.skills_json)
         from .configuration import resolve_model
         from .model_capabilities import options
@@ -635,9 +727,18 @@ def perform(op, stopped=None):
         model_options = options(model)
         from .pi_native import model_binding as native_model_binding
         model_binding = native_model_binding(model, payload.get("thinkingLevel", ""))
-        version = selected[0].get("packageVersion", selected[0]["version"]) if selected else os.getenv("PI_SKILL_VERSION", "1.0.0")
-        create_payload = {"admission": native_admission(op), "gateway": gateway, "skillIds": payload["skillIds"], "skillVersion": version,
-            "model": model_binding, **({"compactControlId": payload["controlId"]} if op.kind == "workspace:compact" else {})}
+        # Contract 4.6: "Codex 会话的 skillIds 固定为 []，version 固定为
+        # '1.0.0'" -- a Codex session never selects a Pi skill bundle at
+        # all (prompt()'s own engine=="codex" gate already rejects a
+        # non-empty skillIds/skillRefs before an operation like this one
+        # could ever exist), so Runner's Broker.create (server.py) never
+        # needs to resolve a real skill_bundles[version] manifest for it.
+        skill_ids = [] if engine == "codex" else payload["skillIds"]
+        version = "1.0.0" if engine == "codex" else (
+            selected[0].get("packageVersion", selected[0]["version"]) if selected else os.getenv("PI_SKILL_VERSION", "1.0.0"))
+        create_payload = {"admission": native_admission(op), "gateway": gateway, "skillIds": skill_ids, "skillVersion": version,
+            "model": model_binding, "engine": engine,
+            **({"compactControlId": payload["controlId"]} if op.kind == "workspace:compact" else {})}
         created = _create_with_reclaim_retry(op, create_payload)
         advertised = created.get("skills", created.get("state", {}).get("skills", []))
         if selected:

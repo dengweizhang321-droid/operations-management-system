@@ -32,7 +32,7 @@ def operation_record(row, *, skills_loaded=None):
         "businessIntents": pi_business.intents(row)}
 
 
-def session_record(row):
+def session_record(row, *, engine=None):
     result = record(row, "id title status epoch generation active_operation_id created_at updated_at")
     result["createClientRequestId"] = row.client_request_id
     if row.status == "frozen":
@@ -40,6 +40,15 @@ def session_record(row):
     if row.status != "frozen":
         result["scope"] = json.loads(row.scope_json)
         result["shopSelection"] = json.loads(row.selection_json)
+    # Contract 4.5: every session_record carries its engine. `engine=None`
+    # means the caller has not already batch-resolved it (detail(), and
+    # every other single-session call site) -- a single extra lookup per
+    # call is fine there. listing() (below) is the one caller that must
+    # never do this per row, so it always passes the value in instead.
+    if engine is None:
+        from . import pi_codex
+        engine = pi_codex.engine_for(row)
+    result["engine"] = engine
     return result
 
 
@@ -102,27 +111,45 @@ def get_session(session_id, principal, *, lock=False):
 
 def create_session(payload, principal):
     from . import pi_selection
-    fields(payload, {"clientRequestId", "title", "scope", "shopSelection"}, {"clientRequestId"})
+    fields(payload, {"clientRequestId", "title", "scope", "shopSelection", "engine"}, {"clientRequestId"})
     key = identifier(payload["clientRequestId"], "clientRequestId")
     title = text(payload.get("title", "新对话"), "标题", 160)
     scope = payload.get("scope", principal.scope)
     if not valid_scope(scope) or not scope_covers(principal.scope, scope):
         raise AiError("会话范围超出当前授权", "access_denied", 403)
     selection = pi_selection.normalize(payload.get("shopSelection"), principal)
+    # Contract 4.5: engine defaults to "pi" and participates in the binding
+    # digest the same way every other create_session field does -- the same
+    # clientRequestId replayed with a different engine is a conflicting
+    # request body, not a silent no-op or an implicit upgrade/downgrade of
+    # an existing environment.
+    engine = payload.get("engine", "pi")
+    if engine not in ("pi", "codex"):
+        raise AiError("Pi 引擎类型无效")
     binding = digest({"payload": payload, "scope": scope, "role": principal.role, "shopSelection": selection})
     with mutation(principal):
         existing = PiSession.objects.filter(owner_email=principal.email.lower(), client_request_id=key).first()
         if existing:
             if existing.request_digest != binding:
                 raise AiError("请求标识已绑定其他内容", "conflict", 409)
-            return {"session": session_record(existing), "replayed": True}
+            # A matching binding means this exact payload (engine included,
+            # since engine participates in the digest above) already
+            # created `existing` with this same effective engine -- no need
+            # to re-derive it with another query.
+            return {"session": session_record(existing, engine=engine), "replayed": True}
         row = PiSession.objects.create(id=uid("pi-session"), owner_email=principal.email.lower(),
             actor_role=principal.role, client_request_id=key, request_digest=binding, title=title,
             scope_json=canonical(scope), selection_json=canonical(selection))
         from .pi_native import state_for
         state_for(row, lock=True)
-        event(row, "session_created", {})
-        return {"session": session_record(row), "replayed": False}
+        # Contract 4.5: "会话创建时还没有 operation，引擎写进 session_created
+        # 事件的 data_json" -- this event row exists before the first
+        # operation ever does, so it is the only place the engine can be
+        # recorded until prompt() creates seq=1's PiOperation and mirrors it
+        # into that operation's own payload_json (engine_for()'s first,
+        # preferred source).
+        event(row, "session_created", {"engine": engine})
+        return {"session": session_record(row, engine=engine), "replayed": False}
 
 
 def listing(params, principal):
@@ -137,11 +164,27 @@ def listing(params, principal):
         query = query.filter(title__icontains=text(q, "q", 100))
     rows = list(query.annotate(
         latest_operation_status=Subquery(latest)).order_by("-updated_at", "id")[:limit + 1])
+    page = rows[:limit]
+    # Contract 4.5: "listing 一次批量取当页会话的 seq=1 操作和 session_created
+    # 事件，避免逐行查询" -- two queries for the whole page instead of
+    # engine_for()'s own up-to-two queries repeated once per row.
+    ids = [row.id for row in page]
+    first_ops = dict(PiOperation.objects.filter(session_id__in=ids, seq=1).values_list("session_id", "payload_json"))
+    created_events = dict(PiEvent.objects.filter(session_id__in=ids, event_type="session_created")
+        .values_list("session_id", "data_json"))
+    engines = {}
+    for session_id in ids:
+        engine = None
+        if session_id in first_ops:
+            engine = json.loads(first_ops[session_id]).get("engine")
+        if engine is None and session_id in created_events:
+            engine = json.loads(created_events[session_id]).get("engine")
+        engines[session_id] = engine or "pi"
     items = []
-    for row in rows[:limit]:
+    for row in page:
         last_status = row.latest_operation_status
         row = get_session(row.id, principal)
-        value = session_record(row)
+        value = session_record(row, engine=engines[row.id])
         if row.status != "frozen":
             value["latestOperationStatus"] = last_status
         if row.status == "frozen":
@@ -277,13 +320,18 @@ def freeze_skills(ids, refs):
 def prompt(session_id, payload, principal):
     from . import pi_selection
     from . import pi_business
-    fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds", "shopSelection", "businessExecution", "thinkingLevel"}, {"clientRequestId", "message"})
+    fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds",
+        "shopSelection", "businessExecution", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
     business_grants = pi_business.grants(payload.get("businessExecution"))
     raw_thinking = payload.get("thinkingLevel")
     if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
         raise AiError("思考等级无效")
     key, message = identifier(payload["clientRequestId"], "clientRequestId"), text(payload["message"], "消息", 200000)
     existing_session = get_session(session_id, principal)
+    from . import pi_codex
+    engine = pi_codex.engine_for(existing_session)
+    if "engine" in payload and payload["engine"] != engine:
+        raise AiError("Pi 引擎与会话不一致", "pi_engine_mismatch", 409)
     scope = payload.get("scope", json.loads(existing_session.scope_json) if existing_session.status != "frozen" else principal.scope)
     if not valid_scope(scope) or not scope_covers(principal.scope, scope):
         raise AiError("本轮数据范围超出当前授权", "access_denied", 403)
@@ -292,6 +340,22 @@ def prompt(session_id, payload, principal):
     file_ids = payload.get("fileIds", [])
     if not isinstance(file_ids, list) or len(file_ids)>16:
         raise AiError("文件标识无效")
+    # Contract 4.5's Codex-only prompt() gating: a Codex session never runs
+    # the agent-tree/business-execution/plan machinery these three each
+    # guard, so none of their payload shapes are even meaningful for it --
+    # rejected up front (400/409, never an unknown effect) rather than
+    # silently accepted and then ignored deeper in the dispatch. The fourth
+    # check (require_codex_model) runs later, once `model` has actually been
+    # resolved with its real modelId-or-workspace-default fallback -- not
+    # re-derived here with a narrower fallback that could disagree with it.
+    if engine == "codex":
+        if business_grants:
+            raise AiError("Codex 环境不支持业务执行授权", "pi_engine_unsupported", 400)
+        if skill_ids or skill_refs:
+            raise AiError("Codex 环境不支持技能选择", "pi_engine_unsupported", 400)
+        from .pi_native import state_for as _codex_state_for
+        if _codex_state_for(existing_session).mode != "execute":
+            raise AiError("Codex 环境只支持执行模式", "pi_engine_unsupported", 400)
     from . import configuration
     from .pi_models import PiWorkspace, PiControl
     binding = digest({"payload": payload, "scope": scope, "role": principal.role, "shopSelection": selection})
@@ -318,6 +382,8 @@ def prompt(session_id, payload, principal):
         if PiControl.objects.filter(session=session, generation=session.generation, status__in=["prepared", "queued", "sent", "accepted", "unknown"]).exists():
             raise AiError("工作区控制结果尚未确认", "pi_control_unknown", 409)
         model = configuration.resolve_model(payload.get("modelId") or (workspace.model_id if workspace else None))
+        if engine == "codex":
+            pi_codex.require_codex_model(model)
         # A scope change starts a clean environment; no context or file is reused.
         if session.status == "frozen" or canonical(scope) != session.scope_json or canonical(selection) != session.selection_json or session.actor_role != principal.role:
             from .pi_native import rotate_root_environment
@@ -355,6 +421,7 @@ def prompt(session_id, payload, principal):
             skills_json=canonical(selected), payload_json=canonical({"message": message, "fileIds": files, "skillIds": skill_ids, "shopSelection": selection,
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
+                "engine": engine,
                 **({"thinkingLevel": effective_thinking} if effective_thinking else {})}))
         pi_business.create_intents(session, op, business_grants, message, principal)
         session.active_operation_id, session.status = op.id, "queued"

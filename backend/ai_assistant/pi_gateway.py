@@ -268,7 +268,7 @@ def _tool(payload, op, principal):
         from .pi_models import PiExport
         if not PiExport.objects.filter(id=identifier(args.get("exportId")), operation=op).exists():
             raise AiError("导出不属于当前 Pi 操作", "access_denied", 403)
-    all_entries, entries = catalog(principal, op)
+    _, entries = catalog(principal, op)
     if name not in {entry["name"] for entry in entries}:
         raise AiError("Pi 工具不在当前授权目录", "access_denied", 403)
     from . import pi_native
@@ -305,14 +305,30 @@ def _tool(payload, op, principal):
             # an unknown write or authorize a second action identity.
             result = {"ok": False, "error": {"code": error.code, "message": "业务动作准备未完成，请查看原意图与动作卡。"}}
         return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
+    return _central_readonly(name, args, op, principal, payload["requestId"])
+
+
+def _central_readonly(name, args, op, principal, request_id):
+    """The central-readonly-tool branch _tool() used to end with inline
+    (contract 4.1: "把 `_tool` 末段... 抽成 `_central_readonly`"). Pulled
+    out as its own function so pi_codex.mcp()'s tools/call (contract 4.3)
+    can reuse the exact same execution path -- central tool lookup, single-
+    shop argument binding, the audit-availability gate, and the describe_
+    system_datasets single-shop narrowing -- under the MCP caller's own
+    principal rather than re-deriving a second copy of this logic. _tool()
+    itself now only reaches here after its own pi_native/pi_business branches
+    have already ruled themselves out, so Pi's own behavior is unchanged.
+    """
+    from . import pi_selection
     selection = pi_selection.for_operation(op)
     args = pi_selection.bind_arguments(name, args, selection, op.session_id)
     # Catalog lookup may have blocked while the user stopped. No business call
     # has been sent yet, so this refusal is known rather than an unknown effect.
     service.principal_for_work(op)
+    all_entries, _ = catalog(principal, op)
     readonly_catalog = [entry for entry in all_entries if "pi_agent" in entry.get("execution", {}).get("allowedSurfaces", [])]
     result = transport.execute_tool(name, args, principal, surface="pi_agent", request_id=op.id,
-        provider_call_id=payload["requestId"], policy_digest=digest(readonly_catalog),
+        provider_call_id=request_id, policy_digest=digest(readonly_catalog),
         single_shop=selection is not None)
     if result.get("auditStatus") == "unavailable":
         raise AiError("Pi 工具审计不可用", "service_unavailable", 503)
@@ -373,10 +389,16 @@ def _codex_model(payload, op, principal):
     return pi_codex.model_relay(payload, op, principal)
 
 
+def _codex_mcp(payload, op, principal):
+    # Same deferred-import reason as _codex_model above.
+    from . import pi_codex
+    return pi_codex.mcp(payload, op, principal)
+
+
 def execute(payload, nonce):
     op, principal = capability(payload)
     remaining_seconds(op)
-    if payload["kind"] not in {"model", "codex_model", "tool", "file", "admission"}:
+    if payload["kind"] not in {"model", "codex_model", "codex_mcp", "tool", "file", "admission"}:
         raise AiError("Pi 网关动作无效")
     # Strip the capability from the content-bound identity; the opaque secret
     # never enters persistent request/response bodies.
@@ -424,14 +446,15 @@ def execute(payload, nonce):
             # the version comparison below (see pi_native.authorize).
             # codex_model/codex_mcp speak pi_native.authorize's existing
             # kind vocabulary rather than adding new ones to it (contract
-            # 4.2: codex_model authorizes as "model"; codex_mcp, left to 4b,
-            # would authorize as "tool").
-            pi_native.authorize(current, payload["admission"], kind="model" if payload["kind"] == "codex_model" else payload["kind"],
+            # 4.1: "codex_model 传 'model'，codex_mcp 传 'tool'").
+            native_kind = {"codex_model": "model", "codex_mcp": "tool"}.get(payload["kind"], payload["kind"])
+            pi_native.authorize(current, payload["admission"], kind=native_kind,
                 name=payload.get("args", {}).get("toolName", payload.get("name", "")), lock=True)
         dispatch = PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind=payload["kind"], request_id=payload["requestId"],
             request_digest=binding, status="sent")
     try:
-        result, usage, request_id = {"model": _model, "codex_model": _codex_model, "tool": _tool, "file": _file, "admission": _local}[payload["kind"]](payload, op, principal)
+        result, usage, request_id = {"model": _model, "codex_model": _codex_model, "codex_mcp": _codex_mcp,
+            "tool": _tool, "file": _file, "admission": _local}[payload["kind"]](payload, op, principal)
         with mutation():
             current = PiOperation.objects.select_for_update().get(pk=op.pk)
             service.principal_for(current)

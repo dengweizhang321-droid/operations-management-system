@@ -643,3 +643,557 @@ class RawResponsesStreamTests(runtime_fixture.PiRuntimeTests):
         items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
         chunks = [e["data"]["text"] for e in items if e["type"] == "provider_text_delta"]
         self.assertEqual(chunks, ["部分"])
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class CodexMcpTests(runtime_fixture.PiRuntimeTests):
+    """Contract 4.3's codex_mcp entry point. catalog() is patched the same
+    way CodexModelRelayTests patches it (pi_gateway.catalog, no operation)
+    -- mcp_catalog() calls that same function, so these tests exercise the
+    real catalog() -> pi_selection.filter_catalog() -> CODEX_MCP_EXCLUDED
+    pipeline, not a second hand-rolled copy of it.
+    """
+    CATALOG_ENTRIES = [
+        {"name": "get_data_freshness", "description": "数据新鲜度"},
+        {"name": "describe_system_datasets", "description": "数据集说明"},
+        {"name": "get_pi_dataset_export", "description": "导出结果文件"},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(gateway, "catalog", return_value=([], self.CATALOG_ENTRIES))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def mcp_request(self, op, token, method, params=None, **kwargs):
+        from . import pi_native
+        return self.request(op, token, kind="codex_mcp",
+            mcp={"method": method, **({"params": params} if params is not None else {})},
+            admission=pi_native.admission(op), **kwargs)
+
+    # -- tools/list -----------------------------------------------------
+
+    def test_tools_list_excludes_file_shaped_export_tool(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/list")
+        result = gateway.execute(payload, secrets.token_hex(16))
+        names = {tool["name"] for tool in result["json"]["tools"]}
+        self.assertEqual(names, {"get_data_freshness", "describe_system_datasets"})
+        self.assertNotIn("get_pi_dataset_export", names)
+
+    def test_tools_list_never_passes_operation_to_catalog(self):
+        # catalog(principal) with no operation already excludes pi_native/
+        # pi_business tools at the source (contract 4.3's own "不传
+        # operation，因此不包含 pi_native 代理树工具和 pi_business 工具") --
+        # asserted directly against the call shape mcp_catalog() makes,
+        # rather than only against this fixture's own catalog entries
+        # (which never happen to include either kind anyway).
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/list")
+        with patch.object(gateway, "catalog", return_value=([], self.CATALOG_ENTRIES)) as spy:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(len(spy.call_args.args), 1)
+        self.assertEqual(spy.call_args.kwargs, {})
+
+    def test_tools_list_respects_single_shop_selection(self):
+        # self.owner's own scope carries a non-empty warehouses list, which
+        # pi_selection.normalize() specifically refuses for a single-shop
+        # selection (scope["warehouses"] truthy -> access_denied); self.
+        # other has no scope restriction at all (None), so a shop selection
+        # is just a fence on top of that, not a conflicting restriction.
+        op, token = self.running(actor=self.other, shopSelection={"platform": "京东", "shop": "测试店铺"})
+        payload = self.mcp_request(op, token, "tools/list")
+        with patch.object(gateway, "catalog", return_value=([], [
+                {"name": "get_pi_netshop_performance_page", "description": "d"},
+                {"name": "describe_system_datasets", "description": "d"},
+                {"name": "some_unrelated_readonly_tool", "description": "d"}])):
+            result = gateway.execute(payload, secrets.token_hex(16))
+        names = {tool["name"] for tool in result["json"]["tools"]}
+        # pi_selection.filter_catalog keeps only pi_selection.TOOLS | pi_native.TOOLS
+        # once a shop selection is bound to the operation -- the two tools
+        # that can prove single-shop provenance stay, a tool with no such
+        # proof (made up, outside both sets) is dropped.
+        self.assertIn("get_pi_netshop_performance_page", names)
+        self.assertIn("describe_system_datasets", names)
+        self.assertNotIn("some_unrelated_readonly_tool", names)
+
+    # -- tools/call -------------------------------------------------------
+
+    def test_tools_call_on_cataloged_tool_runs_as_the_initiating_principal(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "get_data_freshness", "arguments": {}})
+        with patch.object(gateway.transport, "execute_tool", return_value={"data": {"ok": True}}) as execute:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(execute.call_count, 1)
+        called_principal = execute.call_args.args[2]
+        self.assertEqual(called_principal.email, self.owner.email)
+        self.assertFalse(result["json"]["isError"])
+        self.assertEqual(result["status"], 200)
+
+    def test_tools_call_outside_catalog_is_known_rejection_not_freeze(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "not_in_catalog_tool", "arguments": {}})
+        with patch.object(gateway.transport, "execute_tool") as execute:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertFalse(execute.called)
+        self.assertTrue(result["json"]["isError"])
+        self.assertEqual(PiDispatch.objects.get(operation=op, kind="codex_mcp").status, "completed")
+        self.assertNotEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
+
+    def test_tools_call_excluded_file_tool_is_known_rejection(self):
+        # get_pi_dataset_export never even enters the catalog mcp_catalog()
+        # builds, so a Codex attempt to call it anyway hits the exact same
+        # catalog-membership rejection as any other out-of-catalog name --
+        # there is no separate code path that would let the call through
+        # and then fail differently once it is actually invoked.
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "get_pi_dataset_export", "arguments": {}})
+        with patch.object(gateway.transport, "execute_tool") as execute:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertFalse(execute.called)
+        self.assertTrue(result["json"]["isError"])
+
+    def test_unknown_mcp_method_is_rejected(self):
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "resources/list")
+        with self.assertRaises(AiError) as caught:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(caught.exception.code, "pi_codex_mcp_method")
+
+    def test_wrong_capability_token_is_rejected(self):
+        # contract 4.8's "用别人的会话或令牌调用时被拒绝" -- codex_mcp goes
+        # through the exact same capability() binding every other gateway
+        # kind already does; this is not new logic mcp() adds, but the
+        # entry point must not bypass it.
+        op, _ = self.running()
+        payload = self.mcp_request(op, "wrong-token-"+"y"*48, "tools/list")
+        with self.assertRaises(AiError) as caught:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(caught.exception.code, "access_denied")
+
+    def test_revoked_admission_is_rejected_with_403(self):
+        from . import pi_native
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call",
+            params={"name": "get_data_freshness", "arguments": {}})
+        stale_admission = dict(payload["admission"])
+        with mutation():
+            state = pi_native.state_for(op.session, lock=True)
+            # Unlike treeVersion (which authorize() allows to be stale, i.e.
+            # <= the current value), modeRevision/admissionEpoch must match
+            # exactly -- bumping either is what actually desyncs a
+            # previously-captured admission snapshot.
+            state.admission_epoch += 1
+            state.save(update_fields=["admission_epoch"])
+        payload["admission"] = stale_admission
+        with self.assertRaises(AiError) as caught:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(caught.exception.code, "pi_admission_changed")
+        self.assertEqual(caught.exception.status, 409)
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class EngineTests(runtime_fixture.PiRuntimeTests):
+    """Contract 4.5 (engine read/write), 4.6 (worker create_payload) and
+    4.7's own engine-gated event handling (exercised via EngineWorkerIngestTests
+    below). None of these send a real model/provider request -- the Codex-
+    specific prompt() gates (require_codex_model, empty skills/business
+    grants, execute-mode) are the only "engine" behavior these tests touch
+    before an operation would ever reach pi_worker.perform().
+    """
+    def responses_model(self):
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses"})
+        self.model.save(update_fields=["generation_options_json"])
+
+    # -- engine_for()'s three-level read order ---------------------------
+
+    def test_engine_for_defaults_to_pi_with_no_operation_or_event(self):
+        session_id = self.session()
+        session = service.get_session(session_id, self.owner)
+        # No session_created event has ever been written for a session
+        # built directly by hand (bypassing create_session) -- this is
+        # engine_for()'s own final fallback, not its usual path.
+        from .pi_models import PiEvent
+        PiEvent.objects.filter(session=session, event_type="session_created").delete()
+        self.assertEqual(pi_codex.engine_for(session), "pi")
+
+    def test_engine_for_falls_back_to_session_created_event_before_first_prompt(self):
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        session = service.get_session(session_id, self.owner)
+        self.assertEqual(pi_codex.engine_for(session), "codex")
+
+    def test_engine_for_prefers_first_operation_payload_once_prompted(self):
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        service.prompt(session_id, {"clientRequestId": "prompt-1", "message": "合成问题", "modelId": self.model.id}, self.owner)
+        session = service.get_session(session_id, self.owner)
+        op = PiOperation.objects.get(session=session, seq=1)
+        self.assertEqual(json.loads(op.payload_json)["engine"], "codex")
+        self.assertEqual(pi_codex.engine_for(session), "codex")
+
+    # -- create_session: engine participates in the binding --------------
+
+    def test_create_session_defaults_to_pi_engine(self):
+        session_id = self.session()
+        self.assertEqual(service.detail(session_id, self.owner)["session"]["engine"], "pi")
+
+    def test_create_session_same_client_request_id_different_engine_is_409(self):
+        key = secrets.token_hex(8)
+        service.create_session({"clientRequestId": key, "engine": "pi"}, self.owner)
+        with self.assertRaises(AiError) as caught:
+            service.create_session({"clientRequestId": key, "engine": "codex"}, self.owner)
+        self.assertEqual(caught.exception.code, "conflict")
+
+    def test_create_session_invalid_engine_rejected(self):
+        with self.assertRaises(AiError):
+            service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "claude"}, self.owner)
+
+    def test_listing_does_not_query_engine_per_row(self):
+        # Contract 4.5: "listing 一次批量取当页会话的 seq=1 操作和
+        # session_created 事件，避免逐行查询" -- asserted directly against
+        # the mechanism, not just its symptom: listing() must never call
+        # pi_codex.engine_for() (the per-session, up-to-two-query helper)
+        # at all, for any number of rows on the page.
+        for _ in range(3):
+            self.session()
+        with patch.object(pi_codex, "engine_for") as spy:
+            result = service.listing({}, self.owner)
+        self.assertFalse(spy.called)
+        self.assertEqual(len(result["items"]), 3)
+        self.assertTrue(all(item["engine"] == "pi" for item in result["items"]))
+
+    # -- prompt(): engine mismatch and Codex-only gates -------------------
+
+    def test_prompt_payload_engine_mismatch_is_rejected(self):
+        session_id = self.session()  # defaults to "pi"
+        with self.assertRaises(AiError) as caught:
+            service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "engine": "codex"}, self.owner)
+        self.assertEqual(caught.exception.code, "pi_engine_mismatch")
+
+    def test_prompt_matching_engine_is_accepted(self):
+        session_id = self.session()
+        result = service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "engine": "pi"}, self.owner)
+        self.assertFalse(result["replayed"])
+
+    def test_codex_session_rejects_non_responses_model(self):
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        with self.assertRaises(AiError) as caught:
+            service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id}, self.owner)
+        self.assertEqual(caught.exception.code, "pi_codex_model_unsupported")
+
+    def test_codex_session_rejects_business_execution_grants(self):
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        with self.assertRaises(AiError) as caught:
+            service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id,
+                "businessExecution": {"allowedActions": ["create_work_plan"]}}, self.owner)
+        self.assertEqual(caught.exception.code, "pi_engine_unsupported")
+
+    def test_codex_session_rejects_skill_selection(self):
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        with self.assertRaises(AiError) as caught:
+            service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id,
+                "skillIds": ["some-skill"]}, self.owner)
+        self.assertEqual(caught.exception.code, "pi_engine_unsupported")
+
+    def test_codex_session_requires_execute_mode(self):
+        from . import pi_native
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        session = service.get_session(session_id, self.owner)
+        with mutation():
+            state = pi_native.state_for(session, lock=True)
+            state.mode = "plan"
+            state.save(update_fields=["mode"])
+        with self.assertRaises(AiError) as caught:
+            service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id}, self.owner)
+        self.assertEqual(caught.exception.code, "pi_engine_unsupported")
+
+    def test_codex_session_accepts_a_well_formed_prompt(self):
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        result = service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id}, self.owner)
+        self.assertFalse(result["replayed"])
+        op = PiOperation.objects.get(id=result["operation"]["id"])
+        self.assertEqual(json.loads(op.payload_json)["engine"], "codex")
+
+    # -- pi_workspace.control(): Codex sessions only get stop/dispose -----
+
+    def test_control_rejects_plan_steer_and_compact_for_codex_sessions(self):
+        from . import pi_workspace
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        for command, payload in (("steer", {"message": "x"}), ("compact", {}), ("mode_set", {"mode": "plan"})):
+            with self.subTest(command=command), self.assertRaises(AiError) as caught:
+                pi_workspace.control(session_id, {"clientRequestId": "c-"+command, "command": command, "payload": payload}, self.owner)
+            self.assertEqual(caught.exception.code, "pi_engine_unsupported")
+            self.assertEqual(caught.exception.status, 409)
+
+    def test_control_allows_pause_wake_and_reset_commands_past_the_engine_gate(self):
+        # pause/wake/reset must clear the engine gate itself for a Codex
+        # session (contract 4.1's "只放行 stop/dispose"); whatever a real
+        # runner round trip would do with them afterward is a separate,
+        # pre-existing concern this test does not drive through -- a
+        # synthetic transport failure proves the call got *past* the gate
+        # (a different exception/code than pi_engine_unsupported) without
+        # needing a real environment.
+        from . import pi_workspace
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        for command in ("pause", "wake", "reset"):
+            with self.subTest(command=command), \
+                    patch.object(pi_workspace.pi_transport, "command",
+                        side_effect=AiError("合成运行器不可用", "pi_runner_unknown", 503)):
+                with self.assertRaises(AiError) as caught:
+                    pi_workspace.control(session_id, {"clientRequestId": "c-"+command, "command": command, "payload": {}}, self.owner)
+            self.assertNotEqual(caught.exception.code, "pi_engine_unsupported")
+
+    def test_control_still_rejects_plan_commands_for_pi_sessions_the_same_way_pi_native_would(self):
+        # Regression: the new engine gate must not change Pi's own existing
+        # command vocabulary or error codes for a Pi-engine session.
+        from . import pi_workspace
+        session_id = self.session()  # defaults to "pi"
+        result = pi_workspace.control(session_id,
+            {"clientRequestId": "c-mode", "command": "mode_set", "payload": {"mode": "plan"}}, self.owner)
+        self.assertEqual(result["control"]["command"], "mode_set")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class EngineWorkerTests(runtime_fixture.PiRuntimeTests):
+    """Contract 4.6: pi_worker.perform()'s create_payload carries the
+    operation's own engine straight from payload_json, and forces the
+    Codex-only skillIds=[]/skillVersion="1.0.0" shape.
+    """
+    def responses_model(self):
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses"})
+        self.model.save(update_fields=["generation_options_json"])
+
+    def _drive_create_only(self, op):
+        """Runs perform() just far enough to observe the "create" dispatch,
+        then lets abort settle the operation so perform() returns cleanly --
+        mirrors test_pi_worker_stop_clear_queue.py's own driver shape."""
+        from . import pi_worker as worker
+
+        captured = {}
+
+        def transport(request, **kwargs):
+            command = request["command"]
+            if command == "create":
+                captured["payload"] = request["payload"]
+                return {"status": "idle", "state": {"commands": []}}
+            if command == "prompt":
+                service.abort(op.session_id, {"clientRequestId": "stop-after-create"}, self.owner)
+                return {"status": "running", "state": {"pendingGatewayRequests": []}}
+            if command == "ack":
+                return {}
+            return {"status": "aborted", "events": [{**worker.identity(op), "eventSeq": 1, "type": "agent_settled"}],
+                "files": [], "filesCollected": True,
+                "terminalReceipt": {"operationId": op.id, "status": "aborted", "eventSeq": 1, "files": []}}
+
+        with patch.object(worker, "heartbeat"), patch.object(worker, "bridge"), \
+                patch("ai_assistant.pi_transport.command", side_effect=transport):
+            worker.perform(op)
+        return captured["payload"]
+
+    def test_create_payload_carries_codex_engine_and_forces_empty_skills(self):
+        self.responses_model()
+        session_id = service.create_session({"clientRequestId": secrets.token_hex(8), "engine": "codex"}, self.owner)["session"]["id"]
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "x", "modelId": self.model.id}, self.owner)
+        from . import pi_worker as worker
+        op = worker.claim()
+        payload = self._drive_create_only(op)
+        self.assertEqual(payload["engine"], "codex")
+        self.assertEqual(payload["skillIds"], [])
+        self.assertEqual(payload["skillVersion"], "1.0.0")
+
+    def test_create_payload_carries_pi_engine_by_default(self):
+        session_id = self.session()
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "x"}, self.owner)
+        from . import pi_worker as worker
+        op = worker.claim()
+        payload = self._drive_create_only(op)
+        self.assertEqual(payload["engine"], "pi")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
+    """Contract 4.7: pi_worker.ingest()'s handling of the runner events
+    backend/pi_runner/codex.py's map_event() produces. Every event fed in
+    here is the same flat shape Ledger.event() actually writes (server.py's
+    `item = {**public_event(record), **identity, eventSeq}` -- no nested
+    `data`/`event` wrapper), matching the existing codex_usage/tool_* event
+    shapes already used by pi_runner/test_codex.py's own map_event tests.
+    """
+    def events_page(self, op, *records):
+        from . import pi_worker as worker
+        base = worker.identity(op)
+        return {"events": [{**base, "eventSeq": index + 1, **record} for index, record in enumerate(records)]}
+
+    def test_exec_command_start_and_end_carry_command_exit_code_and_output(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op,
+            {"type": "tool_execution_start", "toolName": "exec_command", "toolCallId": "c1", "command": "ls -la"},
+            {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1", "command": "ls -la",
+             "output": "total 0\nfile.txt", "exitCode": 0, "status": "completed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        start = [e["data"] for e in items if e["type"] == "tool_start"][0]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(start["name"], "exec_command")
+        self.assertEqual(start["command"], "ls -la")
+        self.assertEqual(end["command"], "ls -la")
+        self.assertEqual(end["output"], "total 0\nfile.txt")
+        self.assertEqual(end["exitCode"], 0)
+        self.assertEqual(end["status"], "completed")
+
+    def test_exec_command_truncates_long_command_and_output_tail(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        long_command = "x" * 5000
+        long_output = "o" * 10000 + "TAIL-MARKER"
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1",
+            "command": long_command, "output": long_output, "exitCode": 1, "status": "failed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(len(end["command"]), 4000)
+        self.assertEqual(len(end["output"]), 8000)
+        self.assertTrue(end["output"].endswith("TAIL-MARKER"))
+        self.assertEqual(end["exitCode"], 1)
+
+    def test_exec_command_non_int_exit_code_becomes_null(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1",
+            "command": "x", "output": "", "exitCode": None, "status": "aborted"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertIsNone(end["exitCode"])
+
+    def test_file_change_carries_truncated_changes_list(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        changes = [{"path": f"/workspace/work/file{i}.txt", "kind": "modified"} for i in range(60)]
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "file_change", "changes": changes})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(end["name"], "file_change")
+        self.assertEqual(len(end["changes"]), 50)
+        self.assertEqual(end["changes"][0], {"path": "/workspace/work/file0.txt", "kind": "modified"})
+
+    def test_file_change_path_is_truncated(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "file_change",
+            "changes": [{"path": "p" * 1000, "kind": "added"}]})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(len(end["changes"][0]["path"]), 512)
+
+    def test_system_tool_carries_server_arguments_result_and_error(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op,
+            {"type": "tool_execution_start", "toolName": "system_tool", "name": "get_data_freshness",
+             "server": "teruisi", "arguments": {"dataset": "pi_netshop_product_daily"}},
+            {"type": "tool_execution_end", "toolName": "system_tool", "name": "get_data_freshness",
+             "server": "teruisi", "arguments": {"dataset": "pi_netshop_product_daily"},
+             "result": {"content": [{"type": "text", "text": "ok"}]}, "error": None, "status": "completed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        start = [e["data"] for e in items if e["type"] == "tool_start"][0]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(start["name"], "system_tool")
+        self.assertEqual(start["tool"], "get_data_freshness")
+        self.assertEqual(start["server"], "teruisi")
+        self.assertEqual(start["arguments"], {"dataset": "pi_netshop_product_daily"})
+        self.assertEqual(end["result"], {"content": [{"type": "text", "text": "ok"}]})
+        self.assertIsNone(end["error"])
+        self.assertEqual(end["status"], "completed")
+
+    def test_system_tool_error_is_recorded_as_text_only(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
+            "server": "teruisi", "arguments": {}, "result": None,
+            "error": {"code": "service_unavailable", "message": "读取失败"}, "status": "failed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertIsInstance(end["error"], str)
+        self.assertIn("service_unavailable", end["error"])
+
+    def test_system_tool_oversized_arguments_raises(self):
+        from . import pi_worker as worker
+        from .policy import AiError as _InnerAiError
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
+            "server": "teruisi", "arguments": {"queryJson": "x" * (9 * 1024)}, "result": None, "status": "failed"})
+        with self.assertRaises(_InnerAiError):
+            worker.ingest(op, page)
+
+    def test_codex_usage_recorded_as_usage_event_not_billed(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "codex_usage", "usage": {"input_tokens": 100, "cached_input_tokens": 10,
+            "output_tokens": 50, "reasoning_tokens": 5}})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        usage = [e["data"] for e in items if e["type"] == "usage"][0]
+        self.assertEqual(usage, {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 50, "reasoningTokens": 5})
+        # No PiDispatch (model/codex_model) is created by ingest() itself --
+        # this path only ever writes a display PiEvent.
+        self.assertFalse(PiDispatch.objects.filter(operation=op, kind__in=["model", "codex_model"]).exists())
+
+    def test_codex_zombie_alert_is_only_archived(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "codex_zombie_alert", "code": "codex_zombie_threshold_exceeded", "count": 3})
+        worker.ingest(op, page)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        alert = [e["data"] for e in items if e["type"] == "codex_zombie_alert"][0]
+        self.assertEqual(alert, {"code": "codex_zombie_threshold_exceeded", "count": 3})
+
+    def test_assistant_message_messageid_pairs_with_provider_text_end(self):
+        # The messageId pairing conclusion (contract 4.7's own open
+        # question): map_event's assistant_message mapping carries only
+        # `text` (backend/pi_runner/codex.py's map_event, item_type ==
+        # 'agent_message' branch) -- no messageId at all. ingest()'s
+        # existing assistant_message branch already calls record_runner_
+        # answer(), which pairs by *matching finalDigest text* (pi_public_
+        # text.record_runner_answer, FIFO over unused provider_text_end
+        # rows) rather than needing the Runner to echo one back. As long as
+        # the final agent_message text is byte-identical to the text
+        # RawResponsesStream's own output_item.done concatenation produced
+        # (contract 4.2a's own "决定 4.2a 能否绑定" note, step 2's real-
+        # provider confirmation), this existing mechanism is sufficient --
+        # no new messageId plumbing is needed through map_event/ingest().
+        from .pi_public_text import PublicText
+        op, _ = self.running()
+        with mutation():
+            public = PublicText(op, "req-1:0")
+            public.append("最终回答")
+            public.flush(finished=True, final="最终回答")
+        from . import pi_worker as worker
+        page = self.events_page(op, {"type": "assistant_message", "text": "最终回答"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        answer = [e["data"] for e in items if e["type"] == "assistant_message"][0]
+        self.assertEqual(answer["messageId"], "req-1:0")
+
+    def test_assistant_message_without_matching_provider_text_end_has_no_messageid(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "assistant_message", "text": "未经旁路的回答"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        answer = [e["data"] for e in items if e["type"] == "assistant_message"][0]
+        self.assertNotIn("messageId", answer)
+        self.assertEqual(answer["text"], "未经旁路的回答")

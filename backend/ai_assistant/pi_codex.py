@@ -1,27 +1,43 @@
-"""Django-side half of codex-bridge-v1's gateway kinds (contract section four, step 4a).
+"""Django-side half of codex-bridge-v1's gateway kinds (contract section
+four).
 
 This module only ever runs inside pi_gateway.execute()'s dispatch table (see
-pi_gateway._codex_model), reached by the exact same capability-token path
-every Pi `model`/`tool` request already goes through
+pi_gateway._codex_model / pi_gateway._codex_mcp), reached by the exact same
+capability-token path every Pi `model`/`tool` request already goes through
 (pi_gateway.capability()). It never opens its own HTTP route and never talks
 to the Runner directly -- the wire shape in and out is the one
 backend/pi_runner/codex.py's CodexSession.bridge_request already builds
 (contract 3.5) and already expects back.
 
-Scope for this step (4a, per the construction contract): the model-channel
-parts of 4.1, the codex_model Responses entry point (4.2), verbatim-text
-echo (4.2a), and the codex_model-related rows of 4.4's unknown/known-
-rejection table. The MCP entry point (kind=codex_mcp, contract 4.3) is left
-to step 4b -- mcp() does not exist yet, and tool_policy's namespace catalog
-argument is accepted here only as an injected parameter (contract's own
-instruction for this step), not computed from the real tool catalog.
+Step 4a covered: the model-channel parts of 4.1, the codex_model Responses
+entry point (4.2), verbatim-text echo (4.2a), and the codex_model-related
+rows of 4.4's unknown/known-rejection table.
+
+Step 4b (this revision) adds: the real MCP entry point (kind=codex_mcp,
+contract 4.3) -- mcp_catalog()/mcp() below -- and wires tool_policy's
+namespace-catalog argument to that same real catalog instead of 4a's
+_placeholder_mcp_catalog (removed); plus engine_for() (contract 4.5).
 """
+import json
+
 from . import configuration, pi_gateway, transport
+from . import pi_selection
 from . import pi_service as service
 from .codex_stream import RawResponsesStream
 from .model_capabilities import MAX_PROVIDER_BYTES, cost_exact_cents, options, price_version, usage_numbers
-from .pi_models import PiOperation
-from .policy import AiError, passive
+from .pi_models import PiEvent, PiOperation
+from .policy import AiError, canonical, passive
+
+# Contract 7.4: file-shaped central tools cannot be reached through MCP at
+# all -- a tools/call result only ever carries text/JSON content (contract
+# 4.3's own tools/call return shape), never a byte payload the way Pi's own
+# extension-mediated `file`-kind gateway result can (gateway-extension.mjs's
+# kind:'file' branch, which the codex-bridge-v1 protocol has no equivalent
+# of). get_pi_dataset_export's whole purpose is handing back a large,
+# binary-capable export file, so it is excluded from the catalog Codex ever
+# sees -- not merely refused at call time, excluded, so it also never shows
+# up as something the model could plan around and then fail to use.
+CODEX_MCP_EXCLUDED = {"get_pi_dataset_export"}
 
 # contract 4.2's tool_policy whitelist: the seven function tools Codex
 # 0.172.0's own exec runtime always offers (containers/pi-agent/codex-
@@ -71,6 +87,37 @@ def require_codex_model(model):
         raise AiError("Codex 只支持 Responses 模型条目", "pi_codex_model_unsupported", 400)
 
 
+def engine_for(session):
+    """Contract 4.5's three-level read order for a session's engine, with
+    no migration: the first PiOperation (seq=1, whose payload_json always
+    carries `engine` once prompt() -- below -- has run at least once) is
+    checked first since it is the value every worker dispatch (contract
+    4.6) and every later engine_mismatch/engine_unsupported gate actually
+    acts on; the session_created PiEvent (written at create_session time,
+    contract 4.5's own note that there is no operation yet at that point)
+    is the fallback for a session that has never had a prompt sent at all;
+    "pi" is the default for any session created before this feature
+    existed, exactly like Runner-side engine_for_key's own default-on-miss
+    convention (backend/pi_runner/codex.py).
+
+    operation_seq only ever increases (never resets across a generation
+    rotation), so the first operation a session ever has is always seq=1 --
+    there is exactly one such row per session, never a tie to break.
+    """
+    first = PiOperation.objects.filter(session=session, seq=1).values_list("payload_json", flat=True).first()
+    if first is not None:
+        engine = json.loads(first).get("engine")
+        if engine is not None:
+            return engine
+    created = PiEvent.objects.filter(session=session, event_type="session_created").values_list(
+        "data_json", flat=True).first()
+    if created is not None:
+        engine = json.loads(created).get("engine")
+        if engine is not None:
+            return engine
+    return "pi"
+
+
 def _reject(code):
     """A tool_policy/body rejection is a *known* outcome (contract 4.4): the
     request never reaches the provider, so it can never leave a genuinely
@@ -97,20 +144,16 @@ def _reject(code):
     return {"status": 400, "contentType": "application/json", "json": {"error": code}}, {}, ""
 
 
-def tool_policy(tools, mcp_catalog):
-    """Contract 4.2's tool_policy. `mcp_catalog` is a set of raw MCP tool
+def tool_policy(tools, mcp_tool_names):
+    """Contract 4.2's tool_policy. `mcp_tool_names` is a set of raw MCP tool
     names (no `mcp__teruisi__` prefix -- contract 4.3's own naming note:
     Codex's `function_call` carries the raw name plus a separate
     `namespace` field, never a prefixed name) that the namespace's inner
-    function list is checked against. Building that set from the real
-    catalog is step 4.3/4b's job (mcp()); model_relay() below computes a
-    same-shaped placeholder from the one piece of 4.3 that already exists
-    today (pi_gateway.catalog()) without implementing 4.3's own exclusion
-    list or pi_selection filtering, so passing a looser-than-final set here
-    is a safe placeholder: a tool name not actually reachable at call time
-    still has to clear mcp()'s own catalog check (left to 4b) before it can
-    run, so widening this particular check back then narrowing it later
-    fixes a vocabulary question, not a reachable ability.
+    function list is checked against. model_relay() below always builds
+    this set from mcp_catalog() -- the exact same tools/list algorithm
+    mcp()'s own tools/list branch uses -- so a tool name tool_policy lets
+    through a Codex request is always one mcp()'s own tools/call would also
+    agree to execute; neither can grant an ability the other would refuse.
 
     Returns None. Raises AiError (pi_codex_tool_rejected, 403) on any
     rejection -- model_relay() catches that itself and turns it into
@@ -139,25 +182,34 @@ def tool_policy(tools, mcp_catalog):
             raise AiError("Codex 命名空间工具结构无效", "pi_codex_tool_rejected", 403)
         for entry in inner:
             if (not isinstance(entry, dict) or entry.get("type") != "function"
-                    or entry.get("name") not in mcp_catalog):
+                    or entry.get("name") not in mcp_tool_names):
                 raise AiError("Codex 命名空间内层工具不在授权目录", "pi_codex_tool_rejected", 403)
 
 
-def _placeholder_mcp_catalog(principal):
-    """Step 4a's stand-in for contract 4.3's real catalog (left to 4b).
+def mcp_catalog(principal, op):
+    """Contract 4.3's tools/list algorithm: the one place that decides which
+    central tools a Codex session's MCP namespace can ever see. Both
+    tool_policy's namespace check (via model_relay, below) and mcp()'s own
+    tools/list and tools/call branches call this exact function, so a tool
+    name allowed by one is always allowed by the other -- there is no
+    second, independently-drifting copy of this filter anywhere.
 
-    Reuses pi_gateway.catalog() exactly the way contract 4.3's own mcp()
-    will (`catalog(principal)`, no operation -- so no pi_native/pi_business
-    tools ever enter this set either). Does not yet apply 4.3's
-    CODEX_MCP_EXCLUDED or pi_selection.filter_catalog narrowing: those are
-    4.3's own job. A tool name allowed here that 4.3's eventual mcp() still
-    excludes only means tool_policy let the *name* appear in a Codex
-    request; actually invoking it will still be refused by mcp() itself
-    (left to 4b), so this placeholder cannot grant an ability 4.3 would not
-    also have to approve.
+    `catalog(principal)` with no operation (pi_gateway.catalog's own
+    `operation=None` default) already excludes every pi_native/pi_business
+    tool -- the agent-tree and business-write surfaces never enter Codex's
+    MCP namespace at all, regardless of pi_selection. `op` is only used for
+    pi_selection.for_operation(op) (the per-environment single-shop fence),
+    exactly the way pi_gateway._model's own readonly-tool branch narrows
+    the same catalog for Pi.
+
+    Returns the filtered list of catalog entries (each a dict with at least
+    `name`/`description`/`inputSchema`), never raw names -- mcp()'s
+    tools/list needs the full entries to build its MCP response; tool_
+    policy only needs {entry["name"] for entry in result}.
     """
     _, readonly = pi_gateway.catalog(principal)
-    return {item["name"] for item in readonly}
+    selected = pi_selection.filter_catalog(readonly, pi_selection.for_operation(op))
+    return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
 
 
 def model_relay(payload, op, principal):
@@ -192,7 +244,7 @@ def model_relay(payload, op, principal):
         require_codex_model(model)
         if not isinstance(body, dict):
             raise AiError("Codex 请求体无效", "pi_codex_body_rejected", 400)
-        tool_policy(body.get("tools", []), _placeholder_mcp_catalog(principal))
+        tool_policy(body.get("tools", []), {entry["name"] for entry in mcp_catalog(principal, op)})
     except AiError as error:
         if error.code not in ("pi_codex_model_unsupported", "pi_codex_tool_rejected", "pi_codex_body_rejected"):
             raise
@@ -287,3 +339,59 @@ def model_relay(payload, op, principal):
         usage_payload["priceVersion"] = price_version(options(model)["pricing"])
 
     return {"status": 200, "contentType": "text/event-stream", "events": result["events"]}, usage_payload, result.get("id", "")
+
+
+def mcp(payload, op, principal):
+    """Contract 4.3's mcp(). Called only from pi_gateway._codex_mcp, itself
+    only reached through pi_gateway.execute()'s existing capability check,
+    nonce replay guard and pi_native.authorize(kind="tool") admission fence
+    (contract 4.1: codex_mcp authorizes the same way Pi's own `tool` kind
+    does) -- this function does not re-implement any of that.
+
+    `payload["mcp"]` is `{method, params}` -- the JSON-RPC method/params
+    codex-forwarder.mjs's own tools/list and tools/call branches forward
+    unwrapped (contract 4.3's "命名说明": the `id` envelope is the
+    container-side forwarder's job, never seen here).
+    """
+    service.principal_for_work(op)
+    request = payload.get("mcp")
+    if not isinstance(request, dict):
+        raise AiError("Codex MCP 请求无效", "pi_codex_mcp_method", 400)
+    method = request.get("method")
+    if method == "tools/list":
+        entries = mcp_catalog(principal, op)
+        return {"status": 200, "contentType": "application/json", "json": {"tools": [
+            {"name": entry["name"], "description": str(entry.get("description", ""))[:8000],
+             "inputSchema": entry.get("inputSchema", entry.get("parameters", {"type": "object"}))}
+            for entry in entries]}}, {}, ""
+    if method == "tools/call":
+        params = request.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            raise AiError("Codex MCP 调用无效", "pi_codex_mcp_method", 400)
+        name, arguments = params["name"], params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise AiError("Codex MCP 调用无效", "pi_codex_mcp_method", 400)
+        if name not in {entry["name"] for entry in mcp_catalog(principal, op)}:
+            # A tool name outside the catalog this same call just re-derived
+            # is a known, well-formed MCP refusal (contract 4.3: "返回 MCP
+            # 错误结果...这是已知拒绝，不 freeze"), not an exception that
+            # would unwind into pi_gateway.execute()'s unknown/freeze path --
+            # Codex itself settles the tool call with an error content block
+            # and the turn continues.
+            return {"status": 200, "contentType": "application/json", "json": {
+                "content": [{"type": "text", "text": "工具不在授权目录"}], "isError": True}}, {}, ""
+        from . import pi_native
+        # Contract 4.3: "按发起人身份、店铺选择和角色重新判断" -- re-verifies
+        # the same supplied admission fence pi_gateway.execute() already
+        # checked once for the whole codex_mcp dispatch, but this time
+        # scoped to the actual tool name (name="" at the outer check,
+        # since a codex_mcp payload carries no top-level `name` until this
+        # point parses it out of `mcp.params`). A tree/mode change between
+        # the outer admission check and this specific call is still caught
+        # here rather than only at the next gateway round.
+        pi_native.authorize(op, payload.get("admission"), kind="tool", name=name, lock=True)
+        service.principal_for_work(op)
+        result, _, _ = pi_gateway._central_readonly(name, arguments, op, principal, payload["requestId"])
+        return {"status": 200, "contentType": "application/json", "json": {
+            "content": result["content"], "isError": result["details"].get("ok") is False}}, {}, ""
+    raise AiError("MCP 方法不支持", "pi_codex_mcp_method", 400)
