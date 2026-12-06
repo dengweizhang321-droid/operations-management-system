@@ -95,6 +95,15 @@ def require_codex_model(model):
         raise AiError("Codex 只支持 Responses 模型条目", "pi_codex_model_unsupported", 400)
 
 
+def codex_eligible(model):
+    """Contract 5.1: non-raising form of require_codex_model for the model list."""
+    try:
+        require_codex_model(model)
+    except AiError:
+        return False
+    return True
+
+
 def engine_for(session):
     """Contract 4.5's three-level read order for a session's engine, with
     no migration: the first PiOperation (seq=1, whose payload_json always

@@ -51,9 +51,11 @@ def dispatch(request, path, principal):
         fields(params, set())
         from . import models as m
         from .pi_native import thinking_levels_for_model
+        from .pi_codex import codex_eligible
         model_columns = (*configuration.MODEL_AVAILABLE_COLUMNS, "reasoning_mode", "generation_options_json", "max_tokens")
         return response({"items": service.skills(), "scope": principal.scope, "models": [
-            {**configuration.model_record(model, available=True), "supportedThinkingLevels": thinking_levels_for_model(model)}
+            {**configuration.model_record(model, available=True), "supportedThinkingLevels": thinking_levels_for_model(model),
+             "codexEligible": codex_eligible(model)}
             for model in m.AiModels.objects.only(*model_columns).filter(status="enabled", model_type__in=["text", "vision"]).order_by("-is_default_text_model", "id")[:100]]})
     if parts == ["pi", "sessions"]:
         return response(service.listing(params, principal) if request.method == "GET" else service.create_session(payload, principal), 200 if request.method == "GET" else 201)

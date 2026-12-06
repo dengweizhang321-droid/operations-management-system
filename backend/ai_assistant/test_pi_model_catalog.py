@@ -32,3 +32,19 @@ class PiModelCatalogTests(TestCase):
             if 'FROM "ai_models"' in query["sql"]:
                 self.assertNotIn('"api_key_encrypted"', query["sql"])
                 self.assertNotIn('"api_key_suffix"', query["sql"])
+
+    def test_model_list_marks_only_responses_entries_codex_eligible(self):
+        from .models import AiModels
+        AiModels.objects.create(id="responses-model", name="Responses fixture", model_name="fixture-r",
+            protocol="openai_compatible", model_type="text", status="enabled", base_url="https://api.openai.com/v1",
+            api_key_encrypted="never-read-private-credential", api_key_suffix="hide", reasoning_mode="auto",
+            max_tokens=8192, generation_options_json=canonical({"openaiApiMode": "responses"}))
+        AiModels.objects.create(id="chat-model", name="Chat fixture", model_name="fixture-c",
+            protocol="openai_compatible", model_type="text", status="enabled", base_url="https://api.openai.com/v1",
+            api_key_encrypted="never-read-private-credential", api_key_suffix="hide", reasoning_mode="auto",
+            max_tokens=8192, generation_options_json=canonical({}))
+        response = self.call("/api/ai/pi/skills", method="GET")
+        self.assertEqual(response.status_code, 200, response.content)
+        models = {item["id"]: item for item in response.json()["models"]}
+        self.assertIs(models["responses-model"]["codexEligible"], True)
+        self.assertIs(models["chat-model"]["codexEligible"], False)
