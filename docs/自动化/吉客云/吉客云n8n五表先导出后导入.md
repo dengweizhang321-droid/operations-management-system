@@ -1,6 +1,8 @@
-# 吉客云 n8n 五表先导出后导入
+# 吉客云 n8n 五表先导出后导入（已退役）
 
-2026-09-08 本机已采用“网页校验 + HTTP 导出”版本，当前定义与正式发布记录见 [`JACKYUN_HTTP_EXPORT.md`](jackyun-http-export.md)。本页以下保留原网页会话版协议及历史执行证据，不代表当前传输方式。
+2026-12-06 起改为后端任务表调度，n8n 工作流 `J8kY2mQ5vR7sT4pN` 已暂停；当前执行方式见 [吉客云五表下载导入](jackyun-session-api-export.md)。本页以下内容只描述 2026-09 的 n8n 发布历史，供追溯，不代表当前调度方式。
+
+2026-09-08 本机已采用”网页校验 + HTTP 导出”版本，当前定义与正式发布记录见 [`JACKYUN_HTTP_EXPORT.md`](jackyun-http-export.md)。本页以下保留原网页会话版协议及历史执行证据，不代表当前传输方式。
 
 工作流：`automation/n8n/jackyun-five-dataset-daily.workflow.json`，名称“吉客云导入系统”，沿用 ID `J8kY2mQ5vR7sT4pN`。默认手动运行、未激活，不含定时器。配套策略为 `config/jackyun-export-first-policy.json`，协议版本 `2026-09-06.export-first.1`。
 

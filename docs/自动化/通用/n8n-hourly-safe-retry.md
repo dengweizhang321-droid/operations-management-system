@@ -1,7 +1,5 @@
 # n8n 数据下载导入工作流每小时安全重试
 
-通用旧任务恢复和凭据一致性复查候选见 [吉客云通用安全恢复](../吉客云/jackyun-safe-preflight-recovery.md)。该候选尚未采用，复用本工作流的精确标记分支，不扩大验证码、身份异常或提交结果不明的自动重试范围。
-
 ## 目标与边界
 
 已登记的数据下载、导入工作流在定时执行或上一轮自动重试失败后，等待 60 分钟，再创建一条新的完整 n8n execution。新 execution 必须重新从“领取共享 helper”开始，重新取得 execution ID 和协调所有权，再按原 A/B/C/P/M 或五表流程执行。成功后不再产生下一轮；新的完整 execution 再次发生可重试失败时，重新等待 60 分钟。
@@ -16,11 +14,7 @@
 - 可重试失败先等待 1 小时，再通过 `127.0.0.1:5678` 调用目标专用 Webhook。回调暂时失败时仍在同一错误 execution 中每小时重试回调，不会静默结束。
 - `tools/start-n8n-service.ps1` 固定 n8n 监听 `127.0.0.1`，并拒绝把已监听在非回环地址的服务视为健康，避免专用 Webhook 暴露到局域网或公网。启动器只恢复现有“新品销售周报”所需的 `Execute Command` 节点，继续通过 `NODES_EXCLUDE` 禁用不需要的 `Local File Trigger`，不使用 n8n v2 的全量放开配置。
 
-当前正式目标是吉客云五表 1 条、京东多店铺 1 条、京东市场榜单 1 条、京准通推广 2 条和天猫 6 店，共 11 条。京东多店铺与市场榜单各保留一个未激活的兼容模板，因此生成器登记 13 个目标 ID；兼容模板不得与现行静默版同时激活。
-
-## 吉客云首库存下载恢复分支
-
-当前分类器只对吉客云 B 节点的精确 `JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED` 标记安排小时完整执行，并保留原全部终止规则的优先级。新的完整 A 入口重新核验并绑定原库存任务，不是重放 B 或重新提交导出。只有同日、已唯一绑定、无文件及导入效果的现场可以自动接续一次；通用 `fetch failed`、续跑再次失败和恢复证据异常停止派生。规则与正式采用见 [会话接口说明](../吉客云/jackyun-session-api-export.md#已绑定库存文件的短重试与自动接续) 和 [生产记录](../../jackyun-download-recovery-20261009/PRODUCTION.md)。
+当前正式目标是京东多店铺 1 条、京东市场榜单 1 条、京东物流 1 条、京准通推广 2 条和天猫 6 店，共 11 条。京东多店铺与市场榜单各保留一个未激活的兼容模板，因此生成器登记 13 个目标 ID；兼容模板不得与现行静默版同时激活。吉客云五表 2026-12-06 起改为后端任务表调度（见 [吉客云五表下载导入](../吉客云/jackyun-session-api-export.md)），有自己的重试预算，不在本工作流目标列表中；对应的 n8n 工作流 `J8kY2mQ5vR7sT4pN` 已暂停。
 
 ## 必须停止自动重试的失败
 
@@ -45,7 +39,6 @@
 - **指纹** = 工作流 ID + `lastNodeExecuted` + 规范化后的 `error.message` 与 `error.description`。规范化去掉 ANSI 颜色码、`Call log:` 与 `====` 之后的 Playwright 日志、时间戳与日期、UUID、12 位以上十六进制串、4 位以上数字，再压缩空白、截到 1024 字符。3 位以内的数字保留，因此「第 3 页」和「第 6 页」是不同指纹。message 与 description 都为空时没有指纹，不计数。
 - **计数规则**：只数 `mode=trigger/webhook` 且 `status=error/crashed` 的 execution。任意 mode 的 `success` 清零；自动模式的 `canceled`、不同指纹或读不出指纹的失败都会中断计数；手动失败和 `running/waiting` 跳过。失败 execution 之后只要同一工作流已有任何成功运行，就不再停止（等待期间新一天的定时已成功，提醒会是假警）。
 - **阈值 4**（`hourlyRetrySameFailureStopThreshold`）。阈值 3 会误停 `JdN8nSilentCopy2026` 2026-11-15 的一次自愈：同一句「runner 未完成计划步骤」连续失败 3 次后，第 4 次成功。
-- **吉客云 `J8kY2mQ5vR7sT4pN` 豁免**，它有自己的重试预算；节点对它不调用该端点。
 - **降级**：端点不可达、超时、非 200、版本或工作流/execution 不匹配、字段缺失等任何异常，节点只 `console.warn` 一行并继续原有的 `reserve-retry`。这项检查只能把重试转成提醒，不能自己阻断重试。
 
 已排除的方案：n8n 工作流静态数据。共享错误工作流 ID `TeruisiHourlyRetry2026` 长 22 个字符，n8n 2.32.7 的 `isWorkflowIdValid` 只接受不超过 21 个字符（`dist/utils.js:14-16`），保存静态数据的钩子（`dist/execution-lifecycle/execution-lifecycle-hooks.js:407`、`:477`，`dist/workflows/workflow-static-data.service.js:33`）因此直接跳过，计数恒为 1 且没有报错。改 ID 会牵动 16 条目标工作流的 `settings.errorWorkflow`。按 `reserve-retry` 预留文件计数也不采用：预留按 `originalExecutionId` 分链，每天的定时运行会开新链，跨天重复的同一失败（丽力连续 7 天）数不到一起。
@@ -61,6 +54,8 @@
 本分支只改仓库定义。要在生产生效，须按 [2026-11-06 分类器发布记录](../../n8n-classifier-publish-20261106/REPORT.md) 的方式，只替换「仅保留可安全自动重试的失败」「收集被丢弃的终局失败」「准备人工提醒参数」三个节点的 `jsCode`，并在 n8n UI 发布。这一步需要另行授权。
 
 **发布前置条件（ps1 不会随合并生效）：** 「转人工发钉钉提醒」节点调用的是主检出 `D:\运营管理系统\tools\n8n-manual-action-alert.ps1`，合并到 origin/main 不会更新它。旧版 ps1 对不认识的 `code` 执行 `throw 'invalid_payload'` 并返回 `not_sent`，提醒节点走 `continueErrorOutput` 后整条提醒静默丢失。因此必须先让主检出的 ps1 包含 `manual_action_content_invalid`（以及 `cf05e971` 的全部分条码），并用预览模式（不带 `-Execute`）对该码构造 payload，验证退出码为 0、输出 `local_preview`，之后才能发布 n8n 节点。
+
+以下两段描述吉客云仍挂在 n8n 工作流 `J8kY2mQ5vR7sT4pN` 上时期的精确例外；该工作流已于 2026-12-06 暂停，吉客云改走后端任务表自己的重试预算（见 [吉客云五表下载导入](../吉客云/jackyun-session-api-export.md)），以下内容仅供追溯：
 
 吉客云另有精确例外：仅当新 helper 在 B 节点登录前读取 DPAPI 凭据连续失败，并在原全局锁内确认 v2 原计划无导出意图、空 exports，浏览器事件、下载、验证和导入四类效果路径全不存在，才 create-only 保存自动闭合回执并返回 `JACKYUN_PREFLIGHT_RETRY_READY`。错误工作流只对吉客云 B 节点的精确标记安排 60 分钟后从原 Webhook 创建完整 execution；新执行仍须重新通过原计划、active、回执和日期门禁。任何闭合失败、迟到效果、文件缺失、路径异常或其他凭据/登录错误继续停止自动重试。旧 4299 不会因新规则自动闭合，必须单独按原运行证据处理。
 
@@ -82,7 +77,6 @@ AI 以 workflow ID 和三个有序 execution ID 组成 incident key，同一组�
 
 ```powershell
 npm run tmall:n8n:generate
-node tools/generate-jackyun-export-first-workflow.mjs --api-only
 npm run n8n:retry:generate
 node --import tsx --test tests/n8n-hourly-retry-workflow.test.ts
 ```
@@ -109,5 +103,5 @@ node --import tsx --test tests/n8n-hourly-retry-workflow.test.ts
 `outputs/n8n-retry-dispatch/<workflowId>-<failedExecutionId>.json` 是一次性派发意图，永不自动释放；顶层 `.json` 达到 4096 个时全部重试会以 `retry_reservation_capacity_manual_action` 停止。
 
 - 归档入口：`node --import tsx tools/retry-reservation-archive.ts --action inspect` 只读统计；`--action archive --older-than-days <n>`（默认 30，最小 14）先 `--dry-run`，再 `--confirm --reason <原因>`。只移动文件内 `createdAt` 早于阈值的顶层预留，按月放入 `archive/<YYYY-MM>/`，不覆盖；目标已存在且字节相同视为完成，不同即停止。确认记录追加到 `archive/archive-log.jsonl`。
-- 归档不放宽防重：`reserveRetryDispatch` 与吉客云 `reserveJackyunFailureRetry` 都同时检查顶层与 `archive/<YYYY-MM>/`，同一失败 execution 归档后仍不会再次 POST。容量只统计顶层 `.json`。
+- 归档不放宽防重：`reserveRetryDispatch` 同时检查顶层与 `archive/<YYYY-MM>/`，同一失败 execution 归档后仍不会再次 POST。容量只统计顶层 `.json`。
 - `archive` 或月份目录为符号链接时拒绝。须在主检出 `D:\运营管理系统` 运行。
