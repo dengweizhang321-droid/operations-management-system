@@ -676,7 +676,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   };
   const messages = events.filter(item => ["user_message", "assistant_message"].includes(item.type));
   const latest = detail?.operations[0];
-  const isCodexSession = detail?.session.engine === "codex";
+  // Before a session exists, follow the picked engine so the composer
+  // already applies Codex rules (model filter, no skills) to the first send.
+  const isCodexSession = detail ? detail.session.engine === "codex" : (!sessionId && newSessionEngine === "codex");
   const liveText = latest?.status === "running" ? piLiveText(events, latest.id, { clearOnUnboundAnswer: isCodexSession }) : "";
   const isBlank = !messages.length && !liveText;
   const process = events.filter(item => !["user_message", "assistant_message", "text_delta", "provider_text_delta", "provider_text_end"].includes(item.type));
@@ -839,6 +841,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     // same state, as the component's own aside (which is hidden here, see
     // app/ai-pi-agent.css:126). Locked once a session exists: this engine
     // picker only ever affects a session that does not exist yet.
+    newMenuKey: newSessionEngine,
     newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
     onNew: () => { void createSession(newSessionEngine); }, onOpen: selectSession,
     onRename: renameSession, onSearch: q => setServerSearch(q),

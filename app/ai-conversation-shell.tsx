@@ -20,6 +20,8 @@ export type ConversationSurface = {
   // session); `onNew` keeps its existing single-click meaning for every
   // other surface and caller.
   newMenu?: ReactNode;
+  // Changes whenever newMenu's state changes, so the shell re-renders it.
+  newMenuKey?: string;
   onNew: () => void; onOpen: (id: string) => void; onDelete?: (id: string) => void;
   onRename?: (id: string, title: string) => Promise<void> | void;
   onSearch?: (query: string) => void;
@@ -33,7 +35,7 @@ export function useConversationSurface(mode: ConversationMode, surface: Conversa
   const host = useContext(SurfaceContext);
   const latest = useRef(surface); latest.current = surface;
   const signature = JSON.stringify([surface.title, surface.titleBadge ?? "", surface.selectedId, surface.entries, surface.canNew,
-    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? ""]);
+    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? "", surface.newMenuKey ?? ""]);
   const publish = host?.publish;
   useEffect(() => { publish?.(mode, signature, () => latest.current); }, [publish, mode, signature]);
   return !!host;
@@ -178,7 +180,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
       {narrow && historyOpen && <button type="button" className="ai-unified-backdrop" aria-label="关闭会话栏" onClick={() => setHistoryOpen(false)} />}
       <aside className="ai-workbench-history ai-claude-sidebar" aria-label="历史对话与扩展工具" hidden={!narrow && sideCollapsed}>
         <div className="ai-sidebar-top-row">
-          <button type="button" className="ai-workbench-new ai-claude-new" aria-label="新建对话" disabled={!surface?.canNew} onClick={() => { surface?.onNew(); setHistoryOpen(false); }}>
+          <button type="button" className="ai-workbench-new ai-claude-new" aria-label="新建对话" disabled={!surface?.canNew} onClick={() => { registered[mode]?.read().onNew(); setHistoryOpen(false); }}>
             <Icon name="edit" /><span>新建对话</span>
           </button>
           {surface?.newMenu}
