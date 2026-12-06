@@ -249,11 +249,9 @@ export const CHAIN_ROUTES: Record<string, {
     // `slotIdentity.workflow` (set from this exact value) must match that
     // same resolution on every subsequent request, or the worker's own
     // identity recheck (incomingIdentity.workflow !== slotIdentity.workflow)
-    // rejects it with 403. This never collides with a real n8n Jackyun
-    // execution: the legacy `/jackyun/plan|run|verify|export-first/*` routes
-    // stay on their own fixed workflowId-bound admission path in the worker
-    // (isJackyun/isJackyunExportFirst in tools/tmall-sycm-cookie-pipeline.ts),
-    // untouched by this new route.
+    // rejects it with 403. The legacy n8n Jackyun plan/run/verify/export-first
+    // routes have been retired (方案.md jackyun-daily-task-queue-20261206 第4
+    // 阶段清理); this is now the only route resolving to workflow "jackyun".
     workflowKey: "jackyun", route: jackyunDailyAutoimportRoute,
     buildHeaders: (task): Record<string, string> | null => {
       const jackyunTask = task as unknown as JackyunDailyAutoimportTask;

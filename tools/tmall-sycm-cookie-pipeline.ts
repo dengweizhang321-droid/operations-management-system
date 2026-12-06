@@ -14,19 +14,7 @@ import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { isolatedHelperProtocol, isolatedHelperTokenHeader, isolatedRequestIdentity, serveIsolatedHelper, type SlotIdentity } from "./tmall-isolated-helper";
 
 import { closeChromeBrowser, connectChromeBrowser } from "../lib/jackyun/cdp-client";
-import { jackyunExportFirstActions, jackyunExportFirstPrefix, runJackyunExportFirstAction } from "./jackyun-export-first-pipeline";
-import { recoverPreviousJackyunPreflight } from "../lib/jackyun/automatic-preflight-recovery";
-import { requireJackyunCredentialReadiness } from "../lib/jackyun/windows-dpapi";
 import { createJackyunCredentialMonitor, jackyunCredentialProbeProtocol, runJackyunCredentialProbeWorker } from "../lib/jackyun/credential-health";
-import { readN8nJackyunRecoveryEntry, assertN8nJackyunAAdmission, n8nJackyunRequiresRecoveryHeader, readN8nJackyunAutomaticDispatch } from "../lib/jackyun/n8n-preflight-evidence";
-import { claimJackyunAutomaticDispatch } from "../lib/jackyun/retry-budget";
-import { parseRecoveryRequest } from "../lib/jackyun/recovery-control";
-import { readHumanRetryAuthority, claimHumanRetryAuthority } from "../lib/jackyun/human-retry";
-import { assertNoFreshRestart } from "../lib/jackyun/fresh-restart";
-import { assertJackyunCloseAdmission } from "../lib/jackyun/operator-close-admission";
-import { repairOriginalApiFile } from "./jackyun-api-export";
-import { claimAutomaticJackyunApiResume } from "../lib/jackyun/automatic-api-resume";
-import { inspectSubmittedApiTask } from "./jackyun-api-export";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
 import {
@@ -68,17 +56,7 @@ import {
   tmallDirectPromotionRoute,
   type TmallDirectPmRoute,
 } from "./tmall-yijiu-direct-pm-contract";
-import {
-  getJackyunProfileStatus,
-  jackyunN8nFailureDetails,
-  jackyunHelperRequestError,
-  planJackyunN8nRun,
-  publicJackyunPlan,
-  runJackyunN8nPlan,
-  verifyJackyunN8nPlan,
-  type JackyunN8nPlan,
-  type JackyunHelperRoute,
-} from "./jackyun-n8n-pipeline";
+import { getJackyunProfileStatus } from "./jackyun-n8n-pipeline";
 import {
   getJdProfilesStatus,
   jdHelperRequestError,
@@ -1407,15 +1385,11 @@ async function serveCommand(argv: string[]) {
     await writeFile(file, JSON.stringify(state), { encoding: "utf8", flag: "wx" });
   };
   let manifestPathBase64 = "";
-  let jackyunPlan: JackyunN8nPlan | null = null;
   let jdPlan: JdN8nPlan | null = null;
   let jdMarketPlan: JdMarketDailyPlan | null = null;
   let jdPromotionPlan: JdPromotionN8nPlan | null = null;
   let jdLogisticsPlan: JdLogisticsManifest | null = null;
   let jdLogisticsCleanupFailed = false;
-  // Set only when a Jackyun stage replies with a durable recovery wait. The
-  // parent then keeps this execution resumable instead of retiring it.
-  let jackyunWaitRelease = false;
   let tmallWarehousePlan: WarehousePlan | null = null;
   let tmallWarehouseCleanupFailed = false;
   let claimedTmallWarehouseExecutionId: string | null = null;
@@ -1562,21 +1536,14 @@ async function serveCommand(argv: string[]) {
       "/promotion",
       tmallDirectPromotionRoute,
     ];
-    const jackyunExportFirstRoutes = jackyunExportFirstActions.map(action => `${jackyunExportFirstPrefix}${action}`);
-    const jackyunRoutes = ["/jackyun/plan", "/jackyun/run", "/jackyun/verify", ...jackyunExportFirstRoutes];
     // 方案.md jackyun-daily-task-queue-20261206 §4: the task-queue autoimport
-    // route for the shared Jackyun legacy slot. Listed separately from
-    // `jackyunRoutes` above (never driving the legacy plan/run/verify/export-
-    // first stage machine `jackyunHelperRequestError`/`isJackyunExportFirst`
-    // below use for a real n8n execution) -- dispatched as a single self-
+    // route for the shared Jackyun legacy slot. Dispatched as a single self-
     // contained route, the same shape as `jdProductsAutoimportRoute`/
     // `jdCustomerServiceAutoimportRoute`. Still resolves to `workflow:
     // "jackyun"` via `isJackyunDaily`/`workflow` below (required: every
     // `/jackyun/`-prefixed route is hardcoded to that workflow by
     // `isolatedRequestIdentity`, see CHAIN_ROUTES.jackyun_daily's own
-    // docstring in tools/autoimport/scheduler.ts), so it still shares the one
-    // legacy pool slot with every real n8n Jackyun execution and every jd_*
-    // autoimport chain -- never a second, independent slot.
+    // docstring in tools/autoimport/scheduler.ts).
     const jackyunDailyRoutes = [jackyunDailyAutoimportRoute];
     const jdCustomerServiceRoutes = [jdCustomerServiceAutoimportRoute];
     const jdRoutes = ["/jd/plan", "/jd/run", "/jd/verify", ...jdCustomerServiceRoutes];
@@ -1593,13 +1560,11 @@ async function serveCommand(argv: string[]) {
     // `workflow: "tmall"` via `tmallDailyRoutes.includes` below, the same as
     // every real n8n Tmall route.
     const tmallDailyRoutes = [tmallDailyAutoimportRoute];
-    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunRoutes, ...jackyunDailyRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
+    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunDailyRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
       reply(404, { ok: false, error: "not_found" });
       return;
     }
-    const isJackyun = jackyunRoutes.includes(request.url ?? "");
     const isJackyunDaily = jackyunDailyRoutes.includes(request.url ?? "");
-    const isJackyunExportFirst = jackyunExportFirstRoutes.includes(request.url ?? "");
     const isJd = jdRoutes.includes(request.url ?? "");
     const isJdCustomerService = jdCustomerServiceRoutes.includes(request.url ?? "");
     const isJdMarket = jdMarketRoutes.includes(request.url ?? "");
@@ -1608,12 +1573,12 @@ async function serveCommand(argv: string[]) {
     const isJdProducts = jdProductsRoutes.includes(request.url ?? "");
     const isTmallWarehouse = tmallWarehouseRoutes.includes(request.url ?? "");
     const isTmallDaily = tmallDailyRoutes.includes(request.url ?? "");
-    const workflow = isJackyun || isJackyunDaily ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
+    const workflow = isJackyunDaily ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
     if (activeWorkflow && activeWorkflow !== workflow) {
       reply(409, { ok: false, error: "workflow_conflict", activeWorkflow });
       return;
     }
-    const route = (request.url === "/jd-promotion-cut-meat/plan" ? "/jd-promotion/plan" : request.url) as HelperRoute | JackyunHelperRoute | JdHelperRoute | JdPromotionHelperRoute | "/jd-market/plan" | "/jd-market/run" | "/jd-market/verify";
+    const route = (request.url === "/jd-promotion-cut-meat/plan" ? "/jd-promotion/plan" : request.url) as HelperRoute | JdHelperRoute | JdPromotionHelperRoute | "/jd-market/plan" | "/jd-market/run" | "/jd-market/verify";
     const requestExecutionId = normalizeN8nExecutionId(request.headers[n8nExecutionIdHeader]);
     const requestTmallStoreKey = workflow === "tmall"
       ? normalizeTmallStoreKey(request.headers[tmallStoreKeyHeader])
@@ -1628,30 +1593,14 @@ async function serveCommand(argv: string[]) {
       ? jdProductsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdProductsExecutionId)
       : isJdCustomerService
       ? customerServiceHelperError(stage, busy, request.url!, requestExecutionId, claimedJdExecutionId)
-      // 方案.md jackyun-daily-task-queue-20261206 §4: checked before
-      // isJackyunExportFirst/isJackyun below so this self-contained route
-      // never falls through into the legacy export-first/plan-run-verify
-      // stage machine's own state checks -- mirrors jdProductsHelperRequestError's
-      // own precedence among the jd_* chains above. Shares `claimedJackyunExecutionId`
-      // with the legacy n8n Jackyun path (both are set from the same
-      // `/coordination/claim` handling for `coordinatedWorkflow === "jackyun"`
-      // above; one worker process only ever claims one Jackyun identity at a
-      // time, real-n8n or task-queue).
+      // 方案.md jackyun-daily-task-queue-20261206 §4: mirrors
+      // jdProductsHelperRequestError's own precedence among the jd_* chains
+      // above. Shares `claimedJackyunExecutionId` with the task-queue
+      // Jackyun slot (set from the same `/coordination/claim` handling for
+      // `coordinatedWorkflow === "jackyun"` above; one worker process only
+      // ever claims one Jackyun identity at a time).
       : isJackyunDaily
       ? jackyunDailyHelperRequestError(busy, request.url!, requestExecutionId, claimedJackyunExecutionId)
-      : isJackyunExportFirst
-      ? (!requestExecutionId ? { error: "missing_or_invalid_execution_id" }
-        : !claimedJackyunExecutionId ? { error: "execution_not_claimed", expected: "/coordination/claim" }
-          : requestExecutionId !== claimedJackyunExecutionId ? { error: "execution_mismatch" }
-            : busy ? { error: "pipeline_busy" } : null)
-      : isJackyun
-      ? jackyunHelperRequestError(
-          stage,
-          busy,
-          route as JackyunHelperRoute,
-          requestExecutionId,
-          claimedJackyunExecutionId,
-        )
       : isJd
         ? jdHelperRequestError(stage as "ready" | JdN8nStage, busy, route as JdHelperRoute, requestExecutionId, claimedJdExecutionId)
         : isJdMarket
@@ -1673,7 +1622,6 @@ async function serveCommand(argv: string[]) {
       reply(409, { ok: false, ...stateError });
       return;
     }
-    if (isJackyun && !claimedJackyunExecutionId) claimedJackyunExecutionId = requestExecutionId;
     if (isJd && !claimedJdExecutionId) claimedJdExecutionId = requestExecutionId;
     if (isJdMarket && !claimedJdMarketExecutionId) claimedJdMarketExecutionId = requestExecutionId;
     if (isJdPromotion && !claimedJdPromotionExecutionId) claimedJdPromotionExecutionId = requestExecutionId;
@@ -1726,14 +1674,7 @@ async function serveCommand(argv: string[]) {
       } else if (isJackyunDaily) {
         // 方案.md jackyun-daily-task-queue-20261206 §4: single self-contained
         // route, same shape as jdProductsAutoimportRoute/jdCustomerServiceAutoimportRoute
-        // above -- never drives the legacy A(plan)/B(export-all)/C(validate)/
-        // D(import)/E(verify) stage machine the isJackyunExportFirst branch
-        // below uses for a real n8n execution, and never touches
-        // outputs/jackyun-export-first/active.json, recovery-control, or the
-        // operator-closure fence (assertJackyunCloseAdmission is only ever
-        // called from that other branch, and from the HTTP front door in
-        // tools/tmall-isolated-helper.ts -- never reached by this scheduler-
-        // only route, which runs exclusively through runInternalTask).
+        // above, dispatched exclusively through runInternalTask.
         const task = parseJackyunDailyAutoimportTaskHeaders(request.headers as Record<string, string | string[] | undefined>);
         if (!task) { reply(400, { ok: false, error: "invalid_or_missing_autoimport_task_headers" }); }
         else {
@@ -1767,51 +1708,6 @@ async function serveCommand(argv: string[]) {
           }
         }
         inactivityReaper?.arm();
-      } else if (isJackyunExportFirst) {
-        assertJackyunCloseAdmission(projectRoot, requestExecutionId!);
-        const action = request.url!.slice(jackyunExportFirstPrefix.length);
-        // Current inventory/age cannot be recreated for yesterday. Preserve the
-        // original request as unresolved instead of relabelling today's capture.
-        const recoveryHeader = request.headers["x-teruisi-jackyun-recovery"];
-        if (n8nJackyunRequiresRecoveryHeader(requestExecutionId!) && typeof recoveryHeader !== "string") throw new Error("JACKYUN_ENTRY_MANUAL_ACTION：当前完整入口必须提供原恢复绑定，禁止降级到旧计划路径。");
-        const recoveryRequest = typeof recoveryHeader === "string" ? parseRecoveryRequest(recoveryHeader) : undefined;
-        assertNoFreshRestart(projectRoot, [requestExecutionId!, ...(recoveryRequest?.kind === "retry" ? [recoveryRequest.logicalExecutionId, recoveryRequest.failedExecutionId] : [])]);
-        let failureRetryAttempt: number | undefined;
-        if (recoveryRequest && !isDeepStrictEqual(recoveryRequest, readN8nJackyunRecoveryEntry(requestExecutionId!))) throw new Error("完整恢复请求与原入口证据不一致。");
-        if (action === "plan" || action === "plan-api") await requireJackyunCredentialReadiness(projectRoot);
-        if (recoveryRequest) {
-          const automatic = readN8nJackyunAutomaticDispatch(requestExecutionId!);
-          if (automatic) failureRetryAttempt = (await claimJackyunAutomaticDispatch(projectRoot, { workflowId: "J8kY2mQ5vR7sT4pN",
-            originalExecutionId: automatic.request.logicalExecutionId, failedExecutionId: automatic.request.failedExecutionId,
-            originalScheduledAt: automatic.originalScheduledAt }, automatic.dispatcherExecutionId, requestExecutionId!)).failureAttempts;
-        }
-        if (recoveryRequest && action !== "plan-api") assertN8nJackyunAAdmission(requestExecutionId!);
-        const humanId = request.headers["x-teruisi-jackyun-human-authority-id"];
-        let humanAuthority: Awaited<ReturnType<typeof claimHumanRetryAuthority>> | undefined;
-        if (humanId) {
-          if (typeof humanId !== "string" || !recoveryRequest) throw new Error("人工恢复授权身份无效。");
-          readN8nJackyunRecoveryEntry(requestExecutionId!, { humanAuthorizationId: humanId });
-          humanAuthority = await claimHumanRetryAuthority(projectRoot, await readHumanRetryAuthority(humanId), requestExecutionId!, recoveryRequest);
-        }
-        if (!recoveryRequest && action.startsWith("plan") && planTime && shanghaiYesterday(planTime) !== shanghaiYesterday()) {
-          throw new Error("原计划已跨日，当前库存快照不可补采，需要人工核查原 execution；禁止自动重建计划");
-        }
-        const result = await runJackyunExportFirstAction(action, requestExecutionId!, { root: projectRoot,
-          recoveryRequest, humanAuthority, failureRetryAttempt, repairApiFile: repairOriginalApiFile,
-          recoverPreviousPreflight: (previousId, replacementId, at) => recoverPreviousJackyunPreflight(projectRoot, previousId, replacementId, at, { humanAuthority }),
-          resumePreviousApiTask: (previousId, replacementId, requestedAction, at) => claimAutomaticJackyunApiResume(projectRoot,
-            previousId, replacementId, requestedAction, at, { inspectTask: async binding => {
-              const policy = JSON.parse(await readFile(path.join(projectRoot, "config/jackyun-export-first-policy.json"), "utf8"));
-              return inspectSubmittedApiTask({ runId: `n8n-export-first-${previousId}`,
-                outputRoot: path.join(projectRoot, "outputs/jackyun-import-runs"), allowedHosts: policy.browser?.allowedDownloadHosts, binding });
-            } }) });
-        stage = action === "verify" && result.phase === "completed" ? "completed" : result.phase === "imported" ? "executed" : "planned";
-        reply(200, result);
-        if (stage === "completed") scheduleOneShotServerClose(server, 500);
-        else if ("recoveryDecision" in result && result.recoveryDecision === "wait") {
-          jackyunWaitRelease = true;
-          scheduleOneShotServerClose(server, 500);
-        } else inactivityReaper?.arm();
       } else if (request.url === "/tmall-warehouse/plan") {
         tmallWarehousePlan = await planTmallWarehouse({ root: projectRoot, executionId: requestExecutionId!, now: planTime });
         stage = "planned"; reply(200, publicWarehousePlan(tmallWarehousePlan)); inactivityReaper?.arm();
@@ -2131,28 +2027,6 @@ async function serveCommand(argv: string[]) {
         stage = "completed";
         reply(200, result);
         scheduleOneShotServerClose(server, 500);
-      } else if (request.url === "/jackyun/plan") {
-        jackyunPlan = await planJackyunN8nRun({ now: planTime });
-        stage = "planned";
-        reply(200, publicJackyunPlan(jackyunPlan));
-        // The plan is already persisted. Expiry only releases this helper's
-        // execution owner; the replacement helper must claim from A again and
-        // can reuse only the exact persisted RUN_ID under the normal resume checks.
-        inactivityReaper?.arm();
-      } else if (request.url === "/jackyun/run") {
-        if (!jackyunPlan) throw new Error("吉客云 n8n 计划已丢失，拒绝无计划执行");
-        stage = "running";
-        const result = await runJackyunN8nPlan(jackyunPlan);
-        stage = "executed";
-        reply(200, result);
-        // Bound a lost C-stage response without interrupting the active B request.
-        inactivityReaper?.arm();
-      } else if (request.url === "/jackyun/verify") {
-        if (!jackyunPlan) throw new Error("吉客云 n8n 计划已丢失，拒绝无计划核验");
-        const result = await verifyJackyunN8nPlan(jackyunPlan);
-        stage = "completed";
-        reply(200, result);
-        scheduleOneShotServerClose(server, 500);
       } else if (request.url === "/product-master" || request.url === tmallDirectProductMasterRoute) {
         if (tmallBackfill?.status === "running") throw new Error("天猫逐日补缺尚未完成最终覆盖核验，不能进入 M");
         const store = await getTmallStore(claimedTmallStoreKey!);
@@ -2257,14 +2131,10 @@ async function serveCommand(argv: string[]) {
           tmallBrowserCloseError = closeError instanceof Error ? closeError.message : String(closeError);
         }
       }
-      const jackyunFailure = isJackyun
-        ? jackyunN8nFailureDetails(error, "PIPELINE_FAILED", "helper")
-        : null;
       reply(500, {
         ok: false,
         stage,
-        ...(jackyunFailure ? { failureStage: jackyunFailure.stage } : {}),
-        code: jackyunFailure?.code ?? (error instanceof TmallPipelineError ? error.code : "PIPELINE_FAILED"),
+        code: error instanceof TmallPipelineError ? error.code : "PIPELINE_FAILED",
         error: error instanceof Error ? error.message : String(error),
         // A fixed reason token from a closed vocabulary, so n8n keeps the cause
         // of an otherwise collapsed code. Never page text or a signed URL.
@@ -2297,7 +2167,7 @@ async function serveCommand(argv: string[]) {
     const timeout = setTimeout(() => parentPort?.postMessage({ type: "finished", clean: false }), 30_000);
     void finish().then(() => {
       clearTimeout(timeout);
-      parentPort?.postMessage({ type: "finished", clean: true, ...(jackyunWaitRelease ? { waitRelease: true } : {}) });
+      parentPort?.postMessage({ type: "finished", clean: true });
     }, () => {
       clearTimeout(timeout);
       parentPort?.postMessage({ type: "finished", clean: false });
