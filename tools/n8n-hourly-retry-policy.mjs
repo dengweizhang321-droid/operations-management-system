@@ -3,15 +3,14 @@ import { createHash } from "node:crypto";
 export const hourlyRetryErrorWorkflowId = "TeruisiHourlyRetry2026";
 export const hourlyRetryDelayMinutes = 60;
 // Same workflow + same normalized failure fingerprint failing this many times in
-// a row stops hourly retry. Jackyun keeps its own retry budget and is exempt.
+// a row stops hourly retry.
 // 4, not 3: JdN8nSilentCopy2026 self-healed on 11-15 after 3 identical failures
 // (11519/11532/11548, success at 11560); 4 has zero false stops in existing history.
 export const hourlyRetrySameFailureStopThreshold = 4;
-export const hourlyRetrySameFailureExemptWorkflowIds = ["J8kY2mQ5vR7sT4pN"];
+export const hourlyRetrySameFailureExemptWorkflowIds = [];
 export const hourlyRetryTriggerName = "失败后每小时安全重试入口";
 
 export const hourlyRetryTargets = [
-  { workflowId: "J8kY2mQ5vR7sT4pN", fileName: "jackyun-five-dataset-api.workflow.json" },
   { workflowId: "JdN8nSilentCopy2026", fileName: "jd-multi-store-daily.chromium-silent-copy.workflow.json" },
   { workflowId: "JdMarketSilentCopy2026", fileName: "jd-market-ranking-daily.chromium-silent-copy.workflow.json" },
   { workflowId: "JdPromotionDaily2026", fileName: "jd-promotion-daily.workflow.json" },
@@ -86,8 +85,6 @@ export const terminalFailurePatterns = [
   "\\bAPI_SERVER_CLOCK_UNVERIFIED\\b",
   "\\bhttp\\s+(?:400|413|415|422)\\b",
 ];
-
-const boundDownloadFailurePattern = "^JACKYUN_BOUND_DOWNLOAD_RESUME_REQUIRED code=(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|HTTP_408|HTTP_429|HTTP_500|HTTP_502|HTTP_503|HTTP_504) attempts=[1-3]$";
 
 function stableUuid(seed) {
   const bytes = Buffer.from(createHash("sha256").update(seed).digest("hex").slice(0, 32), "hex");
@@ -177,22 +174,6 @@ export function classifyHourlyRetryFailure(payload) {
     error: payload?.execution?.error ?? payload?.trigger?.error,
     lastNodeExecuted: payload?.execution?.lastNodeExecuted,
   });
-  const verifiedJackyunPreflight = workflowId === "J8kY2mQ5vR7sT4pN"
-    && String(payload?.execution?.lastNodeExecuted ?? "") === "B·接口校验与五表下载"
-    && String(payload?.execution?.error?.description ?? "") === "JACKYUN_PREFLIGHT_RETRY_READY"
-    && !terminalFailurePatterns.some((source) => new RegExp(source, "iu").test(failureText.replaceAll("JACKYUN_PREFLIGHT_RETRY_READY", "")));
-  if (verifiedJackyunPreflight) {
-    return { retry: true, reason: "verified_preflight_retry", workflowId,
-      retryUrl: `http://127.0.0.1:5678/webhook/${hourlyRetryWebhookPath(workflowId)}` };
-  }
-  const downloadDescription = String(payload?.execution?.error?.description ?? "");
-  const jackyunDownloadNode = workflowId === "J8kY2mQ5vR7sT4pN" && payload?.execution?.lastNodeExecuted === "B·接口校验与五表下载";
-  if (jackyunDownloadNode && new RegExp(boundDownloadFailurePattern).test(downloadDescription)
-    && !terminalFailurePatterns.some(source => new RegExp(source, "iu").test(failureText.replaceAll(downloadDescription, "")))) {
-    return { retry: true, reason: "bound_download_resume_required", workflowId,
-      retryUrl: `http://127.0.0.1:5678/webhook/${hourlyRetryWebhookPath(workflowId)}` };
-  }
-  if (jackyunDownloadNode && /fetch failed/iu.test(failureText)) return { retry: false, reason: "download_stage_unverified" };
   if (terminalFailurePatterns.some((source) => new RegExp(source, "iu").test(failureText))) {
     return { retry: false, reason: "manual_intervention_required" };
   }
@@ -209,7 +190,6 @@ function edge(node) {
 }
 
 export function attachHourlyRetryTarget(workflow, { entryNodeName = "领取共享 helper" } = {}) {
-  if (workflow.id === "J8kY2mQ5vR7sT4pN" && workflow.meta?.jackyunRecovery === "jackyun-recovery-control-v1") entryNodeName = "固定原执行计划时间";
   if (!workflow || typeof workflow !== "object" || typeof workflow.id !== "string") throw new Error("工作流定义缺少 id");
   const entryNodes = workflow.nodes?.filter((node) => node.name === entryNodeName) ?? [];
   if (entryNodes.length !== 1) throw new Error(`${workflow.id} 必须且只能包含一个重试入口节点 ${entryNodeName}`);
@@ -285,7 +265,6 @@ function retryClassifierCode() {
     // it is inlined here from one source of truth and asserted equal in tests.
     `const alertReasons = ${JSON.stringify(terminalAlertReasons)}.map(([code, source]) => [code, new RegExp(source, "iu")]);`,
     "const alertReasonFor = (text) => (alertReasons.find(([, pattern]) => pattern.test(text)) ?? ['terminal_manual_action'])[0];",
-    `const boundDownloadPattern = new RegExp(${JSON.stringify(boundDownloadFailurePattern)});`,
     "const collect = (value, output = []) => {",
     "  if (typeof value === 'string') output.push(value);",
     "  else if (Array.isArray(value)) for (const item of value) collect(item, output);",
@@ -310,18 +289,6 @@ function retryClassifierCode() {
     "    continue;",
     "  }",
     "  const failureText = collect({ error: payload.execution?.error ?? payload.trigger?.error, lastNodeExecuted: payload.execution?.lastNodeExecuted });",
-    "  if (workflowId === 'J8kY2mQ5vR7sT4pN' && /API_(?:RUN_BINDING_CHANGED|STATE_EVIDENCE_INVALID|ARCHIVE_(?:CHANGED|INCOMPLETE|IDENTITY_INVALID)|TENANT_BINDING_CHANGED|FIELD_PERMISSIONS_CHANGED_RECALIBRATE|LEGACY_STATE_SCHEMA_CHANGED)/u.test(failureText)) continue;",
-    "  if (workflowId === 'J8kY2mQ5vR7sT4pN' && payload.execution?.lastNodeExecuted === 'B·接口校验与五表下载' && payload.execution?.error?.description === 'JACKYUN_PREFLIGHT_RETRY_READY' && !terminalPatterns.some((pattern) => pattern.test(failureText.replaceAll('JACKYUN_PREFLIGHT_RETRY_READY', '')))) {",
-    "    result.push({ json: { retryPolicy: { workflowId, retryUrl: targets[workflowId], delayMinutes: 60 }, failedExecutionId: String(payload.execution?.id ?? '') } });",
-    "    continue;",
-    "  }",
-    "  const downloadDescription = String(payload.execution?.error?.description ?? '');",
-    "  const jackyunDownloadNode = workflowId === 'J8kY2mQ5vR7sT4pN' && payload.execution?.lastNodeExecuted === 'B·接口校验与五表下载';",
-    "  if (jackyunDownloadNode && boundDownloadPattern.test(downloadDescription) && !terminalPatterns.some(pattern => pattern.test(failureText.replaceAll(downloadDescription, '')))) {",
-    "    result.push({ json: { retryPolicy: { workflowId, retryUrl: targets[workflowId], delayMinutes: 60, reason: 'bound_download_resume_required' }, failedExecutionId: String(payload.execution?.id ?? '') } });",
-    "    continue;",
-    "  }",
-    "  if (jackyunDownloadNode && /fetch failed/iu.test(failureText)) continue;",
     "  if (terminalPatterns.some((pattern) => pattern.test(failureText))) {",
     "    // 终局失败（掉登录、验证码等），不该自动重试 —— 必须有人处理。",
     "    // alertCode 只决定提醒文案，不改变这里已经判定的「不重试」。",
@@ -438,10 +405,6 @@ try {
     reservation = await this.helpers.httpRequest({method:'POST',url:'http://127.0.0.1:5791/coordination/reserve-retry',json:true,timeout:10000,returnFullResponse:true,ignoreHttpStatusErrors:true,
       headers:{'X-TERUISI-SOURCE-WORKFLOW-ID':pending.retryPolicy.workflowId,'X-TERUISI-FAILED-EXECUTION-ID':pending.failedExecutionId,'X-TERUISI-RETRY-EXECUTION-ID':String($execution.id)}});
   } catch { throw new Error('retry_reservation_result_unknown_manual_action'); }
-  if(pending.retryPolicy.workflowId === 'J8kY2mQ5vR7sT4pN' && reservation.statusCode === 200) {
-    if(['completed','accepted'].includes(reservation.body?.reservationStatus)) return [];
-    if(reservation.body?.reservationStatus === 'waiting') return [{json:{...pending,contextStatus:'waiting',nextRetryDelayMinutes:reservation.body.nextRetryDelayMinutes}}];
-  }
   if(reservation.statusCode !== 200 || reservation.body?.reservationStatus !== 'reserved'
     || reservation.body.failedExecutionId !== pending.failedExecutionId || reservation.body.retryExecutionId !== String($execution.id)) throw new Error('retry_already_reserved_or_unverified_manual_action');
   return [{json:{...pending,...context,contextStatus:'verified'}}];
@@ -472,7 +435,7 @@ try {
           method: "POST",
           url: "={{ $json.retryPolicy.retryUrl }}",
           sendBody: true, specifyBody: "json",
-          jsonBody: "={{ {version:$json.version,workflowId:$json.workflowId,failedExecutionId:$json.failedExecutionId,originalScheduledAt:$json.originalScheduledAt,originalExecutionId:$json.originalExecutionId,...($json.retryPolicy.workflowId === 'J8kY2mQ5vR7sT4pN' ? {retryDispatchExecutionId:String($execution.id)} : {})} }}",
+          jsonBody: "={{ {version:$json.version,workflowId:$json.workflowId,failedExecutionId:$json.failedExecutionId,originalScheduledAt:$json.originalScheduledAt,originalExecutionId:$json.originalExecutionId} }}",
           options: { timeout: 10000 },
         },
         id: stableUuid("teruisi-hourly-retry:dispatch"),
@@ -492,19 +455,8 @@ try {
         position: [420, 140],
       },
       {
-        parameters: { conditions: { options: { caseSensitive: true, typeValidation: "strict", version: 2 }, conditions: [{
-          id: stableUuid("teruisi-hourly-retry:jackyun-backoff-condition"),
-          leftValue: "={{ $json.retryPolicy?.workflowId === 'J8kY2mQ5vR7sT4pN' && Number.isInteger($json.nextRetryDelayMinutes) && $json.nextRetryDelayMinutes > 0 && $json.nextRetryDelayMinutes <= 240 }}",
-          rightValue: true, operator: { type: "boolean", operation: "equals" } }], combinator: "and" }, options: {} },
-        id: stableUuid("teruisi-hourly-retry:jackyun-backoff-condition"), name: "吉客云需要继续退避？", type: "n8n-nodes-base.if", typeVersion: 2.2, position: [380, 220],
-      },
-      {
-        parameters: { resume: "timeInterval", amount: "={{ $json.nextRetryDelayMinutes }}", unit: "minutes" },
-        id: stableUuid("teruisi-hourly-retry:jackyun-backoff"), name: "等待吉客云下一次允许时间", type: "n8n-nodes-base.wait", typeVersion: 1.1, position: [600, 220],
-      },
-      {
         parameters: {
-          content: "## 失败后每 60 分钟安全重跑\n仅接收已登记的数据下载/导入工作流的定时或自动重试失败。等待 1 小时后，通过 127.0.0.1:5678 的专用 Webhook 创建新的完整 execution，并重新经过共享 helper 领取门禁；新 execution 再失败会重新进入本流程，成功后不会产生下一轮。吉客云仅在 DPAPI 登录前的临时失败已由 helper 核验零业务效果并 create-only 闭合时允许重试。验证码、安全验证、密码或登录被拒、凭据读取/损坏、店铺身份不符、跨店、任务歧义、业务点击或提交结果未决、来源未就绪及需要人工确认的内容完整性错误仍停止自动重试。不得改成失败节点重试，不得绕过 A 或直接调用业务 helper。发布时先发布本错误工作流，再更新当前正式目标工作流；未采用的兼容模板继续保持未激活。",
+          content: "## 失败后每 60 分钟安全重跑\n仅接收已登记的数据下载/导入工作流的定时或自动重试失败。等待 1 小时后，通过 127.0.0.1:5678 的专用 Webhook 创建新的完整 execution，并重新经过共享 helper 领取门禁；新 execution 再失败会重新进入本流程，成功后不会产生下一轮。验证码、安全验证、密码或登录被拒、凭据读取/损坏、店铺身份不符、跨店、任务歧义、业务点击或提交结果未决、来源未就绪及需要人工确认的内容完整性错误仍停止自动重试。不得改成失败节点重试，不得绕过 A 或直接调用业务 helper。发布时先发布本错误工作流，再更新当前正式目标工作流；未采用的兼容模板继续保持未激活。",
           height: 280,
           width: 760,
           color: 3,
@@ -624,9 +576,7 @@ return prepared;` },
       [waitName]: { main: [[edge(contextName)]] },
       [contextName]: { main: [[edge(manualContextName)]] },
       [manualContextName]: { main: [[edge(prepareAlertName)], [edge(contextReadyName)]] },
-      [contextReadyName]: { main: [[edge(dispatchName)], [edge("吉客云需要继续退避？")]] },
-      ["吉客云需要继续退避？"]: { main: [[edge("等待吉客云下一次允许时间")], [edge(waitName)]] },
-      ["等待吉客云下一次允许时间"]: { main: [[edge(contextName)]] },
+      [contextReadyName]: { main: [[edge(dispatchName)], [edge(waitName)]] },
       [dispatchName]: { main: [[], [edge(dispatchUnknownAlertName)]] },
       [dispatchUnknownAlertName]: { main: [[edge(prepareAlertName)]] },
       [prepareAlertName]: { main: [[edge(alertDispatchName)]] },

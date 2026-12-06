@@ -202,19 +202,6 @@
   ],
   "rules": [
     {
-      "chainKey": "jackyun",
-      "entityKeys": [
-        "jackyun"
-      ],
-      "workflowId": "J8kY2mQ5vR7sT4pN",
-      "name": "吉客云导入系统",
-      "timezone": "Asia/Shanghai",
-      "schedules": [
-        "10 0 * * *"
-      ],
-      "definitionFile": "automation/n8n/jackyun-five-dataset-api.workflow.json"
-    },
-    {
       "chainKey": "jd",
       "entityKeys": [
         "jd-yiyong-director",
@@ -268,6 +255,20 @@
         "50 10 * * *"
       ],
       "definitionFile": "automation/n8n/jd-promotion-cut-meat-20260813-14.workflow.json"
+    },
+    {
+      "chainKey": "jackyun",
+      "entityKeys": [
+        "jackyun"
+      ],
+      "workflowId": "autoimport-jackyun-daily",
+      "name": "吉客云五表接口导出导入（任务表，00:10）",
+      "timezone": "Asia/Shanghai",
+      "schedules": [
+        "10 0 * * *"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
     },
     {
       "chainKey": "jd_customer_service",

@@ -22,8 +22,8 @@ export type ModuleKey = (typeof moduleKeys)[number];
  */
 export const moduleViewCatalog = {
   n8n_workflows: {
-    defaultView: "jackyun",
-    views: ["jackyun", "tmall", "tmall_warehouse", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics"],
+    defaultView: "tmall",
+    views: ["tmall", "tmall_warehouse", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics"],
   },
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
@@ -96,7 +96,6 @@ export const moduleSubNavCatalog: {
   [M in ModuleKey]: readonly ModuleSubNavItem<M>[];
 } = {
   n8n_workflows: [
-    { view: "jackyun", label: "吉客云导入系统" },
     { view: "tmall", label: "天猫店铺数据导入" },
     { view: "tmall_warehouse", label: "天猫入仓导入" },
     { view: "jd", label: "京东多店铺商品数据导入" },

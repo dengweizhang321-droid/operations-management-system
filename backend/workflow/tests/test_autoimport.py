@@ -133,13 +133,38 @@ PRODUCTS_DISHWASHER_RULE = {
     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
     "enabled": True,
 }
+# docs/jackyun-daily-task-queue-20261206/方案.md §4: one rule, five dependent
+# sources, its own browserGroup "jackyun" (explicit -- unlike every jd_*
+# fixture rule above, which omits browserGroup and relies on the "jd"
+# default; jackyun_daily must never fall back to that default, since its
+# real rule shares the same legacy helper pool slot as the jd_* chains but is
+# a *different* browserGroup for the backend's own running_groups exclusion).
+JACKYUN_DAILY_RULE = {
+    "ruleKey": "jackyun-daily",
+    "chain": "jackyun_daily",
+    "accountKey": "jackyun-main",
+    "browserGroup": "jackyun",
+    "sources": ["products", "inventory", "inventory_age", "sales", "combos"],
+    "schedule": {"kind": "daily", "at": "00:10"},
+    # maxAttempts 23 (方案.md jackyun-daily-task-queue-20261206 §4 补写):
+    # (23:00 - 00:10) / 60min ≈ 22.83, so 23 hourly attempts actually reach
+    # the retry.until deadline instead of stopping hours early the way the
+    # shared DEFAULT_RETRY_MAX_ATTEMPTS=6 would for this rule's unusually
+    # early (00:10) schedule -- every other existing rule's own 6-attempt
+    # budget already runs out before its own `until` too (e.g. 08:50+6h=
+    # 14:50), so this is jackyun_daily's own explicit override, not a
+    # change to the shared default or any other rule.
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 23},
+    "enabled": True,
+}
 # Used for tests that only care about one chain at a time: a due jd_logistics
 # task would otherwise be claimed ahead of the promotion task under test
 # (both rules are due by the mid-morning instants these tests freeze time at),
 # since tick_and_claim orders purely by created_at across every chain.
 RULES = {"rules": [LOGISTICS_RULE, PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE, MARKET_RULE,
                    CUSTOMER_SERVICE_EQUIPMENT_RULE, CUSTOMER_SERVICE_CUTMEAT_RULE,
-                   PRODUCTS_EQUIPMENT_RULE, PRODUCTS_CHUDIAN_RULE, PRODUCTS_CUTMEAT_RULE, PRODUCTS_DISHWASHER_RULE]}
+                   PRODUCTS_EQUIPMENT_RULE, PRODUCTS_CHUDIAN_RULE, PRODUCTS_CUTMEAT_RULE, PRODUCTS_DISHWASHER_RULE,
+                   JACKYUN_DAILY_RULE]}
 PROMOTION_ONLY_RULES = {"rules": [PROMOTION_EQUIPMENT_RULE, PROMOTION_CUTMEAT_RULE]}
 # Isolates a test to the single equipment rule/subject so the (unrelated,
 # different-subject) cutmeat rule cannot be claimed instead and mask what
@@ -150,6 +175,7 @@ CUSTOMER_SERVICE_ONLY_RULES = {"rules": [CUSTOMER_SERVICE_EQUIPMENT_RULE, CUSTOM
 CUSTOMER_SERVICE_EQUIPMENT_ONLY_RULES = {"rules": [CUSTOMER_SERVICE_EQUIPMENT_RULE]}
 PRODUCTS_ONLY_RULES = {"rules": [PRODUCTS_EQUIPMENT_RULE, PRODUCTS_CHUDIAN_RULE, PRODUCTS_CUTMEAT_RULE, PRODUCTS_DISHWASHER_RULE]}
 PRODUCTS_EQUIPMENT_ONLY_RULES = {"rules": [PRODUCTS_EQUIPMENT_RULE]}
+JACKYUN_DAILY_ONLY_RULES = {"rules": [JACKYUN_DAILY_RULE]}
 
 
 @contextmanager
@@ -229,12 +255,12 @@ class LoadRulesTests(TestCase):
         with _rules_file():
             rules = autoimport.load_rules()
         self.assertEqual({rule["chain"] for rule in rules},
-                          {"jd_logistics", "jd_promotion", "jd_market", "jd_customer_service", "jd_products"})
+                          {"jd_logistics", "jd_promotion", "jd_market", "jd_customer_service", "jd_products", "jackyun_daily"})
         self.assertEqual({rule["ruleKey"] for rule in rules},
                           {"jd-logistics-daily", "jd-promotion-equipment-daily", "jd-promotion-cutmeat-daily",
                            "jd-market-ranking-daily", "jd-cs-equipment-daily", "jd-cs-cutmeat-daily",
                            "jd-products-equipment-daily", "jd-products-chudian-daily", "jd-products-cutmeat-daily",
-                           "jd-products-dishwasher-daily"})
+                           "jd-products-dishwasher-daily", "jackyun-daily"})
 
     def test_rejects_unknown_chain(self):
         bad = {"rules": [{**RULES["rules"][0], "chain": "jd_unknown_chain"}]}
@@ -254,13 +280,19 @@ class LoadRulesTests(TestCase):
         # RULES fixture) -- every one of the five already-migrated jd_* chains'
         # rules carries an explicit browserGroup="jd" (方案.md jd-logistics-
         # task-queue-20261203 §3 item 1: one shared Chromium login directory
-        # for every jd_* chain/account), and every tmall_daily rule carries
-        # its own store's browserGroup (方案.md tmall-daily-task-queue-
-        # 20261205 §3 item 1: one group per Tmall store, six stores).
+        # for every jd_* chain/account), jackyun_daily's own single rule
+        # carries browserGroup="jackyun" (方案.md jackyun-daily-task-queue-
+        # 20261206 §4: its own dedicated Chromium profile, sharing the same
+        # `legacy` helper pool slot as every jd_* chain but never their
+        # browserGroup), and every tmall_daily rule carries its own store's
+        # browserGroup (方案.md tmall-daily-task-queue-20261205 §3 item 1:
+        # one group per Tmall store, six stores).
         rules = autoimport.load_rules()
         self.assertTrue(rules)
-        jd_groups = {rule["browserGroup"] for rule in rules if rule["chain"] != "tmall_daily"}
+        jd_groups = {rule["browserGroup"] for rule in rules if rule["chain"] not in ("tmall_daily", "jackyun_daily")}
         self.assertEqual(jd_groups, {"jd"})
+        jackyun_groups = {rule["browserGroup"] for rule in rules if rule["chain"] == "jackyun_daily"}
+        self.assertEqual(jackyun_groups, {"jackyun"})
         tmall_groups = {rule["browserGroup"] for rule in rules if rule["chain"] == "tmall_daily"}
         self.assertEqual(tmall_groups, {
             "tmall-yijiu", "tmall-lili", "tmall-tuofeng", "tmall-cuizhiwang", "tmall-masitu", "tmall-yiyong",
@@ -1032,6 +1064,170 @@ class JdProductsRuleTests(TestCase):
         profile = autoimport._chain_profile("jd_products")
         self.assertEqual(profile["notifyPair"], ())
         self.assertEqual(profile["credentialRiskErrorClasses"], frozenset())
+
+
+class JackyunDailyRuleTests(TestCase):
+    """New jackyun_daily rule (docs/jackyun-daily-task-queue-20261206/方案.md
+    §4 item 1): five dependent sources (products/inventory/inventory_age/
+    sales/combos) for the one Jackyun account, due at 00:10 Beijing time --
+    same claim/report/finalize shape as jd_market/jd_products's independent
+    per-source rows (all/some/none succeeded maps to finished/finished
+    (partial)/failed), no notify pairing, empty credential-risk set (方案.md
+    §3 item 7: both needs_human error classes never auto-retry regardless)."""
+
+    def test_due_task_created_shortly_after_midnight_with_five_sources_and_jackyun_daily_module_keys(self):
+        # 00:10 is the earliest schedule of any chain (every jd_* rule is
+        # 08:50 or later) -- this exercises `_create_due_tasks`'s own
+        # `current_time < schedule.at` gate right at the edge of the Beijing
+        # calendar day, not only the late-morning instants every other
+        # chain's own due-task test freezes at.
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["chain"], "jackyun_daily")
+        self.assertEqual(claimed["ruleKey"], "jackyun-daily")
+        self.assertEqual(claimed["accountKey"], "jackyun-main")
+        self.assertEqual(claimed["browserGroup"], "jackyun")
+        self.assertEqual(sorted(claimed["sources"]), sorted(JACKYUN_DAILY_RULE["sources"]))
+        results = AutomationModuleResult.objects.filter(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(
+            sorted(result.module_key for result in results),
+            sorted(f"jackyun_daily.{source}" for source in JACKYUN_DAILY_RULE["sources"]),
+        )
+
+    def test_not_claimable_one_minute_before_the_scheduled_time(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 9)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNone(claimed)
+
+    def test_all_five_sources_succeeded_is_finished_complete(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "completed", "rowCount": 1,
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+
+    def test_one_of_five_failed_is_finished_partial_not_fully_succeeded(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            sources = claimed["sources"]
+            for source in sources[:-1]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "completed", "rowCount": 1,
+                })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": sources[-1], "status": "failed", "stage": "blocked_by_inventory",
+                "errorClass": "JACKYUN_SALES_BLOCKED_BY_INVENTORY",
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "finished", "errorClass": "JACKYUN_SALES_BLOCKED_BY_INVENTORY",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+
+    def test_zero_of_five_succeeded_is_failed(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed", "stage": "export_or_import_incomplete",
+                    "errorClass": "JACKYUN_DAILY_AUTOIMPORT_FAILED",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JACKYUN_DAILY_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        self.assertEqual(run.plan_summary["finalOutcome"], "failed")
+
+    def test_needs_human_never_auto_retried_even_after_retry_interval_elapses(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "needs_human", "errorClass": "MANUAL_ACTION_LOGIN_REQUIRED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "needs_human")
+        # jackyun_daily's credentialRiskErrorClasses is empty, so needs_human
+        # never stamps noAutoRetry -- it is already excluded from
+        # _requeue_due_retries by overall_status alone.
+        self.assertIsNone(run.plan_summary.get("noAutoRetry"))
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 4, 0)):
+            autoimport.tick_and_claim("helper-5791")
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "needs_human")
+
+    def test_ordinary_failure_is_requeued_after_retry_interval(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for source in claimed["sources"]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed", "stage": "export_or_import_incomplete",
+                    "errorClass": "JACKYUN_DAILY_AUTOIMPORT_FAILED",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JACKYUN_DAILY_AUTOIMPORT_FAILED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "failed")
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 40)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNone(retried)  # Before retry.intervalMinutes (60) elapses, nothing else is due.
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "failed")
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 1, 11)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried["ruleKey"], "jackyun-daily")
+        self.assertEqual(sorted(retried["sources"]), sorted(JACKYUN_DAILY_RULE["sources"]))
+
+    def test_partial_retry_only_re_offers_the_still_failed_sources(self):
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 0, 10)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            sources = claimed["sources"]
+            for source in sources[:-1]:
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "imported", "stage": "completed", "rowCount": 1,
+                })
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source", "source": sources[-1], "status": "failed", "stage": "blocked_by_inventory",
+                "errorClass": "JACKYUN_SALES_BLOCKED_BY_INVENTORY",
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final", "outcome": "finished", "errorClass": "JACKYUN_SALES_BLOCKED_BY_INVENTORY",
+            })
+        with _rules_file(JACKYUN_DAILY_ONLY_RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 1, 11)):
+            retried = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(retried)
+        self.assertEqual(retried["sources"], [sources[-1]])
+        self.assertEqual(sorted(retried["completedSources"]), sorted(sources[:-1]))
+
+    def test_jackyun_daily_rule_has_no_notify_pair_and_empty_credential_risk_set(self):
+        profile = autoimport._chain_profile("jackyun_daily")
+        self.assertEqual(profile["notifyPair"], ())
+        self.assertEqual(profile["credentialRiskErrorClasses"], frozenset())
+
+    def test_jackyun_group_does_not_block_or_get_blocked_by_jd_group(self):
+        # jackyun_daily's own browserGroup ("jackyun") is independent of every
+        # jd_* chain's "jd" group at the backend running_groups level -- both
+        # may be `running` at once (方案.md §4: "进 legacy 槽"只在 helper 槛位层
+        # 面互斥，不在后端 running_groups 层面；helper 槛位互斥由调度器自己的
+        # excludeBrowserGroups 预判与 abandon(helper_busy) 兜底处理，不是本函数
+        # 的职责)。
+        combined = {"rules": [JACKYUN_DAILY_RULE, PRODUCTS_EQUIPMENT_RULE]}
+        with _rules_file(combined), _frozen_beijing_time(_beijing(2026, 12, 6, 10, 0)):
+            jackyun_claim = autoimport.tick_and_claim("helper-5791")
+            products_claim = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(jackyun_claim)
+        self.assertIsNotNone(products_claim)
+        self.assertEqual(jackyun_claim["chain"], "jackyun_daily")
+        self.assertEqual(products_claim["chain"], "jd_products")
 
 
 class SameAccountMutualExclusionRaceTests(TestCase):

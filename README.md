@@ -101,14 +101,14 @@ npm run backend:dev:stop
 
 | 来源 | 使用与维护入口 |
 | --- | --- |
-| 吉客云五表 | [会话接口下载](docs/自动化/吉客云/jackyun-session-api-export.md)、[专用登录配置](docs/自动化/吉客云/吉客云DPAPI登录配置.md)、[45 天销售窗口](docs/自动化/吉客云/jackyun-sales-rolling-window.md) |
+| 吉客云五表 | [下载导入与任务表调度](docs/自动化/吉客云/jackyun-session-api-export.md)、[专用登录配置](docs/自动化/吉客云/吉客云DPAPI登录配置.md)、[45 天销售窗口](docs/自动化/吉客云/jackyun-sales-rolling-window.md) |
 | 京东商品与商智 | [多店铺执行手册](docs/自动化/京东/京东多店铺账号切换与串行执行手册.md)、[下载与导入核验](docs/自动化/京东/京东多店铺统一下载与导入-审查修复与稳定性手册.md) |
 | 京准通推广 | [设备店工作流](docs/自动化/京准通/京准通AI推广数据n8n工作流.md)、[切肉机店工作流](docs/自动化/京准通/京准通志高切肉机AI推广数据n8n工作流.md) |
 | 京东市场榜单 | [SKU 日数据工作流](docs/自动化/京东/京东市场商品榜单SKU日数据n8n工作流.md) |
 | 天猫 | [监控与安全恢复](docs/自动化/天猫/天猫n8n每日导入监控与安全恢复手册.md)、[缺失日规划与采用边界](docs/自动化/天猫/天猫商品与推广缺失日规划.md)、[近七天全部缺口逐日补齐·当前采用](docs/tmall-seven-day-gap-loop-20261008/PRODUCTION.md)、[开发验证](docs/tmall-seven-day-gap-loop-20261008/REPORT.md) |
 | 京东客服 | [下载、配对与任务表导入](docs/自动化/京东/jd-customer-service-workflow.md) |
 
-吉客云现行五表工作流使用专用浏览器登录和会话接口下载，销售覆盖截至昨天的最近 45 天，库存及库龄标为实际采集日。手动导入应按页面要求提供店铺、快照日或预期日期范围；SKU 快递费率使用 `SKU累计` 工作表，具体校验规则见 [导入规范](docs/规范/导入与自动化.md)。
+吉客云五表每天 00:10 由后端任务表调度执行，使用专用浏览器登录和会话接口下载，销售覆盖截至昨天的最近 45 天，库存及库龄标为实际采集日。手动导入应按页面要求提供店铺、快照日或预期日期范围；SKU 快递费率使用 `SKU累计` 工作表，具体校验规则见 [导入规范](docs/规范/导入与自动化.md)。
 
 凭据配置使用本机交互入口 `npm run jackyun:credential:setup`、`npm run jd:credential:setup -- -StoreKey <店铺键>` 或 `npm run tmall:credential:setup -- -StoreKey <店铺键>`。配置与恢复按对应操作手册执行。整链通知、人工协助和防重复提醒规则见 [工作流通知说明](docs/自动化/通用/workflow-dingtalk-notifications.md)。
 

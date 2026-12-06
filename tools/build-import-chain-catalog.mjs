@@ -35,28 +35,54 @@ export async function buildImportChainCatalog() {
     rules.push({ chainKey, entityKeys, workflowId: definition.id, name: definition.name,
       timezone: definition.settings?.timezone || "未配置", schedules, definitionFile: `automation/n8n/${file}.workflow.json`, ...extra });
   };
-  await add("jackyun", ["jackyun"], "jackyun-five-dataset-api");
+  // Chains now running on the backend task queue (no n8n definition file to
+  // read) generate their catalog rule from autoimport_rules.json instead
+  // (方案 1a/第4阶段清理清单 §1a, extended to jackyun_daily by
+  // docs/jackyun-daily-task-queue-20261206/方案.md §4 "监控方案甲"). One entry
+  // per (ruleKey, entityKey, display name) triple; `nameFor` renders each
+  // entry's own display name from its matched autoimport rule, so a chain
+  // with a varying per-entity label (customer service: per-store shop name)
+  // and one with a fixed label (jackyun: one account, one fixed name) share
+  // the same generator.
+  const addAutoimportRules = (chainKey, backendChain, entries, autoimportRules) => {
+    // `chainKey` is the display-layer key (entities/chains above, e.g.
+    // "jackyun"); `backendChain` is autoimport_rules.json's own `chain`
+    // field (e.g. "jackyun_daily") -- the two differ for jackyun because the
+    // display chain predates the task-queue migration and this batch's own
+    // 方案 keeps chainKey "jackyun" unchanged, while jd_customer_service's
+    // display chainKey already equals its backend chain.
+    const chainRules = autoimportRules.filter((r) => r.chain === backendChain);
+    for (const entry of entries) {
+      const rule = chainRules.find((r) => r.accountKey === entry.accountKey);
+      if (!rule) throw new Error(`Missing autoimport rule for ${backendChain} account: ${entry.accountKey}`);
+      const [hour, minute] = rule.schedule.at.split(":");
+      rules.push({
+        chainKey, entityKeys: [entry.entityKey], workflowId: `autoimport-${rule.ruleKey}`,
+        name: entry.nameFor(rule), timezone: "Asia/Shanghai", schedules: [`${Number(minute)} ${Number(hour)} * * *`],
+        definitionFile: "backend/workflow/autoimport_rules.json", source: "autoimport",
+      });
+    }
+  };
   await add("jd", jd.map((s) => s.storeKey), "jd-multi-store-daily.chromium-silent-copy");
   await add("jd_market", [market.storeKey], "jd-market-ranking-daily.chromium-silent-copy");
   await add("jd_promotion", ["jd-yiyong-director"], "jd-promotion-daily");
   await add("jd_promotion", ["jd-maidehao-operator1"], "jd-promotion-cut-meat-20260813-14");
-  // Customer service now runs on the backend task queue (no n8n definition
-  // file to read); rules are generated from autoimport_rules.json instead.
   const autoimportRules = (await read("backend/workflow/autoimport_rules.json")).rules;
-  const customerServiceRules = autoimportRules.filter((r) => r.chain === "jd_customer_service");
+  // 吉客云五表 (docs/jackyun-daily-task-queue-20261206/方案.md §4): one rule,
+  // one fixed entity ("jackyun", matching `entities`/`chains` above -- not
+  // the rule's own accountKey "jackyun-main", which is an autoimport
+  // subject_key, not a display entity).
+  addAutoimportRules("jackyun", "jackyun_daily", [{
+    entityKey: "jackyun", accountKey: "jackyun-main",
+    nameFor: (rule) => `吉客云五表接口导出导入（任务表，${rule.schedule.at}）`,
+  }], autoimportRules);
   for (const storeKey of jdCustomerServiceStores.map((s) => s.storeKey)) {
     if (!jd.some(store => store.storeKey === storeKey)) throw new Error(`Missing customer-service store: ${storeKey}`);
-    const rule = customerServiceRules.find((r) => r.accountKey === storeKey);
-    if (!rule) throw new Error(`Missing autoimport rule for customer-service store: ${storeKey}`);
-    const store = jdCustomerServiceStores.find((s) => s.storeKey === storeKey);
-    const [hour, minute] = rule.schedule.at.split(":");
-    rules.push({
-      chainKey: "jd_customer_service", entityKeys: [storeKey], workflowId: `autoimport-${rule.ruleKey}`,
-      name: `京东${store.shopName}客服聊天记录下载导入（任务表，${rule.schedule.at}，30天）`,
-      timezone: "Asia/Shanghai", schedules: [`${Number(minute)} ${Number(hour)} * * *`],
-      definitionFile: "backend/workflow/autoimport_rules.json", source: "autoimport",
-    });
   }
+  addAutoimportRules("jd_customer_service", "jd_customer_service", jdCustomerServiceStores.map((s) => ({
+    entityKey: s.storeKey, accountKey: s.storeKey,
+    nameFor: (rule) => `京东${s.shopName}客服聊天记录下载导入（任务表，${rule.schedule.at}，30天）`,
+  })), autoimportRules);
   for (const s of tmall) {
     const file = `${s.storeKey}-seven-day-gap-loop`;
     await add("tmall", [s.storeKey], file, { masterIntervalDays: s.productMasterCadence?.intervalDays });

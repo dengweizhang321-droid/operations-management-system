@@ -204,6 +204,22 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # itself already never auto-retries.
         "credentialRiskErrorClasses": frozenset(),
     },
+    "jackyun_daily": {
+        # Five dependent sources (products/inventory/inventory_age/sales/
+        # combos) for the one Jackyun account; no shared daily-notice pairing
+        # is defined for this chain (docs/jackyun-daily-task-queue-20261206/
+        # 方案.md §4 does not mention a notify step at all).
+        "notifyPair": (),
+        # jackyun_daily's needs_human codes (tools/autoimport/jackyun-daily-
+        # runner.ts's jackyunDailyNeedsHuman: MANUAL_ACTION_LOGIN_REQUIRED for
+        # a login/session/credential problem, MANUAL_ACTION_IMPORT_RESULT_
+        # UNKNOWN for an unresolved import-stage *_MANUAL_ACTION per 方案乙 C)
+        # are not further subdivided into a "凭据风险、永不重试" tier either --
+        # 方案.md §3 item 7 only distinguishes needs_human from ordinary
+        # retryable failure for this chain, so this set stays empty;
+        # needs_human itself already never auto-retries.
+        "credentialRiskErrorClasses": frozenset(),
+    },
 }
 
 

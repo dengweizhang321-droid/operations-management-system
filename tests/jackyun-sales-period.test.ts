@@ -7,14 +7,12 @@ import {createHash} from "node:crypto";
 import {jackyunSalesPeriod,rollingJackyunSalesStartDate} from "../lib/jackyun/sales-period";
 import {buildApiParameters,type ApiTemplates} from "../lib/jackyun/api-plan";
 import {validateDirectExportPayload} from "../lib/jackyun/direct-export";
-import {runJackyunExportFirstAction} from "../tools/jackyun-export-first-pipeline";
 import {runApiExports} from "../tools/jackyun-api-export";
 import {runSalesImport} from "../tools/sales-import-runner";
 import {createXlsxWorkbookBytes} from "../lib/imports/xlsx-write";
 import {parseXlsxFirstSheet} from "../lib/imports/xlsx";
 import {createJackyunInputContractHash,type JackyunInputContract,jackyunCaptureDate} from "../lib/jackyun/run-contract";
 import {verifyPublishedJackyunBatches} from "../tools/jackyun-n8n-pipeline";
-import {inspectPreflightClosure,jackyunWorkflowId} from "../lib/jackyun/preflight-recovery";
 
 test("rolling sales spans exactly 45 days across month, year and leap-day boundaries",()=>{
   for(const [end,start] of [["2026-09-22","2026-08-09"],["2026-08-31","2026-07-18"],["2026-02-28","2026-01-15"],["2024-03-01","2024-01-17"],["2026-01-01","2025-11-18"],["2026-03-31","2026-02-15"]]){
@@ -38,24 +36,6 @@ test("API count and export bind the same rolling shipment scope and reject month
   assert.throws(()=>validateDirectExportPayload('sales',new URLSearchParams(data).toString(),p.moduleCode,'2026-09-22'));
   const altered=JSON.parse(data.conditionJson);altered.filterOrderDetailDto.timeBegin='2026-09-01 00:00:00';
   assert.throws(()=>validateDirectExportPayload('sales',new URLSearchParams({...data,conditionJson:JSON.stringify(altered)}).toString(),p.moduleCode,'2026-09-22','2026-08-09'));
-});
-
-test("fresh API plans freeze 45 days at Shanghai midnight while legacy plans retain monthly meaning",async()=>{
-  for(const [now,end,start] of [['2026-09-22T15:59:59Z','2026-09-21','2026-08-08'],['2026-09-22T16:00:00Z','2026-09-22','2026-08-09']]){
-    const root=await mkdtemp(path.join(tmpdir(),'rolling-plan-'));await mkdir(path.join(root,'config'));
-    await writeFile(path.join(root,'config/jackyun-export-first-policy.json'),JSON.stringify({version:'2026-09-06.export-first.1',browser:{downloadDirectory:path.join(root,'downloads'),controller:{profileDirectory:path.join(root,'profile')}}}));
-    const deps={root,lockDirectory:path.join(root,'lock'),now:()=>new Date(now),profileReady:async()=>true,request:(async()=>new Response('{}')) as typeof fetch};
-    const result=await runJackyunExportFirstAction('plan-api','555',deps);assert.equal(result.salesStartDate,start);assert.equal(result.salesEndDate,end);
-    const p=path.join(root,'outputs/jackyun-export-first/n8n-export-first-555.json');const plan=JSON.parse(await readFile(p,'utf8'));assert.equal(plan.version,2);
-    const evidence={executionId:'555',workflowId:jackyunWorkflowId,status:'error',startedAt:plan.createdAt,stoppedAt:new Date(Date.parse(now)+1000).toISOString(),retrySuccessId:null,
-      lastNode:'B·接口校验与五表下载',runNodes:['手动运行','领取共享 helper','helper 领取成功？','A·固定采集日和销售日期','B·接口校验与五表下载'],
-      error:'API_LOGIN_PAGE_NOT_UNIQUE',httpCode:'500',requestUrl:'http://127.0.0.1:5791/jackyun/export-first/export-all',executionDataSha256:'a'.repeat(64),activeExecutions:0};
-    assert.equal((await inspectPreflightClosure(root,'555',evidence,new Date(Date.parse(now)+2000).toISOString())).reason,'verified_api_page_selection_without_business_effects');
-    assert.equal((await runJackyunExportFirstAction('plan-api','555',{...deps,now:()=>new Date('2026-09-24T00:00:00Z')})).salesStartDate,start);
-    await assert.rejects(runJackyunExportFirstAction('export-all','555',{...deps,now:()=>new Date('2026-09-24T00:00:00Z')}),/跨日/);
-    await writeFile(p,JSON.stringify({...plan,salesStartDate:undefined}));await assert.rejects(runJackyunExportFirstAction('plan-api','555',deps),/版本/);
-    await writeFile(p,JSON.stringify({...plan,version:1,salesStartDate:undefined}));assert.equal((await runJackyunExportFirstAction('plan-api','555',deps)).salesStartDate,end.slice(0,8)+'01');
-  }
 });
 
 test("a controller from another sales range cannot resume, before any request",async()=>{

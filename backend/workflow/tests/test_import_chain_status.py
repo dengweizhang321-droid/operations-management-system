@@ -424,8 +424,10 @@ CUSTOMER_SERVICE_EQUIPMENT_RULE = {
     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
     "enabled": True,
 }
-# The real catalog's autoimportRuleKeys has all 4 stores; load_rules() must
-# resolve every one of them or _autoimport_today_items raises _unavailable().
+# The real catalog's autoimportRuleKeys has all 4 stores plus jackyun-daily
+# (docs/jackyun-daily-task-queue-20261206/方案.md §4 "监控方案甲");
+# load_rules() must resolve every one of them or _autoimport_today_items
+# raises _unavailable().
 _OTHER_CUSTOMER_SERVICE_RULES = [
     {"ruleKey": "jd-cs-cutmeat-daily", "chain": "jd_customer_service", "accountKey": "jd-maidehao-operator1",
      "sources": ["rolling_window"], "schedule": {"kind": "daily", "at": "10:05"},
@@ -436,6 +438,9 @@ _OTHER_CUSTOMER_SERVICE_RULES = [
     {"ruleKey": "jd-cs-dishwasher-daily", "chain": "jd_customer_service", "accountKey": "jd-cuizhiwang-dengweizhang",
      "sources": ["rolling_window"], "schedule": {"kind": "daily", "at": "09:45"},
      "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True},
+    {"ruleKey": "jackyun-daily", "chain": "jackyun_daily", "accountKey": "jackyun-main", "browserGroup": "jackyun",
+     "sources": ["products", "inventory", "inventory_age", "sales", "combos"], "schedule": {"kind": "daily", "at": "00:10"},
+     "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 23}, "enabled": True},
 ]
 
 

@@ -884,12 +884,6 @@ $openButton.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 10)
 $openButton.Size = New-Object System.Drawing.Size(125, 42)
 $openButton.Location = New-Object System.Drawing.Point(313, 202)
 
-$runContinueButton = New-Object System.Windows.Forms.Button
-$runContinueButton.Text = "执行待处理继续任务"
-$runContinueButton.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
-$runContinueButton.Size = New-Object System.Drawing.Size(190, 34)
-$runContinueButton.Location = New-Object System.Drawing.Point(31, 260)
-
 $viewLogButton = New-Object System.Windows.Forms.Button
 $viewLogButton.Text = "查看启动日志"
 $viewLogButton.Font = New-Object System.Drawing.Font("Microsoft YaHei UI", 9)
@@ -898,7 +892,7 @@ $viewLogButton.Location = New-Object System.Drawing.Point(248, 260)
 
 $form.Controls.AddRange(@(
   $title, $subtitle, $statusDot, $status, $details,
-  $startButton, $stopButton, $openButton, $runContinueButton, $viewLogButton
+  $startButton, $stopButton, $openButton, $viewLogButton
 ))
 
 function Set-UiState {
@@ -908,8 +902,7 @@ function Set-UiState {
     [string]$Detail,
     [bool]$CanStart,
     [bool]$CanStop,
-    [bool]$CanOpen,
-    [bool]$CanContinue
+    [bool]$CanOpen
   )
 
   $statusDot.ForeColor = $Color
@@ -918,7 +911,6 @@ function Set-UiState {
   $startButton.Enabled = $CanStart
   $stopButton.Enabled = $CanStop
   $openButton.Enabled = $CanOpen
-  $runContinueButton.Enabled = $CanContinue
 }
 
 function Update-Status {
@@ -930,7 +922,7 @@ function Update-Status {
     } else {
       "总控正在执行分阶段启动与回查（已等待 $elapsedSeconds 秒）。"
     }
-    Set-UiState -Color ([System.Drawing.Color]::FromArgb(28, 118, 235)) -Title "系统正在启动…" -Detail $progressDetail -CanStart $false -CanStop $false -CanOpen $false -CanContinue $false
+    Set-UiState -Color ([System.Drawing.Color]::FromArgb(28, 118, 235)) -Title "系统正在启动…" -Detail $progressDetail -CanStart $false -CanStop $false -CanOpen $false
     return
   }
 
@@ -949,7 +941,7 @@ function Update-Status {
         "启动进程未返回可用错误详情，请查看启动日志。"
       }
       $failureTitle = if ($null -eq $launchExitCode) { "启动失败" } else { "启动失败，退出码 $launchExitCode" }
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(202, 64, 64)) -Title $failureTitle -Detail $failureDetail -CanStart $true -CanStop $false -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(202, 64, 64)) -Title $failureTitle -Detail $failureDetail -CanStart $true -CanStop $false -CanOpen $false
       return
     }
     $script:launchProcess = $null
@@ -959,34 +951,34 @@ function Update-Status {
   $systemState = Get-SystemState
   switch ([string]$systemState.state) {
     "Running" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(28, 160, 88)) -Title "完整系统正在运行" -Detail "全部 Django/PostgreSQL 域与不可变 Worker 已就绪。访问地址：$ServerUrl" -CanStart $false -CanStop $true -CanOpen $true -CanContinue $true
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(28, 160, 88)) -Title "完整系统正在运行" -Detail "全部 Django/PostgreSQL 域与不可变 Worker 已就绪。访问地址：$ServerUrl" -CanStart $false -CanStop $true -CanOpen $true
     }
     "BackendDegraded" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "Django 后端部分服务未就绪" -Detail "正常域与 Worker 保持运行；不会因就绪检查失败自动重启。" -CanStart $false -CanStop $true -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "Django 后端部分服务未就绪" -Detail "正常域与 Worker 保持运行；不会因就绪检查失败自动重启。" -CanStart $false -CanStop $true -CanOpen $false
     }
     "Starting" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(28, 118, 235)) -Title "Worker 正在启动…" -Detail "底层不可变 Worker 已领取所有权，总控不会创建第二个实例。" -CanStart $false -CanStop $false -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(28, 118, 235)) -Title "Worker 正在启动…" -Detail "底层不可变 Worker 已领取所有权，总控不会创建第二个实例。" -CanStart $false -CanStop $false -CanOpen $false
     }
     "WorkerStopped" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(148, 158, 173)) -Title "网页 Worker 已暂停" -Detail "Django/PostgreSQL 后端已经就绪；点击【启动系统】恢复网页服务。" -CanStart $true -CanStop $false -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(148, 158, 173)) -Title "网页 Worker 已暂停" -Detail "Django/PostgreSQL 后端已经就绪；点击【启动系统】恢复网页服务。" -CanStart $true -CanStop $false -CanOpen $false
     }
     "Stopped" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(148, 158, 173)) -Title "系统尚未完整启动" -Detail "点击【启动系统】，总控将按后端 → Worker 顺序启动并回查。" -CanStart $true -CanStop $false -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(148, 158, 173)) -Title "系统尚未完整启动" -Detail "点击【启动系统】，总控将按后端 → Worker 顺序启动并回查。" -CanStart $true -CanStop $false -CanOpen $false
     }
     "BackendUnavailable" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "后端服务未全部就绪" -Detail "$($systemState.reason)。点击【启动系统】执行受控补齐。" -CanStart $true -CanStop $true -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "后端服务未全部就绪" -Detail "$($systemState.reason)。点击【启动系统】执行受控补齐。" -CanStart $true -CanStop $true -CanOpen $false
     }
     "StaleReceipt" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "检测到 Worker 异常退出" -Detail "点击【启动系统】后，仅在底层再次验证安全时清理陈旧回执。" -CanStart $true -CanStop $true -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "检测到 Worker 异常退出" -Detail "点击【启动系统】后，仅在底层再次验证安全时清理陈旧回执。" -CanStart $true -CanStop $true -CanOpen $false
     }
     "Unresponsive" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(202, 64, 64)) -Title "Worker 无响应或重启中" -Detail "$($systemState.reason)。总控不会自动接管或强制重启。" -CanStart $false -CanStop $true -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(202, 64, 64)) -Title "Worker 无响应或重启中" -Detail "$($systemState.reason)。总控不会自动接管或强制重启。" -CanStart $false -CanStop $true -CanOpen $false
     }
     "PortInUse" {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "端口或进程归属冲突" -Detail "$($systemState.reason)。为避免影响其他程序，总控拒绝接管。" -CanStart $false -CanStop $false -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(224, 133, 27)) -Title "端口或进程归属冲突" -Detail "$($systemState.reason)。为避免影响其他程序，总控拒绝接管。" -CanStart $false -CanStop $false -CanOpen $false
     }
     default {
-      Set-UiState -Color ([System.Drawing.Color]::FromArgb(202, 64, 64)) -Title "无法确认完整系统状态" -Detail "$($systemState.reason)" -CanStart $false -CanStop $false -CanOpen $false -CanContinue $false
+      Set-UiState -Color ([System.Drawing.Color]::FromArgb(202, 64, 64)) -Title "无法确认完整系统状态" -Detail "$($systemState.reason)" -CanStart $false -CanStop $false -CanOpen $false
     }
   }
 }
@@ -1050,21 +1042,6 @@ $openButton.Add_Click({
   } else {
     Update-Status
   }
-})
-
-$runContinueButton.Add_Click({
-  $nodeCommand = Get-Command "node.exe" -ErrorAction SilentlyContinue
-  if (-not $nodeCommand) { $nodeCommand = Get-Command "node" -ErrorAction SilentlyContinue }
-  if (-not $nodeCommand) {
-    [System.Windows.Forms.MessageBox]::Show("未找到 Node.js。", "无法执行", "OK", "Error") | Out-Null
-    return
-  }
-  $continueHelper = Join-Path $ProjectRoot "tools\jackyun-continue-helper.ts"
-  if (-not (Test-Path -LiteralPath $continueHelper -PathType Leaf)) {
-    [System.Windows.Forms.MessageBox]::Show("未找到继续任务脚本。", "无法执行", "OK", "Error") | Out-Null
-    return
-  }
-  Start-Process -FilePath $nodeCommand.Source -ArgumentList @("--import", "tsx", $continueHelper) -WorkingDirectory $ProjectRoot -WindowStyle Hidden | Out-Null
 })
 
 $viewLogButton.Add_Click({

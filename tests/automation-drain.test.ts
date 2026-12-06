@@ -9,15 +9,8 @@ import { withMaintenanceCoordination, anchorNodeName } from "../tools/n8n-mainte
 import { classifyHourlyRetryFailure } from "../tools/n8n-hourly-retry-policy.mjs";
 import { hourlyRetryTargets } from "../tools/n8n-hourly-retry-policy.mjs";
 
-// The unified Jackyun template already carries the reviewed plan anchor and
-// code-based claim. Other templates still need the candidate transformation.
 function coordinatedCandidate(source: { id: string; nodes: { name: string; type: string }[] }) {
-  if (!source.nodes.some(n => n.name === anchorNodeName)) return withMaintenanceCoordination(source);
-  assert.equal(source.id, "J8kY2mQ5vR7sT4pN");
-  assert.equal(source.nodes.filter(n => n.name === anchorNodeName).length, 1);
-  assert.equal(source.nodes.find(n => n.name === "领取共享 helper")?.type, "n8n-nodes-base.code");
-  assert.throws(() => withMaintenanceCoordination(source), /candidate_already_transformed/);
-  return structuredClone(source);
+  return withMaintenanceCoordination(source);
 }
 
 test("drain preserves admitted execution, rejects a changed anchor, and never spawns waiting work", async () => {
@@ -94,8 +87,9 @@ test("candidate anchors trigger paths once, retains same-execution wait and sche
 });
 
 test("maintenance uncertainty and expired waiting never create a new hourly execution", () => {
+  const workflowId = hourlyRetryTargets[0]!.workflowId;
   for (const message of ["maintenance_wait", "coordination_wait_expired", "execution_plan_anchor_changed_manual_action"]) {
-    assert.equal(classifyHourlyRetryFailure({ workflow: { id: "J8kY2mQ5vR7sT4pN" }, execution: { mode: "trigger", error: { message } } }).retry, false);
+    assert.equal(classifyHourlyRetryFailure({ workflow: { id: workflowId }, execution: { mode: "trigger", error: { message } } }).retry, false);
   }
 });
 

@@ -32,7 +32,7 @@ test("all system page actions explicitly use Google Chrome instead of the Window
   assert.match(panel, /Start-Process -FilePath \(Get-GoogleChromeExecutable\) -ArgumentList @\(\$Url\)/);
   const pageOpenActions = panel.slice(
     panel.indexOf("function Open-SystemInGoogleChrome"),
-    panel.indexOf("$runContinueButton.Add_Click({"),
+    panel.indexOf("$viewLogButton.Add_Click({"),
   );
   assert.equal((pageOpenActions.match(/Open-SystemInGoogleChrome/g) ?? []).length, 3);
   assert.doesNotMatch(pageOpenActions, /Start-Process \$ServerUrl/);

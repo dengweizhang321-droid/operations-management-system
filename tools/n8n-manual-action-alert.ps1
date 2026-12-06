@@ -43,6 +43,7 @@ function Get-TaskQueueAlertContent($Payload){
     'tmall-cuizhiwang-daily'='天猫每日导入 / 天猫-志高炊之王专卖店'
     'tmall-masitu-daily'='天猫每日导入 / 天猫-志高马思图专卖店'
     'tmall-yiyong-daily'='天猫每日导入 / 天猫-志高亿用专卖店'
+    'jackyun-daily'='吉客云五表'
   }
   $taskHints=@{
     'generic'=@('本轮任务已暂停，需要人工核查','到运行记录查看该任务，核查店铺登录、验证或活动清单，按原恢复入口处理')
@@ -58,6 +59,8 @@ function Get-TaskQueueAlertContent($Payload){
     'loginGate'=@('店铺登录或身份验证需要人工处理','打开该店铺的浏览器核查登录和身份验证；遇验证码则完成验证，凭据被拒则重新录入，锁定则等待解除')
     'customerGate'=@('登录闸发现验证码、凭据被拒或临时锁定','打开该店铺的浏览器核查登录闸；完成验证码、重新录入被拒凭据，或等待平台解除锁定')
     'taskLost'=@('下载任务已失败、丢失或存在多个候选，无法自动恢复','核对该店铺下载中心与本地活动清单，按原恢复入口处理，禁止猜测接管或重复建任务')
+    'jackyunLoginGate'=@('吉客云登录失败、验证码、凭据被拒或锁定、专用浏览器未完成首次登录配置','打开吉客云专用浏览器登录或完成验证')
+    'jackyunImportUnknown'=@('原导入结果或规则版本无法确认，需人工核对','到数据导入页核对导入结果后重新排队')
   }
   $taskReasons=@{
     'TERMINAL_MANUAL_ACTION'='generic'
@@ -91,6 +94,8 @@ function Get-TaskQueueAlertContent($Payload){
     'PLAN_STORE_IDENTITY_MISMATCH_MANUAL_ACTION'='identity'
     'JD_IDENTITY_RATE_LIMIT_MANUAL_ACTION'='locked'
     'LOGIN_GATE_MANUAL_ACTION'='customerGate'
+    'MANUAL_ACTION_LOGIN_REQUIRED'='jackyunLoginGate'
+    'MANUAL_ACTION_IMPORT_RESULT_UNKNOWN'='jackyunImportUnknown'
   }
   # Deliberate difference from n8n v1/v2: unknown task-table codes still
   # alert with fixed generic wording; automatic monitoring must not drop them.
@@ -107,7 +112,7 @@ function Invoke-ManualActionAlert([string]$EncodedPayload,[bool]$SendEnabled,[st
   # FunctionsOnly returns before Status/Check/install/state operations.
   . (Join-Path $PSScriptRoot 'operations-system-watchdog.ps1') -FunctionsOnly -Action Status
   $workflows=@{
-    J8kY2mQ5vR7sT4pN='吉客云五表'; JdN8nM3uL7tI2026='京东多店铺'; JdN8nSilentCopy2026='京东多店铺静默'
+    JdN8nM3uL7tI2026='京东多店铺'; JdN8nSilentCopy2026='京东多店铺静默'
     JdMarketDaily2026='京东市场榜单'; JdMarketSilentCopy2026='京东市场榜单静默'
     JdPromotionDaily2026='京东推广设备店'; JdPromotionCutMeat2026='京东推广切肉机店'
     M4xY8kQ2vR6sT9pC='天猫亿久'; TmallLiliDaily2026='天猫丽力'; TmallTuofengDaily2026='天猫拓丰'

@@ -2,7 +2,6 @@
 
 import { Fragment, useEffect, useState } from "react";
 import "./n8n-workflow.css";
-import jackyunWorkflowDefinition from "@/automation/n8n/jackyun-five-dataset-api.workflow.json";
 import tmallWorkflowDefinition from "@/automation/n8n/tmall-yijiu-direct-pm-candidate.workflow.json";
 import jdWorkflowDefinition from "@/automation/n8n/jd-multi-store-daily.workflow.json";
 import jdMarketWorkflowDefinition from "@/automation/n8n/jd-market-ranking-daily.chromium-silent-copy.workflow.json";
@@ -11,10 +10,9 @@ import jdPromotionCutMeatWorkflowDefinition from "@/automation/n8n/jd-promotion-
 import jdLogisticsWorkflowDefinition from "@/automation/n8n/jd-logistics-daily.workflow.json";
 import tmallWarehouseWorkflowDefinition from "@/automation/n8n/tmall-warehouse-daily.workflow.json";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
-import { JackyunRecoveryControls } from "./jackyun-recovery-controls";
 
 type AppRole = "viewer" | "analyst" | "operator" | "admin";
-type WorkflowKey = "jackyun" | "tmall" | "tmall_warehouse" | "jd" | "jd_market" | "jd_promotion" | "jd_promotion_cut_meat" | "jd_logistics";
+type WorkflowKey = "tmall" | "tmall_warehouse" | "jd" | "jd_market" | "jd_promotion" | "jd_promotion_cut_meat" | "jd_logistics";
 
 type N8nWorkflowViewProps = {
   currentUser: { role: AppRole } | null;
@@ -37,12 +35,11 @@ type HelperHealthPayload = {
   ok?: boolean;
   stage?: string;
   busy?: boolean;
-  activeWorkflow?: "tmall" | "tmall-warehouse" | "jackyun" | "jd" | "jd-market" | "jd-promotion" | "jd-logistics" | null;
+  activeWorkflow?: "tmall" | "tmall-warehouse" | "jd" | "jd-market" | "jd-promotion" | "jd-logistics" | null;
   tmallWarehouseProfile?: "ready" | "missing" | "invalid";
   jdLogisticsProfile?: "ready" | "missing" | "invalid";
   cookieSource?: "ready" | "missing" | "invalid";
   tmallProfile?: "ready" | "missing" | "invalid";
-  jackyunProfile?: "ready" | "missing" | "invalid";
   jdProfiles?: "ready" | "missing" | "invalid";
   jdMarketProfile?: "ready" | "missing" | "invalid";
   jdPromotionProfile?: "ready" | "missing" | "invalid";
@@ -111,28 +108,6 @@ const workflowConfigs: Record<WorkflowKey, WorkflowConfig> = {
       B: { title: "串行下载并导入", description: "任务基线、唯一绑定、文件完整性和来源核验通过后，调用库存域导入接口。" },
       C: { title: "独立精确回查", description: "重新校验文件哈希、业务范围、行数、批次及当前版本；任一不一致停止。" },
       D: { title: "专用群缺货提醒", description: "仅已核验的C仓范围进入提醒；渠道与账号均需启用，精确回查投递记录，未知结果不重复发送。" },
-    },
-  },
-  jackyun: {
-    key: "jackyun",
-    definition: jackyunWorkflowDefinition as N8nWorkflowDefinition,
-    subtitle: "吉客云 ERP 货品、分仓库存、库龄、销售和组合装的一体化每日导入流程。",
-    tags: ["吉客云 ERP", "北京时间", "五类严格串行"],
-    flowLabel: "A → B → C → D → E",
-    pipelineTitle: "五表先导出后导入",
-    pipelineDescription: "手动启动后，依次完成五表导出、完整校验、统一导入和结果核验。",
-    workflowMetric: "吉客云导入系统",
-    scheduleMetric: "00:10",
-    scheduleDescription: "北京时间 · 每天运行一次",
-    scheduleTriggerLabel: "每天",
-    iframeTitle: "吉客云导入系统 n8n 工作流",
-    safetyNote: "页面只嵌入本机编辑器，吉客云账号、密码、Cookie、Token 和 Session 均不进入运营系统。五表全部下载并通过校验后才开始导入；库存和库龄使用实际采集日，销售按发货时间从月初统计至昨天。最终以五类精确批次核验结果为准。",
-    stageDetails: {
-      A: { title: "固定采集与销售日期", description: "按北京时间固定库存采集日及销售截止日，核验执行条件。" },
-      B: { title: "依次导出五表", description: "完成分仓库存、组合装及子件、销售明细、库龄、SKU 货品的导出和下载。" },
-      C: { title: "五表完整校验", description: "核对原文件、日期、行数和业务范围，并完成导入演练。" },
-      D: { title: "统一导入系统", description: "按货品、分仓库存、库龄、销售、组合装顺序导入，保留来源和批次。" },
-      E: { title: "独立结果核验", description: "重读审计和五类精确批次，确认实际导入结果。" },
     },
   },
   tmall: {
@@ -256,9 +231,7 @@ function checkingHelper(key: WorkflowKey): HelperAvailability {
   return {
     kind: "checking",
     label: "正在检测辅助服务",
-    detail: key === "jackyun"
-      ? "正在确认 5791 环回服务、本机运营系统和吉客云专用 Chrome profile。"
-      : key === "jd" || key === "jd_market" || key === "jd_promotion" || key === "jd_promotion_cut_meat"
+    detail: key === "jd" || key === "jd_market" || key === "jd_promotion" || key === "jd_promotion_cut_meat"
         ? key === "jd_market"
           ? "正在确认 5791 环回服务、本机运营系统和榜单受控店铺的独立 Chrome profile。"
           : key === "jd_promotion"
@@ -281,13 +254,6 @@ function helperAvailability(payload: HelperHealthPayload, key: WorkflowKey): Hel
     if (payload.jdLogisticsProfile !== "ready") return { kind: "cookie-missing", label: "京东物流来源待配置", detail: "辅助服务尚未报告物流来源就绪。请先配置事业部与受控账号、核验文件契约；新店默认关闭。" };
     if (payload.busy || payload.stage !== "ready") return { kind: "running", label: "共享采集器忙碌", detail: "等待当前串行流程结束，物流任务不得抢占其他店铺会话。" };
     return { kind: "ready", label: "物流采集器已就绪", detail: "仅运行显式启用的事业部与数据集；n8n 工作流仍需单独安装并启用。" };
-  }
-  if (key === "jackyun" && payload.jackyunProfile !== "ready") {
-    return {
-      kind: "cookie-missing",
-      label: "吉客云专用会话待恢复",
-      detail: "辅助服务在线，但专用 Chrome profile 缺失或结构无效；先执行 npm run jackyun:login 完成人工登录。",
-    };
   }
   if (key === "tmall" && payload.tmallProfile !== "ready") {
     return {
@@ -312,18 +278,14 @@ function helperAvailability(payload: HelperHealthPayload, key: WorkflowKey): Hel
     };
   }
   if (payload.busy || payload.stage !== "ready") {
-    const activeLabel = payload.activeWorkflow === "jackyun" ? "吉客云" : payload.activeWorkflow === "tmall" ? "天猫" : payload.activeWorkflow === "jd-market" ? "京东市场榜单" : payload.activeWorkflow === "jd-promotion" ? "京东推广" : payload.activeWorkflow === "jd" ? "京东" : "当前";
+    const activeLabel = payload.activeWorkflow === "tmall" ? "天猫" : payload.activeWorkflow === "jd-market" ? "京东市场榜单" : payload.activeWorkflow === "jd-promotion" ? "京东推广" : payload.activeWorkflow === "jd" ? "京东" : "当前";
     return {
       kind: "running",
       label: `${activeLabel}流程执行中`,
       detail: "辅助服务正在处理当前串行链路，请等待本轮完成并自动重新待命后再发起下一轮。",
     };
   }
-  return key === "jackyun" ? {
-    kind: "ready",
-    label: "可以安全启动",
-    detail: "服务与专用 profile 已就绪；A 会跳过已有完整当日结果，任一失败都会阻断后续五类任务。",
-  } : key === "jd" || key === "jd_market" || key === "jd_promotion" || key === "jd_promotion_cut_meat" ? {
+  return key === "jd" || key === "jd_market" || key === "jd_promotion" || key === "jd_promotion_cut_meat" ? {
     kind: "ready",
     label: "可以安全启动",
     detail: key === "jd_market"
@@ -347,7 +309,7 @@ export default function N8nWorkflowView({ currentUser, moduleView, onModuleViewC
   const [frameKey, setFrameKey] = useState(0);
   const [frameReady, setFrameReady] = useState(false);
   const [helperRefreshKey, setHelperRefreshKey] = useState(0);
-  const [helperStatus, setHelperStatus] = useState<HelperAvailability>(() => checkingHelper("jackyun"));
+  const [helperStatus, setHelperStatus] = useState<HelperAvailability>(() => checkingHelper("tmall"));
   const config = workflowConfigs[selectedWorkflowKey];
   const workflow = config.definition;
   const workflowUrl = `http://localhost:5678/workflow/${encodeURIComponent(workflow.id)}`;
@@ -484,15 +446,13 @@ export default function N8nWorkflowView({ currentUser, moduleView, onModuleViewC
               if (nextIndex >= 0) { event.preventDefault(); tabs[nextIndex]?.focus(); tabs[nextIndex]?.click(); }
             }}
           >
-            <span>{key === "jackyun" ? "吉" : key === "tmall" ? "天" : key === "jd_market" ? "榜" : key === "jd_promotion" ? "推" : key === "jd_promotion_cut_meat" ? "切" : "京"}</span>
+            <span>{key === "tmall" ? "天" : key === "jd_market" ? "榜" : key === "jd_promotion" ? "推" : key === "jd_promotion_cut_meat" ? "切" : "京"}</span>
             <strong>{workflowConfigs[key].definition.name}</strong>
           </button>
         ))}
       </nav>
 
       <div role="tabpanel" id={`n8n-workflow-panel-${selectedWorkflowKey}`} aria-labelledby={`n8n-workflow-tab-${selectedWorkflowKey}`}>
-      {selectedWorkflowKey === "jackyun" && currentUser?.role === "admin" && <JackyunRecoveryControls />}
-
       <section className="n8n-workflow-hero">
         <div className="n8n-workflow-hero-copy">
           <span className="n8n-workflow-kicker"><i /> n8n automation</span>

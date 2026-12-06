@@ -187,6 +187,16 @@
       "schedule": { "kind": "daily", "at": "11:50" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
       "enabled": true
+    },
+    {
+      "ruleKey": "jackyun-daily",
+      "chain": "jackyun_daily",
+      "accountKey": "jackyun-main",
+      "browserGroup": "jackyun",
+      "sources": ["products", "inventory", "inventory_age", "sales", "combos"],
+      "schedule": { "kind": "daily", "at": "00:10" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
+      "enabled": true
     }
   ]
 }
