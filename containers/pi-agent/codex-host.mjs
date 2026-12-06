@@ -242,41 +242,136 @@ function writeRecord(stream, record) {
   stream.write(JSON.stringify(record) + '\n');
 }
 
-// Kills the codex child and, on the real (Linux) target, its whole process
-// group -- `spawn(..., {detached: true})` makes the child the leader of a
-// new group, so `process.kill(-pid, signal)` reaches every grandchild
-// (exec_command subprocesses Codex itself started) too. Abort must not
-// leave anything running (section 2.6, contract step-2 verification f).
-function killGroup(child, signal) {
-  if (!child || child.pid === undefined || child.killed) return;
-  if (process.platform === 'win32') { try { child.kill(signal); } catch { /* already gone */ } return; }
-  try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch { /* already gone */ } }
+// Third review item 1: consumes exactly one LF-terminated plain-text line
+// from `stream` (codex-reaper.py's own priming line, never a JSON codex
+// --json event -- read before this stream is ever handed to
+// createLineReader) and calls `onLine` with it, then re-emits whatever
+// bytes arrived after that first newline as ordinary 'data' events so a
+// subsequent createLineReader(stream, ...) call sees them. Bounded the
+// same way createLineReader is, so a reaper that never sends the expected
+// prelude (or sends something unbounded) cannot grow memory without limit
+// -- reported as a protocol error via `onError` instead.
+function readOnePreludeLine(stream, onLine, onError, maxLine = 4096) {
+  let buffer = Buffer.alloc(0);
+  let settled = false;
+  function onData(chunk) {
+    if (settled) return;
+    buffer = Buffer.concat([buffer, chunk]);
+    const newline = buffer.indexOf(10);
+    if (newline === -1) {
+      if (buffer.length > maxLine) { settled = true; stream.off('data', onData); onError(new Error('prelude_line_too_large')); }
+      return;
+    }
+    settled = true;
+    stream.off('data', onData);
+    const line = buffer.subarray(0, newline).toString('utf8');
+    const remainder = buffer.subarray(newline + 1);
+    onLine(line);
+    if (remainder.length) stream.emit('data', remainder);
+  }
+  stream.on('data', onData);
 }
 
-// Second-review item 6: killGroup() alone cannot reach a grandchild that
-// detached itself from codex's process group (exec_command run through a
-// PTY, or a background job the model started with `setsid .. &` /
-// `nohup .. &`). This container runs exactly one uid (65532) and exactly
-// one long-lived process under it -- the host itself, which is also PID 1
-// (entrypoint.mjs never forks a separate process for codex-host.mjs; it
-// imports and runs it in the same Node process). So on the real Linux
-// target, after abort's killGroup(), it is safe to additionally sweep
-// every PID still alive under /proc except this process's own pid and
-// send it SIGKILL too -- anything left is necessarily something this
-// turn's codex child tree spawned, detached or not. No-ops on win32 (no
+// Third review item 1: codex-reaper.py now puts itself and codex in two
+// *separate* process groups (os.setsid() for the reaper, os.setpgid(0,0)
+// in codex's own forked child before exec) specifically so this function
+// can target codex's group without ever reaching the reaper spawned to
+// supervise it -- a SIGKILL that reached the reaper too (the previous
+// draft's bug: `child` here used to be the reaper's own ChildProcess, and
+// `-child.pid` was the reaper's own group) would kill the one process
+// still in a position to clean codex's descendants up, leaving them
+// unreapable again. `pid` here is always the real codex pid, learned from
+// the reaper's own priming line (readOnePreludeLine below, consumed in
+// spawnTurn), never the reaper's.
+function killGroup(pid, signal) {
+  if (!pid) return;
+  if (process.platform === 'win32') { try { process.kill(pid, signal); } catch { /* already gone */ } return; }
+  try { process.kill(-pid, signal); } catch { try { process.kill(pid, signal); } catch { /* already gone */ } }
+}
+
+// Reads one /proc/<pid>/stat line the same way server.py's
+// process_inventory() and this file's own countZombieProcesses already
+// do (split on the last ')' to skip over a comm field that can itself
+// contain spaces or parentheses); returns the parent pid (stat's field 4),
+// or null if the pid is already gone or unreadable.
+function readPpid(readFile, pid) {
+  let stat;
+  try { stat = readFile(`/proc/${pid}/stat`, 'utf8'); } catch { return null; }
+  const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+  const ppid = Number(fields[1]);
+  return Number.isInteger(ppid) ? ppid : null;
+}
+
+// Third review item 4 (bug fix, two rounds): every PID whose ppid chain
+// leads back to any pid in `rootPids`, built from a real /proc walk --
+// never "everything in /proc except my own pid", which the first draft
+// used and which would also catch an unrelated concurrent `docker exec`
+// session's own processes (file transfer, terminal, process_inventory's
+// own probe) that never descend from codex's pid at all. None of
+// `rootPids` themselves are included in the returned list. `rootPids` is
+// an array because a single root is not always enough: a setsid-detached
+// orphan's ppid becomes the reaper's own pid the instant its original
+// parent (under codexPid's own tree) exits -- a real-container
+// measurement caught codex-reaper.py's own equivalent of this same bug
+// (see that file's own module docstring item 4) walking from codexPid
+// alone; sweepStrayProcesses below passes both codexPid and (when known)
+// the reaper's own pid for the same reason, even though it is only a
+// kill-only defense-in-depth layer here, not the primary mechanism.
+function descendantTreePids(readdir, readFile, rootPids) {
+  let entries;
+  try { entries = readdir('/proc'); } catch { return []; }
+  const ppidOf = new Map();
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    const ppid = readPpid(readFile, pid);
+    if (ppid !== null) ppidOf.set(pid, ppid);
+  }
+  const roots = Array.isArray(rootPids) ? rootPids : [rootPids];
+  const knownAncestors = new Set(roots);
+  const descendants = [];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [pid, ppid] of ppidOf) {
+      if (knownAncestors.has(pid) || descendants.includes(pid)) continue;
+      if (knownAncestors.has(ppid)) {
+        descendants.push(pid);
+        knownAncestors.add(pid);
+        changed = true;
+      }
+    }
+  }
+  return descendants;
+}
+
+// Second-review item 6, third-review item 4 correction: killGroup() alone
+// cannot reach a grandchild that detached itself from codex's process
+// group (exec_command run through a PTY, or a background job the model
+// started with `setsid .. &` / `nohup .. &`). This now sweeps only
+// codexPid's own real /proc descendant tree (and, when `reaperPid` is
+// also supplied, anything reparented directly onto the reaper itself --
+// see descendantTreePids's own comment for why that is a second,
+// necessary root, not merely a redundant one) -- never every PID in the
+// container, so a concurrent `docker exec` session (file transfer,
+// terminal, process_inventory) is never a candidate. No-ops on win32 (no
 // /proc) and whenever /proc cannot be read (e.g. this file imported
 // outside a real container, as every unit test does). `platform`/`kill`
 // are injectable so the selection logic itself (which PIDs get signalled)
 // can be unit-tested on any host OS; production never overrides them.
-export function sweepStrayProcesses(readdir, ownPid, platform = process.platform, kill = process.kill) {
-  if (platform === 'win32') return [];
-  let entries;
-  try { entries = readdir('/proc'); } catch { return []; }
+// Kept as a defense-in-depth layer alongside codex-reaper.py's own
+// kill_and_reap_descendants (which runs unconditionally after every turn,
+// contract section 2.6 third review item 3) -- this one only kills
+// (nothing here can waitpid() an arbitrary pid), so it is not load-
+// bearing for reaping by itself; it exists for the window before the
+// reaper's own cleanup has had a chance to run, or the fallback case
+// where the reaper itself had to be killed before finishing that cleanup.
+export function sweepStrayProcesses(readdir, codexPid, platform = process.platform, kill = process.kill, readFile = readFileSync, reaperPid = null) {
+  if (platform === 'win32' || !codexPid) return [];
+  const roots = reaperPid ? [codexPid, reaperPid] : [codexPid];
+  const targets = [codexPid, ...descendantTreePids(readdir, readFile, roots)];
   const killed = [];
-  for (const name of entries) {
-    if (!/^\d+$/.test(name)) continue;
-    const pid = Number(name);
-    if (pid === ownPid) continue;
+  for (const pid of targets) {
     try { kill(pid, 'SIGKILL'); killed.push(pid); } catch { /* already gone, or not ours to kill */ }
   }
   return killed;
@@ -369,7 +464,6 @@ export async function init(bootstrapInit, deps = {}) {
     stderrLimit = STDERR_LIMIT,
     exit = (code) => process.exit(code),
     readdir = readdirSync,
-    ownPid = process.pid,
     rm = rmSync,
     platform = process.platform,
     readFile = readFileSync,
@@ -395,7 +489,46 @@ export async function init(bootstrapInit, deps = {}) {
   };
 
   const forwarder = await startForwarder();
-  let currentTurn = null; // { turnId, child, stderrBytes, stderrKilled, settled }
+  // { turnId, child, codexPid, stderrBytes, stderrKilled, settled, aborting }.
+  // codexPid starts null and is filled in once known: immediately (child.pid)
+  // when spawnViaReaper is false, or asynchronously once the reaper's own
+  // priming line arrives when it is true. onCodexPidKnown callbacks queue
+  // up actions (signal codex's group) that must wait for it.
+  let currentTurn = null;
+  let codexPidWaiters = [];
+
+  function onCodexPidKnown(fn) {
+    if (currentTurn && currentTurn.codexPid) { fn(currentTurn.codexPid); return; }
+    codexPidWaiters.push(fn);
+  }
+
+  function setCodexPid(pid) {
+    if (!currentTurn || currentTurn.codexPid) return;
+    currentTurn.codexPid = pid;
+    const waiters = codexPidWaiters;
+    codexPidWaiters = [];
+    for (const fn of waiters) fn(pid);
+  }
+
+  // Third review item 1: bounded wait for the reaper's own process to
+  // exit (its 'close' event already drives endTurn()) before any escalated
+  // force-kill path goes further -- the reaper does its own unconditional
+  // kill_and_reap_descendants() cleanup immediately after codex itself
+  // exits (contract 2.6, third review item 3), so waiting for it here
+  // means that cleanup has already happened by the time this returns
+  // normally. Only once this wait itself times out does the caller fall
+  // back to killing the reaper's own process/group directly, which is a
+  // last resort: it can only ever SIGKILL, never waitpid() an arbitrary
+  // pid the way the reaper itself can (see codex-reaper.py's own module
+  // docstring for why pure Node can never do this part).
+  function waitForReaperExit(child, timeoutMs) {
+    return new Promise((resolve) => {
+      if (!child || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) { resolve(true); return; }
+      let settled = false;
+      const timer = setTimeout(() => { if (!settled) { settled = true; resolve(false); } }, timeoutMs);
+      child.once('close', () => { if (!settled) { settled = true; clearTimeout(timer); resolve(true); } });
+    });
+  }
 
   // Per contract section 2.7: a host_error is always a host-level fault
   // (protocol violation from the runner, or a condition the host cannot
@@ -405,11 +538,36 @@ export async function init(bootstrapInit, deps = {}) {
   // Any active codex child and the forwarder's listener are torn down
   // first, the same cleanup the normal stdin-close shutdown path does,
   // so a host_error never leaves a running codex process behind.
-  function sendHostError(code) {
+  async function sendHostError(code) {
     writeRecord(stdout, { t: 'host_error', code });
-    if (currentTurn) killGroup(currentTurn.child, 'SIGKILL');
+    if (currentTurn) await forceKillCurrentTurn();
     forwarder.close();
     exit(70);
+  }
+
+  // Third review item 1: signals codex's own process group (never the
+  // reaper's), then waits (bounded) for the reaper to finish its own
+  // cleanup and exit on its own; only escalates to killing the reaper's
+  // group directly once that wait itself times out, which per contract
+  // 2.6 means the reaper did not get a chance to reap its descendants --
+  // sweepStrayProcesses is still run in that fallback case as a (kill-
+  // only, not reap-capable) second layer.
+  async function forceKillCurrentTurn() {
+    const turn = currentTurn;
+    if (!turn) return;
+    if (turn.codexPid) killGroup(turn.codexPid, 'SIGKILL');
+    else onCodexPidKnown((pid) => killGroup(pid, 'SIGKILL'));
+    const exitedOnOwn = await waitForReaperExit(turn.child, abortGraceMs);
+    if (!exitedOnOwn) {
+      // The reaper is still alive at this point (about to be SIGKILLed on
+      // the next line) -- its own pid is passed as the second sweep root
+      // so an orphan already reparented onto it (rather than still under
+      // codexPid's own subtree) is also caught here, before that
+      // SIGKILL takes the reaper away and makes any such orphan
+      // unreapable by anyone.
+      if (turn.codexPid) sweepStrayProcesses(readdir, turn.codexPid, platform, process.kill, readFileSync, turn.child.pid);
+      killGroup(turn.child.pid, 'SIGKILL');
+    }
   }
 
   // Second-review item 3 (changed approach): with codex-reaper.py now the
@@ -423,7 +581,9 @@ export async function init(bootstrapInit, deps = {}) {
   // to an already-running container): it reports a zombie_alert record and
   // keeps the session usable, instead of exiting 70 the way every other
   // host_error does. A /proc read failure is reported the same way, never
-  // silently treated as zero.
+  // silently treated as zero. Third review item 3: called after *every*
+  // turn now (not only an aborted one), matching the reaper's own
+  // unconditional per-turn cleanup.
   function checkZombies() {
     const zombies = countZombieProcesses(readdir, readFile, platform);
     if (zombies === null) { writeRecord(stdout, { t: 'zombie_alert', code: 'codex_proc_sweep_unreadable' }); return; }
@@ -481,17 +641,43 @@ export async function init(bootstrapInit, deps = {}) {
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    currentTurn = { turnId, child, stderrBytes: 0, settled: false };
+    // codexPid starts null; spawnViaReaper:false (every existing unit test)
+    // means child.pid already *is* codex's real pid, known immediately.
+    // spawnViaReaper:true (production) means child is the reaper, and
+    // codexPid is filled in asynchronously once its priming line arrives
+    // below (readOnePreludeLine), via setCodexPid()/onCodexPidKnown().
+    currentTurn = { turnId, child, codexPid: spawnViaReaper ? null : child.pid, stderrBytes: 0, settled: false };
+    codexPidWaiters = [];
     child.stdin.write(prompt == null ? '' : String(prompt));
     child.stdin.end();
-    createLineReader(child.stdout, (event) => {
+    const startJsonReader = () => createLineReader(child.stdout, (event) => {
       writeRecord(stdout, { t: 'codex_event', turnId, event });
     }, () => sendHostError('codex_stdout_protocol_error'));
+    if (spawnViaReaper) {
+      // Third review item 1: codex-reaper.py's own priming line
+      // (PROTOCOL_LINE_PREFIX + its forked codex pid) is consumed here,
+      // before this stream is ever handed to the --json line reader, so
+      // it can never be mistaken for a codex_event.
+      readOnePreludeLine(child.stdout, (line) => {
+        const match = /^codex-reaper-pid:(\d+)$/.exec(line);
+        if (!match) { sendHostError('codex_reaper_prelude_invalid'); return; }
+        setCodexPid(Number(match[1]));
+        startJsonReader();
+      }, () => sendHostError('codex_reaper_prelude_invalid'));
+    } else {
+      startJsonReader();
+    }
     child.stderr.on('data', (chunk) => {
       currentTurn && (currentTurn.stderrBytes += chunk.length);
       if (currentTurn && currentTurn.stderrBytes > stderrLimit && !currentTurn.stderrKilled) {
         currentTurn.stderrKilled = true;
-        killGroup(child, 'SIGKILL');
+        // Third review item 1: this force-kill escalation path must also
+        // give the reaper a chance to finish its own cleanup, exactly
+        // like the abort-grace-timeout path below -- a bare killGroup()
+        // here used to target the reaper's own group (the bug this
+        // review flagged) and could kill it before it ever reaped
+        // anything.
+        forceKillCurrentTurn();
       }
     });
     // sendHostError already exits the process (section 2.7); a spawn
@@ -523,23 +709,26 @@ export async function init(bootstrapInit, deps = {}) {
       // abort under the old code. The sweep must run here, every time a
       // turn ends aborted, independent of how quickly codex itself exited.
       //
-      // Second-review item 3 follow-up: with codex-reaper.py now the real
-      // spawned `child` (spawnViaReaper), this `close` event does not
-      // fire until *after* the reaper has already run its own abort-path
-      // kill+reap sweep and exited -- by that point any detached orphan
-      // the reaper could see is already gone, reaped by the reaper
-      // itself, not by this call. This sweep is kept purely as a
-      // redundant second layer (e.g. for spawnViaReaper:false, or
-      // anything that somehow survived the reaper's own sweep); it is no
-      // longer load-bearing for the normal Linux target's correctness.
-      if (aborted) sweepStrayProcesses(readdir, ownPid, platform);
+      // Third review item 3: with codex-reaper.py now doing its own
+      // unconditional kill_and_reap_descendants() after *every* turn
+      // (not only an aborted one -- contract 2.6 third review), by the
+      // time this 'close' event fires (the reaper, not codex, is `child`
+      // when spawnViaReaper is set; 'close' only fires once the reaper
+      // itself has exited, which is after its own cleanup already ran)
+      // any detached orphan has already been reaped by the reaper, not
+      // by this call. This sweep is kept purely as a redundant second
+      // layer (e.g. for spawnViaReaper:false, or anything that somehow
+      // survived the reaper's own sweep) and is now tree-scoped to
+      // codexPid's own descendants (third review item 4) rather than
+      // every PID in the container.
+      if (record && record.codexPid) sweepStrayProcesses(readdir, record.codexPid, platform);
       endTurn(turnId, { code, signal, aborted });
-      // Checked after turn_exit so this turn's bookkeeping is always
-      // written first; a zombie-threshold breach is a non-fatal
-      // observation (checkZombies no longer exits the process), kept
-      // mainly to catch anything that slipped past both the reaper's own
-      // sweep and this redundant one.
-      if (aborted) checkZombies();
+      // Third review item 3: checked after every turn now, not only an
+      // aborted one, matching the reaper's own unconditional per-turn
+      // cleanup -- checkZombies no longer exits the process on a
+      // threshold breach, so running it unconditionally cannot regress
+      // a normal turn's own outcome.
+      checkZombies();
     });
     writeRecord(stdout, { t: 'turn_accepted', turnId });
   }
@@ -548,24 +737,21 @@ export async function init(bootstrapInit, deps = {}) {
     if (!currentTurn || currentTurn.turnId !== record.turnId) return;
     currentTurn.aborting = true;
     forwarder.abortTurn(record.turnId);
-    killGroup(currentTurn.child, 'SIGINT');
+    if (currentTurn.codexPid) killGroup(currentTurn.codexPid, 'SIGINT');
+    else onCodexPidKnown((pid) => killGroup(pid, 'SIGINT'));
     const turnId = record.turnId;
     const deadline = now() + abortGraceMs;
     const check = setInterval(() => {
       if (!currentTurn || currentTurn.turnId !== turnId || currentTurn.settled) { clearInterval(check); return; }
       if (now() >= deadline) {
-        // Only reached if codex ignored SIGINT. The child's 'close' handler
-        // above already sweeps /proc unconditionally for every aborted
-        // turn, independent of whether this deadline branch ever fires --
-        // but this SIGKILL is sent before that 'close' event necessarily
-        // arrives, and a codex that ignored SIGINT for the full grace
-        // window is exactly the case most likely to also leave a
-        // process-group-detached grandchild still running right now.
-        // Sweeping here too, instead of only waiting on 'close', closes
-        // that window instead of leaving it open for however long codex
-        // takes to actually finish exiting after SIGKILL.
-        killGroup(currentTurn.child, 'SIGKILL');
-        sweepStrayProcesses(readdir, ownPid, platform);
+        // Only reached if codex ignored SIGINT for the whole grace window.
+        // forceKillCurrentTurn() SIGKILLs codex's own group (never the
+        // reaper's -- third review item 1), then waits for the reaper to
+        // finish its own cleanup and exit on its own before escalating
+        // any further; the reaper's own kill_and_reap_descendants() is
+        // what actually reaps a process-group-detached grandchild here,
+        // not this call directly.
+        forceKillCurrentTurn();
         clearInterval(check);
       }
     }, Math.max(1, Math.min(100, abortGraceMs)));
@@ -589,8 +775,8 @@ export async function init(bootstrapInit, deps = {}) {
   }
 
   createLineReader(stdin, handleRecord, () => sendHostError('codex_bridge_protocol_error'));
-  stdin.on('end', () => {
-    if (currentTurn) killGroup(currentTurn.child, 'SIGKILL');
+  stdin.on('end', async () => {
+    if (currentTurn) await forceKillCurrentTurn();
     forwarder.close();
     exit(0);
   });

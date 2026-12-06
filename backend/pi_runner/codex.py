@@ -97,7 +97,7 @@ print('true' if found else 'false')
 
 def _thread_file_present(broker, image, volume, thread_id):
     from .upgrade_linux import run_volume_probe
-    if not isinstance(thread_id, str) or not THREAD_ID_PATTERN.match(thread_id):
+    if not isinstance(thread_id, str) or not THREAD_ID_PATTERN.fullmatch(thread_id):
         return False
     result = run_volume_probe(broker, image, volume, THREAD_FILE_PRESENT, thread_id)
     return result is True
@@ -472,7 +472,7 @@ class CodexSession(Session):
             self._last_event_seq = item['eventSeq']
 
     def _apply_thread_started(self, thread_id):
-        if not isinstance(thread_id, str) or not THREAD_ID_PATTERN.match(thread_id):
+        if not isinstance(thread_id, str) or not THREAD_ID_PATTERN.fullmatch(thread_id):
             self.fail('codex_thread_changed')
             return
         from .workspace import value_get, value_set

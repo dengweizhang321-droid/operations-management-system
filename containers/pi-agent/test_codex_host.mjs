@@ -91,7 +91,14 @@ process.stdin.on('end', () => {
 const FAKE_REAPER_SOURCE = `
 import { spawn } from 'node:child_process';
 const [command, ...rest] = process.argv.slice(2);
-const child = spawn(command, rest, { stdio: 'inherit' });
+const child = spawn(command, rest, { stdio: ['inherit', 'pipe', 'inherit'] });
+// Third review item 1: mirrors codex-reaper.py's own priming line
+// (PROTOCOL_LINE_PREFIX + its forked codex pid) so codex-host.mjs's
+// readOnePreludeLine codepath is exercised the same way it is in
+// production, before this stand-in forwards the rest of codex's real
+// stdout untouched.
+process.stdout.write('codex-reaper-pid:' + child.pid + '\\n');
+child.stdout.pipe(process.stdout);
 child.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 0));
 child.on('error', () => process.exit(70));
 `;
@@ -155,7 +162,7 @@ function waitFor(records, predicate, { timeoutMs = 10000, intervalMs = 20 } = {}
   });
 }
 
-async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderrLimit, readdir, ownPid, platform, readFile, zombieThreshold, spawnViaReaper = false, reaperPython, reaperScript } = {}) {
+async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderrLimit, readdir, platform, readFile, zombieThreshold, spawnViaReaper = false, reaperPython, reaperScript } = {}) {
   const { forwarder: fakeForwarder, calls } = forwarder || makeFakeForwarder();
   const io = stdio || makeStdio();
   const exitCalls = [];
@@ -175,7 +182,6 @@ async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderr
     spawnViaReaper,
     ...(stderrLimit !== undefined ? { stderrLimit } : {}),
     ...(readdir !== undefined ? { readdir } : {}),
-    ...(ownPid !== undefined ? { ownPid } : {}),
     ...(platform !== undefined ? { platform } : {}),
     ...(readFile !== undefined ? { readFile } : {}),
     ...(zombieThreshold !== undefined ? { zombieThreshold } : {}),
@@ -484,7 +490,7 @@ test('abort sweeps /proc even when codex itself exits quickly on SIGINT, well be
     // without this override the assertion below would pass on Linux CI
     // and silently no-op (never actually checking anything) on a
     // Windows dev machine.
-    const host = await startHost(fixture, { abortGraceMs: 3000000, readdir: fakeReaddir, ownPid: 999999, platform: 'linux' });
+    const host = await startHost(fixture, { abortGraceMs: 3000000, readdir: fakeReaddir, platform: 'linux' });
     await waitFor(host.records, (r) => r.t === 'host_ready');
     host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
     await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
@@ -506,7 +512,7 @@ test('an abort that leaves zombies over threshold is reported as a non-fatal zom
   const fakeReaddir = () => ['1', '2', '3'];
   const fakeReadFile = () => '1 (x) Z 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0'; // every entry a zombie
   try {
-    const host = await startHost(fixture, { readdir: fakeReaddir, readFile: fakeReadFile, ownPid: 999999, platform: 'linux', zombieThreshold: 1 });
+    const host = await startHost(fixture, { readdir: fakeReaddir, readFile: fakeReadFile, platform: 'linux', zombieThreshold: 1 });
     await waitFor(host.records, (r) => r.t === 'host_ready');
     host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
     await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
@@ -528,7 +534,7 @@ test('an abort where /proc cannot be read for the zombie check is reported as a 
   const fixture = makeFixture();
   const fakeReaddir = (dir) => { if (dir === '/proc') throw new Error('EACCES'); return []; };
   try {
-    const host = await startHost(fixture, { readdir: fakeReaddir, ownPid: 999999, platform: 'linux' });
+    const host = await startHost(fixture, { readdir: fakeReaddir, platform: 'linux' });
     await waitFor(host.records, (r) => r.t === 'host_ready');
     host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
     await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
@@ -546,7 +552,7 @@ test('an abort with zombies under threshold settles normally with no host_error'
   const fakeReaddir = () => ['1'];
   const fakeReadFile = () => '1 (node) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0';
   try {
-    const host = await startHost(fixture, { readdir: fakeReaddir, readFile: fakeReadFile, ownPid: 999999, platform: 'linux', zombieThreshold: 32 });
+    const host = await startHost(fixture, { readdir: fakeReaddir, readFile: fakeReadFile, platform: 'linux', zombieThreshold: 32 });
     await waitFor(host.records, (r) => r.t === 'host_ready');
     host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'HANG_QUICK_SIGINT_EXIT', model: {} });
     await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
@@ -691,22 +697,49 @@ test('http_response records are relayed to the fake forwarder deliverResponse', 
   } finally { cleanupFixture(fixture); }
 });
 
-test('sweepStrayProcesses kills every PID under /proc except its own, on a Linux-like platform', () => {
-  const fakeReaddir = () => ['1', '42', '99', 'not-a-pid', '7'];
+// Third review item 4: sweepStrayProcesses is now tree-scoped to the
+// codex pid's own /proc descendants (ppid walk), never "every PID in
+// /proc except my own" -- the previous shape would also have killed an
+// unrelated concurrent `docker exec` session's own processes (file
+// transfer, terminal, process_inventory's own probe), which never
+// descend from codex's pid at all. These fake /proc/<pid>/stat lines
+// follow the real format this file's own readPpid() parses: ppid is the
+// first whitespace-separated field after the last ')' (skipping the
+// state field first).
+function fakeStatLine(ppid) {
+  return `1 (name) S ${ppid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0`;
+}
+
+test('sweepStrayProcesses kills codexPid and its real /proc descendant tree, never a sibling subtree', () => {
+  // Tree: codexPid=10 -> 20 -> 30 (codex's own exec_command chain).
+  // Sibling: 40 -> 50, with no path back to 10 at all (models a
+  // concurrent `docker exec` session running in the same container,
+  // which must survive).
+  const stats = {
+    10: fakeStatLine(1), 20: fakeStatLine(10), 30: fakeStatLine(20),
+    40: fakeStatLine(1), 50: fakeStatLine(40),
+  };
+  const fakeReaddir = () => Object.keys(stats);
+  const fakeReadFile = (path) => { const pid = Number(path.match(/^\/proc\/(\d+)\/stat$/)[1]); return stats[pid]; };
   const killed = [];
   const fakeKill = (pid) => { killed.push(pid); };
-  const result = sweepStrayProcesses(fakeReaddir, 42, 'linux', fakeKill);
-  assert.deepEqual(result.sort((a, b) => a - b), [1, 7, 99]);
-  assert.deepEqual(killed.sort((a, b) => a - b), [1, 7, 99]);
+  const result = sweepStrayProcesses(fakeReaddir, 10, 'linux', fakeKill, fakeReadFile);
+  assert.deepEqual(result.sort((a, b) => a - b), [10, 20, 30]);
+  assert.deepEqual(killed.sort((a, b) => a - b), [10, 20, 30]);
+  assert.ok(!killed.includes(40), 'sibling docker exec process must survive');
+  assert.ok(!killed.includes(50), 'sibling docker exec descendant must survive');
 });
 
-test('sweepStrayProcesses never kills its own pid even if readdir lists it first', () => {
-  const fakeReaddir = () => ['42', '1'];
+test('sweepStrayProcesses reaches a detached setsid grandchild reparented under codexPid', () => {
+  // 10 (codex) -> 20 (exec_command's shell) -> 30 (setsid sleep,
+  // detached but still ppid-reachable from 10 in this fake tree).
+  const stats = { 10: fakeStatLine(1), 20: fakeStatLine(10), 30: fakeStatLine(20) };
+  const fakeReaddir = () => Object.keys(stats);
+  const fakeReadFile = (path) => { const pid = Number(path.match(/^\/proc\/(\d+)\/stat$/)[1]); return stats[pid]; };
   const killed = [];
-  const result = sweepStrayProcesses(fakeReaddir, 42, 'linux', (pid) => killed.push(pid));
-  assert.deepEqual(result, [1]);
-  assert.deepEqual(killed, [1]);
-  assert.ok(!killed.includes(42));
+  const result = sweepStrayProcesses(fakeReaddir, 10, 'linux', (pid) => killed.push(pid), fakeReadFile);
+  assert.deepEqual(result.sort((a, b) => a - b), [10, 20, 30]);
+  assert.deepEqual(killed.sort((a, b) => a - b), [10, 20, 30]);
 });
 
 test('sweepStrayProcesses is a no-op on win32 (no /proc there)', () => {
@@ -716,16 +749,52 @@ test('sweepStrayProcesses is a no-op on win32 (no /proc there)', () => {
 });
 
 test('sweepStrayProcesses tolerates a kill failing for one pid (already gone) and still processes the rest', () => {
-  const fakeReaddir = () => ['1', '2', '3'];
-  const fakeKill = (pid) => { if (pid === 2) throw new Error('ESRCH'); };
-  const result = sweepStrayProcesses(fakeReaddir, 99, 'linux', fakeKill);
-  assert.deepEqual(result.sort((a, b) => a - b), [1, 3]);
+  const stats = { 99: fakeStatLine(1), 1: fakeStatLine(99), 3: fakeStatLine(1) };
+  const fakeReaddir = () => Object.keys(stats);
+  const fakeReadFile = (path) => { const pid = Number(path.match(/^\/proc\/(\d+)\/stat$/)[1]); return stats[pid]; };
+  const fakeKill = (pid) => { if (pid === 1) throw new Error('ESRCH'); };
+  const result = sweepStrayProcesses(fakeReaddir, 99, 'linux', fakeKill, fakeReadFile);
+  assert.deepEqual(result.sort((a, b) => a - b), [3, 99]);
 });
 
 test('sweepStrayProcesses returns an empty list when /proc cannot be read', () => {
   const fakeReaddir = () => { throw new Error('EACCES'); };
   const result = sweepStrayProcesses(fakeReaddir, 42, 'linux', () => assert.fail('must not reach kill'));
   assert.deepEqual(result, []);
+});
+
+test('sweepStrayProcesses is a no-op when codexPid is not known yet', () => {
+  const result = sweepStrayProcesses(() => assert.fail('must not read /proc without a codexPid'), null, 'linux', () => assert.fail('must not kill'));
+  assert.deepEqual(result, []);
+});
+
+test('sweepStrayProcesses with a second (reaperPid) root also reaches a pid reparented directly onto the reaper', () => {
+  // Third review item 4, second round: the same real-container bug
+  // codex-reaper.py's own kill_and_reap_descendants had (an orphan whose
+  // ppid becomes the reaper's own pid, not anything still under
+  // codexPid's subtree, is missed by a walk rooted only at codexPid).
+  // 20's original parent already exited; its ppid is now 99 (the reaper),
+  // not 10 (codexPid). 40 -> 50 is an unrelated sibling (docker exec).
+  const stats = { 99: fakeStatLine(1), 20: fakeStatLine(99), 40: fakeStatLine(1), 50: fakeStatLine(40) };
+  const fakeReaddir = () => Object.keys(stats);
+  const fakeReadFile = (path) => { const pid = Number(path.match(/^\/proc\/(\d+)\/stat$/)[1]); return stats[pid]; };
+  const killed = [];
+  const result = sweepStrayProcesses(fakeReaddir, 10, 'linux', (pid) => killed.push(pid), fakeReadFile, 99);
+  assert.deepEqual(result.sort((a, b) => a - b), [10, 20]);
+  assert.deepEqual(killed.sort((a, b) => a - b), [10, 20]);
+  assert.ok(!killed.includes(99), 'the reaper root itself must never be a kill target');
+  assert.ok(!killed.includes(40), 'sibling docker exec process must survive');
+  assert.ok(!killed.includes(50), 'sibling docker exec descendant must survive');
+});
+
+test('sweepStrayProcesses without a reaperPid only ever walks from codexPid (regression pin for the single-root call sites)', () => {
+  const stats = { 99: fakeStatLine(1), 20: fakeStatLine(99) };
+  const fakeReaddir = () => Object.keys(stats);
+  const fakeReadFile = (path) => { const pid = Number(path.match(/^\/proc\/(\d+)\/stat$/)[1]); return stats[pid]; };
+  const killed = [];
+  const result = sweepStrayProcesses(fakeReaddir, 10, 'linux', (pid) => killed.push(pid), fakeReadFile);
+  assert.deepEqual(result, [10]);
+  assert.deepEqual(killed, [10]);
 });
 
 // Known-limitation coverage (contract section 2.6, second-review
