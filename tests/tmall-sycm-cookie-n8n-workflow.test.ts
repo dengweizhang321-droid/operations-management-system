@@ -441,10 +441,10 @@ test("n8n 工作流视图只在操作角色且 helper ready 时挂载可执行�
     shouldMountN8nWorkflowEditor,
   } = workflowView;
 
-  const viewerHtml = renderToStaticMarkup(createElement(N8nWorkflowView, { currentUser: { role: "viewer" }, moduleView: "jackyun", onModuleViewChange: () => undefined }));
-  const operatorHtml = renderToStaticMarkup(createElement(N8nWorkflowView, { currentUser: { role: "operator" }, moduleView: "jackyun", onModuleViewChange: () => undefined }));
+  const viewerHtml = renderToStaticMarkup(createElement(N8nWorkflowView, { currentUser: { role: "viewer" }, moduleView: "tmall", onModuleViewChange: () => undefined }));
+  const operatorHtml = renderToStaticMarkup(createElement(N8nWorkflowView, { currentUser: { role: "operator" }, moduleView: "tmall", onModuleViewChange: () => undefined }));
 
-  assert.match(viewerHtml, /吉客云导入系统/);
+  assert.doesNotMatch(viewerHtml, /吉客云导入系统/);
   assert.match(viewerHtml, /天猫店铺数据导入/);
   assert.match(viewerHtml, /京东多店铺商品数据统一下载与导入/);
   assert.match(viewerHtml, /需要操作员或管理员权限/);
