@@ -1072,6 +1072,15 @@ def dispatch(session, job):
     if (not isinstance(control_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', control_id) or type(seq) is not int or not 1 <= seq <= 9007199254740991
             or command not in COMMANDS or not isinstance(args, dict)):
         raise Rejected('invalid_workspace_control')
+    # Contract 3.1: a CodexSession has no Pi process to run bash/terminal/
+    # file_*/model_set/etc against (there is no RPC to speak), and no
+    # skills/compact/upgrade machinery either. state/receipt/download
+    # (handled above, before this point) stay available; every `control`
+    # command is rejected here instead of being individually special-cased
+    # throughout the rest of this function and execute_control().
+    from .codex import CodexSession
+    if isinstance(session, CodexSession):
+        raise Rejected('engine_unsupported')
     digest = hashlib.sha256(encode(job)).hexdigest()
     ledger = session.broker.ledger
     cached_receipt=None

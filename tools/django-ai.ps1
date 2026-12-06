@@ -131,6 +131,22 @@ function Upgrade-PiRuntime([bool]$PrepareOnly, [bool]$ReconcileOnly = $false) {
   $arguments = @('-B',$tool)
   if ($PrepareOnly) {
     if ($RequestedPiImage -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Exact reviewed successor Pi image required' }
+    # User decision (contract section 3.1/7.3): a running Codex session has
+    # no upgrade-time migration path, unlike Pi. This advisory probe reads
+    # Broker.health()'s ordinary codexOpenSessionCount JSON field from the
+    # still-running old Runner so the Chinese count-bearing message can be
+    # built here; runtime_upgrade.prepare() independently re-checks the
+    # same condition straight from the old release's ledger
+    # (blocked_codex_sessions) and is the actual, authoritative gate --
+    # this probe is UX only and never substitutes for it. A probe failure
+    # here (runner not reachable, unexpected shape, etc.) is swallowed:
+    # it is not evidence either way, and prepare() below still enforces
+    # the real block on its own regardless.
+    $openCodexSessions = $null
+    try { $openCodexSessions = (Invoke-PiLifecycle 'probe').codexOpenSessionCount } catch { $openCodexSessions = $null }
+    if ($openCodexSessions -is [int] -and $openCodexSessions -gt 0) {
+      throw "存在 $openCodexSessions 个未关闭的 Codex 会话，请先在 Agent 页关闭后再升级"
+    }
     $sourceRun = Invoke-BoundedNativeProcess $Python @('-B','-c','from pi_runner.install_linux import source_digest; print(source_digest())') $upgradeBackendRoot
     if ($sourceRun.ExitCode -ne 0) { throw 'Cannot freeze successor Runner source' }
     $sourceDigest = [string](@($sourceRun.Output) -join '').Trim()
@@ -143,7 +159,29 @@ function Upgrade-PiRuntime([bool]$PrepareOnly, [bool]$ReconcileOnly = $false) {
     $upgradeVerb = if ($ReconcileOnly) { 'reconcile' } else { 'apply' }
     $arguments += @($upgradeVerb,'--runtime',$RuntimeRoot,'--expected-plan-sha256',$RequestedPiUpgradePlanSha256,'--execute')
   }
-  $result = ConvertFrom-UniqueNativeJson (Invoke-BoundedNativeProcess $Python $arguments $upgradeBackendRoot) 'Independent Pi source upgrade'
+  $nativeRun = Invoke-BoundedNativeProcess $Python $arguments $upgradeBackendRoot
+  if ($PrepareOnly -and $nativeRun.ExitCode -ne 0) {
+    # runtime_upgrade.prepare()'s own authoritative block surfaces here as
+    # the fixed reason code codex_session_blocks_upgrade (no count --
+    # SAFE_FAILURE_REASONS only ever carries an exact whitelisted string,
+    # by design, so it cannot safely carry one; see
+    # runtime_upgrade.blocked_codex_sessions's own comment). The probe
+    # above already gave the count in the common case where the old Runner
+    # was reachable; this is reached only when that probe could not run
+    # (or a session was opened in the narrow window between the two
+    # calls), so the Chinese message degrades to a countless phrasing
+    # rather than fabricating a number this layer no longer has.
+    foreach ($line in @($nativeRun.Output)) {
+      $text = [string]$line
+      if ([string]::IsNullOrWhiteSpace($text)) { continue }
+      try { $failure = $text | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+      if ($failure.diagnostic.reason -ceq 'codex_session_blocks_upgrade' -or
+          ($failure.diagnostic.causeReasons -is [array] -and $failure.diagnostic.causeReasons -ccontains 'codex_session_blocks_upgrade')) {
+        throw '存在未关闭的 Codex 会话，请先在 Agent 页关闭后再升级'
+      }
+    }
+  }
+  $result = ConvertFrom-UniqueNativeJson $nativeRun 'Independent Pi source upgrade'
   if ($PrepareOnly) {
     if ($result.prepared -cne $true -or $result.started -cne $false) { throw 'Independent Runner preparation outcome unknown' }
   } elseif ($result.upgraded -cne $true -or $result.windowsConfigUpdated -cne $true) { throw 'Independent Runner upgrade outcome unknown; keep the original intent' }

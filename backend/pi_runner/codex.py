@@ -1,0 +1,480 @@
+"""Codex engine session: runner-side half of codex-bridge-v1.
+
+CodexSession replaces every Pi-RPC-shaped piece of Session with the
+codex-bridge-v1 stdio protocol codex-host.mjs speaks (containers/pi-agent/
+codex-host.mjs). It never sends a Pi RPC command and never imports
+anything that assumes one. Everything that is genuinely engine-agnostic
+(write()/read()'s byte-level framing via self.max_record, snapshot(),
+complete() via Broker.transfer, bind()/_bind()'s gateway-shape check,
+drain_stderr(), fail()) stays inherited from Session unchanged.
+
+Contract: docs/ai-capability-gap-plan-20261204/CODEX-PILOT-CONTRACT.md
+section three (runner layer).
+"""
+import hashlib
+import queue
+import re
+import threading
+import time
+
+from .protocol import IDENTITY, decode, encode
+from .server import Session
+
+# codex-bridge-v1 stdio line limit (containers/pi-agent/codex-host.mjs's own
+# MAX_BRIDGE_RECORD), matching backend/pi_runner/protocol.py's MAX_REQUEST
+# (runner<->Django bound). Deliberately not Pi's MAX_RECORD (protocol.py,
+# 4 MiB) -- that one bounds the unrelated runner<->Pi-container protocol and
+# is never touched here; see codex-host.mjs's own comment on the same
+# constant for why the two never share a value even though Pi's happens
+# to also be a round number.
+MAX_BRIDGE_RECORD = 12 * 1024 * 1024
+
+HOST_READY_TIMEOUT_S = 35  # contract 3.2 step 3
+TURN_ACCEPTED_TIMEOUT_S = 10  # contract 3.4
+ABORT_TIMEOUT_S = 30  # contract 3.8, "abort 后 30 秒无 turn_exit"
+
+# contract 4.2's tool_policy whitelist lives in Django (pi_codex.py, step 4);
+# this module only needs the thread-id shape codex-host.mjs itself already
+# validates (containers/pi-agent/codex-host.mjs's THREAD_ID_PATTERN) so the
+# runner can recognize a well-formed thread.started payload.
+THREAD_ID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
+
+
+def engine_for_key(broker, key):
+    """Reads the persisted engine for a workspace key directly, without
+    needing a constructed Session first (contract 3.1's rebuild_unknown_
+    references needs to know which class to instantiate *before* it can
+    build one). Looked up straight from workspace_values; defaults to
+    'pi' exactly like value_get's own default-on-miss convention, since
+    every workspace created before this feature existed is implicitly Pi.
+    """
+    with broker.ledger.lock:
+        row = broker.ledger.db.execute(
+            'SELECT value FROM workspace_values WHERE workspace=? AND name=?', (key, 'engine')).fetchone()
+    return decode(row[0]) if row else 'pi'
+
+
+def set_engine_for_session(session, engine):
+    """Writes the engine marker into workspace_values the same way every
+    other per-workspace value is persisted (workspace.value_set), once,
+    at session-creation time. Never overwritten afterward -- there is no
+    call site that changes an existing session's engine.
+    """
+    from .workspace import value_set
+    value_set(session, 'engine', engine)
+
+
+# ---------------------------------------------------------------------------
+# map_event: pure function, contract 3.6. Input is one decoded Codex --json
+# event (the `event` field of a codex_event codex-bridge-v1 record); output
+# is a list of zero or more plain dicts shaped like the runner events Pi's
+# own _apply_record already feeds into Ledger.event()/observe_event(). Never
+# touches a Session, the ledger, or any lock -- CodexSession._apply_record
+# is the only caller, and it is the one that actually writes these out.
+# ---------------------------------------------------------------------------
+
+_COMMAND_TRUNCATE = 4000
+_OUTPUT_TAIL_TRUNCATE = 8000
+
+
+def _truncate(text, limit, *, tail=False):
+    if not isinstance(text, str):
+        text = '' if text is None else str(text)
+    if len(text) <= limit:
+        return text
+    return text[-limit:] if tail else text[:limit]
+
+
+def map_event(event):
+    if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+        return [{'type': 'codex_unmapped', 'codexType': _truncate(event.get('type') if isinstance(event, dict) else None, 64)}]
+    kind = event['type']
+    if kind == 'thread.started':
+        thread_id = event.get('thread_id')
+        return [{'type': 'codex_thread', 'threadId': thread_id if isinstance(thread_id, str) else None}]
+    if kind == 'turn.started':
+        return [{'type': 'agent_start'}]
+    if kind == 'item.started' or kind == 'item.updated' or kind == 'item.completed':
+        item = event.get('item')
+        if not isinstance(item, dict):
+            return [{'type': 'codex_unmapped', 'codexType': _truncate(kind, 64)}]
+        item_type = item.get('type')
+        if item_type == 'reasoning':
+            return []  # never falls to disk, matching Pi's own thinking-event handling
+        if item_type == 'command_execution':
+            if kind == 'item.started':
+                return [{'type': 'tool_execution_start', 'toolName': 'exec_command', 'toolCallId': item.get('id'),
+                         'command': _truncate(item.get('command'), _COMMAND_TRUNCATE)}]
+            if kind == 'item.completed':
+                return [{'type': 'tool_execution_end', 'toolName': 'exec_command', 'toolCallId': item.get('id'),
+                         'command': _truncate(item.get('command'), _COMMAND_TRUNCATE),
+                         'output': _truncate(item.get('aggregated_output'), _OUTPUT_TAIL_TRUNCATE, tail=True),
+                         'exitCode': item.get('exit_code') if isinstance(item.get('exit_code'), int) else None,
+                         'status': item.get('status')}]
+            return []
+        if item_type == 'mcp_tool_call':
+            if kind == 'item.started':
+                return [{'type': 'tool_execution_start', 'toolName': 'system_tool', 'name': item.get('tool'),
+                         'server': item.get('server'), 'arguments': item.get('arguments')}]
+            if kind == 'item.completed':
+                return [{'type': 'tool_execution_end', 'toolName': 'system_tool', 'name': item.get('tool'),
+                         'server': item.get('server'), 'arguments': item.get('arguments'),
+                         'result': item.get('result'), 'error': item.get('error'), 'status': item.get('status')}]
+            return []
+        if item_type == 'file_change' and kind == 'item.completed':
+            changes = item.get('changes')
+            return [{'type': 'tool_execution_end', 'toolName': 'file_change',
+                     'changes': changes[:50] if isinstance(changes, list) else []}]
+        if item_type == 'agent_message' and kind == 'item.completed':
+            return [{'type': 'assistant_message', 'text': item.get('text') if isinstance(item.get('text'), str) else ''}]
+        if item_type == 'error' and kind == 'item.completed':
+            return [{'type': 'error', 'code': 'codex_item_error'}]
+        return [{'type': 'codex_unmapped', 'codexType': _truncate(item_type, 64)}]
+    if kind == 'turn.completed':
+        return [{'type': 'codex_usage', 'usage': event.get('usage') if isinstance(event.get('usage'), dict) else {}}]
+    if kind in {'turn.failed', 'error'}:
+        return [{'type': 'error', 'code': 'codex_turn_failed'}]
+    return [{'type': 'codex_unmapped', 'codexType': _truncate(kind, 64)}]
+
+
+class CodexSession(Session):
+    def __init__(self, broker, identity, container, volume, skills):
+        super().__init__(broker, identity, container, volume, skills)
+        self.max_record = MAX_BRIDGE_RECORD
+        self.engine = 'codex'
+        self.saw_turn_completed = False
+        self.thread_id = None
+        self.host_ready = threading.Event()
+        self.turn_waiters = {}  # turnId -> queue.Queue(maxsize=1) for turn_accepted
+        self.turn_exit_waiters = {}  # turnId -> queue.Queue(maxsize=1) for turn_exit
+
+    # -----------------------------------------------------------------
+    # 3.2 start
+    # -----------------------------------------------------------------
+    def start(self, labels=None, history=None):
+        if labels is None:
+            labels = self.image_labels()
+        if labels.get('teruisi.pi.codex') is None:
+            raise ValueError('workspace_codex_image_required')
+        self.native_capabilities = True
+        self.local_restore_protocol = False
+        self.local_bound = False
+        self.workspace_version = labels.get('teruisi.pi.workspace')
+        self.skill_version = getattr(self, 'skill_version', '1.0.0')
+        self.commands = []
+        proc = self.broker.popen(['start', '--attach', '--interactive', self.container])
+        with self.lock:
+            self.proc = proc
+        threading.Thread(target=self.read, args=(proc,), daemon=True).start()
+        threading.Thread(target=self.drain_stderr, args=(proc,), daemon=True).start()
+        self.write({'type': 'runner_init', 'engine': 'codex', 'sessionId': 'conversation', 'skillIds': [], 'skillVersion': '1.0.0'})
+        if not self.host_ready.wait(HOST_READY_TIMEOUT_S):
+            raise ValueError('codex_startup_failed')
+        self.baseline_processes = set(self.broker.process_inventory(self))
+        from .workspace import value_set
+        value_set(self, 'baselineProcesses', sorted(self.baseline_processes))
+
+    # -----------------------------------------------------------------
+    # 3.3 capability binding -- no RPC, no container command.
+    # -----------------------------------------------------------------
+    def _bind_settings(self, gateway, model=None, admission=None):
+        from .admission import install, check
+        if admission is not None:
+            install(self, admission)
+        fence = check(self)
+        if model is None:
+            model = getattr(self, 'model', None)
+        if (not isinstance(model, dict)
+                or any(type(model.get(k)) is not int or model[k] < 1 for k in ('contextWindow', 'maxTokens'))):
+            raise ValueError('model_metadata_required')
+        projected = {k: model[k] for k in ('contextWindow', 'maxTokens') if k in model}
+        if 'reasoningEffort' in model and model['reasoningEffort'] is not None:
+            if model['reasoningEffort'] not in {'minimal', 'low', 'medium', 'high', 'xhigh'}:
+                raise ValueError('unsupported_thinking_level')
+            projected['reasoningEffort'] = model['reasoningEffort']
+        self.model = projected
+        self.effective_model = dict(projected)
+        self.gateway = gateway
+        self.local_bound = False
+
+    # -----------------------------------------------------------------
+    # 3.4 begin_prompt
+    # -----------------------------------------------------------------
+    def begin_prompt(self, job, message):
+        from .workspace import value_get
+        turn_id = job['operationId']
+        self.saw_turn_completed = False  # fresh per turn; see _apply_turn_exit
+        waiter = queue.Queue(maxsize=1)
+        with self.lock:
+            self.turn_waiters[turn_id] = waiter
+        self.write({'t': 'turn_start', 'turnId': turn_id, 'threadId': value_get(self, 'codexThreadId'),
+                    'prompt': message, 'model': getattr(self, 'model', {})})
+        try:
+            waiter.get(timeout=TURN_ACCEPTED_TIMEOUT_S)
+            accepted = True
+        except queue.Empty:
+            accepted = False
+        finally:
+            with self.lock:
+                self.turn_waiters.pop(turn_id, None)
+        if not accepted:
+            self.fail('prompt_outcome_unknown')
+            return
+        with self.lock:
+            if self.phase == 'dispatching':
+                self.phase = 'accepted'
+        event = self.broker.ledger.event(self, {'type': 'response', 'id': job['operationId'] + ':prompt',
+                                                 'success': True, 'data': {'disposition': 'started'}})
+        self.prompt_response_seq = event['eventSeq']
+
+    # -----------------------------------------------------------------
+    # 3.5 bridge_request -- container http_request -> pendingGatewayRequests
+    # -> bridge() -> pi_gateway.execute() -> gateway_response, unchanged.
+    # -----------------------------------------------------------------
+    def bridge_request(self, record):
+        turn_id = record.get('turnId')
+        req_id = record.get('reqId')
+        route = record.get('route')
+        try:
+            with self.lock:
+                job = self.active
+            if (not job or not self.gateway or self.revoked or self.phase not in {'dispatching', 'accepted', 'running'}
+                    or turn_id != job['operationId'] or not isinstance(req_id, str) or not re.fullmatch(r'[a-f0-9-]{36}', req_id)):
+                raise ValueError('operation_revoked')
+            kind = 'codex_model' if route == 'responses' else 'codex_mcp' if route == 'mcp' else None
+            if kind is None:
+                raise ValueError('invalid_gateway_request')
+            payload = {'kind': kind, 'requestId': req_id, 'capability': self.gateway['capability']}
+            if kind == 'codex_model':
+                payload['body'] = record.get('body')
+            else:
+                payload['mcp'] = record.get('body')
+            from .admission import check as admission_check
+            payload['admission'] = admission_check(self)
+            wire = {**{k: job[k] for k in IDENTITY}, **payload}
+            raw = encode(wire)
+            digest = hashlib.sha256(raw).hexdigest()
+            with self.broker.ledger.lock, self.broker.ledger.db:
+                self.broker.ledger.db.execute('INSERT INTO gateway VALUES (?,?,?,?)', (job['operationId'], req_id, digest, 'dispatching'))
+            pending = {'request': wire, 'queue': queue.Queue(maxsize=1)}
+            with self.lock:
+                self.gateway_pending[req_id] = pending
+            while True:
+                if self.active is not job or self.revoked:
+                    raise ValueError('operation_revoked')
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError('gateway_result_unknown')
+                try:
+                    response = pending['queue'].get(timeout=min(.5, remaining))
+                    break
+                except queue.Empty:
+                    continue
+            if self.active is not job or self.revoked:
+                raise ValueError('operation_revoked')
+            with self.broker.ledger.lock, self.broker.ledger.db:
+                self.broker.ledger.db.execute('UPDATE gateway SET status=? WHERE operation=? AND request=?', ('complete', job['operationId'], req_id))
+            with self.lock:
+                self.gateway_pending.pop(req_id, None)
+            self._deliver_bridge_response(turn_id, req_id, response)
+        except Exception:
+            with self.lock:
+                job = self.active
+                if job is not None and job.get('operationId') == turn_id and not self.revoked and self.phase not in {'disposed', 'frozen', 'freezing'}:
+                    self.error = 'gateway_unknown'
+                    self.revoked = True
+                    self.broker.ledger.event(self, {'type': 'gateway_unknown'}, job)
+                self.gateway_pending.pop(req_id, None)
+            try:
+                self.write({'t': 'http_response', 'turnId': turn_id, 'reqId': req_id, 'status': 502,
+                            'json': {'error': 'gateway_unknown'}, 'last': True})
+            except (OSError, ValueError):
+                pass
+
+    def _deliver_bridge_response(self, turn_id, req_id, response):
+        """Writes one gateway response back to the container as one or more
+        http_response records, each <=1 MiB of `events`/`json`, per
+        contract 3.5 step 4. `response` here is exactly the dict Django's
+        gateway_response command delivered (the `response` field of
+        {'requestId','response'} -- see Broker.execute's gateway_response
+        branch, unchanged).
+        """
+        status = response.get('status', 200) if isinstance(response, dict) else 502
+        content_type = response.get('contentType') if isinstance(response, dict) else None
+        # Only an actual 200 ever carries `events` (contract 4.2 step 6: the
+        # SSE replay shape is specific to a successful model_relay/mcp
+        # result). Every non-200 status goes through codex-forwarder.mjs's
+        # own non-200 branch, which only ever looks at `json`
+        # (codex-forwarder.mjs's deliverResponse) -- branching on the
+        # status itself here, rather than merely on which key happens to
+        # be present, keeps that in sync even if a future caller ever
+        # mis-shapes a non-200 response with a stray empty `events` list.
+        if status == 200 and isinstance(response, dict) and isinstance(response.get('events'), list):
+            events = response['events']
+            if not events:
+                self.write({'t': 'http_response', 'turnId': turn_id, 'reqId': req_id, 'status': status,
+                            'contentType': content_type, 'events': [], 'part': 0, 'last': True})
+                return
+            part = 0
+            chunk = []
+            chunk_bytes = 0
+            for item in events:
+                size = len(encode(item))
+                if chunk and chunk_bytes + size > 1024 * 1024:
+                    self.write({'t': 'http_response', 'turnId': turn_id, 'reqId': req_id, 'status': status,
+                                'contentType': content_type, 'events': chunk, 'part': part, 'last': False})
+                    part += 1
+                    chunk = []
+                    chunk_bytes = 0
+                chunk.append(item)
+                chunk_bytes += size
+            self.write({'t': 'http_response', 'turnId': turn_id, 'reqId': req_id, 'status': status,
+                        'contentType': content_type, 'events': chunk, 'part': part, 'last': True})
+        else:
+            body = response.get('json') if isinstance(response, dict) else {'error': 'gateway_unknown'}
+            self.write({'t': 'http_response', 'turnId': turn_id, 'reqId': req_id, 'status': status,
+                        'contentType': content_type, 'json': body, 'part': 0, 'last': True})
+
+    # -----------------------------------------------------------------
+    # 3.6 _apply_record -- codex-bridge-v1 shape (keyed by 't'), never the
+    # Pi RPC shape (keyed by 'type'). The only record kinds codex-host.mjs
+    # ever writes to stdout are host_ready/turn_accepted/http_request/
+    # codex_event/local_reject/turn_exit/host_error (contract section 2.5).
+    # -----------------------------------------------------------------
+    def _apply_record(self, record, proc):
+        if not isinstance(record, dict) or not isinstance(record.get('t'), str):
+            raise ValueError('invalid_rpc_record')
+        kind = record['t']
+        if kind == 'host_ready':
+            self.host_ready.set()
+            return
+        if kind == 'turn_accepted':
+            waiter = self.turn_waiters.get(record.get('turnId'))
+            if waiter:
+                waiter.put_nowait(True)
+            return
+        if kind == 'http_request':
+            threading.Thread(target=self.bridge_request, args=(record,), daemon=True).start()
+            return
+        if kind == 'local_reject':
+            if self.active:
+                self.broker.ledger.event(self, {'type': 'codex_local_reject', 'method': record.get('method'), 'path': record.get('path')})
+            return
+        if kind == 'codex_event':
+            self._apply_codex_event(record)
+            return
+        if kind == 'turn_exit':
+            self._apply_turn_exit(record)
+            return
+        if kind == 'host_error':
+            self.fail('rpc_protocol_unknown')
+            return
+
+    def _apply_codex_event(self, record):
+        if not self.active:
+            return
+        for mapped in map_event(record.get('event')):
+            mapped_type = mapped.get('type')
+            if mapped_type == 'codex_thread':
+                self._apply_thread_started(mapped.get('threadId'))
+                continue
+            if mapped_type == 'codex_unmapped':
+                continue  # contract 4.7: never falls to disk
+            item = self.broker.ledger.event(self, mapped)
+            if self.phase in {'disposed', 'frozen', 'freezing', 'unknown'}:
+                continue
+            if mapped_type == 'agent_start':
+                self.phase = 'running'
+            elif mapped_type == 'codex_usage':
+                self.saw_turn_completed = True
+            # contract 3.6: only turn.failed/error (mapped code
+            # codex_turn_failed) sets the session-level error. A per-item
+            # error (codex_item_error) is reported as an event but does
+            # NOT by itself fail the whole turn -- the turn's own eventual
+            # turn_exit code is still the authority on the outcome.
+            elif mapped_type == 'error' and mapped.get('code') == 'codex_turn_failed':
+                self.error = 'codex_turn_failed'
+            self._last_event_seq = item['eventSeq']
+
+    def _apply_thread_started(self, thread_id):
+        if not isinstance(thread_id, str) or not THREAD_ID_PATTERN.match(thread_id):
+            self.fail('codex_thread_changed')
+            return
+        from .workspace import value_get, value_set
+        existing = value_get(self, 'codexThreadId')
+        if existing is not None and existing != thread_id:
+            self.fail('codex_thread_changed')
+            return
+        if existing is None:
+            value_set(self, 'codexThreadId', thread_id)
+        self.thread_id = thread_id
+        if self.active:
+            self.broker.ledger.event(self, {'type': 'codex_thread', 'threadId': thread_id})
+
+    def _apply_turn_exit(self, record):
+        turn_id = record.get('turnId')
+        waiter = self.turn_exit_waiters.get(turn_id)
+        if waiter:
+            waiter.put_nowait(record)
+        if not self.active or self.active['operationId'] != turn_id:
+            return
+        if self.phase in {'disposed', 'frozen', 'freezing', 'unknown'}:
+            return
+        aborted = bool(record.get('aborted'))
+        code = record.get('code')
+        if aborted:
+            self.error = 'aborted'
+        elif code == 0 and self.saw_turn_completed:
+            pass  # normal settlement, no error
+        elif code == 0 and not self.saw_turn_completed:
+            # codex exited 0 without ever reporting turn.completed -- an
+            # incomplete turn is a result-unknown condition (contract 3.8),
+            # not a quiet success.
+            self.fail('codex_turn_incomplete')
+            return
+        else:
+            safe_code = re.sub(r'[^a-z_0-9]', '_', str(code if code is not None else 'none')).lower()
+            self.error = ('codex_exit_' + safe_code)[:64]
+        self.phase = 'settling'
+        event = self.broker.ledger.event(self, {'type': 'agent_settled'})
+        self.settled_event_seq = event['eventSeq']
+        threading.Thread(target=self.complete, daemon=True).start()
+
+    # -----------------------------------------------------------------
+    # 3.7 helper used by server.py's abort branch: writes {'t':'abort'} and
+    # waits (bounded) for the matching turn_exit, per contract 3.8's "abort
+    # 后 30 秒无 turn_exit -> fail('abort_unknown')".
+    # -----------------------------------------------------------------
+    def send_abort(self, turn_id):
+        waiter = queue.Queue(maxsize=1)
+        with self.lock:
+            self.turn_exit_waiters[turn_id] = waiter
+        try:
+            self.write({'t': 'abort', 'turnId': turn_id})
+            try:
+                waiter.get(timeout=ABORT_TIMEOUT_S)
+            except queue.Empty:
+                self.fail('abort_unknown')
+        finally:
+            with self.lock:
+                self.turn_exit_waiters.pop(turn_id, None)
+
+    # -----------------------------------------------------------------
+    # 7.2: idle stop/resume history, implemented independently of Pi's
+    # register_session()-based record_stop_history/verify_stopped_history.
+    # -----------------------------------------------------------------
+    def record_stop_history(self):
+        from .workspace import value_get, value_set
+        value_set(self, 'stoppedHistory', {'threadId': value_get(self, 'codexThreadId'), 'seq': self.last_seq})
+
+    def verify_stopped_history(self):
+        from .workspace import value_get, Rejected
+        proof = value_get(self, 'stoppedHistory')
+        thread_id = value_get(self, 'codexThreadId')
+        if proof is None:
+            if thread_id is not None or self.last_seq != 0:
+                raise Rejected('workspace_history_unverified')
+            return {'threadId': None, 'seq': self.last_seq}
+        if proof.get('threadId') != thread_id or proof.get('seq') != self.last_seq:
+            raise Rejected('workspace_history_unverified')
+        return proof

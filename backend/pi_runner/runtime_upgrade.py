@@ -65,6 +65,46 @@ def context(value):
     return base,unit,unit_name,port
 
 
+def blocked_codex_sessions(ledger_path):
+    """Contract section 3.1/7.3 (user decision): a Codex session has no
+    upgrade-time migration path (unlike Pi, which rebuilds its Session and
+    replays stopped history across the image swap -- upgrade_linux.py,
+    runtime_upgrade.apply()'s state copy). Any workspace whose persisted
+    `engine` workspace_value is "codex" and whose sessions.status is not
+    already `disposed`/`frozen` blocks the whole upgrade outright, read
+    directly from the *old* Runner's live ledger before any new release
+    directory is created -- read-only so this never contends with (or
+    corrupts) a WAL-mode database the old Runner process may still have
+    open (prepare() itself stays online; see this module's own docstring).
+
+    Deliberately raises the fixed code only, with no count attached: this
+    exception crosses into tools/pi_agent_upgrade_runtime.py's SAFE_
+    FAILURE_REASONS transport (both its Windows-side safe_reason() and its
+    embedded Linux-side twin), which only accepts `type(error) is
+    ValueError` with a single exact string arg from a fixed whitelist --
+    by design, so that arbitrary exception text, paths or secrets can
+    never leak through that channel. A dynamic count cannot be carried
+    through it without weakening that guarantee for every other code in
+    the whitelist too. The count instead travels through Broker.health()'s
+    existing ordinary-JSON-field convention (activeCount, unresolvedCount,
+    etc. just below it) as `codexOpenSessionCount`, queried by
+    tools/django-ai.ps1's PreparePiUpgrade *before* it calls prepare, and
+    used there to build the Chinese count-bearing message; this function
+    stays the authoritative, independently-enforced block.
+    """
+    if not ledger_path.exists():
+        return
+    connection=sqlite3.connect('file:'+str(ledger_path)+'?mode=ro',uri=True)
+    try:
+        rows=connection.execute(
+            "SELECT s.status,v.value FROM sessions s JOIN workspace_values v ON v.workspace=s.workspace "
+            "WHERE v.name='engine'").fetchall()
+    finally:
+        connection.close()
+    if any(decode(raw)=='codex' and status not in {'disposed','frozen'} for status,raw in rows):
+        raise ValueError('codex_session_blocks_upgrade')
+
+
 def prepare(value):
     base,unit,unit_name,port=context(value)
     old_sha,new_sha=value['oldSourceSha256'],value['newSourceSha256']
@@ -77,6 +117,7 @@ def prepare(value):
     if (old_config['image']!=value['oldImage'] or old_config['namespace']!=value['namespace']
             or old_config['stateDirectory']!=str(old/'state') or old_config['keyFile']!=str(old/'channel.key')
             or sha(key)!=value['channelKeySha256'] or str(old).encode() not in old_unit):raise ValueError('old_runner_binding_changed')
+    blocked_codex_sessions(old/'state'/'ledger.sqlite3')
     if new.exists():raise ValueError('upgrade_preparation_exists')
     inspected=decode(subprocess.run([old_config['docker'],'image','inspect',value['newImage']],env=environment(),capture_output=True,check=True,timeout=20).stdout)[0]
     if (inspected['Id']!=value['newImage'] or inspected.get('Os')!='linux' or inspected['Config'].get('Volumes')

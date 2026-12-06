@@ -80,6 +80,7 @@ exact_source_image_required different_registered_upgrade_plan pi_upgrade_prepara
 unsafe_runner_source upgrade_preparation_unknown registered_upgrade_plan_required
 upgrade_original_intent_changed source_upgrade_response_unknown fixed_upgrade_owner_required
 unsafe_source_archive subprocess_failed subprocess_timeout os_error unexpected_error
+codex_session_blocks_upgrade
 '''.split())
 UPGRADE_ACTIONS=frozenset({'prepare','apply','check','current','reconcile'})
 FAILURE_MESSAGE='Inspect original registered plan and intent; do not replay'

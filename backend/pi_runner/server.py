@@ -159,6 +159,14 @@ class Session:
         self.image=broker.image
         self.local_calls={}
         self.pending_model_gateways={}
+        # Per-instance so CodexSession can raise this to MAX_BRIDGE_RECORD
+        # (12 MiB, matching containers/pi-agent/codex-host.mjs's own
+        # codex-bridge-v1 line limit) without touching write()/read() or
+        # this constant's value for ordinary Pi sessions (contract section
+        # 3.1: codex-host's stdio lines carry base64-free JSON http_request/
+        # http_response records that can be larger than Pi's own protocol
+        # ever needs to be; Pi's unrelated MAX_RECORD stays untouched).
+        self.max_record=MAX_RECORD
 
     def image_labels(self):
         meta=decode(self.broker.docker_command(['image','inspect',self.image],maximum=128000))[0]
@@ -231,7 +239,7 @@ class Session:
 
     def write(self, record, expected_proc=None):
         raw=encode(record)+b'\n'
-        if len(raw)>MAX_RECORD:
+        if len(raw)>self.max_record:
             raise ValueError('rpc_record_limit')
         with self.lock:
             if expected_proc is not None and self.proc is not expected_proc:return
@@ -284,7 +292,7 @@ class Session:
         try:
             while True:
                 # Binary readline splits only LF, preserving U+2028 and U+2029.
-                raw=proc.stdout.readline(MAX_RECORD+1)
+                raw=proc.stdout.readline(self.max_record+1)
                 # A replaced process may release buffered records after its
                 # attach pipe was closed. None belong to the new Pi instance.
                 if self.proc is not proc:return
@@ -293,7 +301,7 @@ class Session:
                         if self.phase not in {'disposed','frozen','freezing','stopped'} and self.proc is proc:
                             self.fail('pi_process_exited')
                     return
-                if len(raw)>MAX_RECORD or not raw.endswith(b'\n'):
+                if len(raw)>self.max_record or not raw.endswith(b'\n'):
                     raise ValueError('rpc_record_limit')
                 record=decode(raw[:-1].removesuffix(b'\r'))
                 with self.lock:
@@ -588,6 +596,7 @@ class Broker:
                 if session.phase in {'disposed','unknown','frozen','stopped','updating','creating'} or session.proc is None:continue
                 try:
                     from .workspace import value_get, apply_pending, record_stop_history
+                    from .codex import CodexSession
                     if any(value_get(session,key) for key in ('pendingModel','pendingThinking','pendingSkillsReload')):apply_pending(session)
                     quota=self.transfer(session,{'action':'quota','bytes':self.limits['workspaceBytes'],'files':self.limits['workspaceFiles']})
                     if quota['exceeded']:
@@ -604,7 +613,9 @@ class Broker:
                         background=current-getattr(session,'baseline_processes',set())
                         session.background_process_count=len(background)
                         if background:continue
-                        record_stop_history(session)
+                        # Contract 7.2: CodexSession implements its own idle-stop
+                        # evidence, never Pi's register_session()-based one.
+                        session.record_stop_history() if isinstance(session,CodexSession) else record_stop_history(session)
                         with session.lock:old,session.proc=session.proc,None
                         if old is None:continue
                         old.stdin.close()
@@ -666,14 +677,20 @@ print(json.dumps(result))
                 with self.ledger.lock:
                     upgrades=self.ledger.db.execute('SELECT intent FROM workspace_upgrades WHERE workspace=?',(key,)).fetchall()
                 if not any(volume in {decode(item[0]).get('newVolume'),decode(item[0]).get('oldVolume')} for item in upgrades):raise ValueError('persisted_workspace_binding_changed')
-            version=identity.get('skillVersion') or '1.0.0'
-            bundle=self.skill_bundles.get(version)
-            if not bundle:raise ValueError('persisted_skill_version_unavailable')
-            selected=identity.get('skillIds',[s['id'] for s in bundle['skills']])
-            session=Session(self,identity,container,volume,[s for s in bundle['skills'] if s['id'] in selected])
+            from .codex import CodexSession, engine_for_key
+            if engine_for_key(self,key)=='codex':
+                session=CodexSession(self,identity,container,volume,[])
+                session.skill_version='1.0.0'
+            else:
+                version=identity.get('skillVersion') or '1.0.0'
+                bundle=self.skill_bundles.get(version)
+                if not bundle:raise ValueError('persisted_skill_version_unavailable')
+                selected=identity.get('skillIds',[s['id'] for s in bundle['skills']])
+                session=Session(self,identity,container,volume,[s for s in bundle['skills'] if s['id'] in selected])
+                session.skill_version=version
             session.container_id=saved_id
             session.image=saved_image or self.image
-            session.skill_version=version;session.last_seq=seq
+            session.last_seq=seq
             loaded.add(key)
             if value_get(session,'retainedShell') and (status=='stopped' or saved_id is None):
                 # A name appeared after verified deletion. Never adopt it.
@@ -716,7 +733,9 @@ print(json.dumps(result))
         for key,raw,name,volume,status,seq,saved_id,saved_image in rows:
             if key in loaded or status not in {'stopped','unknown'}:continue
             identity=decode(raw)
-            session=Session(self,identity,name,volume,[])
+            from .codex import CodexSession, engine_for_key
+            is_codex=engine_for_key(self,key)=='codex'
+            session=CodexSession(self,identity,name,volume,[]) if is_codex else Session(self,identity,name,volume,[])
             marker=value_get(session,'retainedShell')
             intent=value_get(session,'reclaimIntent') if status=='unknown' else None
             hold=value_get(session,'resumeHold') if status=='unknown' else None
@@ -724,12 +743,15 @@ print(json.dumps(result))
             session.container_id=saved_id;session.image=saved_image
             session.last_seq=seq;session.revoked=True;session.phase=status
             try:
-                version=identity['skillVersion']
-                selected=identity['skillIds']
-                bundle=self.skill_bundles[version]
-                session.skills=[s for s in bundle['skills'] if s['id'] in selected]
-                if len(session.skills)!=len(selected):raise ValueError('persisted_skill_selection_changed')
-                session.skill_version=version
+                if is_codex:
+                    session.skill_version='1.0.0'
+                else:
+                    version=identity['skillVersion']
+                    selected=identity['skillIds']
+                    bundle=self.skill_bundles[version]
+                    session.skills=[s for s in bundle['skills'] if s['id'] in selected]
+                    if len(session.skills)!=len(selected):raise ValueError('persisted_skill_selection_changed')
+                    session.skill_version=version
                 if marker:self.verify_retained(session)
             except Exception:session.fail('retained_workspace_unverified')
             self.sessions[key]=session
@@ -919,6 +941,7 @@ print(json.dumps(result))
     def reclaim_stopped(self,session,control_id,expected,require_local=False):
         from .workspace import Rejected, verify_stopped_history
         from .upgrade_linux import retained_reference
+        from .codex import CodexSession
         with self.lock,session.lock:
             if (getattr(self,'closing',False) or session.phase!='stopped' or session.proc is not None or
                     not session.container_id or expected!=self.shell_binding(session)
@@ -941,7 +964,7 @@ print(json.dumps(result))
                 raise Rejected('reclaim_container_not_stopped')
             if self.volume_users(session)!=[actual['Id']]:
                 raise Rejected('reclaim_volume_in_use')
-            verify_stopped_history(session)
+            session.verify_stopped_history() if isinstance(session,CodexSession) else verify_stopped_history(session)
             marker={**expected,'volumeSha256':self.volume_sha256(session)}
             # Intent survives a lost rm response and suppresses replays after a
             # broker crash. No force, name-targeted delete or volume delete.
@@ -1005,6 +1028,7 @@ print(json.dumps(result))
     def start_stopped(self,session,*,admission=None,local=False,fallback_model=None):
         from .admission import check
         from .workspace import value_get, verify_stopped_history
+        from .codex import CodexSession
         with self.lock,session.metadata_lock:
             if session.phase!='stopped':raise ValueError('workspace_busy')
             labels=session.image_labels()
@@ -1023,7 +1047,7 @@ print(json.dumps(result))
                 raise ValueError('workspace_resume_identity_unknown') from error
             if retained and len(self.managed_containers())>=self.limits['maxSessions']:
                 raise ValueError('session_limit')
-            try:history=verify_stopped_history(session)
+            try:history=session.verify_stopped_history() if isinstance(session,CodexSession) else verify_stopped_history(session)
             except Exception as error:
                 self.preserve_resume_failure(session,'workspace_resume_history_unknown')
                 raise ValueError('workspace_resume_history_unknown') from error
@@ -1050,15 +1074,21 @@ print(json.dumps(result))
 
     def create(self,job):
         key=workspace_key(job)
+        engine=job['payload'].get('engine','pi')
+        if engine not in {'pi','codex'}:raise ValueError('invalid_engine')
+        manifest=version=None
         with self.lock:
             existing=self.sessions.get(key)
             if existing:
+                from .codex import CodexSession
+                if isinstance(existing,CodexSession)!=(engine=='codex'):raise ValueError('engine_mismatch')
                 if existing.phase in {'unknown','disposed','frozen','creating','updating','reclaiming','freezing'}:raise ValueError('session_unavailable')
                 if existing.phase=='stopped':self.start_stopped(existing)
                 if existing.active and existing.active['operationId']!=job['operationId'] and existing.phase in {'dispatching','accepted','running','settling'}:raise ValueError('session_busy')
-                selected=job['payload'].get('skillIds',[s['id'] for s in existing.skills])
-                version=job['payload'].get('skillVersion',getattr(existing,'skill_version','1.0.0'))
-                self.update_skills(existing,version,selected)
+                if not isinstance(existing,CodexSession):
+                    selected=job['payload'].get('skillIds',[s['id'] for s in existing.skills])
+                    version=job['payload'].get('skillVersion',getattr(existing,'skill_version','1.0.0'))
+                    self.update_skills(existing,version,selected)
                 existing.bind(job['payload']['gateway'],job['payload'].get('model'),job['payload'].get('admission'))
                 return existing
             with self.ledger.lock:
@@ -1071,24 +1101,34 @@ print(json.dumps(result))
             name=self.namespace+'-'+key[:32];volume=name+'-workspace'
             if self.container_exists(name):raise ValueError('unregistered_workspace_container')
             if len(self.managed_containers())>=self.limits['maxSessions']:raise ValueError('session_limit')
-            session=Session(self,job,name,volume,[])
-            image_labels=session.image_labels()
+            if engine=='codex':
+                from .codex import CodexSession, set_engine_for_session
+                session=CodexSession(self,job,name,volume,[])
+                image_labels=session.image_labels()
+                if image_labels.get('teruisi.pi.codex') is None:raise ValueError('workspace_codex_image_required')
+            else:
+                session=Session(self,job,name,volume,[])
+                image_labels=session.image_labels()
             labels=['--label','teruisi.pi.namespace='+self.namespace,'--label','teruisi.pi.workspace='+key]
             known=self.docker_command(['volume','ls','-q','--filter','name=^'+volume+'$']).strip()
             if known:
                 meta=decode(self.docker_command(['volume','inspect',volume],maximum=64000))[0]
                 if meta.get('Labels',{}).get('teruisi.pi.workspace')!=key or meta.get('Labels',{}).get('teruisi.pi.namespace')!=self.namespace:raise ValueError('volume_owner_mismatch')
             else:self.docker_command(['volume','create',*labels,volume])
-            version=job['payload'].get('skillVersion','1.0.0')
-            manifest=self.skill_bundles.get(version)
-            if not manifest:raise ValueError('skill_version_unavailable')
-            selected=job['payload'].get('skillIds',[s['id'] for s in manifest['skills']])
-            if not isinstance(selected,list) or len(set(selected))!=len(selected) or not set(selected).issubset({s['id'] for s in manifest['skills']}):raise ValueError('invalid_skill_selection')
-            session.skills=[s for s in manifest['skills'] if s['id'] in selected]
-            session.skill_version=version
+            if engine=='codex':
+                session.skill_version='1.0.0'
+            else:
+                version=job['payload'].get('skillVersion','1.0.0')
+                manifest=self.skill_bundles.get(version)
+                if not manifest:raise ValueError('skill_version_unavailable')
+                selected=job['payload'].get('skillIds',[s['id'] for s in manifest['skills']])
+                if not isinstance(selected,list) or len(set(selected))!=len(selected) or not set(selected).issubset({s['id'] for s in manifest['skills']}):raise ValueError('invalid_skill_selection')
+                session.skills=[s for s in manifest['skills'] if s['id'] in selected]
+                session.skill_version=version
             from .admission import install
             install(session,job['payload'].get('admission'))
             self.sessions[key]=session;self.save_session(session)
+            if engine=='codex':set_engine_for_session(session,'codex')
             try:
                 # Serialize allocation with shell removal and reconstruction.
                 self.docker_command(self.container_args(session))
@@ -1100,9 +1140,13 @@ print(json.dumps(result))
         try:
             # Start Pi first; get_state proves real process readiness. Manifest
             # is read only from the immutable image, not an application path.
+            # Codex sessions have no manifest/RPC handshake to probe here --
+            # start() itself (CodexSession.start, contract 3.2) is the only
+            # readiness proof for that engine.
             session.start(image_labels)
-            actual=validate_manifest(self.transfer(session,{'action':'manifest','version':version}))
-            if actual!=manifest:raise ValueError('image_skill_bundle_changed')
+            if engine!='codex':
+                actual=validate_manifest(self.transfer(session,{'action':'manifest','version':version}))
+                if actual!=manifest:raise ValueError('image_skill_bundle_changed')
             session.bind(job['payload']['gateway'],job['payload'].get('model'))
             session.phase='idle';session.last_activity=time.monotonic()
             self.save_session(session)
@@ -1221,12 +1265,21 @@ print(json.dumps(result))
                 with session.lock:
                     for pending in session.gateway_pending.values():
                         if pending['queue'].empty():pending['queue'].put({'error':'aborted'})
-                session.rpc('clear_queue',{})
-                from .workspace import cancel_queues
-                cancel_queues(session)
-                response=session.rpc('abort',{},timeout=20)
-                self.ledger.event(session,{'type':'abort_response','success':response.get('success') is True})
-                if not response.get('success'):session.fail('abort_unknown')
+                from .codex import CodexSession
+                if isinstance(session,CodexSession):
+                    # Contract section 3.1: no Pi RPC exists to clear_queue or
+                    # abort on a codex-bridge-v1 host. write({'t':'abort'})
+                    # (codex-host.mjs's own abort handling) is the only signal;
+                    # the terminal outcome is still turn_exit, not this write.
+                    session.send_abort(job['operationId'])
+                    self.ledger.event(session,{'type':'abort_response','success':True})
+                else:
+                    session.rpc('clear_queue',{})
+                    from .workspace import cancel_queues
+                    cancel_queues(session)
+                    response=session.rpc('abort',{},timeout=20)
+                    self.ledger.event(session,{'type':'abort_response','success':response.get('success') is True})
+                    if not response.get('success'):session.fail('abort_unknown')
                 # abort response confirms command handling only. The actual
                 # agent_settled event remains the terminal completion evidence.
                 self.save_session(session)
@@ -1298,9 +1351,17 @@ print(json.dumps(result))
                 if actual.get('State',{}).get('Running') is not False:raise ValueError('unknown_still_running')
                 safe+=1
             except Exception:unsafe+=1
+        from .codex import CodexSession
         return {'version':1,'image':self.image,'sourceSha256':source_digest(),'namespace':self.namespace,
             'activeCount':sum(s.phase in {'dispatching','accepted','running','settling','creating','updating','freezing','reclaiming'} or self.workspace_active(s) for s in self.sessions.values()),
-            'unresolvedCount':len(unknown),'unsafeUnknownCount':unsafe,'unknownStoppedVerifiedCount':safe,'closing':getattr(self,'closing',False)}
+            'unresolvedCount':len(unknown),'unsafeUnknownCount':unsafe,'unknownStoppedVerifiedCount':safe,'closing':getattr(self,'closing',False),
+            # Contract 3.1/7.3 (user decision): PreparePiUpgrade reads this
+            # ordinary JSON field to build its Chinese message *before*
+            # calling prepare(), which independently re-checks the same
+            # condition (runtime_upgrade.blocked_codex_sessions) straight
+            # from the old release's ledger and is the actual enforcement
+            # -- this field is advisory/UX only, never the gate itself.
+            'codexOpenSessionCount':sum(isinstance(s,CodexSession) and s.phase not in {'disposed','frozen'} for s in self.sessions.values())}
 
     def shutdown(self):
         self.closing=True;self.stop_monitor.set()
@@ -1308,9 +1369,10 @@ print(json.dumps(result))
         for session in list(self.sessions.values()):
             if session.phase not in {'idle','settled','handled','aborted','failed'}:continue
             from .workspace import close_terminals,record_stop_history
+            from .codex import CodexSession
             close_terminals(session)
             if session.proc:
-                try:record_stop_history(session)
+                try:session.record_stop_history() if isinstance(session,CodexSession) else record_stop_history(session)
                 except Exception:
                     session.fail('shutdown_history_unknown');continue
                 with session.lock:old,session.proc=session.proc,None
