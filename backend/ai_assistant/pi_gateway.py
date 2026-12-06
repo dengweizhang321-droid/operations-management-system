@@ -18,6 +18,18 @@ LOCAL_TOOLS = {"bash", "read", "write", "edit", "grep", "find", "ls", "questionn
 LOCAL_ARGUMENT_BYTES = 256 * 1024  # Per-call code budget; aggregate Runner byte limits still apply.
 LOCAL_CODE_TOOLS = {"bash", "write", "edit"}
 
+# Business-reporting conventions (contract 4.1/7.7): previously an inline
+# literal at the tail of transcript()'s system string. Pulled out as the one
+# shared source of truth so pi_codex.model_relay can append the exact same
+# text to a Codex request's `instructions` without re-typing it -- any
+# future wording change only ever happens here, and test_pi_codex.py asserts
+# both call sites point at this same object (not a second copy) specifically
+# so the two can never drift apart.
+PI_REPORTING_RULES = ("默认使用简体中文向用户报告执行进度和最终结果；只有用户明确要求其他语言时才切换。任务完成时必须给出中文结论、"
+    "数据来源与截止日、口径及缺数说明；生成文件后说明可下载的文件名，不把容器内部路径当成用户下载入口。系统数据只能由当前授权的中央只读工具"
+    "查询；本地文件与代码只能在此 Pi 隔离容器中操作。业务金额默认人民币分，展示为元需除以100；业务时区Asia/Shanghai。市场TOP覆盖不能称为"
+    "完整行业大盘。")
+
 
 def remaining_seconds(op):
     deadline = PiDispatch.objects.filter(operation=op, kind="control:deadline", request_id="deadline", status="completed").first()
@@ -50,7 +62,7 @@ def freeze(operation, code, diagnostics=None):
 
 def capability(payload):
     fields(payload, {"operationId", "ownerId", "conversationId", "epoch", "generation", "seq", "kind", "requestId", "capability",
-        "model", "messages", "tools", "options", "name", "args", "fileId", "admission", "toolCallId"},
+        "model", "messages", "tools", "options", "name", "args", "fileId", "admission", "toolCallId", "body", "mcp"},
         {"operationId", "ownerId", "conversationId", "epoch", "generation", "seq", "kind", "requestId", "capability"})
     identifier(payload["requestId"], "requestId")
     op = PiOperation.objects.filter(id=identifier(payload["operationId"])).first()
@@ -147,7 +159,7 @@ def transcript(payload, model):
                     raise AiError("Pi 工具上下文结构无效")
                 blocks.append({"type": "tool_use", "id": call["id"], "name": call["function"]["name"], "input": json.loads(call["function"]["arguments"])})
             messages.append({"role": role, "content": blocks})
-    system = "\n".join(systems) + "\n默认使用简体中文向用户报告执行进度和最终结果；只有用户明确要求其他语言时才切换。任务完成时必须给出中文结论、数据来源与截止日、口径及缺数说明；生成文件后说明可下载的文件名，不把容器内部路径当成用户下载入口。系统数据只能由当前授权的中央只读工具查询；本地文件与代码只能在此 Pi 隔离容器中操作。业务金额默认人民币分，展示为元需除以100；业务时区Asia/Shanghai。市场TOP覆盖不能称为完整行业大盘。"
+    system = "\n".join(systems) + "\n" + PI_REPORTING_RULES
     return messages, system
 
 
@@ -350,10 +362,21 @@ def _local(payload, op, principal):
     return {"toolCallId": tool_call, "status": args["status"]}, {}, ""
 
 
+def _codex_model(payload, op, principal):
+    # Deferred import: pi_codex imports pi_gateway (for PI_REPORTING_RULES
+    # and the error/response shapes this module already defines), so the
+    # reverse edge has to stay lazy to avoid a circular import at module
+    # load time -- the same pattern every other handler above already uses
+    # for its own occasionally-circular neighbors (pi_native, pi_business,
+    # pi_selection).
+    from . import pi_codex
+    return pi_codex.model_relay(payload, op, principal)
+
+
 def execute(payload, nonce):
     op, principal = capability(payload)
     remaining_seconds(op)
-    if payload["kind"] not in {"model", "tool", "file", "admission"}:
+    if payload["kind"] not in {"model", "codex_model", "tool", "file", "admission"}:
         raise AiError("Pi 网关动作无效")
     # Strip the capability from the content-bound identity; the opaque secret
     # never enters persistent request/response bodies.
@@ -374,12 +397,19 @@ def execute(payload, nonce):
                 cached = json.loads(prior.response_json)
                 if prior.error_code == "pi_operation_canceled" and cached == {"error": "pi_operation_canceled"}:
                     raise service.PiWorkCanceled()
-                if payload["kind"] == "model":
+                if payload["kind"] in {"model", "codex_model"}:
                     from .secrets import decrypt
                     return json.loads(decrypt(cached["privateModelResponse"]))
                 return cached
             raise AiError("Pi 网关调用已受理且结果未知，禁止重发", "pi_dispatch_unknown", 409)
-        if payload["kind"] == "model" and PiDispatch.objects.filter(operation=op, kind="model", status__in=["prepared", "sent", "unknown"]).exists():
+        # contract 4.1: the "one in-flight model dispatch per operation" guard
+        # spans both model kinds -- an operation can never have a live `model`
+        # dispatch and a live `codex_model` dispatch (or two of either) at
+        # once, so a session can never be mid-way through one engine's model
+        # call while a second, differently-kinded requestId for the very same
+        # round gets admitted underneath it.
+        if payload["kind"] in {"model", "codex_model"} and PiDispatch.objects.filter(
+                operation=op, kind__in=["model", "codex_model"], status__in=["prepared", "sent", "unknown"]).exists():
             raise AiError("同一 Pi 操作已有模型派发，禁止以新标识并发重发", "pi_dispatch_active", 409)
         # The same authority lock orders stop acceptance and each individual
         # dispatch admission; no list or whole export is pre-authorized.
@@ -392,17 +422,21 @@ def execute(payload, nonce):
             # A null admission is a present-but-empty binding, not an absent one:
             # leave require_supplied at its default (True) so it cannot skip
             # the version comparison below (see pi_native.authorize).
-            pi_native.authorize(current, payload["admission"], kind=payload["kind"],
+            # codex_model/codex_mcp speak pi_native.authorize's existing
+            # kind vocabulary rather than adding new ones to it (contract
+            # 4.2: codex_model authorizes as "model"; codex_mcp, left to 4b,
+            # would authorize as "tool").
+            pi_native.authorize(current, payload["admission"], kind="model" if payload["kind"] == "codex_model" else payload["kind"],
                 name=payload.get("args", {}).get("toolName", payload.get("name", "")), lock=True)
         dispatch = PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind=payload["kind"], request_id=payload["requestId"],
             request_digest=binding, status="sent")
     try:
-        result, usage, request_id = {"model": _model, "tool": _tool, "file": _file, "admission": _local}[payload["kind"]](payload, op, principal)
+        result, usage, request_id = {"model": _model, "codex_model": _codex_model, "tool": _tool, "file": _file, "admission": _local}[payload["kind"]](payload, op, principal)
         with mutation():
             current = PiOperation.objects.select_for_update().get(pk=op.pk)
             service.principal_for(current)
             dispatch.status, dispatch.usage_json, dispatch.provider_request_id = "completed", canonical(usage), request_id
-            if payload["kind"] == "model":
+            if payload["kind"] in {"model", "codex_model"}:
                 from .secrets import encrypt
                 cached = {"privateModelResponse": encrypt(canonical(result))}
             else:

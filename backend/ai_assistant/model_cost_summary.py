@@ -138,7 +138,7 @@ def summary(principal, days=7):
             _add_usage(_bucket(totals, model_id), execution, kind="chat")
 
     pi_query = (PiDispatch.objects
-        .filter(kind="model", status="completed", created_at__gte=cutoff, operation__model_id__gt="")
+        .filter(kind__in=["model", "codex_model"], status="completed", created_at__gte=cutoff, operation__model_id__gt="")
         .order_by("-created_at").values("operation__model_id", "usage_json")[:ROWS_CAP])
     pi_row_count = 0
     for row in pi_query.iterator(chunk_size=500):
