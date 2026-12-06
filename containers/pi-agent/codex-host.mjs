@@ -106,17 +106,33 @@ const CLI_OVERRIDE_KEYS = [
 // every turn (right alongside the config.toml rewrite that already
 // defends against config.toml itself being tampered with), anything
 // under CODEX_HOME that is not on this whitelist is removed outright.
-// Whitelist derived from a real ~/.codex directory listing (codex-cli
-// 0.172.0): only entries plausibly needed for `exec resume <thread_id>`
-// to find and continue the same thread are kept. config.toml itself is
-// listed too only because this function runs before config.toml is
-// rewritten for the turn; it is about to be overwritten unconditionally
-// either way.
-const CODEX_HOME_RESUME_WHITELIST = new Set([
-  'sessions', 'session_index.jsonl', 'session_index.jsonl.lock',
-  'thread_history_1.sqlite', 'thread-writer-locks', 'rollout-migrations',
-  'archived_sessions', 'config.toml',
-]);
+//
+// Third-review correction (2026-12-06, real codex-cli 0.172.0, user's own
+// local measurement -- the previous whitelist's guess of what `exec resume
+// <thread_id>` needs was wrong): session_index.jsonl does not exist at all
+// in this version; resume reads `sessions/YYYY/MM/DD/
+// rollout-<timestamp>-<threadId>.jsonl` directly (matched by the runner's
+// own backend/pi_runner/codex.py `_thread_file_present`/
+// THREAD_FILE_PRESENT when verifying a stopped session before resume),
+// nothing else. Confirmed
+// by direct experiment: a CODEX_HOME containing only config.toml and
+// sessions/ successfully resumed and returned the same thread_id; a
+// CODEX_HOME missing sessions/ entirely failed resume with "thread/resume
+// failed: no rollout found for thread id <id>" (exit code 1). thread_id
+// also appears inside state_5.sqlite-wal and thread_history_1.sqlite-wal,
+// but resume does not depend on either -- confirmed by the same successful
+// resume experiment, which never had those files present. installation_id
+// is kept because it identifies the Codex installation itself, not any
+// one thread, and is not something a turn should get to silently rotate.
+// Every other real file this version actually creates under CODEX_HOME
+// (goals_1/logs_2/memories_1/queue_1/state_5/thread_history_1 sqlite +
+// their -wal/-shm sidecars, .sandbox/, .sandbox_migration, .tmp/,
+// skills/.system/ -- the last of which Codex rebuilds itself on every
+// startup, giving the model nowhere durable to plant a custom skill) is
+// deliberately not kept: none of it is resume evidence, and keeping
+// skills/ in particular would let a model-written entry inside it survive
+// into a later turn.
+const CODEX_HOME_RESUME_WHITELIST = new Set(['sessions', 'config.toml', 'installation_id']);
 
 function cleanCodexHome(readdirFn, rmFn, codexHomeDir) {
   let entries;

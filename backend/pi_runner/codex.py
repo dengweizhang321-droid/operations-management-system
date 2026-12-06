@@ -39,45 +39,59 @@ ABORT_TIMEOUT_S = 30  # contract 3.8, "abort 后 30 秒无 turn_exit"
 # runner can recognize a well-formed thread.started payload.
 THREAD_ID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
-# Second-review item 2: run inside a throwaway --rm container via
+# Third-review correction (2026-12-06, real codex-cli 0.172.0, user's own
+# local measurement): run inside a throwaway --rm container via
 # upgrade_linux.run_volume_probe, exactly like workspace.HISTORY_FILE_PRESENT
 # does for Pi's own stopped-history proof -- never `docker exec` into a
 # stopped or not-yet-(re)created container (contract 7.2's resume path runs
 # this before the real container for that call exists; only the volume is
 # guaranteed to persist across a reclaim). CODEX_HOME lives at
 # /workspace/codex-home (containers/pi-agent/codex-host.mjs's own `paths.
-# codexHome`); session_index.jsonl is the one CODEX_HOME_RESUME_WHITELIST
-# entry that is explicitly kept across every per-turn cleanup specifically
-# because it "看起来与 exec resume <thread_id> 续接有关" (codex-host.mjs's own
-# comment) -- real codex-cli 0.172.0 rollout filenames are not independently
-# verified against a real binary in this environment, so this deliberately
-# does not try to construct or guess one; it searches the index file Codex
-# itself maintains for a record naming this exact thread_id, which fails
-# closed (prints 'false', never raises on a merely-absent/empty index) if
-# that evidence cannot be found, and verify_stopped_history's caller treats
-# "false" as Rejected, not as a pass.
-THREAD_FILE_PRESENT = """import json, sys
+# codexHome`).
+#
+# This was originally written against a *guess* (session_index.jsonl) that
+# turned out to be wrong: that file does not exist at all in codex-cli
+# 0.172.0. The user's direct experiment established what `exec resume
+# <thread_id>` actually needs: a file under `sessions/YYYY/MM/DD/` named
+# `rollout-<timestamp>-<thread_id>.jsonl`, e.g. `sessions/2026/12/06/
+# rollout-2026-12-06T10-06-44-01a2491a-85fc-7083-8458-fa50d8072e87.jsonl`. A
+# CODEX_HOME containing only config.toml plus sessions/ with that file
+# resumed successfully and returned the same thread_id; a CODEX_HOME
+# missing sessions/ entirely failed resume outright ("thread/resume
+# failed: no rollout found for thread id <id>", exit code 1). thread_id
+# also shows up inside state_5.sqlite-wal and thread_history_1.sqlite-wal,
+# but resume does not depend on either, confirmed by the same successful
+# experiment never having kept those files. This probe therefore walks
+# `sessions/` recursively (date-partitioned subdirectories, depth not
+# otherwise assumed) for a regular file (never a symlink) whose name
+# matches `rollout-*-<thread_id>.jsonl`; codex-host.mjs's own
+# CODEX_HOME_RESUME_WHITELIST keeps exactly `sessions`, `config.toml` and
+# `installation_id` across every per-turn cleanup for the same reason.
+# thread_id is validated against THREAD_ID_PATTERN by the Python caller
+# before it ever reaches this script's argv, so the only values spliced
+# into the filename match here are already a fixed 8-4-4-4-12 hex shape --
+# this still fails closed (prints 'false', never raises) on a merely-
+# absent/empty sessions/ directory, and verify_stopped_history's caller
+# treats "false" as Rejected, not as a pass.
+THREAD_FILE_PRESENT = """import os, sys
 thread_id = sys.argv[1]
-path = '/workspace/codex-home/session_index.jsonl'
-try:
-    with open(path, 'r', encoding='utf-8') as handle:
-        lines = handle.readlines()
-except FileNotFoundError:
-    print('false')
-else:
-    found = False
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and thread_id in record.values():
-            found = True
+suffix = '-' + thread_id + '.jsonl'
+root = '/workspace/codex-home/sessions'
+found = False
+if os.path.isdir(root) and not os.path.islink(root):
+    for current, _dirs, files in os.walk(root):
+        for name in files:
+            if not (name.startswith('rollout-') and name.endswith(suffix)):
+                continue
+            full = os.path.join(current, name)
+            if os.path.islink(full):
+                continue
+            if os.path.isfile(full):
+                found = True
+                break
+        if found:
             break
-    print('true' if found else 'false')
+print('true' if found else 'false')
 """
 
 

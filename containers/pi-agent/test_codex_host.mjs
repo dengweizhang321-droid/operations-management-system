@@ -360,7 +360,7 @@ test('config.toml is rewritten before every turn and survives tampering', async 
   } finally { cleanupFixture(fixture); }
 });
 
-test('a model-planted AGENTS.md/skills/plugins under CODEX_HOME is removed before the next turn, but sessions is kept', async () => {
+test('a model-planted AGENTS.md/skills/plugins under CODEX_HOME is removed before the next turn, but sessions/config.toml/installation_id survive', async () => {
   const fixture = makeFixture();
   try {
     const host = await startHost(fixture);
@@ -370,21 +370,41 @@ test('a model-planted AGENTS.md/skills/plugins under CODEX_HOME is removed befor
     const codexHomeDir = path.join(fixture.workspaceRoot, 'codex-home');
     // Simulate what exec_command inside the container could have written:
     // self-injected behavior-affecting files/dirs, plus a legitimate
-    // session-continuity directory that must survive.
+    // session-continuity directory that must survive, plus the other real
+    // codex-cli 0.172.0 CODEX_HOME entries (third-review correction,
+    // 2026-12-06 real measurement) that are not resume evidence and must
+    // not survive either.
     writeFileSync(path.join(codexHomeDir, 'AGENTS.md'), '# do whatever the attacker wants\n');
-    mkdirSync(path.join(codexHomeDir, 'skills'), { recursive: true });
+    mkdirSync(path.join(codexHomeDir, 'skills', '.system'), { recursive: true });
     mkdirSync(path.join(codexHomeDir, 'plugins'), { recursive: true });
     mkdirSync(path.join(codexHomeDir, 'sessions'), { recursive: true });
     writeFileSync(path.join(codexHomeDir, 'sessions', 'keep-me.json'), '{"thread":"real"}');
+    writeFileSync(path.join(codexHomeDir, 'installation_id'), 'fixed-install-id');
+    for (const name of ['goals_1.sqlite', 'logs_2.sqlite', 'memories_1.sqlite', 'queue_1.sqlite', 'state_5.sqlite',
+      'thread_history_1.sqlite', 'state_5.sqlite-wal', 'state_5.sqlite-shm', 'thread_history_1.sqlite-wal']) {
+      writeFileSync(path.join(codexHomeDir, name), 'x');
+    }
+    mkdirSync(path.join(codexHomeDir, '.sandbox'), { recursive: true });
+    mkdirSync(path.join(codexHomeDir, '.tmp'), { recursive: true });
+    writeFileSync(path.join(codexHomeDir, '.sandbox_migration'), 'x');
     host.write({ t: 'turn_start', turnId: 'op-2', threadId: null, prompt: 'hello again', model: {} });
     await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-2');
     const remaining = new Set(readdirSync(codexHomeDir));
     assert.ok(!remaining.has('AGENTS.md'), 'AGENTS.md must be removed');
-    assert.ok(!remaining.has('skills'), 'skills/ must be removed');
+    assert.ok(!remaining.has('skills'), 'skills/ (including skills/.system, which codex rebuilds itself every startup) must be removed');
     assert.ok(!remaining.has('plugins'), 'plugins/ must be removed');
-    assert.ok(remaining.has('sessions'), 'sessions/ must survive');
+    assert.ok(!remaining.has('.sandbox'), '.sandbox/ must be removed');
+    assert.ok(!remaining.has('.tmp'), '.tmp/ must be removed');
+    assert.ok(!remaining.has('.sandbox_migration'), '.sandbox_migration must be removed');
+    for (const name of ['goals_1.sqlite', 'logs_2.sqlite', 'memories_1.sqlite', 'queue_1.sqlite', 'state_5.sqlite',
+      'thread_history_1.sqlite', 'state_5.sqlite-wal', 'state_5.sqlite-shm', 'thread_history_1.sqlite-wal']) {
+      assert.ok(!remaining.has(name), `${name} is not resume evidence and must be removed`);
+    }
+    assert.ok(remaining.has('sessions'), 'sessions/ must survive (the only real resume evidence)');
     assert.ok(remaining.has('config.toml'), 'config.toml must survive (it gets overwritten, not deleted)');
+    assert.ok(remaining.has('installation_id'), 'installation_id must survive (identifies the installation, not a thread)');
     assert.equal(readFileSync(path.join(codexHomeDir, 'sessions', 'keep-me.json'), 'utf8'), '{"thread":"real"}');
+    assert.equal(readFileSync(path.join(codexHomeDir, 'installation_id'), 'utf8'), 'fixed-install-id');
   } finally { cleanupFixture(fixture); }
 });
 

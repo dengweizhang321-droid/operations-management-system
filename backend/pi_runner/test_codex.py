@@ -938,9 +938,9 @@ class IdleStopHistoryTests(CodexTestCase):
         self.assertIn('01a2488b-bf6d-7843-9a52-d1d278db3f4e', args)
 
     def test_verify_rejected_when_the_volume_has_no_evidence_of_the_thread(self):
-        # Second-review item 2 (fix): a persisted codexThreadId whose
-        # session_index.jsonl record is missing/gone must not be trusted
-        # just because workspace_values still agrees with itself --
+        # Second/third-review fix: a persisted codexThreadId whose
+        # sessions/.../rollout-*.jsonl file is missing/gone must not be
+        # trusted just because workspace_values still agrees with itself --
         # resume must fail closed to Rejected, not silently proceed.
         session = self.make_session_with_docker(MagicMock(return_value=b'false'))
         session.active = session.identity
@@ -990,9 +990,19 @@ class ThreadFilePresentProbeTests(unittest.TestCase):
     locally under this interpreter, not inside a container -- the
     container-boundary plumbing (run_volume_probe's docker invocation) is
     covered by IdleStopHistoryTests' mocked docker_command above).
+
+    Third-review correction (2026-12-06, real codex-cli 0.172.0): the
+    file shape searched for is sessions/YYYY/MM/DD/rollout-<timestamp>-
+    <threadId>.jsonl, confirmed by the user's own direct experiment
+    (session_index.jsonl, the original guess, does not exist in this
+    version at all).
     """
 
-    def run_script(self, index_contents, thread_id):
+    def run_script(self, thread_id, *, rollout_thread_id=None, as_symlink=False, no_sessions_dir=False):
+        """Builds a fixture CODEX_HOME/sessions/2026/12/06/rollout-...jsonl
+        (unless no_sessions_dir) naming rollout_thread_id (defaults to
+        thread_id itself), then runs THREAD_FILE_PRESENT's own body
+        against it, probing for `thread_id`."""
         import subprocess
         import sys
         import tempfile
@@ -1000,17 +1010,38 @@ class ThreadFilePresentProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             codex_home = Path(tmp) / 'codex-home'
             codex_home.mkdir()
-            if index_contents is not None:
-                (codex_home / 'session_index.jsonl').write_text(index_contents, encoding='utf-8')
-            # The script's hardcoded /workspace/codex-home path is exactly
-            # what it sees inside the real --rm probe container (the
-            # volume is mounted at /workspace); outside a container there
-            # is no way to make that absolute path resolve into this temp
-            # dir without root, so the script body is run here against an
-            # equivalent rewritten path instead -- this only tests the
-            # script's own logic (index parsing/matching), not the
-            # container-mount plumbing, which ThreadFilePresentDispatchTests
-            # and IdleStopHistoryTests' mocked docker_command cover.
+            if not no_sessions_dir:
+                day_dir = codex_home / 'sessions' / '2026' / '12' / '06'
+                day_dir.mkdir(parents=True)
+                named = rollout_thread_id if rollout_thread_id is not None else thread_id
+                real_file = Path(tmp) / 'real-rollout.jsonl'
+                real_file.write_text('{}', encoding='utf-8')
+                target = day_dir / f'rollout-2026-12-06T10-06-44-{named}.jsonl'
+                if as_symlink:
+                    try:
+                        target.symlink_to(real_file)
+                    except OSError as error:
+                        # Creating a real filesystem symlink needs an
+                        # elevated/Developer-Mode privilege on Windows
+                        # that is not guaranteed in every environment
+                        # this suite runs in; the real container always
+                        # runs as an unprivileged Linux uid where this
+                        # call always succeeds. Skip rather than fail
+                        # when the host itself cannot grant it, same as
+                        # any other environment-gated test.
+                        raise unittest.SkipTest(f'cannot create a real filesystem symlink here: {error}')
+                else:
+                    target.write_text('{}', encoding='utf-8')
+            # The script's hardcoded /workspace/codex-home/sessions path is
+            # exactly what it sees inside the real --rm probe container
+            # (the volume is mounted at /workspace); outside a container
+            # there is no way to make that absolute path resolve into this
+            # temp dir without root, so the script body is run here
+            # against an equivalent rewritten path instead -- this only
+            # tests the script's own logic (filename matching/symlink
+            # rejection), not the container-mount plumbing, which
+            # ThreadFilePresentDispatchTests and IdleStopHistoryTests'
+            # mocked docker_command cover.
             # repr(), not a bare str() substitution: the real Windows temp
             # path contains backslashes (e.g. "...\Users\..."), and
             # splicing those raw into a single-quoted Python string
@@ -1018,29 +1049,26 @@ class ThreadFilePresentProbeTests(unittest.TestCase):
             # test-harness artifact of rewriting the path for a non-
             # container run; the real script only ever receives thread_id
             # via argv, never a spliced path literal).
-            script = THREAD_FILE_PRESENT.replace("'/workspace/codex-home/session_index.jsonl'", repr(str(codex_home / 'session_index.jsonl')))
+            script = THREAD_FILE_PRESENT.replace("'/workspace/codex-home/sessions'", repr(str(codex_home / 'sessions')))
             result = subprocess.run([sys.executable, '-c', script, thread_id], capture_output=True, timeout=10)
             return result.stdout.decode().strip()
 
-    def test_finds_thread_id_present_as_a_value_in_an_index_record(self):
-        thread_id = '01a2488b-bf6d-7843-9a52-d1d278db3f4e'
-        index = json.dumps({'threadId': thread_id, 'path': 'rollout-1.jsonl'}) + '\n'
-        self.assertEqual(self.run_script(index, thread_id), 'true')
+    def test_file_exists_with_matching_thread_id_is_true(self):
+        thread_id = '01a2491a-85fc-7083-8458-fa50d8072e87'
+        self.assertEqual(self.run_script(thread_id), 'true')
 
-    def test_missing_thread_id_in_index_is_false(self):
-        index = json.dumps({'threadId': 'some-other-thread', 'path': 'rollout-1.jsonl'}) + '\n'
-        self.assertEqual(self.run_script(index, '01a2488b-bf6d-7843-9a52-d1d278db3f4e'), 'false')
+    def test_no_sessions_directory_at_all_is_false_not_an_error(self):
+        thread_id = '01a2491a-85fc-7083-8458-fa50d8072e87'
+        self.assertEqual(self.run_script(thread_id, no_sessions_dir=True), 'false')
 
-    def test_missing_index_file_is_false_not_an_error(self):
-        self.assertEqual(self.run_script(None, '01a2488b-bf6d-7843-9a52-d1d278db3f4e'), 'false')
+    def test_rollout_file_present_for_a_different_thread_id_is_false(self):
+        thread_id = '01a2491a-85fc-7083-8458-fa50d8072e87'
+        other = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+        self.assertEqual(self.run_script(thread_id, rollout_thread_id=other), 'false')
 
-    def test_empty_index_file_is_false(self):
-        self.assertEqual(self.run_script('', '01a2488b-bf6d-7843-9a52-d1d278db3f4e'), 'false')
-
-    def test_malformed_json_lines_are_skipped_not_fatal(self):
-        thread_id = '01a2488b-bf6d-7843-9a52-d1d278db3f4e'
-        index = 'not json at all\n' + json.dumps({'threadId': thread_id}) + '\n'
-        self.assertEqual(self.run_script(index, thread_id), 'true')
+    def test_symlinked_rollout_file_is_rejected_as_false(self):
+        thread_id = '01a2491a-85fc-7083-8458-fa50d8072e87'
+        self.assertEqual(self.run_script(thread_id, as_symlink=True), 'false')
 
 
 class ThreadFilePresentDispatchTests(unittest.TestCase):

@@ -88,7 +88,7 @@ TERUISI_LOCAL_TOKEN=<每轮 32 字节随机 hex，host 生成，只在内存>
 ```
 cwd 为 `/workspace/work`。
 
-**CODEX_HOME 每轮清理（第二次反审修正，2026-12-06）：** `CODEX_HOME` 位于本会话的卷里，对模型可写（`exec_command` 能写 `/workspace` 下任何位置）。如果模型在一轮里往 `CODEX_HOME` 写了自己的 `AGENTS.md`、`skills/`、`plugins/` 之类文件，Codex 可能在**同一会话的后续轮次**里把这些当成真实配置或项目指令读取——这是跨轮次的自我注入，`config.toml` 每轮重写只防住了配置文件本身，防不住这类旁路。host 在每轮重写 `config.toml` 之前，先按白名单清空 `CODEX_HOME` 下其余所有内容：只保留 `sessions`、`session_index.jsonl`、`session_index.jsonl.lock`、`thread_history_1.sqlite`、`thread-writer-locks`、`rollout-migrations`、`archived_sessions`、`config.toml`（即将被覆盖，列在白名单里只是因为清理函数先于重写执行）。白名单依据一份真实 `~/.codex` 目录结构（codex-cli 0.172.0）整理，只保留看起来与 `exec resume <thread_id>` 续接有关的条目；真正功能验证见第六节步骤 2。
+**CODEX_HOME 每轮清理（第三次反审修正，2026-12-06，真实 codex-cli 0.172.0 本机实测）：** `CODEX_HOME` 位于本会话的卷里，对模型可写（`exec_command` 能写 `/workspace` 下任何位置）。如果模型在一轮里往 `CODEX_HOME` 写了自己的 `AGENTS.md`、`skills/`、`plugins/` 之类文件，Codex 可能在**同一会话的后续轮次**里把这些当成真实配置或项目指令读取——这是跨轮次的自我注入，`config.toml` 每轮重写只防住了配置文件本身，防不住这类旁路。host 在每轮重写 `config.toml` 之前，先按白名单清空 `CODEX_HOME` 下其余所有内容：只保留 `sessions`、`config.toml`（即将被覆盖，列在白名单里只是因为清理函数先于重写执行）、`installation_id`（标识 Codex 安装本身，不属于某个线程，不应被某一轮悄悄轮换）。白名单最初按一份真实 `~/.codex` 目录结构的猜测写成（误以为 `session_index.jsonl` 等文件与续接有关），后经用户本机用真实 `codex-cli 0.172.0` 实测证伪：`session_index.jsonl` **根本不存在**；真正续接依赖的是 `sessions/YYYY/MM/DD/rollout-<时间戳>-<threadId>.jsonl`（见 3.7、3.9 的 `_thread_file_present`）；thread_id 也会出现在 `state_5.sqlite-wal`、`thread_history_1.sqlite-wal`，但续接不依赖这两者（实测确认：只保留 `config.toml`+`sessions/` 即可续接成功，返回同一 thread_id；去掉 `sessions/` 则续接失败，报 `thread/resume failed: no rollout found for thread id <id>`，退出码 1）。按实测，0.172 实际会在 `CODEX_HOME` 下生成 `goals_1`、`logs_2`、`memories_1`、`queue_1`、`state_5`、`thread_history_1` 对应的 sqlite 及其 `-wal`/`-shm` 旁车文件，以及 `installation_id`、`.sandbox/`、`.sandbox_migration`、`.tmp/`、`skills/.system/`（内置技能，每次启动都会重建）；这些均不是续接证据，白名单之外一律清空，`skills/` 尤其必须清空，防止模型把自定义技能写进去并在后续轮次里被当成系统技能读取。
 
 ### 2.3 config.toml（模板，host 每轮开始前覆盖写入，0600）
 ```toml
@@ -272,6 +272,7 @@ runner → 容器（写 stdin）：
 - `workspace_values` 表，键 `codexThreadId`，值为字符串。只由 `thread.started` 写，首次写入后不可更改。
 - 下一轮 `turn_start.threadId` 读它。读到 null 视为首轮。
 - `CODEX_HOME` 在卷里；卷被删或换代（epoch/generation 变化 → 新 workspace_key → 新卷）时自然是新线程，与 Pi 的换代语义一致。
+- **续接真正依赖的文件（第三次反审修正，2026-12-06，真实 `codex-cli` 0.172.0 本机实测）：** `exec resume <thread_id>` 只依赖 `CODEX_HOME/sessions/YYYY/MM/DD/rollout-<时间戳>-<thread_id>.jsonl` 这一个文件，不依赖 `session_index.jsonl`（该版本根本不生成这个文件）、不依赖 `state_5.sqlite`/`thread_history_1.sqlite` 及其 `-wal`（thread_id 会出现在两者的 `-wal` 里，但实测确认续接不读它们）。`verify_stopped_history`（`backend/pi_runner/codex.py` 的 `_thread_file_present`/`THREAD_FILE_PRESENT`）据此在 `sessions/` 下递归按文件名 `rollout-*-<thread_id>.jsonl` 匹配一个普通文件（拒绝软链），不是查索引。
 
 ### 3.8 结果未知
 | 情形 | 处理 |
