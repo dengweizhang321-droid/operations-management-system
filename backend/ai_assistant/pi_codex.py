@@ -40,6 +40,24 @@ CODEX_BUILTIN_TOOLS = {
 CODEX_MCP_NAMESPACE = "mcp__teruisi"
 MAX_CODEX_TOOLS = 128
 
+# First-review fix (contract 4.2 step 4): the request body used to be
+# filtered by blocklist (reject a few named fields, pass the rest through
+# untouched). Flipped to a whitelist -- every key codex-cli 0.172.0 was
+# actually observed sending in the 4a construction fixtures and contract
+# section seven's own probe notes, plus the handful this module itself
+# always sets (model/stream/store/instructions). A field not named here is
+# a known, loud rejection (pi_codex_body_rejected) rather than a silent
+# pass-through of something nobody has reviewed. `metadata` and `user` are
+# deliberately left out of this set (and out of the relayed body) rather
+# than merely unlisted -- see model_relay's own comment at the point they
+# are dropped.
+_BODY_WHITELIST = {
+    "model", "instructions", "input", "tools", "tool_choice",
+    "parallel_tool_calls", "reasoning", "include", "store", "stream",
+    "prompt_cache_key", "client_metadata", "text", "service_tier",
+    "max_output_tokens",
+}
+
 
 def require_codex_model(model):
     """Contract 4.2 step 2: Codex only ever speaks the Responses wire shape.
@@ -183,18 +201,56 @@ def model_relay(payload, op, principal):
     instructions = body.get("instructions")
     if not isinstance(instructions, str):
         return _reject("pi_codex_body_rejected")
-    if "previous_response_id" in body or body.get("background") is True:
+    # These four are always a hard rejection, never a silent drop: each one
+    # would either resurrect server-side state this gateway's store:false
+    # contract forbids (conversation, previous_response_id), ask for a
+    # fire-and-forget response this gateway's single-round bridge_request
+    # cannot ever collect (background), or carry a second, competing
+    # top-level prompt shape this module's `input` is already the only
+    # accepted channel for (prompt) -- unlike metadata/user below, none of
+    # these four is ever safe to simply strip and continue.
+    if ("previous_response_id" in body or "conversation" in body
+            or "prompt" in body or body.get("background") is True):
+        return _reject("pi_codex_body_rejected")
+    if "service_tier" in body and body["service_tier"] not in (None, "auto"):
+        return _reject("pi_codex_body_rejected")
+    # First-review fix (contract 4.2 step 4): the request body used to be
+    # filtered by *blocklist* (reject a few named fields, pass everything
+    # else through byte-for-byte). That let any field codex-cli 0.172.0
+    # might start sending in a future version -- something this contract
+    # never reviewed -- reach the real provider unexamined. Flipped to a
+    # whitelist: a field that is neither one of this module's own
+    # always-forwarded keys nor one of the two always-dropped keys
+    # (metadata, user -- stripped just below, never forwarded, per the same
+    # review) is now a loud, known rejection (pi_codex_body_rejected, same
+    # as every other row in contract 4.4's known-rejection table) instead of
+    # a silent pass-through of something nobody here has ever looked at.
+    if any(key not in _BODY_WHITELIST and key not in ("metadata", "user") for key in body):
         return _reject("pi_codex_body_rejected")
 
     # Contract 4.2 step 4: only `model` and `stream` are ever rewritten;
     # `instructions` only ever gains the fixed reporting-rules suffix at its
     # tail (never a prefix -- that would move the prompt_cache_key-relevant
     # prefix and defeat caching, per the same contract paragraph). Every
-    # other field -- input, tools, tool_choice, parallel_tool_calls,
-    # reasoning, include, store, prompt_cache_key -- passes through
-    # byte-for-byte untouched.
-    relayed = {**body, "model": model.model_name, "stream": True,
-               "instructions": instructions + "\n" + pi_gateway.PI_REPORTING_RULES}
+    # other whitelisted field -- input, tools, tool_choice,
+    # parallel_tool_calls, reasoning, include, prompt_cache_key,
+    # client_metadata, text -- passes through byte-for-byte untouched.
+    # `store` and `service_tier` are force-set rather than merely passed
+    # through (first-review fix: a Codex-supplied `store:true` or an
+    # unreviewed `service_tier` value must never reach the provider as-is).
+    # `metadata` and `user` are dropped entirely (never forwarded), per the
+    # same review: nothing here ever inspected what Codex might put in
+    # either, so neither is let through at all.
+    relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
+    relayed.update(model=model.model_name, stream=True, store=False,
+                   instructions=instructions + "\n" + pi_gateway.PI_REPORTING_RULES)
+    if "service_tier" not in relayed or relayed["service_tier"] is None:
+        relayed.pop("service_tier", None)
+    else:
+        relayed["service_tier"] = "auto"
+    max_output = relayed.get("max_output_tokens")
+    if isinstance(max_output, int) and not isinstance(max_output, bool) and max_output > model.max_tokens:
+        relayed["max_output_tokens"] = model.max_tokens
     passive(relayed, MAX_PROVIDER_BYTES)
 
     from . import pi_native
@@ -214,13 +270,15 @@ def model_relay(payload, op, principal):
                                         timeout=options(model)["taskTimeoutMs"] / 1000, collector=stream)
     service.principal_for(PiOperation.objects.get(pk=op.pk))
 
-    # result["usage"] is None for a response.failed/error/response.cancelled
-    # terminal (contract 4.2a: those never carry a usable `response` object
-    # with usage/id -- RawResponsesStream.finish() only populates self.result
-    # for completed/incomplete). usage_numbers({}) and cost_exact_cents() on
-    # all-None inputs both degrade to "nothing priced" rather than raising,
-    # so a known-failed turn still produces a normal completed dispatch with
-    # an empty usage_json, never a crash.
+    # result["usage"] is a real usage dict for response.completed/
+    # incomplete/failed (first-review fix: a failed turn can still have
+    # consumed real tokens and must still be billed, codex_stream.py's own
+    # comment on this). It is None for error/response.cancelled, which
+    # never carry a usable `response` object with usage/id at all.
+    # usage_numbers(None) and cost_exact_cents() on all-None inputs both
+    # degrade to "nothing priced" rather than raising, so a turn with no
+    # usable usage still produces a normal completed dispatch with an empty
+    # usage_json, never a crash.
     usage = usage_numbers(result.get("usage"))
     usage_payload = dict(result.get("usage") or {})
     exact_cost = cost_exact_cents(model, usage)

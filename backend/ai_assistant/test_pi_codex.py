@@ -186,6 +186,89 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         result = gateway.execute(payload, secrets.token_hex(16))
         self.assertEqual(result["json"]["error"], "pi_codex_body_rejected")
 
+    def test_conversation_field_is_known_rejection(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "conversation": "conv-1"})
+        result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["json"]["error"], "pi_codex_body_rejected")
+
+    def test_prompt_field_is_known_rejection(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "prompt": {"id": "p-1"}})
+        result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["json"]["error"], "pi_codex_body_rejected")
+
+    def test_unknown_field_outside_whitelist_is_known_rejection(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "some_future_field": "value"})
+        with patch.object(pi_codex.transport, "bounded_sse") as send:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertFalse(send.called)
+        self.assertEqual(result["json"]["error"], "pi_codex_body_rejected")
+
+    def test_store_true_from_codex_is_forced_false(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": True,
+            "instructions": "x"})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertIs(send.call_args.args[1]["store"], False)
+
+    def test_service_tier_default_is_allowed_and_normalized_to_auto(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "service_tier": "auto"})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(send.call_args.args[1]["service_tier"], "auto")
+
+    def test_service_tier_non_auto_value_is_known_rejection(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "service_tier": "priority"})
+        with patch.object(pi_codex.transport, "bounded_sse") as send:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertFalse(send.called)
+        self.assertEqual(result["json"]["error"], "pi_codex_body_rejected")
+
+    def test_metadata_and_user_are_dropped_not_forwarded(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "metadata": {"secret": "value"}, "user": "end-user-id"})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            gateway.execute(payload, secrets.token_hex(16))
+        sent_body = send.call_args.args[1]
+        self.assertNotIn("metadata", sent_body)
+        self.assertNotIn("user", sent_body)
+
+    def test_max_output_tokens_above_model_limit_is_clamped(self):
+        op, token = self.running_codex()
+        self.model.max_tokens = 4096
+        self.model.save(update_fields=["max_tokens"])
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "max_output_tokens": 999999})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(send.call_args.args[1]["max_output_tokens"], 4096)
+
+    def test_max_output_tokens_within_model_limit_is_untouched(self):
+        op, token = self.running_codex()
+        self.model.max_tokens = 4096
+        self.model.save(update_fields=["max_tokens"])
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "max_output_tokens": 2048})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(send.call_args.args[1]["max_output_tokens"], 2048)
+
     def test_disallowed_tool_is_known_rejection_and_provider_never_called(self):
         op, token = self.running_codex()
         payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
@@ -292,6 +375,32 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         self.assertNotEqual(PiSession.objects.get(pk=op.session_id).status, "unknown")
         events = [e["event"] for e in result["events"]]
         self.assertIn("response.failed", events)
+
+    def test_response_failed_with_usage_is_still_billed(self):
+        # First-review fix: a response.failed can still carry a real
+        # response.usage (tokens were generated before the provider failed
+        # the turn, e.g. a post-hoc content-policy failure) -- that usage
+        # must still be priced and recorded, not silently discarded.
+        op, token = self.running_codex()
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses",
+            "pricing": {"currency": "CNY", "inputPerMillion": 10, "outputPerMillion": 20,
+                        "cachedInputPerMillion": 1, "cacheWritePerMillion": None}})
+        self.model.save(update_fields=["generation_options_json"])
+        payload = self.codex_request(op, token)
+        usage = {"input_tokens": 100, "output_tokens": 50, "input_tokens_details": {"cached_tokens": 0}}
+        def failed(url, body, headers, *, timeout, collector):
+            collector.feed(sse({"type": "response.failed",
+                "response": {"id": "r-failed-usage", "status": "failed", "usage": usage}}))
+            return collector.finish()
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=failed):
+            gateway.execute(payload, secrets.token_hex(16))
+        dispatch = PiDispatch.objects.get(operation=op, kind="codex_model")
+        self.assertEqual(dispatch.status, "completed")
+        self.assertEqual(dispatch.provider_request_id, "r-failed-usage")
+        recorded = json.loads(dispatch.usage_json)
+        self.assertEqual(recorded["input_tokens"], 100)
+        self.assertIn("costExactCents", recorded)
 
     def test_disconnect_mid_dispatch_is_unknown_and_freezes_the_session(self):
         # A genuinely unknown provider outcome (mid-flight disconnect) always
@@ -471,3 +580,66 @@ class RawResponsesStreamTests(runtime_fixture.PiRuntimeTests):
         items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
         answer = [e for e in items if e["type"] == "assistant_message"][0]
         self.assertEqual(answer["data"]["messageId"], "req-10:0")
+
+    # -- first-review fixes: finish() flushes still-open items, duplicate
+    # output_item.added is treated as unknown -------------------------------
+
+    def test_finish_flushes_message_item_that_never_got_output_item_done(self):
+        # A terminal event (here response.failed) can arrive while a
+        # message item is still open -- finish() must still close it out so
+        # a provider_text_end exists to bind the eventual assistant_message
+        # against, instead of leaving the last batch of already-echoed text
+        # with no end marker at all.
+        op = self.op()
+        stream = RawResponsesStream(op, "req-11")
+        self.feed_all(stream, [added(0), delta(0, "剩"), delta(0, "余"),
+            {"type": "response.failed", "response": {"id": "r", "status": "failed"}}])
+        stream.finish()
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        chunks = [e["data"]["text"] for e in items if e["type"] == "provider_text_delta"]
+        self.assertEqual(chunks, ["剩", "余"])
+        ends = [e["data"] for e in items if e["type"] == "provider_text_end"]
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(ends[0]["messageId"], "req-11:0")
+        self.assertEqual(ends[0]["finalDigest"], digest("剩余"))
+
+    def test_finish_flushes_multiple_still_open_items(self):
+        op = self.op()
+        stream = RawResponsesStream(op, "req-12")
+        self.feed_all(stream, [added(0), delta(0, "甲"), added(1), delta(1, "乙"),
+            {"type": "response.failed", "response": {"id": "r", "status": "failed"}}])
+        stream.finish()
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        ends = {e["data"]["messageId"]: e["data"]["finalDigest"] for e in items if e["type"] == "provider_text_end"}
+        self.assertEqual(ends, {"req-12:0": digest("甲"), "req-12:1": digest("乙")})
+
+    def test_finish_does_not_reflush_an_item_already_closed_by_output_item_done(self):
+        op = self.op()
+        stream = RawResponsesStream(op, "req-13")
+        self.feed_all(stream, [added(0), delta(0, "完整"), done(0, "完整"), completed()])
+        stream.finish()
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        ends = [e["data"] for e in items if e["type"] == "provider_text_end"]
+        self.assertEqual(len(ends), 1)
+
+    def test_duplicate_output_item_added_same_index_is_unknown(self):
+        op = self.op()
+        stream = RawResponsesStream(op, "req-14")
+        stream.feed(sse(added(0)))
+        with self.assertRaises(AiError) as caught:
+            stream.feed(sse(added(0)))
+        self.assertEqual(caught.exception.diagnostics["reason"], "responses_duplicate_output_item")
+
+    def test_duplicate_output_item_added_does_not_orphan_first_items_fragments(self):
+        # The first item's already-collected delta must not be silently
+        # discarded by the duplicate add -- it stays queryable as evidence
+        # even though the stream itself is now unknown.
+        op = self.op()
+        stream = RawResponsesStream(op, "req-15")
+        stream.feed(sse(added(0)))
+        stream.feed(sse(delta(0, "部分")))
+        with self.assertRaises(AiError):
+            stream.feed(sse(added(0)))
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        chunks = [e["data"]["text"] for e in items if e["type"] == "provider_text_delta"]
+        self.assertEqual(chunks, ["部分"])

@@ -89,22 +89,47 @@ class RawResponsesStream:
             # back to Codex as-is, "原样收录"/"原样返回" in both 4.2 and
             # 4.4's own wording) ends the SSE read here. The raw event list
             # already collected above (self.events) carries this event
-            # through untouched; finish() below reads self.result (set only
-            # for completed/incomplete, since failed/error/cancelled never
-            # have a usable `response` object to extract usage/id from) and
-            # the caller (pi_codex.model_relay) returns whichever outcome
-            # this was without raising.
-            if kind in ("response.completed", "response.incomplete"):
+            # through untouched; finish() below reads self.result to extract
+            # usage/id.
+            #
+            # First-review fix: response.failed can still carry a real
+            # `response.usage` (tokens were actually generated -- e.g. the
+            # provider ran the model and only failed afterward, such as a
+            # post-hoc content-policy failure) and that usage must still be
+            # billed; this used to only ever populate self.result for
+            # completed/incomplete, silently discarding any usage a failed
+            # turn had already incurred. error/response.cancelled are left
+            # out of this: a transport-level `error` event has no defined
+            # `response` object at all in the Responses SSE shape, and a
+            # user-/client-initiated cancellation is not something this
+            # gateway's own cancellation path (pi_cancellation, enforced
+            # before the HTTP call is even made) ever lets the provider
+            # charge for.
+            if kind in ("response.completed", "response.incomplete", "response.failed"):
                 self.result = event.get("response") if isinstance(event.get("response"), dict) else {}
             self.done = True
 
     def _added(self, event):
         item = event.get("item")
         index = event.get("output_index")
-        if isinstance(item, dict) and item.get("type") == "message" and isinstance(index, int):
-            message_id = self.request_id + ":" + str(index)
-            self.public[index] = PublicText(self.operation, message_id)
-            self._fragments[index] = []
+        if not (isinstance(item, dict) and item.get("type") == "message" and isinstance(index, int)):
+            return
+        if index in self.public:
+            # First-review fix (contract 7.16's event-order-anomaly
+            # handling): a second response.output_item.added for an
+            # output_index that already has an open PublicText is not a
+            # shape this protocol defines -- silently overwriting self.
+            # public[index] would orphan the first PublicText mid-flight
+            # (whatever it had already flushed stays on the page forever,
+            # unclosed, bound to a messageId finish() would never touch
+            # again) and would also discard any fragments already
+            # collected for it. Treated the same way every other
+            # out-of-order/malformed shape in this collector is treated:
+            # unknown, not a guess at which of the two items should win.
+            raise _invalid("responses_duplicate_output_item")
+        message_id = self.request_id + ":" + str(index)
+        self.public[index] = PublicText(self.operation, message_id)
+        self._fragments[index] = []
 
     def _delta(self, event):
         index = event.get("output_index")
@@ -142,5 +167,20 @@ class RawResponsesStream:
         self.decoder.decode(b"", final=True)
         if not self.done:
             raise _invalid("sse_terminal_order")
+        # First-review fix: a terminal event does not guarantee every open
+        # message item already received its own response.output_item.done
+        # (e.g. response.failed/error/response.cancelled can cut the stream
+        # short mid-item, and even response.completed is not contractually
+        # required to close every item it opened). Any PublicText still
+        # open at this point must still be flushed and closed here --
+        # otherwise its last batch of already-echoed text would never get
+        # a matching provider_text_end, and record_runner_answer() would
+        # have nothing to bind the eventual assistant_message to (contract
+        # 4.2a's whole point). Iterates a fixed snapshot of the indices
+        # (not self.public directly) because each flush() pops its own
+        # entry out of self.public as it finishes.
+        for index in sorted(self.public):
+            final = "".join(self._fragments.pop(index, []))
+            self.public.pop(index).flush(finished=True, final=final)
         return {"events": self.events, "usage": self.result.get("usage") if self.result else None,
                 "id": self.result.get("id", "") if self.result else ""}
