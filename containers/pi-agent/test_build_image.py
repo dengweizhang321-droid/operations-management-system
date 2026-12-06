@@ -212,3 +212,25 @@ class FetchCodexBinariesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ImageInputsPinTests(unittest.TestCase):
+    # An image-only change must change the Pi runner source digest, or the
+    # upgrade is refused as a second plan for the same source.
+    def test_repository_pin_matches_current_image_inputs(self):
+        root = Path(__file__).resolve().parents[2]
+        _, digest = build_image.inputs_digest(build_image.source_inputs(root))
+        build_image.check_image_inputs_pin(root, digest)
+
+    def test_stale_pin_is_rejected_with_the_value_to_write(self):
+        root = Path(__file__).resolve().parents[2]
+        with self.assertRaisesRegex(ValueError, 'pi_image_inputs_pin_stale: write ' + 'a' * 64):
+            build_image.check_image_inputs_pin(root, 'a' * 64)
+
+    def test_pin_lives_inside_the_runner_source_digest(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'backend'))
+        from pi_runner import install_linux
+        runner = Path(install_linux.__file__).parent
+        self.assertTrue((runner / 'image-inputs.sha256').is_file())
+        self.assertEqual(build_image.IMAGE_INPUTS_PIN, 'backend/pi_runner/image-inputs.sha256')

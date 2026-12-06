@@ -81,6 +81,25 @@ def source_inputs(root):
     return files
 
 
+# The Pi runner source digest (backend/pi_runner/install_linux.py) decides
+# whether a Pi upgrade is a new plan. An image-only change would otherwise
+# keep the same digest and be refused as a second plan for one source, so the
+# image inputs are pinned inside backend/pi_runner and must match here.
+IMAGE_INPUTS_PIN = "backend/pi_runner/image-inputs.sha256"
+
+
+def inputs_digest(files):
+    manifest={name:hashlib.sha256(data).hexdigest() for name,data in files.items()}
+    return manifest,hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+
+def check_image_inputs_pin(root,inputs_sha256):
+    pin=root/IMAGE_INPUTS_PIN
+    pinned=pin.read_text(encoding='ascii').strip() if pin.is_file() else ''
+    if pinned!=inputs_sha256:
+        raise ValueError(f'pi_image_inputs_pin_stale: write {inputs_sha256} to {IMAGE_INPUTS_PIN}')
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--distribution',default='TERUISI-Pandas');parser.add_argument('--tag',required=True)
@@ -96,8 +115,8 @@ def main():
     root=Path(__file__).resolve().parents[2]
     files=source_inputs(root)
     lock=json.loads(files['containers/pi-agent/runtime-lock.json'])
-    input_manifest={name:hashlib.sha256(data).hexdigest() for name,data in files.items()}
-    inputs_sha256=hashlib.sha256(json.dumps(input_manifest,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    input_manifest,inputs_sha256=inputs_digest(files)
+    check_image_inputs_pin(root,inputs_sha256)
     assets={}
     for name in ['node','npm']:
         metadata=lock[name]
