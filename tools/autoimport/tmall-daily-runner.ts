@@ -208,6 +208,13 @@ const tmallDailyTerminalPatterns: readonly RegExp[] = terminalFailurePatterns
 
 const tmallDailyActiveManifestStopPattern = /仍有活动清单|不同协议的推广业务活动清单|禁止重新下载或创建任务/u;
 
+// tools/tmall-direct-product-master-export.ts:276/700/704 (direct M 恢复期间
+// 商品集合/查询模板变化、跨快照覆盖拒绝). An hourly retry would only
+// re-login and re-list the same changed 出售中 page, hitting the exact same
+// stop every time -- these need a human to inspect the activity manifest
+// first (12-05 丽力 M 失败即此类，判为普通失败被每小时空转重试).
+const tmallDailyItemsetChangedPattern = /恢复期间发生变化|拒绝继续补批|存在未完成的 MTOP 货品清单.*拒绝覆盖为/u;
+
 type ClassifiedFailure = { errorClass: string; needsHuman: boolean };
 
 /** 方案.md §4 item 4/5: classifies any error this attempt's work can throw
@@ -259,6 +266,13 @@ export function classifyTmallDailyFailure(error: unknown): ClassifiedFailure {
   // in the shared list; an hourly retry would only re-login and hit the same
   // stop, so they need a human to inspect the original task first.
   if (tmallDailyActiveManifestStopPattern.test(message)) {
+    return { errorClass: "TERMINAL_MANUAL_ACTION", needsHuman: true };
+  }
+  // direct M 恢复期间商品集合/查询模板发生变化，或跨快照覆盖被拒绝 -- same
+  // "needs a human to inspect the manifest first" treatment as the
+  // leftover-activity-manifest stops above, just a separate pattern since
+  // the Chinese wording does not share a common substring with those.
+  if (tmallDailyItemsetChangedPattern.test(message)) {
     return { errorClass: "TERMINAL_MANUAL_ACTION", needsHuman: true };
   }
   return { errorClass: tmallDailyGenericFailureCode, needsHuman: false };

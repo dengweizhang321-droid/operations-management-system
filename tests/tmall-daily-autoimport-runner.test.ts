@@ -181,6 +181,21 @@ test("天猫每日自动导入：classifyTmallDailyFailure 用真实中文文案
   assert.equal(classifyTmallDailyFailure(new Error("waiting_login：天猫店铺独立浏览器尚未登录千牛，请先在该浏览器完成登录后重试")).needsHuman, true);
 });
 
+test("天猫每日自动导入：classifyTmallDailyFailure 把 direct M 恢复期间商品集合/模板变化判为需人工（12-05 丽力 M 失败真实文案）", () => {
+  // tools/tmall-direct-product-master-export.ts:704 -- the exact real text
+  // from the 2026-12-05 丽力 M failure (active-tmall-lili.json), previously
+  // classified as an ordinary failure that an hourly retry just re-hit.
+  const itemsetChanged = classifyTmallDailyFailure(new Error("天猫出售中商品集合在 MTOP 导出恢复期间发生变化，拒绝继续补批"));
+  assert.equal(itemsetChanged.needsHuman, true);
+  assert.equal(itemsetChanged.errorClass, "TERMINAL_MANUAL_ACTION");
+  // tools/tmall-direct-product-master-export.ts:700 -- sibling stop for the
+  // MTOP list query template itself changing during resume.
+  assert.equal(classifyTmallDailyFailure(new Error("千牛出售中页面的 MTOP 查询模板在恢复期间发生变化")).needsHuman, true);
+  // tools/tmall-direct-product-master-export.ts:276 -- cross-snapshot
+  // overwrite refusal (resolveTmallDirectProductMasterSnapshotDate).
+  assert.equal(classifyTmallDailyFailure(new Error("存在未完成的 MTOP 货品清单 2026-12-01，拒绝覆盖为 2026-12-02")).needsHuman, true);
+});
+
 test("天猫每日自动导入：classifyTmallDailyFailure 把超时、502/503/504、网络、下载失败归为普通失败", () => {
   for (const message of [
     "天猫推广阶段超过 10 分钟未完成，已失败关闭",

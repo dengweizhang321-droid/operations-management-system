@@ -49,6 +49,8 @@ test("注册表：三条线、mutating 动作集合与动作表一致", () => {
   assert.deepEqual(CLOSURE_ADAPTERS.map(adapter => adapter.name), ["jd-logistics", "tmall-direct-master", "tmall-direct-promotion"]);
   for (const adapter of CLOSURE_ADAPTERS) for (const action of adapter.mutating) assert.ok(action in adapter.actions, `${adapter.name}/${action}`);
   assert.equal(CLOSURE_ADAPTERS[0]!.mutating.size, 0);
+  const master = CLOSURE_ADAPTERS.find(adapter => adapter.name === "tmall-direct-master")!;
+  assert.deepEqual([...master.mutating].sort(), ["abandon-batch-content-mismatch", "abandon-itemset-changed"]);
 });
 
 test("统一错误形态：缺参数、未知 pipeline、未知 action 都是 ok:false 且 exitCode=1", async () => {
@@ -123,6 +125,27 @@ test("tmall-direct-master：confirm 前比对活动清单摘要，不符拒绝�
     const reached = await runClosureAdmin([...args, "--confirm", "--expect-sha256", sha256("{\"anything\":1}"), "--reason", REASON]);
     assert.equal(reached.output.reason, "audit_identity");
     assert.equal(await readFile(active, "utf8"), "{\"anything\":1}");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("tmall-direct-master/abandon-itemset-changed：confirm 前比对活动清单摘要，不符拒绝且文件不动；无清单拒绝；正确摘要执行并留证据", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "closure-admin-master-itemset-"));
+  try {
+    const args = ["--pipeline", "tmall-direct-master", "--action", "abandon-itemset-changed", "--store-key", "tmall-yijiu", "--audit-directory", dir];
+    const missing = await runClosureAdmin([...args, "--confirm", "--expect-sha256", HEX, "--reason", REASON]);
+    assert.equal(missing.output.reason, "no_active_audit");
+    const active = activeAuditPath("tmall-yijiu", dir);
+    await writeFile(active, "{\"anything\":1}");
+    const mismatch = await runClosureAdmin([...args, "--confirm", "--expect-sha256", HEX, "--reason", REASON]);
+    assert.deepEqual([mismatch.exitCode, mismatch.output.ok, mismatch.output.reason], [1, false, "sha256_mismatch"]);
+    assert.equal(await readFile(active, "utf8"), "{\"anything\":1}");
+    // With the right digest the call reaches the (unchanged) master tool, which refuses on its own judgement.
+    const reached = await runClosureAdmin([...args, "--confirm", "--expect-sha256", sha256("{\"anything\":1}"), "--reason", REASON]);
+    assert.equal(reached.output.reason, "audit_identity");
+    assert.equal(await readFile(active, "utf8"), "{\"anything\":1}");
+    // dry-run surfaces the current digest as expectSha256, same convention as abandon-batch-content-mismatch.
+    const dry = await runClosureAdmin([...args, "--dry-run", "--reason", REASON]);
+    assert.equal(dry.output.reason, "audit_identity"); // this fixture audit is not a valid direct-M shape either way
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
