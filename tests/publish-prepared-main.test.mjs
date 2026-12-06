@@ -292,8 +292,10 @@ test('interrupted Pi image build keeps original preparation intent and is not re
 
 // The real (non-fixture) branch of buildPiImage spawns build_image.py directly;
 // these exercise its args construction without a real Python/WSL/Docker call.
-async function buildPiImageHarness(t,extra={}){
+async function buildPiImageHarness(t,extra={},{extraLabels={},lockCodexVersion}={}){
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'build-pi-image-'));
+ if(lockCodexVersion){await fs.mkdir(path.join(root,'containers','pi-agent'),{recursive:true});
+  await fs.writeFile(path.join(root,'containers','pi-agent','runtime-lock.json'),JSON.stringify({codex:{version:lockCodexVersion}}));}
  t.after(()=>fs.rm(root,{recursive:true,force:true}));
  const directory=path.join(root,'preparation');await fs.mkdir(directory,{recursive:true});
  const installed=path.join(root,'django','app');
@@ -305,7 +307,7 @@ async function buildPiImageHarness(t,extra={}){
   const output=args[args.indexOf('--output')+1];
   await fs.writeFile(output,JSON.stringify({version:'teruisi-pi-image-build-v1',sourceCommit:identity.commit,sourceTree:identity.tree,
    image,tag:args[args.indexOf('--tag')+1],inputsSha256:'e'.repeat(64),
-   labels:{'teruisi.pi.workspace':'2','teruisi.pi.native-capabilities':'1','teruisi.pi.local-restore':'1'}}),{flag:'wx'});
+   labels:{'teruisi.pi.workspace':'2','teruisi.pi.native-capabilities':'1','teruisi.pi.local-restore':'1',...extraLabels}}),{flag:'wx'});
   return {rawOutput:null,processEvidence:{fixture:true}};
  }};
  const transport={productionCommandArguments:(host,args)=>args,productionCommandEnvironment:()=>({})};
@@ -313,6 +315,14 @@ async function buildPiImageHarness(t,extra={}){
  const proof=await buildPiImage({source:root,identity,installed,directory,api,transport,...extra});
  return {capturedArgs:()=>capturedArgs,proof};
 }
+
+test('buildPiImage accepts the Codex label only when it matches the frozen runtime lock',async t=>{
+ const ok=await buildPiImageHarness(t,{},{extraLabels:{'teruisi.pi.codex':'0.172.0'},lockCodexVersion:'0.172.0'});
+ assert.equal(ok.proof.kind,'built');
+ await assert.rejects(buildPiImageHarness(t,{},{extraLabels:{'teruisi.pi.codex':'0.171.0'},lockCodexVersion:'0.172.0'}),/运行时锁不符/);
+ await assert.rejects(buildPiImageHarness(t,{},{extraLabels:{'teruisi.pi.codex':'latest'},lockCodexVersion:'0.172.0'}),/Codex标签无效/);
+ await assert.rejects(buildPiImageHarness(t,{},{extraLabels:{'teruisi.pi.other':'1'}}),/本地恢复协议标签/);
+});
 
 test('buildPiImage omits cache flags when no asset directory or uv wheel is configured',async t=>{
  const {capturedArgs,proof}=await buildPiImageHarness(t);

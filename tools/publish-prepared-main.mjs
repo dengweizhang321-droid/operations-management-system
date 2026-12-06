@@ -23,6 +23,7 @@ const read=async file=>JSON.parse(await fs.readFile(file,'utf8'));
 const noProgress={begin(){},complete(){},log(){},success(){}};
 const piImageProofName='PI-IMAGE.json';
 const piImageLabels={'teruisi.pi.workspace':'2','teruisi.pi.native-capabilities':'1','teruisi.pi.local-restore':'1'};
+const piCodexLabel='teruisi.pi.codex';
 const sha256Pattern=/^[a-f0-9]{64}$/;
 const piImagePattern=/^sha256:[a-f0-9]{64}$/;
 
@@ -32,7 +33,7 @@ export function piImageInputsChanged(request){
   typeof file==='string'&&roots.some(root=>file.startsWith(root))));
 }
 
-async function piImageProof(directory,identity){
+async function piImageProof(directory,identity,source){
  const file=path.join(directory,piImageProofName);
  const raw=await fs.readFile(file);
  assert.ok(raw.length<=16384,'Pi镜像准备回执超限');
@@ -41,7 +42,14 @@ async function piImageProof(directory,identity){
  assert.deepEqual({commit:proof.sourceCommit,tree:proof.sourceTree},identity,'Pi镜像准备回执的冻结源码不符');
  assert.match(proof.image??'',piImagePattern,'Pi镜像摘要缺失');
  assert.match(proof.inputsSha256??'',sha256Pattern,'Pi镜像输入摘要缺失');
- assert.deepEqual(proof.labels,piImageLabels,'Pi镜像缺少本地恢复协议标签');
+ const {[piCodexLabel]:codexLabel,...baseLabels}=proof.labels??{};
+ assert.deepEqual(baseLabels,piImageLabels,'Pi镜像缺少本地恢复协议标签');
+ // Optional Codex engine label; build_image.py already pins it to runtime-lock.
+ if(codexLabel!==undefined)assert.match(codexLabel,/^\d+\.\d+\.\d+$/,'Pi镜像Codex标签无效');
+ if(codexLabel!==undefined&&source){
+  const lock=JSON.parse(await fs.readFile(path.join(source,'containers','pi-agent','runtime-lock.json'),'utf8'));
+  assert.equal(codexLabel,lock.codex?.version,'Pi镜像Codex标签与运行时锁不符');
+ }
  return {kind:'built',image:proof.image,inputsSha256:proof.inputsSha256,receiptSha256:digest(raw)};
 }
 
@@ -100,7 +108,7 @@ export async function buildPiImage({source,identity,installed,directory,api,tran
   await fs.writeFile(path.join(directory,'pi-image-process.json'),JSON.stringify(observed.processEvidence??null)+'\n',{flag:'wx'});
   if(failure)throw failure;
  }
- return piImageProof(directory,identity);
+ return piImageProof(directory,identity,source);
 }
 // Worker source bindings persist the Windows spelling of one frozen source.
 // Normalize separators, dot segments and a trailing separator before binding,
