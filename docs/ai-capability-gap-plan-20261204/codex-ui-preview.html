@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Codex 试点前端静态预览（第五节 5.1-5.3）</title>
+<style>
+  :root { --brand:#2c8a56; --border:#e2e9e4; --muted:#6b7a71; --bg:#fafcfb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", "PingFang SC", sans-serif; background:#f3f5f4; color:#18291f; }
+  .wrap { max-width: 1120px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .note { color: var(--muted); font-size: 12.5px; margin: 0 0 18px; }
+  .layout { display:flex; border:1px solid var(--border); border-radius:12px; background:#fff; overflow:hidden; height: 640px; }
+  .history { width: 230px; border-right:1px solid var(--border); padding:12px; background:var(--bg); flex-shrink:0; }
+  .new-row { display:flex; gap:6px; }
+  .new-btn { flex:1; background:var(--brand); color:#fff; border:0; border-radius:7px; padding:8px 10px; font-size:13px; cursor:pointer; }
+  .engine-select { width:118px; border:1px solid var(--border); border-radius:7px; padding:0 6px; font-size:12px; background:#fff; }
+  .history-title { font-size:11px; color:var(--muted); margin:12px 0 6px; }
+  .history-row { padding:8px 9px; border-radius:7px; cursor:pointer; font-size:12.5px; margin-bottom:4px; }
+  .history-row.selected { background:#eef4f7; }
+  .engine-badge { display:inline-flex; align-items:center; margin-right:6px; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; color:#2b5c77; background:#eef4f7; border:1px solid #d6e4ec; vertical-align:middle; }
+  .history-row small { display:block; color:var(--muted); margin-top:2px; }
+  .conversation { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .conv-title { padding:14px 20px 8px; border-bottom:1px solid var(--border); }
+  .conv-title h2 { font-size:15px; margin:0; display:flex; align-items:center; }
+  .conv-title span { font-size:11.5px; color:var(--muted); }
+  .messages { flex:1; overflow:auto; padding:16px 20px; font-size:13px; }
+  .msg { margin-bottom:14px; max-width:720px; }
+  .msg .heading { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  .msg pre.plain { white-space:pre-wrap; overflow-wrap:anywhere; font-family:inherit; margin:0; background:#f6f8f7; border-radius:8px; padding:10px 12px; }
+  .exec { display:block; margin:10px 0; }
+  .exec code { display:inline-block; background:#f2f5f3; border-radius:4px; padding:2px 6px; font-family:Consolas,monospace; font-size:12px; }
+  .exit-badge { display:inline-flex; margin-left:8px; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; }
+  .exit-badge.ok { color:#1f7a44; background:#e8f5ec; border:1px solid #cbe6d4; }
+  .exit-badge.warn { color:#a4342d; background:#fbebe9; border:1px solid #f1cac5; }
+  .exec details { margin-top:4px; font-size:11px; }
+  .exec pre { background:#f2f5f3; border-radius:4px; padding:6px; font-size:11px; font-family:Consolas,monospace; white-space:pre-wrap; }
+  .exec-step { font-size:12px; color:var(--muted); margin: 4px 0; }
+  .usage-line { font-size:12px; color:var(--muted); }
+  .composer { border-top:1px solid var(--border); padding:10px 20px 14px; }
+  .composer textarea { width:100%; border:1px solid var(--border); border-radius:8px; padding:9px; font-size:13px; resize:none; height:52px; }
+  .toolbar { display:flex; align-items:center; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  .pill { border:1px solid var(--border); border-radius:999px; padding:5px 10px; font-size:12px; background:#fff; color:var(--muted); }
+  .pill.disabled { opacity:.45; text-decoration: line-through; }
+  .spacer { flex:1; }
+  .model-select { border:1px solid var(--border); border-radius:7px; padding:6px 8px; font-size:12px; min-width:220px; background:#fff; color:var(--muted); }
+  .send-btn { background:var(--brand); color:#fff; border:0; border-radius:8px; width:34px; height:34px; cursor:pointer; }
+  .close-btn { border:1px solid #f1cac5; color:#a4342d; background:#fff; border-radius:7px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  .hidden-note { margin: 10px 20px 0; font-size:11.5px; color:var(--muted); background:#f7f8f9; border-radius:8px; padding:8px 10px; }
+  .legend { margin-top:18px; font-size:12px; color:var(--muted); }
+  .legend code { background:#eef1ef; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Codex 试点 · 前端静态预览</h1>
+  <p class="note">静态稿，不连接任何真实接口；用于核对第五节 5.1–5.3 的交互与视觉效果。实际实现见 <code>app/ai-pi-agent-view.tsx</code>、<code>lib/ai/pi-live-text.ts</code>。</p>
+
+  <div class="layout">
+    <aside class="history">
+      <div class="new-row">
+        <button class="new-btn" type="button">＋ 新建任务</button>
+        <select class="engine-select"><option>Pi（默认）</option><option selected>Codex（试点）</option></select>
+      </div>
+      <div class="history-title">任务记录 2</div>
+      <div class="history-row selected"><strong><span class="engine-badge">Codex</span>直饮机近 30 天分析</strong><small>执行中</small></div>
+      <div class="history-row"><strong>吉客云库存复盘</strong><small>已完成</small></div>
+    </aside>
+
+    <main class="conversation">
+      <div class="conv-title">
+        <h2><span class="engine-badge">Codex</span>直饮机近 30 天分析</h2>
+        <span>执行中 · 环境代际 1 / 1 · 当前账号授权范围</span>
+      </div>
+      <div class="messages">
+        <div class="msg">
+          <div class="heading">我</div>
+          <pre class="plain">帮我分析直饮机近 30 天的销售和推广投产比。</pre>
+        </div>
+        <div class="msg">
+          <div class="heading">小特 · 智能体（Codex，纯文本渲染，不解析 Markdown）</div>
+          <div class="exec-step">#12 工具开始</div>
+          <span class="exec">
+            <code>$ rg "直饮机" sales_export.csv | head -n 20</code>
+            <span class="exit-badge ok">退出码 0</span>
+            <details><summary>输出</summary><pre>sku_1001,直饮机标准版,...
+sku_1002,直饮机旗舰版,...
+（末尾 40 行，默认折叠）</pre></details>
+          </span>
+          <div class="exec-step">#13 工具完成</div>
+          <span class="exec">
+            <code>$ python analyze_promotion_roi.py --days 30</code>
+            <span class="exit-badge warn">退出码 1</span>
+            <small>输出已截断</small>
+          </span>
+          <div class="exec-step">#14 用量</div>
+          <div class="usage-line">输入 18420（缓存 12000） · 输出 960</div>
+          <pre class="plain">正在执行……（逐字预览，未绑定 messageId 时清空，不与正式答案重复显示）</pre>
+        </div>
+      </div>
+      <div class="hidden-note">Codex 会话已隐藏：先计划后执行、技能选择、业务执行选项、插话/排队选择、子代理、会话树、压缩、依赖安装入口。权限固定为“授权内自动执行”。</div>
+      <div class="composer">
+        <textarea placeholder="描述需要分步执行的任务…（Codex 会话不支持 /技能）" disabled></textarea>
+        <div class="toolbar">
+          <span class="pill">上下文 42%</span>
+          <select class="model-select" disabled><option>没有 Responses 模型条目，请先在 AI 管理里配置</option></select>
+          <span class="pill">Thinking · High（minimal/low/medium/high/xhigh 与模型支持档位交集）</span>
+          <span class="spacer"></span>
+          <button class="close-btn" type="button">关闭环境</button>
+          <button class="send-btn" type="button">➤</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <p class="legend">
+    关闭环境点击后弹确认框：“关闭后此 Codex 会话不能继续，环境会被清理。” 确认后调用控制命令 <code>close</code>（对应 <code>backend/ai_assistant/pi_workspace.py</code> 的 <code>close_codex_session</code>）。<br/>
+    过程区事件按 <code>data.name</code> 分支：<code>exec_command</code> 显示命令与退出码徽标、输出折叠于 <code>&lt;details&gt;&lt;pre&gt;</code> 最多末尾 40 行；<code>system_tool</code> 显示“系统数据：工具名”；<code>file_change</code> 逐条显示 kind 和 path；<code>usage</code> 显示“输入 N（缓存 M）· 输出 K”。全部纯文本渲染，不使用 <code>dangerouslySetInnerHTML</code>，不解析 Markdown。
+  </p>
+</div>
+</body>
+</html>

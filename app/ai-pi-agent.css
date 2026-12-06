@@ -182,3 +182,21 @@
 .ai-pi-question-option textarea { min-height:65px; margin-top:6px; box-sizing:border-box; }
 
 .ai-pi-branch-note { margin:4px 24px; padding:6px 9px; font-size:11px; line-height:1.5; color:var(--color-text-muted); background:var(--color-bg-subtle,#f7f8f9); flex-shrink:0; }
+
+/* Codex pilot (contract 5.2/5.3): engine picker, badges, process rendering. */
+.ai-pi-new-session-row { display:flex; gap:6px; align-items:center; }
+.ai-pi-new-session-row .ai-workbench-new { flex:1; min-width:0; }
+.ai-pi-new-session-engine { width:128px; flex-shrink:0; }
+.ai-pi-engine-badge { display:inline-flex; align-items:center; margin-right:6px; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; letter-spacing:.02em; color:#2b5c77; background:#eef4f7; border:1px solid #d6e4ec; vertical-align:middle; }
+.ai-pi-close-env { color:#a4342d; }
+.ai-pi-close-env:hover:not(:disabled) { color:#842620; }
+.ai-pi-process-exec,.ai-pi-process-system,.ai-pi-process-files { display:block; }
+.ai-pi-process-exec code { display:inline-block; max-width:100%; overflow-wrap:anywhere; background:var(--color-bg-subtle,#f2f5f3); border-radius:4px; padding:2px 6px; font-family:var(--font-family-mono,Consolas,monospace); }
+.ai-pi-exit-badge { display:inline-flex; margin-left:8px; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; }
+.ai-pi-exit-badge.is-ok { color:#1f7a44; background:#e8f5ec; border:1px solid #cbe6d4; }
+.ai-pi-exit-badge.is-warn { color:#a4342d; background:#fbebe9; border:1px solid #f1cac5; }
+.ai-pi-process-exec details,.ai-pi-process-system details { margin-top:4px; }
+.ai-pi-process-exec pre,.ai-pi-process-system pre { max-height:260px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font-size:11px; font-family:var(--font-family-mono,Consolas,monospace); background:var(--color-bg-subtle,#f2f5f3); border-radius:4px; padding:6px; }
+.ai-pi-process-files code { display:inline-block; margin:2px 6px 2px 0; overflow-wrap:anywhere; }
+.ai-pi-process-error { display:block; color:#a4342d; margin-top:2px; }
+.ai-pi-plain-text { white-space:pre-wrap; overflow-wrap:anywhere; font-family:inherit; margin:0; }
