@@ -397,15 +397,15 @@ test("运营系统在左侧自动化中心受控嵌入天猫 n8n 画布", async 
   assert.ok(dashboardNavigation >= 0 && workflowNavigation >= 0);
   assert.match(page, /n8n_workflows: \(\{ currentUser, moduleView, onModuleViewChange \}\) => <N8nWorkflowView currentUser=\{currentUser\} moduleView=/);
   assert.match(view, /tmall-yijiu-direct-pm-candidate\.workflow\.json/);
-  assert.match(view, /jackyun-five-dataset-api\.workflow\.json/);
-  assert.match(view, /A → B → C → D → E/);
-  assert.match(view, /五表全部下载并通过校验后才开始导入/);
+  assert.doesNotMatch(view, /jackyun-five-dataset-api\.workflow\.json/);
+  assert.doesNotMatch(view, /A → B → C → D → E/);
+  assert.doesNotMatch(view, /五表全部下载并通过校验后才开始导入/);
   assert.match(view, /jd-multi-store-daily\.workflow\.json/);
   assert.match(view, /http:\/\/localhost:5678\/workflow\//);
   assert.match(view, /canManageN8nWorkflow\(currentUser\?\.role\)/);
   assert.match(view, /workflowEditorReady \? <div className="n8n-frame-shell">/);
   assert.match(view, /iframeTitle: "天猫店铺数据导入 n8n 工作流"/);
-  assert.match(view, /iframeTitle: "吉客云导入系统 n8n 工作流"/);
+  assert.doesNotMatch(view, /iframeTitle: "吉客云导入系统 n8n 工作流"/);
   assert.match(view, /iframeTitle: "京东多店铺商品数据统一下载与导入 n8n 工作流"/);
   assert.match(view, /sandbox="allow-downloads[^"]+allow-scripts"/);
   assert.match(view, /账号、密码、Cookie、Token 和 Session 均不进入运营系统/);
@@ -415,7 +415,7 @@ test("运营系统在左侧自动化中心受控嵌入天猫 n8n 画布", async 
   assert.match(view, /A → B → C → P → M/);
   assert.match(view, /商品推广报表/);
   assert.match(view, /scheduleMetric: "11:00"/);
-  assert.match(view, /jackyun:[\s\S]*?scheduleMetric: "00:10"/);
+  assert.doesNotMatch(view, /jackyun:[\s\S]*?scheduleMetric: "00:10"/);
   assert.match(view, /scheduleTriggerLabel: "每天"/);
   assert.match(view, /scheduleMetric: "10:00"/);
   assert.match(view, /\{config\.scheduleMetric\} \{config\.scheduleTriggerLabel\}/);
