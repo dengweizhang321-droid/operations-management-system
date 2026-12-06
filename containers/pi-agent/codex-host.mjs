@@ -242,16 +242,25 @@ function writeRecord(stream, record) {
   stream.write(JSON.stringify(record) + '\n');
 }
 
-// Third review item 1: consumes exactly one LF-terminated plain-text line
-// from `stream` (codex-reaper.py's own priming line, never a JSON codex
-// --json event -- read before this stream is ever handed to
-// createLineReader) and calls `onLine` with it, then re-emits whatever
-// bytes arrived after that first newline as ordinary 'data' events so a
-// subsequent createLineReader(stream, ...) call sees them. Bounded the
-// same way createLineReader is, so a reaper that never sends the expected
-// prelude (or sends something unbounded) cannot grow memory without limit
-// -- reported as a protocol error via `onError` instead.
-function readOnePreludeLine(stream, onLine, onError, maxLine = 4096) {
+// Fourth review item (2026-12-06): consumes exactly one LF-terminated
+// plain-text line from `stream` -- codex-reaper.py's own priming line,
+// written to its fd 3, never to stdout. The third review's original design
+// read this same line off the reaper's stdout, ahead of handing that
+// stream to createLineReader; that raced codex itself, which inherits the
+// very same stdout and starts writing its own --json event stream (first
+// line always thread.started) the instant exec() replaces the forked
+// child, with no guarantee the parent reaper's priming write landed first
+// or even on its own line. Reading it off a dedicated fd instead removes
+// the race entirely: nothing but the reaper's own parent half ever writes
+// to fd 3, and codex never even has that fd open (codex-reaper.py closes
+// it in the forked child before exec). Bounded the same way
+// createLineReader is (default 64 bytes -- a decimal pid plus newline
+// never needs more), so a reaper that never sends the expected prelude (or
+// sends something unbounded) cannot grow memory without limit -- reported
+// as a protocol error via `onError` instead. Unlike the old stdout-sharing
+// version, there is no "remainder" to re-emit: this stream carries nothing
+// but the prelude, never codex's own --json events.
+function readOnePreludeLine(stream, onLine, onError, maxLine = 64) {
   let buffer = Buffer.alloc(0);
   let settled = false;
   function onData(chunk) {
@@ -265,11 +274,11 @@ function readOnePreludeLine(stream, onLine, onError, maxLine = 4096) {
     settled = true;
     stream.off('data', onData);
     const line = buffer.subarray(0, newline).toString('utf8');
-    const remainder = buffer.subarray(newline + 1);
     onLine(line);
-    if (remainder.length) stream.emit('data', remainder);
   }
   stream.on('data', onData);
+  stream.on('error', () => { if (!settled) { settled = true; onError(new Error('prelude_stream_error')); } });
+  stream.on('close', () => { if (!settled) { settled = true; onError(new Error('prelude_stream_closed_without_line')); } });
 }
 
 // Third review item 1: codex-reaper.py now puts itself and codex in two
@@ -628,6 +637,16 @@ export async function init(bootstrapInit, deps = {}) {
     // under-`node` stand-in directly, unwrapped, on any host OS.
     const command = spawnViaReaper ? reaperPython : codexCommand;
     const spawnArgs = spawnViaReaper ? [reaperScript, codexCommand, ...codexPrefix, ...args] : [...codexPrefix, ...args];
+    // Fourth review (2026-12-06): when spawnViaReaper, a fourth stdio pipe
+    // (fd 3 in the reaper's own process) carries codex-reaper.py's priming
+    // line, so stdout never has to -- the race the third review's design
+    // had (codex inherits the same stdout the reaper primes, and starts
+    // writing its own --json event stream the instant exec() replaces the
+    // forked child, with no ordering guarantee against the parent
+    // reaper's own priming write) is gone because nothing but the prelude
+    // ever travels over this pipe. spawnViaReaper:false keeps the original
+    // three-pipe shape; every existing test using the fake-codex-under-
+    // `node` stand-in never passes a fourth element to stdio and needs none.
     const child = spawn(command, spawnArgs, {
       cwd: paths.work,
       detached: process.platform !== 'win32',
@@ -639,33 +658,37 @@ export async function init(bootstrapInit, deps = {}) {
         LANG: 'C.UTF-8',
         TERUISI_LOCAL_TOKEN: token,
       },
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: spawnViaReaper ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
     });
     // codexPid starts null; spawnViaReaper:false (every existing unit test)
     // means child.pid already *is* codex's real pid, known immediately.
     // spawnViaReaper:true (production) means child is the reaper, and
     // codexPid is filled in asynchronously once its priming line arrives
-    // below (readOnePreludeLine), via setCodexPid()/onCodexPidKnown().
+    // on child.stdio[3] (readOnePreludeLine below), via
+    // setCodexPid()/onCodexPidKnown().
     currentTurn = { turnId, child, codexPid: spawnViaReaper ? null : child.pid, stderrBytes: 0, settled: false };
     codexPidWaiters = [];
     child.stdin.write(prompt == null ? '' : String(prompt));
     child.stdin.end();
-    const startJsonReader = () => createLineReader(child.stdout, (event) => {
+    // codex's own --json event stream starts on child.stdout from the very
+    // first byte in both modes now: spawnViaReaper:true no longer shares
+    // that stream with any priming line (fourth review), so the JSON line
+    // reader can always be started immediately instead of waiting on the
+    // prelude first.
+    createLineReader(child.stdout, (event) => {
       writeRecord(stdout, { t: 'codex_event', turnId, event });
     }, () => sendHostError('codex_stdout_protocol_error'));
     if (spawnViaReaper) {
-      // Third review item 1: codex-reaper.py's own priming line
-      // (PROTOCOL_LINE_PREFIX + its forked codex pid) is consumed here,
-      // before this stream is ever handed to the --json line reader, so
-      // it can never be mistaken for a codex_event.
-      readOnePreludeLine(child.stdout, (line) => {
-        const match = /^codex-reaper-pid:(\d+)$/.exec(line);
+      // Fourth review: codex-reaper.py's own priming line (its forked
+      // codex pid, newline-terminated) arrives on child.stdio[3], a
+      // dedicated side channel never shared with codex's own stdout --
+      // read independently of, and concurrently with, the JSON reader
+      // started just above.
+      readOnePreludeLine(child.stdio[3], (line) => {
+        const match = /^(\d+)$/.exec(line);
         if (!match) { sendHostError('codex_reaper_prelude_invalid'); return; }
         setCodexPid(Number(match[1]));
-        startJsonReader();
       }, () => sendHostError('codex_reaper_prelude_invalid'));
-    } else {
-      startJsonReader();
     }
     child.stderr.on('data', (chunk) => {
       currentTurn && (currentTurn.stderrBytes += chunk.length);

@@ -88,19 +88,46 @@ process.stdin.on('end', () => {
 // shape codex-reaper.py's own os.execvp(argv[1], argv[1:]) forwarding
 // provides, enough to prove codex-host.mjs builds the wrapped argv
 // correctly without needing a real Linux subreaper on this host OS.
+// Fourth review item (2026-12-06): mirrors codex-reaper.py's own priming
+// line on fd 3 (never stdout -- see codex-host.mjs's own readOnePreludeLine
+// comment for why stdout is no longer safe to share with codex's own
+// --json event stream), so codex-host.mjs's fd-3 prelude codepath is
+// exercised the same way it is in production. This stand-in spawns the
+// real fake-codex child with its own stdout wired straight to this
+// process's own stdout (`inherit`), not piped through this script at all,
+// so there is zero added delay between the fake codex's first write and
+// the parent's own fd-3 write below -- the worst-case ordering for the
+// race this review fixes, deliberately reproduced rather than avoided.
+// Node has no process.stdio[] array inside the running process itself
+// (only the parent's ChildProcess object exposes one); a fd beyond 0/1/2
+// is written with a raw fs call against the numeric fd instead, the same
+// way codex-reaper.py's own sys.stdout.write-equivalent for fd 3
+// (os.fdopen(3, 'w')) is a thin wrapper over the raw fd, not a named
+// stream object Node happens to pre-create.
 const FAKE_REAPER_SOURCE = `
 import { spawn } from 'node:child_process';
+import { writeSync, closeSync } from 'node:fs';
 const [command, ...rest] = process.argv.slice(2);
-const child = spawn(command, rest, { stdio: ['inherit', 'pipe', 'inherit'] });
-// Third review item 1: mirrors codex-reaper.py's own priming line
-// (PROTOCOL_LINE_PREFIX + its forked codex pid) so codex-host.mjs's
-// readOnePreludeLine codepath is exercised the same way it is in
-// production, before this stand-in forwards the rest of codex's real
-// stdout untouched.
-process.stdout.write('codex-reaper-pid:' + child.pid + '\\n');
-child.stdout.pipe(process.stdout);
+const child = spawn(command, rest, { stdio: ['inherit', 'inherit', 'inherit'] });
+writeSync(3, child.pid + '\\n');
+closeSync(3);
 child.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 0));
 child.on('error', () => process.exit(70));
+`;
+
+// Fourth review item (2026-12-06), race reproduction: writes its first
+// --json event line (thread.started, exactly like real codex-cli) to
+// stdout synchronously, in the very first tick after exec'ing/starting --
+// no stdin read, no setImmediate/setTimeout, nothing that could let the
+// fake reaper's own fd-3 priming write land first "by accident" on a slow
+// machine. This is the worst case the third review's stdout-sharing
+// design actually hit in production: codex writing before the reaper's
+// own priming write ever reaches the pipe. Exits immediately after, so a
+// test driving this through the host still gets a clean turn_exit.
+const FAKE_CODEX_IMMEDIATE_WRITE_SOURCE = `
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'immediate-race-thread' }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: {} }) + '\\n');
+process.exit(0);
 `;
 
 function makeFixture() {
@@ -109,8 +136,10 @@ function makeFixture() {
   writeFileSync(fakeCodexPath, FAKE_CODEX_SOURCE);
   const fakeReaperPath = path.join(dir, 'fake-reaper.mjs');
   writeFileSync(fakeReaperPath, FAKE_REAPER_SOURCE);
+  const fakeImmediateCodexPath = path.join(dir, 'fake-codex-immediate.mjs');
+  writeFileSync(fakeImmediateCodexPath, FAKE_CODEX_IMMEDIATE_WRITE_SOURCE);
   const workspaceRoot = path.join(dir, 'workspace');
-  return { dir, fakeCodexPath, fakeReaperPath, workspaceRoot };
+  return { dir, fakeCodexPath, fakeReaperPath, fakeImmediateCodexPath, workspaceRoot };
 }
 
 function cleanupFixture(fixture) {
@@ -209,6 +238,42 @@ test('spawnViaReaper wraps the real codex command through the reaper script, cod
     const message = host.records.find((r) => r.t === 'codex_event' && r.event.type === 'item.completed');
     assert.equal(message.event.item.text, 'fake-reply:hello');
   } finally { cleanupFixture(fixture); }
+});
+
+test('spawnViaReaper: the prelude (fd 3) is never lost or corrupted even when codex writes its first --json event in the same tick it starts, repeated 50 times', async () => {
+  // Fourth review item (2026-12-06): this is the exact race the third
+  // review's stdout-sharing prelude design hit in production -- codex
+  // inherits the same stdout the reaper primes, and starts writing its
+  // own --json event stream the instant exec() replaces the forked
+  // child, with no ordering guarantee against the parent reaper's own
+  // priming write landing first. FAKE_CODEX_IMMEDIATE_WRITE_SOURCE writes
+  // its first event synchronously with no setImmediate/stdin-wait, the
+  // worst case for that race. Moving the prelude to its own fd (fd 3)
+  // means this can never race at all -- repeated 50 times (no sleeps) to
+  // give any remaining timing sensitivity every chance to show up.
+  for (let i = 0; i < 50; i++) {
+    const fixture = makeFixture();
+    // Swap in the immediate-write fake codex for this run before starting
+    // the host -- startHost reads fixture.fakeCodexPath synchronously
+    // while building codexBinary, so the override must happen first.
+    fixture.fakeCodexPath = fixture.fakeImmediateCodexPath;
+    try {
+      const host = await startHost(fixture, {
+        spawnViaReaper: true,
+        reaperPython: process.execPath,
+        reaperScript: fixture.fakeReaperPath,
+      });
+      await waitFor(host.records, (r) => r.t === 'host_ready');
+      host.write({ t: 'turn_start', turnId: `op-${i}`, threadId: null, prompt: 'hello', model: {} });
+      const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === `op-${i}`, { timeoutMs: 5000 });
+      assert.equal(exit.code, 0, `iteration ${i}: codex must exit 0`);
+      assert.ok(!host.records.some((r) => r.t === 'host_error' && r.code === 'codex_reaper_prelude_invalid'),
+        `iteration ${i}: prelude must never be reported invalid`);
+      const started = host.records.find((r) => r.t === 'codex_event' && r.turnId === `op-${i}` && r.event.type === 'thread.started');
+      assert.ok(started, `iteration ${i}: the first --json event (thread.started) must not be lost`);
+      assert.equal(started.event.thread_id, 'immediate-race-thread', `iteration ${i}: the first event's content must be intact`);
+    } finally { cleanupFixture(fixture); }
+  }
 });
 
 test('spawnViaReaper:false (the default in this suite) spawns the fake codex directly, with no reaper in the argv at all', async () => {

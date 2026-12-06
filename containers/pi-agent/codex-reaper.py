@@ -11,7 +11,16 @@ instead of only being able to SIGKILL and then never reap them (see
 codex-host.mjs's own sweepStrayProcesses/countZombieProcesses comments for
 why pure Node cannot do this itself).
 
-Third review (2026-12-06), four corrections to the first draft:
+Third review (2026-12-06), four corrections to the first draft; fourth
+review (2026-12-06, same day) fixes a race the third review's own prelude
+design had: codex inherits the same stdout this process primes, and starts
+writing its own --json event stream (its first line is always
+thread.started) the moment exec() replaces this forked child -- there was
+no ordering guarantee the priming line written by *this* (parent) process
+landed in the pipe before codex's own first line did, or even that the two
+did not interleave mid-line. The priming line now goes out a dedicated
+side-channel fd (fd 3) instead of stdout, so stdout carries nothing but
+codex's own bytes from the very first one.
 
 1. Process-group isolation. This process puts itself in its own new
    session/process group (os.setsid()) before forking codex, and puts
@@ -19,8 +28,8 @@ Third review (2026-12-06), four corrections to the first draft:
    calls os.setpgid(0, 0) before exec'ing). codex-host.mjs's killGroup()
    therefore targets codex's own group (the pid Node tracks is this
    reaper's pid; codex-host.mjs reads back the real codex pid once, from
-   this process's own stdout prelude, to compute the group it actually
-   needs to signal -- see PROTOCOL_LINE_PREFIX below) and never reaches
+   this process's own fd 3 prelude, to compute the group it actually
+   needs to signal -- see the fourth-review note above) and never reaches
    this reaper process itself. A forceful SIGKILL at the abort-grace
    timeout, or on the stderr-limit path, can now never kill this reaper
    out from under its own cleanup.
@@ -66,19 +75,27 @@ Third review (2026-12-06), four corrections to the first draft:
 Usage: codex-reaper.py <codex-binary> [codex-args...]
 Stdin/stdout/stderr are inherited as-is by codex (codex-host.mjs sets up
 the pipes on *this* process when it spawns it; this process never creates
-a second layer of piping for codex). Before running codex, this process
-writes one priming line to its own stdout (PROTOCOL_LINE_PREFIX + the
-forked codex pid, newline-terminated) so codex-host.mjs can read back the
-real codex pid and compute the process group to signal -- this line is
-consumed by codex-host.mjs before its own codex-bridge-v1 line reader ever
-starts on this stream, so it is never mistaken for a `--json` event line.
-Exit code mirrors the real codex's exit status/signal (128+signum on a
-signal-terminated exit, matching shell convention), matching what
-codex-host.mjs's child.on('close') already expects from the process it
-spawned directly.
+a second layer of piping for codex). Fourth review (2026-12-06): the
+priming line (the forked codex pid, newline-terminated) is written to fd 3,
+a side channel codex-host.mjs opens as a fourth stdio pipe specifically for
+this -- never to stdout, which codex itself starts writing `--json` event
+lines to the instant exec() replaces this forked child, with no ordering
+guarantee against whatever this (parent) process might still be writing to
+that same shared pipe. fd 3 is closed before codex is exec'ed (never
+inherited by codex itself; see become_subreaper()'s caller in main() and
+the child branch below), so codex never sees it and stdout carries nothing
+but codex's own bytes from its very first line. If fd 3 is not open (e.g.
+this script run directly, outside codex-host.mjs's four-pipe spawn, as the
+unit tests do by never calling main()) the prelude write is skipped
+entirely rather than falling back to stdout -- a silent fallback would
+reintroduce exactly the race this review fixes for any caller that forgot
+to wire fd 3 up. Exit code mirrors the real codex's exit status/signal
+(128+signum on a signal-terminated exit, matching shell convention),
+matching what codex-host.mjs's child.on('close') already expects from the
+process it spawned directly.
 
 Contract: docs/ai-capability-gap-plan-20261204/CODEX-PILOT-CONTRACT.md
-section 2.6 (known-limitation item 3), third review.
+section 2.6 (known-limitation item 3), third/fourth review.
 """
 import os
 import re
@@ -99,10 +116,11 @@ REAP_POLL_INTERVAL_S = 0.02
 # kernel's own scheduling latency in delivering it and running the exit
 # path, not any real amount of process shutdown work.
 KILL_DRAIN_TIMEOUT_S = 5.0
-# Prelude line prefix codex-host.mjs looks for on this process's own
-# stdout before it starts treating further lines as codex's own --json
-# event stream.
-PROTOCOL_LINE_PREFIX = 'codex-reaper-pid:'
+# fd 3: the side-channel codex-host.mjs opens as a fourth stdio pipe purely
+# to read this process's priming line back, never shared with stdout (see
+# the fourth-review module docstring note for why stdout itself is no
+# longer safe to use for this).
+PRELUDE_FD = 3
 
 
 def become_subreaper():
@@ -264,9 +282,19 @@ def main():
         # Child: its own new process group (separate from this reaper's),
         # so codex-host.mjs's killGroup(codexPgid, signal) reaches codex
         # and everything it spawns without ever reaching this reaper.
-        # Then exec the real codex, inheriting stdin/stdout/stderr
-        # directly (no pipe layer added here) and the exact argv/env this
-        # process itself was given.
+        # Fourth review: fd 3 (the prelude side channel) is closed here,
+        # before exec, so codex itself never inherits it -- codex has no
+        # business writing to, or even knowing about, the channel this
+        # reaper uses to tell codex-host.mjs its pid. Closing (rather than
+        # just leaving O_CLOEXEC unset and hoping) is the simplest correct
+        # choice: this fd is only ever meaningful to the parent half below,
+        # never to codex, and a close() that fails because fd 3 was never
+        # open to begin with (see the no-fd-3 fallback note below) is
+        # harmless.
+        try:
+            os.close(PRELUDE_FD)
+        except OSError:
+            pass
         os.setpgid(0, 0)
         try:
             os.execvp(sys.argv[1], sys.argv[1:])
@@ -275,14 +303,34 @@ def main():
             os._exit(70)
         os._exit(70)  # unreachable; execvp either replaces the process or raises
 
-    # Priming line: codex-host.mjs reads exactly one line from this
-    # process's stdout before switching into its own codex-bridge-v1
-    # --json line reader, so it learns the real codex pid (hence its
-    # process group, which os.setpgid(0, 0) above just made equal to that
-    # pid) without this reaper needing any other side channel back to
-    # Node.
-    sys.stdout.write(f'{PROTOCOL_LINE_PREFIX}{codex_pid}\n')
-    sys.stdout.flush()
+    # Priming line (fourth review): written to fd 3, never to stdout --
+    # codex itself starts writing its own --json event stream to stdout
+    # the instant exec() above replaces the forked child, with no
+    # ordering guarantee against this write, so sharing stdout for both
+    # was the race this review fixes. codex-host.mjs opens fd 3 as a
+    # fourth stdio pipe specifically to read this one line back (the real
+    # codex pid, hence its process group, which os.setpgid(0, 0) above
+    # just made equal to that pid), then this process closes its own end
+    # so the host side sees EOF on that pipe once the line has been sent.
+    #
+    # fd 3 not being open at all (ValueError: a Python file object cannot
+    # be constructed from a closed/invalid fd, or OSError: EBADF from the
+    # low-level write) means this script was run outside
+    # codex-host.mjs's four-pipe spawn contract -- e.g. directly, as the
+    # unit tests do by importing this module without ever calling main().
+    # Chosen behavior: skip the write silently and continue: the reaper's
+    # actual job (subreaper + reap-on-exit) does not depend on the
+    # prelude at all, and a caller that genuinely needs the pid (i.e.
+    # codex-host.mjs itself) always does supply fd 3, so there is no
+    # production path where silently continuing here hides a real
+    # problem from codex-host.mjs's own side, which still fails closed
+    # (codex_reaper_prelude_invalid) if its own fd 3 read does not get a
+    # well-formed line in time.
+    try:
+        with os.fdopen(PRELUDE_FD, 'w') as prelude:
+            prelude.write(f'{codex_pid}\n')
+    except OSError:
+        pass
 
     codex_status = None
 
