@@ -1401,6 +1401,26 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
     `data`/`event` wrapper), matching the existing codex_usage/tool_* event
     shapes already used by pi_runner/test_codex.py's own map_event tests.
     """
+    def codex_running(self, **kwargs):
+        # Codex-only tool fields are stored only for Codex sessions.
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses"})
+        self.model.save(update_fields=["generation_options_json"])
+        session_id = self.session(engine="codex")
+        return self.running(session_id=session_id, modelId=self.model.id, **kwargs)
+
+    def test_pi_system_tool_event_keeps_name_only(self):
+        # Pi zero-regression: Pi's central tool is also named system_tool;
+        # its arguments/result must not be stored in the event table.
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op,
+            {"type": "tool_execution_end", "toolName": "system_tool", "toolCallId": "c1",
+             "result": {"content": [{"type": "text", "text": "x" * 50000}], "details": {}}})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        end = [e["data"] for e in items if e["type"] == "tool_end"][0]
+        self.assertEqual(end, {"name": "system_tool"})
+
     def events_page(self, op, *records):
         from . import pi_worker as worker
         base = worker.identity(op)
@@ -1408,7 +1428,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_exec_command_start_and_end_carry_command_exit_code_and_output(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op,
             {"type": "tool_execution_start", "toolName": "exec_command", "toolCallId": "c1", "command": "ls -la"},
             {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1", "command": "ls -la",
@@ -1426,7 +1446,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_exec_command_truncates_long_command_and_output_tail(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         long_command = "x" * 5000
         long_output = "o" * 10000 + "TAIL-MARKER"
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1",
@@ -1446,7 +1466,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_exec_command_short_output_carries_no_truncated_marker(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1",
             "command": "ls", "output": "short output", "exitCode": 0, "status": "completed"})
         worker.ingest(op, page)
@@ -1457,7 +1477,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_exec_command_non_int_exit_code_becomes_null(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "exec_command", "toolCallId": "c1",
             "command": "x", "output": "", "exitCode": None, "status": "aborted"})
         worker.ingest(op, page)
@@ -1467,7 +1487,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_file_change_carries_truncated_changes_list(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         changes = [{"path": f"/workspace/work/file{i}.txt", "kind": "modified"} for i in range(60)]
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "file_change", "changes": changes})
         worker.ingest(op, page)
@@ -1479,7 +1499,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_file_change_path_is_truncated(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "file_change",
             "changes": [{"path": "p" * 1000, "kind": "added"}]})
         worker.ingest(op, page)
@@ -1489,7 +1509,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_system_tool_carries_server_arguments_result_and_error(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op,
             {"type": "tool_execution_start", "toolName": "system_tool", "name": "get_data_freshness",
              "server": "teruisi", "arguments": {"dataset": "pi_netshop_product_daily"}},
@@ -1510,7 +1530,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_system_tool_error_is_recorded_as_text_only(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
             "server": "teruisi", "arguments": {}, "result": None,
             "error": {"code": "service_unavailable", "message": "读取失败"}, "status": "failed"})
@@ -1529,7 +1549,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         # one event, with no retry of its own. Now truncated to a bounded
         # preview and marked, instead of ever raising.
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         long_query = "x" * (9 * 1024)
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
             "server": "teruisi", "arguments": {"queryJson": long_query}, "result": None, "status": "failed"})
@@ -1543,7 +1563,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_system_tool_oversized_result_is_truncated_not_raised(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         long_result = {"content": [{"type": "text", "text": "y" * (40000)}]}
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "query_system_dataset",
             "server": "teruisi", "arguments": {}, "result": long_result, "status": "completed"})
@@ -1561,7 +1581,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         # through unchanged (no spurious truncated wrapper on an ordinary
         # result).
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "tool_execution_end", "toolName": "system_tool", "name": "get_data_freshness",
             "server": "teruisi", "arguments": {"dataset": "pi_netshop_product_daily"},
             "result": {"content": [{"type": "text", "text": "ok"}]}, "status": "completed"})
@@ -1573,7 +1593,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_codex_usage_recorded_as_usage_event_not_billed(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "codex_usage", "usage": {"input_tokens": 100, "cached_input_tokens": 10,
             "output_tokens": 50, "reasoning_tokens": 5}})
         worker.ingest(op, page)
@@ -1586,7 +1606,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_codex_zombie_alert_is_only_archived(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "codex_zombie_alert", "code": "codex_zombie_threshold_exceeded", "count": 3})
         worker.ingest(op, page)
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
@@ -1609,7 +1629,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         # provider confirmation), this existing mechanism is sufficient --
         # no new messageId plumbing is needed through map_event/ingest().
         from .pi_public_text import PublicText
-        op, _ = self.running()
+        op, _ = self.codex_running()
         with mutation():
             public = PublicText(op, "req-1:0")
             public.append("最终回答")
@@ -1623,7 +1643,7 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
 
     def test_assistant_message_without_matching_provider_text_end_has_no_messageid(self):
         from . import pi_worker as worker
-        op, _ = self.running()
+        op, _ = self.codex_running()
         page = self.events_page(op, {"type": "assistant_message", "text": "未经旁路的回答"})
         worker.ingest(op, page)
         items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]

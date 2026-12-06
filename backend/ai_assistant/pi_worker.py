@@ -295,6 +295,10 @@ def ingest(op, result):
         if current.lease_token != op.lease_token:
             raise AiError("Pi worker 租约失效", "pi_runner_unknown", 409)
         session = PiSession.objects.select_for_update().get(pk=op.session_id)
+        from .pi_codex import engine_for
+        # Pi's own central tool is also named system_tool; only Codex
+        # sessions store tool arguments/results, Pi keeps {"name"} only.
+        codex_session = engine_for(session) == "codex"
         for value in values:
             if not isinstance(value, dict) or type(value.get("eventSeq")) is not int:
                 raise AiError("PiRunner 事件标识无效", "pi_runner_unknown", 503)
@@ -337,7 +341,8 @@ def ingest(op, result):
                         record_runner_answer(session, current, txt)
             elif kind in {"tool_execution_start", "tool_execution_end"}:
                 from .policy import passive as _passive_tool_event
-                event_data = {"name": str(data.get("toolName", ""))[:160], **_codex_tool_event_extra(data)}
+                event_data = {"name": str(data.get("toolName", ""))[:160],
+                              **(_codex_tool_event_extra(data) if codex_session else {})}
                 _passive_tool_event(event_data, 64 * 1024)
                 service.event(session, "tool_start" if kind.endswith("start") else "tool_end", event_data, current)
             elif kind == "workspace_ui":
