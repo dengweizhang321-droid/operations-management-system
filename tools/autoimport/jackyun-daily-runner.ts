@@ -40,17 +40,11 @@ type JackyunImportCheckpoint = { version: "jackyun-import-checkpoint-v1"; identi
   stage: "uploading" | "complete_intent" | "committed"; uploadId: string | null; batchId: string | null };
 
 /** 反审阻断1 修复: a non-n8n `RecoveryRequest` of `kind: "new"` -- the only
- * variant that needs no execution-id fields at all (`parseRecoveryRequest`
- * only requires `exact(v, ["version", "kind"])` for it). `runImports`/
- * `collectionPublicationBaseline` only ever check `deps.recoveryRequest`'s
- * *truthiness* to decide whether to read/write the publication baseline and
- * pass `expectedStateToken` through to `runJackyunDownload` -- neither
- * function (nor anything this runner calls) ever reads `.logicalExecutionId`/
- * `.failedExecutionId`, which only exist on the `kind: "retry"` variant and
- * are only dereferenced inside `runJackyunExportFirstAction` (the n8n
- * orchestration entry point this runner never calls). Confirmed by reading
- * every `deps.recoveryRequest.` access site in tools/jackyun-export-first-
- * pipeline.ts: all four are inside that one function. `recoveryUploadFingerprint`'s
+ * variant that needs no execution-id fields at all. The only consumer of
+ * `deps.recoveryRequest` is `runImports`, which only checks its truthiness to
+ * read the publication baseline and pass `expectedStateToken` through to
+ * `runJackyunDownload`; it never reads the execution-id fields on the
+ * `retry` variant. `recoveryUploadFingerprint`'s
  * own runId regex (`^[A-Za-z0-9._-]{1,96}$`) and `/api/imports/recovery`'s
  * own Django route (keyed by module/dataset/snapshotDate/fingerprint, never
  * by runId at all -- confirmed by reading app/api/imports/recovery/route.ts)
@@ -240,7 +234,7 @@ export function jackyunDailyNeedsHuman(error: unknown): boolean {
   if (classifyJackyunPreflightFailure(message) === "automatic") return false;
   if (isRetryableJackyunCredentialPreparationFailure(error)) return false;
   // `ensureNewPlanReady`'s own profile-ready check (legacy text, no
-  // `waiting_login：` prefix -- tools/jackyun-export-first-pipeline.ts:394,
+  // `waiting_login：` prefix -- the deleted legacy `runJackyunExportFirstAction` (see 9e743f2c),
   // reused verbatim) is the exact same "专用浏览器未完成首次登录配置" needs_
   // human condition 方案.md §3 item 7 lists; its sibling data-health probe
   // failure is an operations-system infra problem, not a jackyun login
@@ -342,7 +336,7 @@ function policyFrom(raw: { version: string; browser: { downloadDirectory: string
 
 /** 反审顺手改6 修复: the legacy n8n pipeline checks `policy.version !==
  * jackyunExportFirstPolicyVersion` unconditionally, every action
- * (tools/jackyun-export-first-pipeline.ts:389) -- reused here the same way,
+ * (the deleted legacy `runJackyunExportFirstAction`, see 9e743f2c) -- reused here the same way,
  * every attempt, not only when a fresh plan is created: a policy file that
  * has drifted to an incompatible version must never silently let any step
  * (export, import, verify) proceed on stale assumptions. */
@@ -364,7 +358,7 @@ export async function readPolicy(root: string): Promise<Policy> {
  * exact same business dates the first attempt did (方案.md §3 item 2 "重试跨
  * 零点也不移动日期"). */
 /** 反审顺手改6 修复: mirrors the legacy n8n pipeline's own `ensureNewPlanReady`
- * (tools/jackyun-export-first-pipeline.ts:391-398) at the one moment it
+ * (the deleted legacy `runJackyunExportFirstAction`, see 9e743f2c) at the one moment it
  * actually matters here -- right before this planDate's shared plan is
  * created for the very first time (never on a later attempt reading the
  * plan back, same as the legacy gate's own `newPlanReady` memoization never
@@ -493,7 +487,7 @@ export async function exportAllSources(root: string, plan: DailyPlan, policy: Po
  * module's `runJackyunDownload` call, which is what unlocks the retry branch
  * for the real (non-dry-run) pass; the dry-run pass does not need the token
  * at all (`options.dryRun || options.expectedStateToken` at
- * tools/jackyun-download-runner.ts:817). `assertOwned` is required whenever
+ * tools/jackyun-download-runner.ts:814). `assertOwned` is required whenever
  * `recoveryRequest` is set (`collectionPublicationBaseline`'s own contract). */
 function publicationBaselinePath(root: string, runId: string) {
   // 反审阻断1（方案乙）D: fixed location `collectionPublicationBaseline`
@@ -657,7 +651,7 @@ async function archiveStuckModule(
  * module's `runJackyunDownload` call, which is what unlocks the retry branch
  * for the real (non-dry-run) pass; the dry-run pass does not need the token
  * at all (`options.dryRun || options.expectedStateToken` at
- * tools/jackyun-download-runner.ts:817). `assertOwned` is required whenever
+ * tools/jackyun-download-runner.ts:814). `assertOwned` is required whenever
  * `recoveryRequest` is set (`collectionPublicationBaseline`'s own contract).
  *
  * 反审阻断1（方案乙）: before the real import pass, reconciles every
@@ -676,7 +670,7 @@ export async function importAllSources(root: string, plan: DailyPlan, policy: Po
 
   // 反审阻断1 修复 (续): `runImports` itself only ever reads an *existing*
   // publication baseline (`allowCapture: false`, hardcoded at
-  // tools/jackyun-export-first-pipeline.ts:296) -- it never creates one.
+  // tools/jackyun-export-first-pipeline.ts:178) -- it never creates one.
   // This call creates the baseline the very first time this planDate's plan
   // reaches its import phase (`allowCapture: true` is a no-op re-read once
   // the file already exists -- `collectionPublicationBaseline` never
