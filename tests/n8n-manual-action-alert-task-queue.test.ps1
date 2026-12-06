@@ -91,6 +91,14 @@ try{
   foreach($rule in $rules){
     $payload=New-TaskPayload;$payload.ruleKey=$rule.ruleKey
     $result=Preview-Task $payload $previewRoot
+    if($rule.accountKey -ceq 'jackyun-main'){
+      # jackyun-main (docs/jackyun-daily-task-queue-20261206/方案.md §4 补写
+      # "监控方案甲"): the one Jackyun ERP account, not a JD/Tmall storefront
+      # -- it has no entry in either store registry file, so this checks the
+      # fixed "吉客云" wording instead of a registry shopName match.
+      Assert-Alert $result.message.Contains('吉客云') ('rule name missing: '+$rule.ruleKey)
+      continue
+    }
     $store=@($stores|Where-Object storeKey -CEQ $rule.accountKey)
     Assert-Alert ($store.Count -eq 1 -and $result.message.Contains($store[0].shopName)) ('rule name missing: '+$rule.ruleKey)
   }

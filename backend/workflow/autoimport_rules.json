@@ -195,7 +195,7 @@
       "browserGroup": "jackyun",
       "sources": ["products", "inventory", "inventory_age", "sales", "combos"],
       "schedule": { "kind": "daily", "at": "00:10" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     }
   ]

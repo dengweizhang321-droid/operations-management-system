@@ -146,7 +146,15 @@ JACKYUN_DAILY_RULE = {
     "browserGroup": "jackyun",
     "sources": ["products", "inventory", "inventory_age", "sales", "combos"],
     "schedule": {"kind": "daily", "at": "00:10"},
-    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+    # maxAttempts 23 (方案.md jackyun-daily-task-queue-20261206 §4 补写):
+    # (23:00 - 00:10) / 60min ≈ 22.83, so 23 hourly attempts actually reach
+    # the retry.until deadline instead of stopping hours early the way the
+    # shared DEFAULT_RETRY_MAX_ATTEMPTS=6 would for this rule's unusually
+    # early (00:10) schedule -- every other existing rule's own 6-attempt
+    # budget already runs out before its own `until` too (e.g. 08:50+6h=
+    # 14:50), so this is jackyun_daily's own explicit override, not a
+    # change to the shared default or any other rule.
+    "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 23},
     "enabled": True,
 }
 # Used for tests that only care about one chain at a time: a due jd_logistics

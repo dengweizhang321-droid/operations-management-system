@@ -1,6 +1,5 @@
 {
   "workflowIds": [
-    "J8kY2mQ5vR7sT4pN",
     "JdN8nSilentCopy2026",
     "JdMarketSilentCopy2026",
     "JdPromotionDaily2026",
@@ -14,38 +13,13 @@
     "JdLogisticsDaily2026"
   ],
   "autoimportRuleKeys": [
+    "jackyun-daily",
     "jd-cs-equipment-daily",
     "jd-cs-cutmeat-daily",
     "jd-cs-chudian-daily",
     "jd-cs-dishwasher-daily"
   ],
   "manualCompletion": {
-    "J8kY2mQ5vR7sT4pN": [
-      {
-        "name": "手动运行",
-        "type": "n8n-nodes-base.manualTrigger"
-      },
-      {
-        "name": "A·固定采集日和销售日期",
-        "type": "n8n-nodes-base.httpRequest"
-      },
-      {
-        "name": "B·接口校验与五表下载",
-        "type": "n8n-nodes-base.httpRequest"
-      },
-      {
-        "name": "C·五表完整校验和导入演练",
-        "type": "n8n-nodes-base.httpRequest"
-      },
-      {
-        "name": "D·统一导入运营管理系统",
-        "type": "n8n-nodes-base.httpRequest"
-      },
-      {
-        "name": "E·独立核验五类精确批次",
-        "type": "n8n-nodes-base.httpRequest"
-      }
-    ],
     "JdN8nSilentCopy2026": [
       {
         "name": "手动运行",

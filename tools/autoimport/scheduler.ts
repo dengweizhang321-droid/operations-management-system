@@ -265,6 +265,14 @@ export const CHAIN_ROUTES: Record<string, {
         [jackyunDailyAutoimportCompletedSourcesHeader]: jackyunTask.completedSources.join(","),
       };
     },
+    // 方案.md jackyun-daily-task-queue-20261206 §4 补写 "超时上限 50 分钟":
+    // longer than jd's 40-minute default -- export (up to ~20 minutes per
+    // module's own task-wait budget across five modules) plus a full
+    // five-table import pass (up to ~5.5 minutes) can together exceed 40
+    // minutes within one attempt. No `slot` here: jackyun_daily still runs
+    // under the one shared `legacy` pool slot (see this entry's own
+    // docstring above), timeoutMs is independent of that.
+    runOptions: () => ({ timeoutMs: 50 * 60_000 }),
   },
 };
 
