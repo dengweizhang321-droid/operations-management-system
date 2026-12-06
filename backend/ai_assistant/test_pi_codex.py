@@ -167,9 +167,26 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
         self.assertEqual(PiSession.objects.get(pk=op.session_id).status, "running")
 
-    def test_body_missing_instructions_is_known_rejection(self):
+    def test_body_without_instructions_relays_reporting_rules_as_instructions(self):
+        # Real codex-cli 0.172.0 request shape: no `instructions` key, system
+        # prompt carried as developer messages in `input`.
         op, token = self.running_codex()
-        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False})
+        original = {"model": "operation-model", "stream": True, "store": False,
+            "input": [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "sys"}]},
+                      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "tools": [], "tool_choice": "auto", "parallel_tool_calls": False, "reasoning": None,
+            "include": [], "prompt_cache_key": "k", "client_metadata": {}}
+        payload = self.codex_request(op, token, body=original)
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"),                 patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["status"], 200)
+        sent_body = send.call_args.args[1]
+        self.assertEqual(sent_body["instructions"], gateway.PI_REPORTING_RULES)
+        self.assertEqual(sent_body["input"], original["input"])
+
+    def test_body_non_string_instructions_is_known_rejection(self):
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False, "instructions": ["x"]})
         result = gateway.execute(payload, secrets.token_hex(16))
         self.assertEqual(result["json"]["error"], "pi_codex_body_rejected")
         self.assertEqual(PiDispatch.objects.get(operation=op, kind="codex_model").status, "completed")

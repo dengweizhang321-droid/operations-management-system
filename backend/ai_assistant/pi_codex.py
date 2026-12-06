@@ -267,8 +267,11 @@ def model_relay(payload, op, principal):
             raise
         return _reject(error.code)
 
+    # codex-cli 0.172.0 sends its system prompt as developer messages inside
+    # `input` and omits `instructions` entirely (real request, 2026-12-07);
+    # the reporting rules then become the whole `instructions`.
     instructions = body.get("instructions")
-    if not isinstance(instructions, str):
+    if instructions is not None and not isinstance(instructions, str):
         return _reject("pi_codex_body_rejected")
     # These four are always a hard rejection, never a silent drop: each one
     # would either resurrect server-side state this gateway's store:false
@@ -312,7 +315,7 @@ def model_relay(payload, op, principal):
     # either, so neither is let through at all.
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
-                   instructions=instructions + "\n" + pi_gateway.PI_REPORTING_RULES)
+                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES)
     if "service_tier" not in relayed or relayed["service_tier"] is None:
         relayed.pop("service_tier", None)
     else:
