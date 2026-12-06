@@ -123,6 +123,19 @@ KILL_DRAIN_TIMEOUT_S = 5.0
 PRELUDE_FD = 3
 
 
+def ensure_own_session(getpid=None, getsid=None, setsid=None):
+    """Become a session (and process group) leader unless already one.
+
+    codex-host.mjs spawns this script with detached:true, which already
+    calls setsid() in the child; a second setsid() then fails with EPERM.
+    """
+    getpid = getpid or os.getpid
+    getsid = getsid or os.getsid
+    setsid = setsid or os.setsid
+    if getsid(0) != getpid():
+        setsid()
+
+
 def become_subreaper():
     libc = ctypes.CDLL('libc.so.6', use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
@@ -275,7 +288,7 @@ def main():
     # signal -- os.setsid() both detaches from any controlling terminal
     # (irrelevant here, stdio is pipes) and makes this process a brand new
     # process group leader in one call.
-    os.setsid()
+    ensure_own_session()
     become_subreaper()
     codex_pid = os.fork()
     if codex_pid == 0:

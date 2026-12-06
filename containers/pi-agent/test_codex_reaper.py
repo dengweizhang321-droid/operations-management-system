@@ -213,3 +213,17 @@ class ReadPpidTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class EnsureOwnSessionTests(unittest.TestCase):
+    # Real-container bug: codex-host.mjs spawns the reaper with detached:true
+    # (already setsid), so an unconditional os.setsid() raised EPERM.
+    def test_already_session_leader_does_not_call_setsid(self):
+        calls = []
+        codex_reaper.ensure_own_session(getpid=lambda: 42, getsid=lambda pid: 42, setsid=lambda: calls.append(1))
+        self.assertEqual(calls, [])
+
+    def test_not_session_leader_calls_setsid_once(self):
+        calls = []
+        codex_reaper.ensure_own_session(getpid=lambda: 42, getsid=lambda pid: 7, setsid=lambda: calls.append(1))
+        self.assertEqual(calls, [1])
