@@ -88,6 +88,8 @@ TERUISI_LOCAL_TOKEN=<每轮 32 字节随机 hex，host 生成，只在内存>
 ```
 cwd 为 `/workspace/work`。
 
+**CODEX_HOME 每轮清理（第二次反审修正，2026-12-06）：** `CODEX_HOME` 位于本会话的卷里，对模型可写（`exec_command` 能写 `/workspace` 下任何位置）。如果模型在一轮里往 `CODEX_HOME` 写了自己的 `AGENTS.md`、`skills/`、`plugins/` 之类文件，Codex 可能在**同一会话的后续轮次**里把这些当成真实配置或项目指令读取——这是跨轮次的自我注入，`config.toml` 每轮重写只防住了配置文件本身，防不住这类旁路。host 在每轮重写 `config.toml` 之前，先按白名单清空 `CODEX_HOME` 下其余所有内容：只保留 `sessions`、`session_index.jsonl`、`session_index.jsonl.lock`、`thread_history_1.sqlite`、`thread-writer-locks`、`rollout-migrations`、`archived_sessions`、`config.toml`（即将被覆盖，列在白名单里只是因为清理函数先于重写执行）。白名单依据一份真实 `~/.codex` 目录结构（codex-cli 0.172.0）整理，只保留看起来与 `exec resume <thread_id>` 续接有关的条目；真正功能验证见第六节步骤 2。
+
 ### 2.3 config.toml（模板，host 每轮开始前覆盖写入，0600）
 ```toml
 model = "operation-model"
@@ -127,9 +129,11 @@ api_key_model_discovery = false    # 避免 GET /v1/models
 [mcp_servers.teruisi]
 url = "http://127.0.0.1:<端口>/mcp"
 bearer_token_env_var = "TERUISI_LOCAL_TOKEN"
+tool_timeout_sec = 45       # Pi 单次工具调用上限 30s（AI_TOOL_EXECUTION_POLICY_LIMITS.timeoutMs.maximum）+ 余量，第二次反审修正
+startup_timeout_ms = 10000  # 同上，均用 --strict-config 核实存在
 ```
 - 端口：host 用 `listen(0)` 取随机回环端口，再填进模板。
-- 关键项每轮还要用 `-c key=value` 在命令行重复一遍，因为命令行优先级最高：`web_search`、`model_provider`、`model_providers.teruisi.base_url`、`model_providers.teruisi.request_max_retries`、`model_providers.teruisi.stream_max_retries`、`features.multi_agent`、`features.image_generation`、`project_doc_max_bytes`。原因：卷对模型执行的命令可写，模型可能改 `config.toml`，见 7.6。
+- 关键项每轮还要用 `-c key=value` 在命令行重复一遍，因为命令行优先级最高：`web_search`、`model_provider`、`model_providers.teruisi.base_url`、`model_providers.teruisi.request_max_retries`、`model_providers.teruisi.stream_max_retries`、`features.multi_agent`、`features.image_generation`、`project_doc_max_bytes`、`mcp_servers.teruisi.tool_timeout_sec`、`mcp_servers.teruisi.startup_timeout_ms`。原因：卷对模型执行的命令可写，模型可能改 `config.toml`，见 7.6。
 - 每轮的模型元数据由 runner 在 `turn_start.model` 里下发，也走 `-c`：`model_context_window`，以及 `model_reasoning_effort`（thinkingLevel 属于 minimal/low/medium/high/xhigh 时才下发）。
 - 固定开发者提示用 `-c developer_instructions="..."` 下发，只写容器相关的规则：Pi `--append-system-prompt` 的等价文本，加一句"业务数据只能用 teruisi MCP 工具读取"。**业务口径文本不放在容器里**，由 Django 追加（用户已定，见 4.2 第 4 步和 7.7）。
 - `multi_agent` 除了 `-c features.multi_agent=false`，还要再加 `--disable multi_agent`（`codex exec --help` 已确认有这个选项）。
@@ -147,7 +151,9 @@ bearer_token_env_var = "TERUISI_LOCAL_TOKEN"
 - stdout 每行一个 JSON 事件，host 逐行转成 `codex_event`。stderr 读出后丢弃，总量超过 1 MiB 就杀进程，与 Pi 的 `drain_stderr` 一致。
 
 ### 2.5 stdio 行协议 `codex-bridge-v1`
-每条记录一行 UTF-8 JSON，以 LF 结尾，单行不超过 `MAX_RECORD`（4 MiB）。超过就不发，记为协议错误。
+每条记录一行 UTF-8 JSON，以 LF 结尾，单行不超过 `MAX_BRIDGE_RECORD`（12 MiB，第二次反审修正，2026-12-06）。超过就不发，记为协议错误。
+
+**与 `/v1/responses` body 上限的关系：** `codex-forwarder.mjs` 校验的 `responses` body 本身上限仍是 8 MiB（2.6）；这里的 12 MiB 是 `codex-bridge-v1` 单条记录（`http_request`/`http_response` 等整条 JSON 记录，含字段名、分片包装）的上限，与 `backend/pi_runner/protocol.py` 的 `MAX_REQUEST`（runner↔Django）保持一致，比裸 body 大是为了给 JSON 包装留余量。Pi 自己的 `MAX_RECORD`（`backend/pi_runner/protocol.py:13`，4 MiB）是运行时 runner↔Pi 容器那条完全不同的协议的上限，不在这里改，也不与 Codex 共用这个常量——`codex-host.mjs` 另外定义 `MAX_BRIDGE_RECORD`，第三步 runner 读取 Codex 容器 stdio 时也要用这个值，不能照抄 Pi 的 `MAX_RECORD`。
 
 runner → 容器（写 stdin）：
 
@@ -171,21 +177,23 @@ runner → 容器（写 stdin）：
 | `host_error` | `code` | 协议或子进程层故障，runner 收到后 `fail()` |
 
 ### 2.6 转发程序规则（codex-forwarder.mjs）
-- 只监听 `127.0.0.1`。每个请求都要带 `Authorization: Bearer <本轮令牌>`，不符返回 401，不上送。
+- 只监听 `127.0.0.1`。每个请求都要带 `Authorization: Bearer <本轮令牌>`，不符返回 401，不上送。令牌比较用 `crypto.timingSafeEqual`，长度不等时直接判不匹配（第二次反审修正，2026-12-06）。
 - `POST /v1/responses`：body ≤ 8 MiB，必须是 JSON 对象。解析后作为 `http_request(route=responses)` 上送。等待期间每 15 秒向 Codex 写一行 SSE 注释 `: keepalive\n\n`。先写响应头 `200 text/event-stream`，收齐全部分片后按顺序写出 `event: <type>\ndata: <原 JSON>\n\n`，然后结束响应。若 runner 返回 `status≠200`，并且还没写过响应头，就按该状态码和 `json` 原样回 Codex；如果响应头已经写出，就写一个 `response.failed` 事件后关闭。
-- `POST /mcp`：body ≤ 1 MiB，JSON-RPC 2.0。`initialize`、`notifications/initialized`、`ping` 由转发程序本地应答：固定 `serverInfo{name:"teruisi",version:"1"}` 和 `capabilities{tools:{}}`，通知回 202。`tools/list` 和 `tools/call` 上送 `http_request(route=mcp, body={method,params})`，再按原 JSON-RPC `id` 包回 `application/json`。其他 method 回 JSON-RPC 错误 `-32601`，不上送。
+- `POST /mcp`：body ≤ 1 MiB，JSON-RPC 2.0。`initialize` 由转发程序本地应答：回显请求 `params.protocolVersion`（缺省 `"2025-06-18"`），`serverInfo{name:"teruisi",version:"1"}`，`capabilities{tools:{listChanged:false}}`，响应头带 `mcp-session-id`（每轮每次 `initialize` 一个随机值）——这三项缺一个都会被真实 Codex 判定为服务器不可用并永远不再调 `tools/list`（第二次反审修正实测结论，见 7.17）。`notifications/initialized`、`ping` 回 202。**任何其它没有 `id` 字段的通知**（如 `notifications/cancelled`）同样回 202，不当成未知方法回 `-32601`——通知本来就不期待 JSON-RPC 错误回复。`tools/list` 和 `tools/call` 上送 `http_request(route=mcp, body={method,params})`，再按原 JSON-RPC `id` 包回 `application/json`。其它带 `id` 的未知 method 才回 JSON-RPC 错误 `-32601`，不上送。
 - `GET /mcp` 回 405，`DELETE /mcp` 回 204。其他路径一律 404，并发出 `local_reject`。
-- 收到 `abort`：先对所有挂起的 HTTP 请求关闭连接，再向 codex 发 SIGINT，10 秒后仍未退出就 SIGKILL，最后发出 `turn_exit{aborted:true}`。
+- 收到 `abort`：先对所有挂起的 HTTP 请求关闭连接，再向 codex 发 SIGINT，10 秒后仍未退出就 SIGKILL。这一步只能杀到 codex 自己的进程组；`exec_command` 若经 PTY 执行，或模型用 `setsid`/`nohup` 起了后台进程，可能已经脱离该进程组——需要遍历 `/proc`，对 uid 65532 下除本进程（即 host 自身，也是容器 PID 1）外的所有 PID 补发 SIGKILL（容器只跑这一个用户，这样做是安全的）。最后发出 `turn_exit{aborted:true}`。**遍历 `/proc` 必须挂在子进程 `close` 事件里、对每个 `aborted` 为真的终态都执行，不能只放在等到 10 秒超时才触发 SIGKILL 的那个分支里**——实测（真实 WSL 容器，`exec_command` 跑 `setsid sleep 300 &`）发现：codex 自己收到 SIGINT 后几乎立刻退出（不管它的 `setsid` 子进程是否还在跑），`close` 事件几乎立刻触发 `endTurn`，10 秒超时分支根本不会被执行到，遍历 `/proc` 如果只写在那个分支里就形同虚设，`sleep 300` 会在 abort 之后继续存活。改成 `close` 事件触发时只要 `aborted` 为真就执行一次遍历后，复测确认 `docker top` 在 abort 前能看到 `sleep 300`、abort 后只剩 `entrypoint.mjs`（第二次反审修正，2026-12-06）。
+- 请求进来、校验令牌通过的那一刻就要把当时的 turn 对象记下来；body 读完之后要核对它仍是同一个 turn，不是就回 409 并丢弃，不能在 `await` 之后才去读当前的 turn（那时 turn 可能已经结束变 `null`，或者已经换成了下一轮）。所有 `await` 路径都要包一层异常兜底，不能让 body 读取期间的意外成为未捕获的 rejection。
 - runner 的 stdin 关闭（空闲停机、dispose）时：先 SIGKILL codex，再退出 host，退出码为 0。
 
 ### 2.7 错误
-- host 自身异常：发出 `host_error`，然后以 70 退出。runner 读到 EOF 后按现有逻辑记 `pi_process_exited`，会话进入 unknown。
-- codex 异常退出（code≠0 且不是 abort）：照常发出 `turn_exit`，runner 判为 failed。
+- host 自身异常：发出 `host_error`，然后以 70 退出，无论是协议层（`codex_bridge_protocol_error`、`codex_bridge_turn_already_active`、`codex_bridge_turn_start_invalid`）还是子进程层（`codex_spawn_failed`、`codex_stdout_protocol_error`）的故障，一律走这一条路径，不单独保留"软性、可原地恢复"的 `host_error` 分支。退出前先杀当前 turn 的子进程、关掉转发程序的监听，和 stdin 关闭时的清理一致。runner 读到 EOF 后按现有逻辑记 `pi_process_exited`，会话进入 unknown。
+- codex 异常退出（code≠0 且不是 abort）：照常发出 `turn_exit`，runner 判为 failed。`turn_exit` 必须在子进程的 `close` 事件里发，不能在 `exit` 事件里发——`exit` 只保证进程本身已经终止，stdout/stderr 管道可能还有缓冲数据没有交给 `data` 监听器，提前发 `turn_exit` 会让最后几条 `codex_event`（包括真正的回答）排到终态之后，runner 侧读到的顺序就乱了（第二次反审修正，2026-12-06）。
 - 转发程序收到的某个回复已经找不到对应请求（Codex 已断开）：直接丢弃，不重放。
+- `turn_start` 本身的字段也要校验：`turnId` 必须是非空字符串；`threadId` 为 `null` 或匹配 UUID 形状（`codex-cli` 0.172.0 实测用的是 UUIDv7 外形，但校验只认 8-4-4-4-12 十六进制这个通用形状，不绑定版本位）；`prompt` 超过 256 KiB（与 runner 允许的提示上限一致）直接拒绝；校验失败按 `codex_bridge_turn_start_invalid` 处理，同样走上面的 host_error 退出路径，不单独放过。
 
 ### 2.8 测试
-- `containers/pi-agent/test_codex_host.mjs`（node:test，纯本地，用一个假 codex 脚本替身）：键集合校验；turn 串行；提示从 stdin 读入；`-c` 参数里含全部关键项；`config.toml` 每轮重写，篡改后下一轮恢复；stderr 超限杀进程；abort 先 SIGINT 后 SIGKILL；stdin 关闭后子进程被杀。
-- `containers/pi-agent/test_codex_forwarder.mjs`：令牌错误返回 401；未知路径返回 404 并发出 `local_reject`；MCP 的 initialize 本地应答；分片按序拼回；keepalive 注释；`status≠200` 原样回传。
+- `containers/pi-agent/test_codex_host.mjs`（node:test，纯本地，用一个假 codex 脚本替身）：键集合校验（真的 spawn 一次 `node entrypoint.mjs`，喂不同 `runner_init` 行，核验 Pi/Codex/非法 engine/多余键/缺键/错 type/非法 sessionId 各自的接受或拒绝）；turn 串行；提示从 stdin 读入；`-c` 参数里含全部关键项（含 `mcp_servers.teruisi.*` 两个超时键）；`config.toml` 每轮重写，篡改后下一轮恢复；model-planted 的 `AGENTS.md`/`skills`/`plugins` 在下一轮前被清空，`sessions` 保留；stderr 超限杀进程；abort 先 SIGINT 后 SIGKILL；`sweepStrayProcesses` 的 PID 选择逻辑（跳过自身 pid、win32 不执行、部分 kill 失败不中断、`/proc` 读取失败返回空）；stdin 关闭后子进程被杀；`turn_start` 对非法 `threadId`/超长 `prompt`/缺失或错类型 `turnId` 一律拒绝并以 70 退出；子进程在同一 tick 内写出最后一批 `codex_event` 并退出时，这些事件仍先于 `turn_exit` 被记录（锁定 `close` 而非 `exit`）。
+- `containers/pi-agent/test_codex_forwarder.mjs`：令牌错误返回 401（含长度不同的令牌，核验 `timingSafeEqual` 用法不会抛异常）；未知路径返回 404 并发出 `local_reject`；MCP 的 `initialize` 本地应答（含 `protocolVersion` 回显/缺省、`mcp-session-id` 每轮不同）；任意不带 `id` 的通知回 202；分片按序拼回；keepalive 注释；`status≠200` 原样回传；body 读取期间本轮结束或开了新一轮时各自回 409、不崩溃、不把请求挂到新一轮上。
 - 真实容器测试：见第六节步骤 2。
 
 ## 三、runner 层（backend/pi_runner）

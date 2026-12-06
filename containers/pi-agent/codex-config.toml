@@ -46,3 +46,10 @@ api_key_model_discovery = false
 [mcp_servers.teruisi]
 url = "http://127.0.0.1:{{PORT}}/mcp"
 bearer_token_env_var = "TERUISI_LOCAL_TOKEN"
+# 45s: Pi's own single-tool-call ceiling is 30s
+# (AI_TOOL_EXECUTION_POLICY_LIMITS.timeoutMs.maximum in
+# lib/ai/tool-registry-contract.ts), plus a margin so a tool that is
+# already near that ceiling on the Django side is never cut off first by
+# Codex's own MCP client timeout.
+tool_timeout_sec = 45
+startup_timeout_ms = 10000

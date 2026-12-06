@@ -26,6 +26,13 @@ test('rejects a request with no or wrong bearer token as 401', async () => {
     assert.equal(wrongAuth.status, 401);
     const mcpNoAuth = await fetch(url(forwarder, '/mcp'), { method: 'POST', body: '{}' });
     assert.equal(mcpNoAuth.status, 401);
+    // A token shorter or longer than the real one (timingSafeEqual throws
+    // on unequal-length buffers if not guarded) must still cleanly 401,
+    // not 500.
+    const shorter = await fetch(url(forwarder, '/v1/responses'), { method: 'POST', headers: { authorization: 'Bearer x' }, body: '{}' });
+    assert.equal(shorter.status, 401);
+    const longer = await fetch(url(forwarder, '/v1/responses'), { method: 'POST', headers: { authorization: 'Bearer right-token-but-longer' }, body: '{}' });
+    assert.equal(longer.status, 401);
   });
 });
 
@@ -122,6 +129,21 @@ test('MCP unknown method returns JSON-RPC -32601 without reaching the runner', a
     const body = await res.json();
     assert.equal(body.error.code, -32601);
     assert.equal(body.id, 3);
+  });
+});
+
+test('MCP: any unknown notification (no id) is answered 202, never a JSON-RPC error', async () => {
+  await withForwarder(async (forwarder) => {
+    forwarder.beginTurn({ turnId: 't1', token: 'tok', onHttpRequest: () => assert.fail('should not reach runner'), onLocalReject: () => {} });
+    // notifications/cancelled is an example from the real MCP spec: a
+    // notification (no id) the server has no specific handling for.
+    const res = await fetch(url(forwarder, '/mcp'), {
+      method: 'POST', headers: { authorization: 'Bearer tok' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } }),
+    });
+    assert.equal(res.status, 202);
+    const text = await res.text();
+    assert.equal(text, '');
   });
 });
 
@@ -324,5 +346,68 @@ test('a new turn after a stale token stops accepting the old token', async () =>
     forwarder.beginTurn({ turnId: 't2', token: 'tok-2', onHttpRequest: () => assert.fail('should not reach runner with stale token'), onLocalReject: () => {} });
     const res = await fetch(url(forwarder, '/v1/responses'), { method: 'POST', headers: { authorization: 'Bearer tok-1' }, body: '{}' });
     assert.equal(res.status, 401);
+  });
+});
+
+// Builds a fetch() whose request body does not finish until `finish()` is
+// called, so a test can call endTurn/beginTurn while the forwarder's
+// readBody() await is still pending -- reproducing the exact window the
+// turn-reference-captured-after-await bug lived in.
+function streamedRequest(forwarder, path, token, firstChunk) {
+  let controllerRef;
+  const stream = new ReadableStream({ start(controller) { controllerRef = controller; } });
+  controllerRef.enqueue(new TextEncoder().encode(firstChunk));
+  const promise = fetch(url(forwarder, path), {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, body: stream, duplex: 'half',
+  });
+  return { promise, finish: (lastChunk) => { controllerRef.enqueue(new TextEncoder().encode(lastChunk)); controllerRef.close(); } };
+}
+
+test('turn ends while the request body is still being read: the request is rejected 409, not crashing the host', async () => {
+  await withForwarder(async (forwarder) => {
+    forwarder.beginTurn({ turnId: 't1', token: 'tok-1', onHttpRequest: () => assert.fail('must not reach the runner once the turn has ended'), onLocalReject: () => {} });
+    const { promise, finish } = streamedRequest(forwarder, '/v1/responses', 'tok-1', '{"model":"x"');
+    // Give the server time to start reading (readBody's await is now
+    // pending on more data), then end the turn entirely before the body
+    // finishes -- this used to throw inside the async handler
+    // (`active.pending.set` on a null `turn`), an unhandled rejection.
+    await new Promise((r) => setTimeout(r, 30));
+    forwarder.endTurn('t1');
+    finish(',"input":[]}');
+    const res = await promise;
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.error, 'turn_ended');
+  });
+});
+
+test('a new turn begins while the old request body is still being read: the stale request is rejected 409, not adopted by the new turn', async () => {
+  await withForwarder(async (forwarder) => {
+    const newTurnRequests = [];
+    forwarder.beginTurn({ turnId: 't1', token: 'tok-1', onHttpRequest: () => assert.fail('the old turn must never see this request either'), onLocalReject: () => {} });
+    const { promise, finish } = streamedRequest(forwarder, '/v1/responses', 'tok-1', '{"model":"x"');
+    await new Promise((r) => setTimeout(r, 30));
+    forwarder.endTurn('t1');
+    forwarder.beginTurn({ turnId: 't2', token: 'tok-2', onHttpRequest: (request) => newTurnRequests.push(request), onLocalReject: () => {} });
+    finish(',"input":[]}');
+    const res = await promise;
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.error, 'turn_ended');
+    // The new turn must never have had this stale request attached to its
+    // pending map or handed to its own onHttpRequest.
+    assert.equal(newTurnRequests.length, 0);
+  });
+});
+
+test('MCP: turn ends while the request body is still being read is also rejected 409', async () => {
+  await withForwarder(async (forwarder) => {
+    forwarder.beginTurn({ turnId: 't1', token: 'tok-1', onHttpRequest: () => assert.fail('must not reach the runner once the turn has ended'), onLocalReject: () => {} });
+    const { promise, finish } = streamedRequest(forwarder, '/mcp', 'tok-1', '{"jsonrpc":"2.0","id":1,"method":"tools/list"');
+    await new Promise((r) => setTimeout(r, 30));
+    forwarder.endTurn('t1');
+    finish('}');
+    const res = await promise;
+    assert.equal(res.status, 409);
   });
 });

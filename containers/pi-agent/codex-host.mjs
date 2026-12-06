@@ -8,14 +8,55 @@
 //
 // Contract: docs/ai-capability-gap-plan-20261204/CODEX-PILOT-CONTRACT.md
 // section 2 (container inner layer).
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 
-export const MAX_RECORD = 4 * 1024 * 1024; // 4 MiB per stdio line, section 2.5
+// 12 MiB per codex-bridge-v1 stdio line (section 2.5/2.6), matching
+// backend/pi_runner/protocol.py's MAX_REQUEST (runner<->Django bound), not
+// Pi's own unrelated MAX_RECORD (also 4 MiB by coincidence, but that one
+// bounds the separate Pi RPC protocol the runner speaks to the Pi
+// container -- codex-host.mjs never shares code or constants with it).
+// The responses body itself is capped at 8 MiB by codex-forwarder.mjs's
+// MAX_RESPONSES_BODY; 12 MiB leaves headroom for the JSON wrapping
+// (event/data framing, base64 if ever needed) around that payload.
+export const MAX_BRIDGE_RECORD = 12 * 1024 * 1024;
 export const STDERR_LIMIT = 1024 * 1024; // 1 MiB, same bound as Pi's drain_stderr
 export const TURN_ACCEPTED_TIMEOUT_MS = 10000; // not host-enforced; runner-side budget (3.4)
 export const ABORT_GRACE_MS = 10000; // SIGINT -> SIGKILL grace window, section 2.6
+// Pi's own single-tool-call ceiling is 30s
+// (AI_TOOL_EXECUTION_POLICY_LIMITS.timeoutMs.maximum in
+// lib/ai/tool-registry-contract.ts); 45s leaves a margin so Codex's MCP
+// client never times out a tool call before the Django-side ceiling would.
+export const MCP_TOOL_TIMEOUT_SEC = 45;
+export const MCP_STARTUP_TIMEOUT_MS = 10000;
+// Section 2.4: "runner 允许的提示最长 256 KiB" -- turn_start.prompt is
+// rejected outright past this, the same ceiling the runner itself holds
+// the caller to, rather than silently truncating or passing through an
+// oversized value to child.stdin.write().
+export const MAX_PROMPT_BYTES = 256 * 1024;
+// Every real thread_id observed from codex-cli 0.172.0 is UUID-shaped
+// (8-4-4-4-12 hex), e.g. 01a2488b-bf6d-7843-9a52-d1d278db3f4e (UUIDv7
+// time-ordered, not v4, but still this exact shape) -- validated instead
+// of trusting turn_start.threadId as an opaque string that goes straight
+// onto argv.
+const THREAD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Second-review item 7: turn_start's fields are the one place the runner
+// can hand the host attacker-adjacent-shaped input across a trust
+// boundary (the capability token is still Django's, but malformed shape
+// here would otherwise flow straight onto argv/child.stdin). Rejects with
+// a host_error, which per section 2.7 always also exits 70 -- a malformed
+// turn_start from the runner is exactly the "host 自身异常" class of
+// fault, not a per-turn failure to recover from and keep going.
+function validateTurnStart(record) {
+  if (typeof record.turnId !== 'string' || record.turnId.length === 0 || record.turnId.length > 256) return false;
+  if (record.threadId !== null && record.threadId !== undefined && !THREAD_ID_PATTERN.test(record.threadId)) return false;
+  if (typeof record.prompt !== 'string' && record.prompt !== null && record.prompt !== undefined) return false;
+  if (typeof record.prompt === 'string' && Buffer.byteLength(record.prompt, 'utf8') > MAX_PROMPT_BYTES) return false;
+  if (record.model !== undefined && record.model !== null && typeof record.model !== 'object') return false;
+  return true;
+}
 
 const WORKSPACE_DIRS = ['home', 'codex-home', 'tmp', 'sessions', 'inputs', 'outputs', 'work'];
 
@@ -52,7 +93,39 @@ const CLI_OVERRIDE_KEYS = [
   'features.multi_agent',
   'features.image_generation',
   'project_doc_max_bytes',
+  'mcp_servers.teruisi.tool_timeout_sec',
+  'mcp_servers.teruisi.startup_timeout_ms',
 ];
+
+// Second-review item 7: CODEX_HOME lives inside the per-session volume and
+// is read-write for the model (exec_command can write anywhere under
+// /workspace). A model that wrote its own AGENTS.md, skills/, plugins/,
+// automations/ or rules/ into CODEX_HOME could have Codex pick that up as
+// trusted project/behavior configuration on a *later* turn in the same
+// session -- self-injection across turns, not just within one. Before
+// every turn (right alongside the config.toml rewrite that already
+// defends against config.toml itself being tampered with), anything
+// under CODEX_HOME that is not on this whitelist is removed outright.
+// Whitelist derived from a real ~/.codex directory listing (codex-cli
+// 0.172.0): only entries plausibly needed for `exec resume <thread_id>`
+// to find and continue the same thread are kept. config.toml itself is
+// listed too only because this function runs before config.toml is
+// rewritten for the turn; it is about to be overwritten unconditionally
+// either way.
+const CODEX_HOME_RESUME_WHITELIST = new Set([
+  'sessions', 'session_index.jsonl', 'session_index.jsonl.lock',
+  'thread_history_1.sqlite', 'thread-writer-locks', 'rollout-migrations',
+  'archived_sessions', 'config.toml',
+]);
+
+function cleanCodexHome(readdirFn, rmFn, codexHomeDir) {
+  let entries;
+  try { entries = readdirFn(codexHomeDir); } catch { return; }
+  for (const name of entries) {
+    if (CODEX_HOME_RESUME_WHITELIST.has(name)) continue;
+    try { rmFn(`${codexHomeDir}/${name}`, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+}
 
 function tomlString(value) {
   return '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
@@ -86,6 +159,8 @@ export function buildConfigOverrideArgs({ port, model }) {
     'features.multi_agent': false,
     'features.image_generation': false,
     project_doc_max_bytes: 0,
+    'mcp_servers.teruisi.tool_timeout_sec': MCP_TOOL_TIMEOUT_SEC,
+    'mcp_servers.teruisi.startup_timeout_ms': MCP_STARTUP_TIMEOUT_MS,
   };
   const args = [];
   for (const key of CLI_OVERRIDE_KEYS) args.push('-c', `${key}=${tomlValue(values[key])}`);
@@ -121,9 +196,10 @@ export function buildCodexArgs({ threadId, port, model }) {
 
 // Bounded LF-delimited JSON line reader over a readable stream. Each
 // decoded record is handed to `onRecord`; a line (including the delimiter)
-// exceeding MAX_RECORD never parses -- it is reported via `onError` as a
-// protocol error instead of growing memory without bound.
-export function createLineReader(stream, onRecord, onError) {
+// exceeding `maxRecord` (defaults to the codex-bridge-v1 limit) never
+// parses -- it is reported via `onError` as a protocol error instead of
+// growing memory without bound.
+export function createLineReader(stream, onRecord, onError, maxRecord = MAX_BRIDGE_RECORD) {
   let buffer = Buffer.alloc(0);
   let broken = false;
   stream.on('data', (chunk) => {
@@ -135,13 +211,13 @@ export function createLineReader(stream, onRecord, onError) {
       const line = buffer.subarray(0, newline);
       buffer = buffer.subarray(newline + 1);
       if (line.length === 0) continue;
-      if (line.length > MAX_RECORD) { broken = true; onError(new Error('record_too_large')); return; }
+      if (line.length > maxRecord) { broken = true; onError(new Error('record_too_large')); return; }
       let record;
       try { record = JSON.parse(line.toString('utf8')); }
       catch (error) { broken = true; onError(error); return; }
       onRecord(record);
     }
-    if (buffer.length > MAX_RECORD) { broken = true; onError(new Error('record_too_large')); }
+    if (buffer.length > maxRecord) { broken = true; onError(new Error('record_too_large')); }
   });
   return { flushRemainder: () => buffer };
 }
@@ -159,6 +235,35 @@ function killGroup(child, signal) {
   if (!child || child.pid === undefined || child.killed) return;
   if (process.platform === 'win32') { try { child.kill(signal); } catch { /* already gone */ } return; }
   try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch { /* already gone */ } }
+}
+
+// Second-review item 6: killGroup() alone cannot reach a grandchild that
+// detached itself from codex's process group (exec_command run through a
+// PTY, or a background job the model started with `setsid .. &` /
+// `nohup .. &`). This container runs exactly one uid (65532) and exactly
+// one long-lived process under it -- the host itself, which is also PID 1
+// (entrypoint.mjs never forks a separate process for codex-host.mjs; it
+// imports and runs it in the same Node process). So on the real Linux
+// target, after abort's killGroup(), it is safe to additionally sweep
+// every PID still alive under /proc except this process's own pid and
+// send it SIGKILL too -- anything left is necessarily something this
+// turn's codex child tree spawned, detached or not. No-ops on win32 (no
+// /proc) and whenever /proc cannot be read (e.g. this file imported
+// outside a real container, as every unit test does). `platform`/`kill`
+// are injectable so the selection logic itself (which PIDs get signalled)
+// can be unit-tested on any host OS; production never overrides them.
+export function sweepStrayProcesses(readdir, ownPid, platform = process.platform, kill = process.kill) {
+  if (platform === 'win32') return [];
+  let entries;
+  try { entries = readdir('/proc'); } catch { return []; }
+  const killed = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === ownPid) continue;
+    try { kill(pid, 'SIGKILL'); killed.push(pid); } catch { /* already gone, or not ours to kill */ }
+  }
+  return killed;
 }
 
 function randomToken() {
@@ -200,6 +305,10 @@ export async function init(bootstrapInit, deps = {}) {
     abortGraceMs = ABORT_GRACE_MS,
     stderrLimit = STDERR_LIMIT,
     exit = (code) => process.exit(code),
+    readdir = readdirSync,
+    ownPid = process.pid,
+    rm = rmSync,
+    platform = process.platform,
   } = deps;
   if (typeof startForwarder !== 'function') {
     throw new Error('codex_host_requires_forwarder');
@@ -216,8 +325,19 @@ export async function init(bootstrapInit, deps = {}) {
   const forwarder = await startForwarder();
   let currentTurn = null; // { turnId, child, stderrBytes, stderrKilled, settled }
 
+  // Per contract section 2.7: a host_error is always a host-level fault
+  // (protocol violation from the runner, or a condition the host cannot
+  // recover from on its own), never a soft per-turn warning -- so it is
+  // always followed by exiting with code 70, the same convention
+  // entrypoint.mjs already uses for the Pi RPC child's own spawn error.
+  // Any active codex child and the forwarder's listener are torn down
+  // first, the same cleanup the normal stdin-close shutdown path does,
+  // so a host_error never leaves a running codex process behind.
   function sendHostError(code) {
     writeRecord(stdout, { t: 'host_error', code });
+    if (currentTurn) killGroup(currentTurn.child, 'SIGKILL');
+    forwarder.close();
+    exit(70);
   }
 
   function endTurn(turnId, { code = null, signal = null, aborted = false } = {}) {
@@ -237,6 +357,7 @@ export async function init(bootstrapInit, deps = {}) {
     const port = forwarder.port;
     const token = randomToken();
     forwarder.beginTurn({ turnId, token, onHttpRequest: (request) => writeRecord(stdout, { t: 'http_request', turnId, ...request }), onLocalReject: (info) => writeRecord(stdout, { t: 'local_reject', turnId, ...info }) });
+    cleanCodexHome(readdir, rm, paths.codexHome);
     writeFileSync(`${paths.codexHome}/config.toml`, renderConfigToml({ port }, configTemplatePath), { mode: 0o600 });
     const args = buildCodexArgs({ threadId, port, model });
     // codexBinary is normally the single real executable path
@@ -270,10 +391,36 @@ export async function init(bootstrapInit, deps = {}) {
         killGroup(child, 'SIGKILL');
       }
     });
-    child.on('error', () => { sendHostError('codex_spawn_failed'); endTurn(turnId, { code: null, signal: null, aborted: false }); });
-    child.on('exit', (code, signal) => {
+    // sendHostError already exits the process (section 2.7); a spawn
+    // failure never gets its own turn_exit, matching entrypoint.mjs's own
+    // child.on('error', ()=>process.exit(70)) for the Pi RPC child.
+    child.on('error', () => sendHostError('codex_spawn_failed'));
+    // 'close', not 'exit': 'exit' fires as soon as the process itself
+    // terminates, but the stdout/stderr pipes can still have buffered data
+    // not yet delivered to their 'data' listeners at that point. Firing
+    // turn_exit on 'exit' let the last codex_event lines (including the
+    // final turn.completed/agent_message) race behind turn_exit on the
+    // wire, which would make the runner think the turn ended before the
+    // model's actual answer ever arrived. 'close' only fires once both
+    // stdio streams have ended, so every codex_event is already written
+    // out before turn_exit is.
+    child.on('close', (code, signal) => {
       const record = currentTurn && currentTurn.turnId === turnId ? currentTurn : null;
-      endTurn(turnId, { code, signal, aborted: Boolean(record && record.aborting) });
+      const aborted = Boolean(record && record.aborting);
+      // Second-review item 6, real-WSL-probe correction (2026-12-06): the
+      // sweep was originally only reached from the grace-window timer's
+      // "deadline elapsed" branch, which never fires when codex itself
+      // exits quickly on SIGINT (the common case) -- a detached
+      // setsid/nohup grandchild does not keep codex's own process alive,
+      // so codex closes almost immediately regardless of whether that
+      // grandchild is still running, and the timer clears itself the
+      // moment it next ticks and sees currentTurn already settled,
+      // skipping the deadline branch and the sweep inside it entirely.
+      // Confirmed on real hardware: a `setsid sleep 300 &` survived
+      // abort under the old code. The sweep must run here, every time a
+      // turn ends aborted, independent of how quickly codex itself exited.
+      if (aborted) sweepStrayProcesses(readdir, ownPid, platform);
+      endTurn(turnId, { code, signal, aborted });
     });
     writeRecord(stdout, { t: 'turn_accepted', turnId });
   }
@@ -287,7 +434,14 @@ export async function init(bootstrapInit, deps = {}) {
     const deadline = now() + abortGraceMs;
     const check = setInterval(() => {
       if (!currentTurn || currentTurn.turnId !== turnId || currentTurn.settled) { clearInterval(check); return; }
-      if (now() >= deadline) { killGroup(currentTurn.child, 'SIGKILL'); clearInterval(check); }
+      if (now() >= deadline) {
+        // Only reached if codex ignored SIGINT; the /proc sweep itself
+        // now lives in the child's 'close' handler above, which runs on
+        // every aborted turn regardless of whether this deadline branch
+        // is ever reached at all.
+        killGroup(currentTurn.child, 'SIGKILL');
+        clearInterval(check);
+      }
     }, Math.max(1, Math.min(100, abortGraceMs)));
   }
 
@@ -299,6 +453,7 @@ export async function init(bootstrapInit, deps = {}) {
     if (!record || typeof record.t !== 'string') { sendHostError('codex_bridge_protocol_error'); return; }
     if (record.t === 'turn_start') {
       if (currentTurn) { sendHostError('codex_bridge_turn_already_active'); return; }
+      if (!validateTurnStart(record)) { sendHostError('codex_bridge_turn_start_invalid'); return; }
       spawnTurn(record);
     } else if (record.t === 'http_response') {
       handleHttpResponse(record);

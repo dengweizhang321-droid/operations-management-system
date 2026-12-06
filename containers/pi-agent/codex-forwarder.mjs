@@ -5,7 +5,7 @@
 // already speaks; every other path is rejected locally and reported via
 // `onLocalReject` so the runner has evidence of it.
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 export const MAX_RESPONSES_BODY = 8 * 1024 * 1024; // section 2.6
 export const MAX_MCP_BODY = 1 * 1024 * 1024; // section 2.6
@@ -51,9 +51,18 @@ function jsonRpcError(id, code, message) {
 export function start({ host = '127.0.0.1', port = 0, keepaliveIntervalMs = KEEPALIVE_INTERVAL_MS } = {}) {
   let turn = null; // { turnId, token, onHttpRequest, onLocalReject, pending: Map<reqId, {res, parts, timer}> }
 
+  // Second-review item 7: a plain === comparison on the bearer token
+  // leaks timing information proportional to how many leading bytes
+  // match. timingSafeEqual needs equal-length buffers or it throws, so a
+  // length mismatch is treated as "not matching" outright -- that branch
+  // only reveals the fixed expected length, never anything about the
+  // value the caller sent, so it does not reopen the same side channel.
   function withinTurn(authorization) {
-    if (!turn) return false;
-    return authorization === `Bearer ${turn.token}`;
+    if (!turn || typeof authorization !== 'string') return false;
+    const expected = Buffer.from(`Bearer ${turn.token}`, 'utf8');
+    const actual = Buffer.from(authorization, 'utf8');
+    if (actual.length !== expected.length) return false;
+    return timingSafeEqual(actual, expected);
   }
 
   // The keepalive comment is the only thing that can hit the wire before
@@ -76,60 +85,80 @@ export function start({ host = '127.0.0.1', port = 0, keepaliveIntervalMs = KEEP
     return timer;
   }
 
-  async function handleResponses(req, res) {
-    let raw;
-    // An oversized body is answered by dropping the connection outright,
-    // not by writing a 413: HTTP/1.1 does not let a server cleanly answer
-    // while the client is still mid-upload on the same connection, and
-    // Codex itself is the only possible caller inside this container, so a
-    // hard abort is simpler than fighting that semantics for no real gain.
-    try { raw = await readBody(req, MAX_RESPONSES_BODY); }
-    catch { req.destroy(); res.destroy(); return; }
-    let body;
-    try { body = JSON.parse(raw.toString('utf8')); }
-    catch { writeJson(res, 400, { error: 'invalid_json' }); return; }
-    if (body === null || typeof body !== 'object' || Array.isArray(body)) { writeJson(res, 400, { error: 'invalid_body' }); return; }
-    const reqId = randomUUID();
-    const active = turn;
-    const pending = { res, headersSent: false, keepalive: null };
-    active.pending.set(reqId, pending);
-    pending.keepalive = startKeepalive(pending);
-    res.on('close', () => { if (active.pending.get(reqId) === pending) active.pending.delete(reqId); });
-    active.onHttpRequest({ reqId, route: 'responses', body });
+  // `activeAtEntry` is the turn object captured the instant the bearer
+  // token was validated (createServer's callback, before any await). Body
+  // reading is async and can take a while for a slow/large upload; during
+  // that window the turn can end (turn -> null, active.pending.set would
+  // throw on null) or a new turn can begin (turn -> a different object,
+  // which would wrongly adopt a request authenticated against the old
+  // token). Re-checking `turn === activeAtEntry` after the await is the
+  // only correct way to know the turn this request started in is still
+  // the one running; every await below is also wrapped so nothing here
+  // can become an unhandled rejection that takes the whole host down.
+  async function handleResponses(req, res, activeAtEntry) {
+    try {
+      let raw;
+      // An oversized body is answered by dropping the connection outright,
+      // not by writing a 413: HTTP/1.1 does not let a server cleanly answer
+      // while the client is still mid-upload on the same connection, and
+      // Codex itself is the only possible caller inside this container, so
+      // a hard abort is simpler than fighting that semantics for no real
+      // gain.
+      try { raw = await readBody(req, MAX_RESPONSES_BODY); }
+      catch { req.destroy(); res.destroy(); return; }
+      if (turn !== activeAtEntry) { writeJson(res, 409, { error: 'turn_ended' }); return; }
+      let body;
+      try { body = JSON.parse(raw.toString('utf8')); }
+      catch { writeJson(res, 400, { error: 'invalid_json' }); return; }
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) { writeJson(res, 400, { error: 'invalid_body' }); return; }
+      const reqId = randomUUID();
+      const pending = { res, headersSent: false, keepalive: null };
+      activeAtEntry.pending.set(reqId, pending);
+      pending.keepalive = startKeepalive(pending);
+      res.on('close', () => { if (activeAtEntry.pending.get(reqId) === pending) activeAtEntry.pending.delete(reqId); });
+      activeAtEntry.onHttpRequest({ reqId, route: 'responses', body });
+    } catch { try { res.destroy(); } catch { /* already gone */ } }
   }
 
-  async function handleMcp(req, res) {
-    let raw;
-    try { raw = await readBody(req, MAX_MCP_BODY); }
-    catch { req.destroy(); res.destroy(); return; }
-    let rpc;
-    try { rpc = JSON.parse(raw.toString('utf8')); }
-    catch { writeJson(res, 200, jsonRpcError(null, -32700, 'parse error')); return; }
-    const id = rpc && typeof rpc === 'object' ? rpc.id : null;
-    const method = rpc && typeof rpc === 'object' ? rpc.method : undefined;
-    if (method === 'initialize') {
-      // MCP requires protocolVersion in the initialize result (echo the
-      // client's requested version, or the latest known one if it didn't
-      // send one); omitting it is why Codex silently dropped this server
-      // and never called tools/list in the first real-WSL probe.
-      // listChanged:false and a session id on the response header are
-      // both things the real Codex MCP client expects to see.
-      const protocolVersion = (rpc.params && rpc.params.protocolVersion) || '2025-06-18';
-      res.setHeader('mcp-session-id', randomUUID());
-      writeJson(res, 200, { jsonrpc: '2.0', id, result: { protocolVersion, serverInfo: { name: 'teruisi', version: '1' }, capabilities: { tools: { listChanged: false } } } });
-      return;
-    }
-    if (method === 'notifications/initialized' || method === 'ping') { res.writeHead(202).end(); return; }
-    if (method === 'tools/list' || method === 'tools/call') {
-      const reqId = randomUUID();
-      const active = turn;
-      const pending = { res, headersSent: false, rpcId: id };
-      active.pending.set(reqId, pending);
-      res.on('close', () => { if (active.pending.get(reqId) === pending) active.pending.delete(reqId); });
-      active.onHttpRequest({ reqId, route: 'mcp', body: { method, params: rpc.params } });
-      return;
-    }
-    writeJson(res, 200, jsonRpcError(id, -32601, 'method not found'));
+  async function handleMcp(req, res, activeAtEntry) {
+    try {
+      let raw;
+      try { raw = await readBody(req, MAX_MCP_BODY); }
+      catch { req.destroy(); res.destroy(); return; }
+      if (turn !== activeAtEntry) { writeJson(res, 409, { error: 'turn_ended' }); return; }
+      let rpc;
+      try { rpc = JSON.parse(raw.toString('utf8')); }
+      catch { writeJson(res, 200, jsonRpcError(null, -32700, 'parse error')); return; }
+      const id = rpc && typeof rpc === 'object' ? rpc.id : null;
+      const method = rpc && typeof rpc === 'object' ? rpc.method : undefined;
+      if (method === 'initialize') {
+        // MCP requires protocolVersion in the initialize result (echo the
+        // client's requested version, or the latest known one if it didn't
+        // send one); omitting it is why Codex silently dropped this server
+        // and never called tools/list in the first real-WSL probe.
+        // listChanged:false and a session id on the response header are
+        // both things the real Codex MCP client expects to see.
+        const protocolVersion = (rpc.params && rpc.params.protocolVersion) || '2025-06-18';
+        res.setHeader('mcp-session-id', randomUUID());
+        writeJson(res, 200, { jsonrpc: '2.0', id, result: { protocolVersion, serverInfo: { name: 'teruisi', version: '1' }, capabilities: { tools: { listChanged: false } } } });
+        return;
+      }
+      if (method === 'notifications/initialized' || method === 'ping') { res.writeHead(202).end(); return; }
+      // Any other notification (no id -- per JSON-RPC 2.0, a request
+      // without an id, e.g. notifications/cancelled) is acknowledged with
+      // a bare 202 and never answered with a JSON-RPC error: Codex is not
+      // expecting a reply to a notification it didn't ask one for.
+      if (id === undefined || id === null) { res.writeHead(202).end(); return; }
+      if (method === 'tools/list' || method === 'tools/call') {
+        const reqId = randomUUID();
+        const pending = { res, headersSent: false, rpcId: id };
+        activeAtEntry.pending.set(reqId, pending);
+        res.on('close', () => { if (activeAtEntry.pending.get(reqId) === pending) activeAtEntry.pending.delete(reqId); });
+        activeAtEntry.onHttpRequest({ reqId, route: 'mcp', body: { method, params: rpc.params } });
+        return;
+      }
+      writeJson(res, 200, jsonRpcError(id, -32601, 'method not found'));
+    } catch { try { res.destroy(); } catch { /* already gone */ } }
   }
 
   const server = createServer((req, res) => {
@@ -138,12 +167,12 @@ export function start({ host = '127.0.0.1', port = 0, keepaliveIntervalMs = KEEP
     const path = url.split('?')[0];
     if (path === '/v1/responses' && req.method === 'POST') {
       if (!withinTurn(authorization)) { res.writeHead(401).end(); return; }
-      handleResponses(req, res);
+      handleResponses(req, res, turn);
       return;
     }
     if (path === '/mcp') {
       if (!withinTurn(authorization)) { res.writeHead(401).end(); return; }
-      if (req.method === 'POST') { handleMcp(req, res); return; }
+      if (req.method === 'POST') { handleMcp(req, res, turn); return; }
       if (req.method === 'GET') { res.writeHead(405).end(); return; }
       if (req.method === 'DELETE') { res.writeHead(204).end(); return; }
       res.writeHead(405).end();

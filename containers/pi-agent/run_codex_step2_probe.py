@@ -120,15 +120,31 @@ def main():
             # First model call of this turn: instruct an exec_command call.
             # Codex executes it locally, then calls back with
             # function_call_output appended -- that is call_number == 2.
+            # The abort-probe turn specifically asks for a setsid-detached
+            # background job (second-review item 6: this is exactly the
+            # shape killGroup()'s process-group SIGKILL cannot reach on its
+            # own, since setsid makes it the leader of a brand new group).
             call_id = 'call-' + uuid.uuid4().hex
+            if turn_id == 'probe-turn-abort':
+                # Real exec_command schema (confirmed from the actual tools
+                # array in a prior run): `cmd` is a plain string run via a
+                # PTY, NOT an argv array -- an array silently produces
+                # "failed to parse function arguments" and the command
+                # never runs at all, which is exactly the bug this fix
+                # corrects (an earlier revision of this probe never
+                # actually executed exec_command for real).
+                shell_cmd = 'setsid sleep 300 < /dev/null > /workspace/outputs/setsid-marker.log 2>&1 & echo started-detached-sleep'
+            else:
+                shell_cmd = 'echo ok'
+            arguments = json.dumps({'cmd': shell_cmd})
             events = [
                 {'event': 'response.created', 'data': {'type': 'response.created', 'response': {'id': response_id}}},
                 {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0,
-                    'item': {'type': 'function_call', 'id': 'item-1', 'call_id': call_id, 'name': 'exec_command', 'arguments': json.dumps({'cmd': ['echo', 'ok']})}}},
+                    'item': {'type': 'function_call', 'id': 'item-1', 'call_id': call_id, 'name': 'exec_command', 'arguments': arguments}}},
                 {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0,
-                    'item': {'type': 'function_call', 'id': 'item-1', 'call_id': call_id, 'name': 'exec_command', 'arguments': json.dumps({'cmd': ['echo', 'ok']})}}},
+                    'item': {'type': 'function_call', 'id': 'item-1', 'call_id': call_id, 'name': 'exec_command', 'arguments': arguments}}},
                 {'event': 'response.completed', 'data': {'type': 'response.completed', 'response': {'id': response_id,
-                    'output': [{'type': 'function_call', 'call_id': call_id, 'name': 'exec_command', 'arguments': json.dumps({'cmd': ['echo', 'ok']})}],
+                    'output': [{'type': 'function_call', 'call_id': call_id, 'name': 'exec_command', 'arguments': arguments}],
                     'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15}}}},
             ]
             write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
@@ -237,15 +253,21 @@ def main():
 
     # --- abort probe: a turn whose scripted response never answers, so the
     # codex child would otherwise hang forever; abort must end it (and any
-    # exec_command grandchildren) with no leftovers.
+    # exec_command grandchildren) with no leftovers. The exec_command it
+    # runs backgrounds a `setsid sleep 300 &` (second-review item 6):
+    # setsid detaches it into its own new process group, so killGroup()'s
+    # SIGKILL to codex's group cannot reach it on its own -- only the
+    # /proc sweep can.
     write({'t': 'turn_start', 'turnId': 'probe-turn-abort', 'threadId': None,
-        'prompt': 'Run exec_command with a command that sleeps for a long time, then answer.', 'model': {}})
-    time.sleep(2)
+        'prompt': 'Run exec_command with a command that detaches a background sleep, then answer.', 'model': {}})
+    time.sleep(3)  # give exec_command time to actually start the detached sleep
+    pre_abort_top, _ = docker('top', args.container, check=False)
+    print('\n=== docker top before abort (expect sleep 300 present) ===\n', pre_abort_top)
     write({'t': 'abort', 'turnId': 'probe-turn-abort'})
     wait_for(lambda r: r.get('t') == 'turn_exit' and r.get('turnId') == 'probe-turn-abort', timeout=30)
     time.sleep(1)
     top_out, _ = docker('top', args.container, check=False)
-    print('\n=== docker top after abort ===\n', top_out)
+    print('\n=== docker top after abort (check f/item 6: expect only entrypoint.mjs, no sleep) ===\n', top_out)
 
     # --- resume probe: second turn with the first turn's thread_id.
     write({'t': 'turn_start', 'turnId': 'probe-turn-resume', 'threadId': thread_id,
