@@ -431,6 +431,27 @@ test("吉客云每日自动导入：首跑五表全部成功，final finished，
   assert.equal(finalEvents[0]?.outcome, "finished");
 });
 
+test("吉客云每日自动导入：正式导入每表都带发布基线 expectedStateToken，试跑不带（第 4 阶段反审回归）", { timeout: 30_000 }, async (t) => {
+  const f = await fixture();
+  t.after(f.teardown);
+  const h = harness();
+  const seen: { module: string; dryRun: boolean; token: string | undefined }[] = [];
+  const inner = fakeRunDownload({ root: f.root });
+  const result = await runJackyunDailyAutoimportTask(task(), baseDeps(f, h, {
+    runDownload: async (downloadOptions: JackyunDownloadRunOptions) => {
+      seen.push({ module: downloadOptions.module, dryRun: Boolean(downloadOptions.dryRun), token: downloadOptions.expectedStateToken });
+      return inner(downloadOptions);
+    },
+  }));
+  assert.equal(result.outcome, "finished");
+  const real = seen.filter((entry) => !entry.dryRun);
+  const dry = seen.filter((entry) => entry.dryRun);
+  assert.equal(real.length, 5);
+  assert.equal(dry.length, 5);
+  assert.ok(real.every((entry) => typeof entry.token === "string" && entry.token.length > 0), JSON.stringify(real));
+  assert.ok(dry.every((entry) => entry.token === undefined), JSON.stringify(dry));
+});
+
 test("吉客云每日自动导入：某表导出失败，下次只补该表（其余表沿用已交接/已导入状态）", { timeout: 30_000 }, async (t) => {
   const f = await fixture();
   t.after(f.teardown);

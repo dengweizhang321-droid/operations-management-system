@@ -6,6 +6,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readJsonFile } from "../lib/jackyun/json-file";
 import type { RecoveryRequest } from "../lib/jackyun/recovery-control";
+import { collectionPublicationBaseline } from "../lib/jackyun/publication-baseline";
 import { assertBoundDownloadProvenance } from "../lib/jackyun/download-provenance";
 import { assertJackyunHandoffEvidence, assertJackyunSnapshotEvidence, jackyunCaptureDate,
   jackyunExportFirstPolicyVersion, jackyunExportOrder, jackyunDateContext, type JackyunDateContext } from "../lib/jackyun/run-contract";
@@ -173,6 +174,9 @@ export async function runImports(root: string, plan: JackyunExportFirstPlan, pol
   for (const moduleKey of jackyunExportOrder) bound.set(moduleKey, (await readBoundHandoff(root, plan, policy, moduleKey)).handoff);
   const outputRoot = dryRun ? paths(root).validationRoot : paths(root).outputRoot;
   let costSourcePath: string | undefined;
+  const baseline = deps.recoveryRequest && !dryRun ? await collectionPublicationBaseline(root, plan, {
+    allowCapture: false, request: deps.request ?? fetch, baseUrl: plan.baseUrl, assertOwned: deps.assertOwned!, at: nowOf(deps),
+  }) : null;
   for (const moduleKey of jackyunModuleOrder) {
     await deps.assertOwned?.();
     const handoff = bound.get(moduleKey)!;
@@ -189,6 +193,7 @@ export async function runImports(root: string, plan: JackyunExportFirstPlan, pol
         tableStableAt: handoff.tableStableAt, exportIntentAt: handoff.exportIntentAt, downloadEventAt: handoff.downloadEventAt,
       }, allowedDownloadHosts: policy.browser.allowedDownloadHosts, dryRun,
       assertOwned: deps.assertOwned,
+      ...(baseline ? { expectedStateToken: baseline.tokens[moduleKey] } : {}),
       collectionDate: plan.runDate, collectionSalesEndDate: plan.asOfDate,
       recoveryAttempt: deps.recoverIncompleteModules,
     };
