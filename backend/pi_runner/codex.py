@@ -39,6 +39,55 @@ ABORT_TIMEOUT_S = 30  # contract 3.8, "abort 后 30 秒无 turn_exit"
 # runner can recognize a well-formed thread.started payload.
 THREAD_ID_PATTERN = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
+# Second-review item 2: run inside a throwaway --rm container via
+# upgrade_linux.run_volume_probe, exactly like workspace.HISTORY_FILE_PRESENT
+# does for Pi's own stopped-history proof -- never `docker exec` into a
+# stopped or not-yet-(re)created container (contract 7.2's resume path runs
+# this before the real container for that call exists; only the volume is
+# guaranteed to persist across a reclaim). CODEX_HOME lives at
+# /workspace/codex-home (containers/pi-agent/codex-host.mjs's own `paths.
+# codexHome`); session_index.jsonl is the one CODEX_HOME_RESUME_WHITELIST
+# entry that is explicitly kept across every per-turn cleanup specifically
+# because it "看起来与 exec resume <thread_id> 续接有关" (codex-host.mjs's own
+# comment) -- real codex-cli 0.172.0 rollout filenames are not independently
+# verified against a real binary in this environment, so this deliberately
+# does not try to construct or guess one; it searches the index file Codex
+# itself maintains for a record naming this exact thread_id, which fails
+# closed (prints 'false', never raises on a merely-absent/empty index) if
+# that evidence cannot be found, and verify_stopped_history's caller treats
+# "false" as Rejected, not as a pass.
+THREAD_FILE_PRESENT = """import json, sys
+thread_id = sys.argv[1]
+path = '/workspace/codex-home/session_index.jsonl'
+try:
+    with open(path, 'r', encoding='utf-8') as handle:
+        lines = handle.readlines()
+except FileNotFoundError:
+    print('false')
+else:
+    found = False
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and thread_id in record.values():
+            found = True
+            break
+    print('true' if found else 'false')
+"""
+
+
+def _thread_file_present(broker, image, volume, thread_id):
+    from .upgrade_linux import run_volume_probe
+    if not isinstance(thread_id, str) or not THREAD_ID_PATTERN.match(thread_id):
+        return False
+    result = run_volume_probe(broker, image, volume, THREAD_FILE_PRESENT, thread_id)
+    return result is True
+
 
 def engine_for_key(broker, key):
     """Reads the persisted engine for a workspace key directly, without
@@ -369,6 +418,18 @@ class CodexSession(Session):
         if kind == 'host_error':
             self.fail('rpc_protocol_unknown')
             return
+        if kind == 'zombie_alert':
+            # Second-review item 3 (changed approach): now that
+            # codex-reaper.py does the real reaping, this is a non-fatal
+            # observational signal (contract 2.6) -- it is recorded as
+            # evidence when there is an active job to attach it to, but
+            # never fails the session or changes its phase. codex-host.mjs
+            # may still send this without an active turn in flight (e.g.
+            # a check right after an abort settles); dropping it silently
+            # in that case matches local_reject's own convention above.
+            if self.active:
+                self.broker.ledger.event(self, {'type': 'codex_zombie_alert', 'code': record.get('code'), 'count': record.get('count')})
+            return
 
     def _apply_codex_event(self, record):
         if not self.active:
@@ -420,9 +481,23 @@ class CodexSession(Session):
             return
         if self.phase in {'disposed', 'frozen', 'freezing', 'unknown'}:
             return
+        # Second-review fix (severe, contract 3.8): a bridge_request
+        # failure (3.5 step 5) already recorded error='gateway_unknown'
+        # and revoked=True *before* this turn_exit ever arrives -- Codex
+        # itself then typically exits non-zero after its own request got
+        # the 502, and would otherwise reach the `else` branch below and
+        # overwrite 'gateway_unknown' with 'codex_exit_<code>', turning a
+        # genuinely unknown result into a false 'failed' (or, if aborted
+        # also raced in, a false 'aborted'). complete() (server.py) only
+        # ever reads self.error=='gateway_unknown' to decide unknown, so
+        # once it is set here it must never be replaced by anything this
+        # function would otherwise compute from `record`.
+        already_unknown = self.error == 'gateway_unknown'
         aborted = bool(record.get('aborted'))
         code = record.get('code')
-        if aborted:
+        if already_unknown:
+            pass  # keep the gateway_unknown verdict; do not touch error
+        elif aborted:
             self.error = 'aborted'
         elif code == 0 and self.saw_turn_completed:
             pass  # normal settlement, no error
@@ -468,6 +543,23 @@ class CodexSession(Session):
         value_set(self, 'stoppedHistory', {'threadId': value_get(self, 'codexThreadId'), 'seq': self.last_seq})
 
     def verify_stopped_history(self):
+        """Contract 7.2. Unlike Pi's own verify_stopped_history, this must
+        not trust workspace_values alone: a session whose persisted
+        codexThreadId points at a thread that CODEX_HOME no longer
+        actually has evidence for (volume tampered with, partial restore,
+        etc.) must come back Rejected, not silently resume against a
+        thread_id argv string that `codex exec resume` will reject or,
+        worse, silently start a *new* thread under.
+
+        At the point this runs (server.py's reclaim_stopped/start_stopped,
+        both before the real container is (re)created for this call), the
+        container may not exist yet -- only the volume persists across a
+        reclaim. So this probes the *volume*, the same way Pi's own
+        verify_stopped_history does (upgrade_linux.run_volume_probe: a
+        throwaway --rm container, read-only volume-nocopy mount, no exec
+        into anything), never `docker exec` into a stopped/absent
+        container.
+        """
         from .workspace import value_get, Rejected
         proof = value_get(self, 'stoppedHistory')
         thread_id = value_get(self, 'codexThreadId')
@@ -476,5 +568,7 @@ class CodexSession(Session):
                 raise Rejected('workspace_history_unverified')
             return {'threadId': None, 'seq': self.last_seq}
         if proof.get('threadId') != thread_id or proof.get('seq') != self.last_seq:
+            raise Rejected('workspace_history_unverified')
+        if thread_id is not None and not _thread_file_present(self.broker, self.image, self.volume, thread_id):
             raise Rejected('workspace_history_unverified')
         return proof

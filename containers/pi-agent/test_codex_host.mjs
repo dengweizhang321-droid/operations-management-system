@@ -82,12 +82,28 @@ process.stdin.on('end', () => {
 });
 `;
 
+// Pure-Node stand-in for codex-reaper.py's own argv contract (second
+// review item 3): `fakeReaper <realCommand> <...args>` spawns realCommand
+// with args, inheriting stdio and mirroring its exit code -- the same
+// shape codex-reaper.py's own os.execvp(argv[1], argv[1:]) forwarding
+// provides, enough to prove codex-host.mjs builds the wrapped argv
+// correctly without needing a real Linux subreaper on this host OS.
+const FAKE_REAPER_SOURCE = `
+import { spawn } from 'node:child_process';
+const [command, ...rest] = process.argv.slice(2);
+const child = spawn(command, rest, { stdio: 'inherit' });
+child.on('exit', (code, signal) => process.exit(signal ? 1 : code ?? 0));
+child.on('error', () => process.exit(70));
+`;
+
 function makeFixture() {
   const dir = mkdtempSync(path.join(tmpdir(), 'codex-host-test-'));
   const fakeCodexPath = path.join(dir, 'fake-codex.mjs');
   writeFileSync(fakeCodexPath, FAKE_CODEX_SOURCE);
+  const fakeReaperPath = path.join(dir, 'fake-reaper.mjs');
+  writeFileSync(fakeReaperPath, FAKE_REAPER_SOURCE);
   const workspaceRoot = path.join(dir, 'workspace');
-  return { dir, fakeCodexPath, workspaceRoot };
+  return { dir, fakeCodexPath, fakeReaperPath, workspaceRoot };
 }
 
 function cleanupFixture(fixture) {
@@ -139,7 +155,7 @@ function waitFor(records, predicate, { timeoutMs = 10000, intervalMs = 20 } = {}
   });
 }
 
-async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderrLimit, readdir, ownPid, platform, readFile, zombieThreshold } = {}) {
+async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderrLimit, readdir, ownPid, platform, readFile, zombieThreshold, spawnViaReaper = false, reaperPython, reaperScript } = {}) {
   const { forwarder: fakeForwarder, calls } = forwarder || makeFakeForwarder();
   const io = stdio || makeStdio();
   const exitCalls = [];
@@ -151,16 +167,65 @@ async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderr
     stdout: io.stdout,
     startForwarder: async () => fakeForwarder,
     abortGraceMs,
+    // Second-review item 3: every existing test here drives a fake
+    // Node-under-`node` codex stand-in directly; spawnViaReaper defaults
+    // to false so none of them need to know about codex-reaper.py at all.
+    // Dedicated reaper-wrapping-shape tests below pass spawnViaReaper:true
+    // explicitly with their own fake reaper script.
+    spawnViaReaper,
     ...(stderrLimit !== undefined ? { stderrLimit } : {}),
     ...(readdir !== undefined ? { readdir } : {}),
     ...(ownPid !== undefined ? { ownPid } : {}),
     ...(platform !== undefined ? { platform } : {}),
     ...(readFile !== undefined ? { readFile } : {}),
     ...(zombieThreshold !== undefined ? { zombieThreshold } : {}),
+    ...(reaperPython !== undefined ? { reaperPython } : {}),
+    ...(reaperScript !== undefined ? { reaperScript } : {}),
     exit: (code) => exitCalls.push(code),
   });
   return { ...io, calls, exitCalls };
 }
+
+test('spawnViaReaper wraps the real codex command through the reaper script, codex still runs and the turn completes', async () => {
+  const fixture = makeFixture();
+  try {
+    const host = await startHost(fixture, {
+      spawnViaReaper: true,
+      reaperPython: process.execPath,
+      reaperScript: fixture.fakeReaperPath,
+    });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'hello', model: { contextWindow: 1000, maxTokens: 100 } });
+    await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
+    const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    assert.equal(exit.code, 0);
+    assert.equal(exit.aborted, false);
+    const message = host.records.find((r) => r.t === 'codex_event' && r.event.type === 'item.completed');
+    assert.equal(message.event.item.text, 'fake-reply:hello');
+  } finally { cleanupFixture(fixture); }
+});
+
+test('spawnViaReaper:false (the default in this suite) spawns the fake codex directly, with no reaper in the argv at all', async () => {
+  // A regression guard on the wrapping itself: with the reaper
+  // deliberately disabled, codexBinary is spawned unwrapped -- this is
+  // exactly what every other test in this file already relies on
+  // (startHost's spawnViaReaper defaults to false), so this test only
+  // pins that default down explicitly rather than leaving it implicit.
+  const fixture = makeFixture();
+  try {
+    const host = await startHost(fixture, { spawnViaReaper: false });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'RESUME_ECHO', model: {} });
+    const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    assert.equal(exit.code, 0);
+    const message = host.records.find((r) => r.t === 'codex_event' && r.event.type === 'item.completed');
+    const argv = JSON.parse(message.event.item.text.replace('argv:', ''));
+    // argv[0] here is the fake codex script's own first real argument
+    // (section 2.4's 'exec'), never codex-reaper.py or any reaper argv --
+    // proof the wrapping genuinely did not happen.
+    assert.equal(argv[0], 'exec');
+  } finally { cleanupFixture(fixture); }
+});
 
 test('host_ready is sent with the codex-bridge-v1 version and the fake codex version', async () => {
   const fixture = makeFixture();
@@ -412,13 +477,11 @@ test('abort sweeps /proc even when codex itself exits quickly on SIGINT, well be
   } finally { cleanupFixture(fixture); }
 });
 
-test('an abort that leaves zombies over threshold is reported as host_error after turn_exit, and exits 70', async () => {
-  // Known-limitation wiring (contract section 2.6): since nothing can ever
-  // reap a sweep-killed reparented orphan from pure Node, the host's only
-  // recourse is to notice and report once the accumulated zombie count
-  // crosses a threshold. turn_exit for this aborted turn must still be
-  // written -- the threshold breach is a host-level fault independent of
-  // this turn's own outcome, not a reason to suppress it.
+test('an abort that leaves zombies over threshold is reported as a non-fatal zombie_alert after turn_exit, session stays usable', async () => {
+  // Second-review item 3 (changed approach): with codex-reaper.py now the
+  // real per-turn PID 1 in production, a threshold breach observed here
+  // is no longer treated as a fatal host_error (reaping is handled for
+  // real now); it is a non-fatal observation, and the host does not exit.
   const fixture = makeFixture();
   const fakeReaddir = () => ['1', '2', '3'];
   const fakeReadFile = () => '1 (x) Z 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0'; // every entry a zombie
@@ -430,16 +493,18 @@ test('an abort that leaves zombies over threshold is reported as host_error afte
     host.write({ t: 'abort', turnId: 'op-1' });
     const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
     assert.equal(exit.aborted, true);
-    const error = await waitFor(host.records, (r) => r.t === 'host_error');
-    assert.equal(error.code, 'codex_zombie_threshold_exceeded');
+    const alert = await waitFor(host.records, (r) => r.t === 'zombie_alert');
+    assert.equal(alert.code, 'codex_zombie_threshold_exceeded');
+    assert.equal(alert.count, 3);
     const turnExitIndex = host.records.findIndex((r) => r.t === 'turn_exit');
-    const hostErrorIndex = host.records.findIndex((r) => r.t === 'host_error');
-    assert.ok(turnExitIndex < hostErrorIndex, 'turn_exit must be written before the zombie-threshold host_error');
-    assert.deepEqual(host.exitCalls, [70]);
+    const alertIndex = host.records.findIndex((r) => r.t === 'zombie_alert');
+    assert.ok(turnExitIndex < alertIndex, 'turn_exit must be written before the zombie_alert');
+    assert.ok(!host.records.some((r) => r.t === 'host_error'));
+    assert.deepEqual(host.exitCalls, []);
   } finally { cleanupFixture(fixture); }
 });
 
-test('an abort where /proc cannot be read for the zombie check is reported, never treated as zero zombies', async () => {
+test('an abort where /proc cannot be read for the zombie check is reported as a non-fatal zombie_alert, never treated as zero zombies', async () => {
   const fixture = makeFixture();
   const fakeReaddir = (dir) => { if (dir === '/proc') throw new Error('EACCES'); return []; };
   try {
@@ -449,9 +514,10 @@ test('an abort where /proc cannot be read for the zombie check is reported, neve
     await waitFor(host.records, (r) => r.t === 'turn_accepted' && r.turnId === 'op-1');
     host.write({ t: 'abort', turnId: 'op-1' });
     await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
-    const error = await waitFor(host.records, (r) => r.t === 'host_error');
-    assert.equal(error.code, 'codex_proc_sweep_unreadable');
-    assert.deepEqual(host.exitCalls, [70]);
+    const alert = await waitFor(host.records, (r) => r.t === 'zombie_alert');
+    assert.equal(alert.code, 'codex_proc_sweep_unreadable');
+    assert.ok(!host.records.some((r) => r.t === 'host_error'));
+    assert.deepEqual(host.exitCalls, []);
   } finally { cleanupFixture(fixture); }
 });
 
@@ -468,6 +534,7 @@ test('an abort with zombies under threshold settles normally with no host_error'
     await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
     await new Promise((r) => setTimeout(r, 200));
     assert.ok(!host.records.some((r) => r.t === 'host_error'));
+    assert.ok(!host.records.some((r) => r.t === 'zombie_alert'));
     assert.deepEqual(host.exitCalls, []);
   } finally { cleanupFixture(fixture); }
 });
@@ -680,14 +747,22 @@ test('countZombieProcesses is a no-op (0) on win32, matching sweepStrayProcesses
   assert.equal(result, 0);
 });
 
-test('a real Linux container never reaps a sweep-killed reparented orphan: repeated setsid+sweep leaves one more zombie each round', { skip: process.platform !== 'linux' || !process.env.CODEX_HOST_ZOMBIE_PROBE }, async () => {
-  // Opt-in (CODEX_HOST_ZOMBIE_PROBE=1) real-process proof of the comment in
-  // codex-host.mjs: this spawns actual processes and signals actual PIDs,
-  // which only makes sense on a real Linux host/container, and only when
+test('a real Linux container never reaps a sweep-killed reparented orphan via sweepStrayProcesses alone: repeated setsid+sweep leaves one more zombie each round', { skip: process.platform !== 'linux' || !process.env.CODEX_HOST_ZOMBIE_PROBE }, async () => {
+  // Opt-in (CODEX_HOST_ZOMBIE_PROBE=1) real-process proof of why
+  // codex-reaper.py (second review item 3) exists: sweepStrayProcesses()
+  // alone (pure Node, no subreaper) can kill a reparented orphan but never
+  // reap it. This spawns actual processes and signals actual PIDs, which
+  // only makes sense on a real Linux host/container, and only when
   // explicitly asked for since it is not hermetic like the rest of this
   // suite. The WSL/container measurement performed for the contract ran
   // this same shape directly (not through node:test) and observed 1, 2, 3,
-  // 4, 5 zombies after five such rounds.
+  // 4, 5 zombies after five such rounds -- the exact problem
+  // codex-reaper.py's own real-container test (outside this file; see the
+  // contract's own report) demonstrates ends at 0 once the reaper is the
+  // one spawned instead of codex directly. sweepStrayProcesses itself is
+  // unchanged and is still exercised this way as a defense-in-depth layer
+  // (see codex-host.mjs's own comment on why it is no longer load-bearing
+  // for the primary Linux target).
   const { spawnSync: realSpawnSync } = await import('node:child_process');
   const before = countZombieProcesses(readdirSync, readFileSync, 'linux');
   realSpawnSync('sh', ['-c', 'setsid sleep 300 < /dev/null > /dev/null 2>&1 &']);

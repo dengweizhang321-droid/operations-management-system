@@ -144,8 +144,18 @@ function Upgrade-PiRuntime([bool]$PrepareOnly, [bool]$ReconcileOnly = $false) {
     # the real block on its own regardless.
     $openCodexSessions = $null
     try { $openCodexSessions = (Invoke-PiLifecycle 'probe').codexOpenSessionCount } catch { $openCodexSessions = $null }
-    if ($openCodexSessions -is [int] -and $openCodexSessions -gt 0) {
-      throw "存在 $openCodexSessions 个未关闭的 Codex 会话，请先在 Agent 页关闭后再升级"
+    # Second-review item 4 (fix): ConvertFrom-Json's integer type is not
+    # stable across the two shells this entry point is tested against
+    # (test_upgrade_entry.py runs both) -- Windows PowerShell 5.1 returns
+    # Int32 for a JSON integer, PowerShell 7 returns Int64. `-is [int]`
+    # alone (the original code) silently never matched on PS7; `-is
+    # [long]` alone would just as silently never match on PS5.1. Checking
+    # both named integer types, rather than a single one, is what
+    # actually works on both; a non-integer value here (null from a
+    # failed probe, or any unexpected shape) still leaves this branch
+    # skipped, matching the "probe failure is not fatal" comment above.
+    if (($openCodexSessions -is [int] -or $openCodexSessions -is [long]) -and $openCodexSessions -gt 0) {
+      throw "存在 $openCodexSessions 个未关闭的 Codex 会话，请先在 Agent 页关闭或删除环境后再升级"
     }
     $sourceRun = Invoke-BoundedNativeProcess $Python @('-B','-c','from pi_runner.install_linux import source_digest; print(source_digest())') $upgradeBackendRoot
     if ($sourceRun.ExitCode -ne 0) { throw 'Cannot freeze successor Runner source' }
@@ -177,7 +187,7 @@ function Upgrade-PiRuntime([bool]$PrepareOnly, [bool]$ReconcileOnly = $false) {
       try { $failure = $text | ConvertFrom-Json -ErrorAction Stop } catch { continue }
       if ($failure.diagnostic.reason -ceq 'codex_session_blocks_upgrade' -or
           ($failure.diagnostic.causeReasons -is [array] -and $failure.diagnostic.causeReasons -ccontains 'codex_session_blocks_upgrade')) {
-        throw '存在未关闭的 Codex 会话，请先在 Agent 页关闭后再升级'
+        throw '存在未关闭的 Codex 会话，请先在 Agent 页关闭或删除环境后再升级'
       }
     }
   }

@@ -358,6 +358,13 @@ export async function init(bootstrapInit, deps = {}) {
     platform = process.platform,
     readFile = readFileSync,
     zombieThreshold = ZOMBIE_COUNT_THRESHOLD,
+    // Second-review item 3: spawnTurn() routes the real codex process
+    // through this per-turn PID 1 reaper by default (production never
+    // overrides spawnViaReaper); tests set spawnViaReaper:false to keep
+    // driving the existing fake-codex-under-node stand-in unwrapped.
+    spawnViaReaper = platform !== 'win32',
+    reaperPython = 'python3',
+    reaperScript = '/opt/pi/codex-reaper.py',
   } = deps;
   if (typeof startForwarder !== 'function') {
     throw new Error('codex_host_requires_forwarder');
@@ -389,20 +396,22 @@ export async function init(bootstrapInit, deps = {}) {
     exit(70);
   }
 
-  // Known limitation (contract section 2.6, second-review follow-up): a
-  // reparented orphan that sweepStrayProcesses() SIGKILLs can never be
-  // reaped from pure Node (see countZombieProcesses()'s own comment), so it
-  // becomes a permanent zombie counting against --pids-limit=128 for the
-  // rest of this container's life. Called once right after every sweep so
-  // the failure mode is "the host notices and reports it", never "the
-  // container silently runs out of PID slots". A /proc read failure here
-  // (countZombieProcesses returning null) is itself reported, not treated
-  // as zero -- the host cannot claim the fleet is healthy when it cannot
-  // even see its own process table.
+  // Second-review item 3 (changed approach): with codex-reaper.py now the
+  // real per-turn PID 1 (spawnTurn(), when spawnViaReaper is set), every
+  // reparented orphan sweepStrayProcesses() SIGKILLs is actually reaped by
+  // the reaper's own waitpid() loop, not left as a permanent zombie -- see
+  // the real-WSL measurement in this contract step's own report. This
+  // check is now pure observation, kept as a non-fatal signal for whatever
+  // still slips through (e.g. something that detached from *both* codex's
+  // group and the reaper's reach, or ran before this change was deployed
+  // to an already-running container): it reports a zombie_alert record and
+  // keeps the session usable, instead of exiting 70 the way every other
+  // host_error does. A /proc read failure is reported the same way, never
+  // silently treated as zero.
   function checkZombies() {
     const zombies = countZombieProcesses(readdir, readFile, platform);
-    if (zombies === null) { sendHostError('codex_proc_sweep_unreadable'); return; }
-    if (zombies > zombieThreshold) { sendHostError('codex_zombie_threshold_exceeded'); }
+    if (zombies === null) { writeRecord(stdout, { t: 'zombie_alert', code: 'codex_proc_sweep_unreadable' }); return; }
+    if (zombies > zombieThreshold) { writeRecord(stdout, { t: 'zombie_alert', code: 'codex_zombie_threshold_exceeded', count: zombies }); }
   }
 
   function endTurn(turnId, { code = null, signal = null, aborted = false } = {}) {
@@ -429,8 +438,21 @@ export async function init(bootstrapInit, deps = {}) {
     // (/opt/codex/bin/codex); tests may instead supply [execPath, scriptPath]
     // to run a fake stand-in under `node`, which only changes argv[0..n] and
     // never the section-2.4 argument contract that follows it.
-    const [command, ...prefix] = Array.isArray(codexBinary) ? codexBinary : [codexBinary];
-    const child = spawn(command, [...prefix, ...args], {
+    const [codexCommand, ...codexPrefix] = Array.isArray(codexBinary) ? codexBinary : [codexBinary];
+    // Second-review item 3: spawn the per-turn PID 1 reaper
+    // (codex-reaper.py) instead of codex directly, so a model-started
+    // background job that detaches from codex's own process group (a
+    // `setsid .. &`, or exec_command under a PTY) gets reparented to the
+    // reaper -- which actually calls waitpid() on it -- instead of to the
+    // container's real PID 1 (this process), which never could (see
+    // countZombieProcesses's own comment). Only meaningful on the real
+    // Linux target (prctl(PR_SET_CHILD_SUBREAPER) and fork() are Linux-
+    // only); spawnViaReaper defaults to that, but is injectable so this
+    // file's own existing unit tests can keep driving the fake-codex-
+    // under-`node` stand-in directly, unwrapped, on any host OS.
+    const command = spawnViaReaper ? reaperPython : codexCommand;
+    const spawnArgs = spawnViaReaper ? [reaperScript, codexCommand, ...codexPrefix, ...args] : [...codexPrefix, ...args];
+    const child = spawn(command, spawnArgs, {
       cwd: paths.work,
       detached: process.platform !== 'win32',
       env: {
@@ -484,11 +506,23 @@ export async function init(bootstrapInit, deps = {}) {
       // Confirmed on real hardware: a `setsid sleep 300 &` survived
       // abort under the old code. The sweep must run here, every time a
       // turn ends aborted, independent of how quickly codex itself exited.
+      //
+      // Second-review item 3 follow-up: with codex-reaper.py now the real
+      // spawned `child` (spawnViaReaper), this `close` event does not
+      // fire until *after* the reaper has already run its own abort-path
+      // kill+reap sweep and exited -- by that point any detached orphan
+      // the reaper could see is already gone, reaped by the reaper
+      // itself, not by this call. This sweep is kept purely as a
+      // redundant second layer (e.g. for spawnViaReaper:false, or
+      // anything that somehow survived the reaper's own sweep); it is no
+      // longer load-bearing for the normal Linux target's correctness.
       if (aborted) sweepStrayProcesses(readdir, ownPid, platform);
       endTurn(turnId, { code, signal, aborted });
       // Checked after turn_exit so this turn's bookkeeping is always
-      // written first; a zombie-threshold breach is a host-level fault
-      // independent of whether this particular turn otherwise succeeded.
+      // written first; a zombie-threshold breach is a non-fatal
+      // observation (checkZombies no longer exits the process), kept
+      // mainly to catch anything that slipped past both the reaper's own
+      // sweep and this redundant one.
       if (aborted) checkZombies();
     });
     writeRecord(stdout, { t: 'turn_accepted', turnId });

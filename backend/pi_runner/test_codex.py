@@ -55,7 +55,7 @@ class CodexTestCase(unittest.TestCase):
         return cls(broker, ident, 'fixture-container', 'fixture-volume', [])
 
 
-_HEX_TAG = {'r': 'a', 'c': 'b', 'm': 'c', 'e': 'd', 'x': 'e', 'y': 'f', 'z': '0', 'd': '1'}
+_HEX_TAG = {'r': 'a', 'c': 'b', 'm': 'c', 'e': 'd', 'x': 'e', 'y': 'f', 'z': '0', 'd': '1', 'a': '2'}
 
 
 def hex_request_id(tag):
@@ -335,6 +335,35 @@ class ApplyRecordAndTurnLifecycleTests(CodexTestCase):
             time.sleep(0.05)
         self.assertEqual(self.session.error, 'codex_exit_70')
 
+    def test_turn_exit_after_gateway_unknown_does_not_overwrite_error_with_exit_code(self):
+        # Second-review fix (severe, contract 3.8): a bridge request
+        # failure sets error='gateway_unknown' before Codex's own
+        # non-zero exit is even observed. _apply_turn_exit must not then
+        # clobber it with codex_exit_<n> -- gateway_unknown is itself
+        # already a definitive "this must resolve to unknown" verdict.
+        turn_id = self.session.identity['operationId']
+        self.session.error = 'gateway_unknown'
+        self.session.revoked = True
+        with patch.object(self.session, 'complete'):
+            self.session._apply_record({'t': 'turn_exit', 'turnId': turn_id, 'code': 1, 'signal': None, 'aborted': False}, None)
+            time.sleep(0.05)
+        self.assertEqual(self.session.error, 'gateway_unknown')
+        self.assertEqual(self.session.phase, 'settling')
+
+    def test_turn_exit_aborted_after_gateway_unknown_does_not_overwrite_error_with_aborted(self):
+        # Same fix, but for the case where abort and a gateway failure
+        # race: the turn_exit that eventually arrives is itself marked
+        # aborted=True, which must not override the earlier gateway_unknown
+        # verdict either.
+        turn_id = self.session.identity['operationId']
+        self.session.error = 'gateway_unknown'
+        self.session.revoked = True
+        with patch.object(self.session, 'complete'):
+            self.session._apply_record({'t': 'turn_exit', 'turnId': turn_id, 'code': None, 'signal': 'SIGINT', 'aborted': True}, None)
+            time.sleep(0.05)
+        self.assertEqual(self.session.error, 'gateway_unknown')
+        self.assertEqual(self.session.phase, 'settling')
+
     def test_turn_exit_code_zero_without_turn_completed_is_result_unknown(self):
         turn_id = self.session.identity['operationId']
         # codex exited 0 but never produced turn.completed -- an incomplete
@@ -357,6 +386,26 @@ class ApplyRecordAndTurnLifecycleTests(CodexTestCase):
                 "SELECT record FROM events WHERE workspace=?", (self.session.key,)).fetchall()
         kinds = [decode(row[0])['type'] for row in rows]
         self.assertIn('codex_local_reject', kinds)
+
+    def test_zombie_alert_is_recorded_as_an_event_and_never_fails_the_session(self):
+        # Second-review item 3: codex-host.mjs's zombie_alert is purely
+        # observational now that codex-reaper.py does the real reaping --
+        # it must never set self.error or change self.phase.
+        turn_id = self.session.identity['operationId']
+        self.session._apply_record({'t': 'zombie_alert', 'code': 'codex_zombie_threshold_exceeded', 'count': 40}, None)
+        self.assertIsNone(self.session.error)
+        self.assertEqual(self.session.phase, 'dispatching')
+        with self.session.broker.ledger.lock:
+            rows = self.session.broker.ledger.db.execute(
+                "SELECT record FROM events WHERE workspace=?", (self.session.key,)).fetchall()
+        events = [decode(row[0]) for row in rows]
+        alert = next(e for e in events if e['type'] == 'codex_zombie_alert')
+        self.assertEqual(alert['code'], 'codex_zombie_threshold_exceeded')
+        self.assertEqual(alert['count'], 40)
+
+    def test_zombie_alert_without_an_active_job_is_dropped_not_raised(self):
+        self.session.active = None
+        self.session._apply_record({'t': 'zombie_alert', 'code': 'codex_proc_sweep_unreadable'}, None)  # must not raise
 
     def test_item_error_does_not_fail_the_session_by_itself(self):
         turn_id = self.session.identity['operationId']
@@ -696,6 +745,47 @@ class BridgeRequestTests(CodexTestCase):
         self.assertEqual(self.written[-1]['turnId'], 'not-the-active-turn')
         self.assertNotIn(req_id, self.session.gateway_pending)
 
+    def test_gateway_failure_then_nonzero_codex_exit_settles_as_unknown_not_failed(self):
+        # Second-review fix (severe, contract 3.8), end to end through the
+        # real (unmocked) complete(): a bridge request that fails sets
+        # error='gateway_unknown'; Codex then typically exits non-zero
+        # after receiving the 502 and reports that via a real turn_exit.
+        # The final session phase after complete() runs must be 'unknown',
+        # never 'failed' -- a real codex_exit_<n> must not have overwritten
+        # the earlier gateway_unknown verdict.
+        req_id = hex_request_id('e')
+        record = {'turnId': self.job['operationId'], 'reqId': req_id, 'route': 'responses', 'body': {}}
+        self.session.deadline = time.monotonic() - 1  # already expired -> fails immediately
+        self.session.before_files = {}
+        self.session.bridge_request(record)
+        self.assertEqual(self.session.error, 'gateway_unknown')
+        with patch.object(self.session.broker, 'transfer', return_value={'files': []}, create=True):
+            self.session._apply_record({'t': 'turn_exit', 'turnId': self.job['operationId'], 'code': 1, 'signal': None, 'aborted': False}, None)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self.session.phase == 'settling':
+                time.sleep(0.01)
+        self.assertEqual(self.session.phase, 'unknown')
+        self.assertEqual(self.session.error, 'gateway_unknown')
+
+    def test_gateway_failure_then_aborted_turn_exit_settles_as_unknown_not_aborted(self):
+        # Same end-to-end check for the abort-races-with-gateway-failure
+        # case: the eventual turn_exit carries aborted=True, which must
+        # not turn the gateway_unknown verdict into a false 'aborted'
+        # terminal phase either.
+        req_id = hex_request_id('a')
+        record = {'turnId': self.job['operationId'], 'reqId': req_id, 'route': 'responses', 'body': {}}
+        self.session.deadline = time.monotonic() - 1
+        self.session.before_files = {}
+        self.session.bridge_request(record)
+        self.assertEqual(self.session.error, 'gateway_unknown')
+        with patch.object(self.session.broker, 'transfer', return_value={'files': []}, create=True):
+            self.session._apply_record({'t': 'turn_exit', 'turnId': self.job['operationId'], 'code': None, 'signal': 'SIGINT', 'aborted': True}, None)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self.session.phase == 'settling':
+                time.sleep(0.01)
+        self.assertEqual(self.session.phase, 'unknown')
+        self.assertEqual(self.session.error, 'gateway_unknown')
+
     def test_unrecognized_route_is_rejected(self):
         req_id = hex_request_id('y')
         record = {'turnId': self.job['operationId'], 'reqId': req_id, 'route': 'not-a-real-route', 'body': {}}
@@ -823,28 +913,58 @@ class WorkspaceDispatchGateTests(CodexTestCase):
 
 
 class IdleStopHistoryTests(CodexTestCase):
-    def test_record_then_verify_round_trips(self):
+    def make_session_with_docker(self, docker_command):
         session = self.make_session()
+        session.broker.docker_command = docker_command
+        session.image = 'sha256:' + 'a' * 64
+        session.volume = 'fixture-volume'
+        return session
+
+    def test_record_then_verify_round_trips_when_the_volume_proves_the_thread_file(self):
+        session = self.make_session_with_docker(MagicMock(return_value=b'true'))
         session.active = session.identity
         session._apply_thread_started('01a2488b-bf6d-7843-9a52-d1d278db3f4e')
         session.last_seq = 3
         session.record_stop_history()
         proof = session.verify_stopped_history()
         self.assertEqual(proof, {'threadId': '01a2488b-bf6d-7843-9a52-d1d278db3f4e', 'seq': 3})
+        # Second-review item 2: verified via a throwaway --rm volume probe
+        # (upgrade_linux.run_volume_probe), never `docker exec` into the
+        # (possibly not-yet-existing) container.
+        args = session.broker.docker_command.call_args[0][0]
+        self.assertEqual(args[0], 'run')
+        self.assertIn('--rm', args)
+        self.assertIn('type=volume,src=fixture-volume,dst=/workspace,readonly,volume-nocopy', args)
+        self.assertIn('01a2488b-bf6d-7843-9a52-d1d278db3f4e', args)
+
+    def test_verify_rejected_when_the_volume_has_no_evidence_of_the_thread(self):
+        # Second-review item 2 (fix): a persisted codexThreadId whose
+        # session_index.jsonl record is missing/gone must not be trusted
+        # just because workspace_values still agrees with itself --
+        # resume must fail closed to Rejected, not silently proceed.
+        session = self.make_session_with_docker(MagicMock(return_value=b'false'))
+        session.active = session.identity
+        session._apply_thread_started('01a2488b-bf6d-7843-9a52-d1d278db3f4e')
+        session.last_seq = 3
+        session.record_stop_history()
+        with self.assertRaisesRegex(Rejected, '^workspace_history_unverified$'):
+            session.verify_stopped_history()
 
     def test_verify_before_any_thread_and_zero_seq_is_a_clean_empty_proof(self):
-        session = self.make_session()
+        # No thread_id yet -> _thread_file_present is never even reached
+        # (nothing to probe for); docker_command must not be called.
+        session = self.make_session_with_docker(MagicMock(side_effect=AssertionError('must not probe when there is no thread_id yet')))
         proof = session.verify_stopped_history()
         self.assertEqual(proof, {'threadId': None, 'seq': 0})
 
     def test_verify_without_recording_but_nonzero_seq_is_unverified(self):
-        session = self.make_session()
+        session = self.make_session_with_docker(MagicMock(side_effect=AssertionError('must not reach the volume probe without a proof record')))
         session.last_seq = 1
         with self.assertRaisesRegex(Rejected, '^workspace_history_unverified$'):
             session.verify_stopped_history()
 
     def test_verify_after_proof_mismatches_current_thread_is_unverified(self):
-        session = self.make_session()
+        session = self.make_session_with_docker(MagicMock(side_effect=AssertionError('must not reach the volume probe on a proof/thread mismatch')))
         session.active = session.identity
         session._apply_thread_started('01a2488b-bf6d-7843-9a52-d1d278db3f4e')
         session.last_seq = 1
@@ -863,6 +983,81 @@ class IdleStopHistoryTests(CodexTestCase):
         session = self.make_session()
         with patch('pi_runner.workspace.record_stop_history', side_effect=AssertionError('must not call Pi record_stop_history for Codex')):
             session.record_stop_history()  # the override itself must not raise
+
+
+class ThreadFilePresentProbeTests(unittest.TestCase):
+    """Unit coverage for codex._thread_file_present's own script (run
+    locally under this interpreter, not inside a container -- the
+    container-boundary plumbing (run_volume_probe's docker invocation) is
+    covered by IdleStopHistoryTests' mocked docker_command above).
+    """
+
+    def run_script(self, index_contents, thread_id):
+        import subprocess
+        import sys
+        import tempfile
+        from .codex import THREAD_FILE_PRESENT
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp) / 'codex-home'
+            codex_home.mkdir()
+            if index_contents is not None:
+                (codex_home / 'session_index.jsonl').write_text(index_contents, encoding='utf-8')
+            # The script's hardcoded /workspace/codex-home path is exactly
+            # what it sees inside the real --rm probe container (the
+            # volume is mounted at /workspace); outside a container there
+            # is no way to make that absolute path resolve into this temp
+            # dir without root, so the script body is run here against an
+            # equivalent rewritten path instead -- this only tests the
+            # script's own logic (index parsing/matching), not the
+            # container-mount plumbing, which ThreadFilePresentDispatchTests
+            # and IdleStopHistoryTests' mocked docker_command cover.
+            # repr(), not a bare str() substitution: the real Windows temp
+            # path contains backslashes (e.g. "...\Users\..."), and
+            # splicing those raw into a single-quoted Python string
+            # literal can misparse as a \U-style escape (this is purely a
+            # test-harness artifact of rewriting the path for a non-
+            # container run; the real script only ever receives thread_id
+            # via argv, never a spliced path literal).
+            script = THREAD_FILE_PRESENT.replace("'/workspace/codex-home/session_index.jsonl'", repr(str(codex_home / 'session_index.jsonl')))
+            result = subprocess.run([sys.executable, '-c', script, thread_id], capture_output=True, timeout=10)
+            return result.stdout.decode().strip()
+
+    def test_finds_thread_id_present_as_a_value_in_an_index_record(self):
+        thread_id = '01a2488b-bf6d-7843-9a52-d1d278db3f4e'
+        index = json.dumps({'threadId': thread_id, 'path': 'rollout-1.jsonl'}) + '\n'
+        self.assertEqual(self.run_script(index, thread_id), 'true')
+
+    def test_missing_thread_id_in_index_is_false(self):
+        index = json.dumps({'threadId': 'some-other-thread', 'path': 'rollout-1.jsonl'}) + '\n'
+        self.assertEqual(self.run_script(index, '01a2488b-bf6d-7843-9a52-d1d278db3f4e'), 'false')
+
+    def test_missing_index_file_is_false_not_an_error(self):
+        self.assertEqual(self.run_script(None, '01a2488b-bf6d-7843-9a52-d1d278db3f4e'), 'false')
+
+    def test_empty_index_file_is_false(self):
+        self.assertEqual(self.run_script('', '01a2488b-bf6d-7843-9a52-d1d278db3f4e'), 'false')
+
+    def test_malformed_json_lines_are_skipped_not_fatal(self):
+        thread_id = '01a2488b-bf6d-7843-9a52-d1d278db3f4e'
+        index = 'not json at all\n' + json.dumps({'threadId': thread_id}) + '\n'
+        self.assertEqual(self.run_script(index, thread_id), 'true')
+
+
+class ThreadFilePresentDispatchTests(unittest.TestCase):
+    def test_rejects_malformed_thread_id_without_calling_docker(self):
+        from .codex import _thread_file_present
+        broker = SimpleNamespace(docker_command=MagicMock(side_effect=AssertionError('must not probe a malformed thread_id')))
+        self.assertFalse(_thread_file_present(broker, 'sha256:' + 'a' * 64, 'v', 'not-a-uuid-shape'))
+
+    def test_true_result_from_run_volume_probe_passes_through(self):
+        from .codex import _thread_file_present
+        broker = SimpleNamespace(docker_command=MagicMock(return_value=b'true'))
+        self.assertTrue(_thread_file_present(broker, 'sha256:' + 'a' * 64, 'v', '01a2488b-bf6d-7843-9a52-d1d278db3f4e'))
+
+    def test_false_result_from_run_volume_probe_passes_through(self):
+        from .codex import _thread_file_present
+        broker = SimpleNamespace(docker_command=MagicMock(return_value=b'false'))
+        self.assertFalse(_thread_file_present(broker, 'sha256:' + 'a' * 64, 'v', '01a2488b-bf6d-7843-9a52-d1d278db3f4e'))
 
 
 class UpgradeBlocksOnOpenCodexSessionsTests(unittest.TestCase):
