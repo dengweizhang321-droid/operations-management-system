@@ -86,11 +86,20 @@ function tailLines(text: string, maxLines: number) {
   const lines = text.split("\n");
   return lines.length > maxLines ? lines.slice(-maxLines).join("\n") : text;
 }
-/** Codex process-step detail for tool_start/tool_end, branched on data.name (contract 5.2). Plain text only, no Markdown. */
-function PiProcessEntry({ item }: { item: PiEvent }) {
+/**
+ * Codex process-step detail for tool_start/tool_end, branched on data.name
+ * (contract 5.2). Plain text only, no Markdown. Gated on `isCodex`, not just
+ * `data.name`: Pi's own tool_start/tool_end events only ever carry `{name}`
+ * (backend/ai_assistant/pi_worker.py, contract 4.7 -- fields like
+ * data.result/data.tool/data.command/data.changes are Codex-only additions),
+ * but a Pi session's tool could still legitimately be named "system_tool" or
+ * similar; without this gate it would fall into this branch and render an
+ * empty "系统数据：" block instead of its real detail.
+ */
+function PiProcessEntry({ item, isCodex }: { item: PiEvent; isCodex: boolean }) {
   const data = item.data;
   const name = typeof data.name === "string" ? data.name : "";
-  if (["tool_start", "tool_end"].includes(item.type) && name === "exec_command") {
+  if (isCodex && ["tool_start", "tool_end"].includes(item.type) && name === "exec_command") {
     const command = typeof data.command === "string" ? data.command : "";
     const exitCode = typeof data.exitCode === "number" ? data.exitCode : null;
     const output = typeof data.output === "string" ? data.output : "";
@@ -101,23 +110,23 @@ function PiProcessEntry({ item }: { item: PiEvent }) {
       {output && <details><summary>输出</summary><pre>{tailLines(output, 40)}</pre></details>}
     </span>;
   }
-  if (["tool_start", "tool_end"].includes(item.type) && name === "system_tool") {
+  if (isCodex && ["tool_start", "tool_end"].includes(item.type) && name === "system_tool") {
     const tool = typeof data.tool === "string" ? data.tool : "";
     const result = data.result;
     const error = typeof data.error === "string" ? data.error : "";
     return <span className="ai-pi-process-system">
       <strong>系统数据：{tool}</strong>
       {error && <small className="ai-pi-process-error">{error}</small>}
-      {result !== undefined && <details><summary>结果</summary><pre>{safeManifest(result)}</pre></details>}
+      {result != null && <details><summary>结果</summary><pre>{safeManifest(result)}</pre></details>}
     </span>;
   }
-  if (["tool_start", "tool_end"].includes(item.type) && name === "file_change") {
+  if (isCodex && ["tool_start", "tool_end"].includes(item.type) && name === "file_change") {
     const changes = Array.isArray(data.changes) ? data.changes : [];
     return <span className="ai-pi-process-files">{changes.length
       ? changes.slice(0, 50).map((raw, index) => { const change = raw && typeof raw === "object" ? raw as Record<string, unknown> : {}; return <code key={index}>{String(change.kind ?? "")} {String(change.path ?? "")}</code>; })
       : <span>{piEventDetail(data)}</span>}</span>;
   }
-  if (item.type === "usage") {
+  if (isCodex && item.type === "usage") {
     const input = typeof data.inputTokens === "number" ? data.inputTokens : 0;
     const cached = typeof data.cachedInputTokens === "number" ? data.cachedInputTokens : 0;
     const output = typeof data.outputTokens === "number" ? data.outputTokens : 0;
@@ -434,8 +443,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); }
       return;
     }
-    const command = commandFromDraft(submitted);
+    const rawCommand = commandFromDraft(submitted);
     const targetAgentId = workspaceRef.current?.targetAgentId;
+    if (isCodexSession && rawCommand) {
+      // `!`/`!!` bash commands are a Pi-only workspace control
+      // (ai-pi-workspace.tsx commandFromDraft -> "bash"); Codex sessions have
+      // no such control (CODEX_ALLOWED_COMMANDS, backend/ai_assistant/
+      // pi_workspace.py:686, does not include it) and would get a 409. Reject
+      // locally instead of submitting.
+      setError("Codex 环境不支持 ! 开头的 bash 命令。");
+      return;
+    }
+    if (isCodexSession && active) {
+      // Codex sessions have no insert/steer/follow_up workspace control
+      // either (same allow-list); the composer already hides the queue-mode
+      // picker and the plan-permission choice for Codex, but guard here too
+      // in case `active` flips true mid-draft, so a 409 never reaches the
+      // network layer.
+      setError("Codex 运行中，请等待完成或停止。");
+      return;
+    }
+    const command = rawCommand;
     if (!command && !targetAgentId && active && queueMode === "stop_and_edit") {
       if (busy || abortInFlight.current || stopAndEditInFlight.current || pendingRef.current.some(item => item.sessionId === sessionId && item.kind === "abort")) return;
       stopAndEditInFlight.current = true; setBusy(true);
@@ -681,6 +709,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // Codex sessions only offer Responses-capable model entries (contract 5.2);
   // a model missing codexEligible (backend not yet sending it) counts as false.
   const availableModels = isCodexSession ? models.filter(model => model.codexEligible) : models;
+  // If whatever modelId is currently set (restored from a prior operation,
+  // or just filtered out of the catalog) isn't codexEligible, fall back to
+  // the first eligible entry so the composer never sits on a model the
+  // backend will reject with pi_codex_model_unsupported. Separate from the
+  // restore effect above (which checks against the full, not
+  // engine-filtered, model list) so it still applies after models reload
+  // independently of detail.
+  useEffect(() => {
+    if (!isCodexSession) return;
+    if (availableModels.some(model => model.id === modelId)) return;
+    setModelId(availableModels[0]?.id ?? "");
+  }, [isCodexSession, availableModels, modelId]);
   const selectedPiModel = availableModels.find(model => model.id === modelId);
   const rawThinkingLevels = status?.supported?.length ? status.supported : (selectedPiModel?.supportedThinkingLevels ?? []);
   // Codex sessions only offer levels Codex itself supports, intersected with
@@ -692,7 +732,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       ? (status.requested && thinkingLevels.includes(status.requested) ? status.requested : "")
       : (draftThinking && thinkingLevels.includes(draftThinking) ? draftThinking : "");
   const effectivePerm: AgentPermissionChoice = !status?.mode
-    ? agentPermPref
+    // Codex sessions never offer "plan" (contract 5.2); before a real
+    // status arrives, fall straight to "execute" instead of briefly showing
+    // agentPermPref's own default ("先计划后执行") for an option that isn't
+    // in the list.
+    ? (isCodexSession ? (agentPermPref === "full_access" ? "full_access" : "execute") : agentPermPref)
     : status.mode === "plan"
       ? "plan"
       : (agentPermPref === "full_access" ? "full_access" : "execute");
@@ -721,7 +765,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         onSelect={level => {
           setDraftThinking(level);
           setThinkingOverride(level);
-          if (status && level) void workspaceRef.current?.submit("thinking_set", { level });
+          // "thinking_set" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/
+          // pi_workspace.py:686); for a Codex session, only change the local
+          // value used by the next prompt() call's own `thinkingLevel` field
+          // (pi_service.prompt reads it straight from the request body),
+          // rather than submitting a workspace control the backend rejects.
+          if (status && level && !isCodexSession) void workspaceRef.current?.submit("thinking_set", { level });
           close();
         }}
       />
@@ -781,16 +830,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     </div>
   ) : undefined;
   const headerKey = detail && !frozen ? `${connLabel}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
-  const shared = useConversationSurface("agent", { title: `${detail?.session.engine === "codex" ? "[Codex] " : ""}${detail?.session.title || "新对话"}`, selectedId: sessionId,
-    entries: sessions.map(item => ({ id: item.id, title: `${item.engine === "codex" ? "[Codex] " : ""}${item.title}`, updatedAt: item.updatedAt, status: stateLabel(item.latestOperationStatus ?? item.status) })),
+  const shared = useConversationSurface("agent", { title: detail?.session.title || "新对话", titleBadge: isCodexSession ? "Codex" : undefined, selectedId: sessionId,
+    entries: sessions.map(item => ({ id: item.id, title: item.title, badge: item.engine === "codex" ? "Codex" : undefined, updatedAt: item.updatedAt, status: stateLabel(item.latestOperationStatus ?? item.status) })),
     canNew: canWrite && storageReady && !busy && !pending.some(item => item.kind === "create"), busy,
-    loading, hasMore: hasMoreSessions && listLimit < 100, headerKey, headerSlot, onNew: () => { void createSession(); }, onOpen: selectSession,
+    loading, hasMore: hasMoreSessions && listLimit < 100, headerKey, headerSlot,
+    // The real "新建对话" button (AiConversationShell) always creates with
+    // whatever engine is currently picked in newMenu below -- same selector,
+    // same state, as the component's own aside (which is hidden here, see
+    // app/ai-pi-agent.css:126). Locked once a session exists: this engine
+    // picker only ever affects a session that does not exist yet.
+    newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
+    onNew: () => { void createSession(newSessionEngine); }, onOpen: selectSession,
     onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
     onDetails: () => setDetailsOpen(value => !value) });
   const visibleProcess = shared ? process.filter(item => item.type !== "session_created") : process;
   const piComposerEditable = canWrite && !frozen && !busy && !currentPending;
-  const activePiTrigger = !mentionDismissed && piComposerEditable ? detectComposerTrigger(draft) : null;
+  // Codex sessions never offer /skill triggers (contract 5.2: Codex has no
+  // skill selection at all); @-mentions are plain text templates, unrelated
+  // to skills, and stay available.
+  const rawPiTrigger = !mentionDismissed && piComposerEditable ? detectComposerTrigger(draft) : null;
+  const activePiTrigger = isCodexSession && rawPiTrigger?.trigger === "/" ? null : rawPiTrigger;
   const dismissPiMention = () => {
     setMentionDismissed(true);
     setMentionIndex(0);
@@ -889,6 +949,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               <span>对话上下文超过模型配置预算（工具定义与查询结果超出「上下文窗口 − 最大输出预留」），执行已暂停。请新建对话缩小查询范围，或在模型配置中调大「上下文窗口」/ 调小「最大输出 Token」。</span>
               <span className="ai-pi-frozen-actions">
                 {nav.canManage && nav.openView && <button type="button" className="ai-workbench-text" onClick={() => nav.openView?.("management")}>去模型配置</button>}
+                {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
                 <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
               </span>
             </div>
@@ -920,7 +981,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           </article>)}
           {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content">{isCodexSession ? <pre className="ai-pi-plain-text">{liveText}</pre> : <AiMarkdown content={liveText} partial />}<span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}</div>}
-          {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} /></li>)}</ol></details>}
+          {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           {!!detail?.files.length && <section className="ai-pi-files" aria-label="附件与产物"><h3>附件与产物</h3>{detail.files.map(file => <div key={file.id}><a href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a><small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>{file.direction === "input" && <label><input type="checkbox" checked={fileIds.includes(file.id)} disabled={!writable || active || attachmentEnvironmentChanged} onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />本轮使用</label>}<details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details></div>)}</section>}
         </div></div>
         <form className="ai-pi-composer" hidden={!shared && panel !== "chat"} onSubmit={event => { void send(event); }}>
@@ -969,7 +1030,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 </div>
               )}
             </div>}
-            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder="描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据" rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => {
+            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => {
               if (activePiTrigger) {
                 if (event.key === "Escape") { event.preventDefault(); dismissPiMention(); return; }
                 if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
@@ -1000,7 +1061,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               <span className={`ai-context-meter${shownPiCtxPercent >= 80 ? " is-high" : ""}`} title={`当前任务估算上下文占用约 ${shownPiCtxPercent}%`}>
                 上下文 {shownPiCtxPercent}%
               </span>
-              <div className="ai-workbench-model"><SearchableSelect ariaLabel="智能体模型" value={modelId} onChange={value => { if (detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value); }} disabled={!writable || active} options={availableModels.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder={isCodexSession ? "没有 Responses 模型条目，请先在 AI 管理里配置" : "暂无可用模型"} /></div>
+              <div className="ai-workbench-model"><SearchableSelect ariaLabel="智能体模型" value={modelId} onChange={value => {
+                // "model_set" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/
+                // pi_workspace.py:686): for a Codex session, only update the
+                // local value; pi_service.prompt() reads `modelId` straight
+                // from each prompt() request body, so the next send already
+                // carries it without any workspace control.
+                if (!isCodexSession && detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value);
+              }} disabled={!writable || active} options={availableModels.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder={isCodexSession ? "没有 Responses 模型条目，请先在 AI 管理里配置" : "暂无可用模型"} /></div>
               {thinkingControl}
               <div className="ai-composer-primary-group">
                 {!isCodexSession && detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && (
@@ -1021,7 +1089,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                     <Icon name="stop" />
                   </button>
                 )}
-                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || (!draft.trim() && !stagedFiles.length) || !modelId || (!active && staleSkillSelection)}>
+                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title={isCodexSession && active ? "Codex 运行中，请等待完成或停止" : "发送任务（Enter）"} disabled={!writable || (!draft.trim() && !stagedFiles.length) || !modelId || (!active && staleSkillSelection) || (isCodexSession && active)}>
                   <Icon name="send" />
                 </button>
               </div>
@@ -1049,7 +1117,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <p>上下文：{shownPiCtxPercent}% · 已用 {typeof status?.contextUsedTokens === "number" ? status.contextUsedTokens.toLocaleString() : "—"} / 窗口 {typeof status?.contextWindowTokens === "number" ? status.contextWindowTokens.toLocaleString() : "—"} token{typeof status?.contextCachedTokens === "number" ? ` · 缓存读 ${status.contextCachedTokens.toLocaleString()} token` : ""}</p>
           {detail && !frozen && (
             <div className="ai-pi-detail-actions">
-              <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void workspaceRef.current?.submit("compact"); }}>压缩历史上下文</button>
+              {/* "compact" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/pi_workspace.py:686); hide for Codex rather than 409. */}
+              {!isCodexSession && <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void workspaceRef.current?.submit("compact"); }}>压缩历史上下文</button>}
               <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void createSession(); setDetailsOpen(false); }}>新建空白对话</button>
             </div>
           )}

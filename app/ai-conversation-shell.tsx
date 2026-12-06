@@ -8,9 +8,18 @@ import { Icon } from "./ai-composer-controls";
 export type ConversationMode = "chat" | "agent";
 export type ConversationSurface = {
   title: string; selectedId: string;
-  entries: { id: string; title: string; updatedAt?: string; status?: string }[];
+  // `badge` is a small tag rendered next to a title (here and in each entry
+  // below), never concatenated into the title text itself -- so renaming an
+  // entry (which seeds its draft from `entry.title`) never round-trips a
+  // "[Codex] " prefix back into storage.
+  titleBadge?: string;
+  entries: { id: string; title: string; updatedAt?: string; status?: string; badge?: string }[];
   canNew: boolean; canDelete?: boolean; busy?: boolean; loading?: boolean; hasMore?: boolean;
   headerKey?: string; headerSlot?: ReactNode;
+  // Rendered next to the "新建对话" button (e.g. an engine picker for a new
+  // session); `onNew` keeps its existing single-click meaning for every
+  // other surface and caller.
+  newMenu?: ReactNode;
   onNew: () => void; onOpen: (id: string) => void; onDelete?: (id: string) => void;
   onRename?: (id: string, title: string) => Promise<void> | void;
   onSearch?: (query: string) => void;
@@ -23,7 +32,7 @@ const SurfaceContext = createContext<{ publish: (mode: ConversationMode, signatu
 export function useConversationSurface(mode: ConversationMode, surface: ConversationSurface) {
   const host = useContext(SurfaceContext);
   const latest = useRef(surface); latest.current = surface;
-  const signature = JSON.stringify([surface.title, surface.selectedId, surface.entries, surface.canNew,
+  const signature = JSON.stringify([surface.title, surface.titleBadge ?? "", surface.selectedId, surface.entries, surface.canNew,
     surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? ""]);
   const publish = host?.publish;
   useEffect(() => { publish?.(mode, signature, () => latest.current); }, [publish, mode, signature]);
@@ -152,7 +161,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   const surface = registered[mode]?.read();
   const entries = [
     ...(registered.chat?.read().entries ?? []).map(entry => ({ ...entry, mode: "chat" as const })),
-    ...(registered.agent ? registered.agent.read().entries : previewAgentEntries).map(entry => ({ ...entry, mode: "agent" as const })),
+    ...(registered.agent ? registered.agent.read().entries : previewAgentEntries).map(entry => ({ badge: undefined as string | undefined, ...entry, mode: "agent" as const })),
   ];
   entries.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
   const filtered = entries.filter(entry => entry.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
@@ -172,6 +181,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
           <button type="button" className="ai-workbench-new ai-claude-new" aria-label="新建对话" disabled={!surface?.canNew} onClick={() => { surface?.onNew(); setHistoryOpen(false); }}>
             <Icon name="edit" /><span>新建对话</span>
           </button>
+          {surface?.newMenu}
           <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="收起侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>
         </div>
         <label className="ai-workbench-search ai-claude-search">
@@ -240,6 +250,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                           : entry.mode === "agent"
                             ? <i className="ai-history-status-dot is-agent" title="智能体任务" aria-hidden="true" />
                             : null}
+                        {entry.badge && <span className="ai-pi-engine-badge">{entry.badge}</span>}
                         <strong>{entry.title || "新对话"}</strong>
                       </span>
                     </span>
@@ -265,7 +276,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
         <header className="ai-unified-header">
           <div className="ai-unified-header-left">
             {(sideCollapsed || narrow) && <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="展开侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>}
-            <h2 className="ai-unified-title">{surface?.title || "新对话"}</h2>
+            <h2 className="ai-unified-title">{surface?.titleBadge && <span className="ai-pi-engine-badge">{surface.titleBadge}</span>}{surface?.title || "新对话"}</h2>
             <span className={`ai-unified-mode-badge${mode === "agent" ? " is-agent" : ""}`}>{mode === "chat" ? "对话" : "智能体"}</span>
           </div>
           {surface?.headerSlot && <div className="ai-unified-header-center">{surface.headerSlot}</div>}

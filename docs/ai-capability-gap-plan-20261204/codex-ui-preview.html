@@ -115,7 +115,9 @@ sku_1002,直饮机旗舰版,...
 
   <p class="legend">
     关闭环境点击后弹确认框：“关闭后此 Codex 会话不能继续，环境会被清理。” 确认后调用控制命令 <code>close</code>（对应 <code>backend/ai_assistant/pi_workspace.py</code> 的 <code>close_codex_session</code>）。<br/>
-    过程区事件按 <code>data.name</code> 分支：<code>exec_command</code> 显示命令与退出码徽标、输出折叠于 <code>&lt;details&gt;&lt;pre&gt;</code> 最多末尾 40 行；<code>system_tool</code> 显示“系统数据：工具名”；<code>file_change</code> 逐条显示 kind 和 path；<code>usage</code> 显示“输入 N（缓存 M）· 输出 K”。全部纯文本渲染，不使用 <code>dangerouslySetInnerHTML</code>，不解析 Markdown。
+    过程区事件按 <code>data.name</code> 分支，且只在 Codex 会话内生效（<code>PiProcessEntry</code> 现按引擎而非仅按 <code>data.name</code> 判断，Pi 会话的 <code>tool_start/tool_end</code> 只有 <code>{name}</code> 字段，走原有纯文本渲染，不会出现空白“系统数据：”块）：<code>exec_command</code> 显示命令与退出码徽标、输出折叠于 <code>&lt;details&gt;&lt;pre&gt;</code> 最多末尾 40 行；<code>system_tool</code> 显示“系统数据：工具名”；<code>file_change</code> 逐条显示 kind 和 path；<code>usage</code> 显示“输入 N（缓存 M）· 输出 K”。全部纯文本渲染，不使用 <code>dangerouslySetInnerHTML</code>，不解析 Markdown。<br/>
+    左上角“新建任务”引擎选择同时出现在真实页面导航壳（<code>AiConversationShell</code>）的“新建对话”按钮旁，而不仅是本组件自己已隐藏的侧栏；选择默认 Pi、不写入 localStorage，会话建立后不可再切换，直接发消息自动建会话时沿用所选引擎。会话列表与标题的“Codex”徽标改为独立字段渲染，不再拼进标题文本，重命名不会把前缀写回数据库。<br/>
+    Codex 会话运行中禁止发送：发送按钮禁用并提示“Codex 运行中，请等待完成或停止”，<code>!</code>/<code>!!</code> 开头的 bash 命令同样被拒绝（“Codex 环境不支持 ! 开头的 bash 命令”），因为 <code>steer/follow_up/bash</code> 均不在后端 <code>CODEX_ALLOWED_COMMANDS</code> 白名单内。切换模型或 Thinking 档位不再对 Codex 会话提交 <code>model_set</code>/<code>thinking_set</code> 控制命令（同样不在白名单内），只更新本地值，由下一次发送的请求体携带。“压缩历史上下文”按钮在 Codex 会话隐藏（<code>compact</code> 也不在白名单内）。上下文预算超限的冻结横幅同样提供“关闭环境”。权限按钮在新会话刚建立、状态尚未返回时直接显示“授权内自动执行”，不再闪烁出 Codex 并不提供的“先计划后执行”。
   </p>
 </div>
 </body>
