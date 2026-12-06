@@ -138,6 +138,27 @@ export const nativePiResumeAfterMaintenancePhase1Predecessor=Object.freeze({
  djangoAiScriptSha256:'b13cce9985ed093fe8e31c4cca5a7827af7b352aef991aeaeed1f4adcd4c39d8',
  candidateAiScriptSha256:'21e648d5c45b7db7752b467f21e2badcac11eec7e623f472d557f2bdcfa6a751'
 });
+// Codex pilot (codex/ai-codex-pilot-20261206): registers the actual
+// installed -> candidate predecessor left unqualified by django-ai.ps1's new
+// Codex open-session hint in Upgrade-PiRuntime (PreparePiUpgrade counts open
+// Codex sessions before runtime_upgrade.prepare refuses). The diff is inside
+// Upgrade-PiRuntime only; Wait-PiWorkerExit, Stop-PiRuntime and
+// Read-PandasConfig are byte-identical, so the Pi stop protocol function-body
+// hashes are unchanged. Candidate django-local-service.ps1,
+// worker-local-service.ps1 and process-deadline.ps1 equal the installed bytes,
+// so there are no candidateDjango/WorkerScriptSha256 fields. Values recomputed
+// from the live runtime (release 20261206T073104Z-8d0a2f7bfb157309, main
+// 0e4a82e2) and the candidate git blob (-text, no EOL conversion).
+export const nativePiCodexPilotPredecessor=Object.freeze({
+ releaseId:'20261206T073104Z-8d0a2f7bfb157309',
+ workerManifestSha256:'43aa70eb1964a62b06eb9f6b77e5d78b5d17bae5c16a0266abfd25945603218c',
+ djangoManifestSha256:'e3c6069ffd2b8972488673fad260dbc6c6a25d1a125b699490c2f4388ce0fedd',
+ workerScriptSha256:'45ec6ff9203f2ef459be9e7c60ab369479f9892ab12cd66a3a6849286080626e',
+ djangoScriptSha256:'26fea33e0afbb46f469665ddcfe1cc7827fa3cf0442e778c7a42d8b1ceaeb050',
+ workerTransportSha256:'5ae9617f8526197979a4f30585e055f05d38ca41ae69e52515256f13be4cb0fd',
+ djangoAiScriptSha256:'21e648d5c45b7db7752b467f21e2badcac11eec7e623f472d557f2bdcfa6a751',
+ candidateAiScriptSha256:'0a0bacfc9b97fa365352c878670f269afd49da6a333f02849e74b21a51abfe51'
+});
 // Every registered installed -> candidate native-Stop-capability predecessor
 // that is matched by releaseId alone in the fallback branch below (not the
 // directional pandasRotation/nativeIsolationRotation pairs, which are matched
@@ -146,7 +167,7 @@ export const nativePiResumeAfterMaintenancePhase1Predecessor=Object.freeze({
 // existing entries are never edited or removed, because they are predecessor
 // qualifications (audit records of what was reviewed), not a current
 // expectation to be kept in sync.
-export const nativePiStopCapabilityPredecessors=Object.freeze([nativePiResumeAfterMaintenancePhase1Predecessor,nativePiPandasLeaseFixPredecessor,nativePiReleaseChainTripleFixPredecessor,nativePiBusinessPredecessor,nativePiWorkspacePredecessor]);
+export const nativePiStopCapabilityPredecessors=Object.freeze([nativePiCodexPilotPredecessor,nativePiResumeAfterMaintenancePhase1Predecessor,nativePiPandasLeaseFixPredecessor,nativePiReleaseChainTripleFixPredecessor,nativePiBusinessPredecessor,nativePiWorkspacePredecessor]);
 // Returns the one registered generation whose releaseId matches the actual
 // head, or null when none match. Selecting by releaseId alone (not by byte
 // equality) mirrors isPiMaintenancePredecessor/isFirstMaintenancePredecessor:

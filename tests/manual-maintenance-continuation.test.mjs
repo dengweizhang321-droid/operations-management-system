@@ -857,3 +857,41 @@ test('SalesSubdivisionEdits 163: repository bytes equal exactly one registered c
   assert.ok(!(piNativeCandidateControllerSha256[name]??[]).includes(candidate));
  }
 });
+
+// Codex pilot: same fixture shape as resume-after-maintenance-phase1, for the
+// live 0e4a82e2 installed bytes and this candidate's django-ai.ps1.
+import {nativePiCodexPilotPredecessor as cpp} from '../tools/manual-maintenance-continuation.mjs';
+async function codexPilotFixture(t,{installedAi,sourceAi}={}){
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'codex-pilot-predecessor-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+ const source=path.join(root,'source'),installed=path.join(root,'django/app'),runtime=path.join(root,'worker');
+ const write=async(file,data)=>{await fs.mkdir(path.dirname(file),{recursive:true});await fs.writeFile(file,data);};
+ for(const name of ['manual-maintenance-start.ps1','manual-maintenance-lock.psm1','manual-maintenance-continuation.ps1','manual-maintenance-continuation.mjs','publish-prepared-main.mjs','publish-main-command.mjs','manual-maintenance-process.psm1','manual-maintenance-preflight.ps1'])await write(path.join(source,'tools',name),'source '+name);
+ await write(path.join(source,'tools/django-ai.ps1'),sourceAi??gitBlob2('HEAD','tools/django-ai.ps1'));
+ await write(path.join(installed,'tools/django-ai.ps1'),installedAi??gitBlob2('0e4a82e2','tools/django-ai.ps1'));
+ const releaseRoot=path.join(runtime,'releases',cpp.releaseId);
+ for(const [file,value] of [[path.join(source,'tools/django-local-service.ps1'),cpp.djangoScriptSha256],[path.join(installed,'tools/django-local-service.ps1'),cpp.djangoScriptSha256],
+  [path.join(releaseRoot,'tools/worker-local-service.ps1'),cpp.workerScriptSha256],[path.join(source,'tools/worker-local-service.ps1'),cpp.workerScriptSha256],
+  [path.join(releaseRoot,'tools/process-deadline.ps1'),cpp.workerTransportSha256],[path.join(source,'tools/process-deadline.ps1'),cpp.workerTransportSha256],
+  [path.join(installed,'deployment.json'),cpp.djangoManifestSha256],[path.join(releaseRoot,'deployment-manifest.json'),cpp.workerManifestSha256]])await write(file,value);
+ const values={'django-local-service.ps1':cpp.djangoScriptSha256,'worker-local-service.ps1':cpp.workerScriptSha256,'process-deadline.ps1':cpp.workerTransportSha256,'deployment.json':cpp.djangoManifestSha256,'deployment-manifest.json':cpp.workerManifestSha256};
+ const sha=raw=>createHash('sha256').update(raw).digest('hex');
+ const digest=async file=>path.basename(file)==='django-ai.ps1'?sha(await fs.readFile(file)):(values[path.basename(file)]??sha(await fs.readFile(file)));
+ return {options:{source,installed,runtime,head:{releaseId:cpp.releaseId,manifestSha256:cpp.workerManifestSha256},djangoManifestSha256:cpp.djangoManifestSha256,sha:digest}};
+}
+test('codex pilot: exact live predecessor qualifies the real candidate bytes',async t=>{
+ const {options}=await codexPilotFixture(t);
+ const result=await maintenanceReadiness(options);
+ assert.equal(result.route,'native-exit-observer');
+ assert.equal(result.pins.find(p=>p.root==='source'&&p.relative==='django-ai.ps1').sha256,cpp.candidateAiScriptSha256);
+});
+test('codex pilot: selector returns this record first for its releaseId',()=>{
+ assert.equal(isNativePiStopCapabilityPredecessor({releaseId:cpp.releaseId}),cpp);
+});
+test('codex pilot: a drifted candidate django-ai.ps1 is rejected',async t=>{
+ const {options}=await codexPilotFixture(t,{sourceAi:Buffer.concat([gitBlob2('HEAD','tools/django-ai.ps1'),Buffer.from([10])])});
+ await assert.rejects(maintenanceReadiness(options),/候选Pi控制器不在已审兼容资格内|维护前驱资格与最初读取字节不一致|没有适用于实际前驱/);
+});
+test('codex pilot: a drifted installed django-ai.ps1 is rejected',async t=>{
+ const {options}=await codexPilotFixture(t,{installedAi:Buffer.concat([gitBlob2('0e4a82e2','tools/django-ai.ps1'),Buffer.from([10])])});
+ await assert.rejects(maintenanceReadiness(options));
+});
