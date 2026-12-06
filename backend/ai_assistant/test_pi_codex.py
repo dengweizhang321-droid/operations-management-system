@@ -1293,6 +1293,21 @@ class CodexSessionCloseTests(runtime_fixture.PiRuntimeTests):
         after = list(PiDispatch.objects.filter(kind="control:freeze").values_list("id", flat=True))
         self.assertEqual(before, after)  # no duplicate freeze dispatch queued
 
+    def test_close_queues_dispose_for_a_session_frozen_without_an_active_operation(self):
+        # Security review 1: a session frozen while idle (permission change)
+        # never had a dispose queued; close must still queue one.
+        session_id = self.codex_session(prompted=True)
+        op = worker.claim()
+        with mutation():
+            PiOperation.objects.filter(pk=op.pk).update(status="succeeded")
+            PiSession.objects.filter(pk=session_id).update(status="frozen", active_operation_id="")
+        self.assertFalse(PiDispatch.objects.filter(operation=op, kind="control:freeze").exists())
+        result = workspace.close_codex_session(session_id, self.owner)
+        self.assertTrue(result["alreadyClosed"])
+        self.assertEqual(PiDispatch.objects.filter(operation=op, kind="control:freeze", request_id="dispose").count(), 1)
+        workspace.close_codex_session(session_id, self.owner)
+        self.assertEqual(PiDispatch.objects.filter(operation=op, kind="control:freeze", request_id="dispose").count(), 1)
+
     def test_close_refuses_a_pi_session_and_never_changes_its_status(self):
         # Last bullet of the review finding: this entry point must never
         # be usable against a Pi session, and must never change Pi's own

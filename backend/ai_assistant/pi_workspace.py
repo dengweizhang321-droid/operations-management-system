@@ -728,10 +728,13 @@ def close_codex_session(session_id, principal):
         already_frozen = current.status == "frozen"
         service._freeze(current, reason="codex_session_closed")
         current.refresh_from_db()
-        if not already_frozen:
-            latest_operation = PiOperation.objects.filter(session=current, generation=current.generation).order_by("-seq").first()
-            if latest_operation is not None:
-                service.request_freeze(latest_operation)
+        # Queue dispose even when the session was already frozen: a freeze
+        # with no active operation (e.g. a permission change) never queued
+        # one, which would leave the container behind. request_freeze is
+        # get_or_create, so repeated closes never duplicate the dispatch.
+        latest_operation = PiOperation.objects.filter(session=current, generation=current.generation).order_by("-seq").first()
+        if latest_operation is not None:
+            service.request_freeze(latest_operation)
         return {"session": service.session_record(current, engine="codex"), "alreadyClosed": already_frozen}
 
 
