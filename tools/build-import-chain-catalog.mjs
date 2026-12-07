@@ -11,87 +11,151 @@ export async function buildImportChainCatalog() {
   const jd = (await read("config/jd-store-accounts.json")).stores.filter((s) => s.enabled);
   const tmall = applyTmallDirectDailyPolicy((await read("config/tmall-store-accounts.json")).stores).filter((s) => s.enabled);
   const market = await read("config/jd-market-ranking-daily.json");
-  const entities = [{ key: "jackyun", name: "吉客云 ERP", platform: "ERP" },
+  const autoimportRules = (await read("backend/workflow/autoimport_rules.json")).rules;
+  // Tmall warehouse (tmall_warehouse) is hidden until it migrates to the backend task queue.
+  const entities = [
+    { key: "jackyun", name: "吉客云 ERP", platform: "ERP" },
+    { key: "jd_logistics", name: "京东入仓监控（事业部）", platform: "京东" },
     ...jd.map((s) => ({ key: s.storeKey, name: s.shopName, platform: "京东" })),
     ...tmall.map((s) => ({ key: s.storeKey, name: s.shopName.replace(/^天猫-/, ""), platform: "天猫" })),
-    { key: "jd_logistics", name: "京东入仓监控（事业部）", platform: "京东" },
-    { key: "tmall_warehouse", name: "天猫入仓监控（货主）", platform: "天猫" }];
+  ];
   const chains = [
-    { key: "jackyun", label: "吉客云 ERP · 五表", platform: "ERP", modules: ["货品主数据", "分仓库存", "库龄", "销售明细", "组合装"], steps: ["建立计划", "五表导出", "完整文件校验", "按依赖顺序导入", "独立批次回查"] },
-    { key: "jd", label: "京东 · 商品数据", platform: "京东", modules: ["商品 SKU 主数据", "SKU 分天", "SPU 分天"], steps: ["固定日期与店铺", "逐店串行下载并导入", "批次与日期覆盖回查"] },
-    { key: "jd_market", label: "京东商智 · 市场榜单", platform: "京东", modules: market.categories.map((c) => c.systemCategory), steps: ["计算榜单缺失日", "分块下载、校验并导入", "原目标日期覆盖回查"] },
-    { key: "jd_promotion", label: "京准通 · AI 推广", platform: "京东", modules: ["推广商品日数据"], steps: ["固定店铺与日期", "生成并下载报表", "校验、导入与回查"] },
-    { key: "jd_customer_service", label: "京东 · 客服聊天记录", platform: "京东", modules: ["客服会话 Excel", "聊天记录 LOG", "分天配对导入"], steps: ["固定店铺与截至昨天30天", "双文件下载、校验与分天导入", "原文件、精确批次与实际归属回查"] },
-    { key: "tmall", label: "天猫 · 商品、推广与主数据", platform: "天猫", modules: ["生意参谋商品日数据", "推广商品日数据", "店铺货品主数据"], steps: ["核查近7天缺口", "逐日下载缺失商品数据", "签收、导入并回查", "推广下载、导入并回查", "复查并继续下一缺失日", "每日货品更新与收尾"] },
-    { key: "jd_logistics", label: "京东 · 入仓库存", platform: "京东", modules: ["库存流水", "店铺商品", "实时库存", "T-1库存快照"], steps: ["冻结事业部来源与日期计划", "串行下载、完整校验并导入", "精确批次与当前版本回查", "缺货提醒与投递回查", "释放执行所有权"] },
-    { key: "tmall_warehouse", label: "天猫 · 入仓库存", platform: "天猫", modules: ["实仓良品实时库存"], steps: ["冻结货主与采集日", "导出签收、完整校验并导入", "精确批次与当前版本回查", "释放执行所有权"] },
+    {
+      key: "jackyun", backendChain: "jackyun_daily", label: "吉客云 ERP · 五表", platform: "ERP", timeoutMinutes: 50,
+      modules: ["货品主数据", "分仓库存", "库龄", "销售明细", "组合装"],
+      steps: ["到点创建任务并认领", "五表接口导出与完整校验", "按依赖顺序统一导入", "独立批次回查与释放槽位"],
+      slotNote: "独立吉客云登录目录，在 helper 侧与 jd 共用 legacy 槽（00:10 错峰运行）",
+      scopeRule: "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
+      resumeRule: "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
+      humanRule: "会话/DPAPI 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。",
+    },
+    {
+      key: "jd_logistics", backendChain: "jd_logistics", label: "京东 · 入仓库存", platform: "京东", timeoutMinutes: 40,
+      modules: ["库存流水", "店铺商品", "实时库存", "T-1库存快照"],
+      steps: ["到点创建任务并认领", "四类来源串行下载与校验导入", "精确批次与当前版本回查", "缺货提醒与投递回查"],
+      slotNote: "归属 jd 浏览器组，与所有京东链路串行执行，共用 legacy 槽",
+      scopeRule: "按事业部范围采集库存流水、店铺商品、C 仓实时库存和 T-1 库存快照；实时库存与 T-1 快照均验真后触发缺货提醒。",
+      resumeRule: "四类来源独立记录业务状态；部分成功时下轮仅补跑未成功来源（实时与 T-1 配对提醒会在未完成提醒时一并复核）。",
+      humanRule: "命中 3 类登录凭据风险码（凭据被拒 / 账号锁定 / 提交结果未决）会额外标记 noAutoRetry 并暂停，切勿盲目重跑，需登录京麦核实后再重新排队。",
+    },
+    {
+      key: "jd_customer_service", backendChain: "jd_customer_service", label: "京东 · 客服聊天记录", platform: "京东", timeoutMinutes: 40,
+      modules: ["客服会话 Excel", "聊天记录 LOG", "分天配对导入"],
+      steps: ["固定店铺与截至昨天30天", "双文件下载、校验与分天导入", "原文件、精确批次与实际归属回查"],
+      slotNote: "归属 jd 浏览器组，四店错峰 20 分钟串行，共用 legacy 槽",
+      scopeRule: "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。",
+      resumeRule: "若部分日期导入成功记为 partial，下轮自动重试仅补跑缺失日期。",
+      humanRule: "京麦登录失效、验证码/滑块或店铺身份与注册表不符时暂停并钉钉告警，完成人工登录后重新排队。",
+    },
+    {
+      key: "jd", backendChain: "jd_products", label: "京东 · 商品数据", platform: "京东", timeoutMinutes: 40,
+      modules: ["商品 SKU 主数据", "SKU 分天", "SPU 分天"],
+      steps: ["每店独立排程与认领", "三类数据源校验并落库", "精确批次与日期覆盖回查"],
+      slotNote: "归属 jd 浏览器组（四店已拆分为 4 条独立店铺规则，组内串行）",
+      scopeRule: "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。",
+      resumeRule: "单店内的 3 个来源独立记录进度；某一项失败不影响已验真来源，下轮仅补跑未完成来源。",
+      humanRule: "触发登录或安全验证异常（JD_PRODUCTS_LOGIN_MANUAL_ACTION）时仅暂停该店，不影响其他 3 家京东店继续执行。",
+    },
+    {
+      key: "jd_market", backendChain: "jd_market", label: "京东商智 · 市场榜单", platform: "京东", timeoutMinutes: 40,
+      modules: market.categories.map((c) => c.systemCategory),
+      steps: ["计算 7 大类目缺失日", "分类目下载、校验并导入", "原目标日期覆盖回查"],
+      slotNote: "归属 jd 浏览器组，使用洗碗机旗舰店受控账号，组内串行",
+      scopeRule: "覆盖商用净水、开水器、炒菜机、绞肉切片机、切菜机、洗碗机、磨粉粉碎机共 7 个行业类目，按缺失日分块下载并回查覆盖。",
+      resumeRule: "7 个类目各自独立记账；任一类目失败形成 partial，后续重试仅补跑未完成类目。",
+      humanRule: "商智登录态失效（JD_MARKET_LOGIN_MANUAL_ACTION）时暂停并推送钉钉，人工重新登录后重新排队。",
+    },
+    {
+      key: "jd_promotion", backendChain: "jd_promotion", label: "京准通 · AI 推广", platform: "京东", timeoutMinutes: 40,
+      modules: ["推广商品日数据"],
+      steps: ["计算推广缺失日（每轮≤31天）", "逐日生成并下载报表", "校验、导入与精确批次回查"],
+      slotNote: "归属 jd 浏览器组，仅白名单 2 店（商用设备 / 切肉机）串行执行",
+      scopeRule: "按缺失日期逐日（每轮最多 31 天）从自定义报表「AI推广数据自动下载」导出 UTF-8 CSV，校验导入并回查精确批次；无缺口时零下载正常完成。",
+      resumeRule: "逐日落库；若中途某天失败标记 partial，下轮重试自动跳过已覆盖日期，从剩余缺失日继续。",
+      humanRule: "登录人工介入或下载中心任务无法唯一归属（禁止重复新建报表）时暂停并钉钉提醒，人工核查后重新排队。",
+    },
+    {
+      key: "tmall", backendChain: "tmall_daily", label: "天猫 · 商品、推广与主数据", platform: "天猫", timeoutMinutes: 40,
+      modules: ["生意参谋商品日数据", "推广商品日数据", "店铺货品主数据"],
+      steps: ["核查近7天缺口", "逐日补齐商品与推广数据", "每日直连更新货品主数据与收尾"],
+      slotNote: "每店独立浏览器组（tmall-<店>）与独立线程槽，不同天猫店可并行（受全局 3 路并发约束）",
+      scopeRule: "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。",
+      resumeRule: "数据未出（SOURCE_NOT_READY）归类为普通失败，每 60 分钟自动重试至 23:00（不发钉钉，次日 7 日补缺兜底）。",
+      humanRule: "验证码/滑块、登录态失效、店铺身份不符或直连任务异常时，仅暂停本店并推送钉钉，其他天猫店不受影响。",
+    },
   ];
   const rules = [];
-  const add = async (chainKey, entityKeys, file, extra = {}) => {
-    const definition = await read(`automation/n8n/${file}.workflow.json`);
-    const schedules = definition.nodes.filter((n) => n.type === "n8n-nodes-base.scheduleTrigger")
-      .flatMap((n) => n.parameters.rule.interval)
-      .map((s) => s.expression || `每 ${s.daysInterval || 1} 天 ${s.triggerAtHour || 0}:${String(s.triggerAtMinute || 0).padStart(2, "0")}`);
-    rules.push({ chainKey, entityKeys, workflowId: definition.id, name: definition.name,
-      timezone: definition.settings?.timezone || "未配置", schedules, definitionFile: `automation/n8n/${file}.workflow.json`, ...extra });
-  };
-  // Chains now running on the backend task queue (no n8n definition file to
-  // read) generate their catalog rule from autoimport_rules.json instead
-  // (方案 1a/第4阶段清理清单 §1a, extended to jackyun_daily by
-  // docs/jackyun-daily-task-queue-20261206/方案.md §4 "监控方案甲"). One entry
-  // per (ruleKey, entityKey, display name) triple; `nameFor` renders each
-  // entry's own display name from its matched autoimport rule, so a chain
-  // with a varying per-entity label (customer service: per-store shop name)
-  // and one with a fixed label (jackyun: one account, one fixed name) share
-  // the same generator.
-  const addAutoimportRules = (chainKey, backendChain, entries, autoimportRules) => {
-    // `chainKey` is the display-layer key (entities/chains above, e.g.
-    // "jackyun"); `backendChain` is autoimport_rules.json's own `chain`
-    // field (e.g. "jackyun_daily") -- the two differ for jackyun because the
-    // display chain predates the task-queue migration and this batch's own
-    // 方案 keeps chainKey "jackyun" unchanged, while jd_customer_service's
-    // display chainKey already equals its backend chain.
+  // All 7 production chains now run on the backend task queue defined in
+  // backend/workflow/autoimport_rules.json (19 rules total).
+  const addAutoimportRules = (chainKey, backendChain, entries) => {
     const chainRules = autoimportRules.filter((r) => r.chain === backendChain);
     for (const entry of entries) {
       const rule = chainRules.find((r) => r.accountKey === entry.accountKey);
       if (!rule) throw new Error(`Missing autoimport rule for ${backendChain} account: ${entry.accountKey}`);
       const [hour, minute] = rule.schedule.at.split(":");
       rules.push({
-        chainKey, entityKeys: [entry.entityKey], workflowId: `autoimport-${rule.ruleKey}`,
-        name: entry.nameFor(rule), timezone: "Asia/Shanghai", schedules: [`${Number(minute)} ${Number(hour)} * * *`],
-        definitionFile: "backend/workflow/autoimport_rules.json", source: "autoimport",
+        chainKey,
+        backendChain,
+        ruleKey: rule.ruleKey,
+        accountKey: rule.accountKey,
+        browserGroup: rule.browserGroup,
+        entityKeys: [entry.entityKey],
+        workflowId: `autoimport-${rule.ruleKey}`,
+        name: entry.nameFor(rule),
+        timezone: "Asia/Shanghai",
+        scheduleAt: rule.schedule.at,
+        schedules: [`${Number(minute)} ${Number(hour)} * * *`],
+        retry: {
+          intervalMinutes: rule.retry.intervalMinutes,
+          until: rule.retry.until,
+          maxAttempts: rule.retry.maxAttempts ?? 6,
+        },
+        sources: [...rule.sources],
+        definitionFile: "backend/workflow/autoimport_rules.json",
+        source: "autoimport",
+        ...(entry.extra ?? {}),
       });
     }
   };
-  await add("jd", jd.map((s) => s.storeKey), "jd-multi-store-daily.chromium-silent-copy");
-  await add("jd_market", [market.storeKey], "jd-market-ranking-daily.chromium-silent-copy");
-  await add("jd_promotion", ["jd-yiyong-director"], "jd-promotion-daily");
-  await add("jd_promotion", ["jd-maidehao-operator1"], "jd-promotion-cut-meat-20260813-14");
-  const autoimportRules = (await read("backend/workflow/autoimport_rules.json")).rules;
-  // 吉客云五表 (docs/jackyun-daily-task-queue-20261206/方案.md §4): one rule,
-  // one fixed entity ("jackyun", matching `entities`/`chains` above -- not
-  // the rule's own accountKey "jackyun-main", which is an autoimport
-  // subject_key, not a display entity).
   addAutoimportRules("jackyun", "jackyun_daily", [{
     entityKey: "jackyun", accountKey: "jackyun-main",
     nameFor: (rule) => `吉客云五表接口导出导入（任务表，${rule.schedule.at}）`,
-  }], autoimportRules);
+  }]);
+  addAutoimportRules("jd_logistics", "jd_logistics", [{
+    entityKey: "jd_logistics", accountKey: "jd-yiyong-director",
+    nameFor: (rule) => `京东物流四类数据下载导入（任务表，${rule.schedule.at}）`,
+  }]);
   for (const storeKey of jdCustomerServiceStores.map((s) => s.storeKey)) {
-    if (!jd.some(store => store.storeKey === storeKey)) throw new Error(`Missing customer-service store: ${storeKey}`);
+    if (!jd.some((store) => store.storeKey === storeKey)) throw new Error(`Missing customer-service store: ${storeKey}`);
   }
   addAutoimportRules("jd_customer_service", "jd_customer_service", jdCustomerServiceStores.map((s) => ({
     entityKey: s.storeKey, accountKey: s.storeKey,
     nameFor: (rule) => `京东${s.shopName}客服聊天记录下载导入（任务表，${rule.schedule.at}，30天）`,
-  })), autoimportRules);
-  for (const s of tmall) {
-    const file = `${s.storeKey}-seven-day-gap-loop`;
-    await add("tmall", [s.storeKey], file, { masterIntervalDays: s.productMasterCadence?.intervalDays });
-  }
-  // Inventory workflows own department/owner scopes, not the sales-store roster.
-  await add("jd_logistics", ["jd_logistics"], "jd-logistics-daily");
-  // Tmall warehouse remains a disabled draft pending dedicated login/configuration.
-  // Keep its display scope, but do not declare an adopted schedule or completion contract.
-  // Legacy JD templates and the manual Tmall file-watcher are not adopted rules either.
+  })));
+  addAutoimportRules("jd", "jd_products", jd.map((s) => ({
+    entityKey: s.storeKey, accountKey: s.storeKey,
+    nameFor: (rule) => `京东${s.shopName}商品数据下载导入（任务表，${rule.schedule.at}）`,
+  })));
+  const marketStore = jd.find((s) => s.storeKey === market.storeKey);
+  if (!marketStore) throw new Error(`Missing market store: ${market.storeKey}`);
+  addAutoimportRules("jd_market", "jd_market", [{
+    entityKey: market.storeKey, accountKey: market.storeKey,
+    nameFor: (rule) => `京东商智市场榜单下载导入（任务表，${rule.schedule.at}，7大类目）`,
+  }]);
+  const promotionStores = ["jd-yiyong-director", "jd-maidehao-operator1"].map((storeKey) => {
+    const store = jd.find((s) => s.storeKey === storeKey);
+    if (!store) throw new Error(`Missing promotion store: ${storeKey}`);
+    return store;
+  });
+  addAutoimportRules("jd_promotion", "jd_promotion", promotionStores.map((s) => ({
+    entityKey: s.storeKey, accountKey: s.storeKey,
+    nameFor: (rule) => `京准通${s.shopName} AI 推广下载导入（任务表，${rule.schedule.at}）`,
+  })));
+  addAutoimportRules("tmall", "tmall_daily", tmall.map((s) => ({
+    entityKey: s.storeKey, accountKey: s.storeKey,
+    nameFor: (rule) => `天猫${s.shopName.replace(/^天猫-/, "")}商品推广与货品（任务表，${rule.schedule.at}）`,
+    extra: s.productMasterCadence?.intervalDays ? { masterIntervalDays: s.productMasterCadence.intervalDays } : {},
+  })));
   return { source: "repository_definitions", entities, chains, rules };
 }
 

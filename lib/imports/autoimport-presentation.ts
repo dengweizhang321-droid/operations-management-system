@@ -1,0 +1,161 @@
+import type { ChainTodayItem } from "./chain-status";
+
+export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
+  products: "货品主数据",
+  inventory: "分仓库存",
+  inventory_age: "库龄",
+  sales: "销售明细",
+  combos: "组合装",
+  flow: "库存流水",
+  shop_products: "店铺商品",
+  realtime_inventory: "C仓实时库存",
+  inventory_snapshot: "T-1库存快照",
+  rolling_window: "滚动30天会话+LOG",
+  product_master: "商品主数据",
+  sku_daily: "SKU 分天",
+  spu_daily: "SPU 分天",
+  commercial_water_purifier: "商用净水设备",
+  commercial_water_boiler_milk_foamer: "商用开水器蒸气奶泡机",
+  commercial_cooking_machine: "商用炒菜机",
+  commercial_meat_cutter: "商用绞肉机切肉机切片机",
+  commercial_vegetable_cutter: "商用切菜机",
+  commercial_dishwasher: "商用洗碗机",
+  commercial_grinder_pulverizer: "商用磨粉机粉碎机",
+  daily_gap: "推广缺失日补齐",
+  product_daily: "生意参谋商品日",
+  promotion_daily: "阿里妈妈推广日",
+};
+
+export const BUSINESS_STATE_LABELS: Record<string, string> = {
+  verified: "已验真",
+  no_new_needed: "无缺口/未到期",
+  partial: "部分完成",
+  gap_remaining: "有缺口/待补",
+  not_started: "未开始",
+  failed: "失败",
+  unknown: "未知",
+};
+
+export const TRIGGER_SOURCE_LABELS: Record<string, string> = {
+  schedule: "定时调度",
+  manual: "手动执行",
+  backfill: "历史补采",
+  retry: "重试",
+};
+
+export type AutoimportSummaryBucket =
+  | "all"
+  | "completed"
+  | "active"
+  | "partial"
+  | "needs_human"
+  | "failed"
+  | "not_due"
+  | "disabled";
+
+export type AutoimportVisualStatus = {
+  bucket: Exclude<AutoimportSummaryBucket, "all">;
+  label: string;
+  tone: "success" | "pending" | "warning" | "danger" | "neutral";
+};
+
+export function sourceLabel(key: string): string {
+  return AUTOIMPORT_SOURCE_LABELS[key] || key;
+}
+
+export function browserGroupClass(group?: string | null): string {
+  if (group === "jd") return "is-jd";
+  if (group === "jackyun") return "is-jackyun";
+  return "is-tmall";
+}
+
+export function browserGroupLabel(group?: string | null): string {
+  if (!group) return "未分组";
+  if (group === "jd") return "组: jd · 串行(legacy)";
+  if (group === "jackyun") return "组: jackyun · legacy槽";
+  return `组: ${group} · 独立并行`;
+}
+
+export function matchesBrowserGroupFilter(group: string | null | undefined, filterValue: string): boolean {
+  if (!filterValue || filterValue === "全部") return true;
+  if (!group) return false;
+  if (filterValue === "tmall") return group.startsWith("tmall-");
+  return group === filterValue;
+}
+
+export function isAbnormalBucket(bucket: AutoimportVisualStatus["bucket"]): boolean {
+  return bucket === "needs_human" || bucket === "failed" || bucket === "partial";
+}
+
+export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback = 6): AutoimportVisualStatus {
+  if (!item) return { bucket: "not_due", label: "状态待核实", tone: "neutral" };
+  if (item.active === false) return { bucket: "disabled", label: "已停用", tone: "neutral" };
+  if (item.needsHuman || item.overallStatus === "needs_human") {
+    return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
+  }
+  if (item.state === "running" || item.overallStatus === "running") {
+    return { bucket: "active", label: "执行中", tone: "pending" };
+  }
+  if (item.state === "pending" || item.overallStatus === "pending_claim" || item.overallStatus === "queued") {
+    return { bucket: "active", label: "排队待认领", tone: "pending" };
+  }
+  if (item.partial) {
+    return { bucket: "partial", label: "部分完成 · 待重试", tone: "warning" };
+  }
+  if (item.state === "completed") {
+    return { bucket: "completed", label: "今日已完成", tone: "success" };
+  }
+  if (item.state === "failed" || item.overallStatus === "failed" || item.overallStatus === "result_unknown") {
+    const maxAttempts = item.maxAttempts ?? maxAttemptsFallback;
+    const exhausted = (item.attemptCount ?? 0) >= maxAttempts;
+    return { bucket: "failed", label: exhausted ? "失败 · 重试已满" : "失败 · 待重试", tone: "danger" };
+  }
+  if (item.state === "no_record") {
+    return { bucket: "not_due", label: "未到点", tone: "neutral" };
+  }
+  return { bucket: "not_due", label: "状态待核实", tone: "neutral" };
+}
+
+export function classifyLogicalRunStatus(
+  overallStatus: string,
+  finalOutcome?: string | null,
+  countedAttempts?: number,
+  maxAttempts?: number,
+): AutoimportVisualStatus {
+  if (overallStatus === "needs_human") return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
+  if (overallStatus === "running") return { bucket: "active", label: "执行中", tone: "pending" };
+  if (overallStatus === "pending_claim" || overallStatus === "queued") {
+    return { bucket: "active", label: "排队待认领", tone: "pending" };
+  }
+  if (overallStatus === "finished" && finalOutcome === "partial") {
+    return { bucket: "partial", label: "部分完成 · 待重试", tone: "warning" };
+  }
+  if (overallStatus === "finished") return { bucket: "completed", label: "已完成", tone: "success" };
+  if (overallStatus === "failed" || overallStatus === "result_unknown") {
+    const exhausted = maxAttempts !== undefined && countedAttempts !== undefined && countedAttempts >= maxAttempts;
+    return { bucket: "failed", label: exhausted ? "失败 · 重试已满" : "失败", tone: "danger" };
+  }
+  return { bucket: "not_due", label: overallStatus || "未知", tone: "neutral" };
+}
+
+export function phaseTone(status?: string | null): "ok" | "fail" | "run" | "" {
+  if (status === "succeeded") return "ok";
+  if (status === "failed") return "fail";
+  if (status === "running") return "run";
+  return "";
+}
+
+export function shortRunId(id?: string | null): string {
+  if (!id) return "—";
+  return id.length > 18 ? `${id.slice(0, 18)}…` : id;
+}
+
+export function shanghaiIsoDate(offsetDays = 0, now = new Date()): string {
+  const shifted = new Date(now.getTime() + offsetDays * 86_400_000);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(shifted);
+}

@@ -1451,13 +1451,13 @@ export async function getAutomationRunStatusPageData(
   const payload = await serviceSet(overrides).readAutomationStatus(principal, context.signal) as ChainTodayResponse;
   if (!validateTodayStatus(payload)) throw new Error("工作流运行状态响应无效，无法核实今天是否完成。");
   const ids = new Set(importChainCatalog.rules.filter(rule => workflowKey === "jd_promotion_cut_meat"
-    ? rule.workflowId === "JdPromotionCutMeat2026" : workflowKey === "jd_promotion"
-      ? rule.workflowId === "JdPromotionDaily2026" : rule.chainKey === workflowKey).map(rule => rule.workflowId));
+    ? rule.workflowId === "autoimport-jd-promotion-cutmeat-daily" : workflowKey === "jd_promotion"
+      ? rule.workflowId === "autoimport-jd-promotion-equipment-daily" : rule.chainKey === workflowKey).map(rule => rule.workflowId));
   return { page: "workflow.automation", available: true, workflowKey, date: payload.date, checkedAt: payload.checkedAt,
     source: payload.source, timezone: payload.timezone,
     items: boundedRecords(payload.items.filter(item => ids.has(item.workflowId)), 11,
-      ["workflowId", "active", "state", "completedToday", "completedAt", "completedMode", "executionId", "executionMode", "startedAt", "finishedAt", "origin", "partial", "needsHuman"]),
-    message: "北京时间今天的自动运行状态：n8n 链路读自动触发或完整自动重试记录；origin=autoimport 的链路读后端任务表（partial=部分完成，needsHuman=需人工）。共用工作流表示整链状态，手动调试不计入。" };
+      ["workflowId", "active", "state", "completedToday", "completedAt", "completedMode", "executionId", "executionMode", "startedAt", "finishedAt", "origin", "partial", "needsHuman", "attemptCount", "maxAttempts", "lastErrorClass"]),
+    message: "北京时间今天的自动运行状态：已切换为后端任务表（origin=autoimport，partial=部分完成，needsHuman=需人工）。" };
 }
 
 function parseMarketSelections(value: unknown): MarketSelection[] {

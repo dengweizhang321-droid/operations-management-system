@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.db import DatabaseError
 
-from .automation_models import AutomationLogicalRun
+from .automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
 from .autoimport import load_rules
 from .errors import WorkflowApiError
 
@@ -181,28 +181,126 @@ _AUTOIMPORT_STATE = {
 }
 
 
-def _autoimport_item(rule_key, rule, today):
-    """Read-only projection of one autoimport rule's today status (方案 1a):
-    only AutomationLogicalRun/AutomationAttempt are read here (SELECT only,
-    already granted to the workflow reader role), never node payloads or
-    anything n8n-specific. Shape matches the n8n item exactly, plus the
-    optional origin/partial/needsHuman fields."""
-    run = AutomationLogicalRun.objects.filter(
-        chain_key=rule["chain"], subject_key=rule["accountKey"], plan_date=today,
-        trigger_source="schedule",
-    ).first()
-    base = {"workflowId": f"autoimport-{rule_key}", "active": bool(rule["enabled"]), "origin": "autoimport",
-             "completedToday": False, "completedAt": None, "completedMode": None,
-             "executionId": None, "executionMode": None, "startedAt": None, "finishedAt": None}
+def _parse_beijing_hhmm(value):
+    hours, minutes = value.split(":")
+    return day_time(int(hours), int(minutes))
+
+
+def _autoimport_heartbeat(plan_summary):
+    raw = plan_summary.get("heartbeatAt") if isinstance(plan_summary, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return _autoimport_instant(parsed)
+
+
+def _compute_next_retry_at(run, rule, attempt_count, last_finished_at, today):
+    status = run.overall_status
+    summary = run.plan_summary if isinstance(run.plan_summary, dict) else {}
+    is_partial = status == "finished" and summary.get("finalOutcome") == "partial"
+    if status != "failed" and not is_partial:
+        return None
+    retry_cfg = rule.get("retry") or {}
+    max_attempts = retry_cfg.get("maxAttempts", 6)
+    if attempt_count >= max_attempts or last_finished_at is None:
+        return None
+    interval_minutes = retry_cfg.get("intervalMinutes", 60)
+    until_str = retry_cfg.get("until", "23:00")
+    candidate = last_finished_at.astimezone(BEIJING) + timedelta(minutes=interval_minutes)
+    until_dt = datetime.combine(today, _parse_beijing_hhmm(until_str), tzinfo=BEIJING)
+    if candidate.date() != today or candidate >= until_dt:
+        return None
+    return candidate.isoformat()
+
+
+def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_results=None):
+    """Read-only projection of one autoimport rule's today status:
+    reads AutomationLogicalRun/AutomationAttempt/AutomationModuleResult
+    (SELECT only, already granted to the workflow reader role)."""
+    if run is None:
+        run = AutomationLogicalRun.objects.filter(
+            chain_key=rule["chain"], subject_key=rule["accountKey"], plan_date=today,
+            trigger_source="schedule",
+        ).first()
+    retry_cfg = rule.get("retry") or {}
+    max_attempts = retry_cfg.get("maxAttempts", 6)
+    base = {
+        "workflowId": f"autoimport-{rule_key}",
+        "ruleKey": rule_key,
+        "chainKey": rule["chain"],
+        "browserGroup": rule.get("browserGroup", "jd"),
+        "active": bool(rule["enabled"]),
+        "origin": "autoimport",
+        "completedToday": False,
+        "completedAt": None,
+        "completedMode": None,
+        "executionId": None,
+        "executionMode": None,
+        "startedAt": None,
+        "finishedAt": None,
+        "overallStatus": None,
+        "attemptCount": 0,
+        "maxAttempts": max_attempts,
+        "heartbeatAt": None,
+        "nextRetryAt": None,
+        "lastErrorClass": "",
+        "noAutoRetry": False,
+        "sourceResults": [],
+    }
     if run is None or not isinstance(run.plan_summary, dict) or run.plan_summary.get("ruleKey") != rule_key:
         return {**base, "state": "no_record"}
     status = run.overall_status
-    attempt = run.attempts.order_by("-created_at").first()
-    item = {**base, "executionId": str(run.logical_run_id),
-             "startedAt": _autoimport_instant(attempt.started_at) if attempt else None,
-             "finishedAt": _autoimport_instant(attempt.finished_at) if attempt else None}
+    summary = run.plan_summary
+    run_attempts = list(attempts) if attempts is not None else list(run.attempts.order_by("-created_at"))
+    attempt = run_attempts[0] if run_attempts else None
+    counted_attempts = sum(1 for a in run_attempts if not (a.error_class or "").startswith("ABANDONED_"))
+    finished_attempts = [a for a in run_attempts if a.finished_at is not None]
+    last_finished = max(finished_attempts, key=lambda a: a.finished_at).finished_at if finished_attempts else None
+    run_results = list(module_results) if module_results is not None else list(
+        AutomationModuleResult.objects.filter(logical_run_id=run.logical_run_id)
+    )
+    results_by_dataset = {r.dataset: r for r in run_results}
+    source_errors = summary.get("sourceErrors") if isinstance(summary.get("sourceErrors"), dict) else {}
+    projected_sources = []
+    for src in rule.get("sources") or []:
+        row = results_by_dataset.get(src)
+        projected_sources.append({
+            "source": src,
+            "downloadStatus": row.download_status if row else "not_started",
+            "validateStatus": row.validate_status if row else "not_started",
+            "importStatus": row.import_status if row else "not_started",
+            "verifyStatus": row.verify_status if row else "not_started",
+            "businessState": row.business_state if row else "not_started",
+            "batchId": (row.netshop_import_batch_id or None) if row else None,
+            "reusedBatchId": (row.reused_batch_id or None) if row else None,
+            "errorClass": str(source_errors.get(src) or ""),
+        })
+    last_error = str(
+        summary.get("needsHumanReason")
+        or summary.get("lastErrorClass")
+        or (attempt.error_class if attempt and not (attempt.error_class or "").startswith("ABANDONED_") else "")
+        or ""
+    )
+    item = {
+        **base,
+        "executionId": str(run.logical_run_id),
+        "startedAt": _autoimport_instant(attempt.started_at) if attempt else None,
+        "finishedAt": _autoimport_instant(attempt.finished_at) if attempt else None,
+        "overallStatus": status,
+        "attemptCount": counted_attempts,
+        "heartbeatAt": _autoimport_heartbeat(summary),
+        "nextRetryAt": _compute_next_retry_at(run, rule, counted_attempts, last_finished, today),
+        "lastErrorClass": last_error,
+        "noAutoRetry": bool(summary.get("noAutoRetry")),
+        "sourceResults": projected_sources,
+    }
     if status == "finished":
-        partial = isinstance(run.plan_summary, dict) and run.plan_summary.get("finalOutcome") == "partial"
+        partial = summary.get("finalOutcome") == "partial"
         item["state"] = "completed"
         item["completedToday"] = True
         # The front-end validator requires completedAt whenever completedToday
@@ -219,18 +317,44 @@ def _autoimport_item(rule_key, rule, today):
     return item
 
 
-def _autoimport_today_items(today):
-    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+def _autoimport_today_items(today, *, catalog=None):
+    catalog = catalog if catalog is not None else json.loads(CATALOG.read_text(encoding="utf-8"))
     rule_keys = catalog.get("autoimportRuleKeys", [])
     if not rule_keys:
         return []
     rules_by_key = {rule["ruleKey"]: rule for rule in load_rules()}
-    items = []
+    selected_rules = []
     for rule_key in rule_keys:
         rule = rules_by_key.get(rule_key)
         if rule is None:
             raise _unavailable()
-        items.append(_autoimport_item(rule_key, rule, today))
+        selected_rules.append((rule_key, rule))
+    chains = {rule["chain"] for _, rule in selected_rules}
+    subjects = {rule["accountKey"] for _, rule in selected_rules}
+    runs = list(
+        AutomationLogicalRun.objects.filter(
+            chain_key__in=chains, subject_key__in=subjects, plan_date=today, trigger_source="schedule",
+        )
+    )
+    run_by_pair = {(r.chain_key, r.subject_key): r for r in runs}
+    run_ids = [r.logical_run_id for r in runs]
+    attempts_by_run = {}
+    if run_ids:
+        for att in AutomationAttempt.objects.filter(logical_run_id__in=run_ids).order_by("-created_at"):
+            attempts_by_run.setdefault(att.logical_run_id, []).append(att)
+    results_by_run = {}
+    if run_ids:
+        for res in AutomationModuleResult.objects.filter(logical_run_id__in=run_ids):
+            results_by_run.setdefault(res.logical_run_id, []).append(res)
+    items = []
+    for rule_key, rule in selected_rules:
+        run = run_by_pair.get((rule["chain"], rule["accountKey"]))
+        items.append(_autoimport_item(
+            rule_key, rule, today,
+            run=run,
+            attempts=attempts_by_run.get(run.logical_run_id, []) if run else [],
+            module_results=results_by_run.get(run.logical_run_id, []) if run else [],
+        ))
     return items
 
 
@@ -240,85 +364,87 @@ def read_today_status(*, now=None):
     start = datetime.combine(local_day, day_time(), tzinfo=BEIJING).astimezone(timezone.utc)
     # Resolve tomorrow separately from the fixed Beijing calendar, never the host zone.
     end = datetime.combine(local_day + timedelta(days=1), day_time(), tzinfo=BEIJING).astimezone(timezone.utc)
-    configured = getattr(settings, "N8N_STATUS_DATABASE_PATH", "")
-    if not configured:
-        raise _unavailable()
-    database = Path(configured)
-    if not database.is_absolute() or not database.is_file():
-        raise _unavailable()
-    if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in (database, *database.parents)):
-        raise _unavailable()
-    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
-    workflow_ids = catalog["workflowIds"]
-    if not workflow_ids or len(workflow_ids) > 32:
-        raise _unavailable()
-    deadline = time.monotonic() + 2
-    connection = None
     try:
-        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-        connection.execute("BEGIN")
-        marks = ",".join("?" for _ in workflow_ids)
-        workflows = {r["id"]: bool(r["active"]) for r in connection.execute(
-            f'SELECT id, active FROM workflow_entity WHERE id IN ({marks}) AND "isArchived" = 0', workflow_ids)}
-        rows = connection.execute(f'''
-            SELECT id, "workflowId", status, mode, COALESCE("startedAt", "createdAt") AS "startedAt", "stoppedAt"
-            FROM execution_entity
-            WHERE "workflowId" IN ({marks}) AND "deletedAt" IS NULL
-              AND (mode IN ('trigger', 'webhook') OR (mode = 'manual' AND status = 'success' AND "stoppedAt" IS NOT NULL))
-              AND datetime(COALESCE("startedAt", "createdAt")) <= datetime(?)
-              AND ((datetime("stoppedAt") >= datetime(?) AND datetime("stoppedAt") < datetime(?)
-                    AND datetime("stoppedAt") <= datetime(?))
-                   OR (status IN ('new','running','waiting') AND "stoppedAt" IS NULL))
-            ORDER BY id DESC LIMIT ?
-        ''', [*workflow_ids, now.isoformat(), start.isoformat(), end.isoformat(), now.isoformat(), MAX_ROWS + 1]).fetchall()
-        if len(rows) > MAX_ROWS:
-            raise _unavailable()  # Never infer a missing success from truncated history.
-        manual_rows = [r for r in rows if r["mode"] == "manual"]
-        if len(manual_rows) > MAX_MANUAL_RUNS:
+        catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise _unavailable() from None
+    workflow_ids = catalog.get("workflowIds") or []
+    autoimport_keys = catalog.get("autoimportRuleKeys") or []
+    if (not workflow_ids and not autoimport_keys) or len(workflow_ids) > 32 or len(autoimport_keys) > 64:
+        raise _unavailable()
+    items = []
+    synthetic = False
+    if workflow_ids:
+        configured = getattr(settings, "N8N_STATUS_DATABASE_PATH", "")
+        if not configured:
             raise _unavailable()
-        accepted_manual, total_bytes = set(), 0
-        for row in manual_rows:
+        database = Path(configured)
+        if not database.is_absolute() or not database.is_file():
+            raise _unavailable()
+        if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in (database, *database.parents)):
+            raise _unavailable()
+        deadline = time.monotonic() + 2
+        connection = None
+        try:
+            connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+            connection.execute("BEGIN")
+            marks = ",".join("?" for _ in workflow_ids)
+            workflows = {r["id"]: bool(r["active"]) for r in connection.execute(
+                f'SELECT id, active FROM workflow_entity WHERE id IN ({marks}) AND "isArchived" = 0', workflow_ids)}
+            rows = connection.execute(f'''
+                SELECT id, "workflowId", status, mode, COALESCE("startedAt", "createdAt") AS "startedAt", "stoppedAt"
+                FROM execution_entity
+                WHERE "workflowId" IN ({marks}) AND "deletedAt" IS NULL
+                  AND (mode IN ('trigger', 'webhook') OR (mode = 'manual' AND status = 'success' AND "stoppedAt" IS NOT NULL))
+                  AND datetime(COALESCE("startedAt", "createdAt")) <= datetime(?)
+                  AND ((datetime("stoppedAt") >= datetime(?) AND datetime("stoppedAt") < datetime(?)
+                        AND datetime("stoppedAt") <= datetime(?))
+                       OR (status IN ('new','running','waiting') AND "stoppedAt" IS NULL))
+                ORDER BY id DESC LIMIT ?
+            ''', [*workflow_ids, now.isoformat(), start.isoformat(), end.isoformat(), now.isoformat(), MAX_ROWS + 1]).fetchall()
+            if len(rows) > MAX_ROWS:
+                raise _unavailable()  # Never infer a missing success from truncated history.
+            manual_rows = [r for r in rows if r["mode"] == "manual"]
+            if len(manual_rows) > MAX_MANUAL_RUNS:
+                raise _unavailable()
+            accepted_manual, total_bytes = set(), 0
+            for row in manual_rows:
+                if time.monotonic() > deadline:
+                    raise _unavailable()
+                evidence = connection.execute('''
+                    SELECT data, "workflowData" FROM execution_data WHERE "executionId" = ?
+                    AND length(CAST(data AS BLOB)) <= ? AND length(CAST("workflowData" AS BLOB)) <= ?
+                ''', [row["id"], MAX_EVIDENCE_BYTES, MAX_EVIDENCE_BYTES]).fetchone()
+                if evidence:
+                    total_bytes += sum(len(v.encode("utf-8")) for v in evidence)
+                    if total_bytes > MAX_TOTAL_EVIDENCE_BYTES:
+                        raise _unavailable()
+                if _complete_manual_run(row, evidence, catalog.get("manualCompletion", {}).get(row["workflowId"])):
+                    accepted_manual.add(row["id"])
+            rows = [r for r in rows if r["mode"] != "manual" or r["id"] in accepted_manual]
             if time.monotonic() > deadline:
                 raise _unavailable()
-            evidence = connection.execute('''
-                SELECT data, "workflowData" FROM execution_data WHERE "executionId" = ?
-                AND length(CAST(data AS BLOB)) <= ? AND length(CAST("workflowData" AS BLOB)) <= ?
-            ''', [row["id"], MAX_EVIDENCE_BYTES, MAX_EVIDENCE_BYTES]).fetchone()
-            if evidence:
-                total_bytes += sum(len(v.encode("utf-8")) for v in evidence)
-                if total_bytes > MAX_TOTAL_EVIDENCE_BYTES:
-                    raise _unavailable()
-            if _complete_manual_run(row, evidence, catalog.get("manualCompletion", {}).get(row["workflowId"])):
-                accepted_manual.add(row["id"])
-        rows = [r for r in rows if r["mode"] != "manual" or r["id"] in accepted_manual]
-        if time.monotonic() > deadline:
-            raise _unavailable()
-        synthetic = connection.execute("PRAGMA application_id").fetchone()[0] == SYNTHETIC_APPLICATION_ID
-        items = []
-        for workflow_id in workflow_ids:
-            if workflow_id not in workflows:
-                items.append({"workflowId": workflow_id, "active": None, "state": "unavailable", "completedToday": False,
-                              "completedAt": None, "completedMode": None, "executionId": None, "executionMode": None,
-                              "startedAt": None, "finishedAt": None})
-            else:
-                items.append(summarize_workflow(workflow_id, workflows[workflow_id], [dict(r) for r in rows if r["workflowId"] == workflow_id]))
-    except (sqlite3.Error, ValueError, TypeError, OSError):
-        raise _unavailable() from None
-    finally:
-        if connection:
-            connection.close()
-    # Task-queue rules carry no n8n execution row at all; read them separately
-    # (SELECT-only, teruisi_workflow_reader already has it) and append their
-    # items in the same response. An n8n read failure above already raised
-    # _unavailable() before reaching here; this ORM read failing raises the
-    # same shape of error without touching the n8n projection above.
+            synthetic = connection.execute("PRAGMA application_id").fetchone()[0] == SYNTHETIC_APPLICATION_ID
+            for workflow_id in workflow_ids:
+                if workflow_id not in workflows:
+                    items.append({"workflowId": workflow_id, "active": None, "state": "unavailable", "completedToday": False,
+                                  "completedAt": None, "completedMode": None, "executionId": None, "executionMode": None,
+                                  "startedAt": None, "finishedAt": None})
+                else:
+                    items.append(summarize_workflow(workflow_id, workflows[workflow_id], [dict(r) for r in rows if r["workflowId"] == workflow_id]))
+        except (sqlite3.Error, ValueError, TypeError, OSError):
+            raise _unavailable() from None
+        finally:
+            if connection:
+                connection.close()
     try:
-        items.extend(_autoimport_today_items(local_day))
+        items.extend(_autoimport_today_items(local_day, catalog=catalog))
     except (DatabaseError, ValueError, TypeError):
         raise _unavailable() from None
+    source = "autoimport_task_queue" if not workflow_ids else ("synthetic_n8n" if synthetic else "n8n_execution_metadata")
     return {"date": local_day.isoformat(), "timezone": "Asia/Shanghai", "checkedAt": now.astimezone(BEIJING).isoformat(),
             "dayStart": start.isoformat(), "dayEnd": end.isoformat(),
-            "source": "synthetic_n8n" if synthetic else "n8n_execution_metadata", "items": items}
+            "source": source, "items": items}

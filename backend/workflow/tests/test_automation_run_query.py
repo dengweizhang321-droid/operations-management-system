@@ -322,3 +322,40 @@ class AttemptsAndModuleResultsDrillDownTests(TestCase):
         run = make_run(plan_date=date(2026, 9, 26))
         with self.assertRaises(WorkflowApiError):
             list_module_results(str(run.logical_run_id), page=1, page_size=MAX_PAGE_SIZE + 1)
+
+
+class AutoimportQueueFilterTests(TestCase):
+    def setUp(self):
+        self.run_human = AutomationLogicalRun.objects.create(
+            chain_key="jd_products", subject_key="jd-maidehao-operator1", plan_date=date(2026, 12, 7),
+            business_range={}, trigger_source="schedule", overall_status="needs_human",
+            plan_summary={"ruleKey": "jd-products-cutmeat-daily", "needsHumanReason": "JD_PRODUCTS_LOGIN_MANUAL_ACTION", "noAutoRetry": True},
+        )
+        self.run_partial = AutomationLogicalRun.objects.create(
+            chain_key="tmall_daily", subject_key="tmall-lili", plan_date=date(2026, 12, 7),
+            business_range={}, trigger_source="schedule", overall_status="finished",
+            plan_summary={"ruleKey": "tmall-lili-daily", "finalOutcome": "partial", "lastErrorClass": "SOURCE_NOT_READY"},
+        )
+        make_result(self.run_partial, module_key="tmall_daily.product_daily", dataset="product_daily", import_status="succeeded", business_state="verified")
+        make_result(self.run_partial, module_key="tmall_daily.promotion_daily", dataset="promotion_daily", import_status="failed", business_state="gap_remaining")
+        AutomationAttempt.objects.create(logical_run=self.run_partial, stage="claim", error_class="ABANDONED_HELPER_BUSY")
+        AutomationAttempt.objects.create(logical_run=self.run_partial, stage="claim", error_class="SOURCE_NOT_READY")
+
+    def test_overall_status_and_browser_group_filters(self):
+        human = list_logical_runs(parse_run_list_options({"overallStatus": "needs_human"}, page=1, page_size=20))
+        self.assertEqual([i["logicalRunId"] for i in human["items"]], [str(self.run_human.logical_run_id)])
+        self.assertTrue(human["items"][0]["noAutoRetry"])
+        self.assertEqual(human["items"][0]["lastErrorClass"], "JD_PRODUCTS_LOGIN_MANUAL_ACTION")
+
+        partial = list_logical_runs(parse_run_list_options({"overallStatus": "partial"}, page=1, page_size=20))
+        self.assertEqual([i["logicalRunId"] for i in partial["items"]], [str(self.run_partial.logical_run_id)])
+        self.assertEqual(partial["items"][0]["verifiedModuleCount"], 1)
+        self.assertEqual(partial["items"][0]["moduleResultCount"], 2)
+        self.assertEqual(partial["items"][0]["attemptCount"], 2)
+        self.assertEqual(partial["items"][0]["countedAttemptCount"], 1)
+
+        tmall_group = list_logical_runs(parse_run_list_options({"browserGroup": "tmall"}, page=1, page_size=20))
+        self.assertEqual([i["logicalRunId"] for i in tmall_group["items"]], [str(self.run_partial.logical_run_id)])
+
+        by_rule = list_logical_runs(parse_run_list_options({"ruleKey": "jd-products-cutmeat-daily"}, page=1, page_size=20))
+        self.assertEqual([i["logicalRunId"] for i in by_rule["items"]], [str(self.run_human.logical_run_id)])

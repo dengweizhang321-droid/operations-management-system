@@ -58,6 +58,7 @@ from .automation_models import (
     AutomationModule,
     AutomationModuleResult,
 )
+from .autoimport import load_rules
 from .errors import WorkflowApiError
 
 # Hard upper bounds. Any request asking for more is rejected outright
@@ -93,6 +94,12 @@ class RunListOptions:
     exception_category: str | None  # needs_human | result_unknown | stuck
     page: int
     page_size: int
+    overall_statuses: tuple[str, ...] = ()
+    rule_key: str | None = None
+    browser_group: str | None = None
+
+
+OVERALL_FILTER_VALUES = EXECUTION_VALUES | {"partial"}
 
 
 def parse_run_list_options(params: dict[str, str | None], *, page: int, page_size: int) -> RunListOptions:
@@ -137,6 +144,12 @@ def parse_run_list_options(params: dict[str, str | None], *, page: int, page_siz
     chain_key = (params.get("chainKey") or "").strip() or None
     if chain_key is not None and len(chain_key) > 80:
         raise _bad_request("chainKey 过长")
+    rule_key = (params.get("ruleKey") or "").strip() or None
+    if rule_key is not None and len(rule_key) > 80:
+        raise _bad_request("ruleKey 过长")
+    browser_group = (params.get("browserGroup") or "").strip() or None
+    if browser_group is not None and len(browser_group) > 64:
+        raise _bad_request("browserGroup 过长")
 
     return RunListOptions(
         subject_key=subject_key,
@@ -149,6 +162,9 @@ def parse_run_list_options(params: dict[str, str | None], *, page: int, page_siz
         exception_category=exception_category,
         page=page,
         page_size=page_size,
+        overall_statuses=_states(params.get("overallStatus"), OVERALL_FILTER_VALUES, "任务状态"),
+        rule_key=rule_key,
+        browser_group=browser_group,
     )
 
 
@@ -188,7 +204,14 @@ def _result_filters(options: RunListOptions) -> Q:
     return query
 
 
-def _run_filters(options: RunListOptions) -> Q:
+def _safe_rules_by_key() -> dict[str, dict[str, object]]:
+    try:
+        return {str(rule["ruleKey"]): rule for rule in load_rules()}
+    except WorkflowApiError:
+        return {}
+
+
+def _run_filters(options: RunListOptions, rules_by_key: dict[str, dict[str, object]] | None = None) -> Q:
     query = Q()
     if options.chain_key:
         query &= Q(chain_key=options.chain_key)
@@ -198,6 +221,25 @@ def _run_filters(options: RunListOptions) -> Q:
         query &= Q(plan_date__gte=options.plan_date_from)
     if options.plan_date_to:
         query &= Q(plan_date__lte=options.plan_date_to)
+    if options.rule_key:
+        query &= Q(plan_summary__ruleKey=options.rule_key)
+    if options.browser_group:
+        rule_map = rules_by_key if rules_by_key is not None else _safe_rules_by_key()
+        if options.browser_group == "tmall":
+            matched_keys = [k for k, r in rule_map.items() if str(r.get("browserGroup", "")).startswith("tmall-")]
+        else:
+            matched_keys = [k for k, r in rule_map.items() if str(r.get("browserGroup", "")) == options.browser_group]
+        query &= Q(plan_summary__ruleKey__in=matched_keys)
+    if options.overall_statuses:
+        status_q = Q()
+        for st in options.overall_statuses:
+            if st == "partial":
+                status_q |= Q(overall_status="finished", plan_summary__finalOutcome="partial")
+            elif st == "finished":
+                status_q |= Q(overall_status="finished") & ~Q(plan_summary__finalOutcome="partial")
+            else:
+                status_q |= Q(overall_status=st)
+        query &= status_q
     return query
 
 
@@ -244,7 +286,8 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
         raise _bad_request("page 必须为正整数")
     now = now or datetime.now(timezone.utc)
     try:
-        base = AutomationLogicalRun.objects.filter(_run_filters(options))
+        rules_by_key = _safe_rules_by_key()
+        base = AutomationLogicalRun.objects.filter(_run_filters(options, rules_by_key))
         result_filter = _result_filters(options)
         has_axis_filter = bool(
             options.execution_states or options.business_states or options.delivery_states or options.exception_category
@@ -272,29 +315,59 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
 
         run_ids = [row.logical_run_id for row in page_rows]
         result_counts = {
-            run_id: {"moduleResultCount": count}
-            for run_id, count in AutomationModuleResult.objects.filter(logical_run_id__in=run_ids)
-            .values_list("logical_run_id")
-            .annotate(count=Count("id"))
+            row["logical_run_id"]: {
+                "moduleResultCount": row["total_count"],
+                "verifiedModuleCount": row["verified_count"],
+            }
+            for row in AutomationModuleResult.objects.filter(logical_run_id__in=run_ids)
+            .values("logical_run_id")
+            .annotate(
+                total_count=Count("id"),
+                verified_count=Count("id", filter=Q(import_status="succeeded") | Q(business_state="verified")),
+            )
         }
-        attempt_counts = dict(
-            AutomationAttempt.objects.filter(logical_run_id__in=run_ids)
-            .values_list("logical_run_id")
-            .annotate(count=Count("attempt_id"))
-        )
+        attempt_stats = {
+            row["logical_run_id"]: {
+                "attemptCount": row["total_count"],
+                "countedAttemptCount": row["counted_count"],
+                "lastFinishedAt": row["last_finished_at"],
+            }
+            for row in AutomationAttempt.objects.filter(logical_run_id__in=run_ids)
+            .values("logical_run_id")
+            .annotate(
+                total_count=Count("attempt_id"),
+                counted_count=Count("attempt_id", filter=~Q(error_class__startswith="ABANDONED_")),
+                last_finished_at=Max("finished_at"),
+            )
+        }
 
         items = []
         for row in page_rows:
+            summary = row.plan_summary if isinstance(row.plan_summary, dict) else {}
+            rule_key = summary.get("ruleKey") if isinstance(summary.get("ruleKey"), str) else None
+            rule_def = rules_by_key.get(rule_key) if rule_key else None
+            rc = result_counts.get(row.logical_run_id, {})
+            ac = attempt_stats.get(row.logical_run_id, {})
+            last_finished = ac.get("lastFinishedAt")
             items.append(
                 {
                     "logicalRunId": str(row.logical_run_id),
                     "chainKey": row.chain_key,
                     "subjectKey": row.subject_key,
+                    "ruleKey": rule_key,
+                    "browserGroup": str(rule_def.get("browserGroup")) if rule_def else None,
                     "planDate": row.plan_date.isoformat(),
                     "triggerSource": row.trigger_source,
                     "overallStatus": row.overall_status,
-                    "moduleResultCount": result_counts.get(row.logical_run_id, {}).get("moduleResultCount", 0),
-                    "attemptCount": attempt_counts.get(row.logical_run_id, 0),
+                    "finalOutcome": summary.get("finalOutcome") if isinstance(summary.get("finalOutcome"), str) else None,
+                    "lastErrorClass": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
+                    "heartbeatAt": summary.get("heartbeatAt") if isinstance(summary.get("heartbeatAt"), str) else None,
+                    "noAutoRetry": bool(summary.get("noAutoRetry")),
+                    "moduleResultCount": rc.get("moduleResultCount", 0),
+                    "verifiedModuleCount": rc.get("verifiedModuleCount", 0),
+                    "attemptCount": ac.get("attemptCount", 0),
+                    "countedAttemptCount": ac.get("countedAttemptCount", 0),
+                    "lastFinishedAt": last_finished.isoformat() if last_finished else None,
                     "createdAt": row.created_at.isoformat(),
                     "updatedAt": row.updated_at.isoformat(),
                 }

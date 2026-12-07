@@ -15,10 +15,44 @@ from django.test import RequestFactory, TestCase, override_settings
 from django.utils import timezone as django_timezone
 
 from sales.tests.factories import TEST_SECRET, signed_headers
-from workflow.automation_models import AutomationAttempt, AutomationLogicalRun
+from workflow.automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
 from workflow.import_chain_status import CATALOG, MAX_ROWS, read_today_status
 from workflow.import_chain_views import today_status
 from workflow.errors import WorkflowApiError
+
+
+LEGACY_N8N_CATALOG_FIXTURE = {
+    "workflowIds": ["JdN8nSilentCopy2026", "TmallLiliDaily2026", "JdLogisticsDaily2026"],
+    "autoimportRuleKeys": [],
+    "manualCompletion": {
+        "JdN8nSilentCopy2026": [
+            {"name": "手动运行", "type": "n8n-nodes-base.manualTrigger"},
+            {"name": "A·生成京东多店铺计划", "type": "n8n-nodes-base.httpRequest"},
+            {"name": "B·四店串行静默下载、导入并回查", "type": "n8n-nodes-base.httpRequest"},
+            {"name": "C·核验四店三类数据与批次", "type": "n8n-nodes-base.httpRequest"},
+        ],
+        "TmallLiliDaily2026": [
+            {"name": "手动完整运行（强制 M）", "type": "n8n-nodes-base.manualTrigger"},
+            {"name": "A·计划目标日期", "type": "n8n-nodes-base.httpRequest"},
+            {"name": "B·逐日下载并验证 XLS", "type": "n8n-nodes-base.httpRequest", "repeatGroup": "tmallDaily", "maximumAttempts": 8},
+            {"name": "C·签收、导入并覆盖回查", "type": "n8n-nodes-base.httpRequest", "repeatGroup": "tmallDaily", "maximumAttempts": 8},
+            {"name": "P·直连创建商品报表、下载、汇总导入并回查", "type": "n8n-nodes-base.httpRequest", "aliases": ["P·商品报表逐日下载、汇总导入并回查"], "repeatGroup": "tmallDaily", "maximumAttempts": 8},
+            {"name": "N·复查缺口并计划下一日", "type": "n8n-nodes-base.httpRequest", "repeatGroup": "tmallDaily", "maximumAttempts": 8, "optional": True},
+            {"name": "M·MTOP 分批导出、合并校验并导入", "type": "n8n-nodes-base.httpRequest", "maximumAttempts": 1},
+            {"name": "全部缺失日已补齐？", "type": "n8n-nodes-base.if", "optional": True},
+        ],
+        "JdLogisticsDaily2026": [
+            {"name": "手动完整运行", "type": "n8n-nodes-base.manualTrigger"},
+            {"name": "领取共享 helper", "type": "n8n-nodes-base.httpRequest", "onError": "continueErrorOutput"},
+            {"name": "已领取执行所有权？", "type": "n8n-nodes-base.if"},
+            {"name": "A·冻结事业部来源与日期计划", "type": "n8n-nodes-base.httpRequest", "onError": "continueErrorOutput", "maximumAttempts": 1},
+            {"name": "B·串行下载全文件校验并导入", "type": "n8n-nodes-base.httpRequest", "onError": "continueErrorOutput", "maximumAttempts": 1},
+            {"name": "C·独立核验文件精确批次和当前版本", "type": "n8n-nodes-base.httpRequest", "onError": "continueErrorOutput", "maximumAttempts": 1},
+            {"name": "D·缺货提醒与精确投递回查", "type": "n8n-nodes-base.httpRequest", "onError": "continueErrorOutput", "maximumAttempts": 1},
+            {"name": "成功后释放 helper", "type": "n8n-nodes-base.httpRequest", "onError": "continueErrorOutput", "maximumAttempts": 1},
+        ],
+    },
+}
 
 
 class ImportChainStatusTests(TestCase):
@@ -26,7 +60,12 @@ class ImportChainStatusTests(TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "n8n.sqlite3"
-        self.ids = json.loads(CATALOG.read_text(encoding="utf8"))["workflowIds"]
+        self.catalog_path = Path(self.temp.name) / "import_chain_catalog.json"
+        self.catalog_path.write_text(json.dumps(LEGACY_N8N_CATALOG_FIXTURE), encoding="utf8")
+        cat_patch = patch("workflow.import_chain_status.CATALOG", self.catalog_path)
+        cat_patch.start()
+        self.addCleanup(cat_patch.stop)
+        self.ids = list(LEGACY_N8N_CATALOG_FIXTURE["workflowIds"])
         self.now = datetime(2026, 9, 10, 2, 0, tzinfo=timezone.utc)
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute('CREATE TABLE workflow_entity(id TEXT, active INTEGER, isArchived INTEGER)')
@@ -46,7 +85,7 @@ class ImportChainStatusTests(TestCase):
     def manual(self, *, mutate=None, workflow=None, **kwargs):
         workflow = workflow or self.ids[0]
         execution_id = self.add(mode="manual", workflow=workflow, **kwargs)
-        contract = json.loads(CATALOG.read_text(encoding="utf8"))["manualCompletion"][workflow]
+        contract = json.loads(self.catalog_path.read_text(encoding="utf8"))["manualCompletion"][workflow]
         definition = {"id": workflow, "nodes": contract, "pinData": {}}
         stamp = datetime.fromisoformat(kwargs.get("start", "2026-09-10T00:00:00Z").replace("Z", "+00:00")).timestamp() * 1000
         root = {"startData": {}, "resultData": {"pinData": {}, "runData": {
@@ -113,15 +152,17 @@ import django
 django.setup()
 from django.core.management import call_command
 call_command("migrate", "workflow", verbosity=0)
-from workflow.import_chain_status import read_today_status
+from pathlib import Path
+from workflow import import_chain_status
+import_chain_status.CATALOG = Path(sys.argv[2])
 from datetime import datetime, timezone
-result = read_today_status(now=datetime(2026,9,10,2,tzinfo=timezone.utc))
+result = import_chain_status.read_today_status(now=datetime(2026,9,10,2,tzinfo=timezone.utc))
 print(json.dumps({'source': result['source'], 'completed': result['items'][0]['completedToday']}))
 '''
         base = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}}
         base["PYTHONUTF8"] = "1"
-        result = subprocess.run([sys.executable, "-c", code, str(self.path)], cwd=CATALOG.parents[1],
+        result = subprocess.run([sys.executable, "-c", code, str(self.path), str(self.catalog_path)], cwd=CATALOG.parents[1],
                                 env=base, text=True, capture_output=True, timeout=15, check=True)
         self.assertEqual(json.loads(result.stdout), {"source": "n8n_execution_metadata", "completed": True})
 
@@ -129,7 +170,7 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
         # The shared-helper chains are whichever catalog entries carry the
         # acquire/release pair, not a hand-copied name list: a chain that gains
         # or loses the helper must be covered here without editing this test.
-        catalog = json.loads(CATALOG.read_text(encoding="utf8"))["manualCompletion"]
+        catalog = LEGACY_N8N_CATALOG_FIXTURE["manualCompletion"]
         workflows = tuple(key for key, contract in catalog.items()
                           if {"领取共享 helper", "成功后释放 helper"} <= {node["name"] for node in contract})
         self.assertTrue(workflows)
@@ -162,7 +203,7 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
 
     def loop_manual(self, *, cycles=7, mutate=None):
         workflow = "TmallLiliDaily2026"
-        contract = json.loads(CATALOG.read_text(encoding="utf8"))["manualCompletion"][workflow]
+        contract = json.loads(self.catalog_path.read_text(encoding="utf8"))["manualCompletion"][workflow]
         def build(root, definition):
             run = root["resultData"]["runData"]
             template = next(iter(run.values()))[0]
@@ -284,7 +325,7 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
 
     def test_old_tmall_complete_manual_runs_survive_node_renaming(self):
-        catalog = json.loads(CATALOG.read_text(encoding="utf8"))
+        catalog = json.loads(self.catalog_path.read_text(encoding="utf8"))
         for workflow, contract in catalog["manualCompletion"].items():
             if not any(node.get("aliases") for node in contract):
                 continue
@@ -303,7 +344,7 @@ print(json.dumps({'source': result['source'], 'completed': result['items'][0]['c
             self.assertEqual(item["completedMode"], "manual")
 
     def test_both_old_and_new_stage_nodes_or_unknown_names_cannot_mark_manual_success(self):
-        catalog = json.loads(CATALOG.read_text(encoding="utf8"))
+        catalog = json.loads(self.catalog_path.read_text(encoding="utf8"))
         workflow = next(key for key, contract in catalog["manualCompletion"].items()
                         if any(node.get("aliases") for node in contract))
 
@@ -445,50 +486,40 @@ _OTHER_CUSTOMER_SERVICE_RULES = [
 
 
 class AutoimportTodayStatusTests(TestCase):
-    """read_today_status's additional task-queue projection (方案第4阶段清理清单
-    §1 item 2): reads AutomationLogicalRun/AutomationAttempt only (no n8n
-    tables) for every ruleKey in import_chain_catalog.json's
-    autoimportRuleKeys, independent of the n8n execution_entity read above."""
+    """All 19 production rules now live on the backend task queue:
+    read_today_status works with N8N_STATUS_DATABASE_PATH empty and returns
+    per-rule retry/group/sourceResults projections directly from the ORM."""
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.n8n_path = Path(self.temp.name) / "n8n.sqlite3"
-        self.ids = json.loads(CATALOG.read_text(encoding="utf8"))["workflowIds"]
-        with closing(sqlite3.connect(self.n8n_path)) as conn, conn:
-            conn.execute('CREATE TABLE workflow_entity(id TEXT, active INTEGER, isArchived INTEGER)')
-            conn.execute('CREATE TABLE execution_entity(id INTEGER PRIMARY KEY, workflowId TEXT, status TEXT, startedAt TEXT, stoppedAt TEXT, createdAt TEXT, deletedAt TEXT, mode TEXT)')
-            conn.execute('CREATE TABLE execution_data(executionId INTEGER PRIMARY KEY, workflowData TEXT, data TEXT)')
-            conn.executemany('INSERT INTO workflow_entity VALUES (?,1,0)', [(i,) for i in self.ids])
-        self.setting = override_settings(N8N_STATUS_DATABASE_PATH=str(self.n8n_path))
+        self.setting = override_settings(N8N_STATUS_DATABASE_PATH="")
         self.setting.enable()
         self.addCleanup(self.setting.disable)
-        self.rules_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.rules_dir.cleanup)
-        rules_path = Path(self.rules_dir.name) / "autoimport_rules.json"
-        rules_path.write_text(json.dumps({"rules": [CUSTOMER_SERVICE_EQUIPMENT_RULE, *_OTHER_CUSTOMER_SERVICE_RULES]}), encoding="utf-8")
-        patcher = patch("workflow.autoimport._rules_path", return_value=rules_path)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.now = datetime(2026, 12, 5, 2, 0, tzinfo=timezone.utc)  # 2026-12-05 10:00 Beijing
+        self.now = datetime(2026, 12, 7, 2, 0, tzinfo=timezone.utc)  # 2026-12-07 10:00 Beijing
 
     def item(self, rule_key="jd-cs-equipment-daily"):
         result = read_today_status(now=self.now)
         return next(i for i in result["items"] if i["workflowId"] == f"autoimport-{rule_key}")
 
-    def make_run(self, *, overall_status="pending_claim", plan_summary=None, plan_date=None):
+    def make_run(self, *, chain_key="jd_customer_service", subject_key="jd-yiyong-director",
+                 rule_key="jd-cs-equipment-daily", overall_status="pending_claim", plan_summary=None, plan_date=None):
         plan_date = plan_date or self.now.astimezone(ZoneInfo("Asia/Shanghai")).date()
         return AutomationLogicalRun.objects.create(
-            chain_key="jd_customer_service", subject_key="jd-yiyong-director", plan_date=plan_date,
+            chain_key=chain_key, subject_key=subject_key, plan_date=plan_date,
             business_range={}, trigger_source="schedule", overall_status=overall_status,
-            plan_summary={"ruleKey": "jd-cs-equipment-daily", **(plan_summary or {})},
+            plan_summary={"ruleKey": rule_key, **(plan_summary or {})},
         )
 
-    def make_attempt(self, run, *, started_at=None, finished_at=None):
+    def make_attempt(self, run, *, started_at=None, finished_at=None, error_class=""):
         return AutomationAttempt.objects.create(
-            logical_run=run, stage="claim",
+            logical_run=run, stage="claim", error_class=error_class,
             started_at=started_at or django_timezone.now(), finished_at=finished_at,
         )
+
+    def test_works_without_n8n_database_and_projects_all_19_rules(self):
+        result = read_today_status(now=self.now)
+        self.assertEqual(result["source"], "autoimport_task_queue")
+        self.assertEqual(len(result["items"]), 19)
+        self.assertTrue(all(i["origin"] == "autoimport" for i in result["items"]))
 
     def test_no_run_today_is_no_record(self):
         item = self.item()
@@ -496,12 +527,13 @@ class AutoimportTodayStatusTests(TestCase):
         self.assertFalse(item["completedToday"])
         self.assertEqual(item["origin"], "autoimport")
         self.assertTrue(item["active"])
+        self.assertEqual(item["browserGroup"], "jd")
+        self.assertEqual(item["attemptCount"], 0)
+        self.assertEqual(item["maxAttempts"], 6)
         self.assertNotIn("partial", item)
         self.assertNotIn("needsHuman", item)
 
     def test_run_for_a_different_rule_key_is_no_record(self):
-        # Same chain/subject/day, but plan_summary.ruleKey does not match --
-        # must not be mistaken for this rule's own run.
         self.make_run(plan_summary={"ruleKey": "some-other-rule"})
         self.assertEqual(self.item()["state"], "no_record")
 
@@ -514,62 +546,67 @@ class AutoimportTodayStatusTests(TestCase):
         self.assertEqual(item["state"], "running")
         self.assertFalse(item["completedToday"])
 
-    def test_finished_fully_succeeded_is_completed(self):
+    def test_finished_fully_succeeded_is_completed_and_excludes_abandoned_from_attempt_count(self):
         run = self.make_run(overall_status="finished", plan_summary={"finalOutcome": "finished"})
-        self.make_attempt(run, started_at=datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc),
-                          finished_at=datetime(2026, 12, 5, 1, 30, tzinfo=timezone.utc))
+        self.make_attempt(run, started_at=datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc),
+                          finished_at=datetime(2026, 12, 7, 1, 1, tzinfo=timezone.utc),
+                          error_class="ABANDONED_HELPER_BUSY")
+        self.make_attempt(run, started_at=datetime(2026, 12, 7, 1, 10, tzinfo=timezone.utc),
+                          finished_at=datetime(2026, 12, 7, 1, 30, tzinfo=timezone.utc))
+        AutomationModuleResult.objects.create(
+            logical_run=run, module_key="jd_customer_service.rolling_window", subject_key="jd-yiyong-director",
+            dataset="rolling_window", date_range="2026-12-07",
+            download_status="succeeded", validate_status="succeeded", import_status="succeeded",
+            business_state="verified", netshop_import_batch_id="cs-batch-1",
+        )
         item = self.item()
         self.assertEqual(item["state"], "completed")
         self.assertTrue(item["completedToday"])
-        self.assertEqual(item["completedAt"], "2026-12-05T09:30:00+08:00")
+        self.assertEqual(item["completedAt"], "2026-12-07T09:30:00+08:00")
         self.assertEqual(item["executionId"], str(run.logical_run_id))
+        self.assertEqual(item["attemptCount"], 1)
+        self.assertEqual(item["sourceResults"][0]["businessState"], "verified")
+        self.assertEqual(item["sourceResults"][0]["batchId"], "cs-batch-1")
         self.assertNotIn("partial", item)
 
-    def test_finished_partial_is_completed_with_partial_flag(self):
-        run = self.make_run(overall_status="finished", plan_summary={"finalOutcome": "partial"})
-        self.make_attempt(run, finished_at=django_timezone.now())
-        item = self.item()
+    def test_finished_partial_exposes_next_retry_at_and_source_errors(self):
+        run = self.make_run(
+            chain_key="jd_logistics", subject_key="jd-yiyong-director", rule_key="jd-logistics-daily",
+            overall_status="finished",
+            plan_summary={"finalOutcome": "partial", "sourceErrors": {"inventory_snapshot": "JD_LOGISTICS_TIMEOUT"}},
+        )
+        self.make_attempt(run, started_at=datetime(2026, 12, 7, 0, 50, tzinfo=timezone.utc),
+                          finished_at=datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc))
+        item = self.item("jd-logistics-daily")
         self.assertEqual(item["state"], "completed")
-        self.assertTrue(item["completedToday"])
         self.assertTrue(item["partial"])
+        self.assertEqual(item["nextRetryAt"], "2026-12-07T10:00:00+08:00")
+        snap = next(s for s in item["sourceResults"] if s["source"] == "inventory_snapshot")
+        self.assertEqual(snap["errorClass"], "JD_LOGISTICS_TIMEOUT")
 
     def test_failed_is_failed(self):
-        self.make_run(overall_status="failed", plan_summary={"finalOutcome": "failed"})
+        self.make_run(overall_status="failed", plan_summary={"finalOutcome": "failed", "lastErrorClass": "NET_TIMEOUT"})
         item = self.item()
         self.assertEqual(item["state"], "failed")
+        self.assertEqual(item["lastErrorClass"], "NET_TIMEOUT")
         self.assertFalse(item["completedToday"])
         self.assertNotIn("needsHuman", item)
 
-    def test_needs_human_is_failed_with_needs_human_flag(self):
-        self.make_run(overall_status="needs_human", plan_summary={"needsHumanReason": "JD_CUSTOMER_SERVICE_LOGIN_MANUAL_ACTION"})
+    def test_needs_human_is_failed_with_needs_human_flag_and_no_auto_retry(self):
+        self.make_run(overall_status="needs_human", plan_summary={
+            "needsHumanReason": "JD_CUSTOMER_SERVICE_LOGIN_MANUAL_ACTION", "noAutoRetry": True,
+        })
         item = self.item()
         self.assertEqual(item["state"], "failed")
         self.assertTrue(item["needsHuman"])
+        self.assertTrue(item["noAutoRetry"])
+        self.assertEqual(item["lastErrorClass"], "JD_CUSTOMER_SERVICE_LOGIN_MANUAL_ACTION")
         self.assertFalse(item["completedToday"])
 
-    def test_disabled_rule_reports_active_false(self):
-        rules_path = Path(self.rules_dir.name) / "autoimport_rules.json"
-        rules_path.write_text(json.dumps({"rules": [{**CUSTOMER_SERVICE_EQUIPMENT_RULE, "enabled": False}, *_OTHER_CUSTOMER_SERVICE_RULES]}), encoding="utf-8")
-        self.assertFalse(self.item()["active"])
-
-    def test_n8n_items_and_autoimport_items_coexist_in_one_response(self):
-        self.make_run(overall_status="finished", plan_summary={"finalOutcome": "finished"})
-        result = read_today_status(now=self.now)
-        workflow_ids = {i["workflowId"] for i in result["items"]}
-        self.assertTrue(set(self.ids).issubset(workflow_ids))
-        self.assertIn("autoimport-jd-cs-equipment-daily", workflow_ids)
-        n8n_item = next(i for i in result["items"] if i["workflowId"] == self.ids[0])
-        self.assertNotIn("origin", n8n_item)
-
-    def test_n8n_failure_still_raises_without_touching_autoimport_read(self):
-        # Spec says keep the simplest behaviour: an n8n-side failure still
-        # raises before the autoimport projection is even attempted.
-        with override_settings(N8N_STATUS_DATABASE_PATH=""):
-            with self.assertRaises(WorkflowApiError):
-                read_today_status(now=self.now)
-
     def test_missing_rule_definition_for_a_monitored_key_is_unavailable(self):
-        rules_path = Path(self.rules_dir.name) / "autoimport_rules.json"
-        rules_path.write_text(json.dumps({"rules": []}), encoding="utf-8")
-        with self.assertRaises(WorkflowApiError):
-            read_today_status(now=self.now)
+        with tempfile.TemporaryDirectory() as tmp:
+            rules_path = Path(tmp) / "autoimport_rules.json"
+            rules_path.write_text(json.dumps({"rules": []}), encoding="utf-8")
+            with patch("workflow.autoimport._rules_path", return_value=rules_path):
+                with self.assertRaises(WorkflowApiError):
+                    read_today_status(now=self.now)

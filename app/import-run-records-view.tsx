@@ -9,9 +9,10 @@ import { formatCount, formatDateTime, formatFileSize } from "./module-view-share
 type Props = {
   refreshKey: number;
   onShowChains: () => void;
+  onShowQueue?: () => void;
 };
 
-export default function ImportRunRecordsView({ refreshKey, onShowChains }: Props) {
+export default function ImportRunRecordsView({ refreshKey, onShowChains, onShowQueue }: Props) {
   const [source, setSource] = useState("");
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(1);
@@ -55,11 +56,12 @@ export default function ImportRunRecordsView({ refreshKey, onShowChains }: Props
   }, [page, pageSize, source, status, refresh, refreshKey]);
 
   return <div className="import-monitor">
-    <div className="import-monitor-note" role="note"><strong>导入批次与完整工作流分别核验</strong><p>下表按服务端筛选和分页读取导入批次；分页面不能用于推断其他记录不存在。下载、登录或导入前失败的执行，请从链路规则进入 n8n 查看。</p></div>
+    <div className="import-monitor-note" role="note"><strong>导入批次与任务队列运行记录分别核验</strong><p>下表按服务端筛选和分页读取业务域导入批次；分页面不能用于推断其他记录不存在。下载、登录、锁忙或导入前失败的执行，请查看「任务队列运行记录」或「链路规则」。</p></div>
     <div className="import-monitor-filters"><label>数据类型<select aria-label="运行记录数据类型" value={source} onChange={(e) => { setSource(e.target.value); setPage(1); setExpanded(null); }}><option value="">全部数据类型</option>{sources.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
       <label>状态<select aria-label="运行记录状态" value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); setExpanded(null); }}><option value="">全部状态</option>{[["completed", "已完成"], ["warning", "完成有告警 / 部分完成"], ["failed", "失败"], ["running", "进行中"], ["pending", "待处理"], ["duplicate", "重复跳过"], ["other", "其他 / 未知"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
       {(source || status) && <button type="button" className="text-button" onClick={() => { setSource(""); setStatus(""); setPage(1); setExpanded(null); }}>清除筛选</button>}
-      <button type="button" className="text-button import-filter-tail" onClick={onShowChains}>链路规则与 n8n 日志 →</button>
+      {onShowQueue && <button type="button" className="text-button import-filter-tail" onClick={onShowQueue}>任务队列运行记录 →</button>}
+      <button type="button" className={`text-button ${onShowQueue ? "" : "import-filter-tail"}`} onClick={onShowChains}>链路规则 →</button>
     </div>
     <section className="panel table-panel import-history-panel data-refresh-region" aria-busy={loading}>
       <div className="import-monitor-toolbar"><div><h2>运行记录</h2><span className="import-monitor-muted">{pagination ? `当前页 ${pagination.returned} 条 · 匹配总数 ${total} 条${pagination.truncated ? " · 分页结果未全部读取" : ""}` : "尚未读取当前范围"}{errors.length > 0 ? " · 来源不完整" : ""}</span></div><button type="button" className="text-button" disabled={loading} onClick={onRefresh}>{loading ? "刷新中…" : "刷新记录 ↻"}</button></div>

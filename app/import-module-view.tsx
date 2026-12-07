@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ImportSourceKey, ModuleViewKey } from "./shell/navigation-catalog";
-import ImportChainRulesView from "./import-chain-rules-view";
+import ImportChainRulesView, { type QueueJumpTarget } from "./import-chain-rules-view";
+import ImportAutomationQueueView from "./import-automation-queue-view";
 import ImportRunRecordsView from "./import-run-records-view";
 import "./import-monitor.css";
 import CustomerServiceImportCard from "./customer-service-import-card";
@@ -45,6 +46,8 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
   const activeSection = moduleView;
   const [logisticsImport, setLogisticsImport] = useState(() => typeof window !== "undefined" && readJdLogisticsLocation(window.location.href).workspace === "import");
   const [tmallImport, setTmallImport] = useState(() => typeof window !== "undefined" && new URL(window.location.href).searchParams.get("tmImport") === "warehouse");
+  const [queueHistory, setQueueHistory] = useState(false);
+  const [queueFocus, setQueueFocus] = useState<QueueJumpTarget | null>(null);
   useEffect(() => {
     const restore = () => {
       const canonical = canonicalizeJdLogisticsLocation(window.location.href);
@@ -60,19 +63,27 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
     if (next === activeSection) return;
     onModuleViewChange(next);
     const url = new URL(window.location.href); url.searchParams.set("jdPage", "1");
-    if (next === "chains") { url.searchParams.delete("jdImport"); url.searchParams.delete("tmImport"); setLogisticsImport(false); setTmallImport(false); }
+    if (next === "chains") { url.searchParams.delete("jdImport"); url.searchParams.delete("tmImport"); setLogisticsImport(false); setTmallImport(false); setQueueHistory(false); }
+    if (next === "files") { setQueueHistory(false); }
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   };
   const selectLogistics = (selected: boolean) => {
-    if (selected === logisticsImport && !tmallImport) return;
+    if (selected === logisticsImport && !tmallImport && !queueHistory) return;
     const url = new URL(window.location.href); url.searchParams.set("jdPage", "1");
     if (selected) url.searchParams.set("jdImport", "logistics"); else url.searchParams.delete("jdImport");
     url.searchParams.delete("tmImport");
-    window.history.pushState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`); setLogisticsImport(selected); setTmallImport(false);
+    window.history.pushState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`); setLogisticsImport(selected); setTmallImport(false); setQueueHistory(false);
   };
   const selectTmall = () => {
     const url = new URL(window.location.href); url.searchParams.delete("jdImport"); url.searchParams.set("tmImport", "warehouse"); url.searchParams.delete("tmPage");
-    window.history.pushState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`); setLogisticsImport(false); setTmallImport(true);
+    window.history.pushState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`); setLogisticsImport(false); setTmallImport(true); setQueueHistory(false);
+  };
+  const selectQueueHistory = (target?: QueueJumpTarget) => {
+    const url = new URL(window.location.href); url.searchParams.delete("jdImport"); url.searchParams.delete("tmImport");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    setLogisticsImport(false); setTmallImport(false); setQueueHistory(true);
+    setQueueFocus(target ? { ...target } : null);
+    if (activeSection !== "history") onModuleViewChange("history");
   };
   const canImport = currentUser?.role === "admin";
   const [selectedSource, setSelectedSource] = useState<ImportSourceKey>(() => importSource ?? "sales");
@@ -345,7 +356,7 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
         <button type="button" role="tab" aria-selected={activeSection === "history"} className={activeSection === "history" ? "active" : ""} onClick={() => changeImportSection("history")}>运行记录</button>
         <button type="button" role="tab" aria-selected={activeSection === "chains"} className={activeSection === "chains" ? "active" : ""} onClick={() => changeImportSection("chains")}>链路规则</button>
       </div>
-      {activeSection !== "chains" && <div className="subnav outlet-subnav" role="tablist" aria-label="数据导入来源"><button type="button" role="tab" aria-selected={!logisticsImport && !tmallImport} className={!logisticsImport && !tmallImport ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(false)}>业务报表</button><button type="button" role="tab" aria-selected={logisticsImport} className={logisticsImport ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(true)}>京东物流</button><button type="button" role="tab" aria-selected={tmallImport} className={tmallImport ? "active" : ""} disabled={uploading} onClick={selectTmall}>天猫入仓</button></div>}
+      {activeSection !== "chains" && <div className="subnav outlet-subnav" role="tablist" aria-label="数据导入来源">{activeSection === "history" && <button type="button" role="tab" aria-selected={queueHistory} className={queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectQueueHistory()}>任务队列运行记录</button>}<button type="button" role="tab" aria-selected={!logisticsImport && !tmallImport && !queueHistory} className={!logisticsImport && !tmallImport && !queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(false)}>业务报表</button><button type="button" role="tab" aria-selected={logisticsImport} className={logisticsImport ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(true)}>京东物流</button><button type="button" role="tab" aria-selected={tmallImport} className={tmallImport ? "active" : ""} disabled={uploading} onClick={selectTmall}>天猫入仓</button></div>}
       {logisticsImport && activeSection !== "chains" && <JdLogisticsView key={`${JSON.stringify(currentUser)}:${activeSection}:logistics`} currentUser={currentUser} fixedTab="batches" presentation={activeSection === "history" ? "records" : "import"} />}
       {tmallImport && activeSection !== "chains" && <TmallWarehouseView key={`${JSON.stringify(currentUser)}:${activeSection}:tmall`} currentUser={currentUser} presentation={activeSection === "history" ? "batches" : "import"} />}
       {activeSection === "files" && !logisticsImport && !tmallImport && <>
@@ -396,8 +407,9 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
       </section>
       {feedback && <section className={`import-feedback import-feedback-${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"} aria-live="polite"><span className="feedback-symbol">{feedback.tone === "success" ? "✓" : feedback.tone === "duplicate" ? "≡" : feedback.tone === "warning" ? "!" : "×"}</span><div><strong>{feedback.title}</strong><p>{feedback.message}</p>{feedback.details.length > 0 && <ul>{feedback.details.map((detail, index) => <li key={`${detail}-${index}`}>{detail}</li>)}</ul>}</div></section>}
       </>}
-      {activeSection === "chains" && <ImportChainRulesView currentUser={currentUser} />}
-      {activeSection === "history" && !logisticsImport && !tmallImport && <ImportRunRecordsView refreshKey={historyVersion} onShowChains={() => onModuleViewChange("chains")} />}
+      {activeSection === "chains" && <ImportChainRulesView currentUser={currentUser} onOpenQueueRecord={(target) => selectQueueHistory(target)} onOpenBatches={() => { selectLogistics(false); onModuleViewChange("history"); }} />}
+      {activeSection === "history" && queueHistory && !logisticsImport && !tmallImport && <ImportAutomationQueueView currentUser={currentUser} initialFocus={queueFocus} onShowChains={() => changeImportSection("chains")} onShowBatches={() => selectLogistics(false)} />}
+      {activeSection === "history" && !queueHistory && !logisticsImport && !tmallImport && <ImportRunRecordsView refreshKey={historyVersion} onShowChains={() => changeImportSection("chains")} onShowQueue={() => selectQueueHistory()} />}
     </>
   );
 }

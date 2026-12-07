@@ -1,14 +1,31 @@
 export type ChainTodayState = "completed" | "running" | "waiting" | "pending" | "failed" | "cancelled" | "no_record" | "unknown" | "unavailable";
 export type ChainExecutionMode = "trigger" | "webhook" | "manual";
+export type ChainSourceResult = {
+  source: string;
+  downloadStatus: string;
+  validateStatus: string;
+  importStatus: string;
+  verifyStatus: string;
+  businessState: string;
+  batchId: string | null;
+  reusedBatchId: string | null;
+  errorClass: string;
+};
 export type ChainTodayItem = {
   workflowId: string; active: boolean | null; state: ChainTodayState; completedToday: boolean;
   completedAt: string | null; completedMode?: ChainExecutionMode | null;
   executionId: string | null; executionMode?: ChainExecutionMode | null; startedAt: string | null; finishedAt: string | null;
-  // Task-queue rules carry no n8n execution; the overall response source
-  // stays the n8n value, but these items identify themselves this way.
   origin?: "autoimport"; partial?: boolean; needsHuman?: boolean;
+  ruleKey?: string; chainKey?: string; browserGroup?: string;
+  overallStatus?: string | null; attemptCount?: number; maxAttempts?: number;
+  heartbeatAt?: string | null; nextRetryAt?: string | null; lastErrorClass?: string; noAutoRetry?: boolean;
+  sourceResults?: ChainSourceResult[];
 };
-export type ChainTodayResponse = { date: string; timezone: "local" | "Asia/Shanghai"; dayStart?: string; dayEnd?: string; checkedAt: string; source: "n8n_execution_metadata" | "synthetic_n8n"; items: ChainTodayItem[] };
+export type ChainTodayResponse = {
+  date: string; timezone: "local" | "Asia/Shanghai"; dayStart?: string; dayEnd?: string; checkedAt: string;
+  source: "n8n_execution_metadata" | "synthetic_n8n" | "autoimport_task_queue";
+  items: ChainTodayItem[];
+};
 
 export function formatChainStatusTime(value?: string | null, zone: ChainTodayResponse["timezone"] = "Asia/Shanghai") {
   if (!value || !Number.isFinite(Date.parse(value))) return "—";
@@ -55,8 +72,9 @@ export function validateTodayStatus(value: ChainTodayResponse): boolean {
     && (value.timezone !== "local" || (Number.isFinite(Date.parse(value.dayStart ?? ""))
       && Number.isFinite(Date.parse(value.dayEnd ?? ""))
       && Date.parse(value.dayStart!) <= Date.parse(value.checkedAt) && Date.parse(value.checkedAt) < Date.parse(value.dayEnd!)))
-    && Number.isFinite(Date.parse(value.checkedAt)) && ["n8n_execution_metadata", "synthetic_n8n"].includes(value.source)
-    && Array.isArray(value.items) && value.items.length <= 32 && new Set(value.items.map(i => i.workflowId)).size === value.items.length
+    && Number.isFinite(Date.parse(value.checkedAt))
+    && ["n8n_execution_metadata", "synthetic_n8n", "autoimport_task_queue"].includes(value.source)
+    && Array.isArray(value.items) && value.items.length <= 64 && new Set(value.items.map(i => i.workflowId)).size === value.items.length
     && value.items.every(i => typeof i.workflowId === "string" && typeof i.completedToday === "boolean" && (i.active === null || typeof i.active === "boolean")
       && ["completed", "running", "waiting", "pending", "failed", "cancelled", "no_record", "unknown", "unavailable"].includes(i.state)
       && (i.completedMode === undefined || i.completedMode === null || ["trigger", "webhook", "manual"].includes(i.completedMode))
@@ -66,5 +84,9 @@ export function validateTodayStatus(value: ChainTodayResponse): boolean {
       && (i.state !== "completed" || i.completedToday)
       && (i.origin === undefined || i.origin === "autoimport")
       && (i.partial === undefined || typeof i.partial === "boolean")
-      && (i.needsHuman === undefined || typeof i.needsHuman === "boolean")));
+      && (i.needsHuman === undefined || typeof i.needsHuman === "boolean")
+      && (i.attemptCount === undefined || (typeof i.attemptCount === "number" && Number.isInteger(i.attemptCount) && i.attemptCount >= 0))
+      && (i.maxAttempts === undefined || (typeof i.maxAttempts === "number" && Number.isInteger(i.maxAttempts) && i.maxAttempts >= 1))
+      && (i.noAutoRetry === undefined || typeof i.noAutoRetry === "boolean")
+      && (i.sourceResults === undefined || Array.isArray(i.sourceResults))));
 }
