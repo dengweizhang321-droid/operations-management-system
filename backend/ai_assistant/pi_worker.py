@@ -391,6 +391,28 @@ def ingest(op, result):
                         "inputTokens": usage.get("input_tokens"), "cachedInputTokens": usage.get("cached_input_tokens"),
                         "outputTokens": usage.get("output_tokens"), "reasoningTokens": usage.get("reasoning_tokens")},
                         current)
+            elif kind == "codex_subagent" and codex_session:
+                # Batch 2 item 5 (task brief): one event per collab_tool_call
+                # item.started/item.completed (backend/pi_runner/codex.py's
+                # map_event already strips this down to tool/status/
+                # receiverCount/prompt preview -- never the collaborator's
+                # own agents_states/message text). Recorded as its own event
+                # type so the frontend can render "子代理：派出/发消息/
+                # 等待/关闭 + 状态" instead of a generic tool_start/tool_end
+                # row; gated on codex_session for the same reason every
+                # other Codex-only event shape here is.
+                tool = data.get("tool")
+                status = data.get("status")
+                prompt = data.get("prompt")
+                # Defense in depth, same as codex_notice's own re-truncation
+                # just above: map_event (backend/pi_runner/codex.py) already
+                # truncates to 500, but Django never trusts the runner's own
+                # string handling as the only bound.
+                service.event(session, "subagent", {
+                    "tool": tool if isinstance(tool, str) else None,
+                    "status": status if isinstance(status, str) else None,
+                    "receiverCount": data.get("receiverCount") if isinstance(data.get("receiverCount"), int) else 0,
+                    "prompt": prompt[:500] if isinstance(prompt, str) else None}, current)
             elif kind == "codex_zombie_alert":
                 # Contract 4.7: "只存档，不做别的处理" -- recorded as
                 # evidence only; it never changes operation/session status
@@ -468,6 +490,95 @@ def complete(op, result):
                 control.error_code = "pi_operation_canceled" if current.status == "canceled" else current.error_code
                 control.save(update_fields=["status", "result_json", "error_code"])
     return True
+
+
+def _resume_codex_follow_up(op):
+    """Batch 2 item 6 (user decision, queued follow-up A): called only from
+    perform() right after complete(op, result) has returned True for a
+    `prompt` operation on an engine=="codex" session (op is already
+    terminal; the session is already back to idle/no-active-operation).
+    Pops the one queued follow-up for this operation's session, if any, and
+    starts it as a brand-new round through the same service.prompt() an
+    ordinary HTTP POST to /sessions/<id>/messages would call -- there is no
+    separate "resume" entry point; a queued follow-up is simply the next
+    ordinary prompt, submitted by the worker instead of by a request thread.
+
+    Builds the principal the same way runner_dispatch's own
+    terminal_control branch above already does for an unlocked session
+    (Principal(owner_email, owner_email, actor_role, scope) through
+    current_principal(write=True, background=True)) -- principal_for(op)
+    cannot be reused here: it requires operation.status in {"running",
+    "canceling"} and session.active_operation_id == operation.id, both of
+    which are already false by the time this runs (that is the whole point
+    of waiting for complete() to flip the session back to idle first).
+
+    A dropped follow-up (stale generation, frozen session, revoked
+    permission, or any other failure) is recorded as a visible "notice"
+    event -- the same event type and shape batch 1's codex_notice handling
+    above already uses -- and never raised: this runs after the triggering
+    operation's own worker pass has already fully succeeded, so nothing
+    here can or should fail that pass.
+    """
+    from .pi_models import PiSession
+    from . import pi_service as service
+    from .policy import AiError, mutation, uid, current_principal
+    from sales.auth import Principal
+    try:
+        session = PiSession.objects.get(pk=op.session_id)
+    except PiSession.DoesNotExist:
+        return
+    except Exception:
+        # Broad on purpose, same reasoning as the except Exception further
+        # down: a lookup failure here (e.g. a transient DB error) must
+        # never propagate into perform()'s own outer except, which would
+        # freeze the already-succeeded triggering operation.
+        logging.getLogger(__name__).exception(
+            "pi_worker codex follow-up session lookup failed for operation %s", op.id)
+        return
+    try:
+        queued = service.take_codex_follow_up(session)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "pi_worker codex follow-up dequeue failed for session %s; leaving any queued entry in place", session.id)
+        return
+    if queued is None:
+        return
+    reason = None
+    try:
+        # prompt()'s own frozen handling (pi_service.py's "a scope change
+        # starts a clean environment" branch) treats a frozen session as a
+        # signal to rotate a brand-new environment and proceed -- the right
+        # call for a user knowingly sending a fresh message to a session
+        # they can see is frozen, but wrong for a queued message resuming
+        # unattended in the background: the task brief's own "会话已冻结/
+        # 关闭时丢弃，并写一条可见事件" means dropped here, never silently
+        # started in a new environment. Re-checked under lock right before
+        # the call (not just from the unlocked `session` read above) so a
+        # freeze landing between take_codex_follow_up and here is still
+        # caught.
+        with mutation():
+            if PiSession.objects.select_for_update().get(pk=session.id).status == "frozen":
+                raise AiError("会话已隔离", "access_denied", 403)
+        principal = current_principal(
+            Principal(session.owner_email, session.owner_email, session.actor_role, json.loads(session.scope_json)),
+            write=True, background=True)
+        payload = dict(queued.get("payload") or {})
+        payload["clientRequestId"] = uid("pi-codex-follow-up")
+        service.prompt(session.id, payload, principal)
+        return
+    except AiError as error:
+        reason = str(error)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "pi_worker codex follow-up resume failed for session %s; dropping queued message", session.id)
+        reason = "续接排队消息时发生未知错误"
+    try:
+        with mutation():
+            current_session = PiSession.objects.select_for_update().get(pk=session.id)
+            service.event(current_session, "notice", {"message": f"排队消息已丢弃：{reason}"[:500]})
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "pi_worker failed to record dropped-follow-up notice for session %s", session.id)
 
 
 def heartbeat(op, stopped):
@@ -915,6 +1026,27 @@ def perform(op, stopped=None):
                     pi_transport.command({**identity(op), "command": "ack", "payload": {}})
                 except AiError:
                     pass
+                # Batch 2 item 6 (user decision, queued follow-up): complete()
+                # above already flipped the session back to idle with no
+                # active operation -- exactly the point a queued Codex
+                # follow-up (pi_service.take_codex_follow_up, batch 2 item 6)
+                # is meant to resume at. Only ever attempted for a `prompt`
+                # operation on an engine=="codex" session: a workspace:compact
+                # operation's own payload has no "engine" key at all under
+                # the Codex gate (prompt() rejects skills/businessExecution/
+                # non-execute-mode for Codex, and compact is dispatched
+                # through a different path entirely), so this never fires
+                # for it; a Pi session never has anything queued because
+                # pi_service.prompt() only ever calls _queue_codex_follow_up
+                # when engine == "codex" in the first place. Any failure here
+                # (a stale/rotated queue entry, a now-frozen session, a
+                # resolve_model error) is swallowed the same way the ack
+                # failure just above is -- a lost follow-up is reported back
+                # to the user as a dropped queued message (contract: "会话被
+                # 冻结/关闭时排队消息丢弃并在界面说明"), never a reason to
+                # fail this already-completed operation's own worker pass.
+                if engine == "codex" and op.kind == "prompt":
+                    _resume_codex_follow_up(op)
                 return
             session = PiSession.objects.get(pk=op.session_id)
             result = pi_transport.command({**identity(op), "command": "state", "payload": {"afterEventSeq": session.runner_event_seq}})

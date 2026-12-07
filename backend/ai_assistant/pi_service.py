@@ -317,6 +317,76 @@ def freeze_skills(ids, refs):
     return selected
 
 
+_CODEX_FOLLOW_UP_KEY = "pendingCodexFollowUp"
+
+
+def _queue_codex_follow_up(session, key, payload, scope, selection, principal):
+    """Batch 2 item 6 (user decision, queued follow-up): stores at most one
+    pending message under PiWorkspace.state_json (the same free-form,
+    no-migration per-generation blob upgradePlans/observationError already
+    use -- pi_workspace.py resets it to "{}" on every generation rotation,
+    so a stale-generation queue entry is discarded for free rather than
+    ever being replayed against a rotated environment). A second queue
+    attempt while one is already pending replaces it outright (chosen over
+    rejecting the second attempt: the user's most recent intent is what
+    should run next, the same way editing a draft before it sends replaces
+    the draft rather than being refused). Called only from prompt() with
+    the session row already locked (select_for_update) by that function's
+    own `with mutation(principal):` block -- never acquires its own lock.
+
+    Returns the same {"session", "operation"} shape a real prompt() success
+    does, plus "queued": True, so the frontend's `mutate()` can treat this
+    exactly like any other successful POST (no new error class to handle)
+    while still being able to tell a truly-started round apart from a
+    merely-queued one if it ever needs to.
+    """
+    from .pi_models import PiWorkspace
+    workspace, _ = PiWorkspace.objects.select_for_update().get_or_create(session=session, defaults={"generation": session.generation})
+    state = json.loads(workspace.state_json) if workspace.state_json else {}
+    state[_CODEX_FOLLOW_UP_KEY] = {
+        "generation": session.generation, "clientRequestId": key, "payload": payload,
+        "scope": scope, "shopSelection": selection, "queuedAt": timezone.now().isoformat(),
+    }
+    workspace.state_json = canonical(state)
+    workspace.save(update_fields=["state_json"])
+    return {"session": session_record(session), "queued": True}
+
+
+def take_codex_follow_up(session):
+    """Batch 2 item 6: pops and returns the pending follow-up payload for
+    `session` if one is queued *and* still matches the session's current
+    generation (a generation rotation between queuing and this call -- the
+    same rotation pi_workspace.py's own reset to "{}" already covers --
+    makes any queued entry stale; returned as None exactly like "nothing
+    queued", never replayed into the new generation). Called only from
+    pi_worker.perform() once an operation has genuinely settled (contract:
+    only after complete() returns True), never from inside prompt() or any
+    HTTP-request-driven path.
+
+    The caller is responsible for actually calling prompt() with the
+    returned payload; this function only ever removes the queued entry
+    (so a crash between pop and the next prompt() does not replay the same
+    message twice -- the message is simply lost, which the task brief's
+    own "会话被冻结/关闭时排队消息丢弃并在界面说明" already accepts as a
+    known, narrow data-loss window rather than requiring exactly-once
+    delivery for a feature this small).
+    """
+    from .pi_models import PiWorkspace
+    with mutation():
+        workspace = PiWorkspace.objects.select_for_update().filter(session=session).first()
+        if workspace is None:
+            return None
+        state = json.loads(workspace.state_json) if workspace.state_json else {}
+        entry = state.pop(_CODEX_FOLLOW_UP_KEY, None)
+        if entry is None:
+            return None
+        workspace.state_json = canonical(state)
+        workspace.save(update_fields=["state_json"])
+    if not isinstance(entry, dict) or entry.get("generation") != session.generation:
+        return None
+    return entry
+
+
 def prompt(session_id, payload, principal):
     from . import pi_selection
     from . import pi_business
@@ -373,6 +443,22 @@ def prompt(session_id, payload, principal):
                 raise AiError("旧环境已隔离", "access_denied", 403)
             return {"session": session_record(session), "operation": operation_record(prior), "replayed": True}
         if PiOperation.objects.filter(session=session, status__in=ACTIVE).exists():
+            # Batch 2 item 6 (user decision: queued follow-up, A -- "Codex
+            # 会话运行中可以发消息，当前轮结束后自动作为下一轮处理").
+            # CodexSession has no Pi RPC channel at all (contract 3.1/3.2:
+            # it skips session.bind's /runner-bind RPC and never calls rpc()
+            # for anything prompt-related), so Pi's own follow_up control
+            # (workspace.py's checked_rpc(session,'follow_up',...), which
+            # only exists on that RPC path) cannot be reused for Codex --
+            # implemented here in Django instead, at the one place that
+            # already holds the session row locked and already knows the
+            # operation is active. Pi sessions are completely unaffected:
+            # this branch only ever runs when engine == "codex", and the
+            # exact same pi_operation_active rejection below still applies
+            # to every Pi session and to a Codex session once its queue
+            # slot is already full.
+            if engine == "codex":
+                return _queue_codex_follow_up(session, key, payload, scope, selection, principal)
             raise AiError("会话已有执行或未知操作，请观察原操作", "pi_operation_active", 409)
         # Pause/model controls and new prompts share this authority ordering.
         # The earlier optimistic session read is not a model/admission snapshot.
