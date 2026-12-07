@@ -132,6 +132,13 @@ def claim():
             service.event(session, "error", {"code": "pi_worker_lost", "status": "unknown"}, old)
             from .pi_models import PiControl
             PiControl.objects.filter(operation=old, status__in=["prepared", "queued", "sent", "accepted"]).update(status="unknown", error_code="pi_worker_lost")
+            # G2 (reviewer finding, 2026-12-07): a lease-expired op can never
+            # reach "succeeded" (the only outcome _settle_codex_follow_up
+            # resumes a queued follow-up on), so a message queued behind it
+            # must be discarded with a notice instead of silently lost.
+            from . import pi_codex
+            if pi_codex.engine_for(session) == "codex":
+                service.discard_codex_follow_up(old, "原任务已超时", session=session)
         from .configuration import resolve_model
         from .model_capabilities import options
         excluded = []
@@ -159,6 +166,13 @@ def claim():
                 session.status, session.active_operation_id = "idle", ""
                 session.save(update_fields=["status", "active_operation_id"])
                 service.event(session, "error", {"code": op.error_code, "status": "failed"}, op)
+                # G2 (reviewer finding, 2026-12-07): same as the lease-expired
+                # branch above -- op is now terminally "failed" before ever
+                # running, so any Codex follow-up queued behind it must be
+                # discarded with a notice rather than left to wait forever.
+                from . import pi_codex
+                if pi_codex.engine_for(session) == "codex":
+                    service.discard_codex_follow_up(op, "本轮失败：" + op.error_code, session=session)
                 continue
             break
         op.status, op.lease_token, op.lease_expires_at = "running", uid("pi-lease"), timezone.now()+timedelta(seconds=120)
@@ -698,7 +712,27 @@ class CodexBridgeConcurrency:
             self._inflight.discard(request_id)
 
     def submit(self, fn, *args):
-        self._executor.submit(self._run, fn, *args)
+        # Suggestion item (2026-12-07 review): ThreadPoolExecutor.submit does
+        # not propagate the calling thread's contextvars to the worker
+        # thread by itself (each OS thread starts with a fresh, empty
+        # Context) -- without this, transport._cancel_check (set for this
+        # operation's whole lifetime by pi_worker.main's execute_operation,
+        # on the thread perform() itself runs on) reads back as unset
+        # inside _codex_model_worker -> pi_gateway.execute()'s own
+        # `parent_cancel = transport._cancel_check.get()`, so a Codex
+        # model call dispatched onto this pool silently lost the "Pi
+        # worker is stopping" cancellation signal every other model call
+        # (Pi's own inline bridge(), and Codex's own non-pooled kinds)
+        # still gets. copy_context() snapshots the submitting thread's
+        # current Context (contextvars.Context is a plain, immutable-ish
+        # mapping safe to read from multiple threads; .run() on it does
+        # not mutate the original) at the moment of this submit() call, so
+        # each worker thread sees the same _cancel_check/_cancel_watcher_scope/
+        # _deadline/_provider_send_fence values the submitting thread had
+        # right then -- never a live, mutating link back to it.
+        import contextvars
+        context = contextvars.copy_context()
+        self._executor.submit(context.run, self._run, fn, *args)
 
     def _run(self, fn, *args):
         from django.db import close_old_connections, connections
@@ -739,10 +773,22 @@ class CodexBridgeConcurrency:
         call raising the same exception always did -- never silently
         swallowed, never left for only the next natural call into bridge()
         to notice."""
-        with self._lock:
-            error, self._first_error = self._first_error, None
+        error = self.raise_first_error_or_none()
         if error is not None:
             raise error
+
+    def raise_first_error_or_none(self):
+        """Same pop as raise_first_error (never re-raised on a second call
+        for the same captured error), but returns it instead of raising --
+        for perform()'s own finally block (suggestion item, 2026-12-07
+        review), called after this same pool's shutdown() has already
+        joined every worker thread, once the operation has already reached
+        its own terminal outcome and raising here could no longer change
+        it. Named *_or_none, not a bare pop, so a caller that does want the
+        raise (raise_first_error above) stays the obviously-named default."""
+        with self._lock:
+            error, self._first_error = self._first_error, None
+        return error
 
     def shutdown(self):
         # wait=True: perform()'s own finally block (dispose_environment,
@@ -1202,6 +1248,29 @@ def perform(op, stopped=None):
         while not stopped.is_set():
             current = PiOperation.objects.get(pk=op.pk)
             if finish_unstarted_compact(op): return
+            # G6 (reviewer finding, 2026-12-07): a pool-thread failure
+            # (captured on `concurrency` by CodexBridgeConcurrency._run, not
+            # yet raised on this main thread) must surface here, on *this*
+            # pass, before principal_for(current) runs -- not after, the way
+            # the old ordering (principal_for always first) and the only
+            # other raise_first_error() call site (inside the `elif not
+            # current.cancel_requested` branch further down, reached after
+            # principal_for already ran this same pass) left it. A worker
+            # thread's own execute() failure leaves `current`/op still
+            # "running" in the DB -- nothing about it makes principal_for
+            # itself fail -- so with the old ordering the real error (and
+            # its real error code) just sat captured for one extra pass
+            # with no visible effect, while a completely unrelated
+            # later-pass principal_for failure (e.g. this same operation's
+            # own capability window naturally elapsing) would have reached
+            # freeze() first and recorded the generic "permission_changed"
+            # reason, masking the worker thread's real failure entirely.
+            # Only ever has an effect for engine=="codex": concurrency is
+            # None for every Pi operation (perform() only constructs one
+            # when engine=="codex"), so this is a no-op there, same as
+            # every other raise_first_error() call site.
+            if concurrency is not None:
+                concurrency.raise_first_error()
             service.principal_for(current)
             from .pi_gateway import remaining_seconds
             remaining_seconds(current)
@@ -1256,7 +1325,16 @@ def perform(op, stopped=None):
                 # handler (and therefore freeze()) with no more delay than
                 # the old fully-synchronous bridge() call already had
                 # (that one would have raised inline, on this exact line,
-                # the very first time execute() failed).
+                # the very first time execute() failed). G6: this is now the
+                # *second* raise_first_error() call each pass, not the only
+                # one -- the loop-top call above catches anything already
+                # captured before principal_for runs this pass; this one
+                # still catches anything a worker thread raises during or
+                # immediately after this pass's own bridge() submission, so
+                # it is never left for only the *next* pass's loop-top call
+                # to notice. raise_first_error() pops and clears the stored
+                # error under its own lock, so the two call sites can never
+                # both raise the same captured error.
                 if concurrency is not None:
                     concurrency.raise_first_error()
                 # A stop can arrive inside a bridge call or its catalog lookup.
@@ -1377,6 +1455,23 @@ def perform(op, stopped=None):
         # worker thread still calling runner_dispatch() against it.
         if concurrency is not None:
             concurrency.shutdown()
+            # Suggestion item (2026-12-07 review): shutdown(wait=True) can
+            # let one more worker thread finish (and capture a fresh
+            # _first_error) after every raise_first_error() call site in
+            # the loop above has already run for the last time this pass --
+            # the operation itself has already reached its own terminal
+            # transition by the time this finally block runs (either the
+            # try block's own normal return, or one of the except branches
+            # above already called freeze()/fail_before_prompt()/etc.), so
+            # raising here would arrive too late to change that outcome;
+            # logged instead, so a genuinely late failure is still visible
+            # rather than silently discarded by this last shutdown() call.
+            late_error = concurrency.raise_first_error_or_none()
+            if late_error is not None:
+                logging.getLogger(__name__).error(
+                    "pi_worker codex model worker raised after the last in-loop raise_first_error() check for operation %s; "
+                    "operation already reached its own terminal outcome, error reported here only", op.id,
+                    exc_info=late_error)
         heartbeat_stopped.set()
         renewer.join(timeout=2)
         if stopped.is_set():

@@ -203,6 +203,31 @@ class CodexBridgeConcurrencyUnitTests(runtime_fixture.PiRuntimeTests):
         finally:
             concurrency.shutdown()
 
+    def test_raise_first_error_or_none_pops_and_returns_without_raising(self):
+        # Suggestion item (2026-12-07 review): perform()'s own finally block
+        # uses the non-raising variant (after shutdown() has already joined
+        # every worker thread, the operation has already reached its own
+        # terminal outcome and a raise there could no longer change it) --
+        # this proves it pops the same captured error raise_first_error
+        # itself pops (never returned twice), just without raising it.
+        op, token = self.running_codex()
+
+        def fake_execute(payload, nonce):
+            raise AiError("合成失败", "pi_gateway_unknown", 503)
+
+        concurrency = worker.CodexBridgeConcurrency(gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES)
+        try:
+            pending = [self.gateway_request(op, token, "req-fails-late")]
+            with patch.object(gateway, "execute", side_effect=fake_execute):
+                worker.bridge(op, {"pendingGatewayRequests": pending}, engine="codex", concurrency=concurrency)
+                concurrency.shutdown()
+                late = concurrency.raise_first_error_or_none()
+                self.assertIsInstance(late, AiError)
+                self.assertEqual(late.code, "pi_gateway_unknown")
+                self.assertIsNone(concurrency.raise_first_error_or_none(), "popped: a second call finds nothing left")
+        finally:
+            concurrency.shutdown()
+
     def test_cancellation_inside_a_worker_thread_sends_no_gateway_response_same_as_the_old_inline_call(self):
         op, token = self.running_codex()
 
@@ -218,6 +243,40 @@ class CodexBridgeConcurrencyUnitTests(runtime_fixture.PiRuntimeTests):
                 concurrency.shutdown()
             dispatched.assert_not_called()
             concurrency.raise_first_error()  # Must not raise: PiWorkCanceled is swallowed, not captured as first_error.
+        finally:
+            concurrency.shutdown()
+
+    def test_submit_propagates_the_calling_threads_cancellation_contextvar_to_the_worker_thread(self):
+        # Suggestion item (2026-12-07 review): ThreadPoolExecutor.submit does
+        # not copy the calling thread's contextvars by itself -- without
+        # CodexBridgeConcurrency.submit's own contextvars.copy_context().run
+        # wrapper, transport._cancel_check (set for this operation's whole
+        # lifetime by pi_worker.main's execute_operation on the thread
+        # bridge() itself runs on) would read back as unset inside the pool
+        # worker thread. Proven directly against transport's own ContextVar,
+        # not pi_gateway.execute (already faked out in every other test in
+        # this file), so a regression here is caught even if execute() is
+        # swapped for something else later.
+        from . import transport
+        op, token = self.running_codex()
+        observed = []
+
+        def fake_execute(payload, nonce):
+            observed.append(transport._cancel_check.get())
+            return {"id": "resp", "events": [], "usage": {}}
+
+        def marker_check():
+            return False
+
+        concurrency = worker.CodexBridgeConcurrency(gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES)
+        try:
+            pending = [self.gateway_request(op, token, "req-ctx")]
+            with transport.request_cancellation(marker_check):
+                with patch.object(gateway, "execute", side_effect=fake_execute), \
+                        patch.object(worker, "runner_dispatch", return_value={}):
+                    worker.bridge(op, {"pendingGatewayRequests": pending}, engine="codex", concurrency=concurrency)
+                    concurrency.shutdown()
+            self.assertEqual(observed, [marker_check], "the worker thread must see the submitting thread's own _cancel_check, not the ContextVar default")
         finally:
             concurrency.shutdown()
 

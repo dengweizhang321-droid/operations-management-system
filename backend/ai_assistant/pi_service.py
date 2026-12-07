@@ -79,15 +79,36 @@ def _freeze(session, reason="permission_changed", **extra):
     # or context is returned. Unknown effects retain the active session fence.
     if session.status != "frozen":
         operation = PiOperation.objects.filter(id=session.active_operation_id).first()
+        discard_operation = None
         if operation and operation.status in ACTIVE:
             operation.status = "unknown"
             operation.error_code = operation.error_code or "pi_permission_changed"
             operation.capability_hash = ""
             operation.save(update_fields=["status", "error_code", "capability_hash"])
             request_freeze(operation)
+            discard_operation = operation
         session.status = "frozen"
         session.save(update_fields=["status"])
         event(session, "environment_frozen", {"reason": reason, **extra})
+        # G1 (reviewer finding, 2026-12-07): every caller of _freeze (get_session's
+        # permission-change path, principal_for's own except-handler, pi_worker's
+        # heartbeat auth failure, close_codex_session, maintenance isolation) froze
+        # the operation/session without ever discarding a queued Codex follow-up or
+        # telling the user it was dropped -- it would sit behind an operation that
+        # can now never reach "succeeded" (pi_worker._settle_codex_follow_up only
+        # ever resumes a follow-up queued behind an operation that completes that
+        # way), so it would simply be lost silently. Centralized here (the one
+        # choke point every one of those callers already goes through) rather than
+        # repeated at each call site. Gated on engine_for(session)=="codex" (G-pi-cost
+        # finding, same review): a Pi session never has anything queued (pi_service.
+        # prompt() only ever calls _queue_codex_follow_up when engine=="codex"), so
+        # this extra engine_for() lookup plus discard_codex_follow_up's own
+        # PiDispatch query would otherwise run, and find nothing, on every single
+        # Pi freeze -- every caller above runs for Pi sessions too.
+        if discard_operation is not None:
+            from . import pi_codex
+            if pi_codex.engine_for(session) == "codex":
+                discard_codex_follow_up(discard_operation, reason, session=session)
 
 
 def request_freeze(operation):
@@ -546,7 +567,8 @@ def prompt(session_id, payload, principal):
             if prior.generation != session.generation or session.status == "frozen":
                 raise AiError("旧环境已隔离", "access_denied", 403)
             return {"session": session_record(session), "operation": operation_record(prior), "replayed": True}
-        if PiOperation.objects.filter(session=session, status__in=ACTIVE).exists():
+        active_operation = PiOperation.objects.filter(session=session, status__in=ACTIVE).first()
+        if active_operation:
             # Batch 2 item 6 (user decision: queued follow-up, A -- "Codex
             # 会话运行中可以发消息，当前轮结束后自动作为下一轮处理").
             # CodexSession has no Pi RPC channel at all (contract 3.1/3.2:
@@ -561,7 +583,21 @@ def prompt(session_id, payload, principal):
             # exact same pi_operation_active rejection below still applies
             # to every Pi session and to a Codex session once its queue
             # slot is already full.
-            if engine == "codex":
+            #
+            # G3 (reviewer finding, 2026-12-07): ACTIVE includes "canceling"
+            # and "unknown", and this branch previously queued behind either
+            # of those, or behind a session already "frozen"/"unknown" --
+            # none of which can ever resolve to "succeeded" (the only
+            # outcome take_codex_follow_up's own caller resumes a queue
+            # entry on), so a message queued there would only ever be
+            # discarded moments later, never actually delivered. Queuing
+            # must stay limited to a round that can still genuinely finish:
+            # the active operation itself still "queued"/"running", and the
+            # session itself not already frozen/unknown. Every other case
+            # (canceling, unknown op, frozen/unknown session) falls through
+            # to the same pi_operation_active 409 a Pi session already gets
+            # here -- unchanged behavior for those, not a new rejection.
+            if engine == "codex" and active_operation.status in {"queued", "running"} and session.status not in {"frozen", "unknown"}:
                 return _queue_codex_follow_up(session, key, payload)
             raise AiError("会话已有执行或未知操作，请观察原操作", "pi_operation_active", 409)
         # Pause/model controls and new prompts share this authority ordering.
