@@ -49,9 +49,26 @@ stream_idle_timeout_ms = 3600000
 # (pi_codex.py) is what gates which of the resulting multi_agent_v1
 # namespace's inner tools a session may actually call; this config layer
 # only turns the surface on.
+# Suggestion item (2026-12-07 review): codex-cli 0.172.0 does have a
+# dedicated sub-agent nesting-depth limit, `agents.max_depth` (confirmed
+# against the real binary with --strict-config: a bogus key under
+# `agents.*` always fails with "invalid type: integer, expected struct
+# AgentRoleToml" -- the dynamic per-role-name map's own type error --
+# while `agents.max_depth=<string>` instead fails with "invalid type:
+# string, expected i32" reporting the exact field path `agents.max_depth`,
+# proving it is a real, distinctly-typed field, not absorbed into that
+# map). The binary's own embedded help text marks it "(V1 only; ignored by
+# V2)"; `codex features list` under this exact config (agents.enabled=true,
+# max_concurrent_threads_per_session=4) reports `multi_agent_v2  stable
+# false` -- V2 is not active here, so the V1-only caveat does not exclude
+# this deployment; the real-container probe's own `multi_agent_v1`
+# namespace name independently confirms the same thing. Set to 1 so a
+# spawned collaborator thread can never itself spawn a further nested
+# collaborator (contract: subagents may not spawn subagents).
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 4
+max_depth = 1
 
 [features]
 image_generation = false

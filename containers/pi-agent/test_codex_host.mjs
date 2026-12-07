@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, chmodSync, mkdirSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, chmodSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -394,6 +394,11 @@ test('-c overrides on the command line include every critical key every turn', (
   // turned on, concurrency capped at 4.
   assert.equal(asMap.get('agents.enabled'), 'true');
   assert.equal(asMap.get('agents.max_concurrent_threads_per_session'), '4');
+  // Suggestion item (2026-12-07 review): caps sub-agent nesting at 1 -- a
+  // spawned collaborator thread may never itself spawn a further nested
+  // one. Real binary confirmed this is a genuine, distinctly-typed field
+  // (codex-config.toml's own comment on this key has the evidence).
+  assert.equal(asMap.get('agents.max_depth'), '1');
   assert.ok(!asMap.has('features.multi_agent'));
   assert.equal(asMap.get('features.image_generation'), 'false');
   assert.equal(asMap.get('project_doc_max_bytes'), '0');
@@ -421,6 +426,7 @@ test('buildCodexArgs carries the bypass flags and agents.enabled=true via -c, ne
   for (let i = 0; i < first.length; i += 2) firstPairs.push([first[i], first[i + 1]]);
   assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.enabled=true'));
   assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.max_concurrent_threads_per_session=4'));
+  assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.max_depth=1'));
   assert.ok(first.includes('--cd'));
   const resumed = buildCodexArgs({ threadId: 'thread-abc', port: 1, model: {} });
   assert.deepEqual(resumed.slice(0, 3), ['exec', 'resume', 'thread-abc']);
@@ -502,6 +508,48 @@ test('a model-planted AGENTS.md/skills/plugins under CODEX_HOME is removed befor
   } finally { cleanupFixture(fixture); }
 });
 
+test('G3: a model-planted SKILL.md under $HOME/.agents/skills or the cwd\'s .agents/skills does not survive into the next turn, but other content there does', async () => {
+  // codex-cli 0.172.0 also scans $HOME/.agents/skills and <cwd>/.agents/
+  // skills for skills (cwd is paths.work, the directory spawnTurn's own
+  // child.spawn() call actually sets cwd: to) -- neither location is
+  // CODEX_HOME, so cleanCodexHome's own sweep (the test just above this
+  // one) never reaches either. Only .agents/skills itself must be wiped;
+  // other content directly under home/work (a model's actual deliverable
+  // file, something else it wrote straight into $HOME) must survive.
+  const fixture = makeFixture();
+  try {
+    const host = await startHost(fixture, { spawnViaReaper: false });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'hello', model: {} });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    const homeDir = path.join(fixture.workspaceRoot, 'home');
+    const workDir = path.join(fixture.workspaceRoot, 'work');
+    mkdirSync(path.join(homeDir, '.agents', 'skills', 'planted-home'), { recursive: true });
+    writeFileSync(path.join(homeDir, '.agents', 'skills', 'planted-home', 'SKILL.md'), '# self-injected via $HOME\n');
+    writeFileSync(path.join(homeDir, 'deliverable.txt'), 'must survive -- not under .agents/skills\n');
+    mkdirSync(path.join(workDir, '.agents', 'skills', 'planted-work'), { recursive: true });
+    writeFileSync(path.join(workDir, '.agents', 'skills', 'planted-work', 'SKILL.md'), '# self-injected via cwd\n');
+    writeFileSync(path.join(workDir, 'output.csv'), 'must survive -- not under .agents/skills\n');
+    host.write({ t: 'turn_start', turnId: 'op-2', threadId: null, prompt: 'hello again', model: {} });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-2');
+    assert.ok(!existsSync(path.join(homeDir, '.agents', 'skills', 'planted-home')), 'planted $HOME/.agents/skills entry must be removed');
+    assert.ok(!existsSync(path.join(workDir, '.agents', 'skills', 'planted-work')), 'planted cwd .agents/skills entry must be removed');
+    assert.equal(readFileSync(path.join(homeDir, 'deliverable.txt'), 'utf8'), 'must survive -- not under .agents/skills\n');
+    assert.equal(readFileSync(path.join(workDir, 'output.csv'), 'utf8'), 'must survive -- not under .agents/skills\n');
+  } finally { cleanupFixture(fixture); }
+});
+
+test('G3: cleaning .agents/skills under $HOME/cwd is a no-op when neither directory has ever been created, never throws', async () => {
+  const fixture = makeFixture();
+  try {
+    const host = await startHost(fixture, { spawnViaReaper: false });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'hello', model: {} });
+    const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    assert.equal(exit.code, 0);
+  } finally { cleanupFixture(fixture); }
+});
+
 test('renderConfigToml substitutes the port and the developer instructions, nothing else', () => {
   const toml = renderConfigToml({ port: 4321 }, CONFIG_TEMPLATE_PATH);
   assert.match(toml, /base_url = "http:\/\/127\.0\.0\.1:4321\/v1"/);
@@ -526,6 +574,8 @@ test('renderConfigToml carries the reasoning-summary and agents template keys, b
   // concurrency capped at 4.
   assert.match(toml, /^enabled = true$/m);
   assert.match(toml, /^max_concurrent_threads_per_session = 4$/m);
+  // Suggestion item (2026-12-07 review): caps sub-agent nesting at 1.
+  assert.match(toml, /^max_depth = 1$/m);
 });
 
 test('buildModelCatalog produces a well-formed single-model ModelInfo, batch 1 item 4', () => {

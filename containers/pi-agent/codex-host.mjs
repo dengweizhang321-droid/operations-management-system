@@ -115,6 +115,13 @@ const CLI_OVERRIDE_KEYS = [
   'model_providers.teruisi.stream_max_retries',
   'agents.enabled',
   'agents.max_concurrent_threads_per_session',
+  // Suggestion item (2026-12-07 review): agents.max_depth is a real,
+  // distinctly-typed field confirmed against the real 0.172.0 binary
+  // (codex-config.toml's own comment on this same key has the full
+  // real-container evidence) -- caps sub-agent nesting at 1 (a spawned
+  // collaborator thread may never itself spawn a further nested one).
+  // Repeated on argv for the same reason every other key here is.
+  'agents.max_depth',
   'show_raw_agent_reasoning',
   'features.image_generation',
   'project_doc_max_bytes',
@@ -191,6 +198,37 @@ function cleanCodexHome(readdirFn, rmFn, codexHomeDir) {
   }
 }
 
+// G3 (reviewer finding, 2026-12-07): cleanCodexHome() above only ever wipes
+// CODEX_HOME (paths.codexHome, i.e. $CODEX_HOME). Codex itself also scans
+// two other persistent-volume locations for skills every turn -- $HOME
+// (paths.home, /workspace/home) and the current working directory
+// (paths.work, /workspace/work, the exec_command cwd every turn runs
+// with) -- neither of which cleanCodexHome ever touches. A model that
+// wrote its own SKILL.md under either location in one turn would have it
+// picked up as a genuine skill on the very next turn, the same
+// self-injection-across-turns problem CODEX_HOME_RESUME_WHITELIST already
+// exists to prevent for CODEX_HOME itself.
+//
+// Only `.agents/skills` under each of those two directories is removed
+// here -- never the whole home/work directory -- so a model's other
+// legitimate per-turn state (actual deliverables under /workspace/work,
+// anything else it wrote directly under $HOME) survives untouched; this
+// is strictly narrower than cleanCodexHome's own whole-directory sweep,
+// deliberately, since unlike CODEX_HOME those two directories are not
+// exclusively Codex-internal state to begin with. Matches
+// codex-cli 0.172.0's own two documented skill-discovery roots (its own
+// bundled skills live under CODEX_HOME/skills/.system/, already covered
+// by cleanCodexHome; project/user skills are discovered from
+// $HOME/.agents/skills and <cwd>/.agents/skills).
+function cleanAgentSkillsDir(readdirFn, rmFn, rootDir) {
+  const skillsDir = `${rootDir}/.agents/skills`;
+  let entries;
+  try { entries = readdirFn(skillsDir); } catch { return; }
+  for (const name of entries) {
+    try { rmFn(`${skillsDir}/${name}`, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+}
+
 function tomlString(value) {
   return '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
 }
@@ -226,6 +264,7 @@ export function buildConfigOverrideArgs({ port, model, modelCatalogPath }) {
     'model_providers.teruisi.stream_max_retries': 0,
     'agents.enabled': true,
     'agents.max_concurrent_threads_per_session': 4,
+    'agents.max_depth': 1,
     show_raw_agent_reasoning: false,
     'features.image_generation': false,
     project_doc_max_bytes: 0,
@@ -750,6 +789,14 @@ export async function init(bootstrapInit, deps = {}) {
     const token = randomToken();
     forwarder.beginTurn({ turnId, token, onHttpRequest: (request) => writeRecord(stdout, { t: 'http_request', turnId, ...request }), onLocalReject: (info) => writeRecord(stdout, { t: 'local_reject', turnId, ...info }) });
     cleanCodexHome(readdir, rm, paths.codexHome);
+    // G3: codex-cli 0.172.0 also scans $HOME/.agents/skills and
+    // <cwd>/.agents/skills (paths.home and paths.work, the cwd every turn
+    // actually runs with -- see spawn()'s own cwd: paths.work below) for
+    // skills, neither of which cleanCodexHome above ever touches. Run at
+    // the same per-turn point as cleanCodexHome, before config.toml/the
+    // model catalog are (re)written and before spawn.
+    cleanAgentSkillsDir(readdir, rm, paths.home);
+    cleanAgentSkillsDir(readdir, rm, paths.work);
     writeFileSync(`${paths.codexHome}/config.toml`, renderConfigToml({ port }, configTemplatePath), { mode: 0o600 });
     // Batch 1 item 4: written after cleanCodexHome (so it is never one of
     // the entries that cleanup removes on the *next* turn either -- it is
