@@ -322,6 +322,16 @@ class CodexSessionBindTests(CodexTestCase):
         with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
             session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'thinkingLevel': 'off'})
         self.assertNotIn('reasoningEffort', session.model)
+        # Review fix: 'off' is carried so the model catalog declares no effort.
+        self.assertIs(session.model.get('reasoningOff'), True)
+
+    def test_bind_maps_pi_max_thinking_level_to_codex_xhigh(self):
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'thinkingLevel': 'max'})
+        self.assertEqual(session.model['reasoningEffort'], 'xhigh')
+        self.assertNotIn('reasoningOff', session.model)
 
     def test_bind_without_either_reasoning_key_has_no_reasoning_effort(self):
         session = self.make_session()

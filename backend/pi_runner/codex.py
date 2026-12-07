@@ -311,8 +311,14 @@ class CodexSession(Session):
             projected['reasoningEffort'] = effort
         else:
             level = model.get('thinkingLevel')
+            # Review fix: Pi's 'max' maps to Codex's highest effort; 'off'
+            # must reach the model catalog so Codex sends no effort at all.
+            if level == 'max':
+                level = 'xhigh'
             if isinstance(level, str) and level in self._REASONING_EFFORTS:
                 projected['reasoningEffort'] = level
+            elif level == 'off':
+                projected['reasoningOff'] = True
         # Batch 1 item 4 (contract section 8, "模型参数"): carried through so
         # turn_start.model.supportedThinkingLevels reaches codex-host.mjs's
         # per-turn model catalog JSON (containers/pi-agent/codex-host.mjs's

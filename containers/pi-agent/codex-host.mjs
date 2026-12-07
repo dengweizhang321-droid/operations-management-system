@@ -103,6 +103,7 @@ const CLI_OVERRIDE_KEYS = [
   'model_providers.teruisi.request_max_retries',
   'model_providers.teruisi.stream_max_retries',
   'agents.enabled',
+  'show_raw_agent_reasoning',
   'features.image_generation',
   'project_doc_max_bytes',
   'mcp_servers.teruisi.tool_timeout_sec',
@@ -189,6 +190,7 @@ export function buildConfigOverrideArgs({ port, model, modelCatalogPath }) {
     'model_providers.teruisi.request_max_retries': 0,
     'model_providers.teruisi.stream_max_retries': 0,
     'agents.enabled': false,
+    show_raw_agent_reasoning: false,
     'features.image_generation': false,
     project_doc_max_bytes: 0,
     'mcp_servers.teruisi.tool_timeout_sec': MCP_TOOL_TIMEOUT_SEC,
@@ -238,8 +240,12 @@ export const MODEL_CATALOG_SLUG = 'operation-model';
 export function buildModelCatalog({ model, baseInstructions }) {
   const requested = Array.isArray(model && model.supportedThinkingLevels) ? model.supportedThinkingLevels : [];
   const recognized = CODEX_REASONING_EFFORTS.filter((effort) => requested.includes(effort));
-  const levels = recognized.length ? recognized : ['medium'];
-  const defaultLevel = levels.includes('medium') ? 'medium' : levels[0];
+  // Review fix: thinking "off" (or a model with no recognized effort) must
+  // not fall back to medium; an empty list plus null default makes Codex
+  // send no reasoning effort, matching the pre-catalog request shape.
+  const off = Boolean(model && model.reasoningOff);
+  const levels = off ? [] : recognized;
+  const defaultLevel = levels.length ? (levels.includes('medium') ? 'medium' : levels[0]) : null;
   const contextWindow = model && Number.isInteger(model.contextWindow) && model.contextWindow > 0 ? model.contextWindow : 128000;
   return {
     models: [{
@@ -254,7 +260,7 @@ export function buildModelCatalog({ model, baseInstructions }) {
       priority: 0,
       availability_nux: null,
       upgrade: null,
-      default_reasoning_summary: 'auto',
+      default_reasoning_summary: off ? 'none' : 'auto',
       support_verbosity: false,
       default_verbosity: null,
       apply_patch_tool_type: null,

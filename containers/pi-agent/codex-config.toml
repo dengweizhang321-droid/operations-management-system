@@ -21,6 +21,8 @@ check_for_update_on_startup = false
 # reasoning); model_reasoning_summary below asks the provider for one.
 hide_agent_reasoning = false
 model_reasoning_summary = "auto"
+# Locked explicitly: reasoning summaries are shown, raw reasoning never.
+show_raw_agent_reasoning = false
 developer_instructions = {{DEVELOPER_INSTRUCTIONS}}
 
 [model_providers.teruisi]

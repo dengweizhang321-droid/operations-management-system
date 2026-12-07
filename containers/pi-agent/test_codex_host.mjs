@@ -544,13 +544,26 @@ test('buildModelCatalog produces a well-formed single-model ModelInfo, batch 1 i
   assert.doesNotThrow(() => JSON.parse(JSON.stringify(catalog)));
 });
 
-test('buildModelCatalog defaults to medium when supportedThinkingLevels is absent or has none Codex recognizes', () => {
+test('buildModelCatalog declares no effort when no Codex-recognized level exists, and none at all when thinking is off', () => {
+  // Review fix: no recognized level must not fall back to medium (that would
+  // add reasoning.effort to a request that previously had none).
   const noLevels = buildModelCatalog({ model: { contextWindow: 50000 }, baseInstructions: 'x' });
-  assert.deepEqual(noLevels.models[0].supported_reasoning_levels.map((l) => l.effort), ['medium']);
-  assert.equal(noLevels.models[0].default_reasoning_level, 'medium');
+  assert.deepEqual(noLevels.models[0].supported_reasoning_levels, []);
+  assert.equal(noLevels.models[0].default_reasoning_level, null);
+  assert.equal(noLevels.models[0].default_reasoning_summary, 'auto');
 
   const onlyUnrecognized = buildModelCatalog({ model: { contextWindow: 50000, supportedThinkingLevels: ['off', 'max'] }, baseInstructions: 'x' });
-  assert.deepEqual(onlyUnrecognized.models[0].supported_reasoning_levels.map((l) => l.effort), ['medium']);
+  assert.deepEqual(onlyUnrecognized.models[0].supported_reasoning_levels, []);
+
+  const off = buildModelCatalog({ model: { contextWindow: 50000, reasoningOff: true, supportedThinkingLevels: ['low', 'medium'] }, baseInstructions: 'x' });
+  assert.deepEqual(off.models[0].supported_reasoning_levels, []);
+  assert.equal(off.models[0].default_reasoning_level, null);
+  assert.equal(off.models[0].default_reasoning_summary, 'none');
+});
+
+test('buildConfigOverrideArgs locks show_raw_agent_reasoning off', () => {
+  const args = buildConfigOverrideArgs({ port: 1 });
+  assert.ok(args.includes('show_raw_agent_reasoning=false'));
 });
 
 test('buildModelCatalog picks the first supported level as default when medium is not supported', () => {
