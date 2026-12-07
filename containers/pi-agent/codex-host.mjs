@@ -8,7 +8,7 @@
 //
 // Contract: docs/ai-capability-gap-plan-20261204/CODEX-PILOT-CONTRACT.md
 // section 2 (container inner layer).
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, lstatSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 
@@ -220,12 +220,46 @@ function cleanCodexHome(readdirFn, rmFn, codexHomeDir) {
 // bundled skills live under CODEX_HOME/skills/.system/, already covered
 // by cleanCodexHome; project/user skills are discovered from
 // $HOME/.agents/skills and <cwd>/.agents/skills).
-function cleanAgentSkillsDir(readdirFn, rmFn, rootDir) {
-  const skillsDir = `${rootDir}/.agents/skills`;
+//
+// G-symlink (reviewer finding, 2026-12-07): a model can replace either
+// `.agents` or `.agents/skills` itself with a symlink (e.g. pointing at
+// `/workspace/work` or any other path still reachable from inside the
+// container). readdirFn()/rmFn(..., {recursive:true}) both follow a
+// symlinked directory transparently, so without this guard the next
+// turn's "wipe .agents/skills" would actually list and recursively
+// delete the *target* directory's real contents -- far wider than the
+// one skills folder this function is scoped to. lstatFn (never the
+// readdir/stat that follows links) is checked on `.agents` itself first,
+// then on `.agents/skills`: either being a symlink means there is no
+// real skills directory tree to descend into at all, so the fix is to
+// unlink just that one link (rmFn with recursive:false is still safe on
+// a symlink -- it removes the link, not whatever it points to) and stop,
+// never call readdirFn on it.
+export function cleanAgentSkillsDir(readdirFn, rmFn, rootDir, lstatFn) {
+  const agentsDir = `${rootDir}/.agents`;
+  const skillsDir = `${agentsDir}/skills`;
+  for (const target of [agentsDir, skillsDir]) {
+    let stat;
+    try { stat = lstatFn(target); } catch { continue; }
+    if (stat.isSymbolicLink()) {
+      try { rmFn(target, { recursive: false, force: true }); } catch { /* best effort */ }
+      return;
+    }
+  }
   let entries;
   try { entries = readdirFn(skillsDir); } catch { return; }
   for (const name of entries) {
-    try { rmFn(`${skillsDir}/${name}`, { recursive: true, force: true }); } catch { /* best effort */ }
+    const entryPath = `${skillsDir}/${name}`;
+    try {
+      const entryStat = lstatFn(entryPath);
+      // A per-entry symlink inside a genuine skills/ directory is removed
+      // as the link only (recursive:false) -- rmSync on a symlink never
+      // follows it regardless of {recursive:true}, but this keeps the
+      // same "never ask rm to traverse through a link" discipline as the
+      // two whole-directory checks above, rather than relying on that
+      // platform behavior implicitly.
+      rmFn(entryPath, { recursive: !entryStat.isSymbolicLink(), force: true });
+    } catch { /* best effort */ }
   }
 }
 
@@ -637,6 +671,7 @@ export async function init(bootstrapInit, deps = {}) {
     exit = (code) => process.exit(code),
     readdir = readdirSync,
     rm = rmSync,
+    lstat = lstatSync,
     platform = process.platform,
     readFile = readFileSync,
     zombieThreshold = ZOMBIE_COUNT_THRESHOLD,
@@ -795,8 +830,8 @@ export async function init(bootstrapInit, deps = {}) {
     // skills, neither of which cleanCodexHome above ever touches. Run at
     // the same per-turn point as cleanCodexHome, before config.toml/the
     // model catalog are (re)written and before spawn.
-    cleanAgentSkillsDir(readdir, rm, paths.home);
-    cleanAgentSkillsDir(readdir, rm, paths.work);
+    cleanAgentSkillsDir(readdir, rm, paths.home, lstat);
+    cleanAgentSkillsDir(readdir, rm, paths.work, lstat);
     writeFileSync(`${paths.codexHome}/config.toml`, renderConfigToml({ port }, configTemplatePath), { mode: 0o600 });
     // Batch 1 item 4: written after cleanCodexHome (so it is never one of
     // the entries that cleanup removes on the *next* turn either -- it is

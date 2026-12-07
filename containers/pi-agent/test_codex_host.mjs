@@ -15,6 +15,7 @@ import {
   createLineReader, DEVELOPER_INSTRUCTIONS, MAX_BRIDGE_RECORD,
   MCP_TOOL_TIMEOUT_SEC, MCP_STARTUP_TIMEOUT_MS, sweepStrayProcesses,
   countZombieProcesses, ZOMBIE_COUNT_THRESHOLD, buildModelCatalog, MODEL_CATALOG_SLUG,
+  cleanAgentSkillsDir,
 } from './codex-host.mjs';
 
 const CONFIG_TEMPLATE_PATH = path.resolve('codex-config.toml');
@@ -548,6 +549,88 @@ test('G3: cleaning .agents/skills under $HOME/cwd is a no-op when neither direct
     const exit = await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
     assert.equal(exit.code, 0);
   } finally { cleanupFixture(fixture); }
+});
+
+// G-symlink (reviewer finding, 2026-12-07): cleanAgentSkillsDir must never
+// follow a symlink planted at `.agents` or `.agents/skills` -- it must
+// unlink just the link, never readdir/recurse through whatever it points
+// to. Driven directly against the exported function with fake
+// readdir/rm/lstat so this is exercised without needing real symlinks
+// (not reliably creatable without elevated privilege on every dev/CI
+// host this suite runs on; the container itself runs Linux, where a
+// model actually planting one is the real-world case this guards).
+// `missing` paths raise ENOENT (as real lstat does for a path that does not
+// exist at all -- used for the `.agents`/`.agents/skills` checks on a
+// fixture where only one of the two levels was ever created). Every other
+// path is reported as a real, existing entry: a symlink only if listed in
+// `linkPaths`, a regular file/dir otherwise -- matching real lstat, which
+// succeeds for an ordinary file and only throws on ENOENT, not on "not a
+// symlink".
+function fakeLstat(linkPaths, missing = new Set()) {
+  return (target) => {
+    if (missing.has(target)) {
+      const error = new Error(`ENOENT: ${target}`);
+      error.code = 'ENOENT';
+      throw error;
+    }
+    return { isSymbolicLink: () => linkPaths.has(target) };
+  };
+}
+
+test('G-symlink: a symlinked .agents is unlinked itself, never read or recursed through', () => {
+  const rmCalls = [];
+  const readdirCalls = [];
+  cleanAgentSkillsDir(
+    (p) => { readdirCalls.push(p); return []; },
+    (p, opts) => rmCalls.push({ p, opts }),
+    '/workspace/home',
+    fakeLstat(new Set(['/workspace/home/.agents'])),
+  );
+  assert.deepEqual(rmCalls, [{ p: '/workspace/home/.agents', opts: { recursive: false, force: true } }]);
+  assert.deepEqual(readdirCalls, [], 'readdir must never be called once .agents itself is known to be a symlink');
+});
+
+test('G-symlink: a symlinked .agents/skills (real .agents) is unlinked itself, never read or recursed through', () => {
+  const rmCalls = [];
+  const readdirCalls = [];
+  cleanAgentSkillsDir(
+    (p) => { readdirCalls.push(p); return []; },
+    (p, opts) => rmCalls.push({ p, opts }),
+    '/workspace/work',
+    fakeLstat(new Set(['/workspace/work/.agents/skills'])),
+  );
+  assert.deepEqual(rmCalls, [{ p: '/workspace/work/.agents/skills', opts: { recursive: false, force: true } }]);
+  assert.deepEqual(readdirCalls, [], 'readdir must never be called once .agents/skills itself is known to be a symlink');
+});
+
+test('G-symlink: a genuine .agents/skills directory is still swept normally (no regression)', () => {
+  const rmCalls = [];
+  const readdirCalls = [];
+  cleanAgentSkillsDir(
+    (p) => { readdirCalls.push(p); return ['planted-skill']; },
+    (p, opts) => rmCalls.push({ p, opts }),
+    '/workspace/home',
+    // Both .agents and .agents/skills exist as real (non-symlink) directories.
+    fakeLstat(new Set()),
+  );
+  assert.deepEqual(readdirCalls, ['/workspace/home/.agents/skills']);
+  assert.deepEqual(rmCalls, [{ p: '/workspace/home/.agents/skills/planted-skill', opts: { recursive: true, force: true } }]);
+});
+
+test('G-symlink: a symlinked entry inside a genuine .agents/skills directory is unlinked, not recursed through', () => {
+  const rmCalls = [];
+  cleanAgentSkillsDir(
+    (p) => ['real-skill', 'planted-link'],
+    (p, opts) => rmCalls.push({ p, opts }),
+    '/workspace/home',
+    (target) => ({
+      isSymbolicLink: () => target === '/workspace/home/.agents/skills/planted-link',
+    }),
+  );
+  assert.deepEqual(rmCalls, [
+    { p: '/workspace/home/.agents/skills/real-skill', opts: { recursive: true, force: true } },
+    { p: '/workspace/home/.agents/skills/planted-link', opts: { recursive: false, force: true } },
+  ]);
 });
 
 test('renderConfigToml substitutes the port and the developer instructions, nothing else', () => {
