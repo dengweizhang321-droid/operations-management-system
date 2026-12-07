@@ -317,74 +317,178 @@ def freeze_skills(ids, refs):
     return selected
 
 
-_CODEX_FOLLOW_UP_KEY = "pendingCodexFollowUp"
+CODEX_FOLLOW_UP_DISPATCH_KIND = "codex_follow_up"
+# Fixed, never derived from the client's own clientRequestId: the
+# PiDispatch(operation, kind, request_id) unique constraint (pi_models.py's
+# ai_pi_dispatch_identity_unique) is the only thing guaranteeing "at most one
+# queued follow-up per operation" here, so this value must stay constant
+# across every queue attempt on the same operation for that constraint to
+# ever fire. A second queue attempt updates this same row's response_json in
+# place (see _queue_codex_follow_up) rather than creating a second row.
+CODEX_FOLLOW_UP_REQUEST_ID = "queued"
 
 
-def _queue_codex_follow_up(session, key, payload, scope, selection, principal):
+def _queue_codex_follow_up(session, key, payload):
     """Batch 2 item 6 (user decision, queued follow-up): stores at most one
-    pending message under PiWorkspace.state_json (the same free-form,
-    no-migration per-generation blob upgradePlans/observationError already
-    use -- pi_workspace.py resets it to "{}" on every generation rotation,
-    so a stale-generation queue entry is discarded for free rather than
-    ever being replayed against a rotated environment). A second queue
-    attempt while one is already pending replaces it outright (chosen over
-    rejecting the second attempt: the user's most recent intent is what
-    should run next, the same way editing a draft before it sends replaces
-    the draft rather than being refused). Called only from prompt() with
-    the session row already locked (select_for_update) by that function's
-    own `with mutation(principal):` block -- never acquires its own lock.
+    pending message as a PiDispatch row (kind=codex_follow_up) attached to
+    the operation currently occupying session.active_operation_id --
+    deliberately NOT PiWorkspace.state_json (second review, S2): that field
+    is wholesale-overwritten by pi_workspace.ingest() on every ordinary
+    workspace poll (ingest() computes `state` purely from the Runner's own
+    reported state and never merges in whatever was there before saving),
+    so a queued entry stored there is silently wiped by the next poll that
+    happens to report any workspace/pendingUi/controls/activities shape --
+    not a rare race, but routine: the frontend polls GET /sessions/<id>
+    every ~1.5s while an operation is active, and every one of those reads
+    can trigger exactly such an ingest() call on the backend's own next
+    worker pass. PiDispatch has no such wholesale-overwrite path anywhere
+    in this codebase (ingest() never touches that table at all) and already
+    carries request_digest/response_json columns that fit this shape
+    without a migration.
 
-    Returns the same {"session", "operation"} shape a real prompt() success
-    does, plus "queued": True, so the frontend's `mutate()` can treat this
-    exactly like any other successful POST (no new error class to handle)
-    while still being able to tell a truly-started round apart from a
-    merely-queued one if it ever needs to.
+    request_digest here is not a content-binding check the way every other
+    PiDispatch kind uses it (replaying the identical clientRequestId with
+    different content would raise a conflict for those) -- a second queue
+    attempt is deliberately allowed to replace the first outright (the
+    user's most recent intent is what should run next, the same way
+    editing a draft before it sends replaces the draft rather than being
+    refused), so this just stores a fresh digest every time, informational
+    only.
+
+    Called only from prompt() with the session row already locked
+    (select_for_update) by that function's own `with mutation(principal):`
+    block -- never acquires its own lock, and never locks the PiOperation
+    row either (update_or_create's own atomic upsert is enough: no other
+    writer ever touches this exact (operation, kind, request_id) triple
+    concurrently, since prompt() is the only call site that ever creates or
+    updates it, always under the session lock).
+
+    Returns the same {"session"} shape a real prompt() success does, plus
+    "queued": True, so the frontend's `mutate()` can treat this exactly
+    like any other successful POST (no new error class to handle) while
+    still being able to tell a truly-started round apart from a merely-
+    queued one if it ever needs to.
     """
-    from .pi_models import PiWorkspace
-    workspace, _ = PiWorkspace.objects.select_for_update().get_or_create(session=session, defaults={"generation": session.generation})
-    state = json.loads(workspace.state_json) if workspace.state_json else {}
-    state[_CODEX_FOLLOW_UP_KEY] = {
-        "generation": session.generation, "clientRequestId": key, "payload": payload,
-        "scope": scope, "shopSelection": selection, "queuedAt": timezone.now().isoformat(),
-    }
-    workspace.state_json = canonical(state)
-    workspace.save(update_fields=["state_json"])
-    return {"session": session_record(session), "queued": True}
+    # Suggestion item (2026-12-07 review): scope/shopSelection were
+    # previously also stored here, unused -- _settle_codex_follow_up
+    # (pi_worker.py) only ever reads this entry's own "payload" and
+    # "clientRequestId" keys; the resumed prompt()'s own scope/selection
+    # authorization is re-derived fresh from the session at resume time
+    # (prompt()'s own scope/selection defaulting, same as any other
+    # prompt() call with no explicit scope/shopSelection in its payload),
+    # never from anything stored here. Keeping them would have invited a
+    # future reader to assume they participate in authorization.
+    entry = {"clientRequestId": key, "payload": payload, "queuedAt": timezone.now().isoformat()}
+    # Plain filter-then-update-or-create, not Model.objects.update_or_create:
+    # this model's primary key (`id`) is an application-assigned TextField,
+    # not an AutoField -- putting a freshly generated uid() in `defaults`
+    # confuses update_or_create's own match-or-insert logic (its first SELECT
+    # by the (operation, kind, request_id) lookup finds the existing row on a
+    # second queue attempt, but it still re-evaluates whether an INSERT is
+    # needed using the defaults dict's own `id`, which never matches any
+    # existing row, racing a duplicate INSERT against the unique constraint
+    # this row's own (operation, kind, request_id) triple already enforces).
+    # select_for_update() here is for update-in-place correctness only (no
+    # other writer is ever expected to contend with it -- prompt() always
+    # holds the session row locked first), not a new lock call site.
+    row = PiDispatch.objects.select_for_update().filter(
+        operation_id=session.active_operation_id, kind=CODEX_FOLLOW_UP_DISPATCH_KIND, request_id=CODEX_FOLLOW_UP_REQUEST_ID).first()
+    replaced = row is not None
+    if row is None:
+        PiDispatch.objects.create(id=uid("pi-dispatch"), operation_id=session.active_operation_id,
+            kind=CODEX_FOLLOW_UP_DISPATCH_KIND, request_id=CODEX_FOLLOW_UP_REQUEST_ID,
+            request_digest=digest(entry), status="prepared", response_json=canonical(entry))
+    else:
+        row.request_digest, row.response_json = digest(entry), canonical(entry)
+        row.save(update_fields=["request_digest", "response_json"])
+    # Suggestion item (2026-12-07 review): lets the frontend tell the user
+    # "已替换上一条排队消息" instead of a generic "已排队" when this queue
+    # attempt overwrote one already pending, rather than being the first.
+    return {"session": session_record(session), "queued": True, "replaced": replaced}
 
 
-def take_codex_follow_up(session):
-    """Batch 2 item 6: pops and returns the pending follow-up payload for
-    `session` if one is queued *and* still matches the session's current
-    generation (a generation rotation between queuing and this call -- the
-    same rotation pi_workspace.py's own reset to "{}" already covers --
-    makes any queued entry stale; returned as None exactly like "nothing
-    queued", never replayed into the new generation). Called only from
-    pi_worker.perform() once an operation has genuinely settled (contract:
-    only after complete() returns True), never from inside prompt() or any
-    HTTP-request-driven path.
+def take_codex_follow_up(operation):
+    """Batch 2 item 6: pops and returns the pending follow-up payload queued
+    behind `operation` (the just-settled operation whose active slot a
+    queued follow-up, if any, was waiting for), if one is attached to it.
+    Takes the operation itself, not the session, so staleness is exactly
+    "was this follow-up queued behind this specific operation" -- no
+    separate generation check is needed the way the old state_json design
+    required (that stored the session's generation at queue time and
+    compared it against the session's current generation at pop time;
+    here, a generation rotation between queuing and this call means a
+    *new* operation now exists for the new generation, and this dispatch
+    row is still attached to the *old*, now-irrelevant operation, which is
+    never the one this function is called with -- pi_worker.perform() only
+    ever calls this with the operation that just settled, which is always
+    the exact operation the queue entry (if any) is attached to).
+
+    Called only from pi_worker.perform() once an operation has genuinely
+    settled (contract: only after complete() returns True), never from
+    inside prompt() or any HTTP-request-driven path.
 
     The caller is responsible for actually calling prompt() with the
-    returned payload; this function only ever removes the queued entry
-    (so a crash between pop and the next prompt() does not replay the same
-    message twice -- the message is simply lost, which the task brief's
-    own "会话被冻结/关闭时排队消息丢弃并在界面说明" already accepts as a
-    known, narrow data-loss window rather than requiring exactly-once
-    delivery for a feature this small).
+    returned payload; this function only ever removes the queued entry (so
+    a crash between pop and the next prompt() does not replay the same
+    message twice -- the message is simply lost, which the task brief's own
+    "会话被冻结/关闭时排队消息丢弃并在界面说明" already accepts as a known,
+    narrow data-loss window rather than requiring exactly-once delivery for
+    a feature this small).
     """
-    from .pi_models import PiWorkspace
     with mutation():
-        workspace = PiWorkspace.objects.select_for_update().filter(session=session).first()
-        if workspace is None:
+        row = PiDispatch.objects.select_for_update().filter(
+            operation_id=operation.id, kind=CODEX_FOLLOW_UP_DISPATCH_KIND, request_id=CODEX_FOLLOW_UP_REQUEST_ID).first()
+        if row is None:
             return None
-        state = json.loads(workspace.state_json) if workspace.state_json else {}
-        entry = state.pop(_CODEX_FOLLOW_UP_KEY, None)
-        if entry is None:
-            return None
-        workspace.state_json = canonical(state)
-        workspace.save(update_fields=["state_json"])
-    if not isinstance(entry, dict) or entry.get("generation") != session.generation:
-        return None
+        entry = json.loads(row.response_json)
+        row.delete()
     return entry
+
+
+def discard_codex_follow_up(operation, reason, *, session=None):
+    """User decision (batch 2 review): a queued follow-up is dropped --
+    never silently lost, never carried into a later round -- on every path
+    where the operation it was queued behind does not end in `succeeded`.
+    Only a `succeeded` completion ever resumes it (pi_worker.
+    _settle_codex_follow_up); every other outcome -- canceled (including
+    the synchronous queued-abort path in abort() below, which never goes
+    through pi_worker.complete() at all), failed, frozen/unknown, or a
+    generation mismatch from a scope-changing message racing the queue --
+    calls this instead so the user is told what happened to the message
+    they sent.
+
+    Pops the same way take_codex_follow_up does (operation-scoped, so a
+    queued entry belonging to a *different*, still-active operation is
+    never touched) and, only if one was actually present, records a visible
+    "notice" event with a short, fixed Chinese reason string -- the same
+    event type and shape codex_notice handling already uses. Writing the
+    notice needs the session row (for event()'s own event_seq bump); most
+    callers already have it locked moments earlier and can pass it in to
+    avoid a second lookup/lock, but it is optional -- callers without one
+    handy (pi_gateway.freeze, which only ever has the operation) have this
+    look it up and lock it fresh instead. A session lookup/event-write
+    failure here is swallowed (logged, not raised): every call site is
+    itself already inside, or immediately after, a terminal transition for
+    `operation` that must not be put at risk by this best-effort cleanup.
+    """
+    try:
+        popped = take_codex_follow_up(operation)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception(
+            "pi_service codex follow-up discard dequeue failed for operation %s; leaving any queued entry in place", operation.id)
+        return
+    if popped is None:
+        return
+    try:
+        with mutation():
+            from .pi_models import PiSession
+            row = session if session is not None else PiSession.objects.select_for_update().get(pk=operation.session_id)
+            event(row, "notice", {"message": f"排队消息已丢弃：{reason}"[:500]})
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception(
+            "pi_service failed to record dropped-follow-up notice for operation %s", operation.id)
 
 
 def prompt(session_id, payload, principal):
@@ -458,7 +562,7 @@ def prompt(session_id, payload, principal):
             # to every Pi session and to a Codex session once its queue
             # slot is already full.
             if engine == "codex":
-                return _queue_codex_follow_up(session, key, payload, scope, selection, principal)
+                return _queue_codex_follow_up(session, key, payload)
             raise AiError("会话已有执行或未知操作，请观察原操作", "pi_operation_active", 409)
         # Pause/model controls and new prompts share this authority ordering.
         # The earlier optimistic session read is not a model/admission snapshot.
@@ -539,10 +643,23 @@ def abort(session_id, payload, principal):
             return {"session": session_record(session), "operation": operation_record(op) if op else None}
         op.cancel_requested = True
         # A request to stop cannot resolve an unknown POST or release its fence.
+        #
+        # Batch 2 item 6 (user decision): the real queued->canceled
+        # transition for `op` (and the matching Codex follow-up discard)
+        # already happened inside cancel_tree() -> pi_native._cancel_session
+        # just above, for every session in the tree including this one
+        # (the lone root session counts as a one-member "tree" here too).
+        # op.refresh_from_db() right after that call means op.status here
+        # is already "canceled", never still "queued" -- this branch is
+        # therefore unreachable in practice (ACTIVE excludes "canceled", so
+        # the early return above would already have fired first); kept only
+        # as defense in depth in case that invariant is ever broken by a
+        # future change to cancel_tree's own scope.
         if op.status == "queued":
             op.status = "canceled"
             session.active_operation_id, session.status = "", "idle"
             session.save()
+            discard_codex_follow_up(op, "本轮已停止", session=session)
         elif op.status != "unknown":
             op.status, session.status = "canceling", "canceling"
             session.save()

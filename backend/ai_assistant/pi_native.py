@@ -438,12 +438,35 @@ def spawn(session, payload, operation, principal):
 def _cancel_session(session, *, reason, close=False):
     for op in PiOperation.objects.select_for_update().filter(session=session, status__in=service.ACTIVE):
         op.cancel_requested = True
+        discard_follow_up = False
         if op.status == "queued":
             op.status = "canceled"
             session.status, session.active_operation_id = "idle", ""
+            # Batch 2 item 6 (user decision): this is the real place a
+            # `queued` operation's own queued->canceled transition happens
+            # on the single-session (no agent tree) path too -- abort()
+            # (pi_service.py) calls cancel_tree() -> here for every
+            # session, including the lone root session with no children at
+            # all, and its own apparent copy of this same queued->canceled
+            # branch further down is unreachable for that common case: by
+            # the time abort() re-reads `op` after this call returns,
+            # op.status is already "canceled" (not "queued"), which fails
+            # abort()'s own `op.status not in ACTIVE` early-return check
+            # (ACTIVE never includes "canceled") before its copy of this
+            # branch is ever reached. Any Codex follow-up queued behind
+            # this exact operation must be discarded with a visible notice
+            # now, deferred to just after op.save() below (not here) so
+            # the already-open select_for_update() on `op` is released
+            # first -- discard_codex_follow_up() does its own separate
+            # PiDispatch lock, which should never nest inside this one.
+            discard_follow_up = True
         elif op.status != "unknown":
             op.status, session.status = "canceling", "canceling"
         op.save()
+        if discard_follow_up:
+            from .pi_codex import engine_for
+            if engine_for(session) == "codex":
+                service.discard_codex_follow_up(op, "本轮已停止", session=session)
         service.stop_exports(op)
         from .pi_business import cancel_parent
         cancel_parent(op)

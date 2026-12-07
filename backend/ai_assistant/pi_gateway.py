@@ -53,6 +53,7 @@ def remaining_seconds(op):
 
 
 def freeze(operation, code, diagnostics=None):
+    froze = False
     with mutation():
         session = PiSession.objects.select_for_update().get(pk=operation.session_id)
         op = PiOperation.objects.select_for_update().get(pk=operation.id)
@@ -66,6 +67,22 @@ def freeze(operation, code, diagnostics=None):
         session.save(update_fields=["status"])
         service.event(session, "error", {"code": code, "status": "unknown",
             **({"responseDiagnostics": diagnostics} if diagnostics else {})}, op)
+        froze = True
+    # Batch 2 item 6 (user decision): the "unknown" path -- a result this
+    # system can no longer safely resolve (never replayed, never silently
+    # dropped as if it ran) is exactly the class of outcome a queued
+    # follow-up must never ride along into either. Only reached when the
+    # block above actually performed the freeze transition (the early
+    # `return` above -- op already inactive/unknown, or no longer the
+    # session's own active operation -- means nothing changed here, so a
+    # queued follow-up behind whatever op/session state is now actually
+    # active must not be touched). Called outside the `with mutation():`
+    # block above (discard_codex_follow_up opens its own) once the freeze
+    # transition has already committed, same ordering every other discard
+    # call site in pi_worker.py uses relative to its own terminal
+    # transition.
+    if froze:
+        service.discard_codex_follow_up(operation, "原任务结果未知")
 
 
 def capability(payload):

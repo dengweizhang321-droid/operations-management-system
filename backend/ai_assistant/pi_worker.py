@@ -492,16 +492,24 @@ def complete(op, result):
     return True
 
 
-def _resume_codex_follow_up(op):
+def _settle_codex_follow_up(op, *, succeeded):
     """Batch 2 item 6 (user decision, queued follow-up A): called only from
     perform() right after complete(op, result) has returned True for a
     `prompt` operation on an engine=="codex" session (op is already
-    terminal; the session is already back to idle/no-active-operation).
-    Pops the one queued follow-up for this operation's session, if any, and
-    starts it as a brand-new round through the same service.prompt() an
-    ordinary HTTP POST to /sessions/<id>/messages would call -- there is no
-    separate "resume" entry point; a queued follow-up is simply the next
-    ordinary prompt, submitted by the worker instead of by a request thread.
+    terminal; the session is already back to idle/no-active-operation,
+    unless `op` was itself canceled while still `queued` -- see abort()'s
+    own synchronous discard call for that one case, which never reaches
+    here at all since it never calls complete()).
+
+    `succeeded`: True only when op.status (re-read fresh below, not the
+    possibly-stale in-memory `op` the caller holds) is "succeeded" -- the
+    one outcome the user decided should auto-continue a queued message.
+    Every other terminal status (failed, canceled) discards the queued
+    entry instead, with a notice explaining why, same as every other
+    non-succeeded path (abort's synchronous queued-cancel, fail_before_
+    prompt, the pi_canceled_before_prompt except branch, freeze()) already
+    does -- this is just the one of those paths that also knows how to
+    auto-continue on the one outcome that qualifies.
 
     Builds the principal the same way runner_dispatch's own
     terminal_control branch above already does for an unlocked session
@@ -514,14 +522,15 @@ def _resume_codex_follow_up(op):
 
     A dropped follow-up (stale generation, frozen session, revoked
     permission, or any other failure) is recorded as a visible "notice"
-    event -- the same event type and shape batch 1's codex_notice handling
-    above already uses -- and never raised: this runs after the triggering
-    operation's own worker pass has already fully succeeded, so nothing
-    here can or should fail that pass.
+    event via pi_service.discard_codex_follow_up -- the same event type
+    and shape batch 1's codex_notice handling above already uses -- and
+    never raised: this runs after the triggering operation's own worker
+    pass has already fully succeeded, so nothing here can or should fail
+    that pass.
     """
     from .pi_models import PiSession
     from . import pi_service as service
-    from .policy import AiError, mutation, uid, current_principal
+    from .policy import AiError, mutation, current_principal
     from sales.auth import Principal
     try:
         session = PiSession.objects.get(pk=op.session_id)
@@ -535,11 +544,18 @@ def _resume_codex_follow_up(op):
         logging.getLogger(__name__).exception(
             "pi_worker codex follow-up session lookup failed for operation %s", op.id)
         return
+    if not succeeded:
+        try:
+            service.discard_codex_follow_up(op, "本轮未成功完成")
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "pi_worker codex follow-up discard failed for operation %s", op.id)
+        return
     try:
-        queued = service.take_codex_follow_up(session)
+        queued = service.take_codex_follow_up(op)
     except Exception:
         logging.getLogger(__name__).exception(
-            "pi_worker codex follow-up dequeue failed for session %s; leaving any queued entry in place", session.id)
+            "pi_worker codex follow-up dequeue failed for operation %s; leaving any queued entry in place", op.id)
         return
     if queued is None:
         return
@@ -563,7 +579,23 @@ def _resume_codex_follow_up(op):
             Principal(session.owner_email, session.owner_email, session.actor_role, json.loads(session.scope_json)),
             write=True, background=True)
         payload = dict(queued.get("payload") or {})
-        payload["clientRequestId"] = uid("pi-codex-follow-up")
+        # Second review fix (S1): reuse the original message's own
+        # clientRequestId instead of minting a fresh uid() here. The
+        # frontend's pending-request ledger (app/ai-pi-agent-view.tsx's
+        # reconcilePiPending) can only ever clear a pending entry by
+        # matching this exact id against a PiOperation.clientRequestId it
+        # observes later -- minting a new id here meant the id the
+        # frontend is actually watching for (the one `mutate()` itself
+        # generated and persisted to localStorage before the original
+        # POST) would never appear on any operation at all once the
+        # original POST came back queued:true with no new operation,
+        # leaving that pending entry (and the composer it locks) stuck
+        # forever. Reusing it also means prompt()'s own existing
+        # idempotent-replay handling (the `prior = PiOperation.objects.
+        # filter(session=session, client_request_id=key).first()` branch)
+        # is what protects against ever double-executing this exact
+        # resume if this worker pass were retried.
+        payload["clientRequestId"] = queued["clientRequestId"]
         service.prompt(session.id, payload, principal)
         return
     except AiError as error:
@@ -618,8 +650,150 @@ def _heartbeat_loop(op, stopped):
             return
 
 
-def bridge(op, result):
-    """Only HMAC-authenticated runner state can supply bridge requests."""
+class CodexBridgeConcurrency:
+    """User decision (batch 2 item 2): one of these is created per perform()
+    call (never shared across operations/threads) and passed into every
+    bridge() call for that operation's whole run, so in-flight tracking
+    survives across the outer while loop's repeated polling of the same
+    Runner state -- a requestId pi_gateway.execute() is still running for
+    in a background thread must never be submitted a second time just
+    because the Runner's own pendingGatewayRequests snapshot still lists
+    it (it stays listed there until this operation's own gateway_response
+    dispatch for it is recorded, which only happens once the thread
+    actually finishes).
+
+    Bounded at CODEX_MAX_CONCURRENT_MODEL_DISPATCHES (pi_gateway.py; kept
+    in sync with the container's own agents.max_concurrent_threads_per_
+    session=4 config -- main thread + up to 4 collaborators = 5): the pool
+    itself is the only thing enforcing that ceiling on this process's own
+    side (Django's pi_gateway.execute() admission fence is a second,
+    independent ceiling at the database layer, already in place before
+    this item -- see pi_gateway.py's own CODEX_MAX_CONCURRENT_MODEL_
+    DISPATCHES comment). engine=="pi" sessions never construct one of
+    these at all (perform() only creates it for engine=="codex");
+    Pi's own single in-flight `model` dispatch stays fully serial through
+    the exact same inline execute()-then-runner_dispatch() call bridge()
+    always used before this item.
+    """
+    def __init__(self, max_workers):
+        from concurrent.futures import ThreadPoolExecutor
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="pi-codex-model")
+        self._lock = threading.Lock()
+        self._inflight = set()  # requestId strings currently submitted and not yet finished.
+        self._first_error = None  # (exception, traceback) tuple from the first worker thread to raise.
+
+    def try_claim(self, request_id):
+        """True (and marks in-flight) exactly once per requestId until
+        release() is called for it -- a second bridge() call on the same
+        still-pending requestId (the normal case while the first call's
+        own thread is still running) returns False and submits nothing."""
+        with self._lock:
+            if request_id in self._inflight:
+                return False
+            self._inflight.add(request_id)
+            return True
+
+    def release(self, request_id):
+        with self._lock:
+            self._inflight.discard(request_id)
+
+    def submit(self, fn, *args):
+        self._executor.submit(self._run, fn, *args)
+
+    def _run(self, fn, *args):
+        from django.db import close_old_connections, connections
+        # Django connections are thread-local (ConnectionHandler storage);
+        # a brand-new worker thread starts with none at all, the same as
+        # any other freshly spawned thread in this process (e.g. the
+        # cancellation watcher threads transport.py's own
+        # _SocketCancellationWatch already starts per model call).
+        # close_old_connections() is a no-op the first time (nothing to
+        # close yet) and is what the rest of this codebase already calls
+        # at the top of every other long-running loop iteration (see
+        # claim()'s own loop, _export_loop, etc.) -- called here for
+        # symmetry/defense-in-depth, not because anything is known to be
+        # stale on a fresh thread.
+        close_old_connections()
+        try:
+            fn(*args)
+        except BaseException as error:  # noqa: BLE001 -- must capture every exception, not just AiError/Exception, to report it on the main thread exactly as the old synchronous call site would have let it propagate.
+            with self._lock:
+                if self._first_error is None:
+                    self._first_error = error
+        finally:
+            # Each worker thread owns exactly one connection for its own
+            # lifetime (opened implicitly by whatever ORM call fn() makes,
+            # closed here) -- never shared with another thread, and never
+            # left open once this thread's one piece of work is done
+            # (ThreadPoolExecutor reuses OS threads across submit() calls,
+            # so a connection left open here would otherwise leak for the
+            # life of the pool, not just one request).
+            connections.close_all()
+
+    def raise_first_error(self):
+        """Called from the main perform() thread on every polling pass (the
+        same cadence it already checks current.cancel_requested at) so an
+        exception a worker thread captured is re-raised on the main thread
+        promptly, reaching perform()'s own outer except Exception handler
+        (and therefore freeze()) exactly the way a synchronous execute()
+        call raising the same exception always did -- never silently
+        swallowed, never left for only the next natural call into bridge()
+        to notice."""
+        with self._lock:
+            error, self._first_error = self._first_error, None
+        if error is not None:
+            raise error
+
+    def shutdown(self):
+        # wait=True: perform()'s own finally block (dispose_environment,
+        # heartbeat_stopped.set()) must never run concurrently with a
+        # worker thread still mid-dispatch against the same operation's
+        # rows -- this blocks only as long as any already-submitted work
+        # takes to finish its own runner_dispatch()/dispatch-row update,
+        # the same work a fully serial bridge() call would already have
+        # blocked perform() on inline. cancel_futures is not used: an
+        # in-flight PiDispatch row with status="sent" must still resolve
+        # normally (to "completed" or "unknown"), never be abandoned mid-
+        # write, to match the existing "no unknown POST is replayed"
+        # discipline every other dispatch kind here already follows.
+        self._executor.shutdown(wait=True)
+
+
+def _codex_model_worker(op, payload, concurrency):
+    """One pi_gateway.execute() call plus its own runner_dispatch(), run on
+    a dedicated worker thread for exactly one codex_model requestId. Mirrors
+    the old inline try/except PiWorkCanceled: return (not propagate) means
+    "no gateway_response to send for the Runner's own next poll to clear" --
+    PiWorkCanceled is pi_gateway.execute()'s own signal that the dispatch
+    row was already resolved as canceled; any other exception is left to
+    propagate out of this function so CodexBridgeConcurrency._run's own
+    except BaseException captures it as this run's first_error.
+    """
+    from . import pi_gateway, pi_service as service
+    request_id = payload["requestId"]
+    try:
+        try:
+            response = pi_gateway.execute(payload, secrets.token_hex(16))
+        except service.PiWorkCanceled:
+            return
+        runner_dispatch(op, "gateway_response", {"requestId": request_id, "response": response}, request_id=request_id)
+    finally:
+        concurrency.release(request_id)
+
+
+def bridge(op, result, *, engine="pi", concurrency=None):
+    """Only HMAC-authenticated runner state can supply bridge requests.
+
+    `concurrency` (a CodexBridgeConcurrency, batch 2 item 2 user decision)
+    is only ever non-None for engine=="codex" (perform() creates one only
+    on that branch) -- a Pi session's own single `model`-kind request is
+    always executed inline, synchronously, exactly as before this item;
+    the admission fence pi_gateway.execute() itself enforces already
+    guarantees a Pi operation never has more than one live dispatch of
+    either kind at once (pi_gateway.py's own existing contract 4.1 rule),
+    so there was never a concurrency opportunity to take for it in the
+    first place.
+    """
     from . import pi_gateway, pi_service as service
     from .policy import AiError
     pending = result.get("state", {}).get("pendingGatewayRequests", result.get("pendingGatewayRequests", []))
@@ -628,6 +802,33 @@ def bridge(op, result):
     for payload in pending:
         if not isinstance(payload, dict) or any(payload.get(key) != value for key, value in identity(op).items()):
             raise AiError("Pi 网关桥请求身份无效", "pi_runner_unknown", 503)
+        if concurrency is not None and engine == "codex" and payload.get("kind") == "codex_model":
+            request_id = payload.get("requestId")
+            if not isinstance(request_id, str):
+                raise AiError("Pi 网关桥请求身份无效", "pi_runner_unknown", 503)
+            if not concurrency.try_claim(request_id):
+                # Still running from an earlier bridge() call on this same
+                # operation -- the Runner's own pendingGatewayRequests
+                # snapshot keeps listing it until this exact requestId's
+                # gateway_response dispatch is recorded, which only
+                # happens once the worker thread actually finishes.
+                # Admitting it a second time here would mean two threads
+                # racing pi_gateway.execute() for the identical requestId
+                # at once, which that function's own PiDispatch(operation,
+                # kind, request_id) uniqueness (contract 4.1) would then
+                # have to reject one side of as a 409 -- skipped here
+                # instead, before ever reaching that layer.
+                continue
+            concurrency.submit(_codex_model_worker, op, payload, concurrency)
+            continue
+        # Pi's own `model` kind, or any non-model kind on a Codex session
+        # (tool/file/admission/codex_mcp) -- the task brief only asks for
+        # concurrency on Codex's own model dispatches specifically; every
+        # other kind keeps the exact inline synchronous call bridge() has
+        # always used, including on an engine=="codex" session (Codex's
+        # own MCP tool calls are already bounded to Codex's own container-
+        # side single-tool-call-at-a-time contract, unrelated to this
+        # item's own concurrency cap).
         try:
             response = pi_gateway.execute(payload, secrets.token_hex(16))
         except service.PiWorkCanceled:
@@ -776,6 +977,19 @@ def fail_before_prompt(operation, error):
         if requeued:
             service.event(session, "status", {"status": "queued", "code": "pi_session_limit_capacity_requeued",
                 "requeuedFromOperationId": op.id}, requeued)
+            # Batch 2 item 6 (user decision): op itself never reached
+            # running here (fail_before_prompt only fires before any
+            # runner:prompt/model dispatch exists) and is not a genuine
+            # failure from the user's own point of view -- it is a
+            # transparent capacity retry, continuing as `requeued` instead.
+            # A Codex follow-up queued behind the *original* op must move
+            # along with it rather than be discarded, or a message the user
+            # sent while this op was still merely `queued` (never actually
+            # run) would be silently lost on a retry they never even see.
+            PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND,
+                request_id=service.CODEX_FOLLOW_UP_REQUEST_ID).update(operation=requeued)
+        else:
+            service.discard_codex_follow_up(op, "本轮失败：" + error.code, session=session)
         return True
 
 
@@ -873,6 +1087,12 @@ def perform(op, stopped=None):
     heartbeat_stopped = threading.Event()
     renewer = threading.Thread(target=heartbeat, args=(op, heartbeat_stopped), name="pi-operation-heartbeat", daemon=True)
     renewer.start()
+    # Batch 2 item 2: guarded at None here so the finally block below can
+    # always safely call concurrency.shutdown() even if an exception struck
+    # before the real engine=="codex" assignment further down ever ran
+    # (e.g. principal_for() itself raising) -- shutdown() on a None is
+    # simply skipped, never attempted.
+    concurrency = None
     try:
         principal = service.principal_for(op)
         previous = PiOperation.objects.filter(session_id=op.session_id, generation__lt=op.generation).order_by("-generation", "-seq").first()
@@ -889,6 +1109,18 @@ def perform(op, stopped=None):
         # prompt sent at all, which can never be true for an operation this
         # worker is already running).
         engine = payload.get("engine", "pi")
+        # Batch 2 item 2 (user decision): created once for this operation's
+        # whole perform() run (never per bridge() call -- in-flight
+        # requestId tracking must survive across the outer while loop's
+        # repeated polling, see CodexBridgeConcurrency's own docstring),
+        # and only for engine=="codex"; a Pi operation passes concurrency=
+        # None into every bridge() call below, which keeps bridge()'s
+        # exact old fully-synchronous behavior for Pi (the admission fence
+        # in pi_gateway.execute() already guarantees Pi never has more
+        # than one live dispatch at once, so there is no concurrency
+        # opportunity to take for it regardless).
+        from .pi_gateway import CODEX_MAX_CONCURRENT_MODEL_DISPATCHES
+        concurrency = CodexBridgeConcurrency(CODEX_MAX_CONCURRENT_MODEL_DISPATCHES) if engine == "codex" else None
         selected = json.loads(op.skills_json)
         from .configuration import resolve_model
         from .model_capabilities import options
@@ -1014,7 +1246,19 @@ def perform(op, stopped=None):
                 settled = ingest(op, result) or handled(result) or settled
                 aborted = True
             elif not current.cancel_requested:
-                bridge(op, result)
+                bridge(op, result, engine=engine, concurrency=concurrency)
+                # Batch 2 item 2: a worker thread's own exception (anything
+                # pi_gateway.execute() or runner_dispatch() itself raised
+                # inside _codex_model_worker) is captured on
+                # CodexBridgeConcurrency, never raised directly on that
+                # background thread -- surfaced here, every pass, so it
+                # reaches this same try block's outer except Exception
+                # handler (and therefore freeze()) with no more delay than
+                # the old fully-synchronous bridge() call already had
+                # (that one would have raised inline, on this exact line,
+                # the very first time execute() failed).
+                if concurrency is not None:
+                    concurrency.raise_first_error()
                 # A stop can arrive inside a bridge call or its catalog lookup.
                 # Send abort before state polling or admitting the next request.
                 if PiOperation.objects.get(pk=op.pk).cancel_requested:
@@ -1030,23 +1274,32 @@ def perform(op, stopped=None):
                 # above already flipped the session back to idle with no
                 # active operation -- exactly the point a queued Codex
                 # follow-up (pi_service.take_codex_follow_up, batch 2 item 6)
-                # is meant to resume at. Only ever attempted for a `prompt`
-                # operation on an engine=="codex" session: a workspace:compact
-                # operation's own payload has no "engine" key at all under
-                # the Codex gate (prompt() rejects skills/businessExecution/
-                # non-execute-mode for Codex, and compact is dispatched
-                # through a different path entirely), so this never fires
-                # for it; a Pi session never has anything queued because
-                # pi_service.prompt() only ever calls _queue_codex_follow_up
-                # when engine == "codex" in the first place. Any failure here
-                # (a stale/rotated queue entry, a now-frozen session, a
+                # is meant to resume at (only when this operation itself
+                # ended "succeeded" -- the user's own decision: any other
+                # outcome discards the queued message with a notice instead
+                # of auto-continuing, see _settle_codex_follow_up). Only
+                # ever attempted for a `prompt` operation on an
+                # engine=="codex" session: a workspace:compact operation's
+                # own payload has no "engine" key at all under the Codex
+                # gate (prompt() rejects skills/businessExecution/non-
+                # execute-mode for Codex, and compact is dispatched through
+                # a different path entirely), so this never fires for it; a
+                # Pi session never has anything queued because pi_service.
+                # prompt() only ever calls _queue_codex_follow_up when
+                # engine == "codex" in the first place. Any failure here (a
+                # stale/rotated queue entry, a now-frozen session, a
                 # resolve_model error) is swallowed the same way the ack
                 # failure just above is -- a lost follow-up is reported back
                 # to the user as a dropped queued message (contract: "会话被
                 # 冻结/关闭时排队消息丢弃并在界面说明"), never a reason to
                 # fail this already-completed operation's own worker pass.
+                # op's own in-memory .status is never refreshed by the loop
+                # above (complete() updates the DB row through its own,
+                # separate `current` local); read the real terminal status
+                # fresh here rather than trust a possibly-stale attribute.
                 if engine == "codex" and op.kind == "prompt":
-                    _resume_codex_follow_up(op)
+                    terminal_status = PiOperation.objects.only("status").get(pk=op.pk).status
+                    _settle_codex_follow_up(op, succeeded=terminal_status == "succeeded")
                 return
             session = PiSession.objects.get(pk=op.session_id)
             result = pi_transport.command({**identity(op), "command": "state", "payload": {"afterEventSeq": session.runner_event_seq}})
@@ -1083,6 +1336,7 @@ def perform(op, stopped=None):
             try:
                 dispose_environment(op)
                 from .policy import mutation
+                discard_pending = False
                 with mutation():
                     current = PiOperation.objects.select_for_update().get(pk=op.pk)
                     session = PiSession.objects.select_for_update().get(pk=op.session_id)
@@ -1093,6 +1347,17 @@ def perform(op, stopped=None):
                         session.status, session.active_operation_id = "idle", ""
                         session.save()
                         service.event(session, "status", {"status": "canceled"}, current)
+                        discard_pending = True
+                # Batch 2 item 6 (user decision): op is now terminal
+                # (canceled) outside the normal complete()-based path (this
+                # is the same "operation never got far enough to reach
+                # perform()'s own complete() call at all" class of exit as
+                # fail_before_prompt and abort()'s own synchronous
+                # queued-cancel branch) -- discard_codex_follow_up() does
+                # its own locking, called after the transition above has
+                # committed, same ordering fail_before_prompt already uses.
+                if discard_pending:
+                    service.discard_codex_follow_up(op, "本轮已停止")
             except Exception:
                 freeze(op, "pi_cleanup_unknown")
         else:
@@ -1103,6 +1368,15 @@ def perform(op, stopped=None):
                 with mutation():
                     PiControl.objects.filter(operation=op, status__in=["queued", "sent", "accepted"]).update(status="unknown", error_code=getattr(error, "code", "pi_control_unknown"))
     finally:
+        # Batch 2 item 2: blocks only as long as any already-submitted
+        # codex_model worker takes to finish its own runner_dispatch()/
+        # dispatch-row update (never cancels mid-write -- see
+        # CodexBridgeConcurrency.shutdown's own docstring) -- must happen
+        # before dispose_environment() below, which tears down this
+        # operation's Runner-side environment and must never race a
+        # worker thread still calling runner_dispatch() against it.
+        if concurrency is not None:
+            concurrency.shutdown()
         heartbeat_stopped.set()
         renewer.join(timeout=2)
         if stopped.is_set():

@@ -1,8 +1,11 @@
 """Batch 2 item 6 (user decision, queued follow-up A): a message sent while
 a Codex session's operation is still active is queued instead of rejected
 with pi_operation_active, and is automatically started as the next round
-once the running operation settles. Covers pi_service._queue_codex_follow_up/
-take_codex_follow_up and pi_worker._resume_codex_follow_up end to end
+once the running operation settles -- but only when that operation actually
+succeeds. Every other outcome (canceled, failed, frozen/unknown) discards
+the queued message instead, with a visible notice (second review item S1/
+user decision). Covers pi_service._queue_codex_follow_up/take_codex_follow_up/
+discard_codex_follow_up and pi_worker._settle_codex_follow_up end to end
 through the real perform()/complete() worker path (mocked transport only,
 no Docker/provider calls) -- kept in its own file, same rationale as
 test_pi_worker_stop_clear_queue.py, to avoid overlapping other in-flight
@@ -13,9 +16,9 @@ from unittest.mock import patch
 
 from django.test import override_settings
 
-from . import pi_service as service, pi_worker as worker
+from . import pi_service as service, pi_worker as worker, pi_gateway as gateway
 from . import test_pi_runtime as runtime_fixture
-from .pi_models import PiOperation, PiSession
+from .pi_models import PiDispatch, PiOperation, PiSession
 from .policy import AiError, canonical, mutation
 
 
@@ -36,39 +39,106 @@ class CodexFollowUpQueueTests(runtime_fixture.PiRuntimeTests):
         self.assertTrue(second["queued"])
         self.assertEqual(PiOperation.objects.filter(session_id=session_id).count(), 1)  # no second operation yet
 
+    def test_queued_entry_is_stored_as_a_pidispatch_not_workspace_state(self):
+        # Second review (S2): PiWorkspace.state_json is wholesale-overwritten
+        # by pi_workspace.ingest() on every ordinary workspace poll, so a
+        # queued entry stored there would be silently wiped by the next
+        # poll. Pinned here as a storage-location regression guard: the
+        # queued entry must be a PiDispatch row, never anything written to
+        # PiWorkspace.state_json at all.
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
+        row = PiDispatch.objects.get(operation_id=first["operation"]["id"], kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND,
+            request_id=service.CODEX_FOLLOW_UP_REQUEST_ID)
+        self.assertIn("排队消息", row.response_json)
+        from .pi_models import PiWorkspace
+        workspace = PiWorkspace.objects.filter(session_id=session_id).first()
+        if workspace:
+            self.assertNotIn("排队消息", workspace.state_json)
+            self.assertNotIn("pendingCodexFollowUp", workspace.state_json)
+
+    def test_queued_entry_survives_a_workspace_ingest_that_would_have_wiped_state_json(self):
+        # Second review (S2) end-to-end: simulates the exact routine
+        # condition that wiped the old state_json-based queue -- an
+        # ordinary workspace poll reporting any workspace/pendingUi shape --
+        # and proves the queued PiDispatch row is completely unaffected.
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
+        op = PiOperation.objects.get(pk=first["operation"]["id"])
+        from . import pi_workspace
+        pi_workspace.ingest(PiSession.objects.get(pk=session_id), pi_workspace._workspace(PiSession.objects.get(pk=session_id)), op,
+            {"workspace": {"terminals": [], "pendingUi": [], "controls": []}})
+        row = PiDispatch.objects.filter(operation_id=op.id, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND,
+            request_id=service.CODEX_FOLLOW_UP_REQUEST_ID).first()
+        self.assertIsNotNone(row, "queued follow-up must survive a routine workspace ingest")
+        self.assertIn("排队消息", row.response_json)
+
     def test_second_queued_message_replaces_the_first(self):
         session_id = self.codex_session()
-        service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
-        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息A"}, self.owner)
-        service.prompt(session_id, {"clientRequestId": "p-3", "message": "排队消息B"}, self.owner)
-        session = PiSession.objects.get(pk=session_id)
-        queued = service.take_codex_follow_up(session)
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        second = service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息A"}, self.owner)
+        third = service.prompt(session_id, {"clientRequestId": "p-3", "message": "排队消息B"}, self.owner)
+        # Suggestion item (2026-12-07 review): "replaced" lets the frontend
+        # show "已替换上一条排队消息" instead of a generic "已排队" -- False
+        # only for the first-ever queue attempt behind this operation, True
+        # for every subsequent one that overwrites it.
+        self.assertFalse(second["replaced"])
+        self.assertTrue(third["replaced"])
+        op = PiOperation.objects.get(pk=first["operation"]["id"])
+        # Exactly one dispatch row for this operation, never two.
+        self.assertEqual(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).count(), 1)
+        queued = service.take_codex_follow_up(op)
         self.assertEqual(queued["payload"]["message"], "排队消息B")
+        self.assertEqual(queued["clientRequestId"], "p-3")
+        # The stored entry no longer carries scope/shopSelection (suggestion
+        # item: they were unused dead data -- _settle_codex_follow_up only
+        # ever reads "payload"/"clientRequestId").
+        self.assertNotIn("scope", queued)
+        self.assertNotIn("shopSelection", queued)
         # Popped: a second take returns nothing left to replay.
-        self.assertIsNone(service.take_codex_follow_up(PiSession.objects.get(pk=session_id)))
+        self.assertIsNone(service.take_codex_follow_up(PiOperation.objects.get(pk=op.pk)))
 
     def test_pi_session_active_still_rejects_with_pi_operation_active(self):
         # Zero-regression: a Pi (non-Codex) session keeps the original
         # reject-outright behavior; nothing is ever queued for it.
         session_id = self.session()
-        service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮"}, self.owner)
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮"}, self.owner)
         with self.assertRaises(AiError) as caught:
             service.prompt(session_id, {"clientRequestId": "p-2", "message": "第二轮"}, self.owner)
         self.assertEqual(caught.exception.code, "pi_operation_active")
-        self.assertIsNone(service.take_codex_follow_up(PiSession.objects.get(pk=session_id)))
+        op = PiOperation.objects.get(pk=first["operation"]["id"])
+        self.assertIsNone(service.take_codex_follow_up(op))
 
-    def test_take_codex_follow_up_discards_entry_from_a_stale_generation(self):
+    def test_take_codex_follow_up_scoped_to_the_exact_operation_it_was_queued_behind(self):
+        # A queued entry attached to operation A is never visible through
+        # operation B, even on the same session -- replaces the old
+        # generation-based staleness check (no longer needed: a generation
+        # rotation always means a *different* operation, which this
+        # operation-scoped lookup naturally never matches).
         session_id = self.codex_session()
-        service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
         service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
         with mutation():
-            PiSession.objects.filter(pk=session_id).update(generation=PiSession.objects.get(pk=session_id).generation + 1)
-        self.assertIsNone(service.take_codex_follow_up(PiSession.objects.get(pk=session_id)))
+            op = PiOperation.objects.select_for_update().get(pk=first["operation"]["id"])
+            op.status = "succeeded"
+            op.save()
+            session = PiSession.objects.select_for_update().get(pk=session_id)
+            session.status, session.active_operation_id = "idle", ""
+            session.save()
+        # A brand-new, unrelated operation on the same session must never
+        # see the queue entry that belongs to the first one.
+        other = service.prompt(session_id, {"clientRequestId": "p-other", "message": "另一轮"}, self.owner)
+        other_op = PiOperation.objects.get(pk=other["operation"]["id"])
+        self.assertIsNone(service.take_codex_follow_up(other_op))
+        # The original operation's own entry is still there, untouched.
+        self.assertIsNotNone(service.take_codex_follow_up(PiOperation.objects.get(pk=first["operation"]["id"])))
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
-    """pi_worker._resume_codex_follow_up through the real perform()/complete()
+    """pi_worker._settle_codex_follow_up through the real perform()/complete()
     path -- transport mocked, everything else (gateway admission, principal
     checks, event recording) runs for real."""
 
@@ -130,6 +200,23 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(session.active_operation_id, second_op.id)
         self.assertIn("排队的第二轮", second_op.payload_json)
 
+    def test_resumed_operation_carries_the_original_clientrequestid_not_a_freshly_minted_one(self):
+        # First-review fix (S1): the frontend's pending-request ledger
+        # (app/ai-pi-agent-view.tsx's reconcilePiPending) can only ever
+        # clear a pending entry by matching the exact clientRequestId it
+        # generated for the original POST against a PiOperation.
+        # client_request_id it later observes -- minting a fresh uid() here
+        # instead left that pending entry (and the composer it locks)
+        # permanently stuck. The resumed operation's own client_request_id
+        # must be exactly the one the original queuing POST carried.
+        session_id = self.codex_session()
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        op = worker.claim()
+        service.prompt(session_id, {"clientRequestId": "the-exact-original-id", "message": "排队的第二轮"}, self.owner)
+        self._settle(op)
+        second_op = PiOperation.objects.filter(session_id=session_id).exclude(pk=op.pk).get()
+        self.assertEqual(second_op.client_request_id, "the-exact-original-id")
+
     def test_no_queued_message_does_not_start_a_second_operation(self):
         session_id = self.codex_session()
         service.prompt(session_id, {"clientRequestId": "p-1", "message": "仅此一轮", "modelId": self.model.id}, self.owner)
@@ -139,14 +226,43 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(PiSession.objects.get(pk=session_id).active_operation_id, "")
 
     def test_pi_session_settlement_never_consults_the_follow_up_queue(self):
-        # Zero-regression for Pi: _resume_codex_follow_up must never even be
+        # Zero-regression for Pi: _settle_codex_follow_up must never even be
         # attempted for a non-Codex operation settling.
         session_id = self.session()
         service.prompt(session_id, {"clientRequestId": "p-1", "message": "Pi 任务"}, self.owner)
         op = worker.claim()
-        with patch.object(worker, "_resume_codex_follow_up") as resume:
+        with patch.object(worker, "_settle_codex_follow_up") as settle:
             self._settle(op)
-        resume.assert_not_called()
+        settle.assert_not_called()
+
+    def test_a_failed_turn_discards_the_queued_follow_up_with_a_notice_never_auto_continues(self):
+        # User decision: only a `succeeded` completion ever auto-continues a
+        # queued follow-up. A `failed` completion must discard it instead,
+        # with a visible notice, same as every other non-succeeded path.
+        session_id = self.codex_session()
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        op = worker.claim()
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "本轮失败前排队的消息"}, self.owner)
+        self._settle(op, terminal_status="failed")
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "failed")
+        # No second operation was ever started for the queued message.
+        self.assertEqual(PiOperation.objects.filter(session_id=session_id).count(), 1)
+        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        notices = [e for e in service.events(session_id, {"after": "0"}, self.owner)["items"] if e["type"] == "notice"]
+        self.assertTrue(notices, "expected a notice event for the discarded follow-up")
+        self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
+
+    def test_an_aborted_turn_discards_the_queued_follow_up_with_a_notice(self):
+        session_id = self.codex_session()
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        op = worker.claim()
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "停止前排队的消息"}, self.owner)
+        self._settle(op, terminal_status="aborted")
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "canceled")
+        self.assertEqual(PiOperation.objects.filter(session_id=session_id).count(), 1)
+        notices = [e for e in service.events(session_id, {"after": "0"}, self.owner)["items"] if e["type"] == "notice"]
+        self.assertTrue(notices, "expected a notice event for the discarded follow-up")
+        self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
 
     def test_frozen_session_drops_queued_follow_up_and_records_notice(self):
         # A session freeze that lands exactly between the triggering
@@ -154,7 +270,7 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         # race (principal_for(), which both perform()'s own polling loop
         # and complete() already call on every pass, would itself reject
         # mid-flight if the session were frozen any earlier) -- tested here
-        # as a unit on _resume_codex_follow_up directly, with a normal
+        # as a unit on _settle_codex_follow_up directly, with a normal
         # settle first, matching that real ordering.
         session_id = self.codex_session()
         service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
@@ -166,14 +282,13 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         # between settling and the resume attempt, then triggered once by
         # hand below, matching the real ordering this is a regression test
         # for.
-        with patch.object(worker, "_resume_codex_follow_up"):
+        with patch.object(worker, "_settle_codex_follow_up"):
             self._settle(op)
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "succeeded")
         with mutation():
             PiSession.objects.filter(pk=session_id).update(status="frozen")
-        worker._resume_codex_follow_up(PiOperation.objects.get(pk=op.pk))
+        worker._settle_codex_follow_up(PiOperation.objects.get(pk=op.pk), succeeded=True)
         self.assertEqual(PiOperation.objects.filter(session_id=session_id).count(), 1)  # no second round started
-        items = service.events(session_id, {"after": "0"}, self.owner)["items"]
         # A frozen session's events() returns an empty, "已隔离会话" view
         # (pi_service.events' own existing frozen branch) -- the notice was
         # still written (not silently skipped), just not visible through
@@ -193,3 +308,112 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         # The already-completed operation's own worker pass must still have
         # succeeded even though the follow-up resume attempt raised.
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "succeeded")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class CodexFollowUpDiscardPathTests(runtime_fixture.PiRuntimeTests):
+    """Every other path (not perform()'s own complete()-based success path)
+    that ends a Codex operation must also discard a queued follow-up with a
+    visible notice: user decision, explicit discard-path enumeration
+    (queued->canceled inside abort() itself, fail_before_prompt, the
+    pi_canceled_before_prompt except branch, and freeze()/unknown)."""
+
+    def codex_session(self, **kwargs):
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses"})
+        self.model.save(update_fields=["generation_options_json"])
+        return self.session(engine="codex", **kwargs)
+
+    def _notices(self, session_id):
+        return [e for e in service.events(session_id, {"after": "0"}, self.owner)["items"] if e["type"] == "notice"]
+
+    def test_abort_of_a_still_queued_operation_discards_the_follow_up_synchronously(self):
+        # This is the one terminal transition that never reaches
+        # pi_worker.complete() at all: a `queued` (not yet claimed by the
+        # worker) operation is canceled synchronously inside abort() itself.
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "停止前排队的消息"}, self.owner)
+        op = PiOperation.objects.get(pk=first["operation"]["id"])
+        self.assertEqual(op.status, "queued")
+        service.abort(session_id, {"clientRequestId": "abort-1"}, self.owner)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "canceled")
+        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        notices = self._notices(session_id)
+        self.assertTrue(notices, "expected a notice for the discarded follow-up")
+        self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
+
+    def test_fail_before_prompt_discards_the_queued_follow_up_on_a_genuine_failure(self):
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
+        op = worker.claim()
+        error = AiError("镜像升级要求", "pi_native_image_upgrade_required", 409)
+        self.assertTrue(worker.fail_before_prompt(op, error))
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "failed")
+        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        notices = self._notices(session_id)
+        self.assertTrue(notices, "expected a notice for the discarded follow-up")
+        self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
+
+    def test_fail_before_prompt_capacity_requeue_carries_the_queued_follow_up_forward_instead_of_discarding(self):
+        # Not a genuine failure from the user's own point of view -- op
+        # never actually ran (fail_before_prompt only fires before any
+        # runner:prompt/model dispatch exists) and is transparently retried
+        # as a new operation. The queued follow-up must move along with the
+        # retry, not be discarded and reported as lost for something the
+        # user never even saw fail.
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
+        op = worker.claim()
+        from . import pi_transport
+        error = pi_transport.SessionLimitRejected()
+        error.reclaimed = True
+        with mutation():
+            from .pi_models import PiDispatch as _PiDispatch
+            from .policy import uid, digest
+            _PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="runner:create", request_id="create",
+                status="completed", error_code=error.code, response_json="{}", request_digest=digest({}))
+        self.assertTrue(worker.fail_before_prompt(op, error))
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "failed")
+        self.assertEqual(PiOperation.objects.filter(session_id=session_id).count(), 2)
+        requeued = PiOperation.objects.filter(session_id=session_id).exclude(pk=op.pk).get()
+        row = PiDispatch.objects.filter(operation=requeued, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first()
+        self.assertIsNotNone(row, "the queued follow-up must have moved onto the requeued operation")
+        self.assertIn("排队消息", row.response_json)
+        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+
+    def test_freeze_discards_the_queued_follow_up_with_a_notice(self):
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
+        op = worker.claim()
+        token = "isolated-capability-"+"y"*48
+        from datetime import timedelta
+        from django.utils import timezone
+        with mutation():
+            op.capability_hash = __import__("hashlib").sha256(token.encode()).hexdigest()
+            op.capability_expires_at = timezone.now()+timedelta(hours=1)
+            op.save()
+        gateway.freeze(op, "pi_gateway_unknown")
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
+        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        notices = self._notices(session_id)
+        self.assertTrue(notices, "expected a notice for the discarded follow-up")
+        self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
+
+    def test_freeze_no_op_when_operation_is_no_longer_active_never_touches_an_unrelated_queue_entry(self):
+        # freeze()'s own early return (op already inactive/unknown, or no
+        # longer the session's active operation) must never discard a
+        # queued follow-up that is still legitimately pending behind
+        # whatever is now actually active.
+        session_id = self.codex_session()
+        first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
+        service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息"}, self.owner)
+        op = PiOperation.objects.get(pk=first["operation"]["id"])
+        with mutation():
+            op.status = "succeeded"
+            op.save()
+        gateway.freeze(op, "pi_gateway_unknown")  # no-op: op.status is already terminal
+        row = PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first()
+        self.assertIsNotNone(row, "an unrelated freeze no-op must never discard a still-pending queue entry")
