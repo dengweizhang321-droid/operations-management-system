@@ -1631,6 +1631,73 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         alert = [e["data"] for e in items if e["type"] == "codex_zombie_alert"][0]
         self.assertEqual(alert, {"code": "codex_zombie_threshold_exceeded", "count": 3})
 
+    def test_codex_notice_recorded_as_notice_event_never_fails_operation(self):
+        # Batch 1 item 2 (contract section 8): a config/deprecation/
+        # model-rerouted or transient top-level notice never fails the
+        # operation by itself -- it only ever becomes a display event.
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        page = self.events_page(op, {"type": "codex_notice", "message": "Model metadata for `operation-model` not found"})
+        worker.ingest(op, page)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        notice = [e["data"] for e in items if e["type"] == "notice"][0]
+        self.assertEqual(notice, {"message": "Model metadata for `operation-model` not found"})
+
+    def test_codex_notice_message_truncated_to_500(self):
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        long_message = "m" * 600
+        page = self.events_page(op, {"type": "codex_notice", "message": long_message})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        notice = [e["data"] for e in items if e["type"] == "notice"][0]
+        self.assertEqual(len(notice["message"]), 500)
+        self.assertEqual(notice["message"], long_message[:500])
+
+    def test_codex_notice_never_recorded_for_a_pi_session(self):
+        # The Runner itself never emits codex_notice for a Pi session (only
+        # CodexSession's map_event produces it), but ingest() still gates on
+        # codex_session defensively, matching every other Codex-only event
+        # shape in this function.
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "codex_notice", "message": "should not appear"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertFalse([e for e in items if e["type"] == "notice"])
+
+    def test_codex_reasoning_summary_recorded_as_its_own_event(self):
+        # Batch 1 item 3 (contract section 8): the model's own reasoning
+        # summary text, never billed, never the raw reasoning.
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        page = self.events_page(op, {"type": "codex_reasoning_summary", "message": "**Checking 30-day trend**"})
+        worker.ingest(op, page)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        summary = [e["data"] for e in items if e["type"] == "reasoning_summary"][0]
+        self.assertEqual(summary, {"message": "**Checking 30-day trend**"})
+
+    def test_codex_reasoning_summary_message_truncated_to_4000(self):
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        long_message = "r" * 5000
+        page = self.events_page(op, {"type": "codex_reasoning_summary", "message": long_message})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        summary = [e["data"] for e in items if e["type"] == "reasoning_summary"][0]
+        self.assertEqual(len(summary["message"]), 4000)
+        self.assertEqual(summary["message"], long_message[:4000])
+
+    def test_codex_reasoning_summary_never_recorded_for_a_pi_session(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "codex_reasoning_summary", "message": "should not appear"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertFalse([e for e in items if e["type"] == "reasoning_summary"])
+
     def test_assistant_message_messageid_pairs_with_provider_text_end(self):
         # The messageId pairing conclusion (contract 4.7's own open
         # question): map_event's assistant_message mapping carries only
