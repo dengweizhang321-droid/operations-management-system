@@ -27,9 +27,22 @@ def _invalid(reason):
 
 
 class RawResponsesStream:
-    def __init__(self, operation, request_id):
+    def __init__(self, operation, request_id, echo_live_text=True):
         self.operation = operation
         self.request_id = request_id
+        # Batch 2 item 2 (pi_codex.model_relay's own comment at its call
+        # site has the real-container evidence): False for a request this
+        # module's caller has identified as a spawned Codex collaborator
+        # thread's own model call, never for the main thread. When False,
+        # _added()/_delta()/_item_done()/finish() below never construct or
+        # touch a PublicText at all -- this stream still collects and
+        # returns every raw SSE event for Codex itself untouched (contract
+        # 4.2 step 6's "原始事件照常全部收录，交回 Codex" is unaffected),
+        # only the verbatim-display echo into Pi's own event table
+        # (contract 4.2a) is skipped. Pi's own ProviderStream/PublicText
+        # path for the `model` kind is never constructed through this
+        # class at all and is completely unaffected either way.
+        self.echo_live_text = echo_live_text
         self.decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self.buffer = ""
         self.done = False
@@ -39,7 +52,8 @@ class RawResponsesStream:
         # output_index -> PublicText, created lazily on output_item.added for
         # a message item (contract 4.2a). Never created for any other item
         # type (reasoning, function_call, ...) -- those never carry a
-        # user-visible delta in this protocol.
+        # user-visible delta in this protocol. Stays empty for the whole
+        # stream when echo_live_text is False.
         self.public = {}
         # output_index -> list[str] of output_text fragments seen so far,
         # used only to build `final` for that item's PublicText.flush() once
@@ -114,6 +128,8 @@ class RawResponsesStream:
         index = event.get("output_index")
         if not (isinstance(item, dict) and item.get("type") == "message" and isinstance(index, int)):
             return
+        if not self.echo_live_text:
+            return
         if index in self.public:
             # First-review fix (contract 7.16's event-order-anomaly
             # handling): a second response.output_item.added for an
@@ -136,11 +152,18 @@ class RawResponsesStream:
         delta = event.get("delta")
         if not isinstance(delta, str):
             raise _invalid("responses_delta_shape")
-        if not isinstance(index, int) or index not in self.public:
-            raise _invalid("responses_delta_without_item")
         self.text_count += len(delta)
         if self.text_count > MAX_REPLY_CHARACTERS:
             raise AiError("模型回复超过系统消息上限", "response_too_large", 503)
+        if not self.echo_live_text:
+            # No PublicText is ever created when not echoing (_added()
+            # returns before creating one) -- the shape/order validation
+            # this would otherwise do against self.public does not apply;
+            # the raw event is still collected in self.events by _apply()
+            # regardless, so Codex itself still gets it untouched.
+            return
+        if not isinstance(index, int) or index not in self.public:
+            raise _invalid("responses_delta_without_item")
         if delta:
             self.public[index].append(delta)
             self._fragments[index].append(delta)
@@ -149,6 +172,8 @@ class RawResponsesStream:
         item = event.get("item")
         index = event.get("output_index")
         if not isinstance(item, dict) or item.get("type") != "message" or not isinstance(index, int):
+            return
+        if not self.echo_live_text:
             return
         if index not in self.public:
             # A message item that never emitted a single delta (e.g. an

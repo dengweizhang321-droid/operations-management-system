@@ -390,8 +390,10 @@ test('-c overrides on the command line include every critical key every turn', (
   assert.ok(!asMap.has('model_max_output_tokens'));
   // Batch 1 item 2: `[features].multi_agent` replaced with `agents.enabled`
   // (real-container probe, 2026-12-07) -- the deprecated key is no longer
-  // emitted at all.
-  assert.equal(asMap.get('agents.enabled'), 'false');
+  // emitted at all. Batch 2 item 1 (user decision): official subagents
+  // turned on, concurrency capped at 4.
+  assert.equal(asMap.get('agents.enabled'), 'true');
+  assert.equal(asMap.get('agents.max_concurrent_threads_per_session'), '4');
   assert.ok(!asMap.has('features.multi_agent'));
   assert.equal(asMap.get('features.image_generation'), 'false');
   assert.equal(asMap.get('project_doc_max_bytes'), '0');
@@ -404,11 +406,12 @@ test('-c overrides on the command line include every critical key every turn', (
   assert.equal(asMap.get('mcp_servers.teruisi.startup_timeout_ms'), String(MCP_STARTUP_TIMEOUT_MS));
 });
 
-test('buildCodexArgs carries the bypass flags and agents.enabled=false via -c, never --disable multi_agent', () => {
+test('buildCodexArgs carries the bypass flags and agents.enabled=true via -c, never --disable multi_agent', () => {
   // Batch 1 item 2: --disable multi_agent dropped -- real-container probe
-  // (2026-12-07) confirmed `-c agents.enabled=false` alone already removes
-  // multi_agent_v1 from the provider's tools array, without the deprecated
-  // [features].multi_agent surface this flag is equivalent to.
+  // (2026-12-07) confirmed `-c agents.enabled=...` alone already controls
+  // multi_agent_v1 in the provider's tools array, without the deprecated
+  // [features].multi_agent surface this flag is equivalent to. Batch 2
+  // item 1 (user decision): official subagents turned on.
   const first = buildCodexArgs({ threadId: null, port: 1, model: {} });
   assert.deepEqual(first.slice(0, 2), ['exec', '--json']);
   assert.ok(first.includes('--skip-git-repo-check'));
@@ -416,7 +419,8 @@ test('buildCodexArgs carries the bypass flags and agents.enabled=false via -c, n
   assert.ok(!first.includes('--disable'));
   const firstPairs = [];
   for (let i = 0; i < first.length; i += 2) firstPairs.push([first[i], first[i + 1]]);
-  assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.enabled=false'));
+  assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.enabled=true'));
+  assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.max_concurrent_threads_per_session=4'));
   assert.ok(first.includes('--cd'));
   const resumed = buildCodexArgs({ threadId: 'thread-abc', port: 1, model: {} });
   assert.deepEqual(resumed.slice(0, 3), ['exec', 'resume', 'thread-abc']);
@@ -507,18 +511,21 @@ test('renderConfigToml substitutes the port and the developer instructions, noth
   assert.ok(!toml.includes('}}'));
 });
 
-test('renderConfigToml carries the reasoning-summary and agents.enabled template keys, batch 1 items 2/3', () => {
+test('renderConfigToml carries the reasoning-summary and agents template keys, batch 1 items 2/3 and batch 2 item 1', () => {
   const toml = renderConfigToml({ port: 4321 }, CONFIG_TEMPLATE_PATH);
   // Item 3: reasoning summaries turned on in the static template.
   assert.match(toml, /^hide_agent_reasoning = false$/m);
   assert.match(toml, /^model_reasoning_summary = "auto"$/m);
   // Item 2: the deprecated [features].multi_agent key is gone from the
-  // static template; [agents].enabled = false replaces it. (Explanatory
-  // comments in the template itself still mention "multi_agent" by name --
-  // only the TOML key assignment is checked here, not comment prose.)
+  // static template; [agents].enabled replaces it. (Explanatory comments
+  // in the template itself still mention "multi_agent" by name -- only
+  // the TOML key assignment is checked here, not comment prose.)
   assert.ok(!/^multi_agent\s*=/m.test(toml));
   assert.match(toml, /^\[agents\]$/m);
-  assert.match(toml, /^enabled = false$/m);
+  // Batch 2 item 1 (user decision): official subagents turned on,
+  // concurrency capped at 4.
+  assert.match(toml, /^enabled = true$/m);
+  assert.match(toml, /^max_concurrent_threads_per_session = 4$/m);
 });
 
 test('buildModelCatalog produces a well-formed single-model ModelInfo, batch 1 item 4', () => {

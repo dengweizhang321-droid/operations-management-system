@@ -18,6 +18,14 @@ LOCAL_TOOLS = {"bash", "read", "write", "edit", "grep", "find", "ls", "questionn
 LOCAL_ARGUMENT_BYTES = 256 * 1024  # Per-call code budget; aggregate Runner byte limits still apply.
 LOCAL_CODE_TOOLS = {"bash", "write", "edit"}
 
+# Batch 2 item 2 (user decision): main Codex thread (1) plus up to 4
+# collaborator threads (agents.max_concurrent_threads_per_session=4,
+# containers/pi-agent/codex-config.toml) each with their own in-flight
+# model call. execute()'s own concurrency fence (below) uses this as the
+# ceiling for live `codex_model` dispatches on one operation; Pi's own
+# `model` kind is unaffected (still exactly one at a time).
+CODEX_MAX_CONCURRENT_MODEL_DISPATCHES = 5
+
 # Business-reporting conventions (contract 4.1/7.7): previously an inline
 # literal at the tail of transcript()'s system string. Pulled out as the one
 # shared source of truth so pi_codex.model_relay can append the exact same
@@ -450,12 +458,53 @@ def execute(payload, nonce):
                 return cached
             raise AiError("Pi 网关调用已受理且结果未知，禁止重发", "pi_dispatch_unknown", 409)
         # contract 4.1: the "one in-flight model dispatch per operation" guard
-        # spans both model kinds -- an operation can never have a live `model`
-        # dispatch and a live `codex_model` dispatch (or two of either) at
-        # once, so a session can never be mid-way through one engine's model
-        # call while a second, differently-kinded requestId for the very same
-        # round gets admitted underneath it.
-        if payload["kind"] in {"model", "codex_model"} and PiDispatch.objects.filter(
+        # spans both model kinds -- a `model` (Pi) dispatch can never overlap
+        # with any other live `model`/`codex_model` dispatch on the same
+        # operation, so a Pi session can never be mid-way through one model
+        # call while a second, differently-kinded requestId for the very
+        # same round gets admitted underneath it, and a stray `model`
+        # dispatch can never slip in underneath a live Codex round either.
+        # Pi's own rule (at most one live dispatch total, of either kind) is
+        # entirely unchanged by batch 2.
+        #
+        # Batch 2 item 2 (user decision): a Codex session with
+        # agents.enabled=true and a concurrency cap of 4
+        # (agents.max_concurrent_threads_per_session, containers/pi-agent/
+        # codex-config.toml) can have its main thread and up to 4 spawned
+        # collaborator threads each mid-way through their own model call at
+        # the same time -- confirmed against the real provider request
+        # shape (containers/pi-agent/run_codex_batch2_probe.py,
+        # 2026-12-07): each thread's own `client_metadata.thread_id` and
+        # `x-openai-subagent` differ, but the *gateway* request Django
+        # receives carries no such distinguishing field at all (3.5's wire
+        # shape in backend/pi_runner/codex.py's bridge_request only ever
+        # sends {kind, requestId, capability, admission, body|mcp} -- never
+        # a thread id). This fence therefore cannot and does not try to
+        # tell which live codex_model dispatch belongs to which Codex
+        # thread; it only bounds how many codex_model dispatches can be in
+        # flight at once for the operation as a whole, at
+        # CODEX_MAX_CONCURRENT_MODEL_DISPATCHES (main + 4 collaborators = 5)
+        # -- one more than the container's own cap allows to actually
+        # request at once, so this fence is never the thing that first
+        # rejects a well-behaved Codex container; a 409 here can only mean
+        # the container itself asked for more in-flight model calls than
+        # its own configured limit permits (a bug or a tampered config,
+        # contract risk 7.6), not a normal 4-collaborator turn. The raised
+        # limit only ever applies among codex_model dispatches themselves --
+        # any live `model`-kind dispatch (Pi's own kind, which a Codex
+        # operation should never actually have, but is still checked as
+        # defense in depth) still blocks a new codex_model outright, the
+        # same all-or-nothing way it already blocks a new `model`.
+        live_model_kind = PiDispatch.objects.filter(
+            operation=op, kind="model", status__in=["prepared", "sent", "unknown"]).exists()
+        if payload["kind"] == "codex_model":
+            if live_model_kind:
+                raise AiError("同一 Pi 操作已有模型派发，禁止以新标识并发重发", "pi_dispatch_active", 409)
+            live_codex_model_count = PiDispatch.objects.filter(
+                operation=op, kind="codex_model", status__in=["prepared", "sent", "unknown"]).count()
+            if live_codex_model_count >= CODEX_MAX_CONCURRENT_MODEL_DISPATCHES:
+                raise AiError("同一 Pi 操作的 Codex 模型派发已达并发上限，禁止以新标识并发重发", "pi_dispatch_active", 409)
+        elif payload["kind"] == "model" and PiDispatch.objects.filter(
                 operation=op, kind__in=["model", "codex_model"], status__in=["prepared", "sent", "unknown"]).exists():
             raise AiError("同一 Pi 操作已有模型派发，禁止以新标识并发重发", "pi_dispatch_active", 409)
         # The same authority lock orders stop acceptance and each individual

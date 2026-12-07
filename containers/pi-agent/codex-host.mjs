@@ -96,6 +96,17 @@ export const DEVELOPER_INSTRUCTIONS = 'Business reads must use the teruisi MCP t
 // notice nor any other deprecation output, and the `tools` array sent to
 // the provider has no `multi_agent_v1` namespace in either case -- the same
 // effect, without the notice.
+//
+// Batch 2 item 1 (user decision): official subagents turned on instead,
+// concurrency capped at 4. `agents.max_concurrent_threads_per_session`
+// added to this list for the same reason every other key here is repeated
+// on argv every turn (section 2.3 / risk 7.6: argv always wins over a
+// model-writable config.toml). Real-container probe (2026-12-07) confirmed
+// both `agents.enabled=true` and
+// `agents.max_concurrent_threads_per_session=4` pass `--strict-config`
+// (the run proceeds to an actual provider-connection attempt, never an
+// "unknown configuration field" error) both as config.toml keys and as
+// `-c` overrides.
 const CLI_OVERRIDE_KEYS = [
   'web_search',
   'model_provider',
@@ -103,6 +114,7 @@ const CLI_OVERRIDE_KEYS = [
   'model_providers.teruisi.request_max_retries',
   'model_providers.teruisi.stream_max_retries',
   'agents.enabled',
+  'agents.max_concurrent_threads_per_session',
   'show_raw_agent_reasoning',
   'features.image_generation',
   'project_doc_max_bytes',
@@ -140,11 +152,34 @@ const CLI_OVERRIDE_KEYS = [
 // Every other real file this version actually creates under CODEX_HOME
 // (goals_1/logs_2/memories_1/queue_1/state_5/thread_history_1 sqlite +
 // their -wal/-shm sidecars, .sandbox/, .sandbox_migration, .tmp/,
-// skills/.system/ -- the last of which Codex rebuilds itself on every
-// startup, giving the model nowhere durable to plant a custom skill) is
-// deliberately not kept: none of it is resume evidence, and keeping
-// skills/ in particular would let a model-written entry inside it survive
-// into a later turn.
+// skills/.system/) is deliberately not kept: none of it is resume
+// evidence, and keeping skills/ in particular would let a model-written
+// entry inside it survive into a later turn.
+//
+// Batch 2 item 4 real-container finding (2026-12-07, task brief asked to
+// whitelist skills/.system/ alone so Codex would not have to regenerate
+// it every turn): tested directly against the real codex-cli 0.172.0
+// binary -- planted a fake SKILL.md directly under skills/.system/ after
+// a first `codex exec` run had already created that directory, then ran
+// a second `codex exec` against the *same* CODEX_HOME. The planted entry
+// was NOT removed or overwritten; it survived untouched into the second
+// run. In other words Codex only ever *creates* skills/.system/ when it
+// is missing -- it never re-validates or re-generates an existing one on
+// startup, contradicting what an earlier draft of this comment assumed
+// ("Codex rebuilds itself on every startup, giving the model nowhere
+// durable to plant a custom skill"). Whitelisting skills/.system/ here
+// would therefore do the opposite of what the task brief's own stated
+// goal for this item was ("防止模型写入的技能跨轮生效" -- keep a
+// model-written skill from taking effect across turns): a model that
+// wrote its own entry under skills/.system/ in one turn would have it
+// listed in the next turn's own <skills_instructions> block as if it
+// were a genuine bundled skill, exactly the self-injection this whole
+// whitelist exists to prevent. The literal instruction was not
+// implemented for this reason; skills/ (the whole directory, including
+// .system/) stays off this whitelist, wiped every turn same as before --
+// Codex regenerating skills/.system/ from scratch each turn was measured
+// at well under a second and is not worth trading this safety property
+// away for.
 const CODEX_HOME_RESUME_WHITELIST = new Set(['sessions', 'config.toml', 'installation_id']);
 
 function cleanCodexHome(readdirFn, rmFn, codexHomeDir) {
@@ -189,7 +224,8 @@ export function buildConfigOverrideArgs({ port, model, modelCatalogPath }) {
     'model_providers.teruisi.base_url': `http://127.0.0.1:${port}/v1`,
     'model_providers.teruisi.request_max_retries': 0,
     'model_providers.teruisi.stream_max_retries': 0,
-    'agents.enabled': false,
+    'agents.enabled': true,
+    'agents.max_concurrent_threads_per_session': 4,
     show_raw_agent_reasoning: false,
     'features.image_generation': false,
     project_doc_max_bytes: 0,

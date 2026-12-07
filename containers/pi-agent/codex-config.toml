@@ -34,18 +34,24 @@ request_max_retries = 0
 stream_max_retries = 0
 stream_idle_timeout_ms = 3600000
 
-# Batch 1 item 2 (contract section 8): `[features].multi_agent` is
-# deprecated in codex-cli 0.172.0 -- using it now actually emits an
-# item.completed{type:'error'} deprecation notice every turn ("`[features].
-# multi_agent` is deprecated ... `[agents].enabled = false` disables
-# subagent tools...", confirmed against the real 0.172.0 binary). `[agents].
-# enabled = false` is the non-deprecated replacement: verified against the
-# same binary (--strict-config, a real Responses round trip) to produce no
-# error/deprecation item at all and a `tools` array with no
-# `multi_agent_v1` namespace -- the identical effect this [features] block
-# used to also list `multi_agent = false` for.
+# Batch 1 item 2 (contract section 8) set [agents].enabled = false here to
+# suppress the then-deprecated [features].multi_agent surface. Batch 2
+# item 1 (user decision, CODEX-PILOT.md section 8 "第二批"): official
+# subagents turned on, concurrency capped at 4 (main thread plus up to 4
+# collaborator threads). Both keys below confirmed against the real
+# 0.172.0 binary with --strict-config (containers/pi-agent real-container
+# probe, 2026-12-07): agents.enabled=true and
+# agents.max_concurrent_threads_per_session=4 both pass config validation
+# (the run proceeds to an actual provider-connection attempt, never an
+# "unknown configuration field" error); "agents.max_threads" was not even
+# tried as a real override target -- it is only ever named in the task
+# brief as the old/wrong key to avoid. Django's own tool_policy
+# (pi_codex.py) is what gates which of the resulting multi_agent_v1
+# namespace's inner tools a session may actually call; this config layer
+# only turns the surface on.
 [agents]
-enabled = false
+enabled = true
+max_concurrent_threads_per_session = 4
 
 [features]
 image_generation = false
@@ -58,9 +64,26 @@ in_app_browser = false
 computer_use = false
 hooks = false
 tool_suggest = false
-skill_search = false
 network_proxy = false
 api_key_model_discovery = false
+# Batch 2 item 4 (user decision): use Codex's own bundled system skills
+# (create-statusline, imagegen, openai-docs, review-agent, skill-creator,
+# skill-installer), not a Pi skill package. `skill_search` is deliberately
+# left out of this block (no explicit true/false) -- real-container probe
+# (2026-12-07) confirmed the bundled skills are already surfaced without
+# it: on a fresh CODEX_HOME with no `skill_search` override at all, every
+# turn's own developer-message input already carried a `<skills_
+# instructions>` block listing name/description/path for 4 of the 6
+# bundled skills (imagegen, openai-docs, skill-creator, skill-installer --
+# create-statusline and review-agent are present on disk under
+# skills/.system/ but never listed; this is Codex's own internal
+# exec-mode filtering of which bundled skills it offers at all, not
+# something this config controls), with no separate tool_search-shaped
+# function ever appearing in the request's own `tools` array -- the
+# listing is injected as plain instructions text, not fetched through a
+# tool call. `skills.bundled.enabled=false` was separately confirmed to
+# suppress skills/.system/ generation entirely (not used here, since the
+# whole point of this item is to keep the bundled skills on).
 
 [mcp_servers.teruisi]
 url = "http://127.0.0.1:{{PORT}}/mcp"

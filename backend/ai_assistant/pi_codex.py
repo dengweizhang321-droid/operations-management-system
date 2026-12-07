@@ -62,6 +62,22 @@ CODEX_BUILTIN_TOOLS = {
 }
 
 CODEX_MCP_NAMESPACE = "mcp__teruisi"
+
+# Batch 2 item 1 (user decision): official subagents turned on, with a
+# concurrency cap of 4 set in config.toml/codex-host.mjs. Real-container
+# probe (2026-12-07, containers/pi-agent/run_codex_batch2_probe.py against
+# codex-cli 0.172.0 with agents.enabled=true + agents.max_concurrent_
+# threads_per_session=4): the collaborator surface is a single namespace
+# `multi_agent_v1` whose inner tools are exactly these five functions
+# (confirmed verbatim from the real tools array the provider actually
+# received) -- `create_goal`/`get_goal`/`update_goal` (already in
+# CODEX_BUILTIN_TOOLS) are a separate, always-present flat-function
+# surface, not nested under this namespace. No other namespace is ever
+# allowed (tool_policy below still rejects everything else, same
+# second-line-of-defense role batch 1's comment already describes).
+CODEX_MULTI_AGENT_NAMESPACE = "multi_agent_v1"
+CODEX_MULTI_AGENT_TOOLS = {"close_agent", "resume_agent", "send_input", "spawn_agent", "wait_agent"}
+
 MAX_CODEX_TOOLS = 128
 
 # First-review fix (contract 4.2 step 4): the request body used to be
@@ -172,13 +188,22 @@ def tool_policy(tools, mcp_tool_names):
     through a Codex request is always one mcp()'s own tools/call would also
     agree to execute; neither can grant an ability the other would refuse.
 
+    Batch 2 item 1: with agents.enabled=true, exactly one more namespace
+    (CODEX_MULTI_AGENT_NAMESPACE, "multi_agent_v1") is now also allowed,
+    alongside (never instead of) the teruisi MCP namespace -- a request
+    can carry both at once (the real provider request always does, per the
+    real-container probe), each namespace still only once each. Its inner
+    tools are checked against the fixed CODEX_MULTI_AGENT_TOOLS whitelist,
+    not against mcp_tool_names (that set is specific to the MCP catalog;
+    the collaborator tools are never MCP tools).
+
     Returns None. Raises AiError (pi_codex_tool_rejected, 403) on any
     rejection -- model_relay() catches that itself and turns it into
     _reject(), per contract 4.4's completed/known-rejection row.
     """
     if not isinstance(tools, list) or len(tools) > MAX_CODEX_TOOLS:
         raise AiError("Codex 工具目录无效", "pi_codex_tool_rejected", 403)
-    namespace_seen = False
+    namespaces_seen = set()
     for item in tools:
         if not isinstance(item, dict) or item.get("type") not in {"function", "namespace"}:
             raise AiError("Codex 工具类型不被允许", "pi_codex_tool_rejected", 403)
@@ -186,21 +211,24 @@ def tool_policy(tools, mcp_tool_names):
             if item.get("name") not in CODEX_BUILTIN_TOOLS:
                 raise AiError("Codex 内置工具不在白名单", "pi_codex_tool_rejected", 403)
             continue
-        # type == "namespace": only exactly one, and only the teruisi MCP
-        # namespace (contract 4.2's "其它 namespace 一律拒绝，包括
-        # multi_agent_v1" -- this is the second, Django-side line of
-        # defense behind config.toml's own `agents.enabled = false`
-        # (batch 1 item 2: replaces the now-deprecated `features.
-        # multi_agent=false`/`--disable multi_agent`, contract section 8).
-        if namespace_seen or item.get("name") != CODEX_MCP_NAMESPACE:
+        # type == "namespace": only the teruisi MCP namespace and the
+        # official collaborator-subagent namespace are ever allowed, each
+        # at most once (contract 4.2's "其它 namespace 一律拒绝" -- this is
+        # the second, Django-side line of defense behind config.toml's own
+        # agents.enabled/max_concurrent_threads_per_session, the same
+        # defense-in-depth role batch 1's comment already described for
+        # the now-superseded "always reject multi_agent_v1" rule).
+        name = item.get("name")
+        if name not in (CODEX_MCP_NAMESPACE, CODEX_MULTI_AGENT_NAMESPACE) or name in namespaces_seen:
             raise AiError("Codex 命名空间工具不被允许", "pi_codex_tool_rejected", 403)
-        namespace_seen = True
+        namespaces_seen.add(name)
         inner = item.get("tools")
         if not isinstance(inner, list) or not inner:
             raise AiError("Codex 命名空间工具结构无效", "pi_codex_tool_rejected", 403)
+        allowed_inner = mcp_tool_names if name == CODEX_MCP_NAMESPACE else CODEX_MULTI_AGENT_TOOLS
         for entry in inner:
             if (not isinstance(entry, dict) or entry.get("type") != "function"
-                    or entry.get("name") not in mcp_tool_names):
+                    or entry.get("name") not in allowed_inner):
                 raise AiError("Codex 命名空间内层工具不在授权目录", "pi_codex_tool_rejected", 403)
 
 
@@ -228,6 +256,24 @@ def mcp_catalog(principal, op):
     _, readonly = pi_gateway.catalog(principal)
     selected = pi_selection.filter_catalog(readonly, pi_selection.for_operation(op))
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
+
+
+def _is_subagent_request(body):
+    """Batch 2 item 2: True exactly when this Responses request body's own
+    `client_metadata` carries the real codex-cli 0.172.0 collaborator-thread
+    marker (see model_relay's own comment at its one call site for the
+    real-container evidence this is based on). Any shape other than a dict
+    with that exact key/value is treated as "not a subagent request" --
+    including a missing/malformed client_metadata altogether -- so a body
+    this check cannot positively identify as a collaborator's own request
+    still gets the main thread's normal live-text treatment, never the
+    other way around (a false positive here would silently drop a real
+    main-thread preview; a false negative only means a collaborator
+    thread's text is echoed too, which 4.2a's existing per-messageId
+    switching already tolerates for the main thread's own multi-item case).
+    """
+    metadata = body.get("client_metadata")
+    return isinstance(metadata, dict) and metadata.get("x-openai-subagent") == "collab_spawn"
 
 
 def model_relay(payload, op, principal):
@@ -332,7 +378,31 @@ def model_relay(payload, op, principal):
     base = configuration.endpoint(model.base_url)
     from .secrets import decrypt
     key = decrypt(model.api_key_encrypted)
-    stream = RawResponsesStream(op, payload["requestId"])
+    # Batch 2 item 2: the gateway wire itself (contract 3.5, backend/
+    # pi_runner/codex.py's bridge_request) never tells Django which Codex
+    # thread a codex_model request belongs to -- but the request body it
+    # carries does, in the same `client_metadata` field this module already
+    # forwards untouched (contract 4.2 step 4). Real-container probe
+    # (2026-12-07, containers/pi-agent/run_codex_batch2_probe.py) confirmed
+    # codex-cli 0.172.0 always sets `client_metadata["x-openai-subagent"] =
+    # "collab_spawn"` on every request a spawned collaborator thread makes,
+    # and never sets that key on the main thread's own requests -- present
+    # on every one of 6 collaborator-thread calls observed across two
+    # separate spawns (1 and 4 concurrent agents), absent on every one of
+    # the main thread's own calls in the same runs. is_subagent gates
+    # whether this request's text deltas are echoed into Pi's own
+    # verbatim-display pipe at all (contract 4.2a / this batch's own
+    # decision): skipped entirely for a subagent request, because
+    # piLiveText (lib/ai/pi-live-text.ts) tracks only one messageId globally
+    # per operation and switches to whichever `provider_text_delta` arrived
+    # last -- with up to 4 collaborator threads able to stream concurrently
+    # with the main thread (contract CODEX_MAX_CONCURRENT_MODEL_DISPATCHES),
+    # letting every thread echo would let a collaborator's own in-progress
+    # text pre-empt the user-facing preview mid-stream. The main thread's
+    # own commentary/final_answer multi-messageId case (4.2a) is unaffected:
+    # this only ever suppresses a request this check identifies as a
+    # collaborator's, never the main thread's.
+    stream = RawResponsesStream(op, payload["requestId"], echo_live_text=not _is_subagent_request(relayed))
 
     from .pi_cancellation import model_checks
     parent_cancel = transport._cancel_check.get()

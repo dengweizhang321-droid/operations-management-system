@@ -84,9 +84,51 @@ class ToolPolicyTests(TestCase):
             pi_codex.tool_policy([one, dict(one)], MCP_CATALOG)
         self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
 
-    def test_multi_agent_v1_namespace_rejected(self):
+    def test_multi_agent_v1_namespace_with_whitelisted_inner_tools_allowed(self):
+        # Batch 2 item 1: agents.enabled=true, verified against the real
+        # tools array (containers/pi-agent/run_codex_batch2_probe.py) --
+        # multi_agent_v1's five inner tools are exactly
+        # CODEX_MULTI_AGENT_TOOLS.
+        pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": [
+            {"type": "function", "name": name} for name in pi_codex.CODEX_MULTI_AGENT_TOOLS
+        ]}], MCP_CATALOG)
+
+    def test_multi_agent_v1_and_mcp_teruisi_namespaces_together_allowed(self):
+        # The real provider request always carries both namespaces at once
+        # (contract probe finding) -- tool_policy must accept that, not
+        # just either one alone.
+        pi_codex.tool_policy([
+            {"type": "namespace", "name": "multi_agent_v1", "tools": [{"type": "function", "name": "spawn_agent"}]},
+            {"type": "namespace", "name": "mcp__teruisi", "tools": [{"type": "function", "name": "get_data_freshness"}]},
+        ], MCP_CATALOG)
+
+    def test_multi_agent_v1_duplicate_namespace_rejected(self):
+        one = {"type": "namespace", "name": "multi_agent_v1", "tools": [{"type": "function", "name": "spawn_agent"}]}
         with self.assertRaises(AiError) as caught:
-            pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": []}], MCP_CATALOG)
+            pi_codex.tool_policy([one, dict(one)], MCP_CATALOG)
+        self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
+
+    def test_multi_agent_v1_inner_tool_outside_whitelist_rejects_whole_request(self):
+        with self.assertRaises(AiError) as caught:
+            pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": [
+                {"type": "function", "name": "spawn_agent"},
+                {"type": "function", "name": "not_a_real_collaborator_tool"},
+            ]}], MCP_CATALOG)
+        self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
+
+    def test_multi_agent_v1_cannot_reach_mcp_catalog_tools(self):
+        # The collaborator namespace's inner tools are checked against
+        # CODEX_MULTI_AGENT_TOOLS, never against mcp_tool_names -- a tool
+        # name that is only in the MCP catalog must not slip in here.
+        with self.assertRaises(AiError) as caught:
+            pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": [
+                {"type": "function", "name": "get_data_freshness"},
+            ]}], MCP_CATALOG)
+        self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
+
+    def test_other_namespace_name_still_rejected(self):
+        with self.assertRaises(AiError) as caught:
+            pi_codex.tool_policy([{"type": "namespace", "name": "some_other_namespace", "tools": []}], MCP_CATALOG)
         self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
 
     def test_namespace_inner_tool_outside_catalog_rejects_whole_request(self):
@@ -395,6 +437,49 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         events = [e["event"] for e in result["events"]]
         self.assertIn("response.failed", events)
 
+    def test_subagent_marked_request_body_suppresses_live_text_echo(self):
+        # Batch 2 item 2/3: model_relay's own call site derives
+        # echo_live_text from this exact request body's client_metadata
+        # (real-container probe, 2026-12-07) -- not from anything else.
+        op, token = self.running_codex()
+        subagent_body = {"model": "operation-model", "input": [{"role": "user", "content": "hi"}],
+            "instructions": "base instructions", "store": False,
+            "client_metadata": {"x-openai-subagent": "collab_spawn", "thread_id": "sub-thread-1"}}
+        payload = self.codex_request(op, token, body=subagent_body)
+        def stream_text(url, body, headers, *, timeout, collector):
+            collector.feed(sse(added(0)))
+            collector.feed(sse(delta(0, "子代理回答")))
+            collector.feed(sse(done(0, "子代理回答")))
+            collector.feed(sse(completed()))
+            return collector.finish()
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=stream_text):
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["status"], 200)
+        # The raw provider events are still returned to Codex...
+        events = [e["event"] for e in result["events"]]
+        self.assertIn("response.output_text.delta", events)
+        # ...but never echoed into Pi's own verbatim-display event table.
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertFalse([e for e in items if e["type"] in ("provider_text_delta", "provider_text_end")])
+
+    def test_main_thread_request_body_without_the_marker_still_echoes_live_text(self):
+        # Zero-regression: the main thread's own request (no client_metadata
+        # marker at all) keeps today's echo behavior.
+        op, token = self.running_codex()
+        payload = self.codex_request(op, token)
+        def stream_text(url, body, headers, *, timeout, collector):
+            collector.feed(sse(added(0)))
+            collector.feed(sse(delta(0, "主线程回答")))
+            collector.feed(sse(done(0, "主线程回答")))
+            collector.feed(sse(completed()))
+            return collector.finish()
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=stream_text):
+            gateway.execute(payload, secrets.token_hex(16))
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertTrue([e for e in items if e["type"] == "provider_text_delta"])
+
     def test_response_failed_with_usage_is_still_billed(self):
         # First-review fix: a response.failed can still carry a real
         # response.usage (tokens were generated before the provider failed
@@ -482,6 +567,52 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         op, token = self.running_codex()
         with mutation():
             PiDispatch.objects.create(id="codex-in-flight", operation=op, kind="codex_model",
+                request_id="other-round", request_digest="a"*64, status="sent")
+        payload = self.request(op, token, kind="model", requestId="second-round",
+            messages=[{"role": "user", "content": "x"}], tools=[])
+        with self.assertRaises(AiError) as caught:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(caught.exception.code, "pi_dispatch_active")
+
+    def test_fifth_concurrent_codex_model_dispatch_is_admitted(self):
+        # Batch 2 item 2 (user decision): main thread + up to 4 collaborator
+        # threads (agents.max_concurrent_threads_per_session=4) -> up to 5
+        # concurrent codex_model dispatches on one operation.
+        # gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES is that ceiling.
+        op, token = self.running_codex()
+        with mutation():
+            for index in range(gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES - 1):
+                PiDispatch.objects.create(id=f"codex-in-flight-{index}", operation=op, kind="codex_model",
+                    request_id=f"in-flight-{index}", request_digest="a"*64, status="sent")
+        payload = self.codex_request(op, token, requestId="fifth-round")
+        def failed(url, body, headers, *, timeout, collector):
+            collector.feed(sse({"type": "response.failed", "response": {"id": "r-fifth", "status": "failed"}}))
+            return collector.finish()
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=failed):
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(PiDispatch.objects.filter(operation=op, kind="codex_model").count(), gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES)
+
+    def test_sixth_concurrent_codex_model_dispatch_is_rejected(self):
+        op, token = self.running_codex()
+        with mutation():
+            for index in range(gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES):
+                PiDispatch.objects.create(id=f"codex-in-flight-{index}", operation=op, kind="codex_model",
+                    request_id=f"in-flight-{index}", request_digest="a"*64, status="sent")
+        payload = self.codex_request(op, token, requestId="sixth-round")
+        with self.assertRaises(AiError) as caught:
+            gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(caught.exception.code, "pi_dispatch_active")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_pi_model_kind_concurrency_ceiling_is_still_exactly_one(self):
+        # Zero-regression: Pi's own `model` kind keeps the original "one
+        # live dispatch total, of either kind" rule -- the raised ceiling
+        # only ever applies among codex_model dispatches themselves.
+        op, token = self.running()  # Pi engine, not Codex.
+        with mutation():
+            PiDispatch.objects.create(id="pi-in-flight", operation=op, kind="model",
                 request_id="other-round", request_digest="a"*64, status="sent")
         payload = self.request(op, token, kind="model", requestId="second-round",
             messages=[{"role": "user", "content": "x"}], tools=[])
@@ -662,6 +793,73 @@ class RawResponsesStreamTests(runtime_fixture.PiRuntimeTests):
         items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
         chunks = [e["data"]["text"] for e in items if e["type"] == "provider_text_delta"]
         self.assertEqual(chunks, ["部分"])
+
+    def test_echo_live_text_false_never_writes_any_public_text_event(self):
+        # Batch 2 item 2/3: a spawned collaborator thread's own model call
+        # (identified by pi_codex._is_subagent_request, never by this class
+        # itself) must never echo into Pi's own verbatim-display pipe --
+        # the raw SSE events are still returned from finish() for Codex's
+        # own use (contract 4.2 step 6), only the provider_text_delta/_end
+        # event rows are skipped.
+        op = self.op()
+        stream = RawResponsesStream(op, "req-subagent", echo_live_text=False)
+        self.feed_all(stream, [added(0), delta(0, "子代理文本"), done(0, "子代理文本"), completed()])
+        result = stream.finish()
+        self.assertTrue(result["events"])  # raw events still collected for Codex
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertFalse([e for e in items if e["type"] in ("provider_text_delta", "provider_text_end")])
+
+    def test_echo_live_text_false_still_tolerates_refusal_and_reasoning_items(self):
+        # Reasoning/refusal items never created a PublicText anyway (see
+        # test_reasoning_item_never_creates_public_text above); confirms
+        # echo_live_text=False does not change that, and does not raise.
+        op = self.op()
+        stream = RawResponsesStream(op, "req-subagent-2", echo_live_text=False)
+        self.feed_all(stream, [
+            {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning"}},
+            {"type": "response.output_item.done", "output_index": 0,
+             "item": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "摘要"}]}},
+            completed()])
+        result = stream.finish()
+        self.assertTrue(result["events"])
+
+    def test_echo_live_text_true_is_the_default_and_unchanged(self):
+        # Zero-regression: omitting echo_live_text keeps today's behavior
+        # (every other test in this class constructs RawResponsesStream
+        # with two positional args only).
+        op = self.op()
+        stream = RawResponsesStream(op, "req-default")
+        self.feed_all(stream, [added(0), delta(0, "甲"), done(0, "甲"), completed()])
+        stream.finish()
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertTrue([e for e in items if e["type"] == "provider_text_delta"])
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class IsSubagentRequestTests(TestCase):
+    """pi_codex._is_subagent_request: identifies a spawned collaborator
+    thread's own request body by client_metadata["x-openai-subagent"] ==
+    "collab_spawn" (the real-container probe's confirmed marker), never by
+    any other shape -- a false negative only widens the main thread's
+    existing echo behavior to a collaborator request too (tolerated, see
+    pi_codex.py's own comment at the call site); a false positive would
+    wrongly suppress the main thread's own preview, which this must never
+    do for any body shape other than the exact confirmed marker.
+    """
+    def test_exact_marker_is_a_subagent_request(self):
+        self.assertTrue(pi_codex._is_subagent_request({"client_metadata": {"x-openai-subagent": "collab_spawn"}}))
+
+    def test_missing_client_metadata_is_not_a_subagent_request(self):
+        self.assertFalse(pi_codex._is_subagent_request({}))
+
+    def test_client_metadata_without_the_marker_is_not_a_subagent_request(self):
+        self.assertFalse(pi_codex._is_subagent_request({"client_metadata": {"thread_id": "root-thread"}}))
+
+    def test_non_dict_client_metadata_is_not_a_subagent_request(self):
+        self.assertFalse(pi_codex._is_subagent_request({"client_metadata": "not-a-dict"}))
+
+    def test_wrong_value_for_the_marker_key_is_not_a_subagent_request(self):
+        self.assertFalse(pi_codex._is_subagent_request({"client_metadata": {"x-openai-subagent": "something-else"}}))
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -1734,3 +1932,47 @@ class EngineWorkerIngestTests(runtime_fixture.PiRuntimeTests):
         answer = [e["data"] for e in items if e["type"] == "assistant_message"][0]
         self.assertNotIn("messageId", answer)
         self.assertEqual(answer["text"], "未经旁路的回答")
+
+    def test_codex_subagent_event_keeps_only_tool_status_receiver_count_and_prompt(self):
+        # Batch 2 item 5: one event per collab_tool_call item.started/
+        # item.completed, never the collaborator's own agents_states or
+        # thread ids (backend/pi_runner/codex.py's map_event already strips
+        # those; this is Django's own, independent re-check of the shape it
+        # actually stores).
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        page = self.events_page(op, {"type": "codex_subagent", "tool": "spawn_agent",
+            "status": "completed", "receiverCount": 2, "prompt": "子任务原文"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        subagent = [e["data"] for e in items if e["type"] == "subagent"][0]
+        self.assertEqual(subagent, {"tool": "spawn_agent", "status": "completed", "receiverCount": 2, "prompt": "子任务原文"})
+
+    def test_codex_subagent_prompt_truncated_to_500_independently_of_the_runner(self):
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        long_prompt = "p" * 900
+        page = self.events_page(op, {"type": "codex_subagent", "tool": "wait_agent",
+            "status": "completed", "receiverCount": 1, "prompt": long_prompt})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        subagent = [e["data"] for e in items if e["type"] == "subagent"][0]
+        self.assertEqual(len(subagent["prompt"]), 500)
+        self.assertEqual(subagent["prompt"], long_prompt[:500])
+
+    def test_codex_subagent_missing_or_malformed_fields_become_null_or_default(self):
+        from . import pi_worker as worker
+        op, _ = self.codex_running()
+        page = self.events_page(op, {"type": "codex_subagent", "tool": 123, "status": None, "receiverCount": "not-an-int"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        subagent = [e["data"] for e in items if e["type"] == "subagent"][0]
+        self.assertEqual(subagent, {"tool": None, "status": None, "receiverCount": 0, "prompt": None})
+
+    def test_codex_subagent_never_recorded_for_a_pi_session(self):
+        from . import pi_worker as worker
+        op, _ = self.running()
+        page = self.events_page(op, {"type": "codex_subagent", "tool": "spawn_agent", "status": "completed"})
+        worker.ingest(op, page)
+        items = service.events(op.session_id, {"after": "0"}, self.owner)["items"]
+        self.assertFalse([e for e in items if e["type"] == "subagent"])
