@@ -150,6 +150,51 @@ class MapEventTests(unittest.TestCase):
                                        'server': 'teruisi', 'arguments': {'a': 1},
                                        'result': {'content': [{'type': 'text', 'text': 'ok'}]}, 'error': None, 'status': 'completed'}])
 
+    def test_collab_tool_call_started_and_completed(self):
+        # Batch 2 item 5: real shape confirmed against codex-cli 0.172.0
+        # (containers/pi-agent/run_codex_batch2_probe*.py, 2026-12-07).
+        started = map_event({'type': 'item.started', 'item': {
+            'id': 'item_0', 'type': 'collab_tool_call', 'tool': 'spawn_agent',
+            'sender_thread_id': 'root-thread', 'receiver_thread_ids': [], 'prompt': 'sub-agent task', 'agents_states': {}, 'status': 'in_progress'}})
+        self.assertEqual(started, [{'type': 'codex_subagent', 'tool': 'spawn_agent', 'status': 'in_progress',
+                                     'receiverCount': 0, 'prompt': 'sub-agent task'}])
+        completed = map_event({'type': 'item.completed', 'item': {
+            'id': 'item_0', 'type': 'collab_tool_call', 'tool': 'spawn_agent', 'sender_thread_id': 'root-thread',
+            'receiver_thread_ids': ['sub-thread-1'], 'prompt': 'sub-agent task',
+            'agents_states': {'sub-thread-1': {'status': 'pending_init', 'message': None}}, 'status': 'completed'}})
+        self.assertEqual(completed, [{'type': 'codex_subagent', 'tool': 'spawn_agent', 'status': 'completed',
+                                       'receiverCount': 1, 'prompt': 'sub-agent task'}])
+
+    def test_collab_tool_call_never_forwards_agents_states_or_receiver_thread_ids(self):
+        out = map_event({'type': 'item.completed', 'item': {
+            'type': 'collab_tool_call', 'tool': 'wait_agent', 'receiver_thread_ids': ['t1', 't2'],
+            'agents_states': {'t1': {'status': 'completed', 'message': 'THE SUBAGENT FINAL ANSWER TEXT'}}, 'status': 'completed'}})
+        self.assertEqual(out, [{'type': 'codex_subagent', 'tool': 'wait_agent', 'status': 'completed', 'receiverCount': 2, 'prompt': None}])
+        serialized = str(out)
+        self.assertNotIn('THE SUBAGENT FINAL ANSWER TEXT', serialized)
+        self.assertNotIn('t1', serialized)
+
+    def test_collab_tool_call_prompt_truncated_to_500(self):
+        out = map_event({'type': 'item.started', 'item': {'type': 'collab_tool_call', 'tool': 'spawn_agent', 'prompt': 'x' * 900, 'status': 'in_progress'}})
+        self.assertEqual(len(out[0]['prompt']), 500)
+
+    def test_collab_tool_call_non_list_receiver_thread_ids_becomes_zero(self):
+        out = map_event({'type': 'item.completed', 'item': {'type': 'collab_tool_call', 'tool': 'send_input', 'receiver_thread_ids': 'not-a-list', 'status': 'completed'}})
+        self.assertEqual(out[0]['receiverCount'], 0)
+
+    def test_collab_tool_call_missing_prompt_stays_none(self):
+        out = map_event({'type': 'item.completed', 'item': {'type': 'collab_tool_call', 'tool': 'close_agent', 'status': 'completed'}})
+        self.assertIsNone(out[0]['prompt'])
+
+    def test_collab_tool_call_tool_field_passed_through_verbatim_even_when_not_the_function_name(self):
+        # Real-container probe (2026-12-07, run_codex_batch2_probe_wait.py)
+        # found wait_agent's own call surfaces here as tool:"wait", not
+        # "wait_agent" -- map_event never special-cases by value, it is a
+        # pure pass-through; this pins that regardless of whether the
+        # string happens to match a CODEX_MULTI_AGENT_TOOLS function name.
+        out = map_event({'type': 'item.completed', 'item': {'type': 'collab_tool_call', 'tool': 'wait', 'status': 'completed'}})
+        self.assertEqual(out[0]['tool'], 'wait')
+
     def test_file_change_completed_caps_at_50_changes(self):
         changes = [{'path': f'/workspace/outputs/f{i}.txt', 'kind': 'created'} for i in range(80)]
         out = map_event({'type': 'item.completed', 'item': {'type': 'file_change', 'changes': changes}})

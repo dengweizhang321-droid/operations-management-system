@@ -200,6 +200,39 @@ def map_event(event):
                          'server': item.get('server'), 'arguments': item.get('arguments'),
                          'result': item.get('result'), 'error': item.get('error'), 'status': item.get('status')}]
             return []
+        if item_type == 'collab_tool_call':
+            # Batch 2 item 5 (task brief): one subagent event per
+            # item.started/item.completed, carrying only tool, status, the
+            # *count* of receiver_thread_ids (never the thread ids
+            # themselves -- those are Codex-internal identifiers, not
+            # something the UI needs to show or Django needs to store),
+            # and a truncated prompt preview. Real-container probe
+            # (2026-12-07, containers/pi-agent/run_codex_batch2_probe*.py)
+            # confirmed the exact item shape: {id, type:'collab_tool_call',
+            # tool, sender_thread_id, receiver_thread_ids, prompt,
+            # agents_states, status}; `tool` is usually the collaborator
+            # namespace function name (spawn_agent/send_input/close_agent/
+            # resume_agent per CODEX_MULTI_AGENT_TOOLS in backend/
+            # ai_assistant/pi_codex.py), but not always verbatim -- the same
+            # probe found wait_agent's own call surfaces here as "wait", a
+            # shorter internal label, not the function name. Passed through
+            # untouched either way: this module never special-cases by
+            # value, only the frontend's display label mapping (app/
+            # ai-pi-agent-view.tsx's CODEX_SUBAGENT_TOOL_LABELS) needs to
+            # know both spellings exist. `agents_states` -- which carries
+            # each receiver's own completed `message` text once a
+            # wait_agent call returns it (confirmed by the same probe) --
+            # is deliberately never forwarded here: a spawned
+            # collaborator's own answer text is not reviewed/bounded
+            # content the way exec_command's output or an assistant_message
+            # already is, and the task brief only ever asks for tool/
+            # status/receiver count/prompt preview, never the collaborator
+            # replies themselves.
+            receivers = item.get('receiver_thread_ids')
+            return [{'type': 'codex_subagent', 'tool': item.get('tool') if isinstance(item.get('tool'), str) else None,
+                     'status': item.get('status') if isinstance(item.get('status'), str) else None,
+                     'receiverCount': len(receivers) if isinstance(receivers, list) else 0,
+                     'prompt': _truncate(item.get('prompt'), _NOTICE_MESSAGE_TRUNCATE) if item.get('prompt') is not None else None}]
         if item_type == 'file_change' and kind == 'item.completed':
             changes = item.get('changes')
             return [{'type': 'tool_execution_end', 'toolName': 'file_change',
