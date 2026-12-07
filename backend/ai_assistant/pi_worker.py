@@ -621,7 +621,19 @@ def _settle_codex_follow_up(op, *, succeeded):
     try:
         with mutation():
             current_session = PiSession.objects.select_for_update().get(pk=session.id)
-            service.event(current_session, "notice", {"message": f"排队消息已丢弃：{reason}"[:500]})
+            # S1 (reviewer finding, 2026-12-07): same reasoning as
+            # pi_service.discard_codex_follow_up's own notice -- `queued`
+            # was already popped above (take_codex_follow_up), so service.
+            # prompt() never ran far enough to create a new PiOperation
+            # (it raised, or the frozen-session check above raised, before
+            # that call), meaning no operation will ever carry this exact
+            # clientRequestId for the frontend's reconcilePiPending to
+            # match against. Carrying it on the notice lets the frontend
+            # clear that one pending entry directly instead of leaving it
+            # stuck.
+            discarded_client_request_id = queued.get("clientRequestId") if isinstance(queued, dict) else None
+            service.event(current_session, "notice", {"message": f"排队消息已丢弃：{reason}"[:500],
+                **({"discardedClientRequestId": discarded_client_request_id} if discarded_client_request_id else {})})
     except Exception:
         logging.getLogger(__name__).exception(
             "pi_worker failed to record dropped-follow-up notice for session %s", session.id)

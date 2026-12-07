@@ -57,12 +57,30 @@ export function piScopeFromDraft(draft: Record<"warehouses" | "channels" | "plat
   if (!Object.values(draft).some(value => value.trim())) return undefined;
   return Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, value.trim() ? [...new Set(value.split(/[,，\n]/).map(v => v.trim()).filter(Boolean))] : inherited?.[key as keyof typeof draft] ?? []]));
 }
-export function reconcilePiPending(pending: PiPending[], detail: PiDetail) {
+// S1 (reviewer finding, 2026-12-07): `events` is optional and, when given,
+// is checked for a "notice" event carrying data.discardedClientRequestId
+// (pi_service.discard_codex_follow_up / pi_worker._settle_codex_follow_up,
+// batch 2 item 6) -- the one way a queued-then-discarded Codex follow-up
+// message ever resolves for a pending entry's own clientRequestId: a
+// discarded queue entry never becomes a PiOperation (unlike a resumed one,
+// which reuses the same clientRequestId and is already matched by the
+// detail.operations check below), so without this check that pending entry
+// -- and the composer lock it holds -- would never clear at all, even
+// after a refresh (the entry is itself persisted to localStorage). Callers
+// that already have the queued message cleared some other way (the mutate()
+// queued:true/replaced fast path, below) can omit `events` entirely; this
+// check is this function's only way to catch a discard the caller's own
+// POST response was never around to see (tab closed/refreshed mid-wait).
+export function reconcilePiPending(pending: PiPending[], detail: PiDetail, events?: PiEvent[]) {
+  const discardedClientRequestIds = new Set((events ?? [])
+    .filter(event => event.type === "notice" && typeof event.data.discardedClientRequestId === "string")
+    .map(event => event.data.discardedClientRequestId as string));
   return pending.filter(item => !(
     item.kind === "create" && detail.session.createClientRequestId === item.clientRequestId
     || item.sessionId === detail.session.id && detail.operations.some(op => op.clientRequestId === item.clientRequestId)
     || item.sessionId === detail.session.id && detail.files.some(file => file.clientRequestId === item.clientRequestId)
     || item.sessionId === detail.session.id && detail.controlRequests?.some(control => control.clientRequestId === item.clientRequestId && control.status === "completed")
+    || item.sessionId === detail.session.id && discardedClientRequestIds.has(item.clientRequestId)
   ));
 }
 class PiRequestError extends Error {
@@ -368,7 +386,23 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         for (const operation of snapshot.operations) {
           if (operation.clientRequestId && submittedMessages.current[operation.clientRequestId] !== undefined) { clearSubmittedDraft(submittedMessages.current[operation.clientRequestId]); delete submittedMessages.current[operation.clientRequestId]; }
         }
-        const remaining = reconcilePiPending(pendingRef.current, snapshot);
+        // S1 (reviewer finding, 2026-12-07): a queued Codex follow-up that
+        // gets discarded (stop/fail/freeze, never resumed) carries its own
+        // clientRequestId on the resulting "notice" event
+        // (data.discardedClientRequestId) -- the only signal for it, since
+        // a discarded entry never becomes a PiOperation. Cleared here the
+        // same way a settled operation's own submittedMessages entry is
+        // cleared just above, so a draft re-submitted after this exact
+        // discard is never silently swallowed by clearSubmittedDraft's own
+        // "still matches what was submitted" check against stale text.
+        for (const event of page.items) {
+          const discardedClientRequestId = event.type === "notice" && typeof event.data.discardedClientRequestId === "string" ? event.data.discardedClientRequestId : null;
+          if (discardedClientRequestId && submittedMessages.current[discardedClientRequestId] !== undefined) {
+            clearSubmittedDraft(submittedMessages.current[discardedClientRequestId]);
+            delete submittedMessages.current[discardedClientRequestId];
+          }
+        }
+        const remaining = reconcilePiPending(pendingRef.current, snapshot, page.items);
         if (remaining.length !== pendingRef.current.length) persistPending(remaining);
         setEvents(items => mergePiEvents(environmentChanged ? [] : items, page.items));
         setEventsCaughtUp(!page.hasMore);
@@ -423,7 +457,28 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       persistPending([...pendingRef.current, intent]); persisted = true;
       if (kind === "message" && typeof payload.message === "string") submittedMessages.current[intent.clientRequestId] = payload.message;
       const result = await piJson<T>(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...payload, clientRequestId: intent.clientRequestId }) });
-      if (kind === "create" || kind === "file") persistPending(pendingRef.current.filter(item => item.clientRequestId !== intent.clientRequestId));
+      // S1 (reviewer finding, 2026-12-07): a queued Codex follow-up POST
+      // (pi_service._queue_codex_follow_up, batch 2 item 6) returns
+      // {queued:true} instead of a new operation -- it is never matched by
+      // reconcilePiPending's own detail.operations check (there is no new
+      // operation; the message is attached to the operation already
+      // running), so without this the pending entry here would stay set
+      // until a "notice" event eventually discards it (if it ever does:
+      // stop/fail/freeze all discard it, but a clean resume never writes
+      // any notice at all -- it simply becomes a real operation later,
+      // which also fails to match *this* clientRequestId once the resumed
+      // prompt() reuses the *original* queued message's own id, not this
+      // one). Either way, a queued POST's own pending entry has done its
+      // one job (durably recording that this exact POST was sent and
+      // accepted) the moment this response arrives; the composer must
+      // unlock immediately so the user is never stuck even if the
+      // follow-up itself is later discarded in the background, or
+      // replaced by a newer queued message (a caller's own replace of a
+      // *different*, earlier intent.clientRequestId already stuck here --
+      // see queueMode handling below).
+      if (kind === "create" || kind === "file" || (kind === "message" && result && typeof result === "object" && "queued" in result && (result as { queued?: boolean }).queued)) {
+        persistPending(pendingRef.current.filter(item => item.clientRequestId !== intent.clientRequestId));
+      }
       return result;
     } catch (cause) {
       if (!persisted) { setStorageReady(false); setError("无法持久化请求凭据，未发送。请恢复本机存储后再操作。"); }

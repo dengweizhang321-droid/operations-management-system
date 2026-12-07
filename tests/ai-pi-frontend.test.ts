@@ -44,6 +44,39 @@ test("Pi recovery only reconciles the exact durable request and keeps unknown op
   assert.deepEqual(mergePiEvents([event(2, "old")], [event(1, "first"), event(2, "canonical")]).map(item => item.data.text), ["first", "canonical"]);
 });
 
+test("Pi queued Codex follow-up discard notice clears the exact pending entry, scoped to its own session, never a bare no-events regression", () => {
+  // S1 (reviewer finding, 2026-12-07): a queued Codex follow-up message
+  // (pi_service._queue_codex_follow_up) never becomes a PiOperation when
+  // it is later discarded (stop/fail/freeze) rather than resumed -- the
+  // only signal reconcilePiPending has for that case is a "notice" event
+  // carrying data.discardedClientRequestId. Without the `events` argument
+  // (every pre-existing call site/test above), behavior must stay exactly
+  // what it was -- a notice with no matching operation/file/control must
+  // never clear a pending entry on its own.
+  const pending: PiPending[] = [
+    { kind: "message", sessionId: "s1", clientRequestId: "queued-1" },
+    { kind: "message", sessionId: "s2", clientRequestId: "queued-same-id-other-session" },
+  ];
+  const detail = { session: { id: "s1", title: "", status: "running", epoch: 1, generation: 1, updatedAt: "" }, operations: [], files: [] };
+  const notice = (clientRequestId: string): PiEvent => ({ eventSeq: 1, type: "notice", operationId: "op1", data: { message: "排队消息已丢弃：本轮已停止", discardedClientRequestId: clientRequestId }, createdAt: "" });
+  // No events argument at all: identical to every pre-existing call site --
+  // neither entry is cleared merely because the operation list is empty.
+  assert.deepEqual(reconcilePiPending(pending, detail), pending);
+  // A notice for a clientRequestId that is not pending at all changes nothing.
+  assert.deepEqual(reconcilePiPending(pending, detail, [notice("not-pending")]), pending);
+  // A notice naming queued-1 clears only that entry, in session s1 -- the
+  // second entry (a different session, s2) that happens to carry the exact
+  // same clientRequestId string by coincidence is session-scoped and must
+  // survive untouched (every other reconcilePiPending check above already
+  // scopes by item.sessionId === detail.session.id the same way).
+  assert.deepEqual(reconcilePiPending(pending, detail, [notice("queued-1")]), pending.slice(1));
+  // A non-"notice" event, or a notice with no discardedClientRequestId at
+  // all (every ordinary Codex config/deprecation notice, batch 1 item 2),
+  // must never be treated as a discard signal.
+  assert.deepEqual(reconcilePiPending(pending, detail, [{ eventSeq: 1, type: "notice", operationId: "op1", data: { message: "一条普通提示" }, createdAt: "" }]), pending);
+  assert.deepEqual(reconcilePiPending(pending, detail, [{ eventSeq: 1, type: "status", operationId: "op1", data: { discardedClientRequestId: "queued-1" }, createdAt: "" }]), pending);
+});
+
 test("Pi public paths are exact and all reads use their writer owner", async () => {
   for (const suffix of paths) {
     const path = `/api/ai/pi/${suffix}`;

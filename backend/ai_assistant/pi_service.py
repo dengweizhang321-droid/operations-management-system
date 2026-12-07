@@ -505,7 +505,18 @@ def discard_codex_follow_up(operation, reason, *, session=None):
         with mutation():
             from .pi_models import PiSession
             row = session if session is not None else PiSession.objects.select_for_update().get(pk=operation.session_id)
-            event(row, "notice", {"message": f"排队消息已丢弃：{reason}"[:500]})
+            # S1 (reviewer finding, 2026-12-07): carries the discarded
+            # message's own clientRequestId (the one _queue_codex_follow_up
+            # stored at queue time -- the exact id the frontend's own
+            # mutate() minted and persisted to its pending-request ledger
+            # before the original POST) so the frontend can clear that
+            # specific pending entry on this notice alone, without ever
+            # needing a PiOperation row to appear for it (one never will:
+            # a discarded queue entry, unlike a resumed one, never becomes
+            # an operation at all).
+            discarded_client_request_id = popped.get("clientRequestId") if isinstance(popped, dict) else None
+            event(row, "notice", {"message": f"排队消息已丢弃：{reason}"[:500],
+                **({"discardedClientRequestId": discarded_client_request_id} if discarded_client_request_id else {})})
     except Exception:
         import logging
         logging.getLogger(__name__).exception(
