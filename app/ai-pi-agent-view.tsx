@@ -515,10 +515,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       // {queued:true} instead of 409, so this is the one call site that can
       // safely always submit for Codex, active or not.
       if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
-      const result = await mutate<{ queued?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+      const result = await mutate<{ queued?: boolean; replaced?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
       if (result && selectedRef.current === id) {
         setDraft(""); setFileIds([]); setBusinessActions([]);
-        if (result.queued) setNotice("已排队，本轮结束后处理。");
+        // Suggestion item (2026-12-07 review): distinguishes a fresh queue
+        // from one that overwrote an already-pending message.
+        if (result.queued) setNotice(result.replaced ? "已替换上一条排队消息。" : "已排队，本轮结束后处理。");
       }
       return;
     }
@@ -792,7 +794,20 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // again (also reflects live provider capability, which the model catalog
   // entry alone cannot). Applies to both engines; a session that already
   // has an operation is unaffected either way.
-  const rawThinkingLevels = (!latest && selectedPiModel?.supportedThinkingLevels?.length)
+  //
+  // Review fix: gated on "no prompt-kind operation has ever been sent" --
+  // not on `!latest` (operations[0]) -- because operations[0] can be a
+  // workspace:compact control operation (pi_workspace.py's own
+  // _new_operation, used for the wake/reset/compact controls) that already
+  // bound workspace.model_id without any prompt ever having been sent.
+  // That binding makes status.supported authoritative the same way a real
+  // prompt would, so falling back to the dropdown's own selection in that
+  // case would show the wrong (pre-bind) levels instead. Codex sessions
+  // never issue workspace:compact at all (not in CODEX_ALLOWED_COMMANDS),
+  // so this only ever changes behavior for a Pi session whose first
+  // operation happens to be a control rather than a prompt.
+  const hasPromptOperation = detail?.operations.some(op => op.kind === "prompt") ?? false;
+  const rawThinkingLevels = (!hasPromptOperation && selectedPiModel?.supportedThinkingLevels?.length)
     ? selectedPiModel.supportedThinkingLevels
     : status?.supported?.length ? status.supported : (selectedPiModel?.supportedThinkingLevels ?? []);
   // Codex sessions only offer levels Codex itself supports, intersected with
