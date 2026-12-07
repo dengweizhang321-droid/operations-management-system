@@ -353,6 +353,32 @@ def ingest(op, result):
                 service.event(session, "workspace_ui", effect, current)
             elif kind == "error":
                 service.event(session, "error", {"code": "pi_agent_error"}, current)
+            elif kind == "codex_notice" and codex_session:
+                # Batch 1 item 2 (contract section 8): a config/deprecation/
+                # model-rerouted or transient top-level notice from Codex
+                # 0.172.0 -- never a turn failure (map_event/CodexSession
+                # already keep this out of self.error/self.phase). Recorded
+                # as its own event type so the frontend can label it
+                # "提示" instead of "执行异常"; gated on codex_session even
+                # though the Runner only ever emits this kind for a
+                # CodexSession, matching this function's existing
+                # codex_session gate on every other Codex-only event shape.
+                message = data.get("message")
+                _NOTICE_MESSAGE_LIMIT = 500
+                service.event(session, "notice", {
+                    "message": (message if isinstance(message, str) else "")[:_NOTICE_MESSAGE_LIMIT]}, current)
+            elif kind == "codex_reasoning_summary" and codex_session:
+                # Batch 1 item 3 (contract section 8): the model's own
+                # reasoning *summary* text for this turn -- never the raw/
+                # original reasoning, never encrypted_content. Recorded as
+                # its own event type ("reasoning_summary", avoiding the
+                # thinking*/reasoning_content names server.py's own
+                # public_value filter drops) so the frontend can label it
+                # "思考摘要" and render it with AiMarkdown.
+                message = data.get("message")
+                _REASONING_SUMMARY_LIMIT = 4000
+                service.event(session, "reasoning_summary", {
+                    "message": (message if isinstance(message, str) else "")[:_REASONING_SUMMARY_LIMIT]}, current)
             elif kind == "codex_usage":
                 # Contract 4.7: "只作展示" -- no billing happens here (that
                 # already happened in pi_codex.model_relay, contract 4.2

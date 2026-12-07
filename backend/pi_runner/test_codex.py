@@ -90,9 +90,27 @@ class MapEventTests(unittest.TestCase):
     def test_turn_started(self):
         self.assertEqual(map_event({'type': 'turn.started'}), [{'type': 'agent_start'}])
 
-    def test_reasoning_item_never_falls_to_disk(self):
-        for kind in ('item.started', 'item.updated', 'item.completed'):
+    def test_reasoning_item_never_falls_to_disk_except_its_completed_summary(self):
+        # Batch 1 item 3: the raw/original reasoning text never falls to
+        # disk at any point in its lifecycle (started/updated, or a
+        # completed item with no text at all) -- only a *non-empty*
+        # completed summary becomes a codex_reasoning_summary event, never
+        # anything carrying encrypted_content or the original reasoning.
+        for kind in ('item.started', 'item.updated'):
             self.assertEqual(map_event({'type': kind, 'item': {'type': 'reasoning', 'text': 'thinking...'}}), [])
+        self.assertEqual(map_event({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': None}}), [])
+        self.assertEqual(map_event({'type': 'item.completed', 'item': {'type': 'reasoning'}}), [])
+        self.assertEqual(map_event({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': ''}}), [])
+
+    def test_reasoning_item_completed_with_summary_text_maps_to_reasoning_summary(self):
+        out = map_event({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': '**Checking 30-day trend**'}})
+        self.assertEqual(out, [{'type': 'codex_reasoning_summary', 'message': '**Checking 30-day trend**'}])
+
+    def test_reasoning_summary_text_truncated_to_4000(self):
+        long_text = 'x' * 5000
+        out = map_event({'type': 'item.completed', 'item': {'type': 'reasoning', 'text': long_text}})
+        self.assertEqual(len(out[0]['message']), 4000)
+        self.assertEqual(out[0]['message'], long_text[:4000])
 
     def test_command_execution_started(self):
         out = map_event({'type': 'item.started', 'item': {'type': 'command_execution', 'id': 'c1', 'command': 'ls -la'}})
@@ -151,11 +169,24 @@ class MapEventTests(unittest.TestCase):
         out = map_event({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': None}})
         self.assertEqual(out, [{'type': 'assistant_message', 'text': ''}])
 
-    def test_item_error_completed_never_persists_message(self):
-        out = map_event({'type': 'item.completed', 'item': {'type': 'error', 'message': 'secret path /etc/shadow'}})
-        self.assertEqual(out, [{'type': 'error', 'code': 'codex_item_error'}])
-        self.assertNotIn('message', out[0])
-        self.assertNotIn('secret', json.dumps(out))
+    def test_item_error_completed_maps_to_codex_notice_not_error(self):
+        # Batch 1 item 2: an item-level error (config/deprecation/
+        # model-rerouted) is a notice, not a turn failure -- the message
+        # itself now travels (truncated), since 0.172.0 config/deprecation
+        # text is meant to be user-visible (contract section 8).
+        out = map_event({'type': 'item.completed', 'item': {'type': 'error', 'message': 'Model metadata for `operation-model` not found'}})
+        self.assertEqual(out, [{'type': 'codex_notice', 'message': 'Model metadata for `operation-model` not found'}])
+
+    def test_item_error_message_truncated_to_500(self):
+        long_message = 'x' * 600
+        out = map_event({'type': 'item.completed', 'item': {'type': 'error', 'message': long_message}})
+        self.assertEqual(out[0]['type'], 'codex_notice')
+        self.assertEqual(len(out[0]['message']), 500)
+        self.assertEqual(out[0]['message'], long_message[:500])
+
+    def test_item_error_non_string_message_becomes_empty_string(self):
+        out = map_event({'type': 'item.completed', 'item': {'type': 'error', 'message': None}})
+        self.assertEqual(out, [{'type': 'codex_notice', 'message': ''}])
 
     def test_unknown_item_type_is_unmapped(self):
         out = map_event({'type': 'item.completed', 'item': {'type': 'something_new'}})
@@ -188,9 +219,26 @@ class MapEventTests(unittest.TestCase):
         out = map_event({'type': 'turn.completed', 'usage': None})
         self.assertEqual(out, [{'type': 'codex_usage', 'usage': {}}])
 
-    def test_turn_failed_and_bare_error_both_set_codex_turn_failed(self):
+    def test_turn_failed_sets_codex_turn_failed(self):
         self.assertEqual(map_event({'type': 'turn.failed'}), [{'type': 'error', 'code': 'codex_turn_failed'}])
-        self.assertEqual(map_event({'type': 'error'}), [{'type': 'error', 'code': 'codex_turn_failed'}])
+
+    def test_bare_top_level_error_is_a_notice_not_a_turn_failure(self):
+        # Batch 1 item 2 (contract section 8): a bare top-level `error`
+        # event (e.g. "Reconnecting..." during a retry) is never itself a
+        # turn failure in codex-cli 0.172.0 -- only turn.failed is. This
+        # used to share codex_turn_failed with turn.failed; now it is a
+        # notice instead, same as an item-level error.
+        out = map_event({'type': 'error', 'message': 'Reconnecting...'})
+        self.assertEqual(out, [{'type': 'codex_notice', 'message': 'Reconnecting...'}])
+
+    def test_bare_top_level_error_without_message_becomes_empty_string(self):
+        out = map_event({'type': 'error'})
+        self.assertEqual(out, [{'type': 'codex_notice', 'message': ''}])
+
+    def test_bare_top_level_error_message_truncated_to_500(self):
+        long_message = 'y' * 600
+        out = map_event({'type': 'error', 'message': long_message})
+        self.assertEqual(len(out[0]['message']), 500)
 
     def test_unknown_top_level_type_is_unmapped_and_truncated_to_64(self):
         long_type = 'x' * 200
@@ -247,6 +295,57 @@ class CodexSessionBindTests(CodexTestCase):
         session = self.make_session()
         with self.assertRaisesRegex(ValueError, 'invalid_gateway_binding'):
             session.bind({'url': 'http://wrong'}, {'contextWindow': 1000, 'maxTokens': 100})
+
+    def test_bind_falls_back_to_thinking_level_when_reasoning_effort_absent(self):
+        # Batch 1 item 5: Django's own model_binding sends 'thinkingLevel',
+        # never 'reasoningEffort' -- this is the field CodexSession must
+        # actually read for model_reasoning_effort to ever reach argv.
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'thinkingLevel': 'high'})
+        self.assertEqual(session.model['reasoningEffort'], 'high')
+
+    def test_bind_reasoning_effort_wins_over_thinking_level_when_both_present(self):
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'reasoningEffort': 'low', 'thinkingLevel': 'high'})
+        self.assertEqual(session.model['reasoningEffort'], 'low')
+
+    def test_bind_ignores_thinking_level_outside_the_five_codex_efforts(self):
+        # 'off'/'max' are real Pi thinkingLevel values but not ones Codex
+        # itself recognizes as model_reasoning_effort -- contract: "只接受
+        # minimal/low/medium/high/xhigh，其余忽略", not a rejection.
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'thinkingLevel': 'off'})
+        self.assertNotIn('reasoningEffort', session.model)
+
+    def test_bind_without_either_reasoning_key_has_no_reasoning_effort(self):
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100})
+        self.assertNotIn('reasoningEffort', session.model)
+
+    def test_bind_carries_supported_thinking_levels_through_for_the_model_catalog(self):
+        # Batch 1 item 4: turn_start.model.supportedThinkingLevels is what
+        # codex-host.mjs's per-turn model catalog JSON intersects against
+        # the five Codex-recognized efforts.
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'supportedThinkingLevels': ['off', 'low', 'medium', 'max']})
+        self.assertEqual(session.model['supportedThinkingLevels'], ['off', 'low', 'medium', 'max'])
+
+    def test_bind_ignores_malformed_supported_thinking_levels(self):
+        session = self.make_session()
+        gateway = {'url': session.broker.gateway_url, 'capability': 'x' * 32}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute'}):
+            session.bind(gateway, {'contextWindow': 1000, 'maxTokens': 100, 'supportedThinkingLevels': 'not-a-list'})
+        self.assertNotIn('supportedThinkingLevels', session.model)
 
 
 class ThreadIdOnceTests(CodexTestCase):
@@ -413,6 +512,30 @@ class ApplyRecordAndTurnLifecycleTests(CodexTestCase):
             'type': 'item.completed', 'item': {'type': 'error', 'message': 'tool blew up'}}}, None)
         self.assertIsNone(self.session.error)
         self.assertEqual(self.session.phase, 'dispatching')
+        with self.session.broker.ledger.lock:
+            rows = self.session.broker.ledger.db.execute(
+                "SELECT record FROM events WHERE workspace=?", (self.session.key,)).fetchall()
+        events = [decode(row[0]) for row in rows]
+        notice = next(e for e in events if e['type'] == 'codex_notice')
+        self.assertEqual(notice['message'], 'tool blew up')
+
+    def test_bare_top_level_error_record_does_not_fail_the_session_either(self):
+        turn_id = self.session.identity['operationId']
+        self.session._apply_record({'t': 'codex_event', 'turnId': turn_id, 'event': {'type': 'error', 'message': 'Reconnecting...'}}, None)
+        self.assertIsNone(self.session.error)
+        self.assertEqual(self.session.phase, 'dispatching')
+
+    def test_reasoning_summary_event_falls_to_disk_but_never_fails_the_session(self):
+        turn_id = self.session.identity['operationId']
+        self.session._apply_record({'t': 'codex_event', 'turnId': turn_id, 'event': {
+            'type': 'item.completed', 'item': {'type': 'reasoning', 'text': 'Checking the data...'}}}, None)
+        self.assertIsNone(self.session.error)
+        with self.session.broker.ledger.lock:
+            rows = self.session.broker.ledger.db.execute(
+                "SELECT record FROM events WHERE workspace=?", (self.session.key,)).fetchall()
+        events = [decode(row[0]) for row in rows]
+        summary = next(e for e in events if e['type'] == 'codex_reasoning_summary')
+        self.assertEqual(summary['message'], 'Checking the data...')
 
     def test_http_request_is_dispatched_to_bridge_request_on_its_own_thread(self):
         turn_id = self.session.identity['operationId']

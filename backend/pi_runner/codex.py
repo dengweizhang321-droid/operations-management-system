@@ -138,6 +138,18 @@ def set_engine_for_session(session, engine):
 
 _COMMAND_TRUNCATE = 4000
 _OUTPUT_TAIL_TRUNCATE = 8000
+# Batch 1 item 2 (contract section 8, "提示与失败区分"): an item-level error
+# (config warning/deprecation/model-rerouted) or a bare top-level `error`
+# event is never itself a turn failure in codex-cli 0.172.0 -- only
+# `turn.failed` is. Both map to this same non-error notice event instead of
+# `{'type':'error'}`, so CodexSession._apply_codex_event never sets
+# self.error for them (see its own comment on mapped_type=='error').
+_NOTICE_MESSAGE_TRUNCATE = 500
+# Batch 1 item 3 (contract section 8, "思考摘要"): the model's own reasoning
+# *summary* text (never the raw/original reasoning, never encrypted
+# content) -- capped well under pi_runner.server's own public_value filter
+# boundary and under the runner<->Django wire limits.
+_REASONING_SUMMARY_TRUNCATE = 4000
 
 
 def _truncate(text, limit, *, tail=False):
@@ -163,6 +175,10 @@ def map_event(event):
             return [{'type': 'codex_unmapped', 'codexType': _truncate(kind, 64)}]
         item_type = item.get('type')
         if item_type == 'reasoning':
+            if kind == 'item.completed':
+                text = item.get('text')
+                if isinstance(text, str) and text:
+                    return [{'type': 'codex_reasoning_summary', 'message': _truncate(text, _REASONING_SUMMARY_TRUNCATE)}]
             return []  # never falls to disk, matching Pi's own thinking-event handling
         if item_type == 'command_execution':
             if kind == 'item.started':
@@ -191,12 +207,30 @@ def map_event(event):
         if item_type == 'agent_message' and kind == 'item.completed':
             return [{'type': 'assistant_message', 'text': item.get('text') if isinstance(item.get('text'), str) else ''}]
         if item_type == 'error' and kind == 'item.completed':
-            return [{'type': 'error', 'code': 'codex_item_error'}]
+            # Batch 1 item 2: a config/deprecation/model-rerouted item-level
+            # error is a notice, never a turn failure -- the message itself
+            # is now allowed to travel (truncated), unlike the old
+            # codex_item_error mapping that deliberately dropped it; this is
+            # purposeful in 0.172.0 (ConfigWarning/DeprecationNotice text is
+            # meant to be user-visible), not a relaxation of a secret-path
+            # concern -- see codex_notice's own call site in Django (pi_
+            # worker.ingest), which is Codex-session-only.
+            message = item.get('message')
+            return [{'type': 'codex_notice', 'message': _truncate(message, _NOTICE_MESSAGE_TRUNCATE)}]
         return [{'type': 'codex_unmapped', 'codexType': _truncate(item_type, 64)}]
     if kind == 'turn.completed':
         return [{'type': 'codex_usage', 'usage': event.get('usage') if isinstance(event.get('usage'), dict) else {}}]
-    if kind in {'turn.failed', 'error'}:
+    if kind == 'turn.failed':
         return [{'type': 'error', 'code': 'codex_turn_failed'}]
+    if kind == 'error':
+        # Batch 1 item 2 (contract section 8): a bare top-level `error`
+        # event (e.g. "Reconnecting...", also seen mid-retry) is not itself
+        # a turn failure in codex-cli 0.172.0 -- only turn.failed is. This
+        # used to share the codex_turn_failed mapping with turn.failed;
+        # splitting it out here keeps a transient/informational top-level
+        # error from ever setting self.error, while turn.failed still does.
+        message = event.get('message')
+        return [{'type': 'codex_notice', 'message': _truncate(message, _NOTICE_MESSAGE_TRUNCATE)}]
     return [{'type': 'codex_unmapped', 'codexType': _truncate(kind, 64)}]
 
 
@@ -240,6 +274,8 @@ class CodexSession(Session):
     # -----------------------------------------------------------------
     # 3.3 capability binding -- no RPC, no container command.
     # -----------------------------------------------------------------
+    _REASONING_EFFORTS = {'minimal', 'low', 'medium', 'high', 'xhigh'}
+
     def _bind_settings(self, gateway, model=None, admission=None):
         from .admission import install, check
         if admission is not None:
@@ -251,10 +287,43 @@ class CodexSession(Session):
                 or any(type(model.get(k)) is not int or model[k] < 1 for k in ('contextWindow', 'maxTokens'))):
             raise ValueError('model_metadata_required')
         projected = {k: model[k] for k in ('contextWindow', 'maxTokens') if k in model}
-        if 'reasoningEffort' in model and model['reasoningEffort'] is not None:
-            if model['reasoningEffort'] not in {'minimal', 'low', 'medium', 'high', 'xhigh'}:
+        # Batch 1 item 5 (contract section 8, "思考档位生效"): Django's own
+        # model_binding (backend/ai_assistant/pi_native.py) sends the
+        # requested level under 'thinkingLevel', never 'reasoningEffort' --
+        # CodexSession used to only ever read the latter, which this
+        # workspace's own session.bind() call site never sends, so
+        # model_reasoning_effort was never actually put on the Codex argv
+        # (codex-host.mjs's buildConfigOverrideArgs). 'reasoningEffort' is
+        # still read first (and still wins) in case any future caller binds
+        # using that key directly -- 'thinkingLevel' is only consulted when
+        # 'reasoningEffort' is absent or None, never both at once. Values
+        # outside the five Codex-recognized efforts (e.g. Pi's own 'off'/
+        # 'max') are silently ignored here, exactly like the contract's "只
+        # 接受 minimal/low/medium/high/xhigh，其余忽略" -- not a rejection,
+        # since a 'thinkingLevel' this session doesn't yet support (off/max)
+        # is also not a shape error the way an explicit, out-of-range
+        # 'reasoningEffort' is (test_bind_rejects_unsupported_reasoning_
+        # effort's own 'max' case stays a hard ValueError for that key).
+        effort = model.get('reasoningEffort')
+        if effort is not None:
+            if effort not in self._REASONING_EFFORTS:
                 raise ValueError('unsupported_thinking_level')
-            projected['reasoningEffort'] = model['reasoningEffort']
+            projected['reasoningEffort'] = effort
+        else:
+            level = model.get('thinkingLevel')
+            if isinstance(level, str) and level in self._REASONING_EFFORTS:
+                projected['reasoningEffort'] = level
+        # Batch 1 item 4 (contract section 8, "模型参数"): carried through so
+        # turn_start.model.supportedThinkingLevels reaches codex-host.mjs's
+        # per-turn model catalog JSON (containers/pi-agent/codex-host.mjs's
+        # buildModelCatalog) -- never validated against the five Codex
+        # efforts here, since Django's own set (off/minimal/low/medium/
+        # high/xhigh/max, pi_workspace.effective_model) is a superset and
+        # the catalog builder itself is the one that intersects it with
+        # what Codex recognizes.
+        supported = model.get('supportedThinkingLevels')
+        if isinstance(supported, list) and all(isinstance(level, str) for level in supported):
+            projected['supportedThinkingLevels'] = supported
         self.model = projected
         self.effective_model = dict(projected)
         self.gateway = gateway
@@ -462,11 +531,13 @@ class CodexSession(Session):
                 self.phase = 'running'
             elif mapped_type == 'codex_usage':
                 self.saw_turn_completed = True
-            # contract 3.6: only turn.failed/error (mapped code
-            # codex_turn_failed) sets the session-level error. A per-item
-            # error (codex_item_error) is reported as an event but does
-            # NOT by itself fail the whole turn -- the turn's own eventual
-            # turn_exit code is still the authority on the outcome.
+            # Contract section 8 (batch 1 item 2): only turn.failed (mapped
+            # code codex_turn_failed) sets the session-level error. A
+            # per-item error or a bare top-level `error` event is now mapped
+            # to codex_notice, not 'error' at all -- it is reported as an
+            # event but does NOT by itself fail the whole turn; the turn's
+            # own eventual turn_exit code is still the authority on the
+            # outcome.
             elif mapped_type == 'error' and mapped.get('code') == 'codex_turn_failed':
                 self.error = 'codex_turn_failed'
             self._last_event_seq = item['eventSeq']

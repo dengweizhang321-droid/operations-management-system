@@ -189,8 +189,9 @@ def tool_policy(tools, mcp_tool_names):
         # type == "namespace": only exactly one, and only the teruisi MCP
         # namespace (contract 4.2's "其它 namespace 一律拒绝，包括
         # multi_agent_v1" -- this is the second, Django-side line of
-        # defense behind config.toml's own `features.multi_agent=false`
-        # and `--disable multi_agent`, contract 2.3/7.1).
+        # defense behind config.toml's own `agents.enabled = false`
+        # (batch 1 item 2: replaces the now-deprecated `features.
+        # multi_agent=false`/`--disable multi_agent`, contract section 8).
         if namespace_seen or item.get("name") != CODEX_MCP_NAMESPACE:
             raise AiError("Codex 命名空间工具不被允许", "pi_codex_tool_rejected", 403)
         namespace_seen = True
