@@ -15,7 +15,12 @@ sandbox_mode = "danger-full-access"
 web_search = "disabled"
 project_doc_max_bytes = 0
 check_for_update_on_startup = false
-hide_agent_reasoning = true
+# Batch 1 item 3 (contract section 8, "思考摘要"): turned on so the
+# container's own --json event stream carries item.completed{type:
+# 'reasoning', text} (the model's own summary, never the raw/original
+# reasoning); model_reasoning_summary below asks the provider for one.
+hide_agent_reasoning = false
+model_reasoning_summary = "auto"
 developer_instructions = {{DEVELOPER_INSTRUCTIONS}}
 
 [model_providers.teruisi]
@@ -27,8 +32,20 @@ request_max_retries = 0
 stream_max_retries = 0
 stream_idle_timeout_ms = 3600000
 
+# Batch 1 item 2 (contract section 8): `[features].multi_agent` is
+# deprecated in codex-cli 0.172.0 -- using it now actually emits an
+# item.completed{type:'error'} deprecation notice every turn ("`[features].
+# multi_agent` is deprecated ... `[agents].enabled = false` disables
+# subagent tools...", confirmed against the real 0.172.0 binary). `[agents].
+# enabled = false` is the non-deprecated replacement: verified against the
+# same binary (--strict-config, a real Responses round trip) to produce no
+# error/deprecation item at all and a `tools` array with no
+# `multi_agent_v1` namespace -- the identical effect this [features] block
+# used to also list `multi_agent = false` for.
+[agents]
+enabled = false
+
 [features]
-multi_agent = false
 image_generation = false
 apps = false
 plugins = false

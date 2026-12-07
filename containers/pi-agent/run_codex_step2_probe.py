@@ -100,12 +100,18 @@ def main():
     turn_call_counts = {}
     turn_text_fragments = {}
 
+    # Batch 1 items 2/4: the real per-request `reasoning` object (effort/
+    # summary), recorded per call so the summary can assert the model
+    # catalog + bound thinkingLevel actually reached the provider request.
+    seen_reasoning = []
+
     def respond_responses(record):
         responses_call_count[0] += 1
         turn_id = record['turnId']
         turn_call_counts[turn_id] = turn_call_counts.get(turn_id, 0) + 1
         call_number = turn_call_counts[turn_id]
         body = record['body']
+        seen_reasoning.append(body.get('reasoning'))
         for tool in body.get('tools', []):
             if tool.get('type') == 'function':
                 seen_tools.add(tool.get('name'))
@@ -172,19 +178,28 @@ def main():
                 ]
                 write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
                 return
-        # Final answer: stream output_text deltas, then response.completed.
+        # Final answer: a reasoning summary item first (batch 1 item 3 --
+        # verifies the summary reaches the host's own codex_event output as
+        # item.completed{type:'reasoning', text}), then stream output_text
+        # deltas, then response.completed.
         final_text = 'the command printed ok'
         turn_text_fragments[turn_id] = final_text
+        reasoning_summary_text = '**Checking command result**\nThe command ran fine.'
         events = [
             {'event': 'response.created', 'data': {'type': 'response.created', 'response': {'id': response_id}}},
             {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 0,
-                'item': {'type': 'message', 'id': 'msg-1', 'role': 'assistant', 'content': []}}},
-            {'event': 'response.output_text.delta', 'data': {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'the command printed '}},
-            {'event': 'response.output_text.delta', 'data': {'type': 'response.output_text.delta', 'output_index': 0, 'delta': 'ok'}},
+                'item': {'type': 'reasoning', 'id': 'reasoning-1', 'summary': []}}},
             {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 0,
+                'item': {'type': 'reasoning', 'id': 'reasoning-1', 'summary': [{'type': 'summary_text', 'text': reasoning_summary_text}]}}},
+            {'event': 'response.output_item.added', 'data': {'type': 'response.output_item.added', 'output_index': 1,
+                'item': {'type': 'message', 'id': 'msg-1', 'role': 'assistant', 'content': []}}},
+            {'event': 'response.output_text.delta', 'data': {'type': 'response.output_text.delta', 'output_index': 1, 'delta': 'the command printed '}},
+            {'event': 'response.output_text.delta', 'data': {'type': 'response.output_text.delta', 'output_index': 1, 'delta': 'ok'}},
+            {'event': 'response.output_item.done', 'data': {'type': 'response.output_item.done', 'output_index': 1,
                 'item': {'type': 'message', 'id': 'msg-1', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': final_text}]}}},
             {'event': 'response.completed', 'data': {'type': 'response.completed', 'response': {'id': response_id,
-                'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': final_text}]}],
+                'output': [{'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': reasoning_summary_text}]},
+                           {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': final_text}]}],
                 'usage': {'input_tokens': 12, 'output_tokens': 6, 'total_tokens': 18}}}},
         ]
         write({'t': 'http_response', 'reqId': record['reqId'], 'status': 200, 'contentType': 'text/event-stream', 'events': events, 'part': 0, 'last': True})
@@ -244,9 +259,18 @@ def main():
     host_ready = wait_for(lambda r: r.get('t') == 'host_ready')
     print('\n=== host_ready ===', host_ready)
 
+    # Batch 1 items 2/4/5: reasoningEffort + supportedThinkingLevels here
+    # simulate what the fixed CodexSession._bind_settings now projects from
+    # Django's model_binding (contract section 8 item 5) -- this probe
+    # talks directly to codex-host.mjs, bypassing the runner, so it cannot
+    # exercise _bind_settings itself (covered instead by backend/pi_runner/
+    # test_codex.py's own CodexSessionBindTests); it can and does exercise
+    # codex-host.mjs's own consumption of that already-projected model dict
+    # (buildModelCatalog/buildConfigOverrideArgs).
     write({'t': 'turn_start', 'turnId': 'probe-turn-1', 'threadId': None,
         'prompt': 'Run `echo ok` using exec_command, then also call the teruisi_ping MCP tool once, then tell me the result in one sentence.',
-        'model': {'contextWindow': 128000, 'maxTokens': 4096}})
+        'model': {'contextWindow': 128000, 'maxTokens': 4096, 'reasoningEffort': 'medium',
+                  'supportedThinkingLevels': ['off', 'minimal', 'low', 'medium', 'high', 'max']}})
     wait_for(lambda r: r.get('t') == 'turn_exit' and r.get('turnId') == 'probe-turn-1', timeout=90)
     thread_id = thread_id_holder.get('probe-turn-1')
     print('\n=== turn 1 thread_id ===', thread_id)
@@ -291,6 +315,25 @@ def main():
     # /v1/models, /v1/responses/compact) would show up here, since the
     # forwarder's only non-local_reject routes are those two.
     print('local_reject paths (whitelist-boundary evidence for check d):', seen_local_rejects)
+    # Batch 1 items 2/4: with the model catalog in place and agents.enabled
+    # (not the deprecated features.multi_agent) suppressing subagents, no
+    # turn should ever see a "Model metadata ... not found" or
+    # "[features].multi_agent is deprecated" item.completed error.
+    item_errors = [r['event']['item'].get('message') for r in records if r.get('t') == 'codex_event'
+        and (r.get('event') or {}).get('type') == 'item.completed'
+        and (r['event'].get('item') or {}).get('type') == 'error']
+    print('item.completed error/notice messages (expect empty list, batch 1 items 2/4):', item_errors)
+    top_level_errors = [r['event'].get('message') for r in records if r.get('t') == 'codex_event'
+        and (r.get('event') or {}).get('type') == 'error']
+    print('top-level error-event messages (contract 8 notice path, informational):', top_level_errors)
+    print('reasoning object seen per responses call (batch 1 items 2/4/5):', seen_reasoning)
+    # Batch 1 item 3: the reasoning summary text emitted above must appear
+    # verbatim as an item.completed{type:'reasoning', text} codex_event,
+    # which is what CodexSession.map_event turns into codex_reasoning_summary.
+    reasoning_summaries = [r['event']['item'].get('text') for r in records if r.get('t') == 'codex_event'
+        and (r.get('event') or {}).get('type') == 'item.completed'
+        and (r['event'].get('item') or {}).get('type') == 'reasoning']
+    print('item.completed reasoning summaries seen (batch 1 item 3, expect the fake summary text):', reasoning_summaries)
     agent_messages = [r['event']['item']['text'] for r in records if r.get('t') == 'codex_event'
         and (r.get('event') or {}).get('type') == 'item.completed'
         and (r['event'].get('item') or {}).get('type') == 'agent_message']

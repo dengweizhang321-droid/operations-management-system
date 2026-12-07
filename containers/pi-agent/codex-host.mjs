@@ -84,13 +84,25 @@ export const DEVELOPER_INSTRUCTIONS = 'Business reads must use the teruisi MCP t
 // request body's own field, which Django's model_relay already sets
 // (section 4.2), so turn_start.model.maxTokens is intentionally not placed
 // on argv here -- doing so only produced the same "ignoring" warning.
+// Batch 1 item 2 (contract section 8, "提示与失败区分"): `features.multi_agent`
+// replaced with `agents.enabled` -- real-container probe (2026-12-07,
+// codex-cli 0.172.0, real Responses round trip via --strict-config) showed
+// `[features].multi_agent = false` now itself emits a per-turn
+// item.completed{type:'error'} deprecation notice ("`[features].multi_agent`
+// is deprecated ... `[agents].enabled = false` disables subagent tools even
+// when the model selects a subagent version, unless `[features].
+// multi_agent_v2` is enabled."), while `-c agents.enabled=false` (confirmed
+// both as a config.toml key and as a `-c` override) produces neither that
+// notice nor any other deprecation output, and the `tools` array sent to
+// the provider has no `multi_agent_v1` namespace in either case -- the same
+// effect, without the notice.
 const CLI_OVERRIDE_KEYS = [
   'web_search',
   'model_provider',
   'model_providers.teruisi.base_url',
   'model_providers.teruisi.request_max_retries',
   'model_providers.teruisi.stream_max_retries',
-  'features.multi_agent',
+  'agents.enabled',
   'features.image_generation',
   'project_doc_max_bytes',
   'mcp_servers.teruisi.tool_timeout_sec',
@@ -164,15 +176,19 @@ export function renderConfigToml({ port, developerInstructions }, templatePath =
 
 // Builds the `-c key=value` argv pairs that must be repeated every turn
 // (section 2.3). `model` carries the per-turn metadata the runner sends in
-// turn_start.model; only defined fields are emitted.
-export function buildConfigOverrideArgs({ port, model }) {
+// turn_start.model; only defined fields are emitted. `modelCatalogPath`
+// (batch 1 item 4) is the absolute path spawnTurn already wrote this turn's
+// buildModelCatalog() JSON to -- omitted entirely when not supplied (every
+// existing test that calls this function without it keeps getting exactly
+// the same argv as before this item).
+export function buildConfigOverrideArgs({ port, model, modelCatalogPath }) {
   const values = {
     web_search: 'disabled',
     model_provider: 'teruisi',
     'model_providers.teruisi.base_url': `http://127.0.0.1:${port}/v1`,
     'model_providers.teruisi.request_max_retries': 0,
     'model_providers.teruisi.stream_max_retries': 0,
-    'features.multi_agent': false,
+    'agents.enabled': false,
     'features.image_generation': false,
     project_doc_max_bytes: 0,
     'mcp_servers.teruisi.tool_timeout_sec': MCP_TOOL_TIMEOUT_SEC,
@@ -181,6 +197,7 @@ export function buildConfigOverrideArgs({ port, model }) {
   const args = [];
   for (const key of CLI_OVERRIDE_KEYS) args.push('-c', `${key}=${tomlValue(values[key])}`);
   args.push('-c', `developer_instructions=${tomlValue(DEVELOPER_INSTRUCTIONS)}`);
+  if (modelCatalogPath) args.push('-c', `model_catalog_json=${tomlValue(modelCatalogPath)}`);
   if (model) {
     if (model.contextWindow !== undefined) args.push('-c', `model_context_window=${Number(model.contextWindow)}`);
     // No model_max_output_tokens (or any spelling) exists in codex-cli
@@ -195,19 +212,80 @@ export function buildConfigOverrideArgs({ port, model }) {
   return args;
 }
 
+// Batch 1 item 4 (contract section 8, "模型参数"): the five reasoning
+// efforts codex-cli 0.172.0 itself recognizes in a model-catalog entry's
+// supported_reasoning_levels, same set buildConfigOverrideArgs already only
+// ever emits -c model_reasoning_effort for.
+const CODEX_REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+export const MODEL_CATALOG_SLUG = 'operation-model';
+
+// Builds the single-model `model_catalog_json` document (openai_models.rs's
+// ModelInfo shape, contract section 8/CODEX-PILOT.md section 8 "模型参数") for
+// one turn's `model`, confirmed against the real 0.172.0 binary
+// (--strict-config, a real Responses round trip: with this catalog in
+// place the per-turn "Model metadata for `operation-model` not found"
+// item.completed notice no longer appears, and the request body's own
+// `reasoning.effort`/`reasoning.summary` still reach the provider
+// unchanged). `baseInstructions` is read from the image-local file this
+// value always comes from (section 8's own requirement: "与 Codex 现在
+// fallback 时实际使用的基础提示词逐字一致") -- never typed inline here, so a
+// change to that text only ever means touching the one file it lives in.
+// `model.supportedThinkingLevels` (set by CodexSession._bind_settings) is
+// intersected with CODEX_REASONING_EFFORTS; a model with none of the five
+// (or no list at all) still gets a well-formed catalog entry, defaulting to
+// `['medium']` -- Codex itself requires at least one entry in
+// supported_reasoning_levels.
+export function buildModelCatalog({ model, baseInstructions }) {
+  const requested = Array.isArray(model && model.supportedThinkingLevels) ? model.supportedThinkingLevels : [];
+  const recognized = CODEX_REASONING_EFFORTS.filter((effort) => requested.includes(effort));
+  const levels = recognized.length ? recognized : ['medium'];
+  const defaultLevel = levels.includes('medium') ? 'medium' : levels[0];
+  const contextWindow = model && Number.isInteger(model.contextWindow) && model.contextWindow > 0 ? model.contextWindow : 128000;
+  return {
+    models: [{
+      slug: MODEL_CATALOG_SLUG,
+      display_name: MODEL_CATALOG_SLUG,
+      description: null,
+      default_reasoning_level: defaultLevel,
+      supported_reasoning_levels: levels.map((effort) => ({ effort, description: effort })),
+      shell_type: 'unified_exec',
+      visibility: 'list',
+      supported_in_api: true,
+      priority: 0,
+      availability_nux: null,
+      upgrade: null,
+      default_reasoning_summary: 'auto',
+      support_verbosity: false,
+      default_verbosity: null,
+      apply_patch_tool_type: null,
+      truncation_policy: { mode: 'bytes', limit: 10000 },
+      context_window: contextWindow,
+      experimental_supported_tools: [],
+      base_instructions: baseInstructions,
+    }],
+  };
+}
+
 // Builds the full `codex exec` (or `codex exec resume`) argv for one turn
 // (section 2.4). The prompt itself is never placed on argv (Linux's
 // MAX_ARG_STRLEN is 128 KiB, the runner allows prompts up to 256 KiB); it is
 // always written to stdin and the trailing `-` tells Codex to read it from
 // there.
-export function buildCodexArgs({ threadId, port, model }) {
-  const overrides = buildConfigOverrideArgs({ port, model });
+export function buildCodexArgs({ threadId, port, model, modelCatalogPath }) {
+  const overrides = buildConfigOverrideArgs({ port, model, modelCatalogPath });
+  // Batch 1 item 2: `--disable multi_agent` (equivalent to `-c features.
+  // multi_agent=false`) dropped -- real-container probe (2026-12-07)
+  // confirmed it does not itself trigger the deprecation notice, but it is
+  // still the deprecated `[features].multi_agent` surface; `agents.enabled`
+  // (now in CLI_OVERRIDE_KEYS, emitted via overrides below) already removes
+  // `multi_agent_v1` from the tools array on its own, confirmed against the
+  // same binary.
   if (threadId) {
     return ['exec', 'resume', threadId, '--json', '--skip-git-repo-check',
-      '--dangerously-bypass-approvals-and-sandbox', '--disable', 'multi_agent', ...overrides, '-'];
+      '--dangerously-bypass-approvals-and-sandbox', ...overrides, '-'];
   }
   return ['exec', '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox',
-    '--cd', '/workspace/work', '--disable', 'multi_agent', ...overrides, '-'];
+    '--cd', '/workspace/work', ...overrides, '-'];
 }
 
 // Bounded LF-delimited JSON line reader over a readable stream. Each
@@ -464,6 +542,10 @@ export async function init(bootstrapInit, deps = {}) {
     codexBinary = '/opt/codex/bin/codex',
     workspaceRoot = '/workspace',
     configTemplatePath = '/opt/pi/codex-config.toml',
+    // Batch 1 item 4: the image-local file holding Codex's own real
+    // fallback base_instructions, read once per turn (section 8's "逐字一
+    // 致" requirement -- never typed inline in this module).
+    baseInstructionsPath = '/opt/pi/codex-base-instructions.md',
     stdin = process.stdin,
     stdout = process.stdout,
     stderr = process.stderr,
@@ -496,6 +578,15 @@ export async function init(bootstrapInit, deps = {}) {
     tmp: `${workspaceRoot}/tmp`,
     work: `${workspaceRoot}/work`,
   };
+
+  // Batch 1 item 4: read once per container lifetime, not once per turn --
+  // the file is baked into the read-only image layer (/opt/pi), never
+  // written to, so there is nothing to re-read between turns. A missing or
+  // unreadable file fails the whole container the same way a missing
+  // config.toml template would (readFileSync throws synchronously here,
+  // before host_ready is ever written), rather than silently degrading
+  // every turn's catalog to an empty base_instructions string.
+  const baseInstructions = readFile(baseInstructionsPath, 'utf8');
 
   const forwarder = await startForwarder();
   // { turnId, child, codexPid, stderrBytes, stderrKilled, settled, aborting }.
@@ -618,7 +709,15 @@ export async function init(bootstrapInit, deps = {}) {
     forwarder.beginTurn({ turnId, token, onHttpRequest: (request) => writeRecord(stdout, { t: 'http_request', turnId, ...request }), onLocalReject: (info) => writeRecord(stdout, { t: 'local_reject', turnId, ...info }) });
     cleanCodexHome(readdir, rm, paths.codexHome);
     writeFileSync(`${paths.codexHome}/config.toml`, renderConfigToml({ port }, configTemplatePath), { mode: 0o600 });
-    const args = buildCodexArgs({ threadId, port, model });
+    // Batch 1 item 4: written after cleanCodexHome (so it is never one of
+    // the entries that cleanup removes on the *next* turn either -- it is
+    // not on CODEX_HOME_RESUME_WHITELIST, so it is simply recreated fresh
+    // every turn, same as config.toml) and before spawn, so Codex always
+    // sees this turn's own catalog from the moment it starts reading
+    // config.
+    const modelCatalogPath = `${paths.codexHome}/model-catalog.json`;
+    writeFileSync(modelCatalogPath, JSON.stringify(buildModelCatalog({ model, baseInstructions })), { mode: 0o600 });
+    const args = buildCodexArgs({ threadId, port, model, modelCatalogPath });
     // codexBinary is normally the single real executable path
     // (/opt/codex/bin/codex); tests may instead supply [execPath, scriptPath]
     // to run a fake stand-in under `node`, which only changes argv[0..n] and

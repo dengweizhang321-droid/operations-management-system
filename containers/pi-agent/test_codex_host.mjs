@@ -14,7 +14,7 @@ import {
   init, buildCodexArgs, buildConfigOverrideArgs, renderConfigToml,
   createLineReader, DEVELOPER_INSTRUCTIONS, MAX_BRIDGE_RECORD,
   MCP_TOOL_TIMEOUT_SEC, MCP_STARTUP_TIMEOUT_MS, sweepStrayProcesses,
-  countZombieProcesses, ZOMBIE_COUNT_THRESHOLD,
+  countZombieProcesses, ZOMBIE_COUNT_THRESHOLD, buildModelCatalog, MODEL_CATALOG_SLUG,
 } from './codex-host.mjs';
 
 const CONFIG_TEMPLATE_PATH = path.resolve('codex-config.toml');
@@ -130,6 +130,12 @@ process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: {} }) + '\\
 process.exit(0);
 `;
 
+// Batch 1 item 4: a fixed stand-in for the real image-local base
+// instructions file (containers/pi-agent/codex-base-instructions.md),
+// never the real file's actual content -- these tests only assert on
+// buildModelCatalog's/spawnTurn's own plumbing, never on the real text.
+const FAKE_BASE_INSTRUCTIONS = 'fake base instructions for tests\n';
+
 function makeFixture() {
   const dir = mkdtempSync(path.join(tmpdir(), 'codex-host-test-'));
   const fakeCodexPath = path.join(dir, 'fake-codex.mjs');
@@ -139,7 +145,9 @@ function makeFixture() {
   const fakeImmediateCodexPath = path.join(dir, 'fake-codex-immediate.mjs');
   writeFileSync(fakeImmediateCodexPath, FAKE_CODEX_IMMEDIATE_WRITE_SOURCE);
   const workspaceRoot = path.join(dir, 'workspace');
-  return { dir, fakeCodexPath, fakeReaperPath, fakeImmediateCodexPath, workspaceRoot };
+  const baseInstructionsPath = path.join(dir, 'fake-base-instructions.md');
+  writeFileSync(baseInstructionsPath, FAKE_BASE_INSTRUCTIONS);
+  return { dir, fakeCodexPath, fakeReaperPath, fakeImmediateCodexPath, workspaceRoot, baseInstructionsPath };
 }
 
 function cleanupFixture(fixture) {
@@ -199,6 +207,7 @@ async function startHost(fixture, { forwarder, stdio, abortGraceMs = 500, stderr
     codexBinary: [process.execPath, fixture.fakeCodexPath],
     workspaceRoot: fixture.workspaceRoot,
     configTemplatePath: CONFIG_TEMPLATE_PATH,
+    baseInstructionsPath: fixture.baseInstructionsPath,
     stdin: io.stdin,
     stdout: io.stdout,
     startForwarder: async () => fakeForwarder,
@@ -379,7 +388,11 @@ test('-c overrides on the command line include every critical key every turn', (
   assert.ok(!asMap.has('request_max_retries'));
   assert.ok(!asMap.has('stream_max_retries'));
   assert.ok(!asMap.has('model_max_output_tokens'));
-  assert.equal(asMap.get('features.multi_agent'), 'false');
+  // Batch 1 item 2: `[features].multi_agent` replaced with `agents.enabled`
+  // (real-container probe, 2026-12-07) -- the deprecated key is no longer
+  // emitted at all.
+  assert.equal(asMap.get('agents.enabled'), 'false');
+  assert.ok(!asMap.has('features.multi_agent'));
   assert.equal(asMap.get('features.image_generation'), 'false');
   assert.equal(asMap.get('project_doc_max_bytes'), '0');
   assert.equal(asMap.get('model_context_window'), '128000');
@@ -391,17 +404,23 @@ test('-c overrides on the command line include every critical key every turn', (
   assert.equal(asMap.get('mcp_servers.teruisi.startup_timeout_ms'), String(MCP_STARTUP_TIMEOUT_MS));
 });
 
-test('buildCodexArgs always carries --disable multi_agent and the bypass flags', () => {
+test('buildCodexArgs carries the bypass flags and agents.enabled=false via -c, never --disable multi_agent', () => {
+  // Batch 1 item 2: --disable multi_agent dropped -- real-container probe
+  // (2026-12-07) confirmed `-c agents.enabled=false` alone already removes
+  // multi_agent_v1 from the provider's tools array, without the deprecated
+  // [features].multi_agent surface this flag is equivalent to.
   const first = buildCodexArgs({ threadId: null, port: 1, model: {} });
   assert.deepEqual(first.slice(0, 2), ['exec', '--json']);
   assert.ok(first.includes('--skip-git-repo-check'));
   assert.ok(first.includes('--dangerously-bypass-approvals-and-sandbox'));
-  assert.ok(first.includes('--disable'));
-  assert.equal(first[first.indexOf('--disable') + 1], 'multi_agent');
+  assert.ok(!first.includes('--disable'));
+  const firstPairs = [];
+  for (let i = 0; i < first.length; i += 2) firstPairs.push([first[i], first[i + 1]]);
+  assert.ok(firstPairs.some(([flag, kv]) => flag === '-c' && kv === 'agents.enabled=false'));
   assert.ok(first.includes('--cd'));
   const resumed = buildCodexArgs({ threadId: 'thread-abc', port: 1, model: {} });
   assert.deepEqual(resumed.slice(0, 3), ['exec', 'resume', 'thread-abc']);
-  assert.ok(resumed.includes('--disable'));
+  assert.ok(!resumed.includes('--disable'));
   assert.ok(!resumed.includes('--cd')); // resume does not re-set --cd per section 2.4
 });
 
@@ -486,6 +505,121 @@ test('renderConfigToml substitutes the port and the developer instructions, noth
   assert.ok(toml.includes(DEVELOPER_INSTRUCTIONS));
   assert.ok(!toml.includes('{{'));
   assert.ok(!toml.includes('}}'));
+});
+
+test('renderConfigToml carries the reasoning-summary and agents.enabled template keys, batch 1 items 2/3', () => {
+  const toml = renderConfigToml({ port: 4321 }, CONFIG_TEMPLATE_PATH);
+  // Item 3: reasoning summaries turned on in the static template.
+  assert.match(toml, /^hide_agent_reasoning = false$/m);
+  assert.match(toml, /^model_reasoning_summary = "auto"$/m);
+  // Item 2: the deprecated [features].multi_agent key is gone from the
+  // static template; [agents].enabled = false replaces it. (Explanatory
+  // comments in the template itself still mention "multi_agent" by name --
+  // only the TOML key assignment is checked here, not comment prose.)
+  assert.ok(!/^multi_agent\s*=/m.test(toml));
+  assert.match(toml, /^\[agents\]$/m);
+  assert.match(toml, /^enabled = false$/m);
+});
+
+test('buildModelCatalog produces a well-formed single-model ModelInfo, batch 1 item 4', () => {
+  const catalog = buildModelCatalog({
+    model: { contextWindow: 128000, maxTokens: 4096, reasoningEffort: 'medium', supportedThinkingLevels: ['off', 'low', 'medium', 'high', 'max'] },
+    baseInstructions: 'base instructions text',
+  });
+  assert.equal(catalog.models.length, 1);
+  const entry = catalog.models[0];
+  assert.equal(entry.slug, MODEL_CATALOG_SLUG);
+  assert.equal(entry.display_name, MODEL_CATALOG_SLUG);
+  assert.equal(entry.context_window, 128000);
+  assert.equal(entry.base_instructions, 'base instructions text');
+  assert.equal(entry.default_reasoning_level, 'medium');
+  assert.deepEqual(entry.supported_reasoning_levels.map((level) => level.effort), ['low', 'medium', 'high']);
+  assert.equal(entry.default_reasoning_summary, 'auto');
+  assert.equal(entry.shell_type, 'unified_exec');
+  assert.equal(entry.visibility, 'list');
+  assert.equal(entry.supported_in_api, true);
+  assert.equal(entry.apply_patch_tool_type, null);
+  assert.deepEqual(entry.truncation_policy, { mode: 'bytes', limit: 10000 });
+  // JSON round trip: nothing here is a function, undefined, etc.
+  assert.doesNotThrow(() => JSON.parse(JSON.stringify(catalog)));
+});
+
+test('buildModelCatalog defaults to medium when supportedThinkingLevels is absent or has none Codex recognizes', () => {
+  const noLevels = buildModelCatalog({ model: { contextWindow: 50000 }, baseInstructions: 'x' });
+  assert.deepEqual(noLevels.models[0].supported_reasoning_levels.map((l) => l.effort), ['medium']);
+  assert.equal(noLevels.models[0].default_reasoning_level, 'medium');
+
+  const onlyUnrecognized = buildModelCatalog({ model: { contextWindow: 50000, supportedThinkingLevels: ['off', 'max'] }, baseInstructions: 'x' });
+  assert.deepEqual(onlyUnrecognized.models[0].supported_reasoning_levels.map((l) => l.effort), ['medium']);
+});
+
+test('buildModelCatalog picks the first supported level as default when medium is not supported', () => {
+  const catalog = buildModelCatalog({ model: { contextWindow: 50000, supportedThinkingLevels: ['low', 'high'] }, baseInstructions: 'x' });
+  assert.deepEqual(catalog.models[0].supported_reasoning_levels.map((l) => l.effort), ['low', 'high']);
+  assert.equal(catalog.models[0].default_reasoning_level, 'low');
+});
+
+test('buildModelCatalog defaults context_window to 128000 when the model metadata omits it', () => {
+  const catalog = buildModelCatalog({ model: null, baseInstructions: 'x' });
+  assert.equal(catalog.models[0].context_window, 128000);
+});
+
+test('buildConfigOverrideArgs omits model_catalog_json when not supplied and includes it when supplied', () => {
+  const without = buildConfigOverrideArgs({ port: 1, model: {} });
+  assert.ok(!without.some((v) => typeof v === 'string' && v.startsWith('model_catalog_json')));
+  const withPath = buildConfigOverrideArgs({ port: 1, model: {}, modelCatalogPath: '/workspace/codex-home/model-catalog.json' });
+  const pairs = [];
+  for (let i = 0; i < withPath.length; i += 2) pairs.push([withPath[i], withPath[i + 1]]);
+  assert.ok(pairs.some(([flag, kv]) => flag === '-c' && kv === 'model_catalog_json="/workspace/codex-home/model-catalog.json"'));
+});
+
+test('spawnTurn writes the per-turn model catalog JSON (0600) and passes its path on argv, batch 1 item 4', async () => {
+  const fixture = makeFixture();
+  try {
+    const host = await startHost(fixture, { spawnViaReaper: false });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'RESUME_ECHO',
+      model: { contextWindow: 64000, maxTokens: 4096, reasoningEffort: 'high', supportedThinkingLevels: ['low', 'high'] } });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    // Built with a literal forward slash, matching codex-host.mjs's own
+    // `${paths.codexHome}/model-catalog.json` template literal exactly --
+    // path.join would normalize to a backslash on win32 and never match
+    // the argv string the fake codex actually echoed back.
+    const catalogPath = `${fixture.workspaceRoot}/codex-home/model-catalog.json`;
+    const stat = readFileSync(catalogPath, 'utf8');
+    const catalog = JSON.parse(stat);
+    assert.equal(catalog.models[0].slug, MODEL_CATALOG_SLUG);
+    assert.equal(catalog.models[0].context_window, 64000);
+    assert.equal(catalog.models[0].base_instructions, FAKE_BASE_INSTRUCTIONS);
+    assert.deepEqual(catalog.models[0].supported_reasoning_levels.map((l) => l.effort), ['low', 'high']);
+    const message = host.records.find((r) => r.t === 'codex_event' && r.event.type === 'item.completed');
+    const argv = JSON.parse(message.event.item.text.replace('argv:', ''));
+    const pairs = [];
+    for (let i = 0; i < argv.length; i += 2) pairs.push([argv[i], argv[i + 1]]);
+    // TOML-quoted the same way codex-host.mjs's own tomlString() does
+    // (backslashes doubled before quoting) -- on win32 catalogPath itself
+    // contains backslashes, so the raw, un-escaped string would never
+    // match the argv value this module actually emits.
+    const escapedCatalogPath = catalogPath.replace(/\\/g, '\\\\');
+    assert.ok(pairs.some(([flag, kv]) => flag === '-c' && kv === `model_catalog_json="${escapedCatalogPath}"`));
+  } finally { cleanupFixture(fixture); }
+});
+
+test('model-catalog.json is rewritten every turn, not merely created once', async () => {
+  const fixture = makeFixture();
+  try {
+    const host = await startHost(fixture, { spawnViaReaper: false });
+    await waitFor(host.records, (r) => r.t === 'host_ready');
+    host.write({ t: 'turn_start', turnId: 'op-1', threadId: null, prompt: 'hello', model: { contextWindow: 10000 } });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-1');
+    const catalogPath = path.join(fixture.workspaceRoot, 'codex-home', 'model-catalog.json');
+    const first = JSON.parse(readFileSync(catalogPath, 'utf8'));
+    assert.equal(first.models[0].context_window, 10000);
+    host.write({ t: 'turn_start', turnId: 'op-2', threadId: null, prompt: 'hello again', model: { contextWindow: 20000 } });
+    await waitFor(host.records, (r) => r.t === 'turn_exit' && r.turnId === 'op-2');
+    const second = JSON.parse(readFileSync(catalogPath, 'utf8'));
+    assert.equal(second.models[0].context_window, 20000);
+  } finally { cleanupFixture(fixture); }
 });
 
 test('stderr past the limit kills the codex child for that turn', async () => {
