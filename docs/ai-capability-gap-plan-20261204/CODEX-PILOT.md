@@ -191,3 +191,7 @@ wire_api = "responses"
 ### 后续需求（未立项）
 
 用户后续需要联网和 AI 生图。这会改变容器 `--network=none` 的隔离前提，以及"业务数据不出系统"的边界，需要单独做方案：联网范围、出站白名单、生图接口与费用。
+
+### 数据库连接预算（G5，复审记录，2026-12-07）
+
+子代理并发（上一节"子代理"项）让一个 Codex 操作峰值同时占用约 12 条数据库连接：`pi_worker.perform()` 主线程 1 条、该操作的心跳续签线程 1 条，加上 `CodexBridgeConcurrency` 池内最多 5 个并发模型派发各自的工作线程（每个用完即 `connections.close_all()`，池本身复用线程，不是每次派发新开线程），再加上这 5 个并发请求各自在 `transport.py` 开的 `_SocketCancellationWatch` 取消检查线程各自的连接。按复审意见不改设计；仅记录预算，供容量规划和未来排查连接数异常时参照。池工作线程用完即关的行为已核实（`CodexBridgeConcurrency._run` 的 `finally` 调用 `connections.close_all()`），不是本项新增修复。
