@@ -162,3 +162,32 @@ wire_api = "responses"
 - 容器内回环地址可用，证实第二节第 1 点"容器内转发程序监听 127.0.0.1"的做法可行。
 
 结论：镜像层面没有阻断。镜像会增大约 430MB（现 Pi 镜像 842MB）。
+
+## 八、对标官方客户端（2026-12-07 用户确认）
+
+试点上线后对比试跑通过（直饮机、吉客云各一次，Codex 均完成）。用户定方向：Pi 能力仍在调整，暂不改；Codex 对标官方客户端。依据 codex-cli 0.172.0 源码和官方文档核实，分两批施工，每批单独上线。
+
+### 第一批：显示与配置
+
+| 项 | 改法 |
+| --- | --- |
+| 回答排版 | Codex 回答改用 Pi 现有的 `AiMarkdown`（`skipHtml`，图片不加载），替换纯文本 `<pre>` |
+| 提示与失败区分 | 按 0.172.0 规则：只有 `turn.failed` 算失败；`item.type=="error"`（配置/废弃/改路由提示）和顶层 `error` 记为提示，前端显示"提示"而非"执行异常"。删掉已废弃的 `[features].multi_agent` 等配置 |
+| 思考摘要 | 打开 `model_reasoning_summary`，取消 `hide_agent_reasoning`；`item.completed{reasoning,text}` 落为摘要事件并在执行步骤显示。只显示摘要，不显示原始推理；exec 模式没有逐字流 |
+| 模型参数 | 每轮生成模型目录 JSON，经顶层 `model_catalog_json` 声明 `operation-model` 的上下文窗口、支持的思考档位、摘要能力，消除"未知模型，按默认"提示 |
+| 思考档位生效 | Django 下发 `thinkingLevel`、runner 只读 `reasoningEffort`，字段对齐 |
+| 价格 | 不改代码，用户在 AI 管理 → 模型 → 单价填写 |
+
+开工前用真实容器实测：模型目录在 0.172.0 的确切格式、中转是否返回推理摘要。
+
+### 第二批：子代理、技能、排队续问
+
+| 项 | 用户决定 |
+| --- | --- |
+| 子代理 | 开启官方子代理，并发上限 4（`agents.max_concurrent_threads_per_session`）。Django "同一操作只允许一个模型派发"的栅栏放宽到不超过上限；执行步骤显示 `collab_tool_call`。费用最多约 5 倍；容器 1 CPU/1GB 内存，实测不够时调到 2GB 并告知用户 |
+| 技能 | 使用 Codex 自带系统技能（create-statusline、imagegen、openai-docs、review-agent、skill-creator、skill-installer），不放 Pi 技能包。容器目前不联网，imagegen 和 skill-installer 暂时用不了。每轮仍清空 `skills/` 下非系统内容，模型写的技能不跨轮保留 |
+| 插话 | A：排队续问。运行中可发消息，本轮结束后自动接着处理。真正的运行中插话要改用 app-server 的 `turn/steer`，以后单独立项 |
+
+### 后续需求（未立项）
+
+用户后续需要联网和 AI 生图。这会改变容器 `--network=none` 的隔离前提，以及"业务数据不出系统"的边界，需要单独做方案：联网范围、出站白名单、生图接口与费用。
