@@ -26,8 +26,22 @@ _deadline = ContextVar("ai_network_deadline", default=None)
 _provider_send_fence = ContextVar("ai_provider_send_fence", default=None)
 _cancel_check = ContextVar("ai_network_cancel_check", default=None)
 _cancel_watcher_scope = ContextVar("ai_network_cancel_watcher_scope", default=None)
-_dns_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ai-dns")
-_dns_slots = BoundedSemaphore(4)
+# G4 (reviewer finding, 2026-12-07): batch 2's CodexBridgeConcurrency pool
+# (pi_worker.py) lets one Codex operation hold up to 5 model calls in flight
+# at once (main thread + up to 4 collaborators), each of which can call
+# resolve_addresses concurrently for the same or different hosts. 4 slots
+# was sized for Pi's own fully-serial one-model-call-at-a-time bridge() and
+# would reject the 5th concurrent Codex resolve outright (then op unknown +
+# session frozen) under completely normal, expected concurrency, not an
+# actual overload. Raised to 8 for headroom above that one operation's own
+# ceiling (two operations' worth of concurrent Codex resolves, or one
+# Codex operation plus ordinary Pi/background traffic), and the slot
+# acquire below now blocks briefly instead of failing immediately on the
+# first caller past the limit, so a short queueing burst waits rather than
+# raising "busy" -- still bounded, never unbounded blocking.
+_dns_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ai-dns")
+_dns_slots = BoundedSemaphore(8)
+_dns_slot_wait_seconds = 3
 _synthetic_network = ipaddress.ip_network("198.18.0.0/15")
 # Pinned public DoH resolvers, tried in order. Each must answer the same
 # RFC 8427 JSON shape this module validates; resolvers that return a bare
@@ -279,7 +293,11 @@ def bounded_sse(url, body, headers, *, timeout, collector):
 
 
 def resolve_addresses(host, port, timeout):
-    if not _dns_slots.acquire(blocking=False):
+    # G4: block briefly for a free slot (bounded, not unbounded) rather than
+    # rejecting the first caller past the limit outright -- see the module-
+    # level comment by _dns_slots for why this limit is now reachable under
+    # normal Codex concurrency, not only under genuine overload.
+    if not _dns_slots.acquire(timeout=min(_dns_slot_wait_seconds, timeout)):
         raise ProviderTransportError(stage="system_dns", reason="busy")
     future = _dns_pool.submit(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
     future.add_done_callback(lambda _: _dns_slots.release())

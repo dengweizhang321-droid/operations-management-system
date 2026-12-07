@@ -746,3 +746,80 @@ class ModelDnsTests(SimpleTestCase):
                 finally:
                     client.close()
                     server.close()
+
+
+class ResolveAddressesConcurrencyTests(SimpleTestCase):
+    """G4 (reviewer finding, 2026-12-07): batch 2's CodexBridgeConcurrency
+    pool (pi_worker.py) can hold up to 5 resolve_addresses calls in flight
+    at once for a single Codex operation. _dns_slots/_dns_pool must have
+    headroom above that (not the old 4), and the slot acquire must block
+    briefly rather than reject the first caller past the limit outright.
+    """
+
+    def test_slot_and_pool_capacity_cover_one_codex_operations_worth_of_concurrency(self):
+        # One Codex operation's own ceiling (pi_gateway.
+        # CODEX_MAX_CONCURRENT_MODEL_DISPATCHES) is 5 concurrent model
+        # calls, each of which can call resolve_addresses at once. Capacity
+        # must strictly exceed that, not merely equal it, to leave any
+        # headroom at all for a second operation or ordinary Pi traffic.
+        from . import pi_gateway
+        self.assertGreater(transport._dns_slots._initial_value, pi_gateway.CODEX_MAX_CONCURRENT_MODEL_DISPATCHES)
+        self.assertEqual(transport._dns_pool._max_workers, transport._dns_slots._initial_value)
+
+    def test_five_concurrent_resolves_all_succeed_without_busy(self):
+        # Exactly the batch-2 shape this finding is about: 5 threads (one
+        # Codex operation's main + 4 collaborators) calling
+        # resolve_addresses at the same time must all succeed -- none may
+        # see ProviderTransportError(reason="busy") merely from ordinary
+        # concurrency at or under the pool's own capacity.
+        import threading
+        barrier = threading.Barrier(5, timeout=5)
+
+        def slow_getaddrinfo(host, port, *a, **k):
+            barrier.wait()  # Proves all 5 are genuinely concurrent, not serialized.
+            return addresses("8.8.4.4")
+
+        results = [None] * 5
+        errors = [None] * 5
+
+        def worker(index):
+            try:
+                results[index] = transport.resolve_addresses(HOST, 443, 10)
+            except Exception as error:  # noqa: BLE001 -- captured for the assertion below, not re-raised on a worker thread.
+                errors[index] = error
+
+        with patch.object(transport.socket, "getaddrinfo", side_effect=slow_getaddrinfo):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        self.assertEqual(errors, [None] * 5, f"no concurrent resolve among 5 should fail: {errors}")
+        self.assertTrue(all(result == addresses("8.8.4.4") for result in results))
+
+    def test_busy_still_raised_once_every_slot_is_genuinely_held(self):
+        # The fix must stay bounded: once every slot is actually occupied
+        # for longer than the short wait, a caller past that capacity must
+        # still fail fast (as "busy"), not block indefinitely.
+        import threading
+        capacity = transport._dns_slots._initial_value
+        release = threading.Event()
+
+        def hang_getaddrinfo(host, port, *a, **k):
+            release.wait(timeout=5)
+            return addresses("8.8.4.4")
+
+        with patch.object(transport.socket, "getaddrinfo", side_effect=hang_getaddrinfo):
+            holders = [threading.Thread(target=transport.resolve_addresses, args=(HOST, 443, 10)) for _ in range(capacity)]
+            for thread in holders:
+                thread.start()
+            try:
+                import time
+                time.sleep(0.2)  # Let every holder thread actually acquire its slot first.
+                with self.assertRaises(transport.ProviderTransportError) as caught:
+                    transport.resolve_addresses(HOST, 443, 10)
+                self.assertEqual(caught.exception.diagnostics["reason"], "busy")
+            finally:
+                release.set()
+                for thread in holders:
+                    thread.join(timeout=10)
