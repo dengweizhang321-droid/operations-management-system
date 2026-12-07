@@ -145,8 +145,44 @@ function PiProcessEntry({ item, isCodex }: { item: PiEvent; isCodex: boolean }) 
     const message = typeof data.message === "string" ? data.message : "";
     return <AiMarkdown content={message} />;
   }
+  // Codex-only, batch 2 item 5 (user decision: official subagents): one
+  // collab_tool_call per spawn/send/wait/close/resume, tool/status/receiver
+  // count/prompt preview only (backend/pi_runner/codex.py's map_event never
+  // forwards the collaborator's own reply text or thread ids). Never
+  // rendered for Pi -- Pi's own agent_spawn tree has its own dedicated UI
+  // (ai-pi-native-controls.tsx), unrelated to this event type.
+  if (isCodex && item.type === "subagent") {
+    const tool = typeof data.tool === "string" ? data.tool : "";
+    const status = typeof data.status === "string" ? data.status : "";
+    const receiverCount = typeof data.receiverCount === "number" ? data.receiverCount : 0;
+    const prompt = typeof data.prompt === "string" ? data.prompt : "";
+    const verb = CODEX_SUBAGENT_TOOL_LABELS[tool] || tool || "子代理";
+    return <span className="ai-pi-process-subagent">
+      <strong>子代理：{verb}</strong>
+      {status && <span className="ai-pi-subagent-status">{CODEX_SUBAGENT_STATUS_LABELS[status] || status}</span>}
+      {receiverCount > 0 && <small>涉及 {receiverCount} 个子代理</small>}
+      {prompt && <details><summary>任务预览</summary><pre>{prompt}</pre></details>}
+    </span>;
+  }
   return <span>{piEventDetail(data)}</span>;
 }
+
+// Batch 2 item 5: multi_agent_v1's five inner tools (pi_codex.
+// CODEX_MULTI_AGENT_TOOLS), labeled per the task brief's own wording
+// "派出/发消息/等待/关闭/恢复". Real-container probe (2026-12-07,
+// containers/pi-agent/run_codex_batch2_probe_wait.py) found the
+// collab_tool_call item's own `tool` field is a shorter internal label
+// that does not always match the function name the model actually called
+// -- wait_agent's own call surfaces here as "wait", confirmed from the
+// real event stream, while spawn_agent matches its function name exactly.
+// Both spellings are mapped so this never falls back to showing the raw
+// tool string for a real, known call.
+const CODEX_SUBAGENT_TOOL_LABELS: Record<string, string> = {
+  spawn_agent: "派出", send_input: "发消息", wait_agent: "等待", wait: "等待", close_agent: "关闭", resume_agent: "恢复",
+};
+const CODEX_SUBAGENT_STATUS_LABELS: Record<string, string> = {
+  in_progress: "进行中", completed: "已完成", failed: "失败",
+};
 
 const AGENT_STARTER_CHIPS: { icon: AiIconName; label: string; prompt: string }[] = [
   { icon: "doc", label: "生成周度复盘 Excel", prompt: "帮我拉取近 7 天重点店铺销售和推广数据，生成带毛利对比的复盘表格" },
@@ -468,12 +504,22 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       return;
     }
     if (isCodexSession && active) {
-      // Codex sessions have no insert/steer/follow_up workspace control
-      // either (same allow-list); the composer already hides the queue-mode
-      // picker and the plan-permission choice for Codex, but guard here too
-      // in case `active` flips true mid-draft, so a 409 never reaches the
-      // network layer.
-      setError("Codex 运行中，请等待完成或停止。");
+      // Batch 2 item 6 (user decision, queued follow-up A): a Codex session
+      // still has no insert/steer/follow_up workspace control (same
+      // allow-list as the ! guard above), so the generic `command || active
+      // || targetAgentId` branch below (which calls workspaceRef.submit(),
+      // a Pi-only control path) must stay unreached for Codex. Instead this
+      // sends the plain POST straight to /messages exactly like an idle
+      // session would -- pi_service.prompt() (backend) now queues it
+      // server-side when the operation is still active and returns
+      // {queued:true} instead of 409, so this is the one call site that can
+      // safely always submit for Codex, active or not.
+      if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
+      const result = await mutate<{ queued?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+      if (result && selectedRef.current === id) {
+        setDraft(""); setFileIds([]); setBusinessActions([]);
+        if (result.queued) setNotice("已排队，本轮结束后处理。");
+      }
       return;
     }
     const command = rawCommand;
@@ -737,7 +783,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setModelId(availableModels[0]?.id ?? "");
   }, [isCodexSession, availableModels, modelId]);
   const selectedPiModel = availableModels.find(model => model.id === modelId);
-  const rawThinkingLevels = status?.supported?.length ? status.supported : (selectedPiModel?.supportedThinkingLevels ?? []);
+  // Batch 2 item 7: thinking_levels(session) (pi_native.py) falls back to the
+  // system default model when the workspace has never bound one yet (no
+  // operation sent), not to whatever model the composer dropdown has
+  // selected -- so status.supported for a brand-new session can reflect the
+  // wrong model's levels (often leaving only "Auto"). Once an operation
+  // exists the workspace is bound and status.supported is authoritative
+  // again (also reflects live provider capability, which the model catalog
+  // entry alone cannot). Applies to both engines; a session that already
+  // has an operation is unaffected either way.
+  const rawThinkingLevels = (!latest && selectedPiModel?.supportedThinkingLevels?.length)
+    ? selectedPiModel.supportedThinkingLevels
+    : status?.supported?.length ? status.supported : (selectedPiModel?.supportedThinkingLevels ?? []);
   // Codex sessions only offer levels Codex itself supports, intersected with
   // whatever the selected model supports (contract 5.2).
   const thinkingLevels = rawThinkingLevels.filter(level => level !== "off" && (!isCodexSession || CODEX_THINKING_LEVELS.includes(level)));
@@ -997,7 +1054,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           </article>)}
           {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}</div>}
-          {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
+          {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           {!!detail?.files.length && <section className="ai-pi-files" aria-label="附件与产物"><h3>附件与产物</h3>{detail.files.map(file => <div key={file.id}><a href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a><small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>{file.direction === "input" && <label><input type="checkbox" checked={fileIds.includes(file.id)} disabled={!writable || active || attachmentEnvironmentChanged} onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />本轮使用</label>}<details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details></div>)}</section>}
         </div></div>
         <form className="ai-pi-composer" hidden={!shared && panel !== "chat"} onSubmit={event => { void send(event); }}>
@@ -1105,7 +1162,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                     <Icon name="stop" />
                   </button>
                 )}
-                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title={isCodexSession && active ? "Codex 运行中，请等待完成或停止" : "发送任务（Enter）"} disabled={!writable || (!draft.trim() && !stagedFiles.length) || !modelId || (!active && staleSkillSelection) || (isCodexSession && active)}>
+                {/* Batch 2 item 6: a Codex session running stays sendable (queued
+                    follow-up A) -- no more Codex-specific disable/title here. */}
+                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || (!draft.trim() && !stagedFiles.length) || !modelId || (!active && staleSkillSelection)}>
                   <Icon name="send" />
                 </button>
               </div>
