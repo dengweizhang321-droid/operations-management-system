@@ -177,7 +177,7 @@ def _reject(code):
     return {"status": 400, "contentType": "application/json", "json": {"error": code}}, {}, ""
 
 
-def tool_policy(tools, mcp_tool_names):
+def tool_policy(tools, mcp_tool_names, *, is_subagent=False):
     """Contract 4.2's tool_policy. `mcp_tool_names` is a set of raw MCP tool
     names (no `mcp__teruisi__` prefix -- contract 4.3's own naming note:
     Codex's `function_call` carries the raw name plus a separate
@@ -196,6 +196,19 @@ def tool_policy(tools, mcp_tool_names):
     tools are checked against the fixed CODEX_MULTI_AGENT_TOOLS whitelist,
     not against mcp_tool_names (that set is specific to the MCP catalog;
     the collaborator tools are never MCP tools).
+
+    `is_subagent` (suggestion item, 2026-12-07 review): True when this
+    request body is itself a spawned collaborator thread's own request
+    (model_relay's _is_subagent_request). The container's own
+    agents.max_depth=1 (codex-config.toml) is supposed to stop a
+    collaborator from spawning a further nested collaborator; this is the
+    second, independent Django-side guard for the same rule -- the same
+    defense-in-depth role every other check in this function already
+    plays against its own config.toml counterpart. A subagent's own
+    request is never offered `spawn_agent` at all, regardless of what its
+    own tools catalog claims to include, so a max_depth bug or a
+    misconfigured container can never let a nested spawn reach the
+    provider through Django.
 
     Returns None. Raises AiError (pi_codex_tool_rejected, 403) on any
     rejection -- model_relay() catches that itself and turns it into
@@ -230,6 +243,8 @@ def tool_policy(tools, mcp_tool_names):
             if (not isinstance(entry, dict) or entry.get("type") != "function"
                     or entry.get("name") not in allowed_inner):
                 raise AiError("Codex 命名空间内层工具不在授权目录", "pi_codex_tool_rejected", 403)
+            if is_subagent and name == CODEX_MULTI_AGENT_NAMESPACE and entry.get("name") == "spawn_agent":
+                raise AiError("子代理禁止再派生子代理", "pi_codex_tool_rejected", 403)
 
 
 def mcp_catalog(principal, op):
@@ -308,7 +323,7 @@ def model_relay(payload, op, principal):
         require_codex_model(model)
         if not isinstance(body, dict):
             raise AiError("Codex 请求体无效", "pi_codex_body_rejected", 400)
-        tool_policy(body.get("tools", []), {entry["name"] for entry in mcp_catalog(principal, op)})
+        tool_policy(body.get("tools", []), {entry["name"] for entry in mcp_catalog(principal, op)}, is_subagent=_is_subagent_request(body))
     except AiError as error:
         if error.code not in ("pi_codex_model_unsupported", "pi_codex_tool_rejected", "pi_codex_body_rejected"):
             raise
