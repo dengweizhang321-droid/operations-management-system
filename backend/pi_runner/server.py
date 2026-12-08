@@ -159,6 +159,21 @@ class Session:
         self.image=broker.image
         self.local_calls={}
         self.pending_model_gateways={}
+        # Task brief item 4 (backend-driven pre-warm): prewarm_in_progress is
+        # a plain in-memory flag, true only while this exact Session instance
+        # is being built by a prewarm=true create() call and still
+        # phase=='creating' -- a concurrent normal create() for the same
+        # workspace_key (the real first prompt racing the prewarm) checks it
+        # to decide whether to wait on prewarm_done instead of rejecting
+        # outright with session_unavailable. prewarm_done is set exactly
+        # once, by the prewarm create's own thread, whether that create
+        # succeeds or fails -- a waiter never blocks past that one
+        # transition. Neither flag is ever persisted (workspace_values'
+        # 'prewarmUnprompted', set only on success, is the durable signal
+        # that survives a Runner restart; these two are only meaningful
+        # while this process's own prewarm create is still in flight).
+        self.prewarm_in_progress=False
+        self.prewarm_done=threading.Event()
         # Per-instance so CodexSession can raise this to MAX_BRIDGE_RECORD
         # (12 MiB, matching containers/pi-agent/codex-host.mjs's own
         # codex-bridge-v1 line limit) without touching write()/read() or
@@ -608,7 +623,8 @@ class Broker:
                         if state.get('Running'):raise ValueError('quota_stop_unknown')
                         session.phase='frozen'
                         self.save_session(session)
-                    elif session.phase in {'idle','settled','handled','aborted','failed'} and not self.workspace_active(session) and time.monotonic()-session.last_activity>self.limits['idleSeconds']:
+                    elif session.phase in {'idle','settled','handled','aborted','failed'} and not self.workspace_active(session) and time.monotonic()-session.last_activity>(
+                            min(self.limits['idleSeconds'],600) if value_get(session,'prewarmUnprompted') else self.limits['idleSeconds']):
                         current=set(self.process_inventory(session))
                         background=current-getattr(session,'baseline_processes',set())
                         session.background_process_count=len(background)
@@ -1073,70 +1089,169 @@ print(json.dumps(result))
                 raise ValueError('workspace_resume_unknown') from error
 
     def create(self,job):
+        from .workspace import value_get, value_set
         key=workspace_key(job)
         engine=job['payload'].get('engine','pi')
         if engine not in {'pi','codex'}:raise ValueError('invalid_engine')
+        prewarm=bool(job['payload'].get('prewarm',False))
         manifest=version=None
-        with self.lock:
-            existing=self.sessions.get(key)
-            if existing:
-                from .codex import CodexSession
-                if isinstance(existing,CodexSession)!=(engine=='codex'):raise ValueError('engine_mismatch')
-                if existing.phase in {'unknown','disposed','frozen','creating','updating','reclaiming','freezing'}:raise ValueError('session_unavailable')
-                if existing.phase=='stopped':self.start_stopped(existing)
-                if existing.active and existing.active['operationId']!=job['operationId'] and existing.phase in {'dispatching','accepted','running','settling'}:raise ValueError('session_busy')
-                if not isinstance(existing,CodexSession):
-                    selected=job['payload'].get('skillIds',[s['id'] for s in existing.skills])
-                    version=job['payload'].get('skillVersion',getattr(existing,'skill_version','1.0.0'))
-                    self.update_skills(existing,version,selected)
-                existing.bind(job['payload']['gateway'],job['payload'].get('model'),job['payload'].get('admission'))
-                return existing
-            with self.ledger.lock:
-                previous=self.ledger.db.execute('SELECT identity,status,workspace,seq FROM sessions').fetchall()
-            for raw,status,old_key,old_seq in previous:
-                old=decode(raw)
-                if old_key==key:raise ValueError('persisted_workspace_unavailable')
-                if old['ownerId']==job['ownerId'] and old['conversationId']==job['conversationId'] and status not in {'disposed','frozen'}:
-                    raise ValueError('unresolved_previous_session')
-            name=self.namespace+'-'+key[:32];volume=name+'-workspace'
-            if self.container_exists(name):raise ValueError('unregistered_workspace_container')
-            if len(self.managed_containers())>=self.limits['maxSessions']:raise ValueError('session_limit')
-            if engine=='codex':
-                from .codex import CodexSession, set_engine_for_session
-                session=CodexSession(self,job,name,volume,[])
-                image_labels=session.image_labels()
-                if image_labels.get('teruisi.pi.codex') is None:raise ValueError('workspace_codex_image_required')
-            else:
-                session=Session(self,job,name,volume,[])
-                image_labels=session.image_labels()
-            labels=['--label','teruisi.pi.namespace='+self.namespace,'--label','teruisi.pi.workspace='+key]
-            known=self.docker_command(['volume','ls','-q','--filter','name=^'+volume+'$']).strip()
-            if known:
-                meta=decode(self.docker_command(['volume','inspect',volume],maximum=64000))[0]
-                if meta.get('Labels',{}).get('teruisi.pi.workspace')!=key or meta.get('Labels',{}).get('teruisi.pi.namespace')!=self.namespace:raise ValueError('volume_owner_mismatch')
-            else:self.docker_command(['volume','create',*labels,volume])
-            if engine=='codex':
-                session.skill_version='1.0.0'
-            else:
-                version=job['payload'].get('skillVersion','1.0.0')
-                manifest=self.skill_bundles.get(version)
-                if not manifest:raise ValueError('skill_version_unavailable')
-                selected=job['payload'].get('skillIds',[s['id'] for s in manifest['skills']])
-                if not isinstance(selected,list) or len(set(selected))!=len(selected) or not set(selected).issubset({s['id'] for s in manifest['skills']}):raise ValueError('invalid_skill_selection')
-                session.skills=[s for s in manifest['skills'] if s['id'] in selected]
-                session.skill_version=version
-            from .admission import install
-            install(session,job['payload'].get('admission'))
-            self.sessions[key]=session;self.save_session(session)
-            if engine=='codex':set_engine_for_session(session,'codex')
-            try:
-                # Serialize allocation with shell removal and reconstruction.
-                self.docker_command(self.container_args(session))
-                self.inspect(session)
-                self.save_session(session)
-            except Exception:
-                session.fail('session_create_unknown')
-                raise
+        # Task brief item 4: at most one real wait for a racing prewarm
+        # create to finish (<=45s), never an unbounded retry loop if that
+        # prewarm itself somehow never resolves -- the second pass through
+        # this loop always has already_waited=True, so a still-'creating'
+        # session on that second pass falls through to the ordinary
+        # session_unavailable rejection below instead of waiting again.
+        already_waited=False
+        while True:
+            wait_event=None
+            with self.lock:
+                existing=self.sessions.get(key)
+                if existing:
+                    from .codex import CodexSession
+                    if isinstance(existing,CodexSession)!=(engine=='codex'):raise ValueError('engine_mismatch')
+                    if prewarm:
+                        # Task brief item 4: prewarm=true on a session that
+                        # already exists (any phase) is a pure no-op -- the
+                        # environment this call would have built already
+                        # exists or is already being built by an earlier
+                        # call; never rebind, never touch skills/admission,
+                        # just hand back the current snapshot.
+                        return existing
+                    if existing.phase=='creating' and getattr(existing,'prewarm_in_progress',False) and not already_waited:
+                        # Task brief item 4: a real (non-prewarm) create()
+                        # racing this session's own still-in-flight prewarm
+                        # create waits *outside* self.lock (prewarm_in_progress
+                        # is only ever true while that other thread still
+                        # holds, or is about to re-acquire, this same lock)
+                        # for at most 45s, then loops back to re-read
+                        # `existing` under the lock exactly once more --
+                        # never assumes which terminal phase the prewarm
+                        # landed in.
+                        wait_event=existing.prewarm_done
+                    elif existing.phase in {'unknown','disposed','frozen','creating','updating','reclaiming','freezing'}:
+                        if (existing.phase=='unknown' and not prewarm and existing.last_seq==0
+                                and value_get(existing,'prewarmUnprompted') and not value_get(existing,'retainedShell')
+                                and not value_get(existing,'reclaimIntent') and not value_get(existing,'resumeHold')):
+                            # Task brief item 4 (narrow exception, documented
+                            # here and nowhere else): a prewarm session whose
+                            # own create never got as far as a real prompt
+                            # (last_seq==0 -- prompt() is the only thing that
+                            # ever advances last_seq past 0) and ended
+                            # 'unknown' (its own create failed, or it was
+                            # found unknown after a Runner restart) holds no
+                            # imported file and no business-visible history
+                            # at all. Ordinary "unknown is never taken over"
+                            # stays the rule for every other session,
+                            # including a prewarm session that ever reached a
+                            # real prompt (last_seq>0) or that is itself still
+                            # 'creating' with no result yet (the branch
+                            # above, not this one) -- this is the one
+                            # narrowly-scoped case where discarding and
+                            # rebuilding on the *same* workspace_key is safe.
+                            self._discard_unknown_prewarm_and_rebuild(existing)
+                            existing=None
+                        else:
+                            raise ValueError('session_unavailable')
+                    if existing and wait_event is None:
+                        if existing.phase=='stopped':self.start_stopped(existing)
+                        if existing.active and existing.active['operationId']!=job['operationId'] and existing.phase in {'dispatching','accepted','running','settling'}:raise ValueError('session_busy')
+                        if not isinstance(existing,CodexSession):
+                            selected=job['payload'].get('skillIds',[s['id'] for s in existing.skills])
+                            version=job['payload'].get('skillVersion',getattr(existing,'skill_version','1.0.0'))
+                            self.update_skills(existing,version,selected)
+                        existing.bind(job['payload']['gateway'],job['payload'].get('model'),job['payload'].get('admission'))
+                        if value_get(existing,'prewarmUnprompted'):
+                            # Task brief item 4: the first real prompt's own
+                            # create() clears the durable prewarm marker --
+                            # from this point on the session is an ordinary
+                            # environment for every idle/reclaim/cleanup
+                            # purpose (monitor's own min(idleSeconds,600) and
+                            # the unknown-prewarm-rebuild branch above both
+                            # key off this same value).
+                            value_set(existing,'prewarmUnprompted',False)
+                        return existing
+                if wait_event is None:
+                    with self.ledger.lock:
+                        previous=self.ledger.db.execute('SELECT identity,status,workspace,seq FROM sessions').fetchall()
+                    for raw,status,old_key,old_seq in previous:
+                        old=decode(raw)
+                        if old_key==key:raise ValueError('persisted_workspace_unavailable')
+                        if old['ownerId']==job['ownerId'] and old['conversationId']==job['conversationId'] and status not in {'disposed','frozen'}:
+                            raise ValueError('unresolved_previous_session')
+                    name=self.namespace+'-'+key[:32];volume=name+'-workspace'
+                    if self.container_exists(name):raise ValueError('unregistered_workspace_container')
+                    # Task brief item 4: a prewarm create reserves capacity as
+                    # if maxSessions were one smaller, so a real session
+                    # created moments later (while this prewarm shell is
+                    # still occupying a slot) is never the one capacity turns
+                    # away -- it never reclaims another idle session to make
+                    # room for itself the way _create_with_reclaim_retry's
+                    # own signed capacity retry does for a real prompt.
+                    reserve_limit=max(self.limits['maxSessions']-1,1) if prewarm else self.limits['maxSessions']
+                    if len(self.managed_containers())>=reserve_limit:raise ValueError('session_limit')
+                    if engine=='codex':
+                        from .codex import CodexSession, set_engine_for_session
+                        session=CodexSession(self,job,name,volume,[])
+                        image_labels=session.image_labels()
+                        if image_labels.get('teruisi.pi.codex') is None:raise ValueError('workspace_codex_image_required')
+                    else:
+                        session=Session(self,job,name,volume,[])
+                        image_labels=session.image_labels()
+                    if prewarm:session.prewarm_in_progress=True
+                    labels=['--label','teruisi.pi.namespace='+self.namespace,'--label','teruisi.pi.workspace='+key]
+                    known=self.docker_command(['volume','ls','-q','--filter','name=^'+volume+'$']).strip()
+                    if known:
+                        meta=decode(self.docker_command(['volume','inspect',volume],maximum=64000))[0]
+                        if meta.get('Labels',{}).get('teruisi.pi.workspace')!=key or meta.get('Labels',{}).get('teruisi.pi.namespace')!=self.namespace:raise ValueError('volume_owner_mismatch')
+                    else:self.docker_command(['volume','create',*labels,volume])
+                    if engine=='codex':
+                        session.skill_version='1.0.0'
+                    else:
+                        version=job['payload'].get('skillVersion','1.0.0')
+                        manifest=self.skill_bundles.get(version)
+                        if not manifest:raise ValueError('skill_version_unavailable')
+                        selected=job['payload'].get('skillIds',[s['id'] for s in manifest['skills']])
+                        if not isinstance(selected,list) or len(set(selected))!=len(selected) or not set(selected).issubset({s['id'] for s in manifest['skills']}):raise ValueError('invalid_skill_selection')
+                        session.skills=[s for s in manifest['skills'] if s['id'] in selected]
+                        session.skill_version=version
+                    from .admission import install
+                    install(session,job['payload'].get('admission'))
+                    self.sessions[key]=session;self.save_session(session)
+                    if prewarm:
+                        # Set *before* the container exists, not only on
+                        # success: a broker crash here persists a 'creating'
+                        # row that Ledger.__init__ turns into 'unknown' on
+                        # restart with last_seq still 0 (prompt() is the
+                        # only thing that ever advances it) -- without this
+                        # early marker, that crashed-and-unknown row would
+                        # fail the real first prompt's own create() instead
+                        # of qualifying for the narrow discard-and-rebuild
+                        # exception above, turning a missed backend
+                        # optimization into a frozen session for the user's
+                        # very first real message.
+                        value_set(session,'prewarmUnprompted',True)
+                    if engine=='codex':set_engine_for_session(session,'codex')
+                    try:
+                        # Serialize allocation with shell removal and reconstruction.
+                        self.docker_command(self.container_args(session))
+                        self.inspect(session)
+                        self.save_session(session)
+                    except Exception:
+                        session.fail('session_create_unknown')
+                        session.prewarm_done.set()
+                        raise
+            if wait_event is not None:
+                # Outside self.lock: the prewarm create's own thread needs
+                # this lock back to finish (success or failure) and set the
+                # event. 45s matches the task brief; a timeout here is not a
+                # failure of this call -- it just loops back and re-reads
+                # `existing` under the lock, which raises session_busy/
+                # session_unavailable the same way an ordinary still-busy
+                # session would if the prewarm is somehow still not done.
+                wait_event.wait(45)
+                already_waited=True
+                continue
+            break
         try:
             # Start Pi first; get_state proves real process readiness. Manifest
             # is read only from the immutable image, not an application path.
@@ -1147,6 +1262,17 @@ print(json.dumps(result))
             if engine!='codex':
                 actual=validate_manifest(self.transfer(session,{'action':'manifest','version':version}))
                 if actual!=manifest:raise ValueError('image_skill_bundle_changed')
+            if prewarm:
+                # Task brief item 4: prewarm never binds a gateway/model --
+                # it exists purely so the container/process is already warm
+                # by the time a real prompt's own create() (the `existing`
+                # branch above) calls bind() for the first time.
+                # prewarmUnprompted was already persisted before the
+                # container was created (see the comment at that call) --
+                # not set again here.
+                session.phase='idle';session.last_activity=time.monotonic()
+                self.save_session(session)
+                return session
             session.bind(job['payload']['gateway'],job['payload'].get('model'))
             session.phase='idle';session.last_activity=time.monotonic()
             self.save_session(session)
@@ -1154,6 +1280,41 @@ print(json.dumps(result))
         except Exception as error:
             session.fail('session_create_unknown')
             raise ValueError('session_create_unknown') from error
+        finally:
+            if prewarm:
+                session.prewarm_in_progress=False
+                session.prewarm_done.set()
+
+    def _discard_unknown_prewarm_and_rebuild(self,session):
+        """Task brief item 4's narrow exception: exact `rm --force` by the
+        exact container id this broker itself last verified, then prove
+        absence, before letting create() build a brand-new Session object
+        for the same workspace_key. The volume is never removed (still
+        labeled for this same key/namespace) -- the new Session reuses it
+        the same way an ordinary first create() would find and adopt an
+        existing, correctly-labeled empty volume.
+
+        Only ever called with self.lock already held (create()'s own
+        'unknown' branch above), and only after that caller has already
+        checked last_seq==0, prewarmUnprompted, and the absence of every
+        retained/reclaim/resume marker -- this function re-verifies none of
+        that itself; it only performs the removal and bookkeeping.
+        """
+        container_id=session.container_id
+        if container_id:
+            self.docker_command(['rm','--force',container_id])
+            if self.container_exists(container_id,by_id=True) or self.container_exists(session.container):
+                # Verification failed: leave the ledger row exactly as it
+                # was (still 'unknown') and fail closed like any other
+                # unverified cleanup elsewhere in this module -- the
+                # caller's own ValueError('session_unavailable') path is
+                # not reached; this raises instead, which create() lets
+                # propagate as session_create_unknown via its own except.
+                raise ValueError('session_create_unknown')
+        with self.ledger.lock,self.ledger.db:
+            self.ledger.db.execute('DELETE FROM sessions WHERE workspace=?',(session.key,))
+            self.ledger.db.execute("DELETE FROM workspace_values WHERE workspace=? AND name IN ('prewarmUnprompted','retainedShell','reclaimIntent','resumeHold')",(session.key,))
+        self.sessions.pop(session.key,None)
 
     def update_skills(self,session,version,selected,force=False):
         with session.metadata_lock:
