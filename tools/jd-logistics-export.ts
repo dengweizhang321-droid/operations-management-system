@@ -39,6 +39,10 @@ export type LogisticsExportManifest = {
   queryEvidence?: { requestHash: string; total: number; observedAt: string };
 };
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+// Headless Chromium defaults to 800x600, where JH's fixed left sidebar
+// overlaps the Monday column of the two-month export date picker inside the
+// business iframe. Match the desktop viewport used by JD customer service.
+export const jdLogisticsViewport = { width: 1920, height: 1080 } as const;
 const jhDownloadCenter = "https://jh.jdl.com/#/downloadCenterVev";
 const jhListEndpoint = "https://jh.jdl.com/api/downloadFileCenter/listPage";
 const jhExportEndpoints = { realtime_inventory: "https://kaweb.jdl.com/storage/realtimeStock/exportDetail", inventory_snapshot: "https://kaweb.jdl.com/integration/storage/stock/exportDetail" } as const;
@@ -778,7 +782,9 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
       if (!owned) fail("JD_LOGISTICS_BROWSER_NOT_OWNED");
       await waitForChrome(options.store.browser.debugPort); browser = await connectPlaywrightBrowser(options.store.browser.debugPort);
       const context = browser.contexts()[0]; if (!context) fail("JD_LOGISTICS_BROWSER_CONTEXT_MISSING");
-      const page = await context.newPage(); const observedCodes = new Set<string>();
+      const page = await context.newPage();
+      await page.setViewportSize(jdLogisticsViewport);
+      const observedCodes = new Set<string>();
       page.on("request", request => {
         if (request.url() === productQueryEndpoint && request.method() === "POST") {
           try {
