@@ -99,15 +99,23 @@ def _freeze(session, reason="permission_changed", **extra):
         # ever resumes a follow-up queued behind an operation that completes that
         # way), so it would simply be lost silently. Centralized here (the one
         # choke point every one of those callers already goes through) rather than
-        # repeated at each call site. Gated on engine_for(session)=="codex" (G-pi-cost
+        # repeated at each call site. Gated on this operation's own engine (G-pi-cost
         # finding, same review): a Pi session never has anything queued (pi_service.
         # prompt() only ever calls _queue_codex_follow_up when engine=="codex"), so
-        # this extra engine_for() lookup plus discard_codex_follow_up's own
-        # PiDispatch query would otherwise run, and find nothing, on every single
-        # Pi freeze -- every caller above runs for Pi sessions too.
+        # an extra engine_for() lookup plus discard_codex_follow_up's own PiDispatch
+        # query would otherwise run, and find nothing, on every single Pi freeze --
+        # every caller above runs for Pi sessions too. discard_operation's own
+        # payload_json already carries "engine" whenever prompt() created it
+        # (pi_service.prompt's op = PiOperation.objects.create(..., payload_json=
+        # canonical({..., "engine": engine, ...}))) -- every seq on a session always
+        # agrees on the same engine value, so reading it off this exact operation
+        # is equivalent to (and skips) a second engine_for(session) query. A
+        # workspace:* control operation (pi_workspace.py's _new_operation) is a
+        # Pi-only path with no "engine" key in its payload at all, so .get("engine")
+        # on one of those is None, never "codex" -- discard is correctly skipped.
         if discard_operation is not None:
-            from . import pi_codex
-            if pi_codex.engine_for(session) == "codex":
+            engine = json.loads(discard_operation.payload_json or "{}").get("engine")
+            if engine == "codex":
                 discard_codex_follow_up(discard_operation, reason, session=session)
 
 

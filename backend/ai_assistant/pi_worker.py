@@ -136,8 +136,18 @@ def claim():
             # reach "succeeded" (the only outcome _settle_codex_follow_up
             # resumes a queued follow-up on), so a message queued behind it
             # must be discarded with a notice instead of silently lost.
-            from . import pi_codex
-            if pi_codex.engine_for(session) == "codex":
+            # G-pi-cost (2026-12-07 review): `old` is already the exact
+            # operation whose payload_json carries "engine" whenever
+            # pi_service.prompt() created it -- reading it here is the same
+            # answer engine_for(session) would compute (every seq on a
+            # session always agrees on one engine) without that function's
+            # own extra PiOperation/PiEvent query, which would otherwise run
+            # and find nothing on every single Pi session's lease-expiry
+            # (prompt() only ever queues a Codex follow-up when
+            # engine=="codex"). A workspace:* control op has no "engine" key
+            # at all (Pi-only path), so .get("engine") on one of those is
+            # None, never "codex" -- discard is correctly skipped there too.
+            if json.loads(old.payload_json or "{}").get("engine") == "codex":
                 service.discard_codex_follow_up(old, "原任务已超时", session=session)
         from .configuration import resolve_model
         from .model_capabilities import options
@@ -170,8 +180,11 @@ def claim():
                 # branch above -- op is now terminally "failed" before ever
                 # running, so any Codex follow-up queued behind it must be
                 # discarded with a notice rather than left to wait forever.
-                from . import pi_codex
-                if pi_codex.engine_for(session) == "codex":
+                # G-pi-cost (2026-12-07 review): same reasoning as the
+                # lease-expired branch above -- read "engine" off this exact
+                # operation's own payload_json instead of a second
+                # engine_for(session) query.
+                if json.loads(op.payload_json or "{}").get("engine") == "codex":
                     service.discard_codex_follow_up(op, "本轮失败：" + op.error_code, session=session)
                 continue
             break
