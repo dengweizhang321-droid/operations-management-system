@@ -99,6 +99,16 @@ function safeManifest(value: unknown) {
   return JSON.stringify(value, null, 2)?.slice(0, 32_000) ?? "未提供来源清单";
 }
 const CODEX_THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
+/**
+ * C4 option B (pre-warm): create the session as soon as the user starts
+ * typing a brand-new conversation's first draft, instead of waiting for
+ * send(), so the container create (runner:create, ~1.65s observed) finishes
+ * before the user actually clicks send. Flip to false to disable without
+ * removing the wiring.
+ */
+const PI_PREWARM_NEW_SESSION_ENABLED = true;
+/** Idle time after the draft becomes non-empty before pre-warm fires. */
+const PI_PREWARM_DEBOUNCE_MS = 800;
 /** Last N lines of a tail-truncated command/tool output, for the collapsed <pre>. */
 function tailLines(text: string, maxLines: number) {
   const lines = text.split("\n");
@@ -227,6 +237,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // authoritative and this selector has no further effect.
   const [newSessionEngine, setNewSessionEngine] = useState<PiEngine>("pi");
   const selectedRef = useRef("");
+  // C4 pre-warm: true from the moment pre-warm has fired (or is in flight)
+  // for the current new-conversation draft until `detail` for that session
+  // loads. While true the composer stays locked exactly like `busy` --
+  // send()'s own "!detail -> create a session" branch must never run while
+  // sessionId is already set from a pre-warm create but detail has not
+  // loaded yet, or it would create a second, duplicate session with its own
+  // random clientRequestId (create_session's idempotency is keyed on that
+  // id, not on session content, so it cannot recognize this as the same
+  // intent). Reset in selectSession, the same place every other per-session
+  // ref is reset, so switching conversations always clears it.
+  const prewarmingRef = useRef(false);
+  const [prewarming, setPrewarming] = useState(false);
+  const prewarmedForDraftRef = useRef(false);
   const [detail, setDetail] = useState<PiDetail | null>(null);
   const [events, setEvents] = useState<PiEvent[]>([]);
   const [eventsCaughtUp, setEventsCaughtUp] = useState(false);
@@ -420,6 +443,15 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     return () => { controller.abort(); clearTimeout(timer); };
   }, [sessionId, revision, persistPending, clearSubmittedDraft]);
 
+  // C4 pre-warm: release the composer lock the moment `detail` for the
+  // current session loads (regardless of why -- pre-warm's own create or
+  // otherwise), not inside the refresh() effect above: kept as its own
+  // plain reactive effect so it never has to reason about that effect's
+  // own frozen/epoch-mismatch/retry branches, and never runs any request
+  // of its own.
+  useEffect(() => { if (detail && prewarmingRef.current) { prewarmingRef.current = false; setPrewarming(false); } }, [detail]);
+  const prewarmInitFiredRef = useRef("");
+
   useEffect(() => {
     if (!detail || !models.length || ["frozen", "revoked"].includes(detail.session.status)) return;
     const key = `${detail.session.id}:${detail.session.epoch}:${detail.session.generation}`;
@@ -438,8 +470,48 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
 
   const currentPending = pending.some(item => item.sessionId === sessionId && item.kind !== "create");
   const frozen = forbidden || ["frozen", "revoked", "unknown"].includes(detail?.session.status ?? "") || !!detail?.operations.some(op => op.status === "unknown");
+  // C4 pre-warm: once the pre-warm-created session's own `detail` has
+  // loaded (zero operations -- genuinely never prompted), issue the
+  // cheapest read-only workspace control ("tree", already used by the
+  // existing "读取会话树" button) to trigger control()'s own
+  // needs_init/_create_environment path (backend/ai_assistant/
+  // pi_workspace.py:855-868: `not operation` alone already forces
+  // needs_init for ANY command on a session with no operation yet, even a
+  // READ_COMMAND) -- this is the one thing that actually starts
+  // runner:create (container create/start, ~1.65s observed) ahead of the
+  // user's first real prompt. Guarded on AiPiWorkspace actually being
+  // mounted (`!frozen`) and firing only once per session id via
+  // prewarmInitFiredRef, since `detail` refreshes every ~1.5-2.5s from the
+  // polling effect above and would otherwise resubmit "tree" on every poll.
+  useEffect(() => {
+    if (!PI_PREWARM_NEW_SESSION_ENABLED || !detail || frozen) return;
+    if (detail.operations.length > 0) return;
+    if (prewarmInitFiredRef.current === detail.session.id) return;
+    const sessionAtSchedule = detail.session.id;
+    let cancelled = false;
+    // AiPiWorkspace's own `ready` (gates submit()) is set from its own
+    // mount effect reading localStorage -- usually already true by the
+    // time this runs in the same commit, but retried a few times over
+    // ~1.5s in case it is not, since a transient miss here would otherwise
+    // throw away the one real pre-warm opportunity for this session.
+    const attempt = async (triesLeft: number) => {
+      if (cancelled || prewarmInitFiredRef.current === sessionAtSchedule) return;
+      const ok = await workspaceRef.current?.submit("tree", {}, undefined, { silent: true });
+      if (cancelled) return;
+      if (ok || triesLeft <= 0) { prewarmInitFiredRef.current = sessionAtSchedule; return; }
+      setTimeout(() => { void attempt(triesLeft - 1); }, 300);
+    };
+    void attempt(4);
+    return () => { cancelled = true; };
+  }, [detail, frozen]);
   const active = !!detail?.session.activeOperationId || !!detail?.operations.some(op => piOperationBlocksSend(op.status));
-  const writable = canWrite && storageReady && !busy && !currentPending && !frozen;
+  // `prewarming` is folded in here, exactly like `busy`: C4 pre-warm's own
+  // window between createSession() and detail loading is the one time
+  // sessionId is set but detail is not, and send()'s own `if (!detail)`
+  // branch (unchanged) would create a second, duplicate session if it ran
+  // during that window. Locking the whole composer the same way any other
+  // in-flight mutation already does avoids touching that branch at all.
+  const writable = canWrite && storageReady && !busy && !currentPending && !frozen && !prewarming;
   const currentScope = detail?.session.scope ?? allowedScope;
   const desiredScope = piScopeFromDraft(scope, currentScope);
   const scopeChanged = desiredScope !== undefined && (["warehouses", "channels", "platforms"] as const).some(key => JSON.stringify(desiredScope[key]) !== JSON.stringify(currentScope?.[key] ?? []));
@@ -495,7 +567,38 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (pendingRef.current.some(item => item.kind === "create")) { setError("新建环境的结果尚未核实，请先刷新环境列表。"); return; }
     const result = await mutate<{ session: PiSession }>("create", "sessions", { ...(frozen ? {} : { scope: piScopeFromDraft(scope, allowedScope), shopSelection }), ...(engine === "codex" ? { engine } : {}) });
     if (result) { selectSession(result.session.id); }
+    return result;
   };
+  // C4 pre-warm (option B): create the session as soon as the user has been
+  // idle for PI_PREWARM_DEBOUNCE_MS with a non-empty draft in a brand-new
+  // conversation (no sessionId yet), instead of waiting for send() to do it.
+  // Engine is locked to whatever newSessionEngine currently is at the exact
+  // moment this fires (same source createSession(newSessionEngine) already
+  // reads from the real "新建任务" button) -- the engine picker itself is
+  // disabled once sessionId is set (see the two SearchableSelect call sites
+  // below) so the user cannot pick a different engine for an already
+  // pre-warmed session and have it silently not apply.
+  // Fires at most once per new-conversation attempt: prewarmedForDraftRef
+  // blocks a retry loop hammering the create endpoint if it fails, and is
+  // only released by clearing the draft back to empty (a deliberate restart)
+  // or by selectSession (switching conversations, including pre-warm's own
+  // success, which moves off sessionId="" and makes the `!sessionId` guard
+  // below redundant with it anyway).
+  useEffect(() => {
+    if (!PI_PREWARM_NEW_SESSION_ENABLED || sessionId || !draft.trim() || prewarmedForDraftRef.current) return;
+    if (!canWrite || !storageReady || busy || pendingRef.current.some(item => item.kind === "create")) return;
+    const timer = setTimeout(() => {
+      if (sessionId || prewarmedForDraftRef.current) return;
+      prewarmedForDraftRef.current = true;
+      prewarmingRef.current = true; setPrewarming(true);
+      void createSession(newSessionEngine).then(result => {
+        if (!result) { prewarmingRef.current = false; setPrewarming(false); }
+      });
+    }, PI_PREWARM_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, sessionId, canWrite, storageReady, busy]);
+  useEffect(() => { if (!draft.trim()) prewarmedForDraftRef.current = false; }, [draft]);
   const renameSession = async (id: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed || !canWrite || busy) return;
@@ -948,10 +1051,16 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     // The real "新建对话" button (AiConversationShell) always creates with
     // whatever engine is currently picked in newMenu below -- same selector,
     // same state, as the component's own aside (which is hidden here, see
-    // app/ai-pi-agent.css:126). Locked once a session exists: this engine
-    // picker only ever affects a session that does not exist yet.
+    // app/ai-pi-agent.css:126). This picker only ever affects a session that
+    // does not exist yet, so it is disabled once sessionId is set (C4
+    // pre-warm, batch item): without this, changing it after pre-warm has
+    // already created (and thus fixed the engine of) the current draft's
+    // session would look like it retargets that session, but silently has
+    // no effect -- same as it already had no effect on any other existing
+    // session, just newly reachable mid-draft now that pre-warm can create
+    // one before the user sends.
     newMenuKey: newSessionEngine,
-    newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
+    newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} disabled={!!sessionId} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
     onNew: () => { void createSession(newSessionEngine); }, onOpen: selectSession,
     onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
@@ -1026,7 +1135,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       <aside className="ai-workbench-history" aria-label="执行环境">
         <div className="ai-pi-new-session-row">
           <button type="button" className="ai-workbench-new" onClick={() => { void createSession(newSessionEngine); }} disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")}>＋ 新建任务</button>
-          <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />
+          <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} disabled={!!sessionId} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />
         </div>
         <div className="ai-workbench-history-title">任务记录 <small>{sessions.length}</small></div>
         <label className="ai-workbench-search"><input aria-label="搜索已加载任务标题" placeholder="搜索任务标题" value={sessionQuery} onChange={event => setSessionQuery(event.target.value)} /></label>

@@ -9,7 +9,7 @@ import AiPiRecovery, { type PiRecovery } from "./ai-pi-recovery";
 export type WorkspacePanel = "chat" | "files" | "terminal";
 /** Read-only mirror of mode/thinking state so the composer can show it; submits still go through `submit`. */
 export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean; contextPercent?: number | null; contextUsedTokens?: number | null; contextWindowTokens?: number | null; contextCachedTokens?: number | null };
-export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string) => Promise<boolean>; reconnect: () => void; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
+export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string, options?: { silent?: boolean }) => Promise<boolean>; reconnect: () => void; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
 type Control = { id: string; clientRequestId: string; controlSeq: number; command: string; status: string; result?: Record<string, unknown>; errorCode?: string };
 type Entry = { path: string; name?: string; type?: string; kind?: string; sizeBytes?: number; sha256?: string };
 type Pty = { id?: string; terminalId?: string; status: string; exitCode?: number | null; nextInputSeq?: number; inputSeq?: number; output?: { seq: number; data: string }[]; lastOutputSeq?: number; hasGap?: boolean; acks?: { inputId: string; inputSeq: number; status: string }[] };
@@ -154,7 +154,7 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
     return () => { alive.current = ""; };
   }, [key]);
 
-  const submit = useCallback(async (command: string, payload: Record<string, unknown> = {}, draft?: string) => {
+  const submit = useCallback(async (command: string, payload: Record<string, unknown> = {}, draft?: string, options?: { silent?: boolean }) => {
     if (!writable || !ready) return false;
     const admission = snapshotRef.current?.native ?? snapshotRef.current?.workspace.native;
     if (admission && (admission.mode === "plan" || admission.transitionStatus !== "stable") && ["bash", "terminal_create", "terminal_input", "dependency_install", "file_write", "file_mkdir", "file_delete", "file_rename"].includes(command)) {
@@ -201,7 +201,12 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
       if (command === "model_set" && control && ["handled", "completed"].includes(control.status) && typeof payload.modelId === "string") onModelChange(payload.modelId);
       if (command === "terminal_create") { const id = String(value.terminalId ?? object(value.terminal).terminalId ?? object(value.terminal).id ?? ""); if (id) { terminalRef.current = id; setTerminalId(id); onPanel("terminal"); } }
       if (command === "file_write") { setOpened(null); setNotice("文件已保存，请重新打开以读取最新版本。"); }
-      if (control) setNotice(`${command} · ${label(control.status)}。接收回执不表示模型已执行。`);
+      // `silent` (C4 pre-warm's own background "tree" call): still every
+      // other effect above (entries, terminal binding, model confirmation,
+      // etc.) runs normally -- only this generic status banner is skipped,
+      // so a background warm-up never surfaces a "tree · 已完成" notice the
+      // user never asked for.
+      if (control && !options?.silent) setNotice(`${command} · ${label(control.status)}。接收回执不表示模型已执行。`);
       setRevision(value => value + 1);
       return !control || !["failed", "unknown", "rejected"].includes(control.status);
     } catch (cause) {
