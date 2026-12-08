@@ -392,7 +392,12 @@ def _central_readonly(name, args, op, principal, request_id, *, catalog_entries=
     # gateway-extension.mjs's details.data.file lookup, pi_codex.mcp's own
     # isError check on result["details"]) stays the untouched `result` dict.
     from .tool_result_view import model_view
-    text, _ = model_view(name, result)
+    try:
+        text, _ = model_view(name, result)
+    except Exception:
+        # The tool already ran and was audited; a compaction bug must never
+        # turn a known result into an unknown one. Fall back to the full text.
+        text = canonical(result)
     return {"content": [{"type": "text", "text": text}], "details": result}, {}, ""
 
 

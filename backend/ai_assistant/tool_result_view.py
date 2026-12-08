@@ -22,7 +22,7 @@ from datetime import date, timedelta
 
 from .policy import canonical
 
-_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DAY = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 # One fragment per transform, assembled in `model_view` only for the
 # transforms that actually fired this call -- a tiny result that only
@@ -43,7 +43,13 @@ _DATES_MIN = 3
 
 
 def _is_date(value):
-    return isinstance(value, str) and bool(_DAY.match(value))
+    if not (isinstance(value, str) and _DAY.match(value)):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _ascending_unique_dates(values):

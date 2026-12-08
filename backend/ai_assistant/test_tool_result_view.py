@@ -412,3 +412,33 @@ class PiGatewayToolResultViewTests(domain.AiDomainTests):
 
         self.assertEqual(result["details"], raw_result)
         self.assertEqual(result["content"][0]["text"], canonical(raw_result))
+
+
+class InvalidDateListTests(SimpleTestCase):
+    """Review 2026-12-08: format-valid but impossible dates, or a trailing
+    newline, must leave the list untouched instead of raising."""
+
+    def test_impossible_or_padded_dates_are_left_as_is(self):
+        from .tool_result_view import model_view
+        for values in (["2026-01-01", "2026-01-02", "2026-02-30"],
+                       ["2026-01-01", "2026-01-02", "2026-01-03\n"],
+                       ["0000-00-00", "2026-01-01", "2026-01-02"]):
+            text, _ = model_view("any_tool", {"ok": True, "data": {"dates": values}})
+            self.assertEqual(json.loads(text)["data"]["dates"], values)
+
+
+class PiGatewayViewFailureTests(PiGatewayToolResultViewTests):
+    """A model_view bug must fall back to the full text, not freeze the op."""
+
+    def test_gateway_falls_back_to_full_text_when_view_raises(self):
+        op, token = self.running()
+        entry = {"name": "get_data_freshness", "risk": "read_only",
+                  "execution": {"allowedSurfaces": ["pi_agent"]}}
+        raw_result = {"ok": True, "toolName": "get_data_freshness", "data": {"salesLagDays": 0}}
+        payload = self.request(op, token, kind="tool", name=entry["name"], args={})
+        with patch.object(gateway, "catalog", return_value=([entry], [entry])), \
+                patch.object(gateway.transport, "execute_tool", return_value=raw_result), \
+                patch("ai_assistant.tool_result_view.model_view", side_effect=RecursionError):
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(result["details"], raw_result)
+        self.assertEqual(result["content"][0]["text"], canonical(raw_result))
