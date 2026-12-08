@@ -26,13 +26,18 @@ show_raw_agent_reasoning = false
 # This container's Codex sessions are used for business/operations analysis
 # and report generation, which needs full, unabridged answers -- "high"
 # asks the provider (via the Responses request body's own text.verbosity
-# field) for that, rather than codex-cli's own terse default. Confirmed a
-# recognized top-level field against the real 0.172.0 binary with
-# --strict-config (containers/pi-agent real-container probe, 2026-12-08):
-# `model_verbosity = "high"` passes config validation (the run proceeds to
-# an actual provider-connection attempt, never an "unknown configuration
-# field" error), matching the same --strict-config method already used for
-# every other key in this file.
+# field) for that, rather than codex-cli's own terse default. `model_verbosity
+# = "high"` passes --strict-config validation against the real 0.172.0 binary
+# (containers/pi-agent real-container probe, 2026-12-08), matching the same
+# --strict-config method already used for every other key in this file --
+# but codex-cli 0.172.0 only actually places text.verbosity on the Responses
+# request body when the active model-catalog entry's own support_verbosity
+# is true (codex-host.mjs's buildModelCatalog, confirmed with a local fake
+# provider), so this key alone does nothing without that. With both set, a
+# real probe against this container's actual upstream (gpt-6.2-sol,
+# openai_compatible, Responses, streaming; 2026-12-08) confirmed it accepts
+# "text":{"verbosity":"high"} with a normal 200/response.completed reply,
+# identical to the no-text control request.
 model_verbosity = "high"
 developer_instructions = {{DEVELOPER_INSTRUCTIONS}}
 

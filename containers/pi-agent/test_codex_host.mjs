@@ -680,6 +680,11 @@ test('buildModelCatalog produces a well-formed single-model ModelInfo, batch 1 i
   assert.equal(entry.default_reasoning_level, 'medium');
   assert.deepEqual(entry.supported_reasoning_levels.map((level) => level.effort), ['low', 'medium', 'high']);
   assert.equal(entry.default_reasoning_summary, 'auto');
+  // 2026-12-08: real upstream probe (gpt-6.2-sol) confirmed text.verbosity
+  // is accepted; codex-cli 0.172.0 only emits it when the catalog entry's
+  // own support_verbosity is true (local fake-provider measurement).
+  assert.equal(entry.support_verbosity, true);
+  assert.equal(entry.default_verbosity, 'high');
   assert.equal(entry.shell_type, 'unified_exec');
   assert.equal(entry.visibility, 'list');
   assert.equal(entry.supported_in_api, true);
