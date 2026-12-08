@@ -959,8 +959,16 @@ def thinking_levels(session):
     from . import configuration
     from .pi_workspace import effective_model
     workspace = PiWorkspace.objects.filter(session=session).first()
+    model_id = workspace.model_id if workspace and workspace.model_id else None
+    if model_id is None:
+        # Codex sessions never bind workspace.model_id (the Runner binds the
+        # model per turn), so falling back to the system default model here
+        # showed that model's levels -- often none besides "off", which the
+        # composer renders as "Auto". Use the model the latest prompt ran with.
+        model_id = (PiOperation.objects.filter(session=session, kind="prompt").exclude(model_id="")
+            .order_by("-seq").values_list("model_id", flat=True).first())
     try:
-        model = configuration.resolve_model(workspace.model_id if workspace and workspace.model_id else None)
+        model = configuration.resolve_model(model_id)
         return thinking_levels_for_model(model)
     except AiError:
         return []
