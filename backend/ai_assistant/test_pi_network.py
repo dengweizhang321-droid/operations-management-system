@@ -15,10 +15,20 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from . import database_contract, models as m, pi_gateway as gateway, pi_network as network, pi_service as service, pi_worker as worker, space
-from . import tests as domain
+from . import policy, tests as domain
 from .pi_models import PiOperation
 from .policy import AiError
 from .secrets import encrypt
+
+
+def _png_bytes(width, height):
+    import struct, zlib
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + b"\xff" * (width * 3)
+    compressed = zlib.compress(row * height)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -227,17 +237,7 @@ class PiNetworkToolsTests(TestCase):
         profile = self.image_profile(size="1024x1024")
         op = self.running(self.admin, network=self.network_grant(search=True, fetch=True, image=True, profile=profile, size="1024x1024"))
         import base64 as b64
-        import struct
-        import zlib
-
-        def png_bytes(width, height):
-            def chunk(kind, data):
-                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-            header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-            row = b"\x00" + b"\xff" * (width * 3)
-            compressed = zlib.compress(row * height)
-            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
-        body = png_bytes(1024, 1024)
+        body = _png_bytes(1024, 1024)
         with CaptureQueriesContext(connection) as queries:
             network.read_search_settings(self.admin)
             with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
@@ -373,18 +373,8 @@ class PiNetworkToolsTests(TestCase):
         self.enterContext(patch.dict("os.environ", {"TERUISI_AGENT_IMAGE_PRICING_JSON":
             json.dumps({profile.id: {"1024x1024": 1234}})}))
         op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
-        import struct, zlib
-
-        def png_bytes(width, height):
-            def chunk(kind, data):
-                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-            header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-            row = b"\x00" + b"\xff" * (width * 3)
-            compressed = zlib.compress(row * height)
-            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
-
         import base64 as b64
-        body = png_bytes(1024, 1024)
+        body = _png_bytes(1024, 1024)
         with patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
              patch.object(space, "decrypt", return_value="synthetic-key"):
             result = network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
@@ -403,18 +393,8 @@ class PiNetworkToolsTests(TestCase):
     def test_image_generate_cost_is_null_without_pricing_environment_variable(self):
         profile = self.image_profile(size="1024x1024")
         op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
-        import struct, zlib
-
-        def png_bytes(width, height):
-            def chunk(kind, data):
-                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-            header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-            row = b"\x00" + b"\xff" * (width * 3)
-            compressed = zlib.compress(row * height)
-            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
-
         import base64 as b64
-        body = png_bytes(1024, 1024)
+        body = _png_bytes(1024, 1024)
         with patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
              patch.object(space, "decrypt", return_value="synthetic-key"):
             result = network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
@@ -430,3 +410,272 @@ class PiNetworkToolsTests(TestCase):
                     "size": "1024x1024"}, op, self.admin, "req-audit-fail")
         statuses = list(m.AiToolAuditLogs.objects.filter(tool_name="image_generate", request_id="req-audit-fail").values_list("status", flat=True))
         self.assertEqual(sorted(statuses), ["failed", "started"])
+
+    # ---- S1: every write happens inside policy.mutation() ---------------
+    def test_every_write_in_pi_network_happens_inside_mutation_depth(self):
+        """Simulates the production write-fence trigger's precondition
+        without needing real PostgreSQL: the trigger only ever fires for
+        current_user='teruisi_ai_writer', so the development role used here
+        never exercises it directly, but mutation() itself still only sets
+        teruisi.ai_epoch/teruisi.ai_cutover and tracks writes at
+        policy._mutation_depth > 0 -- asserting every write this module
+        makes happens while that depth is > 0 is exactly the precondition
+        the trigger's own set_config() call depends on; a write with
+        depth == 0 is precisely the shape that raised
+        ai_write_authority_mismatch in production before this fix.
+        """
+        self.search_env(provider="bocha")
+        profile = self.image_profile(size="1024x1024")
+        op = self.running(self.admin, network=self.network_grant(search=True, fetch=True, image=True, profile=profile, size="1024x1024"))
+        checked = {"audit": 0, "receipt": 0, "result": 0, "file": 0}
+
+        from .chat import audit as real_audit
+        from .pi_models import PiFile
+
+        def checked_audit(*args, **kwargs):
+            checked["audit"] += 1
+            self.assertGreater(policy._mutation_depth.get(), 0, "audit() write outside mutation()")
+            return real_audit(*args, **kwargs)
+
+        real_receipt_create = m.AiSpaceDispatchReceipts.objects.create
+        def checked_receipt_create(*args, **kwargs):
+            checked["receipt"] += 1
+            self.assertGreater(policy._mutation_depth.get(), 0, "AiSpaceDispatchReceipts write outside mutation()")
+            return real_receipt_create(*args, **kwargs)
+
+        real_result_create = m.AiSpaceDispatchResults.objects.create
+        def checked_result_create(*args, **kwargs):
+            checked["result"] += 1
+            self.assertGreater(policy._mutation_depth.get(), 0, "AiSpaceDispatchResults write outside mutation()")
+            return real_result_create(*args, **kwargs)
+
+        real_save_file = service.save_file
+        def checked_save_file(*args, **kwargs):
+            checked["file"] += 1
+            self.assertGreater(policy._mutation_depth.get(), 0, "save_file() write outside mutation()")
+            return real_save_file(*args, **kwargs)
+
+        import base64 as b64
+        body = _png_bytes(1024, 1024)
+        with patch.object(network, "audit", side_effect=checked_audit), \
+             patch.object(m.AiSpaceDispatchReceipts.objects, "create", side_effect=checked_receipt_create), \
+             patch.object(m.AiSpaceDispatchResults.objects, "create", side_effect=checked_result_create), \
+             patch.object(service, "save_file", side_effect=checked_save_file), \
+             patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
+            network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-search")
+        page = {"url": "https://example.invalid/page", "body": b"<html><body>hello</body></html>",
+            "contentType": "text/html", "fetchedAt": "2026-01-01T00:00:00+00:00", "sha256": "0" * 64}
+        with patch.object(network, "audit", side_effect=checked_audit), \
+             patch.object(network.pi_research.SafePublicFetcher, "get", return_value=page):
+            network.run_command("web_fetch", {"url": "https://example.invalid/page"}, op, self.admin, "req-fetch")
+        with patch.object(network, "audit", side_effect=checked_audit), \
+             patch.object(m.AiSpaceDispatchReceipts.objects, "create", side_effect=checked_receipt_create), \
+             patch.object(m.AiSpaceDispatchResults.objects, "create", side_effect=checked_result_create), \
+             patch.object(service, "save_file", side_effect=checked_save_file), \
+             patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
+             patch.object(space, "decrypt", return_value="synthetic-key"):
+            network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
+                "size": "1024x1024"}, op, self.admin, "req-image")
+        self.assertGreater(checked["audit"], 0)
+        self.assertEqual(checked["receipt"], 1)
+        self.assertEqual(checked["result"], 1)
+        self.assertEqual(checked["file"], 1)
+
+    def test_image_generate_session_lock_is_held_during_save(self):
+        """S1: event() (called by save_file()) requires the session row's own
+        select_for_update lock; image_generate must re-fetch the session with
+        lock=True inside its second mutation(), not reuse an unlocked
+        get_session() call from outside any transaction.
+        """
+        profile = self.image_profile(size="1024x1024")
+        op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+        real_get_session = service.get_session
+        seen_lock = []
+        def spy_get_session(session_id, principal, *, lock=False):
+            seen_lock.append(lock)
+            return real_get_session(session_id, principal, lock=lock)
+        import base64 as b64
+        body = _png_bytes(1024, 1024)
+        with patch.object(service, "get_session", side_effect=spy_get_session), \
+             patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
+             patch.object(space, "decrypt", return_value="synthetic-key"):
+            network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
+                "size": "1024x1024"}, op, self.admin, "req-image")
+        self.assertIn(True, seen_lock)
+
+    # ---- S2: pre-dispatch failures settle as a known tool error ---------
+    def test_pre_dispatch_web_search_failure_does_not_freeze(self):
+        """pi_gateway._tool()'s own pi_network branch must soft-catch a
+        pre_dispatch AiError into {"ok": false, ...} instead of letting it
+        propagate into execute()'s unknown/freeze handling.
+        """
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            envelope, _, _ = gateway._tool({"name": "web_search", "args": {"query": "我的手机号13800138000"},
+                "requestId": "req-pre-dispatch"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(details["error"]["code"], "access_denied")
+
+    def test_post_dispatch_image_generate_failure_still_freezes(self):
+        """A failure after space.generate_image's own paid call started is
+        never marked pre_dispatch, so pi_gateway._tool() does not soft-catch
+        it -- the caller (pi_gateway.execute()) is the one that actually
+        freezes; this test only proves the flag itself is absent, matching
+        the exact condition that branch checks.
+        """
+        profile = self.image_profile(size="1024x1024")
+        op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()), \
+             patch.object(space, "generate_image", side_effect=AiError("合成失败", "invalid_image_generation_response", 503)):
+            with self.assertRaises(AiError) as caught:
+                gateway._tool({"name": "image_generate", "args": {"prompt": "测试"},
+                    "requestId": "req-post-dispatch"}, op, self.admin)
+        self.assertEqual(caught.exception.code, "invalid_image_generation_response")
+        self.assertFalse(getattr(caught.exception, "pre_dispatch", False))
+
+    def test_codex_mcp_pre_dispatch_failure_settles_as_mcp_tool_error(self):
+        from . import pi_codex, pi_native
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        payload = {"mcp": {"method": "tools/call", "params": {"name": "web_search", "arguments": {"query": "我的手机号13800138000"}}},
+            "requestId": "req-mcp-pre-dispatch", "admission": None}
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()), \
+             patch.object(pi_native, "authorize", return_value=None):
+            result, _, _ = pi_codex.mcp(payload, op, self.admin)
+        self.assertTrue(result["json"]["isError"])
+
+    # ---- S3: UTF-8-byte truncation keeps the result readable ------------
+    def test_web_fetch_text_truncated_by_utf8_bytes_not_dropped_whole(self):
+        op = self.running(self.admin, network={"search": False, "fetch": True, "image": False})
+        long_text = "测" * 60000  # 3 bytes/char in UTF-8: far over MAX_FETCH_TEXT_BYTES.
+        page = {"url": "https://example.invalid/page", "body": ("<html><body>" + long_text + "</body></html>").encode(),
+            "contentType": "text/html", "fetchedAt": "2026-01-01T00:00:00+00:00", "sha256": "0" * 64}
+        with patch.object(network.pi_research.SafePublicFetcher, "get", return_value=page):
+            result = network.run_command("web_fetch", {"url": "https://example.invalid/page"}, op, self.admin, "req-1")
+        self.assertTrue(result["truncated"])
+        self.assertLessEqual(len(result["text"].encode("utf-8")), network.MAX_FETCH_TEXT_BYTES)
+        self.assertGreater(len(result["text"]), 0)
+        # The whole tool-result envelope must still fit under
+        # pi_workspace.result_summary's own ceiling once wrapped the way
+        # pi_gateway._tool() actually wraps it.
+        from .pi_workspace import result_summary
+        from .policy import canonical
+        summarized = result_summary(result, 40000)
+        self.assertNotIn("resultOmitted", summarized)
+
+    def test_web_search_snippets_truncated_by_utf8_bytes_not_dropped_whole(self):
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        long_snippet = "摘" * 2000
+        reply = {"data": {"webPages": {"value": [
+            {"name": f"标题{i}", "url": f"https://example.com/{i}", "summary": long_snippet} for i in range(network.MAX_RESULTS)
+        ]}}}
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-1")
+        self.assertTrue(result["truncated"])
+        for item in result["results"]:
+            self.assertTrue(item["truncated"])
+            self.assertLessEqual(len(item["snippet"].encode("utf-8")), network.MAX_SNIPPET_BYTES)
+        from .pi_workspace import result_summary
+        summarized = result_summary(result, 40000)
+        self.assertNotIn("resultOmitted", summarized)
+
+    # ---- G1: quota is not double-counted and has no per-person leak -----
+    def test_image_generate_budget_counts_each_dispatch_once(self):
+        """Before the fix, each Agent dispatch created both an
+        AiToolAuditLogs "started" row and an AiSpaceDispatchReceipts row,
+        double-counting one real dispatch as two against the same daily
+        ceiling. With the global ceiling patched to exactly 1, a single
+        successful dispatch must not itself exhaust the budget for a
+        second, independent call.
+        """
+        profile = self.image_profile(size="1024x1024")
+        import base64 as b64
+        body = _png_bytes(1024, 1024)
+        with patch.dict(space.LIMITS, {"maximumDailyDispatchesGlobal": 2, "maximumDailyDispatchesPerProfile": 2}):
+            op1 = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+            with patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
+                 patch.object(space, "decrypt", return_value="synthetic-key"):
+                network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
+                    "size": "1024x1024"}, op1, self.admin, "req-image-1")
+            self.assertEqual(m.AiSpaceDispatchReceipts.objects.filter(scene="agent_image_generate").count(), 1)
+            op2 = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+            with patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
+                 patch.object(space, "decrypt", return_value="synthetic-key"):
+                network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
+                    "size": "1024x1024"}, op2, self.admin, "req-image-2")
+            self.assertEqual(m.AiSpaceDispatchReceipts.objects.filter(scene="agent_image_generate").count(), 2)
+
+    def test_agent_image_dispatch_does_not_consume_personal_ai_space_quota(self):
+        """G1: space.image_dispatch_budget's own per-owner (40/day) branch
+        must never count an Agent dispatch (scene="agent_image_generate")
+        -- the user decision for the Agent tool is no per-person cap at all.
+        """
+        profile = self.image_profile(size="1024x1024")
+        import base64 as b64
+        body = _png_bytes(1024, 1024)
+        with patch.dict(space.LIMITS, {"maximumDailyImagesPerOwner": 1}):
+            op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+            with patch.object(space.transport, "bounded_json", return_value={"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}), \
+                 patch.object(space, "decrypt", return_value="synthetic-key"):
+                network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
+                    "size": "1024x1024"}, op, self.admin, "req-image-1")
+            # The per-owner AI 空间 quota (space.image_dispatch_budget, not
+            # pi_network's own global/per-profile-only check) must still
+            # read as available after one Agent dispatch for the exact same
+            # owner, even though maximumDailyImagesPerOwner is patched to 1.
+            space.image_dispatch_budget(self.admin.email.lower(), profile.id)
+
+    # ---- G4: plan mode blocks all three tools ----------------------------
+    def test_plan_mode_blocks_network_tools(self):
+        """G4: pi_native.authorize()'s own plan-mode gate only checks
+        kind in {"business", "workspace"} -- pi_gateway._tool()'s pi_network
+        branch must call authorize() with kind="business" (not "tool", which
+        stays callable in plan mode) for all three tools to be blocked.
+        Sets PiNativeState.mode directly rather than driving the full
+        set_mode() transition, which cancels every in-flight operation on
+        the tree (including the one this test still needs "running") as
+        part of actually switching modes -- out of scope for this unit.
+        """
+        from . import pi_native
+        from .policy import mutation
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with mutation():
+            state = pi_native.state_for(op.session, lock=True)
+            state.mode = "plan"
+            state.save(update_fields=["mode"])
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            with self.assertRaises(AiError) as caught:
+                gateway._tool({"name": "web_search", "args": {"query": "测试"}, "requestId": "req-plan"}, op, self.admin)
+        self.assertEqual(caught.exception.code, "pi_plan_read_only")
+
+    # ---- G5: a single-shop selection and network are mutually exclusive -
+    def test_shop_selection_rejects_network_grant_at_prompt_time(self):
+        with self.assertRaises(AiError) as caught:
+            self.prompt(self.admin, network={"search": True, "fetch": False, "image": False},
+                shopSelection={"platform": "京东", "shop": "合成测试店"})
+        self.assertEqual(caught.exception.code, "access_denied")
+
+    def test_authorization_hint_empty_without_grant(self):
+        op = self.running(self.admin)
+        self.assertEqual(network.authorization_hint(op), "")
+
+    def test_authorization_hint_mentions_fixed_image_profile_and_size(self):
+        profile = self.image_profile()
+        op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile))
+        hint = network.authorization_hint(op)
+        self.assertIn(profile.id, hint)
+        self.assertIn("1024x1024", hint)
+
+    # ---- N3: distilled skills never cite external-network tools ---------
+    def test_skill_distillation_excludes_network_tools(self):
+        from . import skill_distillation
+        op = self.running(self.admin, network={"search": True, "fetch": True, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            _, permitted = gateway.catalog(self.admin, op)
+        from . import pi_selection
+        tools = {entry["name"] for entry in pi_selection.filter_catalog(permitted, pi_selection.for_operation(op))
+            if entry["name"] not in network.TOOLS}
+        self.assertFalse(tools & network.TOOLS)

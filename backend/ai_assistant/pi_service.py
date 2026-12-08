@@ -538,13 +538,6 @@ def prompt(session_id, payload, principal):
     fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds",
         "shopSelection", "businessExecution", "network", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
     business_grants = pi_business.grants(payload.get("businessExecution"))
-    # Admin-only, per-round authorization for the external-network tools
-    # (web_search/web_fetch/image_generate). Validated once here, before the
-    # operation is created, then frozen into that operation's own
-    # payload_json.network below -- no tool argument and no later model text
-    # can grant or widen it afterwards (pi_network.authorized() only ever
-    # reads it back from the operation it was stored on).
-    network_grant = pi_network.validate_network_grant(payload.get("network"), principal)
     raw_thinking = payload.get("thinkingLevel")
     if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
         raise AiError("思考等级无效")
@@ -558,6 +551,17 @@ def prompt(session_id, payload, principal):
     if not valid_scope(scope) or not scope_covers(principal.scope, scope):
         raise AiError("本轮数据范围超出当前授权", "access_denied", 403)
     selection = pi_selection.normalize(payload.get("shopSelection", json.loads(existing_session.selection_json)), principal)
+    # Admin-only, per-round authorization for the external-network tools
+    # (web_search/web_fetch/image_generate). Validated once here, before the
+    # operation is created, then frozen into that operation's own
+    # payload_json.network below -- no tool argument and no later model text
+    # can grant or widen it afterwards (pi_network.authorized() only ever
+    # reads it back from the operation it was stored on). Rejected outright
+    # alongside a single-shop `selection`: pi_selection.filter_catalog()
+    # already hides every pi_business-surface tool from that environment's
+    # catalog regardless of this grant, so storing "granted" here would only
+    # ever sit stored-but-inert against what the model can actually call.
+    network_grant = pi_network.validate_network_grant(payload.get("network"), principal, shop_selection=selection)
     skill_ids, skill_refs = skill_selection(payload)
     file_ids = payload.get("fileIds", [])
     if not isinstance(file_ids, list) or len(file_ids)>16:
