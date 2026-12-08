@@ -428,6 +428,64 @@ class DingTalkScheduleTests(TestCase):
             with self.assertRaises(AiError):
                 schedules.save({**payload, "prompt": invalid}, ADMIN)
 
+    def test_thinking_level_rejects_unsupported_value_and_media_task(self):
+        from .test_thinking_level_probe import leveled_model
+        model = leveled_model()
+        with self.assertRaises(AiError):
+            schedules.save({**self.payload, "modelId": model.id, "thinkingLevel": "bogus"}, ADMIN)
+        with self.assertRaises(AiError):
+            schedules.save({**self.payload, "modelId": model.id, "thinkingLevel": 3}, ADMIN)
+        # The default fixture model (self.model) has no adjustable reasoning
+        # parameter, so even a real chat.py thinkingLevel value is rejected
+        # against it -- pinning the against-model check, not just the format.
+        with self.assertRaises(AiError):
+            schedules.save({**self.payload, "thinkingLevel": "low"}, ADMIN)
+        with self.assertRaises(AiError):
+            schedules.save({**self.payload, "contentType": "screenshot", "sourceRef": "dashboard:overview",
+                "prompt": "", "thinkingLevel": "low"}, ADMIN)
+
+    def test_thinking_level_persists_and_defaults_to_auto(self):
+        from .test_thinking_level_probe import leveled_model
+        model = leveled_model()
+        item = schedules.save(self.payload, ADMIN)["item"]
+        self.assertEqual(item["thinkingLevel"], "")
+        with_level = schedules.save({**self.payload, "modelId": model.id, "thinkingLevel": "low"}, ADMIN)["item"]
+        self.assertEqual(with_level["thinkingLevel"], "low")
+        # Old clients that omit thinkingLevel on edit keep the stored value.
+        omitted = {k: v for k, v in self.payload.items()}
+        unchanged = schedules.save({**omitted, "id": with_level["id"], "expectedVersion": 1, "modelId": model.id}, ADMIN)["item"]
+        self.assertEqual(unchanged["thinkingLevel"], "low")
+        cleared = schedules.save({**omitted, "id": with_level["id"], "expectedVersion": 2, "modelId": model.id, "thinkingLevel": ""}, ADMIN)["item"]
+        self.assertEqual(cleared["thinkingLevel"], "")
+
+    def test_step_passes_schedule_thinking_level_to_chat_answer(self):
+        from .test_thinking_level_probe import leveled_model
+        model = leveled_model()
+        item = schedules.save({**self.payload, "modelId": model.id, "thinkingLevel": "high"}, ADMIN)["item"]
+        schedules.run_now({"id": item["id"], "expectedVersion": 1}, ADMIN)
+        sender = Mock(side_effect=accepted_delivery)
+        with patch("ai_assistant.transport.edge", side_effect=background), \
+                patch.object(schedules.chat, "answer", return_value={"reply": "结果",
+                    "scheduledThinkingLevel": {"requested": "high", "effective": "high"}}) as answer:
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), sender))
+        self.assertEqual(answer.call_args.kwargs["scheduled_thinking_level"], "high")
+        run = m.AiDingTalkScheduleRun.objects.get(schedule_id=item["id"])
+        snapshot = json.loads(run.model_snapshot_json)
+        self.assertEqual((snapshot["requestedThinkingLevel"], snapshot["effectiveThinkingLevel"]), ("high", "high"))
+
+    def test_step_without_thinking_level_leaves_snapshot_unchanged(self):
+        item = schedules.save(self.payload, ADMIN)["item"]
+        schedules.run_now({"id": item["id"], "expectedVersion": 1}, ADMIN)
+        sender = Mock(side_effect=accepted_delivery)
+        with patch("ai_assistant.transport.edge", side_effect=background), \
+                patch.object(schedules.chat, "answer", return_value={"reply": "结果"}) as answer:
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), sender))
+        self.assertEqual(answer.call_args.kwargs["scheduled_thinking_level"], "")
+        run = m.AiDingTalkScheduleRun.objects.get(schedule_id=item["id"])
+        snapshot = json.loads(run.model_snapshot_json)
+        self.assertNotIn("requestedThinkingLevel", snapshot)
+        self.assertNotIn("effectiveThinkingLevel", snapshot)
+
     def test_caption_and_image_use_one_delivery_without_text_or_replay(self):
         self.config["bindings"] = [{**self.config["bindings"][0], "ownerEmail": ADMIN.email, "role": "admin", "scope": None}]
         for scenario in ("success", "delivery_unknown", "edit_during_capture", "capture_failed"):

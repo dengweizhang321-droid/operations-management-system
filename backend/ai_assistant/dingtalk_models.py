@@ -67,6 +67,7 @@ class AiDingTalkSchedule(models.Model):
     source_ref = models.CharField(max_length=160, default="")
     model_id = models.TextField(default="")
     execution_mode = models.CharField(max_length=32, default="open_analysis")
+    thinking_level = models.CharField(max_length=16, default="")
     cadence = models.CharField(max_length=8)
     hour = models.PositiveSmallIntegerField()
     minute = models.PositiveSmallIntegerField()
