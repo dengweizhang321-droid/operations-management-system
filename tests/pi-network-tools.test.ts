@@ -53,11 +53,15 @@ test("web_fetch accepts any public URL shape at the schema level (safety enforce
   assert.throws(() => validateToolArguments({ url: "" }, entry.inputSchema));
 });
 
-test("image_generate requires modelProfileId, prompt and a fixed-size enum", () => {
+test("image_generate requires only prompt; modelProfileId/size are optional but validated when given", () => {
   const entry = aiToolRegistry.find(item => item.name === "image_generate")!;
   validateToolArguments({ modelProfileId: "profile-1", prompt: "合成草稿", size: "1024x1024" }, entry.inputSchema);
+  // S4 (coordinator review): the server always uses the operation's own
+  // authorized profile/size, so the model does not have to restate them --
+  // only `prompt` is required at the schema level. A restated value still
+  // must be one of the known sizes; an unknown size is still rejected.
+  validateToolArguments({ prompt: "合成草稿" }, entry.inputSchema);
   assert.throws(() => validateToolArguments({ modelProfileId: "profile-1", prompt: "合成草稿", size: "2048x2048" }, entry.inputSchema));
-  assert.throws(() => validateToolArguments({ prompt: "合成草稿", size: "1024x1024" }, entry.inputSchema));
 });
 
 test("every network tool handler refuses a call outside the persistent Pi gateway", async () => {
