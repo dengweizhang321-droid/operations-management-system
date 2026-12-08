@@ -1083,27 +1083,26 @@ def reclaim_stopped(session_id, principal, *, request_id=None, expected=None):
         # through "ready"/ingest), so requireLocalRestore below -- computed
         # from workspace.status == "paused" -- is correctly False for it
         # without any extra condition.
-        # Backend-driven pre-warm (design doc 2026-12-09): `operations`
-        # above includes a session's own environment:prewarm operation
-        # (status "succeeded", never excluded here). Its PiDispatch(kind=
-        # "prewarm:request") stays "prepared"/"sent" until pi_worker.
-        # claim_prewarm()/execute_prewarm() resolves it -- correctly
-        # blocking reclaim until that resolves, same as any other
-        # unresolved dispatch. If that resolution ends in "unknown" (a
-        # failed prewarm create), the PiDispatch.exclude(status="completed")
-        # check below stays permanently unsatisfied for that session, so a
-        # prewarm-failed session is never reclaimed by this path -- it is
-        # not blocked from an ordinary real first prompt (prompt()/
-        # perform() never calls reclaim_stopped for their own session; the
-        # Runner's own create() has its own narrow discard-and-rebuild
-        # exception for exactly this shape), only from the background
-        # idle-reclaim sweep that frees container capacity for *other*
-        # sessions. A known, narrow janitorial gap, not a correctness bug.
+        # Backend-driven pre-warm (design doc 2026-12-09, review fix item
+        # 3): `operations` above includes a session's own
+        # environment:prewarm operation (status "succeeded", never
+        # excluded from `operations` itself -- it is a normal terminal
+        # operation shape). Its own PiDispatch rows (kind="prewarm:
+        # request", and the "runner:create" dispatch behind it) are the
+        # worker's own bookkeeping for an optimization the user never
+        # asked about and can legitimately end "unknown" forever on a
+        # failed prewarm attempt (the Runner's own create() handles that
+        # shape through its documented discard-and-rebuild exception, not
+        # through reclaim). Excluded by operation kind below so a prewarm
+        # dispatch in any state never blocks reclaiming this session's
+        # stopped shell for a completely different purpose (freeing
+        # container capacity for other sessions).
         if (session.status != "idle" or session.active_operation_id or not operation or operation.epoch != session.epoch
                 or status not in {"ready", "paused", "uninitialized"}
                 or operations.exclude(status__in=["succeeded", "failed", "canceled"]).exists()
                 or controls.exclude(status__in=["completed", "handled", "failed"]).exists()
-                or PiDispatch.objects.filter(operation__in=operations).exclude(status="completed").exists()
+                or PiDispatch.objects.filter(operation__in=operations).exclude(status="completed").exclude(
+                    operation__kind="environment:prewarm").exists()
                 or PiExport.objects.filter(operation__in=operations, status__in=["queued", "running"]).exists()
                 or PiUiRequest.objects.filter(operation__in=operations, status="pending").exists()
                 or PiBusinessAction.objects.filter(parent_operation__in=operations, status__in=["prepared", "queued", "claimed", "dispatched", "unknown"]).exists()
@@ -1228,7 +1227,16 @@ def _quarantine_blocker(session):
     # its own dedicated unknown-result error, per spec: completed is fine,
     # unknown must block for manual review without a resend, and
     # prepared/sent are simply not-yet-resolved like any other dispatch).
-    if PiDispatch.objects.filter(operation__in=operations).exclude(kind="control:freeze").exclude(status="completed").exists():
+    # Review fix (backend-driven pre-warm, item 3): a session's own
+    # environment:prewarm operation's dispatches (prewarm:request, and the
+    # runner:create dispatch behind it) are excluded the same way as the
+    # two reclaim_stopped checks above -- they are worker bookkeeping for
+    # an invisible backend optimization, never a reason to refuse
+    # quarantine (which is itself a maintenance action meant to isolate a
+    # session, not something a stale prewarm attempt should be able to
+    # block indefinitely).
+    if PiDispatch.objects.filter(operation__in=operations).exclude(kind="control:freeze").exclude(status="completed").exclude(
+            operation__kind="environment:prewarm").exists():
         return "pi_quarantine_dispatch_unresolved", "存在未完成的派发请求，禁止隔离"
     if PiExport.objects.filter(operation__in=operations, status__in=["queued", "running"]).exists():
         return "pi_quarantine_export_active", "存在进行中的导出，禁止隔离"

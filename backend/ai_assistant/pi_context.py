@@ -44,7 +44,18 @@ def blockers(session, workspace):
     if session.status != "idle" or workspace.status != "ready": reasons.append("session_not_ready")
     if operations.filter(status__in=["queued", "running", "canceling", "unknown"]).exists(): reasons.append("operation_unresolved")
     if PiControl.objects.filter(session=session, generation=session.generation, status__in=PENDING_CONTROLS).exists(): reasons.append("control_unresolved")
-    if PiDispatch.objects.filter(operation__in=operations, status__in=["prepared", "sent", "unknown"]).exists(): reasons.append("dispatch_unresolved")
+    # Review fix (backend-driven pre-warm, 2026-12-09): a session's own
+    # environment:prewarm operation (seq=1, terminal "succeeded") is never
+    # business-visible -- its PiDispatch(kind="prewarm:request") and the
+    # Runner-create dispatch behind it are the worker's own bookkeeping,
+    # not something compact admission has any reason to wait on. Excluded
+    # by operation kind (not by dispatch kind alone) so this also covers
+    # that prewarm operation's own "runner:create" dispatch, which can
+    # legitimately stay "unknown" forever on a failed prewarm (the Runner's
+    # own create() handles that shape through its documented
+    # discard-and-rebuild exception, never through this compact path).
+    if PiDispatch.objects.filter(operation__in=operations, status__in=["prepared", "sent", "unknown"]).exclude(
+            operation__kind="environment:prewarm").exists(): reasons.append("dispatch_unresolved")
     if PiBusinessAction.objects.filter(session=session, generation=session.generation, status__in=PENDING_ACTIONS).exists(): reasons.append("business_action_unresolved")
     state = json.loads(workspace.state_json)
     if state.get("observationError"): reasons.append("runner_observation_unavailable")

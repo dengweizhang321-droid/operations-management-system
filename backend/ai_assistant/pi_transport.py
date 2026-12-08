@@ -36,6 +36,25 @@ class SessionLimitRejected(AiError):
         super().__init__("Pi 环境名额已满，本次环境创建未执行", "pi_session_limit", 409)
 
 
+class SessionCreatingRejected(AiError):
+    """Review suggestion (backend-driven pre-warm): the Runner's own
+    create() rejected a real (non-prewarm) create with 'session_unavailable'
+    because this exact workspace_key's own prewarm create was still
+    'creating' and this call's 45s wait (server.py's own prewarm_done.wait)
+    timed out before it finished. A real, transient, retryable condition --
+    the environment this call wanted may well exist moments later -- never
+    the same as a genuinely unknown Runner outcome, so it must not freeze
+    the session (pi_worker.runner_dispatch's own known-rejection branch,
+    same shape as SessionLimitRejected/NativeImageUpgradeRequired, keeps
+    this out of the generic "unknown" except branch) or need an image
+    upgrade (pi_worker.fail_before_prompt's own needsImageUpgrade branch is
+    scoped to NativeImageUpgradeRequired's own code specifically, not any
+    non-capacity rejection, so this one does not trip it).
+    """
+    def __init__(self):
+        super().__init__("原预热环境仍在创建，请稍后重试本轮", "pi_session_creating", 409)
+
+
 def secret():
     path = os.getenv("PI_RUNNER_HMAC_KEY_FILE", "")
     if path:
@@ -81,6 +100,8 @@ def command(value):
             raise AiError("PiRunner 响应未知，禁止重发", "pi_runner_unknown", 503)
         if reply.status == 400 and body == b'{"error":"session_limit"}' and value.get("command") == "create":
             raise SessionLimitRejected()
+        if reply.status == 400 and body == b'{"error":"session_creating"}' and value.get("command") == "create":
+            raise SessionCreatingRejected()
         result = json.loads(body)
         if (reply.status == 400 and result == {"error":"skill_update_while_busy"}
                 and value.get("command") == "create" and isinstance(value.get("payload", {}).get("compactControlId"), str)):

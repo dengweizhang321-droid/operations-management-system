@@ -140,31 +140,75 @@ def get_session(session_id, principal, *, lock=False):
 
 PREWARM_OWNER_COOLDOWN_SECONDS = 1800  # 30 minutes (task brief).
 PREWARM_GLOBAL_LIMIT = 2
+# Review fix (item 1): bounds how long a prewarm session's own environment
+# can plausibly still be alive before counting against either cap -- the
+# worker's own idle cleanup sweep (pi_worker.PREWARM_IDLE_CLEANUP_SECONDS)
+# disposes an unprompted prewarm after 15 minutes and bumps its session's
+# generation when it does, so nothing legitimately "alive" stays in the
+# query below past that window plus a margin for the sweep's own interval
+# (PI_PREWARM_CLEANUP_SWEEP_SECONDS, default 60s) and worst-case scheduling
+# delay. Deliberately generous (not exactly 900s) -- undercounting here
+# only means an eligible prewarm is skipped a little early, which is a
+# missed optimization; overcounting is the bug this fixes (a session stuck
+# counting forever after its environment is long gone).
+PREWARM_ALIVE_WINDOW_SECONDS = 1200  # 20 minutes.
+
+
+def _live_unprompted_prewarm_sessions():
+    """Backend-driven pre-warm admission (task brief item 2, review fix
+    item 1): "unprompted prewarm" sessions whose own environment can
+    plausibly still exist, read the same way everywhere else this concept
+    matters (the Runner-side skip check, the 15-minute cleanup sweep): a
+    session whose own operation_seq is still exactly 1 and whose seq=1
+    PiOperation.kind is "environment:prewarm" -- the first real prompt
+    always bumps operation_seq to 2 and creates a seq=2 operation
+    (pi_service.prompt), so this can never still be true once a user has
+    actually sent anything.
+
+    Narrowed from a plain "operation_seq==1" count (the original, buggy
+    form of this query) by two further conditions, either of which alone
+    already rules out a session whose prewarm attempt is resolved/gone:
+    - session.generation still equals the prewarm operation's own
+      generation. The only things that ever move session.generation are a
+      scope-changing prompt (prompt()'s own rotate_root_environment) and
+      the 15-minute idle cleanup sweep itself
+      (pi_worker.cleanup_idle_unprompted_prewarm_sessions) -- both of
+      which only run once this exact prewarm attempt is already settled
+      one way or another (superseded by a real prompt, or disposed by the
+      sweep). A mismatch here means this session's prewarm is already
+      resolved regardless of how long ago.
+    - the prewarm operation itself was created within
+      PREWARM_ALIVE_WINDOW_SECONDS. Catches the gap between an attempt
+      actually finishing (successfully or not) and the sweep/generation
+      bump above ever running for it, and caps the worst case where
+      something prevents that sweep from ever reaching this session at
+      all (e.g. the session being otherwise abandoned) -- this count must
+      never grow unbounded purely from elapsed time.
+    """
+    from django.utils import timezone
+    from datetime import timedelta
+    from django.db.models import F
+    cutoff = timezone.now() - timedelta(seconds=PREWARM_ALIVE_WINDOW_SECONDS)
+    return PiSession.objects.filter(operation_seq=1, generation=F("pioperation__generation"),
+        pioperation__seq=1, pioperation__kind="environment:prewarm", pioperation__created_at__gt=cutoff)
 
 
 def _prewarm_eligible(principal):
     """Backend-driven pre-warm admission (task brief item 2): silently skip
     creating the prewarm operation/dispatch -- never reject create_session
-    itself -- when the owner already has an unprompted prewarm session
+    itself -- when the owner already has a live unprompted prewarm session
     younger than PREWARM_OWNER_COOLDOWN_SECONDS, or when the whole system
-    already has PREWARM_GLOBAL_LIMIT or more unprompted prewarm sessions.
-
-    "Unprompted prewarm" is read the same way everywhere this concept
-    matters (here, the Runner-side skip check, and the 15-minute cleanup
-    sweep): a session whose own operation_seq is still exactly 1 and whose
-    seq=1 PiOperation.kind is "environment:prewarm" -- the first real
-    prompt always bumps operation_seq to 2 and creates a seq=2 operation
-    (pi_service.prompt), so this can never still be true once a user has
-    actually sent anything.
+    already has PREWARM_GLOBAL_LIMIT or more live unprompted prewarm
+    sessions (see _live_unprompted_prewarm_sessions for what "live" means
+    here, review fix item 1).
     """
     from django.utils import timezone
     from datetime import timedelta
     cutoff = timezone.now() - timedelta(seconds=PREWARM_OWNER_COOLDOWN_SECONDS)
-    unprompted = PiSession.objects.filter(operation_seq=1,
-        pioperation__seq=1, pioperation__kind="environment:prewarm")
-    if unprompted.filter(owner_email=principal.email.lower(), created_at__gt=cutoff).exists():
+    live = _live_unprompted_prewarm_sessions()
+    if live.filter(owner_email=principal.email.lower(), created_at__gt=cutoff).exists():
         return False
-    if unprompted.count() >= PREWARM_GLOBAL_LIMIT:
+    if live.count() >= PREWARM_GLOBAL_LIMIT:
         return False
     return True
 

@@ -199,13 +199,22 @@ class ClaimPrewarmTests(TestCase):
         self.assertEqual(session.status, "idle")
         self.assertEqual(session.active_operation_id, "")
 
-    def test_execute_prewarm_failure_never_freezes_and_marks_dispatch_unknown(self):
+    def test_execute_prewarm_failure_never_freezes_and_marks_dispatch_completed_not_unknown(self):
+        # Review fix (item 3): the prewarm:request bookkeeping dispatch
+        # itself must never be left "unknown" -- that would permanently
+        # poison blockers()/eligible()/_quarantine_blocker for this
+        # session's own operations unless each of those happens to apply
+        # its own environment:prewarm exclusion. The real Runner failure is
+        # still recorded on the separate runner:create dispatch row.
         result = self.session_result(prewarm=True)
         claimed = worker.claim_prewarm()
         with patch("ai_assistant.pi_transport.command", side_effect=RuntimeError("synthetic runner failure")):
             worker.execute_prewarm(claimed)
         claimed.refresh_from_db()
-        self.assertEqual(claimed.status, "unknown")
+        self.assertEqual(claimed.status, "completed")
+        self.assertEqual(json.loads(claimed.response_json), {"skipped": True, "reason": "prewarm_create_failed"})
+        runner_create = PiDispatch.objects.get(operation=claimed.operation, kind="runner:create")
+        self.assertEqual(runner_create.status, "unknown")
         session = PiSession.objects.get(pk=result["session"]["id"])
         # Never frozen, never given an active operation -- a failed prewarm
         # is purely a missed optimization.
@@ -253,14 +262,15 @@ class ClaimPrewarmTests(TestCase):
         claimed.refresh_from_db()
         self.assertEqual(claimed.status, "completed")
 
-    def test_execute_prewarm_missing_session_marks_unknown(self):
+    def test_execute_prewarm_missing_session_marks_completed_not_unknown(self):
         # PiOperation.session is on_delete=PROTECT, so a real PiSession row
         # can never actually be deleted out from under its own prewarm
         # operation -- this exercises execute_prewarm's defensive
         # PiSession.DoesNotExist branch directly instead, the same way a
         # future schema change (or a row already gone through some other
         # path) would be handled: never raise, just resolve the claimed
-        # dispatch as unknown without dispatching anything.
+        # dispatch as a known "completed" skip (review fix item 3: never
+        # "unknown" on this bookkeeping row) without dispatching anything.
         result = self.session_result(prewarm=True)
         claimed = worker.claim_prewarm()
         op = claimed.operation
@@ -269,7 +279,8 @@ class ClaimPrewarmTests(TestCase):
             worker.execute_prewarm(claimed)
         fake.assert_not_called()
         claimed.refresh_from_db()
-        self.assertEqual(claimed.status, "unknown")
+        self.assertEqual(claimed.status, "completed")
+        self.assertEqual(json.loads(claimed.response_json), {"skipped": True, "reason": "session_missing"})
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
