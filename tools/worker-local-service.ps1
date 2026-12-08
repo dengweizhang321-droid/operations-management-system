@@ -952,7 +952,37 @@ function Remove-ExactSupervisorPrelaunchVerificationReceipt([string]$ExpectedSha
   Remove-Item -LiteralPath $receiptPath -Force
 }
 
-function Get-PortProcessIds([int]$Port = $WorkerPort, [string]$ExpectedHost = $WorkerHost) {
+function ConvertTo-SafePortProbeCommandLine([string]$Text) {
+  if ([string]::IsNullOrEmpty($Text)) { return '' }
+  $safe = [regex]::Replace($Text, '\s+', ' ')
+  $safe = [regex]::Replace($safe, '(?i)\b(token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|authorization|cookie|signature|credentials?)\s*[=:]\s*\S+', '$1=<redacted>')
+  $safe = [regex]::Replace($safe, '(?i)\bbearer\s+\S+', 'Bearer <redacted>')
+  if ($safe.Length -gt 200) { $safe = $safe.Substring(0, 200) }
+  return $safe
+}
+
+function Get-PortProcessOwnerDetail([object]$Connection) {
+  $ownerPid = [int]$Connection.OwningProcess
+  $processObj = $null
+  try { $processObj = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue } catch { }
+  $name = if ($processObj -and -not [string]::IsNullOrWhiteSpace([string]$processObj.Name)) { [string]$processObj.Name } else { "<unknown>" }
+  $commandLine = if ($processObj) { ConvertTo-SafePortProbeCommandLine ([string]$processObj.CommandLine) } else { "" }
+  $detail = "$($Connection.LocalAddress):$($Connection.LocalPort) (pid=$ownerPid, name=$name"
+  if (-not [string]::IsNullOrWhiteSpace($commandLine)) { $detail += ", cmd=$commandLine" }
+  $detail += ")"
+  return $detail
+}
+
+# A non-local (wildcard/IPv6/non-loopback) listener on the controlled port is normally an immediate,
+# fail-closed condition. One narrow exception exists: tools/worker-local-release.mjs probeAnyLocalPort
+# intentionally binds 0.0.0.0/[::] on this exact port for milliseconds, then closes, as a pre-spawn safety
+# probe inside the supervisor this function's own caller just started. SupervisorProcessId (0 = disabled,
+# preserving prior behaviour for every call site that does not pass it) lets only the startup-polling loop
+# recognise that exact transient as owned by the supervisor it is waiting on, and report it back via
+# TransientProbeDetected instead of throwing, so the caller can apply its own startup grace window. Any
+# other process's wildcard/IPv6/non-loopback listener still throws immediately, with no change in strictness.
+function Get-PortProcessIds([int]$Port = $WorkerPort, [string]$ExpectedHost = $WorkerHost, [int]$SupervisorProcessId = 0, [ref]$TransientProbeDetected) {
+  if ($TransientProbeDetected) { $TransientProbeDetected.Value = $false }
   try {
     $listeners = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners())
   } catch {
@@ -961,7 +991,47 @@ function Get-PortProcessIds([int]$Port = $WorkerPort, [string]$ExpectedHost = $W
   $portListeners = @($listeners | Where-Object { $_.Port -eq $Port })
   if ($portListeners.Count -eq 0) { return @() }
   if (@($portListeners | Where-Object { $_.Address.ToString() -cne $ExpectedHost }).Count -gt 0) {
-    throw "Port $Port has a wildcard, IPv6, or non-loopback listener; refusing controlled ownership"
+    try {
+      $recheck = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
+    } catch {
+      throw "Port $Port is listening but its owning process could not be enumerated"
+    }
+    $nonLocalRecheck = @($recheck | Where-Object { $_.LocalAddress -cne $ExpectedHost })
+    if ($nonLocalRecheck.Count -eq 0) {
+      # The wildcard/IPv6 listener already closed between the two reads: a transient probe, not a foreign owner.
+      if ($TransientProbeDetected) { $TransientProbeDetected.Value = $true }
+      $localOnly = @($recheck | Where-Object { $_.LocalAddress -ceq $ExpectedHost })
+      if ($localOnly.Count -eq 0) { return @() }
+      $ids = @($localOnly | Select-Object -ExpandProperty OwningProcess -Unique)
+      if ($ids.Count -lt 1) { throw "Port $Port is listening without an enumerable owning process" }
+      return $ids
+    }
+    if ($SupervisorProcessId -gt 0) {
+      $ownerPids = @($nonLocalRecheck | Select-Object -ExpandProperty OwningProcess -Unique)
+      $unenumerable = $false
+      $allOwnedBySupervisorTree = $true
+      try {
+        $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+      } catch {
+        $unenumerable = $true
+        $processes = @()
+      }
+      if (-not $unenumerable) {
+        foreach ($ownerPid in $ownerPids) {
+          if ([int]$ownerPid -eq [int]$SupervisorProcessId) { continue }
+          if (-not (Test-MonotonicAncestor ([int]$ownerPid) ([int]$SupervisorProcessId) $processes)) {
+            $allOwnedBySupervisorTree = $false
+            break
+          }
+        }
+      }
+      if (-not $unenumerable -and $allOwnedBySupervisorTree) {
+        if ($TransientProbeDetected) { $TransientProbeDetected.Value = $true }
+        return @($ownerPids)
+      }
+    }
+    $details = @($nonLocalRecheck | ForEach-Object { Get-PortProcessOwnerDetail $_ })
+    throw "Port $Port has a wildcard, IPv6, or non-loopback listener; refusing controlled ownership: $($details -join '; ')"
   }
   try {
     $connections = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
@@ -1829,9 +1899,26 @@ function Start-VerifiedWorkerSupervisor(
       Start-Sleep -Milliseconds 250
       $process.Refresh()
       if ($process.HasExited) { break }
-      $workerPortOwners = @(Get-PortProcessIds $WorkerPort $WorkerHost)
-      $helperPortOwners = @(Get-PortProcessIds $HelperPort $HelperHost)
+      $workerProbeWasTransient = $false
+      $helperProbeWasTransient = $false
+      $workerPortOwners = @(Get-PortProcessIds $WorkerPort $WorkerHost $process.Id ([ref]$workerProbeWasTransient))
+      $helperPortOwners = @(Get-PortProcessIds $HelperPort $HelperHost $process.Id ([ref]$helperProbeWasTransient))
       if ($workerPortOwners.Count -eq 0 -and $helperPortOwners.Count -eq 0) { continue }
+      # probeAnyLocalPort's own wildcard/IPv6 bind-then-close (tools/worker-local-release.mjs, called by
+      # this exact supervisor before it spawns wrangler/helper) can land inside this 250 ms poll as a
+      # momentary wildcard listener. Get-PortProcessIds only recognises it as transient when every non-local
+      # owner is this supervisor's own PID or a live descendant of it, and it still throws immediately for
+      # any other process. Folding that signal into the existing startup-anomaly grace, instead of treating
+      # it as the normal "not ready yet" continue, keeps the grace deadline counting from the first time
+      # readiness looked abnormal rather than resetting on every transient hit.
+      if ($workerProbeWasTransient -or $helperProbeWasTransient) {
+        $transientDecision = Get-StartupOwnershipDecision ([pscustomobject]@{ State = "foreign_or_ambiguous" }) $startupAnomalyAt (Get-Date)
+        $startupAnomalyAt = $transientDecision.FirstAnomalyAt
+        if ($transientDecision.Action -eq "Fail") {
+          throw "Immutable Worker/helper did not establish stable exact 3000/5791 ownership: state=transient_port_probe_grace_exceeded"
+        }
+        continue
+      }
       $readyStatus = Get-WorkerStatusInternal $Identity
       $decision = Get-StartupOwnershipDecision $readyStatus $startupAnomalyAt (Get-Date)
       $startupAnomalyAt = $decision.FirstAnomalyAt
@@ -1864,18 +1951,36 @@ function Start-VerifiedWorkerSupervisor(
     $startError = $_
     if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $WorkerOperationDeadline) { throw $startError } # Retain receipts/unknown; no new cleanup probe after expiry.
     try { Remove-ExactSupervisorPrelaunchVerificationReceipt $StartupVerificationReceiptSha256 } catch {}
+    # Stop-ByKnownSupervisorIdentity is the shared fallback: it only ever stops the exact supervisor PID
+    # this call already verified (same creation identity, same allow-listed shape), never an unrelated
+    # process reusing that PID. It is used both from the normal branch below and from the handler for a
+    # second exception, so a Get-WorkerStatusInternal failure here (e.g. Get-PortProcessIds now throwing
+    # on a genuinely foreign wildcard/IPv6 listener) can no longer be swallowed by an empty catch while the
+    # receipt is still removed afterwards, which used to orphan the known supervisor PID unmanaged.
+    function Stop-ByKnownSupervisorIdentity {
+      $currentSupervisor = Get-CimInstance Win32_Process -Filter "ProcessId = $($supervisor.ProcessId)" -ErrorAction SilentlyContinue
+      if ($currentSupervisor -and (Get-CreationIdentity $currentSupervisor) -ceq (Get-CreationIdentity $supervisor) -and
+          (Test-AllowedTreeProcess $currentSupervisor $Identity $supervisor.ProcessId)) {
+        Stop-Process -Id $currentSupervisor.ProcessId -Force -ErrorAction SilentlyContinue
+        return $true
+      }
+      return $false
+    }
+    $cleanupStoppedKnownSupervisor = $false
     try {
       $owned = Get-WorkerStatusInternal $Identity
       if ($owned.State -in @("starting_exact_release", "exact_release")) {
         Stop-ExactWorkerSnapshot $owned
+        $cleanupStoppedKnownSupervisor = $true
       } else {
-        $currentSupervisor = Get-CimInstance Win32_Process -Filter "ProcessId = $($supervisor.ProcessId)" -ErrorAction SilentlyContinue
-        if ($currentSupervisor -and (Get-CreationIdentity $currentSupervisor) -ceq (Get-CreationIdentity $supervisor) -and
-            (Test-AllowedTreeProcess $currentSupervisor $Identity $supervisor.ProcessId)) {
-          Stop-Process -Id $currentSupervisor.ProcessId -Force -ErrorAction SilentlyContinue
-        }
+        $cleanupStoppedKnownSupervisor = Stop-ByKnownSupervisorIdentity
       }
-    } catch {}
+    } catch {
+      try { $cleanupStoppedKnownSupervisor = Stop-ByKnownSupervisorIdentity } catch {}
+    }
+    if (-not $cleanupStoppedKnownSupervisor -and -not $process.HasExited) {
+      try { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
     if ($receiptWritten) { try { Remove-ExactProcessReceipt $Identity } catch {} }
     throw $startError
   }
