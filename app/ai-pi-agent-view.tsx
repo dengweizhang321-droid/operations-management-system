@@ -8,7 +8,7 @@ import { SearchableSelect } from "./ui/searchable-select";
 import { AiMarkdown } from "./ai-chat-workbench";
 import AiPiBusinessActions from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
-import { ComposerAttachControls, ComposerOptions, ComposerPopover, Icon, THINKING_HINTS, thinkingLabel, thinkingShortLabel, type AiIconName } from "./ai-composer-controls";
+import { ComposerAttachControls, ComposerOptions, ComposerPopover, Icon, ModelThinkingControl, thinkingLabel, type AiIconName } from "./ai-composer-controls";
 import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
 import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
@@ -902,45 +902,6 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         ? "已连接"
         : status.workspaceStatus;
 
-  const thinkingControl = <ComposerPopover label="Thinking" value={thinkingShortLabel(requestedThinking)} icon={<Icon name="think" />} disabled={!writable} title={`Thinking · ${thinkingLabel(requestedThinking)}`} align="right" compactLabel active wide>
-    {close => <>
-      <h4>Thinking</h4>
-      <ComposerOptions
-        label="Thinking"
-        value={requestedThinking}
-        options={[
-          { value: "", label: "Auto", hint: "沿用所选模型的默认思考配置" },
-          ...thinkingLevels.map(level => ({ value: level, label: thinkingLabel(level), hint: THINKING_HINTS[level] })),
-        ]}
-        onSelect={level => {
-          setDraftThinking(level);
-          setThinkingOverride(level);
-          // "thinking_set" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/
-          // pi_workspace.py:686); for a Codex session, only change the local
-          // value used by the next prompt() call's own `thinkingLevel` field
-          // (pi_service.prompt reads it straight from the request body),
-          // rather than submitting a workspace control the backend rejects.
-          if (status && level && !isCodexSession) void workspaceRef.current?.submit("thinking_set", { level });
-          close();
-        }}
-      />
-      {!thinkingLevels.length && (
-        <p className="ai-composer-note">
-          当前模型的「推理参数格式」设为供应商默认，暂未开放档位切换。在模型配置中将其设为 <strong>Reasoning effort</strong>（OpenAI）或 <strong>Thinking</strong> 后，即可切换 Low / Medium / High / Extra High。
-        </p>
-      )}
-      {status && thinkingLevels.length > 0 && (
-        <p className="ai-composer-note">请求档：{requestedThinking ? thinkingLabel(requestedThinking) : "Auto"}；实际档：{status.effective ? thinkingLabel(status.effective) : "Auto"}；待生效：{status.pending && status.pending !== "无" ? thinkingLabel(status.pending) : "无"}。</p>
-      )}
-      <div className="ai-composer-pop-foot">
-        <span>档位按所选模型能力提供，不展示私有推理正文</span>
-        {!thinkingLevels.length && nav.canManage && nav.openView
-          ? <button type="button" onClick={() => { close(); nav.openView?.("management"); }}>去模型配置 ›</button>
-          : status ? <button type="button" onClick={() => { close(); setDetailsOpen(true); }}>对话详情 ›</button> : null}
-      </div>
-    </>}
-  </ComposerPopover>;
-
   const permissionControl = <ComposerPopover label="权限" value={modeValue} icon={<Icon name="shield" />} disabled={!writable} title={`智能体执行权限：${modeValue}`} align="left" compactLabel active={effectivePerm === "full_access"} wide>
     {close => <>
       <h4>智能体执行权限</h4>
@@ -1212,15 +1173,40 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               <span className={`ai-context-meter${shownPiCtxPercent >= 80 ? " is-high" : ""}`} title={`当前任务估算上下文占用约 ${shownPiCtxPercent}%`}>
                 上下文 {shownPiCtxPercent}%
               </span>
-              <div className="ai-workbench-model"><SearchableSelect ariaLabel="智能体模型" value={modelId} onChange={value => {
-                // "model_set" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/
-                // pi_workspace.py:686): for a Codex session, only update the
-                // local value; pi_service.prompt() reads `modelId` straight
-                // from each prompt() request body, so the next send already
-                // carries it without any workspace control.
-                if (!isCodexSession && detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value);
-              }} disabled={!writable || active} options={availableModels.map(model => ({ value: model.id, label: model.name || model.modelName }))} placeholder={isCodexSession ? "没有 Responses 模型条目，请先在 AI 管理里配置" : "暂无可用模型"} /></div>
-              {thinkingControl}
+              <ModelThinkingControl
+                modelAriaLabel="智能体模型"
+                models={availableModels.map(model => ({ id: model.id, label: model.name || model.modelName }))}
+                selectedModelId={modelId}
+                modelPlaceholder={isCodexSession ? "没有 Responses 模型条目，请先在 AI 管理里配置" : "暂无可用模型"}
+                onModel={value => {
+                  // "model_set" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/
+                  // pi_workspace.py:686): for a Codex session, only update the
+                  // local value; pi_service.prompt() reads `modelId` straight
+                  // from each prompt() request body, so the next send already
+                  // carries it without any workspace control.
+                  if (!isCodexSession && detail?.operations.length && workspaceRef.current && !frozen) { void workspaceRef.current.submit("model_set", { modelId: value }).then(ok => { if (ok) setModelId(value); }); } else setModelId(value);
+                }}
+                disabled={!writable}
+                modelsDisabled={active}
+                thinkingValue={requestedThinking}
+                supportedThinking={thinkingLevels}
+                onThinking={level => {
+                  setDraftThinking(level);
+                  setThinkingOverride(level);
+                  // "thinking_set" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/
+                  // pi_workspace.py:686); for a Codex session, only change the local
+                  // value used by the next prompt() call's own `thinkingLevel` field
+                  // (pi_service.prompt reads it straight from the request body),
+                  // rather than submitting a workspace control the backend rejects.
+                  if (status && level && !isCodexSession) void workspaceRef.current?.submit("thinking_set", { level });
+                }}
+                note={status && thinkingLevels.length > 0 && (
+                  <p className="ai-composer-note">请求档：{requestedThinking ? thinkingLabel(requestedThinking) : "Auto"}；实际档：{status.effective ? thinkingLabel(status.effective) : "Auto"}；待生效：{status.pending && status.pending !== "无" ? thinkingLabel(status.pending) : "无"}。</p>
+                )}
+                thinkingFooterAction={({ hasAnyThinking, close }) => !hasAnyThinking && nav.canManage && nav.openView
+                  ? <button type="button" onClick={() => { close(); nav.openView?.("management"); }}>去模型配置 ›</button>
+                  : status ? <button type="button" onClick={() => { close(); setDetailsOpen(true); }}>对话详情 ›</button> : null}
+              />
               <div className="ai-composer-primary-group">
                 {!isCodexSession && detail?.operations[0] && ["running", "queued"].includes(detail.operations[0].status) && (
                   <select
