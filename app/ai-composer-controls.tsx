@@ -309,7 +309,19 @@ function ModelSearchList({ models, selectedModelId, onSelect, searchPlaceholder,
   return <>
     <div className="ai-composer-model-search" onClick={() => inputRef.current?.focus()}>
       <span aria-hidden="true">⌕</span>
-      <input ref={inputRef} autoFocus type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} />
+      {/* G6 (reviewer finding): this input sits inside the agent view's own
+       * <form onSubmit={send}> (ComposerPopover renders its children inline,
+       * not in a portal) -- without stopping Enter here it falls through to
+       * the form and submits the composer's draft instead of picking a
+       * model. preventDefault unconditionally (parity with the outer
+       * textarea's own Enter-to-submit swallow), and additionally select the
+       * sole visible match when there is exactly one, exactly like
+       * SearchableSelect's own search input does. */}
+      <input ref={inputRef} autoFocus type="search" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        if (visible.length === 1 && !visible[0].disabled) onSelect(visible[0].id);
+      }} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} />
     </div>
     <div className="ai-composer-options ai-composer-model-list" role="radiogroup" aria-label={ariaLabel}>
       {visible.map(option => <button key={option.id} type="button" role="radio" aria-checked={option.id === selectedModelId} disabled={option.disabled} onClick={() => onSelect(option.id)}>
@@ -393,6 +405,14 @@ export function ModelThinkingControl({
     compactLabel
     active
     wide
+    // "模型名 · 档位" has no upper bound on the model name's own length
+    // (unlike every other compactLabel trigger here, which shows a short
+    // fixed word) -- without a cap the trigger could grow past the
+    // composer toolbar's available width and push the send button off
+    // narrow viewports. Capped to match the old pre-merge SearchableSelect
+    // trigger's own width (.ai-workbench-model, 196px); the full text
+    // still reads via this button's own `title` attribute (set above).
+    triggerClassName="ai-composer-model-thinking-trigger"
   >
     {close => <>
       <h4>模型</h4>
