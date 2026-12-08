@@ -491,6 +491,70 @@ class ReportLibraryTests(TestCase):
             send.assert_not_called()
         self.assertFalse(m.AiReportDelivery.objects.filter(report_id=row.id).exists())
 
+    def test_thinking_level_rejected_when_model_does_not_support_it(self):
+        # The fixture model's generation_options_json is the "{}" default,
+        # so model_capabilities.options() reports reasoningFormat="default" --
+        # pi_native.thinking_levels_for_model only ever returns ["off"] for
+        # that shape (every non-"off" branch of effective_model needs a
+        # tunable reasoningFormat). "high" is therefore always unsupported
+        # here, independent of any future default change to this fixture.
+        with patch("ai_assistant.transport.catalog", return_value=fixtures.CATALOG):
+            with self.assertRaises(AiError):
+                reports.create({**self.request, "thinkingLevel": "high"}, self.admin)
+        self.assertFalse(m.AiReportRun.objects.filter(client_request_id=self.request["clientRequestId"]).exists())
+
+    def test_thinking_level_off_is_recorded_and_applied_to_the_dispatched_model(self):
+        final = canonical({"sections": [{"title": title, "body": "合成结论"} for title in library.DEFAULTS["templates"][0]["sections"]]})
+        replies = [
+            {"text": "合成事实：无数据缺口。", "calls": []},
+            {"text": final, "calls": []},
+        ]
+        observed_models = []
+        def turn(model, frames, system, tools, **kwargs):
+            observed_models.append(model)
+            result = replies.pop(0)
+            result["frame"] = {"role": "assistant", "content": result["text"]}
+            return result
+        with patch("ai_assistant.transport.catalog", return_value=fixtures.CATALOG), \
+                patch("ai_assistant.provider.turn", side_effect=turn):
+            body = {**self.request, "dryRun": False, "thinkingLevel": "off", "clientRequestId": "report-thinking-off"}
+            item = reports.create(body, self.admin)["item"]
+            self.assertEqual(item["thinkingLevel"], "off")
+            self.assertEqual(reports.detail(item["id"], self.admin)["item"]["thinkingLevel"], "off")
+            for _ in range(10):
+                workflows.workflow_tick(); workflows.agent_tick()
+                if not replies:
+                    break
+            self.assertFalse(replies)
+            self.assertTrue(observed_models)
+            self.assertTrue(all(model.reasoning_mode == "disabled" for model in observed_models))
+            # Retrying the same clientRequestId with a different level must be
+            # a known conflict, never a silent replay under the first level.
+            with self.assertRaises(AiError):
+                reports.create({**body, "thinkingLevel": "", "clientRequestId": "report-thinking-off"}, self.admin)
+
+    def test_no_thinking_level_leaves_model_reasoning_untouched(self):
+        final = canonical({"sections": [{"title": title, "body": "合成结论"} for title in library.DEFAULTS["templates"][0]["sections"]]})
+        replies = [{"text": final, "calls": []}]
+        observed_models = []
+        def turn(model, frames, system, tools, **kwargs):
+            observed_models.append(model)
+            result = replies.pop(0)
+            result["frame"] = {"role": "assistant", "content": result["text"]}
+            return result
+        with patch("ai_assistant.transport.catalog", return_value=fixtures.CATALOG), \
+                patch("ai_assistant.provider.turn", side_effect=turn):
+            body = {**self.request, "dryRun": False, "clientRequestId": "report-thinking-default"}
+            item = reports.create(body, self.admin)["item"]
+            self.assertIsNone(item["thinkingLevel"])
+            for _ in range(10):
+                workflows.workflow_tick(); workflows.agent_tick()
+                if not replies:
+                    break
+            self.assertFalse(replies)
+        self.assertTrue(observed_models)
+        self.assertEqual(observed_models[0].reasoning_mode, self.model.reasoning_mode)
+
     def test_long_excel_report_preserves_text_across_fitted_rows(self):
         row, sections = self.completed_fixture()
         sections[0]["body"] = "长段落中文" * 300

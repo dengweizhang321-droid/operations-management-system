@@ -151,6 +151,36 @@ def validate_graph(value):
     return {"nodes": output}
 
 
+def report_thinking_level(workflow_run_id):
+    """The thinkingLevel requested at report creation (reports.create), read
+    from the bound AiReportRun's existing snapshot_json under
+    executionOptions -- never from input_json, which workflows.py's own
+    <task_input> framing (below) feeds verbatim into the model prompt. Empty
+    string (not set, or no bound report -- e.g. a non-report workflow) means
+    "use the model's own default", matching effective_model's own contract.
+    """
+    report = m.AiReportRun.objects.filter(workflow_id=workflow_run_id).only("snapshot_json").first()
+    if not report:
+        return ""
+    level = json.loads(report.snapshot_json).get("executionOptions", {}).get("thinkingLevel", "")
+    return level if isinstance(level, str) else ""
+
+
+def report_effective_model(workflow_run_id, model):
+    """Wrap `model` with the bound report's requested thinking level, the
+    same in-memory, non-persisted wrapper chat.py's own thinkingLevel path
+    already applies (pi_workspace.effective_model) -- reports.create already
+    validated the level against this exact model with the same
+    thinking_levels_for_model check, so this is not expected to raise here;
+    an unsupported level is defense in depth, not the primary gate.
+    """
+    level = report_thinking_level(workflow_run_id)
+    if not level:
+        return model
+    from .pi_workspace import effective_model
+    return effective_model(model, level)
+
+
 def admission(principal, model_id=None, *, surface="ai_agent"):
     current_principal(principal, write=True)
     model = resolve_model(model_id)
@@ -580,6 +610,8 @@ def agent_tick(*, job_id=None):
         from . import business_reports
         entries = business_reports.restricted_entries(row, entries)
         model = resolve_model(row.model_id)
+        if row.workflow_run_id:
+            model = report_effective_model(row.workflow_run_id, model)
         screening_step = screening_answer = None
         promotion_step = promotion_permission = promotion_answer = None
         from . import business_screening_execution, business_screening_runtime_contract
