@@ -755,6 +755,34 @@ print(json.dumps(result))
             marker=value_get(session,'retainedShell')
             intent=value_get(session,'reclaimIntent') if status=='unknown' else None
             hold=value_get(session,'resumeHold') if status=='unknown' else None
+            # Review fix (item 8): a broker crash before docker create ever
+            # completed for a prewarm create leaves exactly this shape --
+            # status 'unknown' (Ledger.__init__'s own restart normalization),
+            # no real container (never matched in the first loop above, so
+            # `key` is not in `loaded`), last_seq==0 (prompt() is the only
+            # thing that ever advances it, and this session never got that
+            # far), and the prewarmUnprompted marker set (persisted *before*
+            # the container create attempt -- see create()'s own comment on
+            # that ordering) with none of retainedShell/reclaimIntent/
+            # resumeHold. Left alone this row is a permanent ghost: never
+            # adopted into self.sessions (falls through the `continue` just
+            # below with no marker), yet still matched by create()'s own
+            # unconditional `if old_key==key: raise
+            # ValueError('persisted_workspace_unavailable')` ledger scan for
+            # a brand-new real create on the same workspace_key forever.
+            # Discarded here instead -- the same narrow, documented
+            # exception to "unknown is never taken over" that create()'s own
+            # _discard_unknown_prewarm_and_rebuild already carves out for
+            # this exact prewarm shape, just applied at startup instead of
+            # at create() time since there is no live Session object here to
+            # route through that method.
+            if (not marker and not intent and not hold and status=='unknown'
+                    and seq==0 and value_get(session,'prewarmUnprompted') and saved_id is None):
+                with self.ledger.lock,self.ledger.db:
+                    self.ledger.db.execute("UPDATE commands SET status='discarded' WHERE workspace=? AND status IN ('dispatching','unknown')",(key,))
+                    self.ledger.db.execute('DELETE FROM sessions WHERE workspace=?',(key,))
+                    self.ledger.db.execute("DELETE FROM workspace_values WHERE workspace=? AND name='prewarmUnprompted'",(key,))
+                continue
             if not marker and not intent and not hold:continue
             session.container_id=saved_id;session.image=saved_image
             session.last_seq=seq;session.revoked=True;session.phase=status
@@ -1128,6 +1156,21 @@ print(json.dumps(result))
                         # never assumes which terminal phase the prewarm
                         # landed in.
                         wait_event=existing.prewarm_done
+                    elif existing.phase=='creating' and getattr(existing,'prewarm_in_progress',False) and already_waited:
+                        # Review suggestion: the 45s wait above already ran
+                        # once and this exact prewarm is *still* 'creating'
+                        # -- a real, transient timeout, distinct from every
+                        # other 'session_unavailable' cause in the elif
+                        # below (which covers genuinely busy/unknown/
+                        # disposed/frozen/updating/reclaiming/freezing
+                        # sessions a retry could never help). Raised as its
+                        # own code so pi_transport.command/pi_worker.
+                        # runner_dispatch can classify it as a known,
+                        # retryable rejection instead of an unknown Runner
+                        # outcome that would otherwise freeze the user's
+                        # session over a prewarm that was simply still
+                        # warming up.
+                        raise ValueError('session_creating')
                     elif existing.phase in {'unknown','disposed','frozen','creating','updating','reclaiming','freezing'}:
                         if (existing.phase=='unknown' and not prewarm and existing.last_seq==0
                                 and value_get(existing,'prewarmUnprompted') and not value_get(existing,'retainedShell')
@@ -1263,15 +1306,32 @@ print(json.dumps(result))
                 actual=validate_manifest(self.transfer(session,{'action':'manifest','version':version}))
                 if actual!=manifest:raise ValueError('image_skill_bundle_changed')
             if prewarm:
-                # Task brief item 4: prewarm never binds a gateway/model --
-                # it exists purely so the container/process is already warm
-                # by the time a real prompt's own create() (the `existing`
-                # branch above) calls bind() for the first time.
-                # prewarmUnprompted was already persisted before the
-                # container was created (see the comment at that call) --
-                # not set again here.
-                session.phase='idle';session.last_activity=time.monotonic()
-                self.save_session(session)
+                # Review fix (race): session.start() above ran entirely
+                # outside self.lock -- a scope-change dispose racing this
+                # exact prewarm (Django's own rotate_root_environment path,
+                # reached through a real create()'s own `dispose` command
+                # against this same in-memory Session) could already have
+                # set phase='disposed', removed the container and popped
+                # this key out of self.sessions while start() was still
+                # running. Re-checked under lock before ever persisting
+                # 'idle': if that happened, this prewarm lost the race and
+                # must not resurrect a ledger row claiming an idle,
+                # container-backed session that no longer exists.
+                with self.lock:
+                    if self.sessions.get(key) is not session or session.phase=='disposed':
+                        if session.container_id:
+                            try:self.docker_command(['rm','--force',session.container_id])
+                            except Exception:pass
+                        return session
+                    session.phase='idle';session.last_activity=time.monotonic()
+                    # Task brief item 4: prewarm never binds a gateway/model
+                    # -- it exists purely so the container/process is
+                    # already warm by the time a real prompt's own create()
+                    # (the `existing` branch above) calls bind() for the
+                    # first time. prewarmUnprompted was already persisted
+                    # before the container was created (see the comment at
+                    # that call) -- not set again here.
+                    self.save_session(session)
                 return session
             session.bind(job['payload']['gateway'],job['payload'].get('model'))
             session.phase='idle';session.last_activity=time.monotonic()
@@ -1286,13 +1346,37 @@ print(json.dumps(result))
                 session.prewarm_done.set()
 
     def _discard_unknown_prewarm_and_rebuild(self,session):
-        """Task brief item 4's narrow exception: exact `rm --force` by the
-        exact container id this broker itself last verified, then prove
-        absence, before letting create() build a brand-new Session object
-        for the same workspace_key. The volume is never removed (still
-        labeled for this same key/namespace) -- the new Session reuses it
-        the same way an ordinary first create() would find and adopt an
-        existing, correctly-labeled empty volume.
+        """Task brief item 4's narrow exception: remove by exact container
+        *name* (review fix: never only by the possibly-empty container_id --
+        a crash between a real `docker create` returning an id and this
+        broker ever persisting it leaves container_id empty in the ledger
+        row while a same-named container still exists on the host; removing
+        only by id in that case would skip the real container entirely and
+        then delete the ledger row anyway, leaving an orphaned same-named
+        container that makes the rebuilt session's own `docker create`
+        collide with 'unregistered_workspace_container') and prove absence
+        by both id and name before letting create() build a brand-new
+        Session object for the same workspace_key. The volume is never
+        removed (still labeled for this same key/namespace) -- the new
+        Session reuses it the same way an ordinary first create() would
+        find and adopt an existing, correctly-labeled empty volume.
+
+        Review fix (item 6): also resolves this prewarm's own stale
+        `commands` ledger row(s) for this exact workspace key. Ledger.
+        reserve()/finish() key `commands` by (operation, command) but also
+        stamp the *workspace* column -- a prewarm `create` that reserved a
+        row and then failed leaves it 'unknown' there, keyed to the old
+        (now-discarded) prewarm operationId but still carrying this same
+        workspace key. workspace_unresolved()'s own query 7 matches on
+        workspace OR operation OR an operation that ever emitted an event
+        for this workspace -- untouched, that stale row would make
+        workspace_unresolved() (and therefore wake/reclaim/upgrade) see
+        this *rebuilt* session as permanently busy forever, even though it
+        is a brand-new Session with no relationship to that old attempt
+        beyond sharing a workspace_key. Marked 'discarded' (not deleted --
+        ledger rows stay audit evidence per this module's own convention
+        elsewhere), which satisfies every workspace_unresolved() exclusion
+        list it could otherwise match (not 'dispatching'/'unknown').
 
         Only ever called with self.lock already held (create()'s own
         'unknown' branch above), and only after that caller has already
@@ -1303,15 +1387,20 @@ print(json.dumps(result))
         container_id=session.container_id
         if container_id:
             self.docker_command(['rm','--force',container_id])
-            if self.container_exists(container_id,by_id=True) or self.container_exists(session.container):
-                # Verification failed: leave the ledger row exactly as it
-                # was (still 'unknown') and fail closed like any other
-                # unverified cleanup elsewhere in this module -- the
-                # caller's own ValueError('session_unavailable') path is
-                # not reached; this raises instead, which create() lets
-                # propagate as session_create_unknown via its own except.
-                raise ValueError('session_create_unknown')
+        if self.container_exists(session.container) or (container_id and self.container_exists(container_id,by_id=True)):
+            # One more attempt by exact name, covering the empty-container_id
+            # case above where nothing was removed by id at all.
+            self.docker_command(['rm','--force',session.container])
+        if self.container_exists(session.container) or (container_id and self.container_exists(container_id,by_id=True)):
+            # Verification failed: leave the ledger row exactly as it
+            # was (still 'unknown') and fail closed like any other
+            # unverified cleanup elsewhere in this module -- the
+            # caller's own ValueError('session_unavailable') path is
+            # not reached; this raises instead, which create() lets
+            # propagate as session_create_unknown via its own except.
+            raise ValueError('session_create_unknown')
         with self.ledger.lock,self.ledger.db:
+            self.ledger.db.execute("UPDATE commands SET status='discarded' WHERE workspace=? AND status IN ('dispatching','unknown')",(session.key,))
             self.ledger.db.execute('DELETE FROM sessions WHERE workspace=?',(session.key,))
             self.ledger.db.execute("DELETE FROM workspace_values WHERE workspace=? AND name IN ('prewarmUnprompted','retainedShell','reclaimIntent','resumeHold')",(session.key,))
         self.sessions.pop(session.key,None)
@@ -1479,6 +1568,7 @@ print(json.dumps(result))
         except Exception as error:
             rejected={'session_busy','session_busy_or_unknown','skill_update_while_busy','stale_sequence','operation_mismatch','operation_not_terminal',
                       'invalid_prompt','reserved_command','invalid_skill_update','invalid_skill_selection','session_limit','session_unavailable',
+                      'session_creating',  # Review suggestion: a real create's 45s wait on a racing prewarm timed out -- known, retryable.
                       'unresolved_previous_session','invalid_gateway_response','gateway_request_unavailable','gateway_response_changed',
                       'admission_required','invalid_admission','stale_admission','admission_epoch_changed','admission_root_changed','plan_execution_forbidden','mode_switching','workspace_native_image_upgrade_required'}
             known=isinstance(error,ValueError) and str(error) in rejected

@@ -77,6 +77,15 @@ class PrewarmCreateTestCase(unittest.TestCase):
         def container_exists(name, by_id=False):
             return name in existing_containers
 
+        def inspect(session):
+            # The real Broker.inspect() has the side effect of setting
+            # session.container_id -- replicated here since create()'s own
+            # code (and the review-fix race checks) depend on it actually
+            # being populated after this call, the same way it is in the
+            # real flow.
+            session.container_id = session.container + '-id'
+            return {'Id': session.container_id}
+
         # schemaVersion 2 with zero skills avoids validate_manifest's
         # schemaVersion==1 hardcoded skill-id set check (protocol.py) --
         # this fixture never exercises skill selection itself.
@@ -97,7 +106,7 @@ class PrewarmCreateTestCase(unittest.TestCase):
             container_exists=container_exists,
             managed_containers=lambda: list(managed_ids),
             save_session=lambda session: None,
-            inspect=lambda session: {'Id': session.container + '-id'},
+            inspect=inspect,
             transfer=transfer,
             container_args=lambda session: ['create', '--name', session.container],
             update_skills=lambda session, version, selected, force=False: None,
@@ -107,6 +116,10 @@ class PrewarmCreateTestCase(unittest.TestCase):
         # stubbed), the same unbound-descriptor-get technique as calling
         # Broker.create(broker, job) itself.
         broker._discard_unknown_prewarm_and_rebuild = Broker._discard_unknown_prewarm_and_rebuild.__get__(broker, Broker)
+        # workspace_unresolved is pure ledger-querying logic (no docker
+        # calls) -- bound for real so review-fix tests (item 6) can assert
+        # on it directly.
+        broker.workspace_unresolved = Broker.workspace_unresolved.__get__(broker, Broker)
         return broker, existing_containers, managed_ids
 
     def job(self, **overrides):
@@ -225,10 +238,111 @@ class PrewarmRaceWaitTests(PrewarmCreateTestCase):
         self.assertIs(results['real'], results['prewarm'])
         self.assertTrue(results.get('bound'))
 
-    def test_wait_times_out_and_then_rejects_as_session_unavailable(self):
+    def test_dispose_racing_a_slow_prewarm_start_wins_and_prewarm_never_resurrects_idle(self):
+        """Review fix item 7: session.start() runs entirely outside
+        self.lock. A scope-change dispose (Django's own real create() path
+        hitting this exact in-memory Session's `dispose` command) racing
+        this exact prewarm could set phase='disposed', remove the
+        container and pop this key out of self.sessions while start() was
+        still running. The fix re-checks under lock right after start()
+        returns: if that happened, the prewarm thread must stop the
+        now-orphaned container and return without ever persisting
+        phase='idle' (which would otherwise leave a ledger row claiming an
+        idle, container-backed session that no longer exists).
+        """
+        broker, containers, _ = self.make_broker()
+        prewarm_job = self.create_job(prewarm=True)
+        key = workspace_key(prewarm_job)
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_start(self, labels=None):
+            started.set()
+            release.wait(5)
+
+        results = {}
+        def run_prewarm():
+            with patch.object(Session, 'start', slow_start):
+                results['prewarm'] = Broker.create(broker, prewarm_job)
+        thread = threading.Thread(target=run_prewarm)
+        thread.start()
+        started.wait(5)
+        with broker.lock:
+            session = broker.sessions[key]
+            self.assertEqual(session.phase, 'creating')
+            # Simulate the real dispose command's own effect on this exact
+            # in-memory Session object (Broker.execute's own 'dispose'
+            # branch): phase -> 'disposed', container removed, popped out
+            # of self.sessions -- all while start() is still running.
+            session.phase = 'disposed'
+            broker.docker_command(['rm', '--force', session.container])
+            broker.sessions.pop(key, None)
+        release.set()
+        thread.join(timeout=5)
+        prewarmed_session = results['prewarm']
+        self.assertIs(prewarmed_session, session)
+        # Never resurrected: phase must stay 'disposed', never flipped back
+        # to 'idle', and the container the dispose already removed must
+        # stay removed (not silently left running by a prewarm that lost
+        # the race).
+        self.assertEqual(prewarmed_session.phase, 'disposed')
+        self.assertNotIn(session.container, containers)
+        self.assertIsNone(broker.sessions.get(key))
+
+    def test_dispose_racing_a_slow_prewarm_start_stops_the_container_if_still_present(self):
+        """Review fix item 7 (the other half): if the race instead left
+        self.sessions[key] pointing at a *different* object (e.g. a rebuild
+        already happened) by the time start() returns, this exact prewarm
+        Session instance must still never resurrect phase='idle' for
+        itself, and must clean up whatever container it itself was
+        building (by its own real, inspect()-verified container_id) if
+        that container is still around.
+        """
+        broker, containers, _ = self.make_broker()
+        prewarm_job = self.create_job(prewarm=True)
+        key = workspace_key(prewarm_job)
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_start(self, labels=None):
+            started.set()
+            release.wait(5)
+
+        results = {}
+        def run_prewarm():
+            with patch.object(Session, 'start', slow_start):
+                results['prewarm'] = Broker.create(broker, prewarm_job)
+        thread = threading.Thread(target=run_prewarm)
+        thread.start()
+        started.wait(5)
+        with broker.lock:
+            session = broker.sessions[key]
+            # By this point in the real flow, self.inspect(session) has
+            # already run (inside the earlier with self.lock: block, before
+            # start()) and populated container_id for real -- reproduced
+            # here directly since this fixture's own inspect() stub is a
+            # fixed lambda, not state-tracking.
+            self.assertIsNotNone(session.container_id)
+            other = object.__new__(Session)
+            broker.sessions[key] = other  # Different object now owns this key.
+        release.set()
+        thread.join(timeout=5)
+        self.assertIs(results['prewarm'], session)
+        self.assertEqual(session.phase, 'creating')  # Never flipped to 'idle'.
+        self.assertNotIn(session.container_id, containers)
+        self.assertIs(broker.sessions.get(key), other)
+
+    def test_wait_times_out_and_then_rejects_as_known_retryable_session_creating(self):
         # A prewarm session stuck 'creating' forever (never sets its own
         # prewarm_done) must not hang this test for the real 45s -- patch
         # Event.wait itself to return immediately, simulating a timeout.
+        # Review suggestion: this exact timeout shape (still 'creating'
+        # after the one wait already happened) is now a distinct, known,
+        # retryable 'session_creating' rejection -- not the generic
+        # 'session_unavailable' every other busy/unknown/frozen cause
+        # still uses (see PrewarmUnknownRebuildTests etc.), so pi_worker
+        # never freezes the user's own session over a prewarm that was
+        # simply still warming up.
         broker, _, _ = self.make_broker()
         prewarm_job = self.create_job(prewarm=True)
         session = Session(broker, prewarm_job, broker.namespace + '-' + workspace_key(prewarm_job)[:32], 'vol', [])
@@ -241,7 +355,7 @@ class PrewarmRaceWaitTests(PrewarmCreateTestCase):
             real_job['payload']['gateway'] = {'url': broker.gateway_url, 'capability': 'x' * 20}
             with self.assertRaises(ValueError) as caught:
                 Broker.create(broker, real_job)
-        self.assertEqual(str(caught.exception), 'session_unavailable')
+        self.assertEqual(str(caught.exception), 'session_creating')
 
 
 @patch.object(Session, 'image_labels', lambda self: IMAGE_LABELS)
@@ -304,6 +418,100 @@ class PrewarmUnknownRebuildTests(PrewarmCreateTestCase):
         with self.assertRaises(ValueError) as caught:
             Broker.create(broker, real_job)
         self.assertEqual(str(caught.exception), 'session_unavailable')
+
+    def test_discard_with_empty_container_id_still_removes_a_same_named_container_by_name(self):
+        """Review fix item 5: a crash between a real `docker create`
+        returning an id and this broker ever persisting it leaves
+        container_id empty in the ledger row while a same-named container
+        still exists on the host. The old (buggy) code only ever removed
+        by container_id, so an empty one skipped `rm` entirely and then
+        deleted the ledger row anyway -- orphaning that container for the
+        rebuilt session's own `docker create` to collide with. The rebuilt
+        session's own later `docker create` call under the identical name
+        would otherwise either collide with the still-present old
+        container or silently adopt it -- this asserts the old one was
+        actually removed by name before the new one was ever created, not
+        merely that a container exists again afterwards (which is true
+        either way once the rebuild succeeds).
+        """
+        broker, containers, _ = self.make_broker()
+        prewarm_job = self.create_job(prewarm=True)
+        session = self._unknown_prewarm_session(broker, prewarm_job)
+        session.container_id = None  # The crash-before-persisted-id shape.
+        self.assertIn(session.container, containers)
+        rm_calls = []
+        original_docker_command = broker.docker_command
+        def recording_docker_command(args, raw=None, timeout=15, maximum=None):
+            if args[0] == 'rm':
+                rm_calls.append(args[-1])
+            return original_docker_command(args, raw=raw, timeout=timeout, maximum=maximum)
+        broker.docker_command = recording_docker_command
+        real_job = {**prewarm_job, 'operationId': 'op-' + uuid.uuid4().hex,
+            'payload': {k2: v for k2, v in prewarm_job['payload'].items() if k2 != 'prewarm'}}
+        real_job['payload']['gateway'] = {'url': broker.gateway_url, 'capability': 'x' * 20}
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            rebuilt = Broker.create(broker, real_job)
+        self.assertIsNot(rebuilt, session)
+        self.assertEqual(rebuilt.phase, 'idle')
+        # The old (buggy) code never removed anything at all when
+        # container_id was empty -- the fix must call `rm` by the exact
+        # container *name* in that case.
+        self.assertIn(session.container, rm_calls)
+
+    def test_discard_fails_closed_when_the_container_cannot_be_verified_absent(self):
+        """Review fix item 5 (negative control): if removal/verification
+        genuinely fails (e.g. a stuck container the docker daemon refuses
+        to remove), the ledger row must stay exactly as it was -- never
+        deleted out from under a container that might still exist -- and
+        the caller sees session_create_unknown, not a silent rebuild.
+        """
+        broker, containers, _ = self.make_broker()
+        prewarm_job = self.create_job(prewarm=True)
+        session = self._unknown_prewarm_session(broker, prewarm_job)
+        session.container_id = None
+        original_docker_command = broker.docker_command
+        def stuck_docker_command(args, raw=None, timeout=15, maximum=None):
+            if args[0] == 'rm':
+                return b''  # "Succeeds" but never actually removes anything.
+            return original_docker_command(args, raw=raw, timeout=timeout, maximum=maximum)
+        broker.docker_command = stuck_docker_command
+        real_job = {**prewarm_job, 'operationId': 'op-' + uuid.uuid4().hex,
+            'payload': {k2: v for k2, v in prewarm_job['payload'].items() if k2 != 'prewarm'}}
+        real_job['payload']['gateway'] = {'url': broker.gateway_url, 'capability': 'x' * 20}
+        with self.assertRaises(ValueError) as caught:
+            Broker.create(broker, real_job)
+        self.assertEqual(str(caught.exception), 'session_create_unknown')
+        # The ledger row must still exist (never deleted) -- the session
+        # object itself is still registered under the same key.
+        self.assertIs(broker.sessions.get(workspace_key(prewarm_job)), session)
+
+    def test_discard_resolves_the_stale_commands_ledger_row_for_the_same_workspace_key(self):
+        """Review fix item 6: workspace_unresolved()'s own query 7 matches
+        a `commands` row by workspace key alone (not only by operationId) --
+        a stale 'unknown' row left behind by the discarded prewarm attempt
+        would otherwise make the *rebuilt* session look permanently busy to
+        wake/reclaim/upgrade forever, even though it shares nothing with
+        that old attempt beyond the workspace key.
+        """
+        broker, _, _ = self.make_broker()
+        prewarm_job = self.create_job(prewarm=True)
+        session = self._unknown_prewarm_session(broker, prewarm_job)
+        key = session.key
+        with broker.ledger.lock, broker.ledger.db:
+            broker.ledger.db.execute(
+                "INSERT INTO commands (operation,command,digest,status,workspace) VALUES (?,?,?,?,?)",
+                (prewarm_job['operationId'], 'create', 'stale-digest', 'unknown', key))
+        real_job = {**prewarm_job, 'operationId': 'op-' + uuid.uuid4().hex,
+            'payload': {k2: v for k2, v in prewarm_job['payload'].items() if k2 != 'prewarm'}}
+        real_job['payload']['gateway'] = {'url': broker.gateway_url, 'capability': 'x' * 20}
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            rebuilt = Broker.create(broker, real_job)
+        self.assertFalse(broker.workspace_unresolved(rebuilt, 'unrelated-control-id'))
+        with broker.ledger.lock:
+            status = broker.ledger.db.execute(
+                "SELECT status FROM commands WHERE operation=? AND command=?",
+                (prewarm_job['operationId'], 'create')).fetchone()[0]
+        self.assertEqual(status, 'discarded')
 
 
 @patch.object(Session, 'image_labels', lambda self: IMAGE_LABELS)
@@ -392,3 +600,99 @@ class PrewarmFailureTests(PrewarmCreateTestCase):
         session = broker.sessions[workspace_key(job)]
         self.assertTrue(session.prewarm_done.is_set())
         self.assertFalse(session.prewarm_in_progress)
+
+
+@patch.object(Session, 'image_labels', lambda self: IMAGE_LABELS)
+@patch.object(Session, 'start', lambda self, labels=None: None)
+class PrewarmRebuildUnknownReferencesReviewFixTests(PrewarmCreateTestCase):
+    """Review fix item 8: a Runner crash before `docker create` ever
+    completed for a prewarm attempt leaves a ledger `sessions` row with
+    status 'unknown' (Ledger.__init__'s own restart normalization), no
+    container at all (never matched against managed_containers()), and
+    the prewarmUnprompted marker already set (persisted *before* the
+    create attempt, so it survives even this early a crash) -- rebuild_
+    unknown_references()'s own second pass must discard that ghost row
+    instead of leaving it to block a real create() on the same
+    workspace_key forever (create()'s own ledger pre-check scans for any
+    row at all with this workspace key, regardless of status).
+    """
+    def _insert_ghost_row(self, broker, job, *, prewarm_unprompted=True, extra_values=()):
+        key = workspace_key(job)
+        identity = {k: job[k] for k in ('operationId', 'ownerId', 'conversationId', 'epoch', 'generation', 'seq')}
+        with broker.ledger.lock, broker.ledger.db:
+            broker.ledger.db.execute(
+                'INSERT INTO sessions (workspace,identity,container,volume,status,seq,container_id,image) VALUES (?,?,?,?,?,?,?,?)',
+                (key, encode(identity), broker.namespace + '-' + key[:32], broker.namespace + '-' + key[:32] + '-workspace',
+                    'unknown', 0, None, broker.image))
+            if prewarm_unprompted:
+                broker.ledger.db.execute('INSERT INTO workspace_values VALUES (?,?,?)', (key, 'prewarmUnprompted', encode(True)))
+            for name, value in extra_values:
+                broker.ledger.db.execute('INSERT INTO workspace_values VALUES (?,?,?)', (key, name, encode(value)))
+        return key
+
+    def test_ghost_prewarm_row_with_no_container_is_discarded_on_rebuild(self):
+        broker, _, _ = self.make_broker()
+        job = self.create_job(prewarm=True)
+        key = self._insert_ghost_row(broker, job)
+        Broker.rebuild_unknown_references(broker)
+        self.assertNotIn(key, broker.sessions)
+        with broker.ledger.lock:
+            row = broker.ledger.db.execute('SELECT 1 FROM sessions WHERE workspace=?', (key,)).fetchone()
+        self.assertIsNone(row)
+        # The real first prompt's own create() must no longer see this
+        # workspace key in the ledger pre-check scan at all.
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            real_job = {**job, 'payload': {k2: v for k2, v in job['payload'].items() if k2 != 'prewarm'}}
+            real_job['payload']['gateway'] = {'url': broker.gateway_url, 'capability': 'x' * 20}
+            session = Broker.create(broker, real_job)
+        self.assertEqual(session.phase, 'idle')
+
+    def test_ghost_row_with_a_real_prompt_history_is_never_discarded(self):
+        # seq=1 (a real prompt already ran before this session somehow
+        # went unknown with no container) must never be discarded --
+        # neither cleanly adopted (no marker, so the ordinary `continue`
+        # below just leaves it as an untouched, unresolved ledger row) nor
+        # silently thrown away.
+        broker, _, _ = self.make_broker()
+        job = self.create_job(prewarm=True)
+        key = workspace_key(job)
+        identity = {k: job[k] for k in ('operationId', 'ownerId', 'conversationId', 'epoch', 'generation', 'seq')}
+        with broker.ledger.lock, broker.ledger.db:
+            broker.ledger.db.execute(
+                'INSERT INTO sessions (workspace,identity,container,volume,status,seq,container_id,image) VALUES (?,?,?,?,?,?,?,?)',
+                (key, encode(identity), broker.namespace + '-' + key[:32], broker.namespace + '-' + key[:32] + '-workspace',
+                    'unknown', 1, None, broker.image))  # seq=1: a real prompt already ran.
+            broker.ledger.db.execute('INSERT INTO workspace_values VALUES (?,?,?)', (key, 'prewarmUnprompted', encode(True)))
+        Broker.rebuild_unknown_references(broker)
+        self.assertNotIn(key, broker.sessions)
+        with broker.ledger.lock:
+            row = broker.ledger.db.execute('SELECT 1 FROM sessions WHERE workspace=?', (key,)).fetchone()
+        self.assertIsNotNone(row)  # Still present -- never discarded.
+
+    def test_ghost_row_without_prewarm_marker_is_never_discarded(self):
+        broker, _, _ = self.make_broker()
+        job = self.create_job(prewarm=True)
+        key = self._insert_ghost_row(broker, job, prewarm_unprompted=False)
+        Broker.rebuild_unknown_references(broker)
+        self.assertNotIn(key, broker.sessions)
+        with broker.ledger.lock:
+            row = broker.ledger.db.execute('SELECT 1 FROM sessions WHERE workspace=?', (key,)).fetchone()
+        self.assertIsNotNone(row)  # Still present -- never discarded.
+
+    def test_ghost_row_with_retained_shell_marker_is_never_cleanly_discarded(self):
+        broker, _, _ = self.make_broker()
+        job = self.create_job(prewarm=True)
+        key = self._insert_ghost_row(broker, job, extra_values=[('retainedShell', {'sentinel': True})])
+        # retainedShell routes this into the "marker present" branch
+        # instead of the clean discard the no-marker ghost-row case above
+        # gets -- verify_retained() then fails against this fixture's fake
+        # docker (no real container ever existed to verify), which this
+        # function's own try/except turns into session.fail(...) (adopted
+        # into self.sessions as 'unknown', revoked), never a silent
+        # discard of the ledger row.
+        Broker.rebuild_unknown_references(broker)
+        self.assertIn(key, broker.sessions)
+        self.assertEqual(broker.sessions[key].phase, 'unknown')
+        with broker.ledger.lock:
+            row = broker.ledger.db.execute('SELECT 1 FROM sessions WHERE workspace=?', (key,)).fetchone()
+        self.assertIsNotNone(row)  # Still present -- never discarded.
