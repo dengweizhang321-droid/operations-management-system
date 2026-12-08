@@ -368,7 +368,7 @@ export const processPriorityNormalizeDjangoScriptSha256='3504c8501c6909ed39dd69c
 // list below: every older generation, including the bytes installed in production, stays registered so forward
 // adoption and rollback both remain admissible. The hash is over the git-stored bytes (UTF-8 BOM + CRLF, -text).
 export const salesSubdivisionEditsDjangoScriptSha256='26fea33e0afbb46f469665ddcfe1cc7827fa3cf0442e778c7a42d8b1ceaeb050';
-// Port 3000 wildcard-probe tolerance (codex/port3000-probe-tolerance-20261208, revised after TWO rounds
+// Port 3000 wildcard-probe tolerance (codex/port3000-probe-tolerance-20261208, revised after THREE rounds
 // of independent review): Get-PortProcessIds no longer throws immediately on a wildcard/IPv6/non-loopback
 // listener for callers that supply a SupervisorProcessId (only the startup polling loop does; every other
 // call site keeps the original immediate throw, unconditionally, with zero calls to the recheck cmdlets).
@@ -376,26 +376,37 @@ export const salesSubdivisionEditsDjangoScriptSha256='26fea33e0afbb46f469665ddcf
 // Get-NetTCPConnection's measured ObjectNotFound failure (not an empty array -- the real cmdlet throws
 // CimJobException/ObjectNotFound when nothing matches any more) as "already vanished", and, only when
 // every still-foreign owner is the caller-supplied supervisor PID or a live descendant of it, reports the
-// hit back as transient instead of throwing. The startup loop feeds that into its OWN
-// $transientProbeAnomalyAt grace clock, kept independent from $startupAnomalyAt (the real
-// Get-WorkerStatusInternal anomaly clock); a poll where both ports read empty resets only the transient
-// clock, never the real-anomaly one, so a genuine anomaly's StartupOwnershipGraceMilliseconds window
-// cannot be indefinitely extended by unrelated port flicker. Any other foreign wildcard/IPv6 owner, or any
-// other recheck failure, still throws immediately with per-listener address/PID/name/command-line detail.
-// Secret redaction for that detail (ConvertTo-SafePortProbeCommandLine) adds URL/path/long-token/
-// space-separated-flag coverage (e.g. "--token abc", narrowly prefixed (?<![\w/])--? so it does not
-// false-positive on path-like text such as "docs/token handling") on top of the baseline rules;
+// hit back as transient instead of throwing. Get-WorkerStatusInternal's own two Get-PortProcessIds calls
+// are strict-mode (no SupervisorProcessId), so they can independently hit this same transient
+// probeAnyLocalPort bind-then-close; the startup loop now catches that one exact, structurally-marked
+// exception (.Data['PortProcessIdsStrictWildcard'], not message-text matching) and retries the same port
+// with its SupervisorProcessId, folding a transient result into its own $transientProbeAnomalyAt grace
+// clock -- kept independent from $startupAnomalyAt (the real Get-WorkerStatusInternal anomaly clock); a
+// poll where both ports read empty resets only the transient clock, never the real-anomaly one. The whole
+// per-poll decision (port reads, transient signal, strict-call outcome, both clocks) is now a single pure
+// function, Get-StartupPollRoundDecision, unit-tested directly; it preserves the historical difference
+// between an immediate-throw Fail (transient-grace-exceeded, or a confirmed-foreign retry) and a
+// break-for-richer-report Fail (a real Get-WorkerStatusInternal anomaly, which still lets the caller build
+// its process-exit/stderr-tail message from ReadyStatus exactly as before). Any other foreign wildcard/
+// IPv6 owner, or any other recheck failure, still throws immediately with per-listener address/PID/name/
+// command-line detail; a transient-grace-exceeded failure now also reports the last transient probe's own
+// address/PID/name. Secret redaction for that detail (ConvertTo-SafePortProbeCommandLine) adds URL/path/
+// long-token/space-separated-flag coverage (e.g. "--token abc", narrowly prefixed (?<![\w/])--? so it does
+// not false-positive on path-like text such as "docs/token handling") on top of the baseline rules;
 // ConvertTo-SafeDingTalkFailureText itself is untouched and stays byte-for-byte identical to e19a443b. The
-// Start-VerifiedWorkerSupervisor catch block's known-supervisor fallback now computes its stop plan
+// Start-VerifiedWorkerSupervisor catch block's known-supervisor fallback computes its stop plan
 // (Get-KnownSupervisorStopPlan, a pure function over a single process snapshot taken while the supervisor
-// is still alive) and sweeps the verified wrangler/workerd/helper descendants it selects, not just the
-// supervisor PID itself; each planned entry is re-verified (PID + creation identity) immediately before
-// Process.Kill() with a HasExited guard. Candidate-only entry appended to the list below; every older
-// generation, including the bytes installed in production, stays registered so forward adoption and
-// rollback both remain admissible. The hash is over the git-stored bytes (UTF-8 BOM + CRLF, -text in
-// .gitattributes). The prior candidates for this same branch (21e85a0b, 1a3bef20) were never
-// adopted/released and their hashes are intentionally not retained.
-export const portProbeToleranceWorkerScriptSha256='47eed2e991e38e4b1d5759925c20a962b200665dfa633e969dde7cab918d0ecb';
+// is still alive) and sweeps the verified wrangler/workerd/helper descendants it selects via
+// Stop-KnownSupervisorPlanEntry, which re-verifies each entry (PID + creation identity) immediately before
+// Process.Kill() with a HasExited guard, and reports success ONLY when a fresh post-kill re-check confirms
+// the exact snapshot identity is actually gone (a Kill() that throws, or a process that stays alive, no
+// longer counts as success, so the caller's own Process.Kill() fallback still runs when needed). Candidate-
+// only entry appended to the list below; every older generation, including the bytes installed in
+// production, stays registered so forward adoption and rollback both remain admissible. The hash is over
+// the git-stored bytes (UTF-8 BOM + CRLF, -text in .gitattributes). The prior candidates for this same
+// branch (21e85a0b, 1a3bef20, 0b0dbccf) were never adopted/released and their hashes are intentionally not
+// retained.
+export const portProbeToleranceWorkerScriptSha256='9befd63e890c40172f1aa6eba4b859590c6c6dc06c1cb7b951cac5ccd367f85a';
 export const piNativeCandidateControllerSha256=Object.freeze({
  'django-local-service.ps1':Object.freeze([piNativeCandidateDjangoScriptSha256,aDescendantCreationGuardDjangoScriptSha256,sales154SchemaAdditionDjangoScriptSha256,batchedStatusEnumerationDjangoScriptSha256,workflowAutomationSchemaAdditionDjangoScriptSha256,aiTaskFeedbackCandidatesDjangoScriptSha256,aiUnifiedTasksDjangoScriptSha256,releaseChainTripleFixDjangoScriptSha256,djangoSupervisorRelaunchDjangoScriptSha256,opsQueryIndexDjangoScriptSha256,processPriorityNormalizeDjangoScriptSha256,salesSubdivisionEditsDjangoScriptSha256]),
  'worker-local-service.ps1':Object.freeze(['83705551d9a9b2f3d2948d7b7eb8b41f3c6cfae5a8747949ffd8d6e3a4ee7058',bWorkerJsonFailureCauseScriptSha256,releaseChainTripleFixWorkerScriptSha256,workerStopExitingProcessWorkerScriptSha256,dingTalkObserverRetryWorkerScriptSha256,dingTalkObserverRetryBudgetWorkerScriptSha256,portProbeToleranceWorkerScriptSha256]),

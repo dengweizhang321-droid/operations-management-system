@@ -289,32 +289,119 @@ try {
   Remove-Item Function:Test-ExactHelperProcess
   Remove-Item Function:Test-AllowedTreeProcess
 
-  # 9. The two Start-VerifiedWorkerSupervisor startup-loop grace clocks (transient port-probe vs. real
-  #    Get-WorkerStatusInternal anomaly) must stay independent: feeding the SAME Get-StartupOwnershipDecision
-  #    call pattern the loop uses into two separate clock variables, in the order the loop would hit them,
-  #    confirms clearing one (because ports read empty) never resets or extends the other's elapsed time.
-  $loopNow = [DateTime]::UtcNow
-  $anomalyAt = $null
-  $transientAt = $null
-  # t+0: a real anomaly starts (e.g. "stopped"); its clock begins.
-  $d1 = Get-StartupOwnershipDecision ([pscustomobject]@{ State = 'stopped' }) $anomalyAt $loopNow
-  $anomalyAt = $d1.FirstAnomalyAt
-  Check ($d1.Action -eq 'Grace' -and $anomalyAt -eq $loopNow) 'grace-clocks-real-anomaly-starts'
-  # t+1500ms: ports happen to read empty for one poll (transient-probe branch's own continue): only the
-  # transient clock would be touched by the loop here, which in this isolated test means simply not
-  # calling Get-StartupOwnershipDecision for $anomalyAt at all -- it must stay exactly as it was.
-  $midpoint = $loopNow.AddMilliseconds(1500)
-  $transientAt = $null # the "ports empty" branch's reset target
-  Check ($anomalyAt -eq $loopNow) 'grace-clocks-ports-empty-does-not-touch-real-anomaly-clock'
-  # t+2900ms: still inside the real anomaly's 3s grace window (StartupOwnershipGraceMilliseconds).
-  $almostExpired = $loopNow.AddMilliseconds(2900)
-  $d2 = Get-StartupOwnershipDecision ([pscustomobject]@{ State = 'stopped' }) $anomalyAt $almostExpired
-  Check ($d2.Action -eq 'Grace' -and $d2.FirstAnomalyAt -eq $loopNow) 'grace-clocks-real-anomaly-still-within-window'
-  # t+3100ms: the real anomaly's grace window (counted from its own t+0, never reset by the unrelated
-  # ports-empty poll at t+1500ms) has now genuinely expired.
-  $expired = $loopNow.AddMilliseconds(3100)
-  $d3 = Get-StartupOwnershipDecision ([pscustomobject]@{ State = 'stopped' }) $anomalyAt $expired
-  Check ($d3.Action -eq 'Fail') 'grace-clocks-real-anomaly-expires-on-its-own-schedule'
+  # 8e. Stop-KnownSupervisorPlanEntry must report success ONLY when a fresh re-check after the retry loop
+  #    confirms the exact snapshot identity is actually gone -- never merely "Kill() was attempted". This
+  #    is the exact bug fixed in this round: the previous version counted every attempted entry as
+  #    stopped unconditionally, so the caller's own process.Kill() fallback never ran even when the known
+  #    supervisor was still alive. A real ScriptMethod (Add-Member), not a plain property holding a
+  #    scriptblock, is used for the mocked Kill() so .Kill() actually invokes it rather than failing with
+  #    an unrelated "method not found" that would make the test pass for the wrong reason.
+  $entrySnap = [pscustomobject]@{ ProcessId = 200; ParentProcessId = 1; Name = 'node.exe'; CreationDate = $t0 }
+
+  # Kill() is called every retry and always throws; the process is still reported alive (same identity)
+  # on every re-check: must report NOT stopped after exhausting the retry budget.
+  $script:killAttempts = 0
+  function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) $entrySnap }
+  function Get-Process {
+    param($Id, $ErrorAction)
+    $handle = [pscustomobject]@{ HasExited = $false }
+    $handle | Add-Member -MemberType ScriptMethod -Name Kill -Value { $script:killAttempts++; throw 'access denied' }
+    return $handle
+  }
+  $stopped = Stop-KnownSupervisorPlanEntry $entrySnap 3 1
+  Check ($stopped -eq $false -and $script:killAttempts -gt 0) 'stop-entry-kill-throws-reports-not-stopped'
+  Remove-Item Function:Get-CimInstance
+  Remove-Item Function:Get-Process
+
+  # Kill() is actually invoked and succeeds (no-op), and the SAME identity is reported gone on the very
+  # next re-check at the top of the retry loop (simulating the process exiting right after being killed):
+  # must report stopped.
+  $script:killCalls = 0
+  function Get-CimInstance {
+    param($ClassName, $Filter, $ErrorAction)
+    if ($script:killCalls -gt 0) { return $null }
+    return $entrySnap
+  }
+  function Get-Process {
+    param($Id, $ErrorAction)
+    $handle = [pscustomobject]@{ HasExited = $false }
+    $handle | Add-Member -MemberType ScriptMethod -Name Kill -Value { $script:killCalls++ }
+    return $handle
+  }
+  $stopped = Stop-KnownSupervisorPlanEntry $entrySnap 3 1
+  Check ($stopped -eq $true -and $script:killCalls -eq 1) 'stop-entry-kill-succeeds-then-confirmed-absent-reports-stopped'
+  Remove-Item Function:Get-CimInstance
+  Remove-Item Function:Get-Process
+
+  # The PID still resolves but to a different creation identity (process exited, PID reused by something
+  # else) right from the first retry-loop read: the loop never even calls Kill() on the wrong process,
+  # and still reports stopped, since the ORIGINAL snapshot identity is gone.
+  function Get-CimInstance {
+    param($ClassName, $Filter, $ErrorAction)
+    [pscustomobject]@{ ProcessId = 200; ParentProcessId = 1; Name = 'other.exe'; CreationDate = $t0.AddMinutes(5) }
+  }
+  function Get-Process { param($Id, $ErrorAction) throw 'must not be called for a reused PID' }
+  $stopped = Stop-KnownSupervisorPlanEntry $entrySnap 3 1
+  Check ($stopped -eq $true) 'stop-entry-pid-reused-still-reports-stopped'
+  Remove-Item Function:Get-CimInstance
+  Remove-Item Function:Get-Process
+
+  # 9. Get-StartupPollRoundDecision: the pure function the startup loop calls once per poll, combining
+  #    port-read results, the transient-probe signal, the strict Get-WorkerStatusInternal outcome (or its
+  #    SupervisorProcessId retry outcome), and the two independent grace clocks into one Continue/Ready/Fail
+  #    decision. Exercised directly (not via Get-StartupOwnershipDecision alone, which only covers the
+  #    inner Status-based decision) so the round-level wiring itself -- which clock gets fed by which
+  #    branch, and which Fail path throws immediately vs. defers to the caller's richer report -- is
+  #    actually under test, not just asserted never to have been touched.
+  $t = [DateTime]::UtcNow
+  function NewRound([bool]$PortsEmpty, [bool]$ProbeWasTransient, [string]$StrictOutcome = $null, [object]$Status = $null, [string]$Detail = $null) {
+    return [pscustomobject]@{ PortsEmpty = $PortsEmpty; ProbeWasTransient = $ProbeWasTransient; StrictOutcome = $StrictOutcome; Status = $Status; Detail = $Detail }
+  }
+
+  # 9a. Ports empty: Continue, and ONLY the transient clock is cleared; a real anomaly clock already
+  #    running must survive untouched (this is the exact bug fixed in the prior round: it used to reset
+  #    both clocks here).
+  $r = Get-StartupPollRoundDecision (NewRound $true $false) $t $t $t.AddMilliseconds(100)
+  Check ($r.Action -eq 'Continue' -and $r.TransientProbeAnomalyAt -eq $null -and $r.StartupAnomalyAt -eq $t) 'round-ports-empty-clears-only-transient-clock'
+
+  # 9b. Transient probe signal (tolerant pre-check already recognised it): feeds the transient clock,
+  #    starting it fresh if it was previously null, and does not touch the real-anomaly clock. The
+  #    StartupAnomalyAt argument is deliberately a bogus non-datetime marker to prove this branch passes
+  #    it straight through unexamined, never even reading it as a date.
+  $r = Get-StartupPollRoundDecision (NewRound $false $true) 'startupAnomalyAt-must-survive-untouched' $null $t
+  Check ($r.Action -eq 'Continue' -and $r.StartupAnomalyAt -eq 'startupAnomalyAt-must-survive-untouched' -and $r.TransientProbeAnomalyAt -ne $null) 'round-transient-probe-starts-transient-clock'
+
+  # 9c. Transient clock exceeds its 3 s grace: Fail, and FailImmediately is true (the caller throws right
+  #    away with a fixed message), never deferring to the richer Status-based report.
+  $r = Get-StartupPollRoundDecision (NewRound $false $true) $null $t ($t.AddMilliseconds(3100))
+  Check ($r.Action -eq 'Fail' -and $r.FailImmediately -eq $true -and $r.FailureReason -eq 'state=transient_port_probe_grace_exceeded') 'round-transient-clock-fails-after-grace'
+
+  # 9d. Strict read succeeded with a real anomaly state ("stopped"): behaves exactly like
+  #    Get-StartupOwnershipDecision alone would (Grace while within window)...
+  $r = Get-StartupPollRoundDecision (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'stopped' })) $null $t $t
+  Check ($r.Action -eq 'Continue' -and $r.StartupAnomalyAt -eq $t) 'round-status-anomaly-starts-real-clock'
+  # ...and once that SAME clock exceeds grace, Fail -- but FailImmediately is FALSE: the loop must break
+  # and build its own richer message from ReadyStatus (process-exit detection, stderr tail), exactly as
+  # the pre-refactor code's post-loop block did via its own $readyStatus variable.
+  $r = Get-StartupPollRoundDecision (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'stopped' })) $t $null ($t.AddMilliseconds(3100))
+  Check ($r.Action -eq 'Fail' -and $r.FailImmediately -eq $false -and $r.ReadyStatus.State -eq 'stopped') 'round-status-anomaly-fails-without-immediate-throw'
+
+  # 9e. Strict read succeeded with "exact_release": Ready, ReadyStatus populated, matching
+  #    Get-StartupOwnershipDecision's own Ready semantics unchanged.
+  $r = Get-StartupPollRoundDecision (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'exact_release' })) $t $null $t
+  Check ($r.Action -eq 'Ready' -and $r.ReadyStatus.State -eq 'exact_release') 'round-status-ready-unchanged'
+
+  # 9f. Strict read hit the marked wildcard exception; the SupervisorProcessId retry recognised it as
+  #    the same transient probe: folds into the transient clock, exactly like the tolerant pre-check path,
+  #    NOT a hard fail.
+  $r = Get-StartupPollRoundDecision (NewRound $false $false 'RetryTransient') $t $null $t
+  Check ($r.Action -eq 'Continue' -and $r.TransientProbeAnomalyAt -ne $null -and $r.StartupAnomalyAt -eq $t) 'round-strict-wildcard-retry-transient-folds-into-transient-clock'
+
+  # 9g. Strict read hit the marked wildcard exception; the retry found a genuinely foreign owner (or the
+  #    retry itself failed): Fail immediately, with the retry's own (already-redacted) detail as the
+  #    failure reason, no grace at all.
+  $r = Get-StartupPollRoundDecision (NewRound $false $false 'RetryForeign' $null 'Port 3000 has a wildcard...pid=5555, name=evil.exe') $t $t $t
+  Check ($r.Action -eq 'Fail' -and $r.FailImmediately -eq $true -and $r.FailureReason -like '*5555*') 'round-strict-wildcard-retry-foreign-fails-immediately-with-detail'
 
   [Console]::Out.WriteLine((@{passed=$true;checks=@($script:checks.ToArray())}|ConvertTo-Json -Compress))
 } finally {
