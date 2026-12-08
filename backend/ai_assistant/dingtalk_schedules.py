@@ -36,7 +36,7 @@ def next_slot(cadence, hour, minute, day, after):
 def record(row):
     return {"id": row.id, "name": row.name, "prompt": row.prompt,
         "contentType": row.content_type, "sourceRef": row.source_ref,
-        "modelId": row.model_id, "executionMode": row.execution_mode, "thinkingLevel": row.thinking_level,
+        "modelId": row.model_id, "executionMode": row.execution_mode,
         "cadence": row.cadence, "hour": row.hour, "minute": row.minute, "day": row.day,
         "targetType": row.target_type, "targetId": row.target_id, "senderId": row.sender_id,
         "enabled": row.enabled, "version": row.version,
@@ -61,7 +61,7 @@ def listing(principal):
 def save(body, principal):
     current_principal(principal, admin=True)
     required = {"name", "prompt", "cadence", "hour", "minute", "day", "targetType", "targetId", "senderId", "enabled"}
-    fields(body, required | {"id", "expectedVersion", "contentType", "sourceRef", "modelId", "executionMode", "thinkingLevel"}, required)
+    fields(body, required | {"id", "expectedVersion", "contentType", "sourceRef", "modelId", "executionMode"}, required)
     name = text(body["name"], "名称", 100)
     content_type = body.get("contentType", "text")
     source_ref = body.get("sourceRef", "")
@@ -71,9 +71,6 @@ def save(body, principal):
     model_id = body.get("modelId", "")
     if not isinstance(model_id, str) or (content_type != "text" and model_id):
         raise AiError("模型绑定无效")
-    thinking_level = body.get("thinkingLevel", "")
-    if not isinstance(thinking_level, str) or (content_type != "text" and thinking_level):
-        raise AiError("思考强度无效")
     if not isinstance(content_type, str):
         raise AiError("投递内容类型无效")
     if content_type == "text":
@@ -132,21 +129,11 @@ def save(body, principal):
             model_id = row.model_id
         if "executionMode" not in body and content_type == "text":
             mode = row.execution_mode
-        if "thinkingLevel" not in body and row.pk and content_type == "text":
-            thinking_level = row.thinking_level
         if model_id and (body["enabled"] or row.model_id != model_id):
             resolve_model(model_id)
-        if thinking_level:
-            # Validated against the model this task will actually run on (the
-            # explicit binding, or the default resolved fresh at each run),
-            # the same supported-level check chat.py's own thinkingLevel path
-            # uses (thinking_levels_for_model).
-            from .pi_native import thinking_levels_for_model
-            if thinking_level not in thinking_levels_for_model(resolve_model(model_id or None)):
-                raise AiError("当前模型不支持该思考强度")
         row.name, row.prompt, row.cadence = name, prompt, cadence
         row.content_type, row.source_ref = content_type, source_ref
-        row.model_id, row.execution_mode, row.thinking_level = model_id, mode, thinking_level
+        row.model_id, row.execution_mode = model_id, mode
         row.hour, row.minute, row.day = hour, minute, day
         row.target_type, row.target_id, row.sender_id = body["targetType"], target, sender
         row.enabled, row.updated_at = body["enabled"], now
@@ -345,18 +332,7 @@ def step(config_reader, sender, media_sender=None):
                 "modelId": bound_model.id,
                 "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
                 principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
-                scheduled_thinking_level=row.thinking_level, **analysis_args)
-            if row.thinking_level:
-                # Record requested + effective alongside the existing model
-                # config fingerprint; channel_guard keeps comparing against
-                # the in-memory snapshot captured before this call, so this
-                # update cannot affect that fencing.
-                with mutation(principal):
-                    run.refresh_from_db(fields=["model_snapshot_json"])
-                    run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
-                        "requestedThinkingLevel": row.thinking_level,
-                        "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
-                    run.save(update_fields=["model_snapshot_json"])
+                **analysis_args)
             content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
             stage(run, "analysis", "succeeded")
             attachment = None

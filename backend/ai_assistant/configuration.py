@@ -114,8 +114,6 @@ def model_record(row, *, available=False):
     thinking_levels = capability_probes.thinking_levels_record(row)
     if thinking_levels is not None:
         result["thinkingLevelsProbe"] = thinking_levels
-    from .pi_native import thinking_levels_for_model
-    result["supportedThinkingLevels"] = thinking_levels_for_model(row)
     return result
 
 

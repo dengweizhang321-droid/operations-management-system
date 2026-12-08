@@ -1209,8 +1209,7 @@ def _apply_images_to_user_frame(frame, images, protocol):
 
 @transport.request_budget(None)
 def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbounded_total=False,
-           channel_guard=None, channel_time=None, on_event=None, scheduled_analysis=None,
-           scheduled_thinking_level=""):
+           channel_guard=None, channel_time=None, on_event=None, scheduled_analysis=None):
     started_at = time.monotonic()
     execution = {"inputTokens": None, "outputTokens": None, "reasoningTokens": None, "providerCalls": 0, "usageReportedCalls": 0,
                  "toolCalls": 0, "stopReason": "shortcut", "outputTruncated": False, "context": {}, "costCents": None}
@@ -1225,10 +1224,6 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
     surface = "dingtalk_chat" if dingtalk_session is not None else "ai_chat"
     if dingtalk_unbounded_total and dingtalk_session is None:
         raise AiError("钉钉工具总数策略不能用于其他入口", "access_denied", 403)
-    if scheduled_thinking_level and dingtalk_session is None:
-        raise AiError("定时任务思考强度不能用于其他入口", "access_denied", 403)
-    if not isinstance(scheduled_thinking_level, str):
-        raise AiError("定时任务思考强度无效")
     if scheduled_analysis is not None:
         if dingtalk_session is None or body.get("conversationId") is not None:
             raise AiError("固定监控解读必须使用独立的受控钉钉会话", "access_denied", 403)
@@ -1278,10 +1273,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
     client_id = identifier(body["clientRequestId"], "clientRequestId")
     # Per-message web conversation settings. DingTalk and scheduled analysis
     # ignore them (no error, no effect, not part of their request digest).
-    # The DingTalk schedule surface instead gets its thinking level from the
-    # trusted scheduled_thinking_level keyword, never from the request body.
     settings_applicable = dingtalk_session is None and scheduled_analysis is None
-    thinking_level, prompt_preset, extra_instructions = scheduled_thinking_level, "general", ""
+    thinking_level, prompt_preset, extra_instructions = "", "general", ""
     chat_images, image_metadata = [], []
     if settings_applicable:
         thinking_level = body.get("thinkingLevel") or ""
@@ -2124,13 +2117,6 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 "artifacts": assets,
                 "execution": execution,
             }
-            if scheduled_thinking_level:
-                # Trusted caller-only field: the DingTalk scheduler records the
-                # requested and effective level in its own run snapshot.
-                result["scheduledThinkingLevel"] = {
-                    "requested": scheduled_thinking_level,
-                    "effective": effective_thinking_level or None,
-                }
             row.status = "succeeded"
             row.result_json = canonical(result)
             row.assistant_message_id = message.id
