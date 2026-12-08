@@ -10,7 +10,7 @@ import {
   ChatPermissionControl,
   ComposerAttachControls,
   Icon,
-  ThinkingControl,
+  ModelThinkingControl,
   thinkingLabel,
   type AiIconName,
   type ChatComposerSettings,
@@ -124,6 +124,22 @@ function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: bool
         <div><dt>配置版本</dt><dd>{guidance ? guidance.version === 0 ? "系统默认" : `v${guidance.version}` : "未记录"}</dd></div>
         {guidance && <div><dt>业务口径</dt><dd>{guidance.names.join("、") || "通用口径"}{selectionNote(guidance)}</dd></div>}
         {skills && <div><dt>命中技能 · v{skills.version}</dt><dd>{skills.names.join("、") || "未匹配技能"}</dd></div>}
+        {value.conversationSettings && (() => {
+          const requested = value.conversationSettings.thinkingLevel ?? null;
+          // Replies saved before effectiveThinkingLevel existed only carry the
+          // requested level; show that alone instead of a false mismatch.
+          const recorded = value.conversationSettings.effectiveThinkingLevel;
+          const effective = recorded === undefined ? requested : recorded ?? null;
+          const label = (level: string | null) => level === "off" ? "关闭" : thinkingLabel(level);
+          return (
+            <div>
+              <dt>思考</dt>
+              <dd>{requested === effective
+                ? label(requested)
+                : <>请求 {label(requested)} · 实际 {label(effective)}</>}</dd>
+            </div>
+          );
+        })()}
       </dl>
       <small>上下文为估算值，实际用量以供应商返回为准。{(value.usageReportedCalls ?? 0) < (value.providerCalls ?? 0) ? "部分调用未报告完整用量。" : ""}</small>
     </div>
@@ -611,21 +627,16 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               <span className={`ai-context-meter${shownCtxPercent >= 80 ? " is-high" : ""}`} title={`当前对话估算上下文占用约 ${shownCtxPercent}%`}>
                 上下文 {shownCtxPercent}%
               </span>
-              <div className="ai-workbench-model">
-                <SearchableSelect
-                  value={props.selectedModelId}
-                  onChange={props.onModel}
-                  ariaLabel="本对话模型"
-                  searchPlaceholder="搜索对话模型"
-                  disabled={props.busy || props.recoveryBlocked || !props.models.length}
-                  options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.modelType === "vision" ? "" : " · 纯文本"}${model.isDefault ? " · 默认" : ""}` }))}
-                />
-              </div>
-              <ThinkingControl
-                value={settings.thinkingLevel}
-                supported={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []}
-                disabled={props.busy || props.recoveryBlocked}
-                onSelect={level => onSettings({ thinkingLevel: level })}
+              <ModelThinkingControl
+                models={props.models.map(model => ({ id: model.id, label: `${model.name}${model.modelType === "vision" ? "" : " · 纯文本"}${model.isDefault ? " · 默认" : ""}` }))}
+                selectedModelId={props.selectedModelId}
+                onModel={props.onModel}
+                modelSearchPlaceholder="搜索对话模型"
+                modelAriaLabel="本对话模型"
+                thinkingValue={settings.thinkingLevel}
+                supportedThinking={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []}
+                disabled={props.busy || props.recoveryBlocked || !props.models.length}
+                onThinking={level => onSettings({ thinkingLevel: level })}
                 onConfigureModel={nav.canManage && nav.openView ? () => nav.openView?.("management") : undefined}
               />
               {sendButton}
@@ -638,7 +649,17 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
             context={contextStrip}
             input={textareaElement}
             tools={<>{compactImageButton}<button type="button" className="ai-workbench-text" onClick={() => setDetailsOpen(value => !value)}>上下文</button></>}
-            actions={<>{props.composerModeControl}<div className="ai-workbench-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.modelType === "vision" ? " · 视觉" : ""}${model.isDefault ? " · 默认" : ""}` }))} /></div>{sendButton}</>}
+            actions={<>{props.composerModeControl}<ModelThinkingControl
+              models={props.models.map(model => ({ id: model.id, label: `${model.name}${model.modelType === "vision" ? " · 视觉" : ""}${model.isDefault ? " · 默认" : ""}` }))}
+              selectedModelId={props.selectedModelId}
+              onModel={props.onModel}
+              modelSearchPlaceholder="搜索对话模型"
+              modelAriaLabel="本对话模型"
+              thinkingValue={settings.thinkingLevel}
+              supportedThinking={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []}
+              disabled={props.busy || props.recoveryBlocked || !props.models.length}
+              onThinking={level => onSettings({ thinkingLevel: level })}
+            />{sendButton}</>}
           />
         )}
       </section>

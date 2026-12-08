@@ -372,6 +372,14 @@
 .ai-composer-trigger { display:inline-flex; align-items:center; gap:5px; border:0; background:transparent; color:var(--color-text-secondary); font-size:12px; padding:4px 8px; height:28px; border-radius:7px; white-space:nowrap; transition:background .12s ease,color .12s ease; }
 .ai-composer-trigger:hover:not(:disabled),.ai-composer-trigger[aria-expanded=true],.ai-composer-trigger.is-active { background:#eef3f0; color:var(--color-brand); }
 .ai-composer-trigger-value { color:var(--color-brand); font-weight:500; }
+/* G6/A (reviewer finding): the merged model+thinking trigger shows
+   "模型名 · 档位" with no length cap -- unlike every other compactLabel
+   trigger's fixed short word. Match the old pre-merge SearchableSelect
+   trigger's own cap (.ai-workbench-model, 196px) so a long model name
+   cannot push the send button out of a narrow composer toolbar; full text
+   remains available via the button's own title attribute. */
+.ai-composer-model-thinking-trigger { max-width:196px; }
+.ai-composer-model-thinking-trigger .ai-composer-trigger-value { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
 .ai-composer-caret { font-size:10px; opacity:.6; }
 .ai-composer-pop { position:absolute; bottom:calc(100% + 8px); left:0; width:min(300px,calc(100vw - 32px)); max-height:min(60vh,460px); overflow:auto; background:var(--color-bg-surface,#fff); border:1px solid var(--color-border-default); border-radius:12px; padding:12px; box-shadow:0 12px 34px rgba(23,44,35,.16); z-index:60; text-align:left; font-size:12px; color:var(--color-text-primary); }
 .ai-composer-pop.is-right { left:auto; right:0; }
@@ -392,6 +400,11 @@
 .ai-composer-pop-actions button.is-primary { background:var(--color-brand); border-color:var(--color-brand); color:#fff; }
 .ai-composer-pop-foot { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:10px; padding-top:8px; border-top:1px solid var(--chat-line); font-size:11px; color:var(--color-text-muted); }
 .ai-composer-pop-foot button { border:0; background:transparent; color:var(--color-brand); font-size:11px; padding:2px 0; white-space:nowrap; }
+.ai-composer-model-search { height:30px; display:flex; align-items:center; gap:6px; margin-bottom:5px; padding:0 8px; border:1px solid var(--color-border-default); border-radius:6px; color:var(--color-text-secondary); background:var(--color-brand-soft); }
+.ai-composer-model-search:focus-within { border-color:var(--color-brand-border); background:var(--color-bg-surface,#fff); box-shadow:0 0 0 2px var(--color-bg-subtle); }
+.ai-composer-model-search span { font-size:11px; }
+.ai-composer-model-search input { width:100%; min-width:0; border:0; outline:0; color:var(--color-text-secondary); background:transparent; font-size:12px; }
+.ai-composer-model-list { max-height:160px; overflow:auto; margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--chat-line); }
 @media(max-width:760px) {
   .ai-unified-backdrop { display:block; position:absolute; inset:0; z-index:38; border:0; background:rgba(20,32,26,.28); padding:0; }
   .ai-claude-sidebar { width:256px; box-shadow:8px 0 28px rgba(20,32,26,.14); }

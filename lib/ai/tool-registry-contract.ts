@@ -437,10 +437,43 @@ function validateSchemaNode(value: unknown, schema: Record<string, unknown>, pat
     if (!Array.isArray(value)) return fail("必须是数组");
     if (typeof schema.minItems === "number" && value.length < schema.minItems) fail(`元素不能少于 ${schema.minItems}`);
     if (typeof schema.maxItems === "number" && value.length > schema.maxItems) fail(`元素不能多于 ${schema.maxItems}`);
+    if (schema.uniqueItems === true && hasDuplicateItem(value)) fail("元素不能重复");
     if (isRecord(schema.items)) value.forEach((item, index) => validateSchemaNode(item, schema.items as Record<string, unknown>, `${path}[${index}]`));
     return;
   }
   if (!root && typeof type !== "string") fail("schema 缺少类型声明");
+}
+
+/**
+ * Structural duplicate check for `uniqueItems`: primitives compare with
+ * numeric equality for numbers (so `0` equals `-0`, as JSON Schema requires)
+ * and strict equality otherwise;
+ * objects and arrays compare by canonical JSON (keys sorted recursively) so
+ * key order never hides a duplicate.
+ */
+function hasDuplicateItem(items: readonly unknown[]): boolean {
+  const seenPrimitives: unknown[] = [];
+  const seenCanonical = new Set<string>();
+  for (const item of items) {
+    if (item !== null && typeof item === "object") {
+      const canonical = canonicalJson(item);
+      if (seenCanonical.has(canonical)) return true;
+      seenCanonical.add(canonical);
+      continue;
+    }
+    if (seenPrimitives.some((seen) => seen === item || (typeof seen === "number" && typeof item === "number" && Number.isNaN(seen) && Number.isNaN(item)))) return true;
+    seenPrimitives.push(item);
+  }
+  return false;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
 }
 
 function throwIfAborted(signal: AbortSignal | undefined) {

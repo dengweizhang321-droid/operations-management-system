@@ -285,6 +285,171 @@ export function ThinkingControl({ value, supported, onSelect, disabled, note, on
   </ComposerPopover>;
 }
 
+export type ModelThinkingOption = { id: string; label: string; searchText?: string; disabled?: boolean };
+
+/** Same case/locale-insensitive match SearchableSelect uses, kept as a pure
+ * helper so the filtering behavior is covered without mounting the popover. */
+export function filterModelThinkingOptions(options: ModelThinkingOption[], query: string): ModelThinkingOption[] {
+  const normalized = query.trim().toLocaleLowerCase("zh-CN");
+  if (!normalized) return options;
+  return options.filter(option => `${option.label} ${option.searchText ?? ""}`.toLocaleLowerCase("zh-CN").includes(normalized));
+}
+
+/** Search input + filtered radio list, mounted fresh each time the parent
+ * popover opens (ComposerPopover only renders its children while open) so
+ * the search query always starts empty on open without any extra reset
+ * wiring, the same way SearchableSelect clears its own query on close. */
+function ModelSearchList({ models, selectedModelId, onSelect, searchPlaceholder, emptyLabel, ariaLabel }: {
+  models: ModelThinkingOption[]; selectedModelId: string; onSelect: (id: string) => void;
+  searchPlaceholder: string; emptyLabel: string; ariaLabel: string;
+}) {
+  const [query, setQuery] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const visible = filterModelThinkingOptions(models, query);
+  return <>
+    <div className="ai-composer-model-search" onClick={() => inputRef.current?.focus()}>
+      <span aria-hidden="true">⌕</span>
+      {/* G6 (reviewer finding): this input sits inside the agent view's own
+       * <form onSubmit={send}> (ComposerPopover renders its children inline,
+       * not in a portal) -- without stopping Enter here it falls through to
+       * the form and submits the composer's draft instead of picking a
+       * model. preventDefault unconditionally (parity with the outer
+       * textarea's own Enter-to-submit swallow), and additionally select the
+       * sole visible match when there is exactly one, exactly like
+       * SearchableSelect's own search input does. */}
+      <input ref={inputRef} autoFocus type="search" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        if (visible.length === 1 && !visible[0].disabled) onSelect(visible[0].id);
+      }} placeholder={searchPlaceholder} aria-label={`搜索${ariaLabel}`} />
+    </div>
+    <div className="ai-composer-options ai-composer-model-list" role="radiogroup" aria-label={ariaLabel}>
+      {visible.map(option => <button key={option.id} type="button" role="radio" aria-checked={option.id === selectedModelId} disabled={option.disabled} onClick={() => onSelect(option.id)}>
+        <span className="ai-composer-radio" aria-hidden="true" /><span><strong>{option.label}</strong></span>
+      </button>)}
+      {visible.length === 0 && <p className="ai-composer-note">{emptyLabel}</p>}
+    </div>
+  </>;
+}
+
+/** Trigger label for the merged model+thinking picker: "模型名 · 档位". Falls
+ * back to a placeholder when no model is selected yet, and omits the
+ * separator entirely when there is no model (nothing to pair the level
+ * with). The thinking half reuses thinkingShortLabel exactly as ThinkingControl
+ * does, so "off"/unset both read as "Auto" -- unchanged from today's picker. */
+export function modelThinkingTriggerLabel(modelLabel: string | undefined, thinkingLevel: string | undefined | null, noModelLabel = "未选择模型"): string {
+  if (!modelLabel) return noModelLabel;
+  return `${modelLabel} · ${thinkingShortLabel(thinkingLevel)}`;
+}
+
+/**
+ * Merged model + thinking picker (item 7): one ComposerPopover whose trigger
+ * shows "模型名 · 档位", with the model list on top (search + list, same
+ * matching rule as SearchableSelect) and the thinking levels for the
+ * currently selected model on the bottom (identical logic to ThinkingControl
+ * -- "off" stays excluded from the selectable list and unset/off both still
+ * read "Auto"). A plain search input + filtered list is used instead of
+ * nesting a real SearchableSelect: SearchableSelect installs its own
+ * capture-less document Escape listener, and ComposerPopover's own Escape
+ * listener is capture-phase and calls stopPropagation() -- nesting one
+ * inside the other would let Esc close the outer popover while leaving the
+ * inner SearchableSelect menu rendered open underneath. This control is its
+ * own single popover, so Escape/outside-click only ever has one thing to close.
+ */
+export function ModelThinkingControl({
+  models, selectedModelId, onModel, modelSearchPlaceholder = "搜索模型", modelEmptyLabel = "没有匹配模型", modelAriaLabel = "模型", modelPlaceholder, modelsDisabled,
+  thinkingValue, supportedThinking, onThinking, disabled, note, onConfigureModel, thinkingFooterAction,
+}: {
+  models: ModelThinkingOption[];
+  selectedModelId: string;
+  onModel: (id: string) => void;
+  modelSearchPlaceholder?: string;
+  modelEmptyLabel?: string;
+  modelAriaLabel?: string;
+  /** Shown on the trigger (and in its a11y title) in place of "模型名 · 档位"
+   * when no model is selected yet -- e.g. Agent's Codex-specific "没有
+   * Responses 模型条目，请先在 AI 管理里配置" vs. the default "未选择模型". */
+  modelPlaceholder?: string;
+  /** Agent view only: disables just the model list (e.g. while an operation
+   * is "active") without disabling the whole popover -- thinking_set stays
+   * allowed on a running operation (backend RUNNING_COMMANDS), so `disabled`
+   * must stay the looser gate (today: `!writable`) for the picker to still
+   * open at all while active. Keeping the whole control's `disabled` equal
+   * to the stricter model-only gate would silently remove that existing
+   * mid-run thinking adjustment. */
+  modelsDisabled?: boolean;
+  thinkingValue: string;
+  supportedThinking: string[];
+  onThinking: (level: string) => void;
+  disabled?: boolean;
+  note?: ReactNode;
+  onConfigureModel?: () => void;
+  /** Overrides the default "no levels -> 去模型配置" footer button entirely
+   * (e.g. the Agent view also offers "对话详情 ›" once a live status exists,
+   * even when levels ARE available) -- called with the same `hasAnyThinking`
+   * and `close` the default button would otherwise use. */
+  thinkingFooterAction?: (args: { hasAnyThinking: boolean; close: () => void }) => ReactNode;
+}) {
+  const selectedModel = models.find(model => model.id === selectedModelId);
+  const levels = supportedThinking.filter(level => level !== "off");
+  const hasAnyThinking = levels.length > 0;
+  const shownThinking = hasAnyThinking && thinkingValue && levels.includes(thinkingValue) ? thinkingValue : "";
+  const modelOptions = modelsDisabled ? models.map(model => ({ ...model, disabled: true })) : models;
+  return <ComposerPopover
+    label="模型"
+    value={modelThinkingTriggerLabel(selectedModel?.label, shownThinking, modelPlaceholder)}
+    icon={<Icon name="think" />}
+    disabled={disabled}
+    title={`模型与思考 · ${modelThinkingTriggerLabel(selectedModel?.label, shownThinking, modelPlaceholder)}`}
+    align="right"
+    compactLabel
+    active
+    wide
+    // "模型名 · 档位" has no upper bound on the model name's own length
+    // (unlike every other compactLabel trigger here, which shows a short
+    // fixed word) -- without a cap the trigger could grow past the
+    // composer toolbar's available width and push the send button off
+    // narrow viewports. Capped to match the old pre-merge SearchableSelect
+    // trigger's own width (.ai-workbench-model, 196px); the full text
+    // still reads via this button's own `title` attribute (set above).
+    triggerClassName="ai-composer-model-thinking-trigger"
+  >
+    {close => <>
+      <h4>模型</h4>
+      <ModelSearchList
+        models={modelOptions}
+        selectedModelId={selectedModelId}
+        onSelect={onModel}
+        searchPlaceholder={modelSearchPlaceholder}
+        emptyLabel={modelEmptyLabel}
+        ariaLabel={modelAriaLabel}
+      />
+      <h4>Thinking</h4>
+      <ComposerOptions
+        label="Thinking"
+        value={shownThinking}
+        onSelect={level => { onThinking(level); close(); }}
+        options={[
+          { value: "", label: "Auto", hint: "沿用所选模型的默认思考配置" },
+          ...levels.map(level => ({ value: level, label: thinkingLabel(level), hint: THINKING_HINTS[level] })),
+        ]}
+      />
+      {!hasAnyThinking && (
+        <p className="ai-composer-note">
+          当前模型的「推理参数格式」设为供应商默认，暂未开放档位切换。在模型配置中将其设为 <strong>Reasoning effort</strong>（OpenAI）或 <strong>Thinking</strong> 后，即可在此选择 Low / Medium / High / Extra High。
+        </p>
+      )}
+      {note}
+      <div className="ai-composer-pop-foot">
+        <span>档位按所选模型能力提供，不展示私有推理正文</span>
+        {thinkingFooterAction
+          ? thinkingFooterAction({ hasAnyThinking, close })
+          : !hasAnyThinking && onConfigureModel && <button type="button" onClick={() => { close(); onConfigureModel(); }}>去模型配置 ›</button>}
+      </div>
+    </>}
+  </ComposerPopover>;
+}
+
 export function ChatPermissionControl() {
   return <ComposerPopover label="权限" value="仅查数" icon={<Icon name="shield" />} title="对话执行权限：仅查数" align="left" compactLabel wide>
     {() => <>

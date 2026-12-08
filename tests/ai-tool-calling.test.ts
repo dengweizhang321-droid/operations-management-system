@@ -274,6 +274,93 @@ test("runtime validates the complete registered JSON schema before invoking a ha
   assert.equal(called, false);
 });
 
+test("uniqueItems rejects duplicate primitives and accepts a distinct array", async () => {
+  let called = false;
+  const entry: AiToolEntry = {
+    ...fakeEntries[0],
+    inputSchema: {
+      type: "object",
+      properties: { tags: { type: "array", uniqueItems: true, items: { type: "string" } } },
+      required: ["tags"],
+      additionalProperties: false,
+    },
+    handler: async () => { called = true; return {}; },
+  };
+  const duplicate = await executeToolCallWithRegistry("public_lookup", { tags: ["a", "b", "a"] }, {
+    principal: viewer, surface: "test", requestId: "unique-items-duplicate",
+  }, { entries: [entry], audit: async () => undefined });
+  assert.equal(duplicate.ok, false);
+  if (!duplicate.ok) {
+    assert.equal(duplicate.error.code, "invalid_arguments");
+    assert.match(duplicate.error.message, /元素不能重复/);
+  }
+  assert.equal(called, false);
+
+  const distinct = await executeToolCallWithRegistry("public_lookup", { tags: ["a", "b", "c"] }, {
+    principal: viewer, surface: "test", requestId: "unique-items-distinct",
+  }, { entries: [entry], audit: async () => undefined });
+  assert.equal(distinct.ok, true);
+  assert.equal(called, true);
+});
+
+test("uniqueItems treats 0 and -0 as equal, as JSON Schema numeric equality requires", async () => {
+  const entry: AiToolEntry = {
+    ...fakeEntries[0],
+    inputSchema: {
+      type: "object",
+      properties: { values: { type: "array", uniqueItems: true, items: { type: "number" } } },
+      required: ["values"],
+      additionalProperties: false,
+    },
+  };
+  const zeros = await executeToolCallWithRegistry("public_lookup", { values: [0, -0] }, {
+    principal: viewer, surface: "test", requestId: "unique-items-zero",
+  }, { entries: [entry], audit: async () => undefined });
+  assert.equal(zeros.ok, false);
+  if (!zeros.ok) assert.equal(zeros.error.code, "invalid_arguments");
+
+  const repeatedZero = await executeToolCallWithRegistry("public_lookup", { values: [0, 0] }, {
+    principal: viewer, surface: "test", requestId: "unique-items-zero-repeat",
+  }, { entries: [entry], audit: async () => undefined });
+  assert.equal(repeatedZero.ok, false);
+  if (!repeatedZero.ok) assert.equal(repeatedZero.error.code, "invalid_arguments");
+});
+
+test("uniqueItems deep-compares objects and arrays regardless of key order", async () => {
+  const entry: AiToolEntry = {
+    ...fakeEntries[0],
+    inputSchema: {
+      type: "object",
+      properties: {
+        shops: {
+          type: "array", uniqueItems: true,
+          items: { type: "object", properties: { platform: { type: "string" }, shopName: { type: "string" } }, required: ["platform", "shopName"], additionalProperties: false },
+        },
+      },
+      required: ["shops"],
+      additionalProperties: false,
+    },
+  };
+  const reordered = await executeToolCallWithRegistry("public_lookup", {
+    shops: [
+      { platform: "京东", shopName: "旗舰店" },
+      { shopName: "旗舰店", platform: "京东" },
+    ],
+  }, { principal: viewer, surface: "test", requestId: "unique-items-object-order" },
+  { entries: [entry], audit: async () => undefined });
+  assert.equal(reordered.ok, false);
+  if (!reordered.ok) assert.equal(reordered.error.code, "invalid_arguments");
+
+  const distinctShops = await executeToolCallWithRegistry("public_lookup", {
+    shops: [
+      { platform: "京东", shopName: "旗舰店" },
+      { platform: "天猫", shopName: "旗舰店" },
+    ],
+  }, { principal: viewer, surface: "test", requestId: "unique-items-object-distinct" },
+  { entries: [entry], audit: async () => undefined });
+  assert.equal(distinctShops.ok, true);
+});
+
 test("write and dangerous tools fail closed when audit preflight is unavailable", async () => {
   let called = false;
   const entry: AiToolEntry = {
