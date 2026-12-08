@@ -570,9 +570,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       // {queued:true} instead of 409, so this is the one call site that can
       // safely always submit for Codex, active or not.
       if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
-      const result = await mutate<{ queued?: boolean; replaced?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+      // Same thinkingLevel resolution as the other two send sites below
+      // (stop_and_edit resume and the plain idle send): an explicit
+      // override takes the operation's supported levels into account,
+      // otherwise the field is omitted and the backend falls back to the
+      // session's own default.
+      const nextThinking = thinkingOverride !== null
+        ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
+        : undefined;
+      const result = await mutate<{ queued?: boolean; replaced?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
       if (result && selectedRef.current === id) {
-        setDraft(""); setFileIds([]); setBusinessActions([]);
+        setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null);
         // Suggestion item (2026-12-07 review): distinguishes a fresh queue
         // from one that overwrote an already-pending message.
         if (result.queued) setNotice(result.replaced ? "已替换上一条排队消息。" : "已排队，本轮结束后处理。");
