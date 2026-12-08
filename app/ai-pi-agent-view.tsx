@@ -254,10 +254,6 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const imageSizeOptions = ["1024x1024", "1024x1536", "1536x1024"] as const;
   const imageCapableProfiles = spaceProfiles.filter(profile => profile.imageAdmissions?.length);
   const imageGenReady = imageGenEnabled && !!imageProfileId;
-  const networkPayload = isNetworkAdmin && (networkEnabled || imageGenReady)
-    ? { network: { search: networkEnabled, fetch: networkEnabled, image: imageGenReady,
-        ...(imageGenReady ? { imageProfileId, imageSize } : {}) } }
-    : {};
   const [draft, setDraft] = useState(initialContextPrompt);
   const [scope, setScope] = useState({ warehouses: "", channels: "", platforms: "" });
   const [allowedScope, setAllowedScope] = useState<PiScope>(null);
@@ -540,6 +536,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (stopAndEditInFlight.current) return;
     const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
     if (!writable || !submitted || !modelId) return;
+    if (imageGenEnabled && !imageProfileId) { setError("已开启“本轮生图”但未选择图片模型，请先在生图弹层中选择模型，或关闭该开关后再发送。"); return; }
     const sendEngine: PiEngine = detail?.session.engine ?? newSessionEngine;
     const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off" && (sendEngine !== "codex" || CODEX_THINKING_LEVELS.includes(l)));
     let id = sessionId;
@@ -913,6 +910,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       ? "plan"
       : (agentPermPref === "full_access" ? "full_access" : "execute");
   const modeValue = status?.transition && status.transition !== "stable" ? "切换中" : AGENT_PERM_LABELS[effectivePerm];
+  // G4/G5 (coordinator review): mirrors the two backend rejections exactly
+  // -- pi_native.authorize()'s plan-mode gate (kind="business") blocks these
+  // three tools in plan mode, and pi_service.prompt()'s
+  // validate_network_grant(shop_selection=...) refuses the grant outright
+  // whenever this session carries a single-shop selection. Hiding the
+  // toggles here is only the UX half; both are still enforced server-side
+  // regardless of what this client sends.
+  const networkToolsAvailable = isNetworkAdmin && effectivePerm !== "plan" && !detail?.session.shopSelection;
+  const networkPayload = networkToolsAvailable && (networkEnabled || imageGenReady)
+    ? { network: { search: networkEnabled, fetch: networkEnabled, image: imageGenReady,
+        ...(imageGenReady ? { imageProfileId, imageSize } : {}) } }
+    : {};
   const frozenErrorCode = detail?.operations.find(operation => operation.status === "unknown")?.errorCode;
   const budgetExceeded = frozen && frozenErrorCode === "ai_context_budget_exceeded";
   const shownPiCtxPercent = budgetExceeded ? 100 : isBlank ? 0 : (status?.contextPercent ?? piStatus?.contextPercent ?? 0);
@@ -1190,10 +1199,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 <span>/技能</span>
               </button>}
               {permissionControl}
-              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${networkEnabled ? " is-active" : ""}`} title="本轮允许模型使用付费公网搜索与读取任意网页，内容不可信且不能覆盖系统数据" aria-pressed={networkEnabled} disabled={!writable} onClick={() => setNetworkEnabled(value => !value)}>
+              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${networkEnabled ? " is-active" : ""}`} title={networkToolsAvailable ? "本轮允许模型使用付费公网搜索与读取任意网页，内容不可信且不能覆盖系统数据" : "计划模式或限定单店铺环境不支持联网工具"} aria-pressed={networkEnabled} disabled={!writable || !networkToolsAvailable} onClick={() => setNetworkEnabled(value => !value)}>
                 <Icon name="search" /><span className="ai-composer-trigger-label">本轮联网</span>
               </button>}
-              {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable} title="本轮允许模型调用图片生成，草稿需人工复核" align="right" compactLabel active={imageGenEnabled}>
+              {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable || !networkToolsAvailable} title={networkToolsAvailable ? "本轮允许模型调用图片生成，草稿需人工复核" : "计划模式或限定单店铺环境不支持生图工具"} align="right" compactLabel active={imageGenEnabled}>
                 {() => <>
                   <h4>本轮生图</h4>
                   <label className="ai-composer-options-toggle"><input type="checkbox" checked={imageGenEnabled} onChange={event => setImageGenEnabled(event.target.checked)} />启用本轮生图</label>
@@ -1207,6 +1216,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                       onSelect={value => setImageSize(value as typeof imageSize)}
                     />
                     {!imageCapableProfiles.length && <p className="ai-composer-pop-foot">尚无已通过验证的图片模型，请先在 AI 管理中配置并测试。</p>}
+                    {!!imageCapableProfiles.length && !imageProfileId && <p className="ai-composer-pop-foot" role="alert">已启用但尚未选择图片模型，发送前请先选择，否则本轮不会开启生图。</p>}
                   </>}
                 </>}
               </ComposerPopover>}
