@@ -124,6 +124,18 @@ function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: bool
         <div><dt>配置版本</dt><dd>{guidance ? guidance.version === 0 ? "系统默认" : `v${guidance.version}` : "未记录"}</dd></div>
         {guidance && <div><dt>业务口径</dt><dd>{guidance.names.join("、") || "通用口径"}{selectionNote(guidance)}</dd></div>}
         {skills && <div><dt>命中技能 · v{skills.version}</dt><dd>{skills.names.join("、") || "未匹配技能"}</dd></div>}
+        {value.conversationSettings && (() => {
+          const requested = value.conversationSettings.thinkingLevel;
+          const effective = value.conversationSettings.effectiveThinkingLevel;
+          return (
+            <div>
+              <dt>思考</dt>
+              <dd>{requested === effective
+                ? thinkingLabel(requested)
+                : <>请求 {thinkingLabel(requested)} · 实际 {thinkingLabel(effective)}</>}</dd>
+            </div>
+          );
+        })()}
       </dl>
       <small>上下文为估算值，实际用量以供应商返回为准。{(value.usageReportedCalls ?? 0) < (value.providerCalls ?? 0) ? "部分调用未报告完整用量。" : ""}</small>
     </div>

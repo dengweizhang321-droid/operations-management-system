@@ -63,10 +63,35 @@ class ChatConversationSettingsTests(TestCase):
         self.assertEqual(receipt.model_id, self.model.id)
         stored = m.AiConversationMessages.objects.filter(conversation_id=result["conversationId"], role="assistant").first()
         settings = json.loads(stored.execution_json)["conversationSettings"]
-        self.assertEqual(settings, {"thinkingLevel": level or None, "promptPreset": "data", "extraInstructions": True})
+        self.assertEqual(settings, {
+            "thinkingLevel": level or None,
+            "effectiveThinkingLevel": level or None,
+            "promptPreset": "data",
+            "extraInstructions": True,
+        })
         self.assertNotIn("回答尽量简短", stored.execution_json)
 
     def test_default_preset_adds_no_text(self):
         _, turn = self.ask("plain-system")
         self.assertNotIn("本对话角色", turn.call_args.args[2])
         self.assertNotIn("表达偏好", turn.call_args.args[2])
+
+    def test_auto_request_reports_the_models_own_static_default_as_effective(self):
+        from .test_thinking_level_probe import leveled_model
+        model = leveled_model("reasoning_effort")
+        model.generation_options_json = json.dumps({"reasoningFormat": "reasoning_effort", "reasoningEffort": "high"})
+        model.save(update_fields=["generation_options_json"])
+        result, _ = self.ask("auto-with-static-default", modelId=model.id)
+        stored = m.AiConversationMessages.objects.filter(conversation_id=result["conversationId"], role="assistant").first()
+        settings = json.loads(stored.execution_json)["conversationSettings"]
+        self.assertEqual(settings["thinkingLevel"], None)
+        self.assertEqual(settings["effectiveThinkingLevel"], "high")
+
+    def test_explicit_level_equals_effective_when_accepted(self):
+        from .test_thinking_level_probe import leveled_model
+        model = leveled_model("reasoning_effort")
+        result, _ = self.ask("explicit-level", modelId=model.id, thinkingLevel="low")
+        stored = m.AiConversationMessages.objects.filter(conversation_id=result["conversationId"], role="assistant").first()
+        settings = json.loads(stored.execution_json)["conversationSettings"]
+        self.assertEqual(settings["thinkingLevel"], "low")
+        self.assertEqual(settings["effectiveThinkingLevel"], "low")

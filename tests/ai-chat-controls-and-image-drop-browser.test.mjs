@@ -29,7 +29,7 @@ function createFixtureServer() {
     messagesByConv: {
       c1: [
         { id: "u1", conversationId: "c1", role: "user", content: "初始问题", messageKind: "message", createdAt: now, artifacts: [], contentBytes: 12, contentTruncated: false, execution: {} },
-        { id: "a1", conversationId: "c1", role: "assistant", content: "初始回复内容", messageKind: "message", createdAt: now, artifacts: [], contentBytes: 18, contentTruncated: false, execution: { durationMs: 1200, providerCalls: 1, toolCalls: 0, stopReason: "end_turn", guidance: { version: 5, digest: "d", rules: [{ id: "r1", name: "销售大毛口径" }] }, skills: { version: 2, digest: "s", skills: [] } } },
+        { id: "a1", conversationId: "c1", role: "assistant", content: "初始回复内容", messageKind: "message", createdAt: now, artifacts: [], contentBytes: 18, contentTruncated: false, execution: { durationMs: 1200, providerCalls: 1, toolCalls: 0, stopReason: "end_turn", guidance: { version: 5, digest: "d", rules: [{ id: "r1", name: "销售大毛口径" }] }, skills: { version: 2, digest: "s", skills: [] }, conversationSettings: { thinkingLevel: "high", effectiveThinkingLevel: "medium", promptPreset: "general", extraInstructions: false } } },
       ],
       c2: [],
     },
@@ -191,6 +191,12 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     await page.locator(".ai-workbench-details").getByText("页面上下文").waitFor();
     await page.locator(".ai-workbench-details").getByText("网店分析").waitFor();
     await page.getByRole("button", { name: "关闭对话详情" }).click();
+
+    // 1b. Reply execution popover shows requested vs. actual thinking level
+    await page.locator('[data-exec-toggle="a1"]').click();
+    const execDialog = page.getByRole("dialog", { name: "本轮执行与用量" });
+    await execDialog.getByText("请求 High · 实际 Medium").waitFor();
+    await page.locator('[data-exec-toggle="a1"]').click();
 
     // 2. Prompt preset + extra instructions popover -> verify request payload
     await page.getByRole("button", { name: /提示词：通用助理/ }).click();

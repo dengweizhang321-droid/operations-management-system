@@ -1398,12 +1398,21 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             if not shortcut or body.get("modelId")
             else None
         )
+        effective_thinking_level = ""
         if not shortcut and thinking_level:
             from .pi_native import thinking_levels_for_model
             if thinking_level not in thinking_levels_for_model(model):
                 raise AiError("当前模型不支持该思考强度")
             from .pi_workspace import effective_model
             model = effective_model(model, thinking_level)
+            effective_thinking_level = thinking_level
+        elif not shortcut and model is not None:
+            # Auto (no requested level): report the model's own static
+            # default so the UI can still show what was actually used,
+            # mirroring pi_native.model_binding()'s "actual" computation.
+            _cfg = generation_options(model)
+            effective_thinking_level = "off" if model.reasoning_mode == "disabled" \
+                else _cfg["reasoningEffort"] if _cfg["reasoningEffort"] not in {"default", "none"} else ""
         skill_library_snapshot = None
         if mentioned_skill_ids is not None and not shortcut:
             # Validate /skill: mentions after the replay lookup above but
@@ -1607,6 +1616,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             if settings_applicable:
                 execution["conversationSettings"] = {
                     "thinkingLevel": thinking_level or None,
+                    "effectiveThinkingLevel": effective_thinking_level or None,
                     "promptPreset": prompt_preset,
                     "extraInstructions": bool(extra_instructions),
                 }

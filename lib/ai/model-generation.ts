@@ -79,4 +79,12 @@ export type AiExecutionInfo = {
   // "hand off to Agent" card. Dropped whole (not truncated) by chat.py's
   // _agent_handoff/_fit_execution when it would not fit in execution_json.
   agentHandoff?: { task: string; reason: string };
+  // Per-message web Chat settings (chat.py's settings_applicable branch only;
+  // absent for DingTalk/scheduled turns). thinkingLevel is the client's raw
+  // request ("" / null means Auto); effectiveThinkingLevel is the level
+  // actually used for this reply -- equal to thinkingLevel whenever a request
+  // was accepted (chat.py rejects an unsupported level outright rather than
+  // silently clamping it), or the model's own static default when the
+  // request was Auto.
+  conversationSettings?: { thinkingLevel: string | null; effectiveThinkingLevel: string | null; promptPreset: string; extraInstructions: boolean };
 };
