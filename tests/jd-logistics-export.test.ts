@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, writeFile, readFile, readdir, rm } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { assertJhExportRequest, assertLogisticsFullScope, awaitJhLogisticsTask, downloadJhLogisticsFile,
-  exactTaskCandidates, exportFlowSource, exportJdLogistics, logisticsDebugPortClosed, logisticsExportIdentity, settleLogisticsExportSubmission } from "../tools/jd-logistics-export";
+  exactTaskCandidates, exportFlowSource, exportJdLogistics, jdLogisticsViewport, logisticsDebugPortClosed, logisticsExportIdentity, settleLogisticsExportSubmission } from "../tools/jd-logistics-export";
 import { JD_FLOW_CSV_HEADERS, JD_LOGISTICS_MAX_FILE_BYTES } from "../lib/inventory/jd-logistics-workbook";
 import type { JdLogisticsExportOptions } from "../lib/jd/logistics-policy";
 import { logisticsContentHash } from "../lib/jd/logistics-manifest";
@@ -360,4 +360,10 @@ test("export submission classifies raw click/response errors by whether the expo
     // Never a zero-effect auto-closure code: these all stay with a human.
     assert.equal(JD_LOGISTICS_PRE_BUSINESS_FAILURE_CODES.includes(code), false);
   }
+});
+
+test("logistics export uses a desktop viewport wide enough for the JH two-month date picker", async () => {
+  assert.deepEqual(jdLogisticsViewport, { width: 1920, height: 1080 });
+  const source = await readFile(path.resolve(import.meta.dirname, "../tools/jd-logistics-export.ts"), "utf8");
+  assert.match(source, /const page = await context\.newPage\(\);\s*await page\.setViewportSize\(jdLogisticsViewport\);/);
 });
