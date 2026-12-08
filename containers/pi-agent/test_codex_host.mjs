@@ -661,6 +661,11 @@ test('renderConfigToml carries the reasoning-summary and agents template keys, b
   assert.match(toml, /^max_depth = 1$/m);
 });
 
+test('renderConfigToml carries model_verbosity=high for business-analysis sessions (2026-12-08)', () => {
+  const toml = renderConfigToml({ port: 4321 }, CONFIG_TEMPLATE_PATH);
+  assert.match(toml, /^model_verbosity = "high"$/m);
+});
+
 test('buildModelCatalog produces a well-formed single-model ModelInfo, batch 1 item 4', () => {
   const catalog = buildModelCatalog({
     model: { contextWindow: 128000, maxTokens: 4096, reasoningEffort: 'medium', supportedThinkingLevels: ['off', 'low', 'medium', 'high', 'max'] },

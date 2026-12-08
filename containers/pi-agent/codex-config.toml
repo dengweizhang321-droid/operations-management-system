@@ -23,6 +23,17 @@ hide_agent_reasoning = false
 model_reasoning_summary = "auto"
 # Locked explicitly: reasoning summaries are shown, raw reasoning never.
 show_raw_agent_reasoning = false
+# This container's Codex sessions are used for business/operations analysis
+# and report generation, which needs full, unabridged answers -- "high"
+# asks the provider (via the Responses request body's own text.verbosity
+# field) for that, rather than codex-cli's own terse default. Confirmed a
+# recognized top-level field against the real 0.172.0 binary with
+# --strict-config (containers/pi-agent real-container probe, 2026-12-08):
+# `model_verbosity = "high"` passes config validation (the run proceeds to
+# an actual provider-connection attempt, never an "unknown configuration
+# field" error), matching the same --strict-config method already used for
+# every other key in this file.
+model_verbosity = "high"
 developer_instructions = {{DEVELOPER_INSTRUCTIONS}}
 
 [model_providers.teruisi]
