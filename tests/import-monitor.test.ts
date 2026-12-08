@@ -67,16 +67,14 @@ test("every chain's entities run at a unique time of day, and the definition fil
 });
 import { normalizeShellLocation } from "../app/shell/navigation-contract";
 
-test("adopted inventory workflows use department rows while unconfigured Tmall keeps only its display scope", () => {
-  for (const [key, workflowId, schedule] of [
-    ["jd_logistics", "JdLogisticsDaily2026", "50 8 * * *"],
-  ]) {
-    const rule = catalog.rules.find(rule => rule.workflowId === workflowId);
-    assert.deepEqual(rule?.entityKeys, [key]);
-    assert.deepEqual(rule?.schedules, [schedule]);
-    assert.equal(catalog.rules.filter(rule => rule.chainKey === key).length, 1);
-  }
-  assert.ok(catalog.entities.some(entity => entity.key === "tmall_warehouse"));
+test("adopted inventory workflows use department rows while unconfigured Tmall warehouse is hidden", () => {
+  const rule = catalog.rules.find(rule => rule.workflowId === "autoimport-jd-logistics-daily");
+  assert.deepEqual(rule?.entityKeys, ["jd_logistics"]);
+  assert.deepEqual(rule?.schedules, ["50 8 * * *"]);
+  assert.equal(rule?.source, "autoimport");
+  assert.equal(catalog.rules.filter(rule => rule.chainKey === "jd_logistics").length, 1);
+  assert.equal(catalog.entities.some(entity => entity.key === "tmall_warehouse"), false);
+  assert.equal(catalog.chains.some(chain => chain.key === "tmall_warehouse"), false);
   assert.equal(catalog.rules.some(rule => rule.workflowId === "TmallWarehouseDaily2026"), false);
 });
 import { createElement } from "react";
@@ -122,9 +120,15 @@ test("display catalog matches allowlisted workflow definitions without bundling 
     .map((r: { workflowId: string }) => r.workflowId.replace(/^autoimport-/, "")));
   assert.deepEqual(backend.manualCompletion, await buildManualCompletionContracts(catalog));
   assert.equal(new Set(catalog.rules.map((r: { workflowId: string }) => r.workflowId)).size, catalog.rules.length);
-  const jdRule = catalog.rules.find((r: { chainKey: string }) => r.chainKey === "jd");
-  assert.equal(jdRule?.workflowId, "JdN8nSilentCopy2026");
-  for (const retiredId of ["JdN8nM3uL7tI2026", "JdMarketDaily2026", "cF7wN8k2pQ5sR1vX", "20ZtTLAAbsx5KvTp"]) {
+  assert.equal(catalog.chains.length, 7);
+  assert.equal(catalog.entities.length, 12);
+  assert.equal(catalog.rules.length, 19);
+  assert.equal(backend.workflowIds.length, 0);
+  assert.equal(backend.autoimportRuleKeys.length, 19);
+  const jdProductRules = catalog.rules.filter((r: { chainKey: string }) => r.chainKey === "jd");
+  assert.equal(jdProductRules.length, 4);
+  assert.ok(jdProductRules.every((r: { source?: string; entityKeys: string[] }) => r.source === "autoimport" && r.entityKeys.length === 1));
+  for (const retiredId of ["JdN8nSilentCopy2026", "JdN8nM3uL7tI2026", "JdMarketDaily2026", "cF7wN8k2pQ5sR1vX", "20ZtTLAAbsx5KvTp"]) {
     assert.equal(catalog.rules.some((r: { workflowId: string }) => r.workflowId === retiredId), false);
   }
   assert.doesNotMatch(text, /userDataDir|profileDir|debugPort|downloadDir|credentials|httpRequest|localhost:5791/);
@@ -136,28 +140,31 @@ test("display catalog matches allowlisted workflow definitions without bundling 
   }
 });
 
-test("matrix renders workflows across columns and shops down rows", () => {
+test("matrix renders task-queue chains across columns, shops down rows, and view switcher", () => {
   const html = renderToStaticMarkup(createElement(ImportChainRulesView, { currentUser: null }));
   const head = html.match(/<thead>([\s\S]*?)<\/thead>/)?.[1] || "";
   const body = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || "";
-  assert.match(head, /工作流/);
+  assert.match(head, /后端任务表链路/);
   assert.match(head, /京东 · 商品数据/);
   assert.match(head, /京东 · 入仓库存/);
-  assert.match(head, /天猫 · 入仓库存/);
+  assert.doesNotMatch(head, /天猫 · 入仓库存/);
   assert.match(body, /京东入仓监控（事业部）/);
-  assert.match(body, /天猫入仓监控（货主）/);
+  assert.doesNotMatch(body, /天猫入仓监控（货主）/);
   assert.doesNotMatch(head, /志高商用设备旗舰店/);
   assert.match(body, /<th scope="row"><strong>志高商用设备旗舰店/);
   assert.match(body, /读取今天状态/);
-  assert.match(html, /统计定时、自动重试及已核验的完整手动补跑成功/);
-  assert.doesNotMatch(html, /只统计自动触发|手动调试不计入今天完成/);
+  assert.match(html, /矩阵视图/);
+  assert.match(html, /排程时间轴/);
+  assert.match(html, /backend\/workflow\/autoimport_rules\.json/);
+  assert.doesNotMatch(html, /打开 n8n 工作流/);
 });
 
-test("today status rejects impossible completion and shows later failure distinctly", () => {
+test("today status rejects impossible completion and supports autoimport_task_queue source", () => {
   assert.equal(formatChainStatusTime("2026-09-09T16:30:00+00:00"), "09/10 00:30");
   const item = { workflowId: "test", active: true, state: "failed" as const, completedToday: true, completedAt: "2026-09-10T01:00:00Z", executionId: "1", startedAt: null, finishedAt: null };
   const response: ChainTodayResponse = { date: "2026-09-10", timezone: "Asia/Shanghai", checkedAt: "2026-09-10T02:00:00Z", source: "n8n_execution_metadata", items: [item] };
   assert.equal(validateTodayStatus(response), true);
+  assert.equal(validateTodayStatus({ ...response, source: "autoimport_task_queue" }), true);
   assert.equal(todayStatusLabel(item).tone, "danger");
   assert.equal(todayStatusLabel(item).label, "最近自动执行失败");
   assert.equal(todayStatusLabel().label, "今天：无法核实");

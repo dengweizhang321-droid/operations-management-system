@@ -12,6 +12,7 @@ import { safeApiErrorResponse } from "@/lib/http/api-error";
 const ALLOWED_PARAMS = new Set([
   "subjectKey", "chainKey", "planDateFrom", "planDateTo",
   "executionState", "businessState", "deliveryState", "exceptionCategory",
+  "overallStatus", "ruleKey", "browserGroup",
   "page", "pageSize",
 ]);
 

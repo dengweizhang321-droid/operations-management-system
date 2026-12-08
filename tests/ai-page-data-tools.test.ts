@@ -555,12 +555,12 @@ test("automation status rejects restricted scope before reading n8n metadata", a
 });
 
 test("automation status limits output to requested workflow and excludes unknown metadata", async () => {
-  const item = { workflowId: "JdPromotionDaily2026", state: "completed", active: true, completedToday: true, completedAt: "2026-09-10T01:00:00Z", executionId: "1", startedAt: "2026-09-10T00:00:00Z", finishedAt: "2026-09-10T01:00:00Z", secret: "must-not-return" };
+  const item = { workflowId: "autoimport-jd-promotion-equipment-daily", origin: "autoimport", state: "completed", active: true, completedToday: true, completedAt: "2026-09-10T01:00:00Z", executionId: "1", startedAt: "2026-09-10T00:00:00Z", finishedAt: "2026-09-10T01:00:00Z", secret: "must-not-return" };
   const result = await getAutomationRunStatusPageData({ workflowKey: "jd_promotion" }, { principal: unrestrictedAnalyst }, {
-    readAutomationStatus: async () => ({ date: "2026-09-10", timezone: "Asia/Shanghai", checkedAt: "2026-09-10T02:00:00Z", source: "n8n_execution_metadata", items: [item, { ...item, workflowId: "JdPromotionCutMeat2026" }] }),
+    readAutomationStatus: async () => ({ date: "2026-09-10", timezone: "Asia/Shanghai", checkedAt: "2026-09-10T02:00:00Z", source: "autoimport_task_queue", items: [item, { ...item, workflowId: "autoimport-jd-promotion-cutmeat-daily" }] }),
   });
   assert.equal(result.items.length, 1);
-  assert.equal(result.items[0].workflowId, "JdPromotionDaily2026");
+  assert.equal(result.items[0].workflowId, "autoimport-jd-promotion-equipment-daily");
   assert.equal("secret" in result.items[0], false);
 });
 

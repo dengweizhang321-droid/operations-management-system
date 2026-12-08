@@ -28,7 +28,7 @@ READ_ROLES = {"viewer", "analyst", "operator", "admin"}
 _RUN_LIST_PARAMS = {
     "subjectKey", "chainKey", "planDateFrom", "planDateTo",
     "executionState", "businessState", "deliveryState",
-    "exceptionCategory", "page", "pageSize",
+    "exceptionCategory", "overallStatus", "ruleKey", "browserGroup", "page", "pageSize",
 }
 _SUB_LIST_PARAMS = {"page", "pageSize"}
 
@@ -59,6 +59,9 @@ def logical_runs(request):
                 "businessState": _one(request, "businessState"),
                 "deliveryState": _one(request, "deliveryState"),
                 "exceptionCategory": _one(request, "exceptionCategory"),
+                "overallStatus": _one(request, "overallStatus"),
+                "ruleKey": _one(request, "ruleKey"),
+                "browserGroup": _one(request, "browserGroup"),
             },
             page=page,
             page_size=page_size,

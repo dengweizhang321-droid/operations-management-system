@@ -7,6 +7,11 @@
       "platform": "ERP"
     },
     {
+      "key": "jd_logistics",
+      "name": "京东入仓监控（事业部）",
+      "platform": "京东"
+    },
+    {
       "key": "jd-yiyong-director",
       "name": "志高商用设备旗舰店",
       "platform": "京东"
@@ -55,23 +60,15 @@
       "key": "tmall-masitu",
       "name": "志高马思图专卖店",
       "platform": "天猫"
-    },
-    {
-      "key": "jd_logistics",
-      "name": "京东入仓监控（事业部）",
-      "platform": "京东"
-    },
-    {
-      "key": "tmall_warehouse",
-      "name": "天猫入仓监控（货主）",
-      "platform": "天猫"
     }
   ],
   "chains": [
     {
       "key": "jackyun",
+      "backendChain": "jackyun_daily",
       "label": "吉客云 ERP · 五表",
       "platform": "ERP",
+      "timeoutMinutes": 50,
       "modules": [
         "货品主数据",
         "分仓库存",
@@ -80,32 +77,87 @@
         "组合装"
       ],
       "steps": [
-        "建立计划",
-        "五表导出",
-        "完整文件校验",
-        "按依赖顺序导入",
-        "独立批次回查"
-      ]
+        "到点创建任务并认领",
+        "五表接口导出与完整校验",
+        "按依赖顺序统一导入",
+        "独立批次回查与释放槽位"
+      ],
+      "slotNote": "独立吉客云登录目录，在 helper 侧与 jd 共用 legacy 槽（00:10 错峰运行）",
+      "scopeRule": "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
+      "resumeRule": "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
+      "humanRule": "会话/DPAPI 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。"
+    },
+    {
+      "key": "jd_logistics",
+      "backendChain": "jd_logistics",
+      "label": "京东 · 入仓库存",
+      "platform": "京东",
+      "timeoutMinutes": 40,
+      "modules": [
+        "库存流水",
+        "店铺商品",
+        "实时库存",
+        "T-1库存快照"
+      ],
+      "steps": [
+        "到点创建任务并认领",
+        "四类来源串行下载与校验导入",
+        "精确批次与当前版本回查",
+        "缺货提醒与投递回查"
+      ],
+      "slotNote": "归属 jd 浏览器组，与所有京东链路串行执行，共用 legacy 槽",
+      "scopeRule": "按事业部范围采集库存流水、店铺商品、C 仓实时库存和 T-1 库存快照；实时库存与 T-1 快照均验真后触发缺货提醒。",
+      "resumeRule": "四类来源独立记录业务状态；部分成功时下轮仅补跑未成功来源（实时与 T-1 配对提醒会在未完成提醒时一并复核）。",
+      "humanRule": "命中 3 类登录凭据风险码（凭据被拒 / 账号锁定 / 提交结果未决）会额外标记 noAutoRetry 并暂停，切勿盲目重跑，需登录京麦核实后再重新排队。"
+    },
+    {
+      "key": "jd_customer_service",
+      "backendChain": "jd_customer_service",
+      "label": "京东 · 客服聊天记录",
+      "platform": "京东",
+      "timeoutMinutes": 40,
+      "modules": [
+        "客服会话 Excel",
+        "聊天记录 LOG",
+        "分天配对导入"
+      ],
+      "steps": [
+        "固定店铺与截至昨天30天",
+        "双文件下载、校验与分天导入",
+        "原文件、精确批次与实际归属回查"
+      ],
+      "slotNote": "归属 jd 浏览器组，四店错峰 20 分钟串行，共用 legacy 槽",
+      "scopeRule": "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。",
+      "resumeRule": "若部分日期导入成功记为 partial，下轮自动重试仅补跑缺失日期。",
+      "humanRule": "京麦登录失效、验证码/滑块或店铺身份与注册表不符时暂停并钉钉告警，完成人工登录后重新排队。"
     },
     {
       "key": "jd",
+      "backendChain": "jd_products",
       "label": "京东 · 商品数据",
       "platform": "京东",
+      "timeoutMinutes": 40,
       "modules": [
         "商品 SKU 主数据",
         "SKU 分天",
         "SPU 分天"
       ],
       "steps": [
-        "固定日期与店铺",
-        "逐店串行下载并导入",
-        "批次与日期覆盖回查"
-      ]
+        "每店独立排程与认领",
+        "三类数据源校验并落库",
+        "精确批次与日期覆盖回查"
+      ],
+      "slotNote": "归属 jd 浏览器组（四店已拆分为 4 条独立店铺规则，组内串行）",
+      "scopeRule": "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。",
+      "resumeRule": "单店内的 3 个来源独立记录进度；某一项失败不影响已验真来源，下轮仅补跑未完成来源。",
+      "humanRule": "触发登录或安全验证异常（JD_PRODUCTS_LOGIN_MANUAL_ACTION）时仅暂停该店，不影响其他 3 家京东店继续执行。"
     },
     {
       "key": "jd_market",
+      "backendChain": "jd_market",
       "label": "京东商智 · 市场榜单",
       "platform": "京东",
+      "timeoutMinutes": 40,
       "modules": [
         "商用净水设备",
         "商用开水器蒸气奶泡机",
@@ -116,43 +168,40 @@
         "商用磨粉机粉碎机"
       ],
       "steps": [
-        "计算榜单缺失日",
-        "分块下载、校验并导入",
+        "计算 7 大类目缺失日",
+        "分类目下载、校验并导入",
         "原目标日期覆盖回查"
-      ]
+      ],
+      "slotNote": "归属 jd 浏览器组，使用洗碗机旗舰店受控账号，组内串行",
+      "scopeRule": "覆盖商用净水、开水器、炒菜机、绞肉切片机、切菜机、洗碗机、磨粉粉碎机共 7 个行业类目，按缺失日分块下载并回查覆盖。",
+      "resumeRule": "7 个类目各自独立记账；任一类目失败形成 partial，后续重试仅补跑未完成类目。",
+      "humanRule": "商智登录态失效（JD_MARKET_LOGIN_MANUAL_ACTION）时暂停并推送钉钉，人工重新登录后重新排队。"
     },
     {
       "key": "jd_promotion",
+      "backendChain": "jd_promotion",
       "label": "京准通 · AI 推广",
       "platform": "京东",
+      "timeoutMinutes": 40,
       "modules": [
         "推广商品日数据"
       ],
       "steps": [
-        "固定店铺与日期",
-        "生成并下载报表",
-        "校验、导入与回查"
-      ]
-    },
-    {
-      "key": "jd_customer_service",
-      "label": "京东 · 客服聊天记录",
-      "platform": "京东",
-      "modules": [
-        "客服会话 Excel",
-        "聊天记录 LOG",
-        "分天配对导入"
+        "计算推广缺失日（每轮≤31天）",
+        "逐日生成并下载报表",
+        "校验、导入与精确批次回查"
       ],
-      "steps": [
-        "固定店铺与截至昨天30天",
-        "双文件下载、校验与分天导入",
-        "原文件、精确批次与实际归属回查"
-      ]
+      "slotNote": "归属 jd 浏览器组，仅白名单 2 店（商用设备 / 切肉机）串行执行",
+      "scopeRule": "按缺失日期逐日（每轮最多 31 天）从自定义报表「AI推广数据自动下载」导出 UTF-8 CSV，校验导入并回查精确批次；无缺口时零下载正常完成。",
+      "resumeRule": "逐日落库；若中途某天失败标记 partial，下轮重试自动跳过已覆盖日期，从剩余缺失日继续。",
+      "humanRule": "登录人工介入或下载中心任务无法唯一归属（禁止重复新建报表）时暂停并钉钉提醒，人工核查后重新排队。"
     },
     {
       "key": "tmall",
+      "backendChain": "tmall_daily",
       "label": "天猫 · 商品、推广与主数据",
       "platform": "天猫",
+      "timeoutMinutes": 40,
       "modules": [
         "生意参谋商品日数据",
         "推广商品日数据",
@@ -160,268 +209,567 @@
       ],
       "steps": [
         "核查近7天缺口",
-        "逐日下载缺失商品数据",
-        "签收、导入并回查",
-        "推广下载、导入并回查",
-        "复查并继续下一缺失日",
-        "每日货品更新与收尾"
-      ]
-    },
-    {
-      "key": "jd_logistics",
-      "label": "京东 · 入仓库存",
-      "platform": "京东",
-      "modules": [
-        "库存流水",
-        "店铺商品",
-        "实时库存",
-        "T-1库存快照"
+        "逐日补齐商品与推广数据",
+        "每日直连更新货品主数据与收尾"
       ],
-      "steps": [
-        "冻结事业部来源与日期计划",
-        "串行下载、完整校验并导入",
-        "精确批次与当前版本回查",
-        "缺货提醒与投递回查",
-        "释放执行所有权"
-      ]
-    },
-    {
-      "key": "tmall_warehouse",
-      "label": "天猫 · 入仓库存",
-      "platform": "天猫",
-      "modules": [
-        "实仓良品实时库存"
-      ],
-      "steps": [
-        "冻结货主与采集日",
-        "导出签收、完整校验并导入",
-        "精确批次与当前版本回查",
-        "释放执行所有权"
-      ]
+      "slotNote": "每店独立浏览器组（tmall-<店>）与独立线程槽，不同天猫店可并行（受全局 3 路并发约束）",
+      "scopeRule": "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。",
+      "resumeRule": "数据未出（SOURCE_NOT_READY）归类为普通失败，每 60 分钟自动重试至 23:00（不发钉钉，次日 7 日补缺兜底）。",
+      "humanRule": "验证码/滑块、登录态失效、店铺身份不符或直连任务异常时，仅暂停本店并推送钉钉，其他天猫店不受影响。"
     }
   ],
   "rules": [
     {
-      "chainKey": "jd",
-      "entityKeys": [
-        "jd-yiyong-director",
-        "jd-chudian-weizhang",
-        "jd-maidehao-operator1",
-        "jd-cuizhiwang-dengweizhang"
-      ],
-      "workflowId": "JdN8nSilentCopy2026",
-      "name": "京东多店铺商品数据统一下载与导入（Chromium静默下载副本）",
-      "timezone": "Asia/Shanghai",
-      "schedules": [
-        "0 10 * * *"
-      ],
-      "definitionFile": "automation/n8n/jd-multi-store-daily.chromium-silent-copy.workflow.json"
-    },
-    {
-      "chainKey": "jd_market",
-      "entityKeys": [
-        "jd-cuizhiwang-dengweizhang"
-      ],
-      "workflowId": "JdMarketSilentCopy2026",
-      "name": "京东市场商品榜单缺失日下载与导入（Profile 3 Chromium静默下载副本）",
-      "timezone": "Asia/Shanghai",
-      "schedules": [
-        "30 10 * * *"
-      ],
-      "definitionFile": "automation/n8n/jd-market-ranking-daily.chromium-silent-copy.workflow.json"
-    },
-    {
-      "chainKey": "jd_promotion",
-      "entityKeys": [
-        "jd-yiyong-director"
-      ],
-      "workflowId": "JdPromotionDaily2026",
-      "name": "京东志高商用设备AI推广数据下载与导入",
-      "timezone": "Asia/Shanghai",
-      "schedules": [
-        "40 10 * * *"
-      ],
-      "definitionFile": "automation/n8n/jd-promotion-daily.workflow.json"
-    },
-    {
-      "chainKey": "jd_promotion",
-      "entityKeys": [
-        "jd-maidehao-operator1"
-      ],
-      "workflowId": "JdPromotionCutMeat2026",
-      "name": "京东志高切肉机AI推广数据下载与导入",
-      "timezone": "Asia/Shanghai",
-      "schedules": [
-        "50 10 * * *"
-      ],
-      "definitionFile": "automation/n8n/jd-promotion-cut-meat-20260813-14.workflow.json"
-    },
-    {
       "chainKey": "jackyun",
+      "backendChain": "jackyun_daily",
+      "ruleKey": "jackyun-daily",
+      "accountKey": "jackyun-main",
+      "browserGroup": "jackyun",
       "entityKeys": [
         "jackyun"
       ],
       "workflowId": "autoimport-jackyun-daily",
       "name": "吉客云五表接口导出导入（任务表，00:10）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "00:10",
       "schedules": [
         "10 0 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 23
+      },
+      "sources": [
+        "products",
+        "inventory",
+        "inventory_age",
+        "sales",
+        "combos"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd_logistics",
+      "backendChain": "jd_logistics",
+      "ruleKey": "jd-logistics-daily",
+      "accountKey": "jd-yiyong-director",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd_logistics"
+      ],
+      "workflowId": "autoimport-jd-logistics-daily",
+      "name": "京东物流四类数据下载导入（任务表，08:50）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "08:50",
+      "schedules": [
+        "50 8 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "flow",
+        "shop_products",
+        "realtime_inventory",
+        "inventory_snapshot"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",
       "source": "autoimport"
     },
     {
       "chainKey": "jd_customer_service",
+      "backendChain": "jd_customer_service",
+      "ruleKey": "jd-cs-equipment-daily",
+      "accountKey": "jd-yiyong-director",
+      "browserGroup": "jd",
       "entityKeys": [
         "jd-yiyong-director"
       ],
       "workflowId": "autoimport-jd-cs-equipment-daily",
       "name": "京东志高商用设备旗舰店客服聊天记录下载导入（任务表，09:05，30天）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "09:05",
       "schedules": [
         "5 9 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "rolling_window"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",
       "source": "autoimport"
     },
     {
       "chainKey": "jd_customer_service",
+      "backendChain": "jd_customer_service",
+      "ruleKey": "jd-cs-cutmeat-daily",
+      "accountKey": "jd-maidehao-operator1",
+      "browserGroup": "jd",
       "entityKeys": [
         "jd-maidehao-operator1"
       ],
       "workflowId": "autoimport-jd-cs-cutmeat-daily",
       "name": "京东志高切肉机旗舰店客服聊天记录下载导入（任务表，10:05，30天）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:05",
       "schedules": [
         "5 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "rolling_window"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",
       "source": "autoimport"
     },
     {
       "chainKey": "jd_customer_service",
+      "backendChain": "jd_customer_service",
+      "ruleKey": "jd-cs-chudian-daily",
+      "accountKey": "jd-chudian-weizhang",
+      "browserGroup": "jd",
       "entityKeys": [
         "jd-chudian-weizhang"
       ],
       "workflowId": "autoimport-jd-cs-chudian-daily",
       "name": "京东志高商用厨电旗舰店客服聊天记录下载导入（任务表，09:25，30天）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "09:25",
       "schedules": [
         "25 9 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "rolling_window"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",
       "source": "autoimport"
     },
     {
       "chainKey": "jd_customer_service",
+      "backendChain": "jd_customer_service",
+      "ruleKey": "jd-cs-dishwasher-daily",
+      "accountKey": "jd-cuizhiwang-dengweizhang",
+      "browserGroup": "jd",
       "entityKeys": [
         "jd-cuizhiwang-dengweizhang"
       ],
       "workflowId": "autoimport-jd-cs-dishwasher-daily",
       "name": "京东志高商用洗碗机旗舰店客服聊天记录下载导入（任务表，09:45，30天）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "09:45",
       "schedules": [
         "45 9 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "rolling_window"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd",
+      "backendChain": "jd_products",
+      "ruleKey": "jd-products-equipment-daily",
+      "accountKey": "jd-yiyong-director",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-yiyong-director"
+      ],
+      "workflowId": "autoimport-jd-products-equipment-daily",
+      "name": "京东志高商用设备旗舰店商品数据下载导入（任务表，10:00）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:00",
+      "schedules": [
+        "0 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_master",
+        "sku_daily",
+        "spu_daily"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd",
+      "backendChain": "jd_products",
+      "ruleKey": "jd-products-chudian-daily",
+      "accountKey": "jd-chudian-weizhang",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-chudian-weizhang"
+      ],
+      "workflowId": "autoimport-jd-products-chudian-daily",
+      "name": "京东志高商用厨电旗舰店商品数据下载导入（任务表，10:06）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:06",
+      "schedules": [
+        "6 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_master",
+        "sku_daily",
+        "spu_daily"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd",
+      "backendChain": "jd_products",
+      "ruleKey": "jd-products-cutmeat-daily",
+      "accountKey": "jd-maidehao-operator1",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-maidehao-operator1"
+      ],
+      "workflowId": "autoimport-jd-products-cutmeat-daily",
+      "name": "京东志高切肉机旗舰店商品数据下载导入（任务表，10:12）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:12",
+      "schedules": [
+        "12 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_master",
+        "sku_daily",
+        "spu_daily"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd",
+      "backendChain": "jd_products",
+      "ruleKey": "jd-products-dishwasher-daily",
+      "accountKey": "jd-cuizhiwang-dengweizhang",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-cuizhiwang-dengweizhang"
+      ],
+      "workflowId": "autoimport-jd-products-dishwasher-daily",
+      "name": "京东志高商用洗碗机旗舰店商品数据下载导入（任务表，10:18）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:18",
+      "schedules": [
+        "18 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_master",
+        "sku_daily",
+        "spu_daily"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd_market",
+      "backendChain": "jd_market",
+      "ruleKey": "jd-market-ranking-daily",
+      "accountKey": "jd-cuizhiwang-dengweizhang",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-cuizhiwang-dengweizhang"
+      ],
+      "workflowId": "autoimport-jd-market-ranking-daily",
+      "name": "京东商智市场榜单下载导入（任务表，10:30，7大类目）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:30",
+      "schedules": [
+        "30 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "commercial_water_purifier",
+        "commercial_water_boiler_milk_foamer",
+        "commercial_cooking_machine",
+        "commercial_meat_cutter",
+        "commercial_vegetable_cutter",
+        "commercial_dishwasher",
+        "commercial_grinder_pulverizer"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd_promotion",
+      "backendChain": "jd_promotion",
+      "ruleKey": "jd-promotion-equipment-daily",
+      "accountKey": "jd-yiyong-director",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-yiyong-director"
+      ],
+      "workflowId": "autoimport-jd-promotion-equipment-daily",
+      "name": "京准通志高商用设备旗舰店 AI 推广下载导入（任务表，10:40）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:40",
+      "schedules": [
+        "40 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "daily_gap"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd_promotion",
+      "backendChain": "jd_promotion",
+      "ruleKey": "jd-promotion-cutmeat-daily",
+      "accountKey": "jd-maidehao-operator1",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-maidehao-operator1"
+      ],
+      "workflowId": "autoimport-jd-promotion-cutmeat-daily",
+      "name": "京准通志高切肉机旗舰店 AI 推广下载导入（任务表，10:50）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "10:50",
+      "schedules": [
+        "50 10 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "daily_gap"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",
       "source": "autoimport"
     },
     {
       "chainKey": "tmall",
+      "backendChain": "tmall_daily",
+      "ruleKey": "tmall-yijiu-daily",
+      "accountKey": "tmall-yijiu",
+      "browserGroup": "tmall-yijiu",
       "entityKeys": [
         "tmall-yijiu"
       ],
-      "workflowId": "M4xY8kQ2vR6sT9pC",
-      "name": "天猫店铺数据导入（亿玖 P/M 直连·每日 M）",
+      "workflowId": "autoimport-tmall-yijiu-daily",
+      "name": "天猫志高亿玖专卖店商品推广与货品（任务表，11:00）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "11:00",
       "schedules": [
         "0 11 * * *"
       ],
-      "definitionFile": "automation/n8n/tmall-yijiu-seven-day-gap-loop.workflow.json",
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_daily",
+        "promotion_daily",
+        "product_master"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport",
       "masterIntervalDays": 1
     },
     {
       "chainKey": "tmall",
+      "backendChain": "tmall_daily",
+      "ruleKey": "tmall-lili-daily",
+      "accountKey": "tmall-lili",
+      "browserGroup": "tmall-lili",
       "entityKeys": [
         "tmall-lili"
       ],
-      "workflowId": "TmallLiliDaily2026",
-      "name": "天猫店铺数据导入-丽力",
+      "workflowId": "autoimport-tmall-lili-daily",
+      "name": "天猫志高丽力专卖店商品推广与货品（任务表，11:10）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "11:10",
       "schedules": [
         "10 11 * * *"
       ],
-      "definitionFile": "automation/n8n/tmall-lili-seven-day-gap-loop.workflow.json",
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_daily",
+        "promotion_daily",
+        "product_master"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport",
       "masterIntervalDays": 1
     },
     {
       "chainKey": "tmall",
+      "backendChain": "tmall_daily",
+      "ruleKey": "tmall-tuofeng-daily",
+      "accountKey": "tmall-tuofeng",
+      "browserGroup": "tmall-tuofeng",
       "entityKeys": [
         "tmall-tuofeng"
       ],
-      "workflowId": "TmallTuofengDaily2026",
-      "name": "天猫店铺数据导入-拓丰",
+      "workflowId": "autoimport-tmall-tuofeng-daily",
+      "name": "天猫志高拓丰专卖店商品推广与货品（任务表，11:20）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "11:20",
       "schedules": [
         "20 11 * * *"
       ],
-      "definitionFile": "automation/n8n/tmall-tuofeng-seven-day-gap-loop.workflow.json",
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_daily",
+        "promotion_daily",
+        "product_master"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport",
       "masterIntervalDays": 1
     },
     {
       "chainKey": "tmall",
+      "backendChain": "tmall_daily",
+      "ruleKey": "tmall-yiyong-daily",
+      "accountKey": "tmall-yiyong",
+      "browserGroup": "tmall-yiyong",
       "entityKeys": [
         "tmall-yiyong"
       ],
-      "workflowId": "TmallYiyongDaily2026",
-      "name": "天猫店铺数据导入（亿用 P/M 直连试点·每日 M）",
+      "workflowId": "autoimport-tmall-yiyong-daily",
+      "name": "天猫志高亿用专卖店商品推广与货品（任务表，11:50）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "11:50",
       "schedules": [
         "50 11 * * *"
       ],
-      "definitionFile": "automation/n8n/tmall-yiyong-seven-day-gap-loop.workflow.json",
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_daily",
+        "promotion_daily",
+        "product_master"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport",
       "masterIntervalDays": 1
     },
     {
       "chainKey": "tmall",
+      "backendChain": "tmall_daily",
+      "ruleKey": "tmall-cuizhiwang-daily",
+      "accountKey": "tmall-cuizhiwang",
+      "browserGroup": "tmall-cuizhiwang",
       "entityKeys": [
         "tmall-cuizhiwang"
       ],
-      "workflowId": "TmallCuizhiwangDaily2026",
-      "name": "天猫店铺数据导入-炊之王",
+      "workflowId": "autoimport-tmall-cuizhiwang-daily",
+      "name": "天猫志高炊之王专卖店商品推广与货品（任务表，11:30）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "11:30",
       "schedules": [
         "30 11 * * *"
       ],
-      "definitionFile": "automation/n8n/tmall-cuizhiwang-seven-day-gap-loop.workflow.json",
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_daily",
+        "promotion_daily",
+        "product_master"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport",
       "masterIntervalDays": 1
     },
     {
       "chainKey": "tmall",
+      "backendChain": "tmall_daily",
+      "ruleKey": "tmall-masitu-daily",
+      "accountKey": "tmall-masitu",
+      "browserGroup": "tmall-masitu",
       "entityKeys": [
         "tmall-masitu"
       ],
-      "workflowId": "TmallMasituDaily2026",
-      "name": "天猫店铺数据导入-马思图",
+      "workflowId": "autoimport-tmall-masitu-daily",
+      "name": "天猫志高马思图专卖店商品推广与货品（任务表，11:40）",
       "timezone": "Asia/Shanghai",
+      "scheduleAt": "11:40",
       "schedules": [
         "40 11 * * *"
       ],
-      "definitionFile": "automation/n8n/tmall-masitu-seven-day-gap-loop.workflow.json",
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 6
+      },
+      "sources": [
+        "product_daily",
+        "promotion_daily",
+        "product_master"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport",
       "masterIntervalDays": 1
-    },
-    {
-      "chainKey": "jd_logistics",
-      "entityKeys": [
-        "jd_logistics"
-      ],
-      "workflowId": "JdLogisticsDaily2026",
-      "name": "京东物流四类数据受控下载与导入",
-      "timezone": "Asia/Shanghai",
-      "schedules": [
-        "50 8 * * *"
-      ],
-      "definitionFile": "automation/n8n/jd-logistics-daily.workflow.json"
     }
   ]
 }

@@ -4,26 +4,102 @@ import { useEffect, useRef, useState } from "react";
 import catalog from "@/lib/imports/chain-catalog.generated.json";
 import { describeSchedule } from "@/lib/imports/run-presentation";
 import { requestJson } from "@/lib/http/api-client";
-import { completedAtLabel, formatChainStatusTime, isCurrentChainDay, todayStatusLabel, validateTodayStatus, type ChainTodayResponse } from "@/lib/imports/chain-status";
+import {
+  formatChainStatusTime,
+  isCurrentChainDay,
+  validateTodayStatus,
+  type ChainTodayItem,
+  type ChainTodayResponse,
+} from "@/lib/imports/chain-status";
+import {
+  BUSINESS_STATE_LABELS,
+  browserGroupClass,
+  browserGroupLabel,
+  classifyChainItem,
+  isAbnormalBucket,
+  matchesBrowserGroupFilter,
+  phaseTone,
+  shortRunId,
+  sourceLabel,
+  type AutoimportSummaryBucket,
+} from "@/lib/imports/autoimport-presentation";
 import { type CurrentUser } from "./module-view-shared";
 
 type Rule = typeof catalog.rules[number];
+type Chain = typeof catalog.chains[number];
+type ViewMode = "matrix" | "timeline";
 
-export default function ImportChainRulesView({ currentUser }: { currentUser: CurrentUser | null }) {
+export type QueueJumpTarget = {
+  ruleKey?: string;
+  chainKey?: string;
+  logicalRunId?: string;
+};
+
+type Props = {
+  currentUser: CurrentUser | null;
+  onOpenQueueRecord?: (target: QueueJumpTarget) => void;
+  onOpenBatches?: () => void;
+};
+
+function sourceProgressCounts(rule: Rule, item?: ChainTodayItem) {
+  const total = rule.sources.length;
+  const results = item?.sourceResults ?? [];
+  const done = results.filter((r) => r.importStatus === "succeeded" || r.businessState === "verified").length;
+  return { total, done };
+}
+
+function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timezone: ChainTodayResponse["timezone"] | undefined) {
+  const status = classifyChainItem(item, rule.retry.maxAttempts);
+  const { total, done } = sourceProgressCounts(rule, item);
+  if (status.bucket === "disabled") return "规则已停用";
+  if (status.bucket === "not_due") return `预计今日 ${rule.scheduleAt} 自动入队`;
+  if (status.bucket === "completed") {
+    const at = formatChainStatusTime(item?.completedAt, timezone);
+    const tries = item?.attemptCount ? `第 ${item.attemptCount} 次 · ` : "";
+    return `${at} 完成（${tries}${done}/${total} 项）`;
+  }
+  if (status.bucket === "active") {
+    if (item?.overallStatus === "running" || item?.state === "running") {
+      const start = formatChainStatusTime(item?.startedAt, timezone);
+      return `第 ${item?.attemptCount ?? 1}/${item?.maxAttempts ?? rule.retry.maxAttempts} 次 · ${start} 开始（${done}/${total} 项）`;
+    }
+    return "已进入队列 · 等待 10 秒轮询认领";
+  }
+  if (status.bucket === "partial") {
+    const nextRetry = item?.nextRetryAt ? formatChainStatusTime(item.nextRetryAt, timezone) : "下轮计划";
+    return `已完成 ${done}/${total} 项 · 预计 ${nextRetry} 重试`;
+  }
+  if (status.bucket === "needs_human") {
+    return `已暂停并推送钉钉${item?.lastErrorClass ? ` · ${item.lastErrorClass}` : ""}`;
+  }
+  if (item?.nextRetryAt) {
+    return `第 ${item.attemptCount ?? 0}/${item.maxAttempts ?? rule.retry.maxAttempts} 次失败 · 预计 ${formatChainStatusTime(item.nextRetryAt, timezone)} 重试`;
+  }
+  return `失败${item?.lastErrorClass ? ` · ${item.lastErrorClass}` : ""}`;
+}
+
+export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, onOpenBatches }: Props) {
+  const [viewMode, setViewMode] = useState<ViewMode>("matrix");
   const [platform, setPlatform] = useState("全部");
+  const [browserGroup, setBrowserGroup] = useState("全部");
+  const [onlyAbnormal, setOnlyAbnormal] = useState(false);
+  const [summaryBucket, setSummaryBucket] = useState<AutoimportSummaryBucket>("all");
   const [selection, setSelection] = useState<{ rule: Rule; entityKey: string } | null>(null);
+  const [requeueTarget, setRequeueTarget] = useState<{ rule: Rule; logicalRunId: string; entityName: string } | null>(null);
+  const [requeueBusy, setRequeueBusy] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [status, setStatus] = useState<ChainTodayResponse | null>(null);
   const [statusError, setStatusError] = useState("");
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
-  const canOpenN8n = currentUser?.role === "operator" || currentUser?.role === "admin";
-  const entities = catalog.entities.filter((e) => platform === "全部" || e.platform === platform);
-  const chains = catalog.chains.filter((c) => platform === "全部" || c.platform === platform);
-  const selectedChain = catalog.chains.find((c) => c.key === selection?.rule.chainKey);
-  const selectedEntity = catalog.entities.find((e) => e.key === selection?.entityKey);
+  const confirmDialog = useRef<HTMLDialogElement>(null);
+
+  const isAdmin = currentUser?.role === "admin";
   const currentStatus = isCurrentChainDay(status) ? status : null;
-  const selectedStatus = currentStatus?.items.find(i => i.workflowId === selection?.rule.workflowId);
+  const itemByWorkflowId = new Map((currentStatus?.items ?? []).map((item) => [item.workflowId, item]));
+  const entityByKey = new Map(catalog.entities.map((e) => [e.key, e]));
+  const chainByKey = new Map<string, Chain>(catalog.chains.map((c) => [c.key, c]));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -33,10 +109,18 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
       setLoading(true);
       try {
         const payload = await requestJson<ChainTodayResponse>("/api/imports/chain-status", { signal: controller.signal });
-        if (!payload || !validateTodayStatus(payload) || !isCurrentChainDay(payload)) throw new Error("状态响应无效或日期已变化，请重新读取。");
-        if (!disposed) { setStatus(payload); setStatusError(""); }
+        if (!payload || !validateTodayStatus(payload) || !isCurrentChainDay(payload)) {
+          throw new Error("状态响应无效或日期已变化，请重新读取。");
+        }
+        if (!disposed) {
+          setStatus(payload);
+          setStatusError("");
+        }
       } catch (error) {
-        if (!disposed) { setStatus(null); setStatusError(error instanceof Error ? error.message : "无法核实今天状态"); }
+        if (!disposed) {
+          setStatus(null);
+          setStatusError(error instanceof Error ? error.message : "无法核实今天状态");
+        }
       } finally {
         clearTimeout(timeout);
         if (!disposed) setLoading(false);
@@ -47,7 +131,7 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
   }, [refresh, currentUser?.email, currentUser?.role]);
 
   useEffect(() => {
-    const reload = () => { if (!document.hidden) setRefresh(value => value + 1); };
+    const reload = () => { if (!document.hidden) setRefresh((value) => value + 1); };
     const timer = setInterval(reload, 30_000);
     document.addEventListener("visibilitychange", reload);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", reload); };
@@ -58,52 +142,458 @@ export default function ImportChainRulesView({ currentUser }: { currentUser: Cur
     else dialog.current?.close();
   }, [selection]);
 
+  useEffect(() => {
+    if (requeueTarget) confirmDialog.current?.showModal();
+    else confirmDialog.current?.close();
+  }, [requeueTarget]);
+
+  const counts = { all: catalog.rules.length, completed: 0, active: 0, partial: 0, needs_human: 0, failed: 0, not_due: 0 };
+  for (const rule of catalog.rules) {
+    const item = itemByWorkflowId.get(rule.workflowId);
+    const bucket = classifyChainItem(item, rule.retry.maxAttempts).bucket;
+    if (bucket in counts) counts[bucket as keyof typeof counts] += 1;
+  }
+
+  const filteredRules = catalog.rules.filter((rule) => {
+    const entity = entityByKey.get(rule.entityKeys[0]);
+    const item = itemByWorkflowId.get(rule.workflowId);
+    const bucket = classifyChainItem(item, rule.retry.maxAttempts).bucket;
+    if (platform !== "全部" && entity?.platform !== platform) return false;
+    if (!matchesBrowserGroupFilter(rule.browserGroup, browserGroup)) return false;
+    if (onlyAbnormal && !isAbnormalBucket(bucket)) return false;
+    if (summaryBucket !== "all" && bucket !== summaryBucket) return false;
+    return true;
+  });
+
+  const visibleChains = catalog.chains.filter((c) => platform === "全部" || c.platform === platform);
+  const visibleEntities = catalog.entities.filter((e) => {
+    if (platform !== "全部" && e.platform !== platform) return false;
+    if (onlyAbnormal || summaryBucket !== "all" || browserGroup !== "全部") {
+      return filteredRules.some((r) => r.entityKeys.includes(e.key));
+    }
+    return true;
+  });
+
+  const runningRules = catalog.rules.filter((rule) => {
+    const item = itemByWorkflowId.get(rule.workflowId);
+    return item?.overallStatus === "running" || item?.state === "running";
+  });
+
+  const timelineRules = [...filteredRules].sort((a, b) => a.scheduleAt.localeCompare(b.scheduleAt));
+  const selectedChain = selection ? chainByKey.get(selection.rule.chainKey) : undefined;
+  const selectedEntity = selection ? entityByKey.get(selection.entityKey) : undefined;
+  const selectedStatus = selection ? itemByWorkflowId.get(selection.rule.workflowId) : undefined;
+  const selectedVisual = selection ? classifyChainItem(selectedStatus, selection.rule.retry.maxAttempts) : undefined;
+
+  async function confirmRequeue() {
+    if (!requeueTarget) return;
+    setRequeueBusy(true);
+    setActionFeedback(null);
+    try {
+      await requestJson("/api/workflow/autoimport/requeue", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ logicalRunId: requeueTarget.logicalRunId }),
+      });
+      setActionFeedback({ tone: "success", text: `已将「${requeueTarget.entityName}」重新排队，等待调度器 10 秒轮询认领。` });
+      setRequeueTarget(null);
+      setSelection(null);
+      setRefresh((v) => v + 1);
+    } catch (error) {
+      setActionFeedback({ tone: "error", text: error instanceof Error ? error.message : "重新排队失败，请稍后重试。" });
+      setRequeueTarget(null);
+    } finally {
+      setRequeueBusy(false);
+    }
+  }
+
+  const summaryItems: Array<{ key: AutoimportSummaryBucket; label: string; value: number; toneClass: string }> = [
+    { key: "all", label: "全部启用规则", value: counts.all, toneClass: "" },
+    { key: "completed", label: "今日已完成", value: counts.completed, toneClass: "is-success" },
+    { key: "active", label: "执行中 / 排队", value: counts.active, toneClass: "is-pending" },
+    { key: "partial", label: "部分完成 · 待重试", value: counts.partial, toneClass: "is-warning" },
+    { key: "needs_human", label: "需人工介入", value: counts.needs_human, toneClass: "is-danger" },
+    { key: "failed", label: "失败", value: counts.failed, toneClass: "is-danger" },
+    { key: "not_due", label: "未到点", value: counts.not_due, toneClass: "" },
+  ];
+
   return <div className="import-monitor">
-    <div className="import-monitor-note" role="note"><strong>横向看工作流，纵向看店铺</strong><p>今天状态按本地日期读取 n8n 定时、自动重试及已核验的完整手动补跑成功记录，每 30 秒更新。共用工作流显示整链结果；配置频率与下次调度以 n8n 已发布版本为准。</p></div>
+    <div className="import-monitor-note" role="note">
+      <strong>后端任务表统一调度模式（北京时间）· 全部 {catalog.chains.length} 条生产链路已切换</strong>
+      <p>调度器每 10 秒轮询认领到期任务；同浏览器组严格串行、跨组可并行（全局上限 3 路）；普通失败与部分完成按规则自动重试至 23:00，仅重跑未成功来源；登录/验证码/凭据风险等需人工介入项立即暂停并推送钉钉提醒，人工处理后在「运行记录 › 任务队列运行记录」重新排队。</p>
+    </div>
+
+    {actionFeedback && <div className={`import-inline-banner ${actionFeedback.tone === "error" ? "is-error" : ""}`} role="status">{actionFeedback.text}</div>}
+
+    <div className="import-summary-strip" role="group" aria-label="今日任务表规则状态汇总">
+      {summaryItems.map((chip) => (
+        <button
+          key={chip.key}
+          type="button"
+          className={`import-summary-chip ${chip.toneClass} ${summaryBucket === chip.key ? "active" : ""}`}
+          onClick={() => {
+            setSummaryBucket((prev) => (prev === chip.key ? "all" : chip.key));
+            if (chip.key !== "all") setOnlyAbnormal(false);
+          }}
+        >
+          <span>{chip.label}</span>
+          <b>{loading && !currentStatus && chip.key !== "all" ? "—" : chip.value}</b>
+        </button>
+      ))}
+    </div>
+
     <section className="panel table-panel import-chain-panel">
-      <div className="import-monitor-toolbar"><div><h2>链路规则</h2><span className="import-monitor-muted">{catalog.chains.length} 条链路 · {catalog.rules.length} 份工作流配置 · {currentStatus?.date || "本地日期待核实"}{currentStatus?.source === "synthetic_n8n" ? " · 合成状态演示" : ""}</span></div><div className="import-chain-actions"><label>平台<select aria-label="链路平台" value={platform} onChange={(e) => setPlatform(e.target.value)}>{["全部", "ERP", "京东", "天猫"].map((p) => <option key={p}>{p}</option>)}</select></label><button type="button" className="text-button" disabled={loading} onClick={() => setRefresh(v => v + 1)}>{loading ? "读取中…" : "刷新状态 ↻"}</button></div></div>
-      {statusError && <div className="import-monitor-error" role="alert">今日状态暂时无法核实：{statusError}</div>}
-      <div className="data-table-wrap import-matrix-scroll" tabIndex={0} role="region" aria-label="链路与店铺规则矩阵，可横向滚动">
-        <table className="data-table import-chain-matrix" data-column-filter-scope="none"><thead>
-          <tr><th rowSpan={2} scope="col">吉客云 / 店铺 / 库存主体</th><th colSpan={chains.length} scope="colgroup" className="import-matrix-group">工作流</th></tr>
-          <tr>{chains.map((chain) => <th scope="col" key={chain.key}><strong>{chain.label}</strong><small>{chain.modules.length} 个数据模块</small></th>)}</tr>
-        </thead><tbody>{entities.map((entity) => <tr key={entity.key}>
-          <th scope="row"><strong>{entity.name}</strong><small>{entity.platform}</small></th>
-          {chains.map((chain) => {
-            const rules = catalog.rules.filter((r) => r.chainKey === chain.key && r.entityKeys.includes(entity.key));
-            return <td key={chain.key}>{rules.length ? rules.map((rule) => {
-              const item = currentStatus?.items.find(i => i.workflowId === rule.workflowId);
-              const label = todayStatusLabel(item);
-              return <div className="import-rule-cell" key={rule.workflowId}>
-              <span className={`import-run-badge is-${label.tone}`}>{loading && !currentStatus ? "读取今天状态…" : label.label}</span>
-              {item?.state === "failed" && !item.needsHuman && <small>最近自动执行失败；完整手动补跑成功后会更新状态，业务结果请查导入批次。</small>}
-              {item?.needsHuman && <small>需人工处理后在运行记录里重新排队</small>}
-              {item?.partial && <small>部分完成，缺的天数会按计划重试</small>}
-              {item?.completedToday && <small>{completedAtLabel(item)} {formatChainStatusTime(item.completedAt || "", currentStatus?.timezone)}{item.state !== "completed" ? " · 后续执行状态见上" : ""}</small>}
-              {rule.entityKeys.length > 1 && <small>共用 {rule.entityKeys.length} 店 · 整链状态</small>}
-              <span>{rule.schedules.map(describeSchedule).join("、") || "手动触发"}</span>
-              {rule.masterIntervalDays && <small>主数据每 {rule.masterIntervalDays} 天更新</small>}
-              <small>{item?.active === true ? "工作流已启用" : item?.active === false ? "工作流已停用" : "启停状态无法核实"}</small>
-              <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: entity.key })}>查看规则 →</button>
-            </div>; }) : <span className="import-monitor-muted" title={entity.platform === chain.platform ? "仓库没有为此主体配置该链路" : "此链路不适用于该平台"}>{entity.platform === chain.platform ? "未配置" : "—"}</span>}</td>;
-          })}
-        </tr>)}</tbody></table>
-      </div>
-      <footer className="import-monitor-footer"><span>统计定时、自动重试及已核验的完整手动补跑成功；单节点测试与局部执行不计入今天完成。</span><span>{currentStatus ? `最近核查 ${formatChainStatusTime(currentStatus.checkedAt, currentStatus.timezone)}` : "尚未取得今天状态"}</span></footer>
-    </section>
-    <dialog ref={dialog} className="import-rule-dialog" aria-labelledby="import-rule-title" onClose={() => setSelection(null)} onCancel={() => setSelection(null)}>
-      {selection && selectedChain && <>
-        <header><div><span className="import-monitor-muted">链路规则详情</span><h2 id="import-rule-title">{selectedChain.label}</h2><p>{selectedEntity?.name}</p></div><button type="button" className="secondary-button" onClick={() => setSelection(null)} aria-label="关闭规则详情">关闭</button></header>
-        <div className="import-rule-dialog-body">
-          <dl className="import-run-facts"><div><dt>工作流</dt><dd>{selection.rule.name}</dd></div><div><dt>配置频率</dt><dd>{selection.rule.schedules.map(describeSchedule).join("、") || "手动触发"}</dd></div><div><dt>时区</dt><dd>{selection.rule.timezone === "local" || selection.rule.timezone === "Asia/Shanghai" ? "北京时间" : selection.rule.timezone}</dd></div><div><dt>今天执行状态</dt><dd>{todayStatusLabel(selectedStatus).label}{selectedStatus?.executionId ? ` · 执行 #${selectedStatus.executionId}` : ""}</dd></div><div><dt>完成时间</dt><dd>{selectedStatus?.completedAt ? `${completedAtLabel(selectedStatus)} ${formatChainStatusTime(selectedStatus.completedAt, currentStatus?.timezone)}` : "未查到完成记录"}</dd></div><div><dt>下次运行</dt><dd>{selection.rule.source === "autoimport" ? "按上方配置频率排队" : "在 n8n 查看已发布调度"}</dd></div>{selection.rule.masterIntervalDays && <div><dt>主数据更新周期</dt><dd>每 {selection.rule.masterIntervalDays} 天；到期情况由执行记录决定</dd></div>}</dl>
-          <h3>数据模块</h3><div className="import-rule-modules">{selectedChain.modules.map((m) => <span key={m}>{m}</span>)}</div>
-          <h3>执行步骤</h3><ol className="import-rule-steps">{selectedChain.steps.map((step) => <li key={step}>{step}</li>)}</ol>
-          <h3>共用此工作流的主体</h3><p>{catalog.entities.filter((e) => selection.rule.entityKeys.includes(e.key)).map((e) => e.name).join("、")}</p>
-          <details className="import-rule-provenance"><summary>配置来源</summary><p>{selection.rule.definitionFile}</p><p>工作流 ID：{selection.rule.workflowId}</p><p>仓库定义不能证明当前已发布，也不能证明某次执行成功。</p></details>
+      <div className="import-monitor-toolbar">
+        <div>
+          <h2>链路规则</h2>
+          <span className="import-monitor-muted">
+            {catalog.chains.length} 条链路 · {catalog.rules.length} 条任务表规则 · {currentStatus?.date || "本地日期待核实"}
+            {currentStatus?.source === "synthetic_n8n" ? " · 合成状态演示" : ""}
+          </span>
         </div>
-        <footer>{selection.rule.source === "autoimport"
-          ? <span className="import-monitor-muted">任务表运行 · 运行记录见数据导入 › 运行记录</span>
-          : canOpenN8n ? <><a className="secondary-button" href={`http://localhost:5678/workflow/${encodeURIComponent(selection.rule.workflowId)}/executions`} target="_blank" rel="noreferrer">在 n8n 查看运行记录 ↗</a><a className="primary-button" href={`http://localhost:5678/workflow/${encodeURIComponent(selection.rule.workflowId)}`} target="_blank" rel="noreferrer">打开 n8n 工作流 ↗</a></> : <span className="import-monitor-muted">操作员和管理员可打开 n8n 工作流。</span>}</footer>
+        <div className="import-chain-actions">
+          <label>平台
+            <select aria-label="链路平台" value={platform} onChange={(e) => setPlatform(e.target.value)}>
+              {["全部", "ERP", "京东", "天猫"].map((p) => <option key={p}>{p}</option>)}
+            </select>
+          </label>
+          <label>浏览器组
+            <select aria-label="浏览器组" value={browserGroup} onChange={(e) => setBrowserGroup(e.target.value)}>
+              <option value="全部">全部组</option>
+              <option value="jd">jd（京东串行）</option>
+              <option value="jackyun">jackyun（吉客云）</option>
+              <option value="tmall">tmall-*（天猫独立组）</option>
+            </select>
+          </label>
+          <label className={`import-checkbox-pill ${onlyAbnormal ? "is-checked" : ""}`}>
+            <input
+              type="checkbox"
+              checked={onlyAbnormal}
+              onChange={(e) => {
+                setOnlyAbnormal(e.target.checked);
+                if (e.target.checked) setSummaryBucket("all");
+              }}
+            />
+            仅看异常
+          </label>
+          <div className="import-view-switcher" role="group" aria-label="切换链路规则展示视图">
+            <button type="button" className={viewMode === "matrix" ? "active" : ""} aria-pressed={viewMode === "matrix"} onClick={() => setViewMode("matrix")}>矩阵视图</button>
+            <button type="button" className={viewMode === "timeline" ? "active" : ""} aria-pressed={viewMode === "timeline"} onClick={() => setViewMode("timeline")}>排程时间轴</button>
+          </div>
+          <button type="button" className="text-button" disabled={loading} onClick={() => setRefresh((v) => v + 1)}>
+            {loading ? "读取中…" : "刷新状态 ↻"}
+          </button>
+        </div>
+      </div>
+
+      {statusError && <div className="import-monitor-error" role="alert">今日状态暂时无法核实：{statusError}</div>}
+
+      {viewMode === "matrix" ? (
+        <div className="data-table-wrap import-matrix-scroll" tabIndex={0} role="region" aria-label="链路与主体规则矩阵，可横向滚动">
+          <table className="data-table import-chain-matrix" data-column-filter-scope="none">
+            <thead>
+              <tr>
+                <th rowSpan={2} scope="col">吉客云 / 店铺 / 事业部主体</th>
+                <th colSpan={visibleChains.length} scope="colgroup" className="import-matrix-group">后端任务表链路</th>
+              </tr>
+              <tr>
+                {visibleChains.map((chain) => (
+                  <th scope="col" key={chain.key}>
+                    <strong>{chain.label}</strong>
+                    <small>{chain.modules.length} 个模块 · 超时上限 {chain.timeoutMinutes} 分钟</small>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {visibleEntities.length === 0 ? (
+                <tr><td colSpan={visibleChains.length + 1} className="import-monitor-muted">当前筛选条件下没有匹配的链路规则。</td></tr>
+              ) : visibleEntities.map((entity) => (
+                <tr key={entity.key}>
+                  <th scope="row"><strong>{entity.name}</strong><small>{entity.platform}</small></th>
+                  {visibleChains.map((chain) => {
+                    const matched = filteredRules.filter((r) => r.chainKey === chain.key && r.entityKeys.includes(entity.key));
+                    if (!matched.length) {
+                      const configured = catalog.rules.some((r) => r.chainKey === chain.key && r.entityKeys.includes(entity.key));
+                      return <td key={chain.key}>
+                        <span className="import-monitor-muted" title={configured ? "已被当前筛选条件隐藏" : entity.platform === chain.platform ? "未为此主体配置该链路" : "此链路不适用于该平台"}>
+                          {configured ? "已筛选隐藏" : entity.platform === chain.platform ? "未配置" : "—"}
+                        </span>
+                      </td>;
+                    }
+                    return <td key={chain.key}>{matched.map((rule) => {
+                      const item = itemByWorkflowId.get(rule.workflowId);
+                      const visual = classifyChainItem(item, rule.retry.maxAttempts);
+                      const cellClass = visual.bucket === "needs_human" || visual.bucket === "failed"
+                        ? "is-alert" : visual.bucket === "partial" ? "is-partial" : visual.bucket === "active" ? "is-running" : "";
+                      const canRequeue = isAdmin && (visual.bucket === "needs_human" || visual.bucket === "failed") && Boolean(item?.executionId);
+                      return <div className={`import-rule-cell ${cellClass}`} key={rule.workflowId}>
+                        <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
+                        <div className="import-cell-progress">{loading && !currentStatus ? `每日 ${rule.scheduleAt}` : progressSummaryText(rule, item, currentStatus?.timezone)}</div>
+                        <div className="import-cell-schedule">每日 {rule.scheduleAt} · {rule.retry.intervalMinutes}m重试至 {rule.retry.until}（≤{rule.retry.maxAttempts}次）</div>
+                        <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
+                        <div className="import-cell-actions">
+                          <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: entity.key })}>查看规则与进度 →</button>
+                          {canRequeue && item?.executionId && (
+                            <button
+                              type="button"
+                              className="import-danger-button"
+                              onClick={() => setRequeueTarget({ rule, logicalRunId: item.executionId!, entityName: entity.name })}
+                            >重新排队</button>
+                          )}
+                        </div>
+                      </div>;
+                    })}</td>;
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="import-timeline-wrap">
+          <div className="import-concurrency-bar">
+            <div className="import-concurrency-item">
+              <strong>
+                全局并发槽位上限：3 路
+                <span className="import-slot-dots" aria-label={`当前并发 ${runningRules.length} / 3`}>
+                  {[0, 1, 2].map((idx) => <span key={idx} className={`import-slot-dot ${idx < runningRules.length ? "is-busy" : ""}`} />)}
+                </span>
+              </strong>
+              <p>
+                {runningRules.length > 0
+                  ? `当前执行中 ${runningRules.length} / 3 路：${runningRules.map((r) => `${entityByKey.get(r.entityKeys[0])?.name || r.ruleKey}（${r.browserGroup}）`).join("、")}`
+                  : "当前执行中 0 / 3 路（不同浏览器组并行调度，天猫每槽内存上限 512MB）"}
+              </p>
+            </div>
+            <div className="import-concurrency-item">
+              <strong>legacy 共享槽位（<span className="import-mono">jd</span> + <span className="import-mono">jackyun</span>）</strong>
+              <p>全部京东规则共用 <span className="import-mono">jd</span> 登录目录严格串行；吉客云（<span className="import-mono">jackyun</span>）目录独立但在 helper 层共用 legacy 槽（00:10 错峰）。</p>
+            </div>
+            <div className="import-concurrency-item">
+              <strong>天猫 6 店独立并行组（<span className="import-mono">tmall-*</span>）</strong>
+              <p>每店独立浏览器组、独立 Profile 与调试端口；不同天猫店之间可并行，也与京东组并行。</p>
+            </div>
+          </div>
+
+          <div className="import-timeline-list">
+            {timelineRules.length === 0 ? (
+              <div className="import-monitor-muted">当前筛选条件下没有匹配的排程规则。</div>
+            ) : timelineRules.map((rule) => {
+              const entity = entityByKey.get(rule.entityKeys[0]);
+              const chain = chainByKey.get(rule.chainKey);
+              const item = itemByWorkflowId.get(rule.workflowId);
+              const visual = classifyChainItem(item, rule.retry.maxAttempts);
+              const { total, done } = sourceProgressCounts(rule, item);
+              const cardClass = visual.bucket === "needs_human" || visual.bucket === "failed"
+                ? "is-alert" : visual.bucket === "partial" ? "is-partial" : visual.bucket === "active" ? "is-running" : visual.bucket === "completed" ? "is-done" : "";
+              const canRequeue = isAdmin && (visual.bucket === "needs_human" || visual.bucket === "failed") && Boolean(item?.executionId);
+
+              return <article className={`import-timeline-card ${cardClass}`} key={rule.workflowId}>
+                <div className="import-timeline-time">{rule.scheduleAt}<small>北京时间</small></div>
+                <div className="import-timeline-main">
+                  <strong>{entity?.name} · {chain?.label}</strong>
+                  <div className="import-timeline-meta">
+                    <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
+                    <span className="import-mono">{rule.ruleKey}</span>
+                    <span>重试：每{rule.retry.intervalMinutes}m 至 {rule.retry.until}（≤{rule.retry.maxAttempts}次）</span>
+                  </div>
+                </div>
+                <div className="import-source-bar-wrap">
+                  <div className="import-source-bar-label">
+                    <span>来源进度</span>
+                    <strong>{done} / {total} 项验真</strong>
+                  </div>
+                  <div className="import-source-bar">
+                    {rule.sources.map((srcKey) => {
+                      const sr = item?.sourceResults?.find((x) => x.source === srcKey);
+                      const segTone = sr?.importStatus === "succeeded" || sr?.businessState === "verified"
+                        ? "is-verified"
+                        : sr?.downloadStatus === "running" || sr?.importStatus === "running"
+                          ? "is-running"
+                          : sr?.importStatus === "failed" || sr?.businessState === "gap_remaining"
+                            ? "is-failed" : "";
+                      return <span key={srcKey} className={`import-source-seg ${segTone}`} title={`${sourceLabel(srcKey)}：${sr?.errorClass || BUSINESS_STATE_LABELS[sr?.businessState || "not_started"] || "未开始"}`} />;
+                    })}
+                  </div>
+                  <div className="import-monitor-muted">{progressSummaryText(rule, item, currentStatus?.timezone)}</div>
+                </div>
+                <div className="import-timeline-right">
+                  <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
+                  <div className="import-timeline-right-actions">
+                    {canRequeue && item?.executionId && (
+                      <button
+                        type="button"
+                        className="import-danger-button"
+                        onClick={() => setRequeueTarget({ rule, logicalRunId: item.executionId!, entityName: entity?.name || rule.ruleKey })}
+                      >重新排队</button>
+                    )}
+                    <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: rule.entityKeys[0] })}>规则详情 →</button>
+                  </div>
+                </div>
+              </article>;
+            })}
+          </div>
+        </div>
+      )}
+
+      <footer className="import-monitor-footer">
+        <span>规则来自 <span className="import-mono">backend/workflow/autoimport_rules.json</span>，状态实时读取后端任务表；任务表完成不替代各业务批次行数与日期覆盖验收。</span>
+        <span>{currentStatus ? `最近核查 ${formatChainStatusTime(currentStatus.checkedAt, currentStatus.timezone)}` : "尚未取得今天状态"}</span>
+      </footer>
+    </section>
+
+    <dialog ref={dialog} className="import-rule-dialog" aria-labelledby="import-rule-title" onClose={() => setSelection(null)} onCancel={() => setSelection(null)}>
+      {selection && selectedChain && selectedVisual && <>
+        <header>
+          <div>
+            <span className="import-monitor-muted">链路规则详情 · <span className="import-mono">{selection.rule.ruleKey}</span></span>
+            <h2 id="import-rule-title">{selectedChain.label}</h2>
+            <p>{selectedEntity?.name}（{selectedEntity?.platform} · 账号 <span className="import-mono">{selection.rule.accountKey}</span>）</p>
+          </div>
+          <button type="button" className="secondary-button" onClick={() => setSelection(null)} aria-label="关闭规则详情">关闭</button>
+        </header>
+        <div className="import-rule-dialog-body">
+          {selectedVisual.bucket === "needs_human" && (
+            <div className="import-rule-callout">
+              <strong>需要人工介入：</strong>
+              {selectedStatus?.lastErrorClass ? `错误码 ${selectedStatus.lastErrorClass}；` : ""}
+              {selectedStatus?.noAutoRetry ? "已标记凭据风险（noAutoRetry），" : ""}
+              {selectedChain.humanRule}
+            </div>
+          )}
+          {selectedVisual.bucket === "partial" && (
+            <div className="import-rule-callout is-info">
+              <strong>部分完成自动续跑：</strong>
+              已完成 {sourceProgressCounts(selection.rule, selectedStatus).done}/{selection.rule.sources.length} 项；
+              {selectedStatus?.nextRetryAt ? `预计 ${formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone)} 自动重试未完成来源。` : "按当日重试策略补跑未完成来源。"}
+            </div>
+          )}
+
+          <section className="import-dialog-section">
+            <div className="import-dialog-section-head">
+              <span>A. 规则配置（静态权威契约）</span>
+              <span className={`import-group-tag ${browserGroupClass(selection.rule.browserGroup)}`}>{browserGroupLabel(selection.rule.browserGroup)}</span>
+            </div>
+            <dl className="import-run-facts">
+              <div><dt>规则名称 / 键</dt><dd>{selection.rule.name}<div className="import-mono">{selection.rule.ruleKey}</div></dd></div>
+              <div><dt>调度时间（北京时间）</dt><dd>{selection.rule.schedules.map(describeSchedule).join("、")}（每日 {selection.rule.scheduleAt} 自动入队）</dd></div>
+              <div><dt>自动重试策略</dt><dd>间隔 {selection.rule.retry.intervalMinutes} 分钟 · 截止 {selection.rule.retry.until} · 当日最多 {selection.rule.retry.maxAttempts} 次<div className="import-monitor-muted">抢锁放弃冷却 5m 不计次数；超 15m 无心跳自动回收计次数</div></dd></div>
+              <div><dt>并发与单次超时</dt><dd>单次上限 {selectedChain.timeoutMinutes} 分钟<div className="import-monitor-muted">{selectedChain.slotNote}</div></dd></div>
+            </dl>
+          </section>
+
+          <section className="import-dialog-section">
+            <div className="import-dialog-section-head">
+              <span>B. 今日运行态与数据源进度（{currentStatus?.date || "今天"}）</span>
+              <span className={`import-run-badge is-${selectedVisual.tone}`}>{selectedVisual.label}</span>
+            </div>
+            <dl className="import-run-facts">
+              <div><dt>逻辑运行 ID</dt><dd className="import-mono" title={selectedStatus?.executionId || ""}>{selectedStatus?.executionId ? shortRunId(selectedStatus.executionId) : "今日尚未创建（未到点）"}</dd></div>
+              <div><dt>已尝试次数</dt><dd>{selectedStatus?.attemptCount ?? 0} / {selectedStatus?.maxAttempts ?? selection.rule.retry.maxAttempts} 次</dd></div>
+              <div><dt>最近开始 / 结束</dt><dd>{selectedStatus?.startedAt ? formatChainStatusTime(selectedStatus.startedAt, currentStatus?.timezone) : "—"} / {selectedStatus?.finishedAt ? formatChainStatusTime(selectedStatus.finishedAt, currentStatus?.timezone) : (selectedStatus?.overallStatus === "running" ? "运行中" : "—")}</dd></div>
+              <div><dt>最近心跳 / 下次重试</dt><dd>{selectedStatus?.heartbeatAt ? formatChainStatusTime(selectedStatus.heartbeatAt, currentStatus?.timezone) : "—"} / {selectedStatus?.nextRetryAt ? formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone) : "无"}</dd></div>
+            </dl>
+            <table className="import-mini-table">
+              <thead><tr><th>数据来源</th><th>四阶段状态</th><th>业务状态</th><th>批次 ID / 错误码</th></tr></thead>
+              <tbody>
+                {selection.rule.sources.map((srcKey) => {
+                  const sr = selectedStatus?.sourceResults?.find((x) => x.source === srcKey);
+                  return <tr key={srcKey}>
+                    <td><strong>{sourceLabel(srcKey)}</strong><div className="import-mono">{srcKey}</div></td>
+                    <td>
+                      <div className="import-phase-dots">
+                        <span className={`import-phase-dot ${phaseTone(sr?.downloadStatus)}`}>下载</span>
+                        <span className={`import-phase-dot ${phaseTone(sr?.validateStatus)}`}>校验</span>
+                        <span className={`import-phase-dot ${phaseTone(sr?.importStatus)}`}>导入</span>
+                        <span className={`import-phase-dot ${phaseTone(sr?.verifyStatus)}`}>回查</span>
+                      </div>
+                    </td>
+                    <td>{BUSINESS_STATE_LABELS[sr?.businessState || "not_started"] || sr?.businessState || "未开始"}</td>
+                    <td className="import-mono">{sr?.errorClass ? <span className="import-run-failure">{sr.errorClass}</span> : (sr?.batchId || sr?.reusedBatchId || "—")}</td>
+                  </tr>;
+                })}
+              </tbody>
+            </table>
+          </section>
+
+          <section className="import-dialog-section">
+            <div className="import-dialog-section-head"><span>C. 业务范围与异常分级规则</span></div>
+            <ul className="import-rule-bullets">
+              <li><strong>采集范围：</strong>{selectedChain.scopeRule}</li>
+              <li><strong>断点续跑：</strong>{selectedChain.resumeRule}</li>
+              <li><strong>需人工介入边界：</strong>{selectedChain.humanRule}</li>
+            </ul>
+          </section>
+
+          <details className="import-rule-provenance">
+            <summary>D. 配置来源与核验边界</summary>
+            <p>配置文件：<span className="import-mono">{selection.rule.definitionFile}</span> · 后端链路：<span className="import-mono">{selection.rule.backendChain}</span></p>
+            <p>规则随系统发版生效；任务表状态只读查询数据库，不替代「运行记录 › 业务报表」的落库行数与日期覆盖验收。</p>
+          </details>
+        </div>
+        <footer>
+          <div className="import-chain-actions">
+            {onOpenQueueRecord && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  const target: QueueJumpTarget = {
+                    ruleKey: selection.rule.ruleKey,
+                    chainKey: selection.rule.backendChain,
+                    logicalRunId: selectedStatus?.executionId || undefined,
+                  };
+                  setSelection(null);
+                  onOpenQueueRecord(target);
+                }}
+              >在运行记录查看任务队列明细 →</button>
+            )}
+            {onOpenBatches && (
+              <button type="button" className="secondary-button" onClick={() => { setSelection(null); onOpenBatches(); }}>
+                查看业务导入批次
+              </button>
+            )}
+          </div>
+          <div>
+            {isAdmin && (selectedVisual.bucket === "needs_human" || selectedVisual.bucket === "failed") && selectedStatus?.executionId ? (
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => setRequeueTarget({
+                  rule: selection.rule,
+                  logicalRunId: selectedStatus.executionId!,
+                  entityName: selectedEntity?.name || selection.rule.ruleKey,
+                })}
+              >管理员重新排队</button>
+            ) : (
+              <span className="import-monitor-muted">
+                {(selectedVisual.bucket === "needs_human" || selectedVisual.bucket === "failed")
+                  ? "仅管理员可执行重新排队"
+                  : "任务表运行 · 运行记录见数据导入 › 运行记录"}
+              </span>
+            )}
+          </div>
+        </footer>
+      </>}
+    </dialog>
+
+    <dialog ref={confirmDialog} className="import-confirm-dialog" aria-labelledby="import-requeue-title" onClose={() => !requeueBusy && setRequeueTarget(null)}>
+      {requeueTarget && <>
+        <header><h3 id="import-requeue-title">确认重新排队</h3></header>
+        <div className="import-confirm-body">
+          <p>即将对 <strong>{requeueTarget.entityName}</strong>（<span className="import-mono">{requeueTarget.rule.ruleKey}</span>）执行重新排队：</p>
+          <ul className="import-rule-bullets">
+            <li>任务状态将回到 <strong>排队待认领（pending_claim）</strong>，等待调度器下一次 10 秒轮询认领；</li>
+            <li>清除心跳与 <span className="import-mono">noAutoRetry</span> 标记；仅重跑未成功的数据来源，已验真来源不会重复导入。</li>
+          </ul>
+        </div>
+        <footer>
+          <button type="button" className="secondary-button" disabled={requeueBusy} onClick={() => setRequeueTarget(null)}>取消</button>
+          <button type="button" className="primary-button" disabled={requeueBusy} onClick={() => void confirmRequeue()}>
+            {requeueBusy ? "提交中…" : "确认重新排队"}
+          </button>
+        </footer>
       </>}
     </dialog>
   </div>;

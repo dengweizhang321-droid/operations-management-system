@@ -1,0 +1,1919 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>数据导入：新版链路规则与任务队列运行记录 · 页面方案稿（TERUISI）</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --font-family-sans: "Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+      --font-family-mono: "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+      --color-brand: #396149;
+      --color-brand-hover: #293f32;
+      --color-brand-active: #24382c;
+      --color-brand-soft: #f3f7f4;
+      --color-brand-tint: #cce8d9;
+      --color-brand-border: #abc4b4;
+
+      --color-bg-app: #f5f7f6;
+      --color-bg-surface: #ffffff;
+      --color-bg-subtle: #f3f7f4;
+      --color-bg-inverse: #293f32;
+
+      --color-text-primary: #2a3b31;
+      --color-text-secondary: #4e6456;
+      --color-text-muted: #6e7e74;
+      --color-text-inverse: #f3f7f4;
+
+      --color-border-default: #e4eae6;
+      --color-border-strong: #c5d3ca;
+
+      --color-success: #167956;
+      --color-success-soft: #eaf7f1;
+      --color-success-border: #bfe3d3;
+      --color-warning: #a45f12;
+      --color-warning-soft: #fff6ea;
+      --color-warning-border: #efd3ad;
+      --color-danger: #c43a49;
+      --color-danger-soft: #fff1f2;
+      --color-danger-border: #f2c4c9;
+      --color-info: #2d627d;
+      --color-info-soft: #eef6fa;
+      --color-info-border: #c1dce9;
+      --color-neutral: #54665b;
+      --color-neutral-soft: #eff3f0;
+      --color-neutral-border: #d6dfd9;
+      --color-purple: #6b5aa6;
+      --color-purple-soft: #f3f0fc;
+      --color-purple-border: #d7cef0;
+
+      --radius-sm: 6px;
+      --radius-md: 9px;
+      --radius-lg: 11px;
+      --radius-pill: 999px;
+      --shadow: 0 6px 20px rgba(31, 51, 39, 0.05);
+      --shadow-overlay: -12px 0 46px rgba(24, 41, 31, 0.18);
+
+      --line: var(--color-border-default);
+      --card: var(--color-bg-surface);
+      --ink: var(--color-text-primary);
+      --ink-2: var(--color-text-secondary);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--color-bg-app); color: var(--ink); font-family: var(--font-family-sans); font-size: 14px; line-height: 1.55; }
+    button, select, input { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: not-allowed; opacity: 0.55; }
+
+    /* 演示顶部环境条（明确区分合成演示与真实数据） */
+    .demo-banner {
+      background: var(--color-bg-inverse);
+      color: var(--color-text-inverse);
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .demo-banner-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .demo-pill {
+      display: inline-flex; align-items: center; padding: 2px 9px; border-radius: var(--radius-pill);
+      background: rgba(204, 232, 217, 0.18); border: 1px solid rgba(204, 232, 217, 0.35);
+      color: #dcf2e6; font-size: 12px; font-weight: 600;
+    }
+    .demo-banner-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .demo-banner select {
+      height: 30px; padding: 2px 10px; border-radius: 6px;
+      border: 1px solid rgba(255,255,255,0.22); background: rgba(255,255,255,0.1);
+      color: #fff; font-size: 12px;
+    }
+    .demo-banner select option { color: var(--ink); background: #fff; }
+    .demo-reset-btn {
+      height: 30px; padding: 0 11px; border-radius: 6px;
+      border: 1px solid rgba(255,255,255,0.24); background: transparent;
+      color: #e6f2eb; font-size: 12px;
+    }
+    .demo-reset-btn:hover { background: rgba(255,255,255,0.12); }
+
+    /* 页面主壳：复用 TERUISI 工作区节奏 */
+    .page-shell {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 20px 24px 40px;
+      display: grid;
+      gap: 16px;
+    }
+    .workspace-header {
+      display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    }
+    .workspace-header h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; color: var(--ink); }
+    .workspace-header p { margin: 4px 0 0; font-size: 13px; color: var(--ink-2); }
+
+    /* 真实系统 subnav */
+    .subnav {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 0;
+    }
+    .subnav button {
+      position: relative;
+      padding: 10px 16px;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--ink-2);
+      font-size: 14px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .subnav button:hover { color: var(--color-brand); }
+    .subnav button.active {
+      color: var(--color-brand);
+      font-weight: 700;
+      border-bottom-color: var(--color-brand);
+    }
+    .subnav .tab-count {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 20px; height: 20px; padding: 0 6px; border-radius: var(--radius-pill);
+      font-size: 11px; font-weight: 700;
+      background: var(--color-danger-soft); color: var(--color-danger); border: 1px solid var(--color-danger-border);
+    }
+
+    .outlet-subnav {
+      border-bottom: 0;
+      gap: 8px;
+    }
+    .outlet-subnav button {
+      padding: 7px 14px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-pill);
+      background: var(--card);
+      font-size: 13px;
+    }
+    .outlet-subnav button.active {
+      border-color: var(--color-brand-border);
+      background: var(--color-brand-soft);
+      color: var(--color-brand);
+      font-weight: 600;
+    }
+
+    /* 公共按钮 & 面板（对齐 app/globals.css & app/import-monitor.css） */
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--card);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .primary-button, .secondary-button {
+      height: 36px; padding: 0 14px; border-radius: 7px; font-size: 13px; font-weight: 600;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    }
+    .primary-button { border: 1px solid var(--color-brand); color: #fff; background: var(--color-brand); box-shadow: 0 4px 12px rgba(57,97,73,0.16); }
+    .primary-button:hover:not(:disabled) { background: var(--color-brand-hover); }
+    .secondary-button { border: 1px solid var(--line); background: #fff; color: var(--ink-2); }
+    .secondary-button:hover:not(:disabled) { border-color: var(--color-brand-border); color: var(--color-brand); background: var(--color-brand-soft); }
+    .danger-button {
+      height: 32px; padding: 0 11px; border-radius: 7px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--color-danger-border); background: var(--color-danger-soft); color: var(--color-danger);
+    }
+    .danger-button:hover:not(:disabled) { background: #ffe4e6; border-color: var(--color-danger); }
+    .text-button { padding: 3px 0; border: 0; background: none; color: var(--color-brand); font-size: 13px; font-weight: 600; }
+    .text-button:hover { text-decoration: underline; }
+
+    /* import-monitor 核心风格 */
+    .import-monitor { min-width: 0; display: grid; gap: 16px; }
+    .import-monitor h2 { margin: 0 0 4px; font-size: 18px; }
+    .import-monitor h3 { font-size: 14px; margin: 20px 0 10px; color: var(--ink); }
+    .import-monitor p { margin: 4px 0; line-height: 1.65; }
+    .import-monitor-note {
+      padding: 14px 18px; border: 1px solid var(--color-brand-border); border-radius: 8px;
+      background: var(--color-brand-soft); color: var(--ink);
+    }
+    .import-monitor-note strong { font-weight: 700; display: block; margin-bottom: 4px; }
+    .import-monitor-note p { font-size: 13px; color: var(--ink-2); margin: 0; }
+    .import-monitor-muted { color: var(--ink-2); font-size: 13px; }
+    .mono { font-family: var(--font-family-mono); font-size: 12px; }
+
+    /* 今日大盘汇总胶囊 */
+    .summary-strip {
+      display: flex; align-items: stretch; gap: 10px; flex-wrap: wrap;
+    }
+    .summary-chip {
+      flex: 1 1 135px;
+      display: grid; gap: 4px;
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--card);
+      text-align: left;
+      transition: border-color .15s ease, background .15s ease;
+    }
+    .summary-chip:hover { border-color: var(--color-brand-border); background: var(--color-brand-soft); }
+    .summary-chip.active { border-color: var(--color-brand); background: var(--color-brand-soft); box-shadow: inset 0 0 0 1px var(--color-brand); }
+    .summary-chip span { font-size: 12px; color: var(--ink-2); }
+    .summary-chip b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+    .summary-chip.is-success b { color: var(--color-success); }
+    .summary-chip.is-pending b { color: var(--color-info); }
+    .summary-chip.is-warning b { color: var(--color-warning); }
+    .summary-chip.is-danger b { color: var(--color-danger); }
+
+    /* 工具栏与筛选 */
+    .import-monitor-toolbar {
+      padding: 18px 20px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+      border-bottom: 1px solid var(--line);
+    }
+    .import-chain-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .import-monitor label { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); }
+    .import-monitor select {
+      min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px;
+      background: var(--card); color: var(--ink); font-size: 13px;
+    }
+    .checkbox-label {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px;
+      border: 1px solid var(--line); border-radius: 6px; background: var(--card); font-size: 13px; cursor: pointer;
+    }
+    .checkbox-label.checked { border-color: var(--color-danger-border); background: var(--color-danger-soft); color: var(--color-danger); font-weight: 600; }
+
+    /* 右上角视图切换分段按钮（用户决定 1） */
+    .view-switcher {
+      display: inline-flex; padding: 3px; border-radius: 8px;
+      background: var(--color-bg-subtle); border: 1px solid var(--line); gap: 2px;
+    }
+    .view-switcher button {
+      height: 30px; padding: 0 12px; border: 0; border-radius: 6px;
+      background: transparent; color: var(--ink-2); font-size: 13px; font-weight: 600;
+    }
+    .view-switcher button.active {
+      background: var(--card); color: var(--color-brand); box-shadow: 0 1px 4px rgba(31,51,39,0.1);
+    }
+
+    /* 状态徽章 & 组标签 */
+    .import-run-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border: 1px solid transparent; border-radius: var(--radius-pill);
+      font-size: 12px; font-weight: 600; white-space: nowrap; line-height: 1.35;
+    }
+    .import-run-badge.is-success { color: var(--color-success); background: var(--color-success-soft); border-color: var(--color-success-border); }
+    .import-run-badge.is-warning { color: var(--color-warning); background: var(--color-warning-soft); border-color: var(--color-warning-border); }
+    .import-run-badge.is-danger { color: var(--color-danger); background: var(--color-danger-soft); border-color: var(--color-danger-border); }
+    .import-run-badge.is-pending { color: var(--color-info); background: var(--color-info-soft); border-color: var(--color-info-border); }
+    .import-run-badge.is-neutral { color: var(--color-neutral); background: var(--color-neutral-soft); border-color: var(--color-neutral-border); }
+
+    .group-tag {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--line); background: var(--color-bg-subtle); color: var(--ink-2);
+      white-space: nowrap;
+    }
+    .group-tag.is-jd { background: #eef6fa; border-color: #c1dce9; color: #265973; }
+    .group-tag.is-tmall { background: var(--color-purple-soft); border-color: var(--color-purple-border); color: var(--color-purple); }
+    .group-tag.is-jackyun { background: #fff6ea; border-color: #efd3ad; color: #8c500e; }
+
+    /* 矩阵视图 */
+    .import-matrix-scroll { max-width: 100%; max-height: 68vh; overflow: auto; }
+    .data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+    .data-table th, .data-table td { padding: 14px 15px; vertical-align: top; border-bottom: 1px solid var(--line); text-align: left; }
+    .data-table thead th { font-size: 13px; font-weight: 600; background: var(--card); border-bottom: 1px solid var(--color-border-strong); }
+
+    .import-chain-matrix { width: max-content; min-width: 100%; }
+    .import-chain-matrix thead th { min-width: 245px; }
+    .import-chain-matrix thead tr:first-child > th:first-child,
+    .import-chain-matrix tbody th {
+      position: sticky; left: 0; z-index: 2;
+      min-width: 230px; max-width: 255px;
+      border-right: 1px solid var(--line);
+      background: var(--card);
+    }
+    .import-chain-matrix thead th { position: sticky; top: 0; z-index: 1; }
+    .import-chain-matrix thead tr:first-child > th:first-child { z-index: 3; }
+    .import-chain-matrix .import-matrix-group { text-align: center; background: var(--color-brand-soft); color: var(--color-brand); }
+    .import-chain-matrix tbody tr:nth-child(even) td { background: #fafcfa; }
+    .import-chain-matrix tbody tr:nth-child(even) th { background: #f8fbf9; }
+    .import-chain-matrix strong, .import-chain-matrix small { display: block; }
+    .import-chain-matrix small { margin-top: 4px; color: var(--ink-2); font-size: 12px; font-weight: 400; }
+
+    .import-rule-cell {
+      display: grid; justify-items: start; gap: 6px; min-width: 222px;
+      padding: 10px 11px; border-radius: 8px; border: 1px solid transparent;
+    }
+    .import-rule-cell.is-alert { border-color: var(--color-danger-border); background: var(--color-danger-soft); }
+    .import-rule-cell.is-partial { border-color: var(--color-warning-border); background: #fffbf4; }
+    .import-rule-cell.is-running { border-color: var(--color-info-border); background: #f6fbfe; }
+    .cell-progress { font-size: 12px; color: var(--ink); font-weight: 500; }
+    .cell-schedule { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+    .cell-footer { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px; margin-top: 2px; }
+
+    /* 排程时间轴视图 */
+    .timeline-wrap { padding: 18px 20px 22px; display: grid; gap: 16px; }
+    .concurrency-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px;
+      padding: 14px 16px; border-radius: 9px; border: 1px solid var(--line); background: var(--color-bg-subtle);
+    }
+    .concurrency-item strong { display: block; font-size: 13px; color: var(--ink); margin-bottom: 4px; }
+    .concurrency-item p { margin: 0; font-size: 12px; color: var(--ink-2); }
+    .slot-dots { display: inline-flex; gap: 6px; margin-left: 8px; vertical-align: middle; }
+    .slot-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--color-border-strong); display: inline-block; }
+    .slot-dot.busy { background: var(--color-info); box-shadow: 0 0 0 3px var(--color-info-soft); }
+
+    .timeline-list { display: grid; gap: 10px; }
+    .timeline-card {
+      display: grid;
+      grid-template-columns: 78px minmax(240px, 1.4fr) minmax(180px, 1fr) minmax(190px, auto);
+      align-items: center;
+      gap: 14px;
+      padding: 13px 16px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: var(--card);
+      transition: border-color .15s ease;
+    }
+    .timeline-card:hover { border-color: var(--color-brand-border); }
+    .timeline-card.is-alert { border-left: 4px solid var(--color-danger); background: #fff9fa; }
+    .timeline-card.is-partial { border-left: 4px solid var(--color-warning); }
+    .timeline-card.is-running { border-left: 4px solid var(--color-info); background: #f8fcff; }
+    .timeline-card.is-done { border-left: 4px solid var(--color-success); }
+    .timeline-time { font-family: var(--font-family-mono); font-size: 18px; font-weight: 700; color: var(--color-brand); }
+    .timeline-time small { display: block; font-family: var(--font-family-sans); font-size: 11px; font-weight: 500; color: var(--ink-2); margin-top: 2px; }
+    .timeline-main strong { display: block; font-size: 14px; color: var(--ink); }
+    .timeline-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 5px; font-size: 12px; color: var(--ink-2); }
+    .source-bar-wrap { display: grid; gap: 5px; }
+    .source-bar-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-2); }
+    .source-bar { height: 7px; border-radius: 99px; background: var(--color-neutral-soft); overflow: hidden; display: flex; gap: 2px; }
+    .source-seg { flex: 1; background: var(--color-neutral-border); }
+    .source-seg.is-verified { background: var(--color-success); }
+    .source-seg.is-partial { background: var(--color-warning); }
+    .source-seg.is-failed { background: var(--color-danger); }
+    .source-seg.is-running { background: var(--color-info); }
+    .timeline-right { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; text-align: right; }
+    .timeline-right-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+
+    /* 页脚 */
+    .import-monitor-footer {
+      padding: 14px 20px; border-top: 1px solid var(--line);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      color: var(--ink-2); font-size: 12px; background: #fbfcfb;
+    }
+
+    /* 运行记录表格 */
+    .import-monitor-filters { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .import-filter-tail { margin-left: auto; }
+    .import-run-table-wrap { overflow-x: auto; }
+    .import-run-table { min-width: 1140px; }
+    .import-expand-button {
+      display: grid; place-items: center; border: 1px solid var(--color-brand-border); border-radius: 50%;
+      width: 24px; height: 24px; background: var(--color-brand-soft); color: var(--color-brand); font-size: 15px; font-weight: 700;
+    }
+    .import-run-expanded td { background: var(--color-brand-soft); }
+    .import-run-detail { padding: 16px 20px 20px 54px !important; background: #f8fbf9 !important; }
+    .import-run-failure { color: var(--color-danger); font-size: 12px; max-width: 260px; }
+
+    .detail-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-top: 12px; }
+    .sub-card { border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 12px 14px; }
+    .sub-card h4 { margin: 0 0 10px; font-size: 13px; color: var(--ink); display: flex; align-items: center; justify-content: space-between; }
+    .mini-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .mini-table th, .mini-table td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    .mini-table th { color: var(--ink-2); font-weight: 600; background: #fafcfa; }
+    .mini-table tr:last-child td { border-bottom: 0; }
+    .phase-dots { display: inline-flex; gap: 4px; align-items: center; }
+    .phase-dot {
+      padding: 1px 5px; border-radius: 4px; font-size: 11px; border: 1px solid var(--line);
+      background: var(--color-neutral-soft); color: var(--ink-2);
+    }
+    .phase-dot.ok { background: var(--color-success-soft); border-color: var(--color-success-border); color: var(--color-success); }
+    .phase-dot.fail { background: var(--color-danger-soft); border-color: var(--color-danger-border); color: var(--color-danger); }
+    .phase-dot.run { background: var(--color-info-soft); border-color: var(--color-info-border); color: var(--color-info); }
+
+    /* 规则详情抽屉（native dialog） */
+    .import-rule-dialog {
+      position: fixed; inset: 0 0 0 auto; margin: 0; width: min(720px, 100vw); height: 100dvh; max-height: 100dvh; max-width: 100vw;
+      border: 0; padding: 0; background: var(--card); color: var(--ink); box-shadow: var(--shadow-overlay);
+    }
+    .import-rule-dialog::backdrop { background: rgba(24, 41, 31, 0.42); }
+    .import-rule-dialog[open] { display: flex; flex-direction: column; }
+    .import-rule-dialog header {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+      padding: 20px 24px; border-bottom: 1px solid var(--line);
+    }
+    .import-rule-dialog header h2 { margin: 4px 0 2px; font-size: 18px; }
+    .import-rule-dialog-body { overflow-y: auto; padding: 18px 24px 28px; flex: 1; display: grid; gap: 18px; align-content: start; }
+    .import-rule-dialog footer {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 16px 24px; border-top: 1px solid var(--line); background: #fafcfa;
+    }
+    .dialog-section { border: 1px solid var(--line); border-radius: 9px; padding: 14px 16px; background: #fff; }
+    .dialog-section-title { font-size: 13px; font-weight: 700; color: var(--color-brand); margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; }
+    .import-run-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; margin: 0; }
+    .import-run-facts dt { color: var(--ink-2); font-size: 12px; margin-bottom: 3px; }
+    .import-run-facts dd { margin: 0; font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+    .rule-callout {
+      padding: 10px 12px; border-radius: 7px; font-size: 13px; line-height: 1.6;
+      border: 1px solid var(--color-danger-border); background: var(--color-danger-soft); color: var(--color-danger);
+      margin-bottom: 12px;
+    }
+    .rule-callout.is-info { border-color: var(--color-brand-border); background: var(--color-brand-soft); color: var(--ink); }
+    .rule-bullets { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 13px; color: var(--ink-2); }
+    .rule-bullets strong { color: var(--ink); }
+    .import-rule-provenance { font-size: 12px; color: var(--ink-2); }
+    .import-rule-provenance summary { cursor: pointer; font-weight: 600; color: var(--ink); }
+
+    /* 二次确认弹窗 */
+    .confirm-dialog {
+      border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(460px, 92vw);
+      background: #fff; color: var(--ink); box-shadow: 0 18px 48px rgba(24,41,31,0.22);
+    }
+    .confirm-dialog::backdrop { background: rgba(24,41,31,0.45); }
+    .confirm-dialog header { padding: 18px 20px 12px; border-bottom: 1px solid var(--line); }
+    .confirm-dialog header h3 { margin: 0; font-size: 16px; }
+    .confirm-dialog .confirm-body { padding: 16px 20px; font-size: 13px; color: var(--ink-2); line-height: 1.65; }
+    .confirm-dialog footer { padding: 12px 20px 16px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 10px; }
+
+    /* Toast */
+    .toast {
+      position: fixed; right: 24px; bottom: 24px; z-index: 120;
+      padding: 11px 16px; border-radius: 8px; background: var(--color-bg-inverse); color: #fff;
+      font-size: 13px; box-shadow: 0 10px 28px rgba(24,41,31,0.25); opacity: 0; pointer-events: none;
+      transform: translateY(8px); transition: opacity .2s ease, transform .2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .hidden { display: none !important; }
+
+    @media (max-width: 960px) {
+      .timeline-card { grid-template-columns: 1fr; align-items: start; }
+      .timeline-right { align-items: flex-start; text-align: left; }
+      .import-run-facts { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="demo-banner">
+    <div class="demo-banner-left">
+      <span class="demo-pill">页面方案稿 · 合成演示数据</span>
+      <span>对应模块：<strong>数据导入 › 链路规则 &amp; 运行记录（新增任务队列运行记录）</strong> · 本文件离线可双击打开，不执行真实采集、导入或重新排队</span>
+    </div>
+    <div class="demo-banner-controls">
+      <label>
+        当前演示角色
+        <select id="roleSelect" aria-label="切换演示角色">
+          <option value="admin">管理员（admin · 可重新排队）</option>
+          <option value="operator">操作员（operator · 只读重排）</option>
+        </select>
+      </label>
+      <button type="button" class="demo-reset-btn" id="resetDemoBtn">重置演示状态</button>
+    </div>
+  </div>
+
+  <div class="page-shell">
+    <header class="workspace-header">
+      <div>
+        <h1>数据导入</h1>
+        <p>文件导入、运行记录（任务队列与业务批次）及后端任务表链路规则</p>
+      </div>
+      <div class="import-monitor-muted">北京时间基准日：<strong>2026-12-07</strong> · 演示时刻 <strong>11:32</strong>（每 30 秒自动刷新）</div>
+    </header>
+
+    <!-- 一级页签：与真实 app/import-module-view.tsx 一致 -->
+    <nav class="subnav" role="tablist" aria-label="数据导入工作区">
+      <button type="button" role="tab" data-section="files" aria-selected="false">文件导入</button>
+      <button type="button" role="tab" data-section="history" aria-selected="false">
+        运行记录
+        <span class="tab-count" id="navNeedsHumanBadge" title="当前需人工介入任务数">2</span>
+      </button>
+      <button type="button" role="tab" data-section="chains" class="active" aria-selected="true">链路规则</button>
+    </nav>
+
+    <!-- ========== 板块 1：文件导入（占位示意，说明原功能不变） ========== -->
+    <section id="section-files" class="import-monitor hidden">
+      <div class="import-monitor-note">
+        <strong>文件导入保持既有功能不变</strong>
+        <p>本方案稿重点评审「链路规则」改版及「运行记录 › 任务队列运行记录」新增子视图；手工上传业务报表、京东物流与分片续传交互沿用现有实现。</p>
+      </div>
+    </section>
+
+    <!-- ========== 板块 2：运行记录（新增“任务队列运行记录”子视图） ========== -->
+    <section id="section-history" class="import-monitor hidden">
+      <div class="subnav outlet-subnav" role="tablist" aria-label="运行记录子视图">
+        <button type="button" role="tab" data-history-sub="queue" class="active" aria-selected="true">
+          任务队列运行记录
+          <span class="tab-count" id="subNeedsHumanBadge">2</span>
+        </button>
+        <button type="button" role="tab" data-history-sub="batches" aria-selected="false">业务报表批次</button>
+        <button type="button" role="tab" data-history-sub="logistics" aria-selected="false">京东物流批次</button>
+      </div>
+
+      <!-- 子视图 2A：任务队列运行记录（新增） -->
+      <div id="history-queue" class="import-monitor">
+        <div class="import-monitor-note" role="note">
+          <strong>任务队列运行记录（逻辑任务 · 每次尝试 · 分来源进度）与业务导入批次分别核验</strong>
+          <p>读取后端 <span class="mono">AutomationLogicalRun / AutomationAttempt / AutomationModuleResult</span>。下载、登录、锁忙放弃、心跳回收和需人工暂停均在此追溯；管理员完成人工验证后可对「需人工 / 失败」任务执行<strong>重新排队</strong>。</p>
+        </div>
+
+        <div class="import-monitor-filters">
+          <label>计划日期
+            <select id="queueDateFilter" aria-label="任务队列计划日期">
+              <option value="2026-12-07">2026-12-07（今天）</option>
+              <option value="2026-12-06">2026-12-06（昨天·示例历史）</option>
+            </select>
+          </label>
+          <label>链路
+            <select id="queueChainFilter" aria-label="任务队列链路筛选"></select>
+          </label>
+          <label>状态
+            <select id="queueStatusFilter" aria-label="任务队列状态筛选">
+              <option value="">全部状态</option>
+              <option value="needs_human">需人工介入</option>
+              <option value="failed">失败</option>
+              <option value="partial">部分完成（待重试）</option>
+              <option value="running">执行中</option>
+              <option value="pending_claim">排队待认领</option>
+              <option value="finished">已完成</option>
+            </select>
+          </label>
+          <label>浏览器组
+            <select id="queueGroupFilter" aria-label="任务队列浏览器组筛选">
+              <option value="">全部组</option>
+              <option value="jd">jd（京东串行组）</option>
+              <option value="jackyun">jackyun（吉客云）</option>
+              <option value="tmall">tmall-*（天猫独立组）</option>
+            </select>
+          </label>
+          <button type="button" class="text-button hidden" id="clearQueueFiltersBtn">清除筛选</button>
+          <button type="button" class="text-button import-filter-tail" id="backToChainsBtn">← 返回链路规则</button>
+        </div>
+
+        <section class="panel">
+          <div class="import-monitor-toolbar">
+            <div>
+              <h2>任务队列运行记录</h2>
+              <span class="import-monitor-muted" id="queueCountMeta">加载中…</span>
+            </div>
+            <div class="import-chain-actions">
+              <span class="import-monitor-muted" id="queueRoleHint">当前为管理员：可对「需人工 / 失败」任务执行重新排队</span>
+            </div>
+          </div>
+          <div class="import-run-table-wrap">
+            <table class="data-table import-run-table">
+              <thead>
+                <tr>
+                  <th style="width:44px" aria-label="展开"></th>
+                  <th style="width:118px">计划日 / 排程</th>
+                  <th>链路 / 规则与主体</th>
+                  <th style="width:140px">浏览器组</th>
+                  <th style="width:132px">任务状态</th>
+                  <th style="width:128px">来源进度</th>
+                  <th style="width:94px">尝试次数</th>
+                  <th style="width:162px">最近动态 / 下次重试</th>
+                  <th>失败归类 / 处理提示</th>
+                  <th style="width:136px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="queueTableBody"></tbody>
+            </table>
+          </div>
+          <footer class="import-monitor-footer">
+            <span>重试次数仅统计正式执行/失败/心跳超时回收，抢锁放弃（<span class="mono">ABANDONED_*</span>）冷却 5 分钟且不消耗当日重试次数。</span>
+            <span>数据来源：<span class="mono">GET /api/workflow/automation-runs</span>（演示合成）</span>
+          </footer>
+        </section>
+      </div>
+
+      <!-- 子视图 2B：业务报表批次（保留原有能力示意） -->
+      <div id="history-batches" class="import-monitor hidden">
+        <div class="import-monitor-note">
+          <strong>业务报表导入批次（保留现有 7 类业务批次表）</strong>
+          <p>与上方「任务队列运行记录」互补：此处仅展示已进入业务域导入接口的文件批次（销售、库存、ERP、财务、网店、客服、SKU 快递费率），用于核验文件行数、新增行数与落库告警。</p>
+        </div>
+        <section class="panel">
+          <div class="import-monitor-toolbar">
+            <div><h2>业务报表批次（示例节选）</h2><span class="import-monitor-muted">原有列结构与分页保持不变</span></div>
+            <button type="button" class="text-button" id="goQueueFromBatchesBtn">切换至任务队列运行记录 →</button>
+          </div>
+          <div class="import-run-table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>创建时间</th><th>来源</th><th>链路 / 主体与文件</th><th>批次状态</th><th>行数 / 新增</th><th>批次 ID</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono">12/07 00:26</td><td>ERP 业务接口</td>
+                  <td><strong>吉客云 · 销售明细</strong><div class="import-monitor-muted">jackyun/autoimport-20261207/sales/sales.xlsx</div></td>
+                  <td><span class="import-run-badge is-success">已完成</span></td>
+                  <td class="mono">4,820 / +186</td><td class="mono">sales-batch-20261207-01</td>
+                </tr>
+                <tr>
+                  <td class="mono">12/07 09:11</td><td>客服业务接口</td>
+                  <td><strong>京东客服 · 志高商用设备旗舰店</strong><div class="import-monitor-muted">rolling_window 30天分天配对导入</div></td>
+                  <td><span class="import-run-badge is-success">已完成</span></td>
+                  <td class="mono">1,294 / +82</td><td class="mono">cs-batch-20261207-0911</td>
+                </tr>
+                <tr>
+                  <td class="mono">12/07 10:15</td><td>网店业务接口</td>
+                  <td><strong>京东商品 · 志高商用厨电旗舰店（SPU 分天）</strong><div class="import-monitor-muted">spu_daily_20261206.xlsx</div></td>
+                  <td><span class="import-run-badge is-success">已完成</span></td>
+                  <td class="mono">318 / +318</td><td class="mono">netshop-spu-20261207-1015</td>
+                </tr>
+                <tr>
+                  <td class="mono">12/07 11:08</td><td>网店业务接口</td>
+                  <td><strong>天猫 · 志高亿玖专卖店（商品日 + 推广日 + 货品）</strong><div class="import-monitor-muted">tmall-yijiu-20261206-direct</div></td>
+                  <td><span class="import-run-badge is-success">已完成</span></td>
+                  <td class="mono">642 / +642</td><td class="mono">tmall-batch-20261207-1108</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- 子视图 2C：京东物流批次（占位示意） -->
+      <div id="history-logistics" class="import-monitor hidden">
+        <div class="import-monitor-note">
+          <strong>京东物流批次（保留原有物流批次视图）</strong>
+          <p>查看京东物流四类数据（库存流水、店铺商品、实时库存、T-1 快照）的业务落库批次与当前版本归属。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========== 板块 3：链路规则（新版默认展示） ========== -->
+    <section id="section-chains" class="import-monitor">
+      <div class="import-monitor-note" role="note">
+        <strong>后端任务表统一调度模式（北京时间）· 全部 7 条生产链路已切换</strong>
+        <p>调度器每 10 秒轮询认领到期任务；<strong>同浏览器组严格串行、跨组可并行（全局上限 3 路）</strong>；普通失败与部分完成按规则自动重试至 23:00，仅重跑未成功来源；登录/验证码/凭据风险等<strong>需人工介入项立即暂停并推送钉钉提醒</strong>，人工处理后在「运行记录 › 任务队列运行记录」重新排队。未接入任务表的草稿链路（天猫入仓监控）已隐藏。</p>
+      </div>
+
+      <!-- 今日状态大盘胶囊（支持点击快速过滤） -->
+      <div class="summary-strip" id="summaryStrip" role="group" aria-label="今日规则状态汇总"></div>
+
+      <section class="panel">
+        <div class="import-monitor-toolbar">
+          <div>
+            <h2>链路规则</h2>
+            <span class="import-monitor-muted" id="chainMetaSubtitle">7 条链路 · 19 条任务表规则 · 2026-12-07（北京时间）· 合成状态演示</span>
+          </div>
+          <div class="import-chain-actions">
+            <label>平台
+              <select id="platformFilter" aria-label="链路平台筛选">
+                <option value="全部">全部</option>
+                <option value="ERP">ERP</option>
+                <option value="京东">京东</option>
+                <option value="天猫">天猫</option>
+              </select>
+            </label>
+            <label>浏览器组
+              <select id="groupFilter" aria-label="浏览器组筛选">
+                <option value="全部">全部组</option>
+                <option value="jd">jd（京东串行）</option>
+                <option value="jackyun">jackyun（吉客云）</option>
+                <option value="tmall">tmall-*（天猫独立组）</option>
+              </select>
+            </label>
+            <label class="checkbox-label" id="onlyAbnormalWrap">
+              <input type="checkbox" id="onlyAbnormalToggle" />
+              仅看异常
+            </label>
+
+            <!-- 用户决定 1：右上角视图切换 -->
+            <div class="view-switcher" role="group" aria-label="切换链路规则展示视图">
+              <button type="button" id="btnViewMatrix" class="active" aria-pressed="true">矩阵视图</button>
+              <button type="button" id="btnViewTimeline" aria-pressed="false">排程时间轴</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 视图 A：矩阵视图 -->
+        <div id="view-matrix" class="import-matrix-scroll" tabindex="0" role="region" aria-label="链路与主体规则矩阵，可横向滚动">
+          <table class="data-table import-chain-matrix">
+            <thead id="matrixHead"></thead>
+            <tbody id="matrixBody"></tbody>
+          </table>
+        </div>
+
+        <!-- 视图 B：排程时间轴视图 -->
+        <div id="view-timeline" class="timeline-wrap hidden">
+          <div class="concurrency-bar">
+            <div class="concurrency-item">
+              <strong>全局并发槽位上限：3 路
+                <span class="slot-dots" id="concurrencyDots" title="当前演示并发占用"></span>
+              </strong>
+              <p id="concurrencySummaryText">当前执行中 2 / 3 路（天猫每槽内存上限 512MB，不同浏览器组并行调度）</p>
+            </div>
+            <div class="concurrency-item">
+              <strong>legacy 共享槽位（<span class="mono">jd</span> + <span class="mono">jackyun</span>）</strong>
+              <p>全部 12 条京东规则共用 <span class="mono">jd</span> 登录目录严格串行；吉客云（<span class="mono">jackyun</span>）登录目录独立，但在 helper 侧与 <span class="mono">jd</span> 共用 legacy 槽（00:10 错峰运行）。</p>
+            </div>
+            <div class="concurrency-item">
+              <strong>天猫 6 店独立并行组（<span class="mono">tmall-*</span>）</strong>
+              <p>每店独立浏览器组、独立 Profile 与调试端口；不同店铺可同时执行，互不阻塞，也与京东组并行。</p>
+            </div>
+          </div>
+          <div class="timeline-list" id="timelineList"></div>
+        </div>
+
+        <footer class="import-monitor-footer">
+          <span>规则来自 <span class="mono">backend/workflow/autoimport_rules.json</span>，状态实时读取任务表（只读 SELECT）；任务表完成不替代各业务批次行数与日期覆盖验收。</span>
+          <span>最近核查：12/07 11:32 · 下次自动刷新 30 秒</span>
+        </footer>
+      </section>
+    </section>
+  </div>
+
+  <!-- 规则详情右侧抽屉弹窗 -->
+  <dialog id="ruleDialog" class="import-rule-dialog" aria-labelledby="dialogTitle">
+    <header>
+      <div>
+        <span class="import-monitor-muted" id="dialogSubtitle">链路规则详情</span>
+        <h2 id="dialogTitle">—</h2>
+        <div class="import-monitor-muted" id="dialogEntityName">—</div>
+      </div>
+      <button type="button" class="secondary-button" id="closeDialogBtn">关闭</button>
+    </header>
+    <div class="import-rule-dialog-body" id="dialogBody"></div>
+    <footer id="dialogFooter"></footer>
+  </dialog>
+
+  <!-- 管理员重新排队二次确认弹窗 -->
+  <dialog id="requeueDialog" class="confirm-dialog" aria-labelledby="requeueTitle">
+    <header><h3 id="requeueTitle">确认重新排队</h3></header>
+    <div class="confirm-body" id="requeueBody"></div>
+    <footer>
+      <button type="button" class="secondary-button" id="cancelRequeueBtn">取消</button>
+      <button type="button" class="primary-button" id="confirmRequeueBtn">确认重新排队（演示）</button>
+    </footer>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      // 1. 静态主体与链路定义（严格对齐 origin/main backend/workflow/autoimport_rules.json，已隐藏 tmall_warehouse）
+      const ENTITIES = [
+        { key: "jackyun", name: "吉客云 ERP", platform: "ERP" },
+        { key: "jd_logistics", name: "京东入仓监控（事业部）", platform: "京东" },
+        { key: "jd-yiyong-director", name: "志高商用设备旗舰店", platform: "京东" },
+        { key: "jd-chudian-weizhang", name: "志高商用厨电旗舰店", platform: "京东" },
+        { key: "jd-cuizhiwang-dengweizhang", name: "志高商用洗碗机旗舰店", platform: "京东" },
+        { key: "jd-maidehao-operator1", name: "志高切肉机旗舰店", platform: "京东" },
+        { key: "tmall-yijiu", name: "志高亿玖专卖店", platform: "天猫" },
+        { key: "tmall-lili", name: "志高丽力专卖店", platform: "天猫" },
+        { key: "tmall-tuofeng", name: "志高拓丰专卖店", platform: "天猫" },
+        { key: "tmall-cuizhiwang", name: "志高炊之王专卖店", platform: "天猫" },
+        { key: "tmall-masitu", name: "志高马思图专卖店", platform: "天猫" },
+        { key: "tmall-yiyong", name: "志高亿用专卖店", platform: "天猫" }
+      ];
+
+      const CHAINS = [
+        {
+          key: "jackyun_daily", label: "吉客云 ERP · 五表", platform: "ERP", timeoutMinutes: 50,
+          slotNote: "独立吉客云登录目录，在 helper 侧与 jd 共用 legacy 槽（00:10 错峰运行）",
+          scopeRule: "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
+          resumeRule: "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
+          humanRule: "会话/DPAPI 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。"
+        },
+        {
+          key: "jd_logistics", label: "京东 · 入仓库存", platform: "京东", timeoutMinutes: 40,
+          slotNote: "归属 jd 浏览器组，与所有京东链路串行执行，共用 legacy 槽",
+          scopeRule: "按事业部范围采集库存流水、店铺商品、C 仓实时库存和 T-1 库存快照；实时库存与 T-1 快照均验真后触发缺货提醒。",
+          resumeRule: "四类来源独立记录业务状态；部分成功时下轮仅补跑未成功来源（实时与 T-1 配对提醒会在未完成提醒时一并复核）。",
+          humanRule: "命中 3 类登录凭据风险码（凭据被拒 / 账号锁定 / 提交结果未决）会额外标记 noAutoRetry 并暂停，切勿盲目重跑，需登录京麦核实后再重新排队。"
+        },
+        {
+          key: "jd_customer_service", label: "京东 · 客服聊天记录", platform: "京东", timeoutMinutes: 40,
+          slotNote: "归属 jd 浏览器组，四店错峰 20 分钟串行，共用 legacy 槽",
+          scopeRule: "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。",
+          resumeRule: "若部分日期导入成功记为 partial，下轮自动重试仅补跑缺失日期。",
+          humanRule: "京麦登录失效、验证码/滑块或店铺身份与注册表不符时暂停并钉钉告警，完成人工登录后重新排队。"
+        },
+        {
+          key: "jd_products", label: "京东 · 商品数据", platform: "京东", timeoutMinutes: 40,
+          slotNote: "归属 jd 浏览器组（已由旧四店共用拆分为 4 条独立店铺规则，组内串行）",
+          scopeRule: "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。",
+          resumeRule: "单店内的 3 个来源独立记录进度；某一项失败不影响已验真来源，下轮仅补跑未完成来源。",
+          humanRule: "触发登录或安全验证异常（JD_PRODUCTS_LOGIN_MANUAL_ACTION）时仅暂停该店，不影响其他 3 家京东店继续执行。"
+        },
+        {
+          key: "jd_market", label: "京东商智 · 市场榜单", platform: "京东", timeoutMinutes: 40,
+          slotNote: "归属 jd 浏览器组，使用洗碗机旗舰店受控账号，组内串行",
+          scopeRule: "覆盖商用净水、开水器、炒菜机、绞肉切片机、切菜机、洗碗机、磨粉粉碎机共 7 个行业类目，按缺失日分块下载并回查覆盖。",
+          resumeRule: "7 个类目各自独立记账；任一类目失败形成 partial，后续重试仅补跑未完成类目。",
+          humanRule: "商智登录态失效（JD_MARKET_LOGIN_MANUAL_ACTION）时暂停并推送钉钉，人工重新登录后重新排队。"
+        },
+        {
+          key: "jd_promotion", label: "京准通 · AI 推广", platform: "京东", timeoutMinutes: 40,
+          slotNote: "归属 jd 浏览器组，仅白名单 2 店（商用设备 / 切肉机）串行执行",
+          scopeRule: "按缺失日期逐日（每轮最多 31 天）从自定义报表「AI推广数据自动下载」导出 UTF-8 CSV，校验导入并回查精确批次；无缺口时零下载正常完成。",
+          resumeRule: "逐日落库；若中途某天失败标记 partial，下轮重试自动跳过已覆盖日期，从剩余缺失日继续。",
+          humanRule: "登录人工介入或下载中心任务无法唯一归属（禁止重复新建报表）时暂停并钉钉提醒，人工核查后重新排队。"
+        },
+        {
+          key: "tmall_daily", label: "天猫 · 商品、推广与主数据", platform: "天猫", timeoutMinutes: 40,
+          slotNote: "每店独立浏览器组（tmall-<店>）与独立线程槽，不同天猫店可并行（受全局 3 路并发约束）",
+          scopeRule: "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。",
+          resumeRule: "数据未出（SOURCE_NOT_READY）归类为普通失败，每 60 分钟自动重试至 23:00（不打扰钉钉，次日 7 日补缺兜底）。",
+          humanRule: "验证码/滑块、登录态失效、店铺身份不符或直连任务异常时，仅暂停本店并推送钉钉，其他天猫店不受影响。"
+        }
+      ];
+
+      const SOURCE_LABELS = {
+        products: "货品主数据",
+        inventory: "分仓库存",
+        inventory_age: "库龄",
+        sales: "销售明细",
+        combos: "组合装",
+        flow: "库存流水",
+        shop_products: "店铺商品",
+        realtime_inventory: "C仓实时库存",
+        inventory_snapshot: "T-1库存快照",
+        rolling_window: "滚动30天会话+LOG",
+        product_master: "商品主数据",
+        sku_daily: "SKU 分天",
+        spu_daily: "SPU 分天",
+        commercial_water_purifier: "商用净水设备",
+        commercial_water_boiler_milk_foamer: "商用开水器蒸气奶泡机",
+        commercial_cooking_machine: "商用炒菜机",
+        commercial_meat_cutter: "商用绞肉机切肉机切片机",
+        commercial_vegetable_cutter: "商用切菜机",
+        commercial_dishwasher: "商用洗碗机",
+        commercial_grinder_pulverizer: "商用磨粉机粉碎机",
+        daily_gap: "推广缺失日补齐",
+        product_daily: "生意参谋商品日",
+        promotion_daily: "阿里妈妈推广日"
+      };
+
+      // 2. 19 条真实规则 + 逼真合成的 2026-12-07 11:32 运行快照（全面展示所有典型状态）
+      function createInitialRules() {
+        return [
+          {
+            ruleKey: "jackyun-daily", chain: "jackyun_daily", entityKey: "jackyun", accountKey: "jackyun-main",
+            name: "吉客云五表接口导出导入", scheduleAt: "00:10", browserGroup: "jackyun",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 23 }, enabled: true,
+            sources: ["products", "inventory", "inventory_age", "sales", "combos"],
+            run: {
+              logicalRunId: "8f1d4a92-3c10-4b22-910a-0010jackyun01",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 00:10", finishedAt: "12/07 00:26", heartbeatAt: "12/07 00:26",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [
+                { seq: 1, startedAt: "00:10:04", finishedAt: "00:26:18", status: "finished", errorClass: "", counted: true, note: "五表全部校验并按依赖顺序导入回查通过" }
+              ],
+              sourceResults: [
+                { key: "products", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "erp-prod-20261207", err: "" },
+                { key: "inventory", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "inv-20261207", err: "" },
+                { key: "inventory_age", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "age-20261207", err: "" },
+                { key: "sales", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "sales-20261207-01", err: "" },
+                { key: "combos", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "combo-20261207", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-logistics-daily", chain: "jd_logistics", entityKey: "jd_logistics", accountKey: "jd-yiyong-director",
+            name: "京东物流四类数据下载导入", scheduleAt: "08:50", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["flow", "shop_products", "realtime_inventory", "inventory_snapshot"],
+            run: {
+              logicalRunId: "2a9e7c11-8812-4c9a-9f11-0850jdlog002",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 08:50", finishedAt: "12/07 08:57", heartbeatAt: "12/07 08:57",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [
+                { seq: 1, startedAt: "08:50:08", finishedAt: "08:57:12", status: "finished", errorClass: "", counted: true, note: "四类数据与缺货提醒投递均回查通过" }
+              ],
+              sourceResults: [
+                { key: "flow", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jdlog-flow-1207", err: "" },
+                { key: "shop_products", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jdlog-sku-1207", err: "" },
+                { key: "realtime_inventory", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jdlog-rt-1207", err: "" },
+                { key: "inventory_snapshot", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jdlog-snap-1207", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-cs-equipment-daily", chain: "jd_customer_service", entityKey: "jd-yiyong-director", accountKey: "jd-yiyong-director",
+            name: "志高商用设备旗舰店客服聊天记录（30天）", scheduleAt: "09:05", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["rolling_window"],
+            run: {
+              logicalRunId: "3b1c8f22-1042-4a2b-a801-0905jdcs0003",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 09:05", finishedAt: "12/07 09:11", heartbeatAt: "12/07 09:11",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "09:05:06", finishedAt: "09:11:22", status: "finished", errorClass: "", counted: true, note: "30天全部配对导入并回查通过" }],
+              sourceResults: [{ key: "rolling_window", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "cs-20261207-0911", err: "" }]
+            }
+          },
+          {
+            ruleKey: "jd-cs-chudian-daily", chain: "jd_customer_service", entityKey: "jd-chudian-weizhang", accountKey: "jd-chudian-weizhang",
+            name: "志高商用厨电旗舰店客服聊天记录（30天）", scheduleAt: "09:25", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["rolling_window"],
+            run: {
+              logicalRunId: "4c2d9a33-2043-4b3c-b902-0925jdcs0004",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 09:25", finishedAt: "12/07 09:30", heartbeatAt: "12/07 09:30",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "09:25:05", finishedAt: "09:30:41", status: "finished", errorClass: "", counted: true, note: "30天分天导入回查通过" }],
+              sourceResults: [{ key: "rolling_window", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "cs-20261207-0930", err: "" }]
+            }
+          },
+          {
+            ruleKey: "jd-cs-dishwasher-daily", chain: "jd_customer_service", entityKey: "jd-cuizhiwang-dengweizhang", accountKey: "jd-cuizhiwang-dengweizhang",
+            name: "志高商用洗碗机旗舰店客服聊天记录（30天）", scheduleAt: "09:45", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["rolling_window"],
+            run: {
+              logicalRunId: "5d3e0b44-3044-4c4d-ca03-0945jdcs0005",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 09:45", finishedAt: "12/07 09:50", heartbeatAt: "12/07 09:50",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "09:45:07", finishedAt: "09:50:19", status: "finished", errorClass: "", counted: true, note: "30天分天导入回查通过" }],
+              sourceResults: [{ key: "rolling_window", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "cs-20261207-0950", err: "" }]
+            }
+          },
+          {
+            ruleKey: "jd-products-equipment-daily", chain: "jd_products", entityKey: "jd-yiyong-director", accountKey: "jd-yiyong-director",
+            name: "志高商用设备旗舰店商品数据", scheduleAt: "10:00", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_master", "sku_daily", "spu_daily"],
+            run: {
+              logicalRunId: "6e4f1c55-4045-4d5e-db04-1000jdpr0006",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 10:00", finishedAt: "12/07 10:05", heartbeatAt: "12/07 10:05",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "10:00:05", finishedAt: "10:05:31", status: "finished", errorClass: "", counted: true, note: "SKU主数据、SKU分天、SPU分天均完成" }],
+              sourceResults: [
+                { key: "product_master", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-sku-1207-01", err: "" },
+                { key: "sku_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-skud-1207-01", err: "" },
+                { key: "spu_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-spud-1207-01", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-cs-cutmeat-daily", chain: "jd_customer_service", entityKey: "jd-maidehao-operator1", accountKey: "jd-maidehao-operator1",
+            name: "志高切肉机旗舰店客服聊天记录（30天）", scheduleAt: "10:05", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["rolling_window"],
+            run: {
+              logicalRunId: "7f5a2d66-5046-4e6f-ec05-1005jdcs0007",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 10:06", finishedAt: "12/07 10:10", heartbeatAt: "12/07 10:10",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [
+                { seq: 1, startedAt: "10:05:09", finishedAt: "10:05:10", status: "abandoned", errorClass: "ABANDONED_HELPER_BUSY", counted: false, note: "jd 组忙（设备店商品数据占用），5 分钟冷却不计重试次数" },
+                { seq: 2, startedAt: "10:06:02", finishedAt: "10:10:44", status: "finished", errorClass: "", counted: true, note: "30天分天导入回查通过" }
+              ],
+              sourceResults: [{ key: "rolling_window", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "cs-20261207-1010", err: "" }]
+            }
+          },
+          {
+            ruleKey: "jd-products-chudian-daily", chain: "jd_products", entityKey: "jd-chudian-weizhang", accountKey: "jd-chudian-weizhang",
+            name: "志高商用厨电旗舰店商品数据", scheduleAt: "10:06", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_master", "sku_daily", "spu_daily"],
+            run: {
+              logicalRunId: "8a6b3e77-6047-4f7a-fd06-1006jdpr0008",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 10:11", finishedAt: "12/07 10:16", heartbeatAt: "12/07 10:16",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "10:11:02", finishedAt: "10:16:15", status: "finished", errorClass: "", counted: true, note: "三项来源全部验真" }],
+              sourceResults: [
+                { key: "product_master", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-sku-1207-02", err: "" },
+                { key: "sku_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-skud-1207-02", err: "" },
+                { key: "spu_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-spud-1207-02", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-products-cutmeat-daily", chain: "jd_products", entityKey: "jd-maidehao-operator1", accountKey: "jd-maidehao-operator1",
+            name: "志高切肉机旗舰店商品数据", scheduleAt: "10:12", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_master", "sku_daily", "spu_daily"],
+            run: {
+              logicalRunId: "9b7c4f88-7048-4a8b-ae07-1012jdpr0009",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "needs_human", finalOutcome: "needs_human",
+              attemptCount: 1, startedAt: "12/07 10:16", finishedAt: "12/07 10:18", heartbeatAt: null,
+              nextRetryAt: null, lastErrorClass: "JD_PRODUCTS_LOGIN_MANUAL_ACTION", noAutoRetry: false,
+              humanActionHint: "已推送钉钉提醒：请打开切肉机旗舰店专用 Chromium Profile 完成滑块/短信验证后，点击「重新排队」。",
+              attempts: [
+                { seq: 1, startedAt: "10:16:28", finishedAt: "10:18:10", status: "needs_human", errorClass: "JD_PRODUCTS_LOGIN_MANUAL_ACTION", counted: true, note: "京麦登录触发短信安全验证，自动暂停并推送钉钉" }
+              ],
+              sourceResults: [
+                { key: "product_master", d: "fail", v: "no", i: "no", r: "no", biz: "gap_remaining", batchId: "", err: "JD_PRODUCTS_LOGIN_MANUAL_ACTION" },
+                { key: "sku_daily", d: "no", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" },
+                { key: "spu_daily", d: "no", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-products-dishwasher-daily", chain: "jd_products", entityKey: "jd-cuizhiwang-dengweizhang", accountKey: "jd-cuizhiwang-dengweizhang",
+            name: "志高商用洗碗机旗舰店商品数据", scheduleAt: "10:18", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_master", "sku_daily", "spu_daily"],
+            run: {
+              logicalRunId: "1c8d5a99-8049-4b9c-bf08-1018jdpr0010",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 10:19", finishedAt: "12/07 10:24", heartbeatAt: "12/07 10:24",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "10:19:03", finishedAt: "10:24:11", status: "finished", errorClass: "", counted: true, note: "三项来源全部验真（不受切肉机店暂停影响）" }],
+              sourceResults: [
+                { key: "product_master", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-sku-1207-04", err: "" },
+                { key: "sku_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-skud-1207-04", err: "" },
+                { key: "spu_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jd-spud-1207-04", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-market-ranking-daily", chain: "jd_market", entityKey: "jd-cuizhiwang-dengweizhang", accountKey: "jd-cuizhiwang-dengweizhang",
+            name: "京东商智市场榜单（7大类目）", scheduleAt: "10:30", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: [
+              "commercial_water_purifier", "commercial_water_boiler_milk_foamer", "commercial_cooking_machine",
+              "commercial_meat_cutter", "commercial_vegetable_cutter", "commercial_dishwasher", "commercial_grinder_pulverizer"
+            ],
+            run: {
+              logicalRunId: "2d9e6b00-9050-4c0d-ca09-1030jdmk0011",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "partial",
+              attemptCount: 1, startedAt: "12/07 10:30", finishedAt: "12/07 10:39", heartbeatAt: "12/07 10:39",
+              nextRetryAt: "12/07 11:39", lastErrorClass: "JD_MARKET_EXPORT_TIMEOUT", noAutoRetry: false, humanActionHint: "",
+              attempts: [
+                { seq: 1, startedAt: "10:30:05", finishedAt: "10:39:14", status: "partial", errorClass: "JD_MARKET_EXPORT_TIMEOUT", counted: true, note: "5 个类目已验真导入，2 个类目下载超时，60 分钟后仅补跑未完成类目" }
+              ],
+              sourceResults: [
+                { key: "commercial_water_purifier", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "mkt-1207-01", err: "" },
+                { key: "commercial_water_boiler_milk_foamer", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "mkt-1207-02", err: "" },
+                { key: "commercial_cooking_machine", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "mkt-1207-03", err: "" },
+                { key: "commercial_meat_cutter", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "mkt-1207-04", err: "" },
+                { key: "commercial_vegetable_cutter", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "mkt-1207-05", err: "" },
+                { key: "commercial_dishwasher", d: "fail", v: "no", i: "no", r: "no", biz: "gap_remaining", batchId: "", err: "JD_MARKET_EXPORT_TIMEOUT" },
+                { key: "commercial_grinder_pulverizer", d: "fail", v: "no", i: "no", r: "no", biz: "gap_remaining", batchId: "", err: "JD_MARKET_EXPORT_TIMEOUT" }
+              ]
+            }
+          },
+          {
+            ruleKey: "jd-promotion-equipment-daily", chain: "jd_promotion", entityKey: "jd-yiyong-director", accountKey: "jd-yiyong-director",
+            name: "志高商用设备旗舰店京准通 AI 推广", scheduleAt: "10:40", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["daily_gap"],
+            run: {
+              logicalRunId: "3e0f7c11-a051-4d1e-db10-1040jdpm0012",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 10:40", finishedAt: "12/07 10:44", heartbeatAt: "12/07 10:44",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "10:40:06", finishedAt: "10:44:29", status: "finished", errorClass: "", counted: true, note: "2026-12-06 推广数据导入回查通过" }],
+              sourceResults: [{ key: "daily_gap", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "jzt-eq-1207", err: "" }]
+            }
+          },
+          {
+            ruleKey: "jd-promotion-cutmeat-daily", chain: "jd_promotion", entityKey: "jd-maidehao-operator1", accountKey: "jd-maidehao-operator1",
+            name: "志高切肉机旗舰店京准通 AI 推广", scheduleAt: "10:50", browserGroup: "jd",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["daily_gap"],
+            run: {
+              logicalRunId: "4f1a8d22-b052-4e2f-ec11-1050jdpm0013",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "running", finalOutcome: "",
+              attemptCount: 1, startedAt: "12/07 11:28", finishedAt: null, heartbeatAt: "12/07 11:32",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "11:28:11", finishedAt: null, status: "running", errorClass: "", counted: true, note: "正在生成并下载京准通自定义报表（心跳正常）" }],
+              sourceResults: [{ key: "daily_gap", d: "run", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" }]
+            }
+          },
+          {
+            ruleKey: "tmall-yijiu-daily", chain: "tmall_daily", entityKey: "tmall-yijiu", accountKey: "tmall-yijiu",
+            name: "志高亿玖专卖店（商品·推广·货品）", scheduleAt: "11:00", browserGroup: "tmall-yijiu",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_daily", "promotion_daily", "product_master"],
+            run: {
+              logicalRunId: "5a2b9e33-c053-4f3a-fd12-1100tmal0014",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "finished",
+              attemptCount: 1, startedAt: "12/07 11:00", finishedAt: "12/07 11:08", heartbeatAt: "12/07 11:08",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [{ seq: 1, startedAt: "11:00:05", finishedAt: "11:08:40", status: "finished", errorClass: "", counted: true, note: "商品日、推广日与每日货品主数据均完成" }],
+              sourceResults: [
+                { key: "product_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "tm-yj-pd-1207", err: "" },
+                { key: "promotion_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "tm-yj-pm-1207", err: "" },
+                { key: "product_master", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "tm-yj-ms-1207", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "tmall-lili-daily", chain: "tmall_daily", entityKey: "tmall-lili", accountKey: "tmall-lili",
+            name: "志高丽力专卖店（商品·推广·货品）", scheduleAt: "11:10", browserGroup: "tmall-lili",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_daily", "promotion_daily", "product_master"],
+            run: {
+              logicalRunId: "6b3c0f44-d054-4a4b-ae13-1110tmal0015",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "finished", finalOutcome: "partial",
+              attemptCount: 1, startedAt: "12/07 11:10", finishedAt: "12/07 11:17", heartbeatAt: "12/07 11:17",
+              nextRetryAt: "12/07 12:17", lastErrorClass: "SOURCE_NOT_READY", noAutoRetry: false, humanActionHint: "",
+              attempts: [
+                { seq: 1, startedAt: "11:10:04", finishedAt: "11:17:22", status: "partial", errorClass: "SOURCE_NOT_READY", counted: true, note: "商品日与货品主数据已验真；阿里妈妈推广日暂未出数，按普通失败每小时自动重试至 23:00" }
+              ],
+              sourceResults: [
+                { key: "product_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "tm-ll-pd-1207", err: "" },
+                { key: "promotion_daily", d: "fail", v: "no", i: "no", r: "no", biz: "gap_remaining", batchId: "", err: "SOURCE_NOT_READY" },
+                { key: "product_master", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "tm-ll-ms-1207", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "tmall-tuofeng-daily", chain: "tmall_daily", entityKey: "tmall-tuofeng", accountKey: "tmall-tuofeng",
+            name: "志高拓丰专卖店（商品·推广·货品）", scheduleAt: "11:20", browserGroup: "tmall-tuofeng",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_daily", "promotion_daily", "product_master"],
+            run: {
+              logicalRunId: "7c4d1a55-e055-4b5c-bf14-1120tmal0016",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "needs_human", finalOutcome: "needs_human",
+              attemptCount: 1, startedAt: "12/07 11:20", finishedAt: "12/07 11:22", heartbeatAt: null,
+              nextRetryAt: null, lastErrorClass: "MANUAL_ACTION_CAPTCHA", noAutoRetry: false,
+              humanActionHint: "已推送钉钉提醒：拓丰专卖店千牛/生意参谋触发滑块验证，请在本店专用 Chromium 完成验证后点击「重新排队」。",
+              attempts: [
+                { seq: 1, startedAt: "11:20:06", finishedAt: "11:22:08", status: "needs_human", errorClass: "MANUAL_ACTION_CAPTCHA", counted: true, note: "触发安全滑块验证，已暂停并推送钉钉（不影响其他天猫店）" }
+              ],
+              sourceResults: [
+                { key: "product_daily", d: "fail", v: "no", i: "no", r: "no", biz: "gap_remaining", batchId: "", err: "MANUAL_ACTION_CAPTCHA" },
+                { key: "promotion_daily", d: "no", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" },
+                { key: "product_master", d: "no", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "tmall-cuizhiwang-daily", chain: "tmall_daily", entityKey: "tmall-cuizhiwang", accountKey: "tmall-cuizhiwang",
+            name: "志高炊之王专卖店（商品·推广·货品）", scheduleAt: "11:30", browserGroup: "tmall-cuizhiwang",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_daily", "promotion_daily", "product_master"],
+            run: {
+              logicalRunId: "8d5e2b66-f056-4c6d-ca15-1130tmal0017",
+              planDate: "2026-12-07", triggerSource: "schedule", overallStatus: "running", finalOutcome: "",
+              attemptCount: 1, startedAt: "12/07 11:30", finishedAt: null, heartbeatAt: "12/07 11:32",
+              nextRetryAt: null, lastErrorClass: "", noAutoRetry: false, humanActionHint: "",
+              attempts: [
+                { seq: 1, startedAt: "11:30:05", finishedAt: null, status: "running", errorClass: "", counted: true, note: "已完成商品日导入，正在下载阿里妈妈推广日（与京东切肉机店并行运行）" }
+              ],
+              sourceResults: [
+                { key: "product_daily", d: "ok", v: "ok", i: "ok", r: "ok", biz: "verified", batchId: "tm-czw-pd-1207", err: "" },
+                { key: "promotion_daily", d: "run", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" },
+                { key: "product_master", d: "no", v: "no", i: "no", r: "no", biz: "not_started", batchId: "", err: "" }
+              ]
+            }
+          },
+          {
+            ruleKey: "tmall-masitu-daily", chain: "tmall_daily", entityKey: "tmall-masitu", accountKey: "tmall-masitu",
+            name: "志高马思图专卖店（商品·推广·货品）", scheduleAt: "11:40", browserGroup: "tmall-masitu",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_daily", "promotion_daily", "product_master"],
+            run: null // 未到点（当前演示时刻 11:32）
+          },
+          {
+            ruleKey: "tmall-yiyong-daily", chain: "tmall_daily", entityKey: "tmall-yiyong", accountKey: "tmall-yiyong",
+            name: "志高亿用专卖店（商品·推广·货品）", scheduleAt: "11:50", browserGroup: "tmall-yiyong",
+            retry: { intervalMinutes: 60, until: "23:00", maxAttempts: 6 }, enabled: true,
+            sources: ["product_daily", "promotion_daily", "product_master"],
+            run: null // 未到点（当前演示时刻 11:32）
+          }
+        ];
+      }
+
+      // 昨天历史记录示例（供“任务队列运行记录”切换日期时查看）
+      const YESTERDAY_RUNS = [
+        { ruleKey: "jackyun-daily", chain: "jackyun_daily", entityKey: "jackyun", name: "吉客云五表接口导出导入", scheduleAt: "00:10", browserGroup: "jackyun", status: "finished", progress: "5 / 5 项", attempts: "1 / 23", timeInfo: "12/06 00:25 完成", err: "—" },
+        { ruleKey: "jd-logistics-daily", chain: "jd_logistics", entityKey: "jd_logistics", name: "京东物流四类数据下载导入", scheduleAt: "08:50", browserGroup: "jd", status: "finished", progress: "4 / 4 项", attempts: "1 / 6", timeInfo: "12/06 08:56 完成", err: "—" },
+        { ruleKey: "jd-market-ranking-daily", chain: "jd_market", entityKey: "jd-cuizhiwang-dengweizhang", name: "京东商智市场榜单（7大类目）", scheduleAt: "10:30", browserGroup: "jd", status: "finished", progress: "7 / 7 项", attempts: "2 / 6", timeInfo: "12/06 11:42 重试完成", err: "第1次网络超时，第2次补齐" }
+      ];
+
+      // 3. 全局页面状态
+      let rules = createInitialRules();
+      const state = {
+        section: "chains",          // files | history | chains
+        historySub: "queue",        // queue | batches | logistics
+        chainView: "matrix",        // matrix | timeline
+        role: "admin",              // admin | operator
+        platform: "全部",
+        group: "全部",
+        onlyAbnormal: false,
+        summaryBucket: "all",       // all | completed | active | partial | needs_human | failed | not_due
+        queueDate: "2026-12-07",
+        queueChain: "",
+        queueStatus: "",
+        queueGroup: "",
+        queueRuleFocus: "",
+        expandedRunId: null,
+        selectedRuleKey: null,
+        pendingRequeueRuleKey: null
+      };
+
+      const chainMap = Object.fromEntries(CHAINS.map(c => [c.key, c]));
+      const entityMap = Object.fromEntries(ENTITIES.map(e => [e.key, e]));
+
+      // 4. 状态分类助手
+      function classifyRule(rule) {
+        if (!rule.enabled) return { bucket: "disabled", label: "已停用", tone: "neutral" };
+        if (!rule.run) return { bucket: "not_due", label: "未到点", tone: "neutral" };
+        const st = rule.run.overallStatus;
+        const fo = rule.run.finalOutcome;
+        if (st === "needs_human") return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
+        if (st === "running") return { bucket: "active", label: "执行中", tone: "pending" };
+        if (st === "pending_claim" || st === "queued") return { bucket: "active", label: "排队待认领", tone: "pending" };
+        if (st === "finished" && fo === "partial") return { bucket: "partial", label: "部分完成 · 待重试", tone: "warning" };
+        if (st === "finished") return { bucket: "completed", label: "今日已完成", tone: "success" };
+        if (st === "failed") {
+          const exhausted = rule.run.attemptCount >= rule.retry.maxAttempts;
+          return { bucket: "failed", label: exhausted ? "失败 · 重试已满" : "失败 · 待重试", tone: "danger" };
+        }
+        return { bucket: "failed", label: "状态未知", tone: "neutral" };
+      }
+
+      function sourceStats(rule) {
+        const total = rule.sources.length;
+        if (!rule.run) return { total, done: 0, failed: 0, running: 0 };
+        const res = rule.run.sourceResults || [];
+        return {
+          total,
+          done: res.filter(r => r.biz === "verified").length,
+          failed: res.filter(r => r.d === "fail" || r.biz === "gap_remaining").length,
+          running: res.filter(r => r.d === "run").length
+        };
+      }
+
+      function groupBadgeClass(bg) {
+        if (bg === "jd") return "is-jd";
+        if (bg === "jackyun") return "is-jackyun";
+        return "is-tmall";
+      }
+
+      function groupDisplayText(bg) {
+        if (bg === "jd") return "组: jd · 串行(legacy)";
+        if (bg === "jackyun") return "组: jackyun · legacy槽";
+        return `组: ${bg} · 独立并行`;
+      }
+
+      function matchesGroupFilter(bg, filterVal) {
+        if (!filterVal || filterVal === "全部") return true;
+        if (filterVal === "tmall") return bg.startsWith("tmall-");
+        return bg === filterVal;
+      }
+
+      function isAbnormalBucket(bucket) {
+        return ["needs_human", "failed", "partial"].includes(bucket);
+      }
+
+      function progressSummaryLine(rule) {
+        const cls = classifyRule(rule);
+        const s = sourceStats(rule);
+        if (cls.bucket === "not_due") return `预计今日 ${rule.scheduleAt} 自动入队`;
+        if (cls.bucket === "completed") return `${rule.run.finishedAt} 完成（第 ${rule.run.attemptCount} 次 · ${s.done}/${s.total} 项）`;
+        if (cls.bucket === "active") {
+          if (rule.run.overallStatus === "running") return `第 ${rule.run.attemptCount}/${rule.retry.maxAttempts} 次 · ${rule.run.startedAt} 开始（${s.done}/${s.total} 项）`;
+          return `已进入队列 · 等待 10 秒轮询认领`;
+        }
+        if (cls.bucket === "partial") return `已完成 ${s.done}/${s.total} 项 · 预计 ${rule.run.nextRetryAt || "下轮"} 重试`;
+        if (cls.bucket === "needs_human") return `已暂停并推送钉钉 · ${rule.run.lastErrorClass}`;
+        if (cls.bucket === "failed") return rule.run.nextRetryAt ? `第 ${rule.run.attemptCount}/${rule.retry.maxAttempts} 次失败 · 预计 ${rule.run.nextRetryAt} 重试` : `已达当日重试上限 · ${rule.run.lastErrorClass}`;
+        return "—";
+      }
+
+      function showToast(msg) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.classList.add("show");
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => el.classList.remove("show"), 3000);
+      }
+
+      // 5. 渲染顶部大盘统计
+      function renderSummary() {
+        const counts = { all: rules.length, completed: 0, active: 0, partial: 0, needs_human: 0, failed: 0, not_due: 0 };
+        rules.forEach(r => {
+          const b = classifyRule(r).bucket;
+          if (counts[b] !== undefined) counts[b]++;
+        });
+        document.getElementById("navNeedsHumanBadge").textContent = String(counts.needs_human);
+        document.getElementById("navNeedsHumanBadge").classList.toggle("hidden", counts.needs_human === 0);
+        document.getElementById("subNeedsHumanBadge").textContent = String(counts.needs_human);
+        document.getElementById("subNeedsHumanBadge").classList.toggle("hidden", counts.needs_human === 0);
+
+        const chips = [
+          { key: "all", label: "全部启用规则", value: counts.all, cls: "" },
+          { key: "completed", label: "今日已完成", value: counts.completed, cls: "is-success" },
+          { key: "active", label: "执行中 / 排队", value: counts.active, cls: "is-pending" },
+          { key: "partial", label: "部分完成 · 待重试", value: counts.partial, cls: "is-warning" },
+          { key: "needs_human", label: "需人工介入", value: counts.needs_human, cls: "is-danger" },
+          { key: "failed", label: "失败", value: counts.failed, cls: "is-danger" },
+          { key: "not_due", label: "未到点", value: counts.not_due, cls: "" }
+        ];
+        const strip = document.getElementById("summaryStrip");
+        strip.innerHTML = chips.map(c =>
+          `<button type="button" class="summary-chip ${c.cls} ${state.summaryBucket === c.key ? "active" : ""}" data-bucket="${c.key}">
+            <span>${c.label}</span><b>${c.value}</b>
+          </button>`
+        ).join("");
+        strip.querySelectorAll("button").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const key = btn.getAttribute("data-bucket");
+            state.summaryBucket = state.summaryBucket === key ? "all" : key;
+            if (state.summaryBucket !== "all") state.onlyAbnormal = false;
+            syncFilterControls();
+            renderChainsSection();
+          });
+        });
+      }
+
+      function getFilteredRules() {
+        return rules.filter(r => {
+          const ent = entityMap[r.entityKey];
+          const cls = classifyRule(r);
+          if (state.platform !== "全部" && ent.platform !== state.platform) return false;
+          if (!matchesGroupFilter(r.browserGroup, state.group)) return false;
+          if (state.onlyAbnormal && !isAbnormalBucket(cls.bucket)) return false;
+          if (state.summaryBucket !== "all" && cls.bucket !== state.summaryBucket) return false;
+          return true;
+        });
+      }
+
+      // 6. 渲染矩阵视图
+      function renderMatrix() {
+        const filteredRules = getFilteredRules();
+        const visibleChains = CHAINS.filter(c => state.platform === "全部" || c.platform === state.platform);
+        const visibleEntities = ENTITIES.filter(e => {
+          if (state.platform !== "全部" && e.platform !== state.platform) return false;
+          if (state.onlyAbnormal || state.summaryBucket !== "all" || state.group !== "全部") {
+            return filteredRules.some(r => r.entityKey === e.key);
+          }
+          return true;
+        });
+
+        const head = document.getElementById("matrixHead");
+        head.innerHTML = `
+          <tr>
+            <th rowspan="2" scope="col">吉客云 / 店铺 / 事业部主体</th>
+            <th colspan="${visibleChains.length}" scope="colgroup" class="import-matrix-group">后端任务表链路（7 条生产链路 · 19 条独立规则）</th>
+          </tr>
+          <tr>
+            ${visibleChains.map(c => `<th scope="col"><strong>${c.label}</strong><small>超时上限 ${c.timeoutMinutes} 分钟</small></th>`).join("")}
+          </tr>
+        `;
+
+        const body = document.getElementById("matrixBody");
+        if (!visibleEntities.length) {
+          body.innerHTML = `<tr><td colspan="${visibleChains.length + 1}" style="text-align:center;padding:32px;color:var(--ink-2)">当前筛选条件下没有匹配的规则。</td></tr>`;
+          return;
+        }
+
+        body.innerHTML = visibleEntities.map(entity => {
+          const cells = visibleChains.map(chain => {
+            const matched = filteredRules.filter(r => r.chain === chain.key && r.entityKey === entity.key);
+            if (!matched.length) {
+              const hasConfigured = rules.some(r => r.chain === chain.key && r.entityKey === entity.key);
+              if (hasConfigured) return `<td><span class="import-monitor-muted">已筛选隐藏</span></td>`;
+              const text = entity.platform === chain.platform ? "未配置" : "—";
+              return `<td><span class="import-monitor-muted">${text}</span></td>`;
+            }
+            return `<td>${matched.map(rule => {
+              const cls = classifyRule(rule);
+              const cellTone = cls.bucket === "needs_human" || cls.bucket === "failed" ? "is-alert" : cls.bucket === "partial" ? "is-partial" : cls.bucket === "active" ? "is-running" : "";
+              return `
+                <div class="import-rule-cell ${cellTone}">
+                  <span class="import-run-badge is-${cls.tone}">${cls.label}</span>
+                  <div class="cell-progress">${progressSummaryLine(rule)}</div>
+                  <div class="cell-schedule">每日 ${rule.scheduleAt} · ${rule.retry.intervalMinutes}m重试至 ${rule.retry.until}（≤${rule.retry.maxAttempts}次）</div>
+                  <span class="group-tag ${groupBadgeClass(rule.browserGroup)}">${groupDisplayText(rule.browserGroup)}</span>
+                  <div class="cell-footer">
+                    <button type="button" class="text-button" data-open-rule="${rule.ruleKey}">查看规则与进度 →</button>
+                    ${(cls.bucket === "needs_human" || cls.bucket === "failed") && state.role === "admin"
+                      ? `<button type="button" class="danger-button" data-quick-requeue="${rule.ruleKey}">重新排队</button>` : ""}
+                  </div>
+                </div>
+              `;
+            }).join("")}</td>`;
+          }).join("");
+          return `<tr><th scope="row"><strong>${entity.name}</strong><small>${entity.platform}</small></th>${cells}</tr>`;
+        }).join("");
+
+        bindRuleCardActions(body);
+      }
+
+      // 7. 渲染排程时间轴视图（用户决定 1）
+      function renderTimeline() {
+        const runningRules = rules.filter(r => r.run && r.run.overallStatus === "running");
+        const dotsEl = document.getElementById("concurrencyDots");
+        dotsEl.innerHTML = [0, 1, 2].map(i => `<span class="slot-dot ${i < runningRules.length ? "busy" : ""}"></span>`).join("");
+        document.getElementById("concurrencySummaryText").textContent = runningRules.length
+          ? `当前执行中 ${runningRules.length} / 3 路：${runningRules.map(r => `${entityMap[r.entityKey].name}（${r.browserGroup}）`).join("、")}`
+          : "当前执行中 0 / 3 路，空闲槽位充足";
+
+        const filtered = getFilteredRules().slice().sort((a, b) => a.scheduleAt.localeCompare(b.scheduleAt));
+        const list = document.getElementById("timelineList");
+        if (!filtered.length) {
+          list.innerHTML = `<div style="text-align:center;padding:32px;color:var(--ink-2)">当前筛选条件下没有匹配的排程规则。</div>`;
+          return;
+        }
+
+        list.innerHTML = filtered.map(rule => {
+          const cls = classifyRule(rule);
+          const ent = entityMap[rule.entityKey];
+          const ch = chainMap[rule.chain];
+          const st = sourceStats(rule);
+          const cardCls = cls.bucket === "needs_human" || cls.bucket === "failed" ? "is-alert" : cls.bucket === "partial" ? "is-partial" : cls.bucket === "active" ? "is-running" : cls.bucket === "completed" ? "is-done" : "";
+
+          const segs = rule.sources.map(sk => {
+            const sr = rule.run?.sourceResults?.find(x => x.key === sk);
+            if (!sr) return `<span class="source-seg" title="${SOURCE_LABELS[sk] || sk}：未开始"></span>`;
+            const c = sr.biz === "verified" ? "is-verified" : sr.d === "run" ? "is-running" : (sr.d === "fail" || sr.biz === "gap_remaining") ? "is-failed" : "";
+            return `<span class="source-seg ${c}" title="${SOURCE_LABELS[sk] || sk}：${sr.err || sr.biz}"></span>`;
+          }).join("");
+
+          return `
+            <article class="timeline-card ${cardCls}">
+              <div class="timeline-time">${rule.scheduleAt}<small>北京时间</small></div>
+              <div class="timeline-main">
+                <strong>${ent.name} · ${ch.label}</strong>
+                <div class="timeline-meta">
+                  <span class="group-tag ${groupBadgeClass(rule.browserGroup)}">${groupDisplayText(rule.browserGroup)}</span>
+                  <span class="mono">${rule.ruleKey}</span>
+                  <span>重试：每${rule.retry.intervalMinutes}m 至 ${rule.retry.until}（≤${rule.retry.maxAttempts}次）</span>
+                </div>
+              </div>
+              <div class="source-bar-wrap">
+                <div class="source-bar-label">
+                  <span>来源进度</span>
+                  <strong>${st.done} / ${st.total} 项验真</strong>
+                </div>
+                <div class="source-bar">${segs}</div>
+                <div class="import-monitor-muted" style="font-size:12px">${progressSummaryLine(rule)}</div>
+              </div>
+              <div class="timeline-right">
+                <span class="import-run-badge is-${cls.tone}">${cls.label}</span>
+                <div class="timeline-right-actions">
+                  ${(cls.bucket === "needs_human" || cls.bucket === "failed") && state.role === "admin"
+                    ? `<button type="button" class="danger-button" data-quick-requeue="${rule.ruleKey}">重新排队</button>` : ""}
+                  <button type="button" class="text-button" data-open-rule="${rule.ruleKey}">规则详情 →</button>
+                </div>
+              </div>
+            </article>
+          `;
+        }).join("");
+
+        bindRuleCardActions(list);
+      }
+
+      function bindRuleCardActions(container) {
+        container.querySelectorAll("[data-open-rule]").forEach(btn => {
+          btn.addEventListener("click", () => openRuleDialog(btn.getAttribute("data-open-rule")));
+        });
+        container.querySelectorAll("[data-quick-requeue]").forEach(btn => {
+          btn.addEventListener("click", () => openRequeueDialog(btn.getAttribute("data-quick-requeue")));
+        });
+      }
+
+      function renderChainsSection() {
+        renderSummary();
+        document.getElementById("view-matrix").classList.toggle("hidden", state.chainView !== "matrix");
+        document.getElementById("view-timeline").classList.toggle("hidden", state.chainView !== "timeline");
+        document.getElementById("btnViewMatrix").classList.toggle("active", state.chainView === "matrix");
+        document.getElementById("btnViewTimeline").classList.toggle("active", state.chainView === "timeline");
+        document.getElementById("btnViewMatrix").setAttribute("aria-pressed", String(state.chainView === "matrix"));
+        document.getElementById("btnViewTimeline").setAttribute("aria-pressed", String(state.chainView === "timeline"));
+        renderMatrix();
+        renderTimeline();
+      }
+
+      // 8. 规则详情弹窗（4 区块设计）
+      function openRuleDialog(ruleKey) {
+        const rule = rules.find(r => r.ruleKey === ruleKey);
+        if (!rule) return;
+        state.selectedRuleKey = ruleKey;
+        const ch = chainMap[rule.chain];
+        const ent = entityMap[rule.entityKey];
+        const cls = classifyRule(rule);
+        const s = sourceStats(rule);
+
+        document.getElementById("dialogSubtitle").textContent = `链路规则详情 · ${rule.ruleKey}`;
+        document.getElementById("dialogTitle").textContent = `${ch.label}`;
+        document.getElementById("dialogEntityName").textContent = `${ent.name}（${ent.platform} · 绑定账号 ${rule.accountKey}）`;
+
+        const sourceRows = rule.sources.map(sk => {
+          const sr = rule.run?.sourceResults?.find(x => x.key === sk);
+          const phase = (val, text) => `<span class="phase-dot ${val === "ok" ? "ok" : val === "fail" ? "fail" : val === "run" ? "run" : ""}">${text}</span>`;
+          const bizMap = { verified: "已验真", gap_remaining: "有缺口/待补", partial: "部分完成", not_started: "未开始" };
+          return `
+            <tr>
+              <td><strong>${SOURCE_LABELS[sk] || sk}</strong><div class="mono" style="color:var(--ink-2)">${sk}</div></td>
+              <td><div class="phase-dots">${phase(sr?.d, "下载")}${phase(sr?.v, "校验")}${phase(sr?.i, "导入")}${phase(sr?.r, "回查")}</div></td>
+              <td>${sr ? (bizMap[sr.biz] || sr.biz) : "未开始"}</td>
+              <td class="mono">${sr?.err ? `<span style="color:var(--color-danger)">${sr.err}</span>` : (sr?.batchId || "—")}</td>
+            </tr>
+          `;
+        }).join("");
+
+        const humanBanner = cls.bucket === "needs_human"
+          ? `<div class="rule-callout"><strong>需要人工处理：</strong>${rule.run.humanActionHint}</div>`
+          : cls.bucket === "partial"
+            ? `<div class="rule-callout is-info"><strong>部分完成自动续跑：</strong>已完成 ${s.done}/${s.total} 项；系统将在 <strong>${rule.run.nextRetryAt}</strong> 自动重试，且只补跑未成功来源。</div>`
+            : "";
+
+        document.getElementById("dialogBody").innerHTML = `
+          ${humanBanner}
+
+          <section class="dialog-section">
+            <div class="dialog-section-title">
+              <span>A. 规则配置（静态权威契约）</span>
+              <span class="group-tag ${groupBadgeClass(rule.browserGroup)}">${groupDisplayText(rule.browserGroup)}</span>
+            </div>
+            <dl class="import-run-facts">
+              <div><dt>规则名称 / 键</dt><dd>${rule.name}<div class="mono" style="color:var(--ink-2)">${rule.ruleKey}</div></dd></div>
+              <div><dt>调度时间（北京时间）</dt><dd>每日 <strong>${rule.scheduleAt}</strong> 自动创建逻辑任务</dd></div>
+              <div><dt>自动重试策略</dt><dd>间隔 ${rule.retry.intervalMinutes} 分钟 · 截止 ${rule.retry.until} · 当日最多 <strong>${rule.retry.maxAttempts}</strong> 次<div style="font-size:12px;color:var(--ink-2);margin-top:2px">抢锁放弃冷却 5m 不计次数；超 15m 无心跳自动回收计次数</div></dd></div>
+              <div><dt>并发与单次超时</dt><dd>单次上限 ${ch.timeoutMinutes} 分钟<div style="font-size:12px;color:var(--ink-2);margin-top:2px">${ch.slotNote}</div></dd></div>
+            </dl>
+          </section>
+
+          <section class="dialog-section">
+            <div class="dialog-section-title">
+              <span>B. 今日运行态与数据源进度（2026-12-07）</span>
+              <span class="import-run-badge is-${cls.tone}">${cls.label}</span>
+            </div>
+            <dl class="import-run-facts" style="margin-bottom:14px">
+              <div><dt>逻辑运行 ID</dt><dd class="mono">${rule.run ? rule.run.logicalRunId.slice(0, 18) + "…" : "今日尚未创建（未到点）"}</dd></div>
+              <div><dt>尝试次数 / 触发来源</dt><dd>${rule.run ? `${rule.run.attemptCount} / ${rule.retry.maxAttempts} 次 · 定时调度` : `0 / ${rule.retry.maxAttempts} 次`}</dd></div>
+              <div><dt>最近开始 / 结束</dt><dd>${rule.run ? `${rule.run.startedAt || "—"} / ${rule.run.finishedAt || "运行中"}` : "—"}</dd></div>
+              <div><dt>最近心跳 / 下次重试</dt><dd>${rule.run ? `${rule.run.heartbeatAt || "—"} / ${rule.run.nextRetryAt || "无"}` : `今日 ${rule.scheduleAt} 入队`}</dd></div>
+            </dl>
+            <table class="mini-table">
+              <thead><tr><th>数据来源</th><th>四阶段状态</th><th>业务状态</th><th>批次 ID / 错误码</th></tr></thead>
+              <tbody>${sourceRows}</tbody>
+            </table>
+          </section>
+
+          <section class="dialog-section">
+            <div class="dialog-section-title"><span>C. 业务范围与异常分级规则</span></div>
+            <ul class="rule-bullets">
+              <li><strong>采集范围：</strong>${ch.scopeRule}</li>
+              <li><strong>断点续跑：</strong>${ch.resumeRule}</li>
+              <li><strong>需人工介入边界：</strong>${ch.humanRule}</li>
+            </ul>
+          </section>
+
+          <details class="import-rule-provenance">
+            <summary>D. 配置来源与核验边界</summary>
+            <p>配置文件：<span class="mono">backend/workflow/autoimport_rules.json</span> · 后端链路：<span class="mono">${rule.chain}</span></p>
+            <p>配置随发版生效，本弹窗今日状态只读查询任务表，不替代「运行记录 › 业务报表批次」的落库行数与日期覆盖验收。</p>
+          </details>
+        `;
+
+        const canRequeue = (cls.bucket === "needs_human" || cls.bucket === "failed") && state.role === "admin";
+        document.getElementById("dialogFooter").innerHTML = `
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button type="button" class="secondary-button" id="dialogGoQueueBtn">在运行记录查看任务队列明细 →</button>
+            <button type="button" class="secondary-button" id="dialogGoBatchesBtn">查看业务导入批次</button>
+          </div>
+          <div>
+            ${canRequeue
+              ? `<button type="button" class="primary-button" id="dialogRequeueBtn">管理员重新排队</button>`
+              : (cls.bucket === "needs_human" || cls.bucket === "failed")
+                ? `<span class="import-monitor-muted">仅管理员可执行重新排队</span>`
+                : `<span class="import-monitor-muted">后端任务表运行 · 无需 n8n</span>`}
+          </div>
+        `;
+
+        document.getElementById("dialogGoQueueBtn").addEventListener("click", () => {
+          document.getElementById("ruleDialog").close();
+          jumpToQueueRecord(rule.ruleKey);
+        });
+        document.getElementById("dialogGoBatchesBtn").addEventListener("click", () => {
+          document.getElementById("ruleDialog").close();
+          switchSection("history");
+          switchHistorySub("batches");
+        });
+        const rqBtn = document.getElementById("dialogRequeueBtn");
+        if (rqBtn) rqBtn.addEventListener("click", () => openRequeueDialog(rule.ruleKey));
+
+        document.getElementById("ruleDialog").showModal();
+      }
+
+      // 9. 渲染「运行记录 › 任务队列运行记录」（用户决定 2）
+      function renderQueueTable() {
+        document.getElementById("queueRoleHint").textContent = state.role === "admin"
+          ? "当前为管理员（admin）：可对「需人工 / 失败」任务执行重新排队"
+          : "当前为操作员（operator）：只读查看，重新排队按钮仅对管理员开放";
+
+        const body = document.getElementById("queueTableBody");
+        const meta = document.getElementById("queueCountMeta");
+
+        if (state.queueDate !== "2026-12-07") {
+          meta.textContent = `2026-12-06 历史示例 · 共 ${YESTERDAY_RUNS.length} 条记录`;
+          body.innerHTML = YESTERDAY_RUNS.map(item => `
+            <tr>
+              <td><span class="import-monitor-muted">—</span></td>
+              <td class="mono">12/06 ${item.scheduleAt}</td>
+              <td><strong>${entityMap[item.entityKey].name}</strong><div class="import-monitor-muted">${chainMap[item.chain].label} · <span class="mono">${item.ruleKey}</span></div></td>
+              <td><span class="group-tag ${groupBadgeClass(item.browserGroup)}">${item.browserGroup}</span></td>
+              <td><span class="import-run-badge is-success">已完成</span></td>
+              <td class="mono">${item.progress}</td>
+              <td class="mono">${item.attempts}</td>
+              <td class="mono">${item.timeInfo}</td>
+              <td class="import-monitor-muted">${item.err}</td>
+              <td class="import-monitor-muted">历史归档</td>
+            </tr>
+          `).join("");
+          return;
+        }
+
+        const activeRuns = rules.filter(r => r.run !== null).filter(r => {
+          const cls = classifyRule(r);
+          if (state.queueRuleFocus && r.ruleKey !== state.queueRuleFocus) return false;
+          if (state.queueChain && r.chain !== state.queueChain) return false;
+          if (!matchesGroupFilter(r.browserGroup, state.queueGroup || "全部")) return false;
+          if (state.queueStatus) {
+            if (state.queueStatus === "partial" && cls.bucket !== "partial") return false;
+            else if (state.queueStatus === "finished" && cls.bucket !== "completed") return false;
+            else if (state.queueStatus === "pending_claim" && r.run.overallStatus !== "pending_claim") return false;
+            else if (["needs_human", "failed", "running"].includes(state.queueStatus) && r.run.overallStatus !== state.queueStatus) return false;
+          }
+          return true;
+        });
+
+        // 优先把需人工、失败、部分完成、执行中排在前面，便于运营第一时间处理
+        const order = { needs_human: 0, failed: 1, partial: 2, active: 3, completed: 4 };
+        activeRuns.sort((a, b) => (order[classifyRule(a).bucket] ?? 9) - (order[classifyRule(b).bucket] ?? 9) || a.scheduleAt.localeCompare(b.scheduleAt));
+
+        const hasFilter = Boolean(state.queueChain || state.queueStatus || state.queueGroup || state.queueRuleFocus);
+        document.getElementById("clearQueueFiltersBtn").classList.toggle("hidden", !hasFilter);
+        meta.textContent = `2026-12-07 已生成逻辑任务 ${rules.filter(r => r.run).length} 条 · 当前显示 ${activeRuns.length} 条${state.queueRuleFocus ? `（已定位规则：${state.queueRuleFocus}）` : ""}`;
+
+        if (!activeRuns.length) {
+          body.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:30px;color:var(--ink-2)">当前筛选条件下没有任务队列记录。</td></tr>`;
+          return;
+        }
+
+        body.innerHTML = activeRuns.map(rule => {
+          const cls = classifyRule(rule);
+          const ent = entityMap[rule.entityKey];
+          const ch = chainMap[rule.chain];
+          const st = sourceStats(rule);
+          const expanded = state.expandedRunId === rule.run.logicalRunId;
+          const canRequeue = cls.bucket === "needs_human" || cls.bucket === "failed";
+
+          const attemptRows = (rule.run.attempts || []).map(a => `
+            <tr>
+              <td class="mono">#${a.seq}</td>
+              <td class="mono">${a.startedAt} → ${a.finishedAt || "运行中"}</td>
+              <td>${a.counted ? "计入次数" : "不计次数（锁忙）"}</td>
+              <td class="mono">${a.errorClass || "—"}</td>
+              <td>${a.note}</td>
+            </tr>
+          `).join("");
+
+          const srcRows = rule.sources.map(sk => {
+            const sr = rule.run.sourceResults.find(x => x.key === sk);
+            return `
+              <tr>
+                <td><strong>${SOURCE_LABELS[sk] || sk}</strong></td>
+                <td>${sr?.biz || "not_started"}</td>
+                <td class="mono">${sr?.err ? `<span style="color:var(--color-danger)">${sr.err}</span>` : (sr?.batchId || "—")}</td>
+              </tr>
+            `;
+          }).join("");
+
+          return `
+            <tr class="${expanded ? "import-run-expanded" : ""}">
+              <td><button type="button" class="import-expand-button" data-toggle-expand="${rule.run.logicalRunId}" aria-expanded="${expanded}">${expanded ? "−" : "+"}</button></td>
+              <td class="mono">12/07 ${rule.scheduleAt}<div class="import-monitor-muted">定时触发</div></td>
+              <td>
+                <strong>${ent.name}</strong>
+                <div class="import-monitor-muted">${ch.label} · <span class="mono">${rule.ruleKey}</span></div>
+              </td>
+              <td><span class="group-tag ${groupBadgeClass(rule.browserGroup)}">${rule.browserGroup}</span></td>
+              <td><span class="import-run-badge is-${cls.tone}">${cls.label}</span></td>
+              <td class="mono"><strong>${st.done} / ${st.total}</strong> 项验真</td>
+              <td class="mono">${rule.run.attemptCount} / ${rule.retry.maxAttempts}</td>
+              <td class="mono">${rule.run.finishedAt ? `结束 ${rule.run.finishedAt}` : `开始 ${rule.run.startedAt || "待认领"}`}${rule.run.nextRetryAt ? `<div style="color:var(--color-warning)">下次 ${rule.run.nextRetryAt}</div>` : ""}</td>
+              <td>${rule.run.lastErrorClass ? `<div class="import-run-failure"><span class="mono">${rule.run.lastErrorClass}</span><div>${rule.run.humanActionHint || "普通可重试异常，自动补跑"}</div></div>` : `<span class="import-monitor-muted">—</span>`}</td>
+              <td>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  ${canRequeue
+                    ? `<button type="button" class="danger-button" data-queue-requeue="${rule.ruleKey}" ${state.role !== "admin" ? "disabled title='仅管理员可重新排队'" : ""}>重新排队</button>`
+                    : `<button type="button" class="text-button" data-queue-open-rule="${rule.ruleKey}">看规则</button>`}
+                </div>
+              </td>
+            </tr>
+            ${expanded ? `
+              <tr>
+                <td colspan="10" class="import-run-detail">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+                    <div>
+                      <strong>逻辑任务 ID：</strong><span class="mono">${rule.run.logicalRunId}</span>
+                      <span style="margin-left:16px"><strong>最近心跳：</strong>${rule.run.heartbeatAt || "无"}</span>
+                      <span style="margin-left:16px"><strong>凭据风险禁自动重试：</strong>${rule.run.noAutoRetry ? "是（noAutoRetry）" : "否"}</span>
+                    </div>
+                    <button type="button" class="text-button" data-queue-open-rule="${rule.ruleKey}">打开完整链路规则详情 →</button>
+                  </div>
+                  <div class="detail-grid-2">
+                    <div class="sub-card">
+                      <h4>执行尝试记录（AutomationAttempt）<span>共 ${rule.run.attempts.length} 条</span></h4>
+                      <table class="mini-table">
+                        <thead><tr><th>序号</th><th>时间</th><th>计数</th><th>错误码</th><th>说明</th></tr></thead>
+                        <tbody>${attemptRows}</tbody>
+                      </table>
+                    </div>
+                    <div class="sub-card">
+                      <h4>数据源明细（AutomationModuleResult）<span>${st.done} / ${st.total} 已验真</span></h4>
+                      <table class="mini-table">
+                        <thead><tr><th>数据源</th><th>业务状态</th><th>批次 ID / 错误码</th></tr></thead>
+                        <tbody>${srcRows}</tbody>
+                      </table>
+                    </div>
+                  </div>
+                </td>
+              </tr>
+            ` : ""}
+          `;
+        }).join("");
+
+        body.querySelectorAll("[data-toggle-expand]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const id = btn.getAttribute("data-toggle-expand");
+            state.expandedRunId = state.expandedRunId === id ? null : id;
+            renderQueueTable();
+          });
+        });
+        body.querySelectorAll("[data-queue-requeue]").forEach(btn => {
+          btn.addEventListener("click", () => openRequeueDialog(btn.getAttribute("data-queue-requeue")));
+        });
+        body.querySelectorAll("[data-queue-open-rule]").forEach(btn => {
+          btn.addEventListener("click", () => openRuleDialog(btn.getAttribute("data-queue-open-rule")));
+        });
+      }
+
+      // 10. 管理员重新排队演示交互
+      function openRequeueDialog(ruleKey) {
+        if (state.role !== "admin") {
+          showToast("仅管理员（admin）可执行重新排队。");
+          return;
+        }
+        const rule = rules.find(r => r.ruleKey === ruleKey);
+        if (!rule || !rule.run) return;
+        state.pendingRequeueRuleKey = ruleKey;
+        const ent = entityMap[rule.entityKey];
+        const ch = chainMap[rule.chain];
+        document.getElementById("requeueBody").innerHTML = `
+          <p>即将对 <strong>${ent.name} · ${ch.label}</strong>（<span class="mono">${rule.ruleKey}</span>）执行重新排队：</p>
+          <ul class="rule-bullets" style="margin-top:8px">
+            <li>任务状态将从 <strong>${classifyRule(rule).label}</strong> 切回 <strong>排队待认领（pending_claim）</strong>；</li>
+            <li>清除心跳与 <span class="mono">noAutoRetry</span> 标记，等待调度器下一次 10 秒轮询认领；</li>
+            <li><strong>仅重跑未成功的数据来源</strong>，已验真来源不会重复导入。</li>
+          </ul>
+          <p style="margin-top:10px;color:var(--ink-2)">（本页为静态方案稿，点击确认仅更新页面演示状态，不调用后端接口。）</p>
+        `;
+        document.getElementById("requeueDialog").showModal();
+      }
+
+      function executeDemoRequeue() {
+        const rule = rules.find(r => r.ruleKey === state.pendingRequeueRuleKey);
+        document.getElementById("requeueDialog").close();
+        if (!rule || !rule.run) return;
+        rule.run.overallStatus = "pending_claim";
+        rule.run.finalOutcome = "";
+        rule.run.heartbeatAt = null;
+        rule.run.noAutoRetry = false;
+        rule.run.nextRetryAt = "10 秒内认领";
+        rule.run.attempts.push({
+          seq: rule.run.attempts.length + 1,
+          startedAt: "11:32:18",
+          finishedAt: null,
+          status: "pending_claim",
+          errorClass: "",
+          counted: false,
+          note: "管理员已点击重新排队，等待调度器认领（演示）"
+        });
+        if (document.getElementById("ruleDialog").open) document.getElementById("ruleDialog").close();
+        renderChainsSection();
+        renderQueueTable();
+        showToast(`已将「${entityMap[rule.entityKey].name}」重新排队，等待调度器认领（演示状态已同步）`);
+      }
+
+      // 11. 页签切换与联动
+      function switchSection(section) {
+        state.section = section;
+        document.querySelectorAll(".subnav[aria-label='数据导入工作区'] button").forEach(b => {
+          const active = b.getAttribute("data-section") === section;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", String(active));
+        });
+        ["files", "history", "chains"].forEach(id => {
+          document.getElementById(`section-${id}`).classList.toggle("hidden", id !== section);
+        });
+        if (section === "history") renderQueueTable();
+        if (section === "chains") renderChainsSection();
+      }
+
+      function switchHistorySub(sub) {
+        state.historySub = sub;
+        document.querySelectorAll(".outlet-subnav button").forEach(b => {
+          const active = b.getAttribute("data-history-sub") === sub;
+          b.classList.toggle("active", active);
+          b.setAttribute("aria-selected", String(active));
+        });
+        ["queue", "batches", "logistics"].forEach(id => {
+          document.getElementById(`history-${id}`).classList.toggle("hidden", id !== sub);
+        });
+      }
+
+      function jumpToQueueRecord(ruleKey) {
+        const rule = rules.find(r => r.ruleKey === ruleKey);
+        state.queueDate = "2026-12-07";
+        state.queueChain = rule ? rule.chain : "";
+        state.queueStatus = "";
+        state.queueGroup = "";
+        state.queueRuleFocus = rule && rule.run ? ruleKey : "";
+        state.expandedRunId = rule?.run?.logicalRunId || null;
+        document.getElementById("queueDateFilter").value = state.queueDate;
+        document.getElementById("queueChainFilter").value = state.queueChain;
+        document.getElementById("queueStatusFilter").value = state.queueStatus;
+        document.getElementById("queueGroupFilter").value = state.queueGroup;
+        switchSection("history");
+        switchHistorySub("queue");
+        if (!rule?.run) showToast("该规则今日尚未到点入队，已定位到同链路记录。");
+      }
+
+      function syncFilterControls() {
+        document.getElementById("platformFilter").value = state.platform;
+        document.getElementById("groupFilter").value = state.group;
+        document.getElementById("onlyAbnormalToggle").checked = state.onlyAbnormal;
+        document.getElementById("onlyAbnormalWrap").classList.toggle("checked", state.onlyAbnormal);
+      }
+
+      // 12. 初始化事件绑定
+      const queueChainSelect = document.getElementById("queueChainFilter");
+      queueChainSelect.innerHTML = `<option value="">全部链路</option>` + CHAINS.map(c => `<option value="${c.key}">${c.label}</option>`).join("");
+
+      document.querySelectorAll(".subnav[aria-label='数据导入工作区'] button").forEach(btn => {
+        btn.addEventListener("click", () => switchSection(btn.getAttribute("data-section")));
+      });
+      document.querySelectorAll(".outlet-subnav button").forEach(btn => {
+        btn.addEventListener("click", () => switchHistorySub(btn.getAttribute("data-history-sub")));
+      });
+
+      document.getElementById("btnViewMatrix").addEventListener("click", () => { state.chainView = "matrix"; renderChainsSection(); });
+      document.getElementById("btnViewTimeline").addEventListener("click", () => { state.chainView = "timeline"; renderChainsSection(); });
+      document.getElementById("platformFilter").addEventListener("change", e => { state.platform = e.target.value; renderChainsSection(); });
+      document.getElementById("groupFilter").addEventListener("change", e => { state.group = e.target.value; renderChainsSection(); });
+      document.getElementById("onlyAbnormalToggle").addEventListener("change", e => {
+        state.onlyAbnormal = e.target.checked;
+        if (state.onlyAbnormal) state.summaryBucket = "all";
+        syncFilterControls();
+        renderChainsSection();
+      });
+
+      document.getElementById("queueDateFilter").addEventListener("change", e => { state.queueDate = e.target.value; state.queueRuleFocus = ""; renderQueueTable(); });
+      document.getElementById("queueChainFilter").addEventListener("change", e => { state.queueChain = e.target.value; state.queueRuleFocus = ""; renderQueueTable(); });
+      document.getElementById("queueStatusFilter").addEventListener("change", e => { state.queueStatus = e.target.value; state.queueRuleFocus = ""; renderQueueTable(); });
+      document.getElementById("queueGroupFilter").addEventListener("change", e => { state.queueGroup = e.target.value; state.queueRuleFocus = ""; renderQueueTable(); });
+      document.getElementById("clearQueueFiltersBtn").addEventListener("click", () => {
+        state.queueChain = ""; state.queueStatus = ""; state.queueGroup = ""; state.queueRuleFocus = "";
+        document.getElementById("queueChainFilter").value = "";
+        document.getElementById("queueStatusFilter").value = "";
+        document.getElementById("queueGroupFilter").value = "";
+        renderQueueTable();
+      });
+      document.getElementById("backToChainsBtn").addEventListener("click", () => switchSection("chains"));
+      document.getElementById("goQueueFromBatchesBtn").addEventListener("click", () => switchHistorySub("queue"));
+
+      document.getElementById("closeDialogBtn").addEventListener("click", () => document.getElementById("ruleDialog").close());
+      document.getElementById("cancelRequeueBtn").addEventListener("click", () => document.getElementById("requeueDialog").close());
+      document.getElementById("confirmRequeueBtn").addEventListener("click", executeDemoRequeue);
+
+      document.getElementById("roleSelect").addEventListener("change", e => {
+        state.role = e.target.value;
+        renderChainsSection();
+        renderQueueTable();
+        showToast(state.role === "admin" ? "已切换为管理员视角（可重新排队）" : "已切换为操作员视角（重新排队只读）");
+      });
+
+      document.getElementById("resetDemoBtn").addEventListener("click", () => {
+        rules = createInitialRules();
+        state.platform = "全部"; state.group = "全部"; state.onlyAbnormal = false; state.summaryBucket = "all";
+        state.queueDate = "2026-12-07"; state.queueChain = ""; state.queueStatus = ""; state.queueGroup = ""; state.queueRuleFocus = "";
+        state.expandedRunId = null;
+        syncFilterControls();
+        document.getElementById("queueDateFilter").value = "2026-12-07";
+        document.getElementById("queueChainFilter").value = "";
+        document.getElementById("queueStatusFilter").value = "";
+        document.getElementById("queueGroupFilter").value = "";
+        renderChainsSection();
+        renderQueueTable();
+        showToast("已重置为初始合成演示快照");
+      });
+
+      // 首次渲染
+      renderChainsSection();
+      renderQueueTable();
+    })();
+  </script>
+</body>
+</html>
