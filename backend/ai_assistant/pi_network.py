@@ -429,7 +429,10 @@ def image_generate(args, principal, request_id, *, operation, grant):
         # -- audited with a clear, specific code rather than the generic
         # dispatch_unknown space.py's own tick() uses for a lease timeout.
         with mutation():
-            m.AiSpaceDispatchResults.objects.get_or_create(dispatch=dispatch, defaults={"status": "failed", "error_code": "pi_operation_canceled"})
+            m.AiSpaceDispatchResults.objects.get_or_create(dispatch=dispatch, defaults={"status": "failed", "error_code": "pi_operation_canceled",
+                # The paid call already succeeded; keep its cost in the ledger.
+                "usage_json": canonical(usage), "estimated_cost_cents": price_cents,
+                "price_version": digest(canonical(pricing))[:12] if price_cents is not None else ""})
             audit(principal, request_id, "image_generate", "failed", arguments=arguments, error_code="pi_operation_canceled", surface="pi_business")
         raise
     return {"schemaVersion": 1, "kind": "image_generate", "fileId": saved.id, "fileName": file_name,
@@ -559,10 +562,22 @@ def _shrink_to_gateway_budget(result):
         # Leave room for every other fixed field in the envelope by sizing
         # the cut against the full serialized result, not just the text
         # field's own bytes.
-        overhead = len(canonical({**shrunk, "text": ""}).encode("utf-8"))
-        shrunk["text"], _ = _truncate_utf8(shrunk["text"], max(0, GATEWAY_RESULT_BUDGET - overhead))
+        overhead = len(canonical({**shrunk, "text": "", "truncated": True}).encode("utf-8"))
+        budget = max(0, GATEWAY_RESULT_BUDGET - overhead)
         shrunk["truncated"] = True
-        return shrunk
+        # JSON escaping can expand quotes/backslashes/control characters, so
+        # re-measure the serialized result and keep cutting until it fits.
+        text = shrunk["text"]
+        while True:
+            text, _ = _truncate_utf8(text, budget)
+            shrunk["text"] = text
+            size = len(canonical(shrunk).encode("utf-8"))
+            if size <= GATEWAY_RESULT_BUDGET or not text:
+                return shrunk
+            raw = len(text.encode("utf-8"))
+            # Scale by the observed expansion ratio so heavy escaping does not
+            # cut the text to nothing; strictly smaller each pass, so it ends.
+            budget = min(raw - 1, raw * max(0, GATEWAY_RESULT_BUDGET - overhead) // max(1, size - overhead))
     return result
 
 

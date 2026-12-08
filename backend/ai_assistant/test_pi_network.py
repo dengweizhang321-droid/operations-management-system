@@ -817,6 +817,15 @@ class PiNetworkToolsTests(TestCase):
         self.assertNotIn("resultOmitted", summarized)
         self.assertGreater(len(summarized.get("results", [])), 0)
 
+    def test_web_fetch_shrink_accounts_for_json_escaping(self):
+        from .policy import canonical as to_canonical
+        for char in ('"', chr(92), chr(10), chr(1)):
+            result = {"kind": "web_fetch", "url": "https://example.invalid/", "text": char * 30000, "untrusted": True}
+            shrunk = network._shrink_to_gateway_budget(result)
+            self.assertLessEqual(len(to_canonical(shrunk).encode("utf-8")), network.GATEWAY_RESULT_BUDGET)
+            self.assertGreater(len(shrunk["text"]), 0)
+            self.assertTrue(shrunk["truncated"])
+
     def test_web_fetch_result_never_omitted_even_with_maximum_text(self):
         op = self.running(self.admin, network={"search": False, "fetch": True, "image": False})
         long_text = "测" * 90000
