@@ -81,6 +81,18 @@ _PII_PATTERN = re.compile(
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"  # email
 )
 _PROVIDER_DEFAULT_BASE_URL = {"bocha": "https://api.bochaai.com/v1/web-search", "tavily": "https://api.tavily.com/search"}
+# pi_workspace.result_summary()'s own ceiling for the whole tool-result
+# envelope (pi_gateway._tool()/pi_codex.mcp() both call it with 40_000) is
+# a hard cutoff that replaces the entire body with {"resultOmitted": true,
+# ...} once canonical(result) exceeds it -- and that fallback's own
+# metadata allowlist does not recognize this module's "results"/"text"
+# keys at all (only "sources", a different tool-result shape), so crossing
+# that ceiling here would drop every result to a useless, content-free
+# receipt. GATEWAY_RESULT_BUDGET leaves headroom under 40_000 so this
+# module's own _shrink_to_gateway_budget() (L2, coordinator review) always
+# finishes comfortably inside result_summary's own ceiling even after this
+# module's normal per-field truncation above.
+GATEWAY_RESULT_BUDGET = 36_000
 
 
 def _truncate_utf8(value, maximum):
@@ -201,13 +213,16 @@ def _tavily_search(base_url, key, query, count):
 
 
 def web_search(args, principal, request_id):
-    fields(args, {"query"}, {"query"})
-    query = text(args["query"], "query", MAX_QUERY_CHARS)
-    if _PII_PATTERN.search(query):
-        error = AiError("搜索内容包含可能的手机号、身份证号或邮箱，已拒绝发往外部搜索服务", "access_denied", 403)
-        error.pre_dispatch = True
-        raise error
+    # F1 (coordinator review): fields()/text() here raise before any
+    # dispatch too (an over-long query, an extra argument the model
+    # invented) -- previously unmarked, so a model mistake like that would
+    # have frozen the whole operation instead of settling as an ordinary
+    # tool error.
     try:
+        fields(args, {"query"}, {"query"})
+        query = text(args["query"], "query", MAX_QUERY_CHARS)
+        if _PII_PATTERN.search(query):
+            raise AiError("搜索内容包含可能的手机号、身份证号或邮箱，已拒绝发往外部搜索服务", "access_denied", 403)
         provider, base_url, key = _search_credentials()
     except AiError as error:
         error.pre_dispatch = True
@@ -220,6 +235,12 @@ def web_search(args, principal, request_id):
         with mutation():
             audit(principal, request_id, "web_search", "failed", arguments={"queryDigest": digest(query), "provider": provider},
                 error_code=error.code, surface="pi_business")
+        # F3 (coordinator review): unlike image_generate's paid dispatch,
+        # a search request writes nothing and pays nothing -- a provider
+        # timeout, HTTP error or malformed response here never leaves an
+        # effect this gateway cannot prove is undone, so it is always safe
+        # to report as a known, retry-safe refusal instead of freezing.
+        error.pre_dispatch = True
         raise
     truncated_any = False
     results = []
@@ -236,8 +257,15 @@ def web_search(args, principal, request_id):
 
 
 def web_fetch(args, principal, request_id):
-    fields(args, {"url"}, {"url"})
-    raw_url = text(args["url"], "url", 4096)
+    # F1 (coordinator review): fields()/text() here raise before any
+    # dispatch too (a missing/extra argument the model invented) --
+    # previously unmarked.
+    try:
+        fields(args, {"url"}, {"url"})
+        raw_url = text(args["url"], "url", 4096)
+    except AiError as error:
+        error.pre_dispatch = True
+        raise
     with mutation(principal):
         audit(principal, request_id, "web_fetch", "started", arguments={"urlDigest": digest(raw_url)}, surface="pi_business")
     try:
@@ -293,23 +321,28 @@ def _image_dispatch_budget(profile_id):
 
 def image_generate(args, principal, request_id, *, operation, grant):
     from . import space
-    fields(args, {"modelProfileId", "prompt", "size"}, {"prompt"})
-    prompt = text(args["prompt"], "prompt", space.LIMITS["maximumPromptCharacters"])
-    # The user, not the model, chooses the image model and size (composer's
-    # own picker, frozen into this operation's network.imageProfileId/
-    # imageSize at prompt() time). modelProfileId/size are optional in the
-    # tool call: the server always uses the operation's own authorized
-    # values. If the model restates them anyway (for transparency), they
-    # must match exactly; a mismatched restatement is rejected before any
-    # paid dispatch rather than silently overridden.
-    if "modelProfileId" in args and identifier(args["modelProfileId"], "modelProfileId") != grant["imageProfileId"]:
-        error = AiError("本轮生图模型已由用户在界面选定，模型不能更改", "access_denied", 403)
+    # F1 (coordinator review): fields()/text()/identifier()/choice() here
+    # all raise before any dispatch too -- previously unmarked except for
+    # the two explicit mismatch checks below, so a plain argument mistake
+    # (missing prompt, an extra field, a malformed size string) would have
+    # frozen the whole operation instead of settling as an ordinary tool
+    # error. The user, not the model, chooses the image model and size
+    # (composer's own picker, frozen into this operation's
+    # network.imageProfileId/imageSize at prompt() time). modelProfileId/
+    # size are optional in the tool call: the server always uses the
+    # operation's own authorized values. If the model restates them anyway
+    # (for transparency), they must match exactly; a mismatched restatement
+    # is rejected before any paid dispatch rather than silently overridden.
+    try:
+        fields(args, {"modelProfileId", "prompt", "size"}, {"prompt"})
+        prompt = text(args["prompt"], "prompt", space.LIMITS["maximumPromptCharacters"])
+        if "modelProfileId" in args and identifier(args["modelProfileId"], "modelProfileId") != grant["imageProfileId"]:
+            raise AiError("本轮生图模型已由用户在界面选定，模型不能更改", "access_denied", 403)
+        if "size" in args and choice(args["size"], space.SIZES, "size") != grant["imageSize"]:
+            raise AiError("本轮生图尺寸已由用户在界面选定，模型不能更改", "access_denied", 403)
+    except AiError as error:
         error.pre_dispatch = True
-        raise error
-    if "size" in args and choice(args["size"], space.SIZES, "size") != grant["imageSize"]:
-        error = AiError("本轮生图尺寸已由用户在界面选定，模型不能更改", "access_denied", 403)
-        error.pre_dispatch = True
-        raise error
+        raise
     profile_id, size = grant["imageProfileId"], grant["imageSize"]
     try:
         with mutation(principal):
@@ -348,26 +381,57 @@ def image_generate(args, principal, request_id, *, operation, grant):
         with mutation():
             m.AiSpaceDispatchResults.objects.get_or_create(dispatch=dispatch, defaults={"status": "failed", "error_code": error.code})
             audit(principal, request_id, "image_generate", "failed", arguments=arguments, error_code=error.code, surface="pi_business")
-        # A failure after the paid call started is never pre_dispatch: the
-        # provider may have been billed even though no usable PNG came back,
-        # so this operation must still freeze rather than settle as a known,
-        # retry-safe refusal.
+        # L3 (coordinator review): space.generate_image()'s own credential
+        # decryption (provider.ProviderCredentialError, "本地凭证解析在任何
+        # 供应商请求之前失败" -- diagnostics.requestStarted is always False
+        # for this one) happens before the HTTP request it would otherwise
+        # send ever goes out, so it is exactly as safe to report as a known
+        # refusal as this function's own pre-dispatch checks above. Every
+        # other AiError from this call (the real paid HTTP request itself,
+        # or a malformed/incomplete response after it) keeps freezing: the
+        # provider may already have been billed even though no usable PNG
+        # came back, so this operation must not settle as a known,
+        # retry-safe refusal when that is true.
+        from .provider import ProviderCredentialError
+        if isinstance(error, ProviderCredentialError):
+            error.pre_dispatch = True
         raise
     pricing = _agent_image_pricing_from_environment().get(profile.id, {})
     price_cents = pricing.get(size)
     from . import pi_service as service
     file_name = f"agent-image-{uid('img')[-12:]}.png"
-    with mutation(principal):
-        session = service.get_session(operation.session_id, principal, lock=True)
-        m.AiSpaceDispatchResults.objects.create(dispatch=dispatch, status="succeeded", usage_json=canonical(usage),
-            estimated_cost_cents=price_cents, price_version=digest(canonical(pricing))[:12] if price_cents is not None else "")
-        saved = service.save_file(session, operation, uid("pi-file-req"), file_name, "image/png", raw, direction="output",
-            manifest={"generatedByAi": True, "reviewRequired": True, "source": "image_generate",
-                "modelProfileId": profile.id, "size": size, "width": width, "height": height})
-        profile.last_success_at = timezone.now()
-        profile.save(update_fields=["last_success_at"])
-        audit(principal, request_id, "image_generate", "succeeded", arguments=arguments,
-            result={"fileId": saved.id, "width": width, "height": height, "estimatedCostCents": price_cents}, surface="pi_business")
+    try:
+        with mutation(principal):
+            # L1 (coordinator review): re-checks the operation is still the
+            # live one before saving a byte or recording success, the same
+            # way pi_exports.py's own save-file mutation calls
+            # principal_for_work(op) right before its session lock + save --
+            # the paid call above can take long enough for the operation to
+            # have been stopped, frozen, or superseded by a new generation
+            # in the meantime, and this result must never attach to a tree
+            # state that is no longer current.
+            service.principal_for_work(operation)
+            session = service.get_session(operation.session_id, principal, lock=True)
+            m.AiSpaceDispatchResults.objects.create(dispatch=dispatch, status="succeeded", usage_json=canonical(usage),
+                estimated_cost_cents=price_cents, price_version=digest(canonical(pricing))[:12] if price_cents is not None else "")
+            saved = service.save_file(session, operation, uid("pi-file-req"), file_name, "image/png", raw, direction="output",
+                manifest={"generatedByAi": True, "reviewRequired": True, "source": "image_generate",
+                    "modelProfileId": profile.id, "size": size, "width": width, "height": height})
+            profile.last_success_at = timezone.now()
+            profile.save(update_fields=["last_success_at"])
+            audit(principal, request_id, "image_generate", "succeeded", arguments=arguments,
+                result={"fileId": saved.id, "width": width, "height": height, "estimatedCostCents": price_cents}, surface="pi_business")
+    except service.PiWorkCanceled as error:
+        # The operation is no longer current: the generated bytes are
+        # discarded (never saved as a file attached to a stale generation),
+        # but the receipt this call already reserved still needs a terminal
+        # result row so it never reads as a dispatch stuck "started" forever
+        # -- audited with a clear, specific code rather than the generic
+        # dispatch_unknown space.py's own tick() uses for a lease timeout.
+        with mutation():
+            m.AiSpaceDispatchResults.objects.get_or_create(dispatch=dispatch, defaults={"status": "failed", "error_code": "pi_operation_canceled"})
+            audit(principal, request_id, "image_generate", "failed", arguments=arguments, error_code="pi_operation_canceled", surface="pi_business")
+        raise
     return {"schemaVersion": 1, "kind": "image_generate", "fileId": saved.id, "fileName": file_name,
         "width": width, "height": height, "estimatedCostCents": price_cents, "generatedByAi": True, "reviewRequired": True}
 
@@ -390,7 +454,7 @@ def authorized(operation):
     return value
 
 
-def authorization_hint(operation):
+def authorization_hint(operation, *, plan_mode=False):
     """The one shared system-text fragment both pi_gateway._model() (Pi) and
     pi_codex.model_relay() (Codex) append when this operation's network
     grant is active, so the two engines never drift onto two independently-
@@ -402,7 +466,15 @@ def authorization_hint(operation):
     not this function), consistent with _strip_network_tools() already
     keeping these three tool names out of a subagent's own declared catalog
     -- a subagent is never told it is authorized because it never is.
+
+    `plan_mode=True` (F2, coordinator review) mirrors
+    pi_gateway.network_admission()'s own plan-mode exclusion from the
+    model-visible catalog: telling the model it is "authorized" for a tool
+    it cannot actually see declared would be actively misleading, so the
+    hint stays empty for exactly as long as the catalog does.
     """
+    if plan_mode:
+        return ""
     grant = authorized(operation)
     if not any(grant[key] for key in ("search", "fetch", "image")):
         return ""
@@ -457,6 +529,43 @@ def validate_network_grant(value, principal, *, shop_selection=None):
     return value
 
 
+def _shrink_to_gateway_budget(result):
+    """L2 (coordinator review): a final, defensive check right before
+    run_command() returns -- independent of this module's own per-field
+    truncation above, which is sized for the common case, not proven to
+    always land under GATEWAY_RESULT_BUDGET for every combination (e.g.
+    MAX_RESULTS snippets each at MAX_SNIPPET_BYTES, plus long titles/URLs).
+    Shrinks progressively (drop snippets, then trim titles, then drop
+    trailing results) rather than ever letting result_summary's own
+    resultOmitted fallback engage -- that fallback's metadata allowlist
+    does not recognize this module's "results"/"text" keys at all, so
+    reaching it here would silently return a content-free receipt instead
+    of a readable, visibly-shrunk answer.
+    """
+    if len(canonical(result).encode("utf-8")) <= GATEWAY_RESULT_BUDGET:
+        return result
+    if result.get("kind") == "web_search" and isinstance(result.get("results"), list):
+        shrunk = dict(result)
+        items = [{**item, "snippet": "", "truncated": True} for item in shrunk["results"]]
+        shrunk["results"], shrunk["truncated"] = items, True
+        if len(canonical(shrunk).encode("utf-8")) <= GATEWAY_RESULT_BUDGET:
+            return shrunk
+        while items and len(canonical({**shrunk, "results": items}).encode("utf-8")) > GATEWAY_RESULT_BUDGET:
+            items = items[:-1]
+        shrunk["results"], shrunk["returned"] = items, len(items)
+        return shrunk
+    if result.get("kind") == "web_fetch" and isinstance(result.get("text"), str):
+        shrunk = dict(result)
+        # Leave room for every other fixed field in the envelope by sizing
+        # the cut against the full serialized result, not just the text
+        # field's own bytes.
+        overhead = len(canonical({**shrunk, "text": ""}).encode("utf-8"))
+        shrunk["text"], _ = _truncate_utf8(shrunk["text"], max(0, GATEWAY_RESULT_BUDGET - overhead))
+        shrunk["truncated"] = True
+        return shrunk
+    return result
+
+
 def run_command(name, args, operation, principal, request_id):
     grant = authorized(operation)
     if ((name == "web_search" and not grant["search"])
@@ -466,11 +575,13 @@ def run_command(name, args, operation, principal, request_id):
         error.pre_dispatch = True
         raise error
     if name == "web_search":
-        return web_search(args, principal, request_id)
-    if name == "web_fetch":
-        return web_fetch(args, principal, request_id)
-    if name == "image_generate":
-        return image_generate(args, principal, request_id, operation=operation, grant=grant)
-    error = AiError("工具不存在", "not_found", 404)
-    error.pre_dispatch = True
-    raise error
+        result = web_search(args, principal, request_id)
+    elif name == "web_fetch":
+        result = web_fetch(args, principal, request_id)
+    elif name == "image_generate":
+        result = image_generate(args, principal, request_id, operation=operation, grant=grant)
+    else:
+        error = AiError("工具不存在", "not_found", 404)
+        error.pre_dispatch = True
+        raise error
+    return _shrink_to_gateway_budget(result)

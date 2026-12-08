@@ -561,6 +561,21 @@ def prompt(session_id, payload, principal):
     # already hides every pi_business-surface tool from that environment's
     # catalog regardless of this grant, so storing "granted" here would only
     # ever sit stored-but-inert against what the model can actually call.
+    # F2(a) (coordinator review): also rejected outright in plan mode, but
+    # only when the payload actually asks for at least one flag -- an
+    # all-false (or absent) `network` is already a no-op everywhere else
+    # and must stay one here too. Same reasoning as the Codex engine's own
+    # mode check just below (an unlocked read of the current mode is enough
+    # for this fast, clear rejection at prompt() time; the authoritative
+    # check that actually blocks a paid dispatch still happens at tool-
+    # dispatch time via pi_native.authorize(kind="business"), since a user
+    # can switch into plan mode after this exact prompt() call already
+    # queued).
+    raw_network = payload.get("network")
+    if (isinstance(raw_network, dict) and any(raw_network.get(key) is True for key in ("search", "fetch", "image"))):
+        from .pi_native import state_for as _network_state_for
+        if _network_state_for(existing_session).mode != "execute":
+            raise AiError("计划模式不支持联网或生图授权，请先切换到执行模式", "pi_plan_read_only", 403)
     network_grant = pi_network.validate_network_grant(payload.get("network"), principal, shop_selection=selection)
     skill_ids, skill_refs = skill_selection(payload)
     file_ids = payload.get("fileIds", [])

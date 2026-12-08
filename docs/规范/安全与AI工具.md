@@ -27,3 +27,5 @@
 - 执行策略必须明确入口 surface、超时、响应字符上限和单请求调用上限。内联直调只允许只读工具；写入或危险工具必须走人工确认或持久化后台任务，不能伪装成只读。
 - 工具执行使用真实 principal 做角色和 scope 校验，输入和输出均有界且可取消。审计必须记录真实 actor、surface、request/invocation ID、脱敏参数摘要、状态、行数、耗时、响应摘要和错误码；审计不可用时应失败关闭。
 - 每次注册表变更都要测试：名称唯一且条目完整、OpenAI/Anthropic schema 一致、handler 存在、角色与 scope 过滤、surface 和风险限制、参数/结果/调用次数边界，以及 registry/catalog/execution 同步。新增可检索业务数据却没有注册有界只读工具，或只有 schema 没有 handler，均视为失败。
+
+- `risk: "external_network"`（`web_search`/`web_fetch`/`image_generate`）仅限无数据范围限制的管理员在 Pi/Codex 每轮对话时显式授权，授权冻结进该次 `PiOperation.payload_json`，之后的工具参数或模型文字不能扩大授权；计划模式和限定单店铺环境一律不展示也不可调用这三个工具。Codex 协作子代理（`client_metadata["x-openai-subagent"]`）不会在自己声明的工具目录里看到这三个工具，且系统提示不会告诉它已获授权——这是协作式限制，依赖子代理模型不去调用未声明的工具；`codex_mcp` 网关通道本身不携带线程标识，技术上无法在工具真正执行时判断某次调用是否来自子代理，因此这不是强制执行的边界，不能当作独立安全层使用。

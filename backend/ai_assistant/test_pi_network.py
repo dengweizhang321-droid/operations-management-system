@@ -629,11 +629,16 @@ class PiNetworkToolsTests(TestCase):
             space.image_dispatch_budget(self.admin.email.lower(), profile.id)
 
     # ---- G4: plan mode blocks all three tools ----------------------------
-    def test_plan_mode_blocks_network_tools(self):
-        """G4: pi_native.authorize()'s own plan-mode gate only checks
-        kind in {"business", "workspace"} -- pi_gateway._tool()'s pi_network
-        branch must call authorize() with kind="business" (not "tool", which
-        stays callable in plan mode) for all three tools to be blocked.
+    def test_plan_mode_blocks_network_tools_without_freezing(self):
+        """G4/F2 (coordinator review, second pass): pi_native.authorize()'s
+        own plan-mode gate only checks kind in {"business", "workspace"} --
+        pi_gateway._tool()'s pi_network branch must call authorize() with
+        kind="business" (not "tool", which stays callable in plan mode) for
+        all three tools to be blocked. The second review found the first
+        fix still froze the operation on this exact rejection (authorize()
+        sat outside the try/except); pi_plan_read_only from that call is
+        now soft-caught the same way pi_network's own pre_dispatch errors
+        are -- a known, pre-dispatch refusal, not an unknown effect.
         Sets PiNativeState.mode directly rather than driving the full
         set_mode() transition, which cancels every in-flight operation on
         the tree (including the one this test still needs "running") as
@@ -647,9 +652,28 @@ class PiNetworkToolsTests(TestCase):
             state.mode = "plan"
             state.save(update_fields=["mode"])
         with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
-            with self.assertRaises(AiError) as caught:
-                gateway._tool({"name": "web_search", "args": {"query": "测试"}, "requestId": "req-plan"}, op, self.admin)
-        self.assertEqual(caught.exception.code, "pi_plan_read_only")
+            envelope, _, _ = gateway._tool({"name": "web_search", "args": {"query": "测试"}, "requestId": "req-plan"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(details["error"]["code"], "pi_plan_read_only")
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    def test_plan_mode_excludes_network_tools_from_catalog_and_hint(self):
+        """F2: the model should not even see these tools declared, or be
+        told it is authorized, while the tree is in plan mode.
+        """
+        from . import pi_native
+        from .policy import mutation
+        profile = self.image_profile()
+        op = self.running(self.admin, network=self.network_grant(search=True, fetch=True, image=True, profile=profile))
+        with mutation():
+            state = pi_native.state_for(op.session, lock=True)
+            state.mode = "plan"
+            state.save(update_fields=["mode"])
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            _, readonly = gateway.catalog(self.admin, op)
+        self.assertFalse({"web_search", "web_fetch", "image_generate"} & {e["name"] for e in readonly})
+        self.assertEqual(network.authorization_hint(op, plan_mode=True), "")
 
     # ---- G5: a single-shop selection and network are mutually exclusive -
     def test_shop_selection_rejects_network_grant_at_prompt_time(self):
@@ -679,3 +703,145 @@ class PiNetworkToolsTests(TestCase):
         tools = {entry["name"] for entry in pi_selection.filter_catalog(permitted, pi_selection.for_operation(op))
             if entry["name"] not in network.TOOLS}
         self.assertFalse(tools & network.TOOLS)
+
+    # ---- F1: argument-validation errors never freeze --------------------
+    def test_web_search_overlong_query_is_soft_error_session_not_frozen(self):
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            envelope, _, _ = gateway._tool({"name": "web_search", "args": {"query": "x" * 201},
+                "requestId": "req-f1-overlong"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    def test_web_search_extra_field_is_soft_error_session_not_frozen(self):
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            envelope, _, _ = gateway._tool({"name": "web_search", "args": {"query": "测试", "count": 50},
+                "requestId": "req-f1-extra"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    def test_image_generate_bad_size_format_is_soft_error_session_not_frozen(self):
+        profile = self.image_profile()
+        op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile))
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            envelope, _, _ = gateway._tool({"name": "image_generate", "args": {"prompt": "测试", "size": "1024*1024"},
+                "requestId": "req-f1-badsize"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    def test_web_fetch_missing_url_field_is_soft_error_session_not_frozen(self):
+        op = self.running(self.admin, network={"search": False, "fetch": True, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()):
+            envelope, _, _ = gateway._tool({"name": "web_fetch", "args": {},
+                "requestId": "req-f1-nourl"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    # ---- F3: read-only web_search failures after dispatch are soft too --
+    def test_web_search_provider_http_error_after_dispatch_is_soft_error(self):
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()), \
+             patch.object(network.transport, "bounded_json", side_effect=network.transport.ProviderHttpError(500)):
+            envelope, _, _ = gateway._tool({"name": "web_search", "args": {"query": "合成查询"},
+                "requestId": "req-f3-http"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    def test_web_search_invalid_provider_response_after_dispatch_is_soft_error(self):
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()), \
+             patch.object(network.transport, "bounded_json", return_value={"unexpected": "shape"}):
+            envelope, _, _ = gateway._tool({"name": "web_search", "args": {"query": "合成查询"},
+                "requestId": "req-f3-shape"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertEqual(details["error"]["code"], "invalid_provider_response")
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+
+    # ---- L1: image result save re-checks the operation is still current -
+    def test_image_generate_result_not_saved_when_operation_no_longer_current(self):
+        """L1 (coordinator review): principal_for_work(operation) re-checked
+        right before the session lock + save, mirroring pi_exports.py's own
+        save-file mutation -- a paid dispatch that finishes after the
+        operation was canceled must not attach its file to a stale
+        generation, and the receipt still gets a terminal result row
+        instead of staying "started" forever.
+        """
+        profile = self.image_profile(size="1024x1024")
+        op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+        import base64 as b64
+        body = _png_bytes(1024, 1024)
+
+        def cancel_mid_dispatch(*args, **kwargs):
+            PiOperation.objects.filter(pk=op.pk).update(cancel_requested=True)
+            return {"data": [{"b64_json": b64.b64encode(body).decode()}], "usage": {}}
+
+        with patch.object(space.transport, "bounded_json", side_effect=cancel_mid_dispatch), \
+             patch.object(space, "decrypt", return_value="synthetic-key"):
+            with self.assertRaises(AiError) as caught:
+                network.run_command("image_generate", {"modelProfileId": profile.id, "prompt": "测试",
+                    "size": "1024x1024"}, op, self.admin, "req-l1")
+        self.assertEqual(caught.exception.code, "pi_operation_canceled")
+        from .pi_models import PiFile
+        self.assertFalse(PiFile.objects.filter(operation=op).exists())
+        dispatch = m.AiSpaceDispatchResults.objects.get(dispatch__model_profile_id=profile.id)
+        self.assertEqual(dispatch.status, "failed")
+        self.assertEqual(dispatch.error_code, "pi_operation_canceled")
+        statuses = list(m.AiToolAuditLogs.objects.filter(tool_name="image_generate", request_id="req-l1").values_list("status", flat=True))
+        self.assertEqual(sorted(statuses), ["failed", "started"])
+
+    # ---- L2: the result never crosses the gateway's own budget ----------
+    def test_web_search_result_never_omitted_even_with_many_long_results(self):
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        long_snippet = "摘" * 2000
+        long_title = "标" * 300
+        reply = {"data": {"webPages": {"value": [
+            {"name": long_title, "url": f"https://example.com/{'p' * 200}/{i}", "summary": long_snippet}
+            for i in range(network.MAX_RESULTS)
+        ]}}}
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-l2-search")
+        from .pi_workspace import result_summary
+        from .policy import canonical as to_canonical
+        self.assertLessEqual(len(to_canonical(result).encode("utf-8")), network.GATEWAY_RESULT_BUDGET)
+        summarized = result_summary(result, 40000)
+        self.assertNotIn("resultOmitted", summarized)
+        self.assertGreater(len(summarized.get("results", [])), 0)
+
+    def test_web_fetch_result_never_omitted_even_with_maximum_text(self):
+        op = self.running(self.admin, network={"search": False, "fetch": True, "image": False})
+        long_text = "测" * 90000
+        page = {"url": "https://example.invalid/page", "body": ("<html><body>" + long_text + "</body></html>").encode(),
+            "contentType": "text/html", "fetchedAt": "2026-01-01T00:00:00+00:00", "sha256": "0" * 64}
+        with patch.object(network.pi_research.SafePublicFetcher, "get", return_value=page):
+            result = network.run_command("web_fetch", {"url": "https://example.invalid/page"}, op, self.admin, "req-l2-fetch")
+        from .pi_workspace import result_summary
+        from .policy import canonical as to_canonical
+        self.assertLessEqual(len(to_canonical(result).encode("utf-8")), network.GATEWAY_RESULT_BUDGET)
+        summarized = result_summary(result, 40000)
+        self.assertNotIn("resultOmitted", summarized)
+        self.assertGreater(len(summarized.get("text", "")), 0)
+
+    # ---- L3: credential decryption failure before any paid call is soft -
+    def test_image_generate_credential_decryption_failure_is_soft_error(self):
+        from .provider import ProviderCredentialError
+        profile = self.image_profile(size="1024x1024")
+        op = self.running(self.admin, network=self.network_grant(search=False, fetch=False, image=True, profile=profile, size="1024x1024"))
+        with patch.object(gateway.transport, "catalog", side_effect=self.catalog_fake()), \
+             patch.object(space, "decrypt", side_effect=AiError("凭证解密失败", "service_unavailable", 503)), \
+             patch.object(space.transport, "bounded_json") as call:
+            envelope, _, _ = gateway._tool({"name": "image_generate", "args": {"prompt": "测试"},
+                "requestId": "req-l3"}, op, self.admin)
+        details = envelope["details"]
+        self.assertEqual(details["ok"], False)
+        self.assertFalse(call.called)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")

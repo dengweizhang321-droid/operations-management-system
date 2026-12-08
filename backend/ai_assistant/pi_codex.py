@@ -345,7 +345,9 @@ def _strip_network_tools(tools):
     thread at the point mcp() actually executes it -- there is no signal to
     reject against there. Keeping Pi's own child-agent tree and Codex's own
     collaborator threads consistent (neither ever gets these tools) is the
-    point; this is the enforceable half of that for Codex.
+    point; this is the enforceable half of that for Codex. Documented as a
+    cooperative (not enforced) limitation in
+    docs/规范/安全与AI工具.md's 中央 AI 工具注册表 section.
     """
     result = []
     for item in tools:
