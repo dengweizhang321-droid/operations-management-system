@@ -446,7 +446,8 @@ function validateSchemaNode(value: unknown, schema: Record<string, unknown>, pat
 
 /**
  * Structural duplicate check for `uniqueItems`: primitives compare with
- * `Object.is` semantics (so `NaN` equals `NaN`, `0`/`-0` stay distinct);
+ * numeric equality for numbers (so `0` equals `-0`, as JSON Schema requires)
+ * and strict equality otherwise;
  * objects and arrays compare by canonical JSON (keys sorted recursively) so
  * key order never hides a duplicate.
  */
@@ -460,7 +461,7 @@ function hasDuplicateItem(items: readonly unknown[]): boolean {
       seenCanonical.add(canonical);
       continue;
     }
-    if (seenPrimitives.some((seen) => Object.is(seen, item))) return true;
+    if (seenPrimitives.some((seen) => seen === item || (typeof seen === "number" && typeof item === "number" && Number.isNaN(seen) && Number.isNaN(item)))) return true;
     seenPrimitives.push(item);
   }
   return false;

@@ -303,7 +303,7 @@ test("uniqueItems rejects duplicate primitives and accepts a distinct array", as
   assert.equal(called, true);
 });
 
-test("uniqueItems treats 0 and -0 as distinct values, matching Object.is rather than ===", async () => {
+test("uniqueItems treats 0 and -0 as equal, as JSON Schema numeric equality requires", async () => {
   const entry: AiToolEntry = {
     ...fakeEntries[0],
     inputSchema: {
@@ -316,7 +316,8 @@ test("uniqueItems treats 0 and -0 as distinct values, matching Object.is rather 
   const zeros = await executeToolCallWithRegistry("public_lookup", { values: [0, -0] }, {
     principal: viewer, surface: "test", requestId: "unique-items-zero",
   }, { entries: [entry], audit: async () => undefined });
-  assert.equal(zeros.ok, true);
+  assert.equal(zeros.ok, false);
+  if (!zeros.ok) assert.equal(zeros.error.code, "invalid_arguments");
 
   const repeatedZero = await executeToolCallWithRegistry("public_lookup", { values: [0, 0] }, {
     principal: viewer, surface: "test", requestId: "unique-items-zero-repeat",

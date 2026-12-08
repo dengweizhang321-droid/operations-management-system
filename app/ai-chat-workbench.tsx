@@ -125,14 +125,18 @@ function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: bool
         {guidance && <div><dt>业务口径</dt><dd>{guidance.names.join("、") || "通用口径"}{selectionNote(guidance)}</dd></div>}
         {skills && <div><dt>命中技能 · v{skills.version}</dt><dd>{skills.names.join("、") || "未匹配技能"}</dd></div>}
         {value.conversationSettings && (() => {
-          const requested = value.conversationSettings.thinkingLevel;
-          const effective = value.conversationSettings.effectiveThinkingLevel;
+          const requested = value.conversationSettings.thinkingLevel ?? null;
+          // Replies saved before effectiveThinkingLevel existed only carry the
+          // requested level; show that alone instead of a false mismatch.
+          const recorded = value.conversationSettings.effectiveThinkingLevel;
+          const effective = recorded === undefined ? requested : recorded ?? null;
+          const label = (level: string | null) => level === "off" ? "关闭" : thinkingLabel(level);
           return (
             <div>
               <dt>思考</dt>
               <dd>{requested === effective
-                ? thinkingLabel(requested)
-                : <>请求 {thinkingLabel(requested)} · 实际 {thinkingLabel(effective)}</>}</dd>
+                ? label(requested)
+                : <>请求 {label(requested)} · 实际 {label(effective)}</>}</dd>
             </div>
           );
         })()}
