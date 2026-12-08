@@ -22,6 +22,11 @@ def mapping(row):
             "status": flow.status, "dryRun": bool(flow.dry_run), "workflowId": flow.id,
             "modelId": flow.model_id, "modelVersion": flow.model_version,
             "selectedModelId": data.get("modelId"),
+            # Requested only -- the model actually dispatched for may differ
+            # (workflows.report_effective_model re-validates against it at
+            # dispatch time); no separate "effective" value is persisted
+            # anywhere today, so this is not claimed to be one.
+            "thinkingLevel": data.get("executionOptions", {}).get("thinkingLevel"),
             "version": data["libraryVersion"], "scope": data["scope"], "template": data["template"]["name"],
             "format": data["template"]["format"], "skills": [s["name"] for s in data["skills"]]}
 
@@ -56,12 +61,19 @@ def scope(value):
 def create(body, principal):
     current_principal(principal, admin=True, write=True)
     required = {"clientRequestId", "pipelineId", "expectedVersion", "scope", "dryRun"}
-    fields(body, required | {"modelId"}, required)
+    fields(body, required | {"modelId", "thinkingLevel"}, required)
     client = identifier(body["clientRequestId"])
     model_id = identifier(body["modelId"], "modelId") if "modelId" in body else None
+    thinking_level = body.get("thinkingLevel") or ""
+    if not isinstance(thinking_level, str):
+        raise AiError("思考强度无效")
     if type(body["dryRun"]) is not bool or type(body["expectedVersion"]) is not int:
         raise AiError("空跑或版本字段无效")
     filters = scope(body["scope"])
+    # thinkingLevel is part of the signed request body like modelId already
+    # is, so a clientRequestId retried with a different level is a known
+    # conflict (same "请求标识已绑定其他报告" path below), never a silent
+    # replay of whatever level the first call happened to request.
     request_digest = digest(body)
     owner = principal.email.lower()
     # "/" puts the key outside the signed HTTP request ID grammar.
@@ -103,6 +115,23 @@ def create(body, principal):
         selected_model = resolve_model(model_id) if model_id else None
         if selected_model is not None:
             snapshot["modelId"] = selected_model.id
+        if thinking_level:
+            # Same supported-level check chat.py's own thinkingLevel path
+            # uses (thinking_levels_for_model) -- against the model this
+            # report will actually run on (the explicit modelId, or the
+            # pipeline/workflow default when none was given), so an
+            # unsupported level is rejected here rather than silently
+            # dropped or run under the wrong effective model.
+            from .pi_native import thinking_levels_for_model
+            if thinking_level not in thinking_levels_for_model(selected_model or resolve_model(None)):
+                raise AiError("当前模型不支持该思考强度")
+            # Not input_json: that field is concatenated verbatim into the
+            # model prompt as <task_input> (workflows.py's own per-node
+            # frame), so a reserved key there would be prompt content, not
+            # settings. snapshot_json is report metadata only (template,
+            # skills, pipeline, scope, modelId) -- read back by
+            # workflows.report_effective_model, never by the model.
+            snapshot["executionOptions"] = {"thinkingLevel": thinking_level}
         snapshot_json = canonical(snapshot)
         if len(snapshot_json.encode()) > 32768:
             raise AiError("本次模板与技能快照超过32 KiB，请精简正文", "payload_too_large", 413)

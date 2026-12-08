@@ -11,14 +11,15 @@ import AiDistilledMethodPublication from "./ai-distilled-method-publication";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
 import { SCREENING_PROFILE, REPORT_DETAIL_BYTES, ORDINARY_RESPONSE_BYTES, isReportDetailPath, allowReportDetailBytes } from "@/lib/ai/business-screening-view";
 import { PROMOTION_PROFILE, allowPromotionReportDetailBytes, projectPromotionReport } from "@/lib/ai/business-promotion-view";
+import { ThinkingControl, thinkingLabel } from "./ai-composer-controls";
 
 type Kind = "templates" | "skills" | "pipelines";
 type Item = { id: string; name: string; enabled: boolean; scene?: string; description?: string; keywords?: string[]; domains?: string[]; body?: string; format?: string; sections?: string[]; dataSteps?: string; writingRules?: string; templateId?: string; skillIds?: string[] };
 type Library = { version: number; config: Record<Kind, Item[]> };
 type Scope = { platform: string; shop: string; startDate: string; endDate: string };
-type Run = { id: string; name: string; status: string; dryRun: boolean; workflowId: string; version: number; createdAt: string; template: string; skills: string[]; scope: Scope; modelId?: string; modelVersion?: number; selectedModelId?: string | null };
+type Run = { id: string; name: string; status: string; dryRun: boolean; workflowId: string; version: number; createdAt: string; template: string; skills: string[]; scope: Scope; modelId?: string; modelVersion?: number; selectedModelId?: string | null; thinkingLevel?: string | null };
 type Node = { id: string; key: string; type: string; status: string; version: number; output?: { answer?: string }; instruction: string; errorCode?: string };
-type ReportModel = { id: string; name: string; isDefault: boolean };
+type ReportModel = { id: string; name: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type Detail = { item: Run; snapshot?: { schemaVersion?: string; question?: string; evidenceProtocol?: string; executionProfile?: string }; screeningPreparation?: unknown; screening?: unknown; professionalAnalyses?: unknown; budget?: BudgetResult; sections?: { title: string; body: string }[]; contentError?: string; delivery: { status: string; channelId: string } | null; workflow: { id: string; status: string; version: number; retryable: boolean; nodes: Node[] } };
 const labels = { templates: "报告模板", skills: "Skill 管理", pipelines: "AI 流水线" };
 const statuses: Record<string, string> = { queued: "排队中", running: "运行中", waiting_review: "待人工复核", completed: "已完成", failed: "失败", paused: "暂停", cancelled: "已取消", rejected: "已拒绝", pending: "等待前序", skipped: "空跑通过" };
@@ -59,6 +60,7 @@ export default function AiReportWorkbenchView({ kind }: { kind: Kind }) {
   const [selected, setSelected] = useState<Item | null>(null);
   const [models, setModels] = useState<ReportModel[]>([]);
   const [modelId, setModelId] = useState("");
+  const [thinkingLevel, setThinkingLevel] = useState("");
   const [modelsUnavailable, setModelsUnavailable] = useState(false);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [comment, setComment] = useState("");
@@ -152,19 +154,23 @@ export default function AiReportWorkbenchView({ kind }: { kind: Kind }) {
     });
   }, item.enabled ? "文字方法已停用，已固定版本的任务仍使用原快照。" : "文字方法已启用，可供新任务选择。");
   const launch = (dryRun: boolean) => mutate(async () => {
-    const value = { pipelineId: selected!.id, expectedVersion: library!.version, scope: filters, dryRun, ...(modelId ? { modelId } : {}) };
+    // Only added when a level is actually set, same as modelId above, so a
+    // launch that never touched the thinking selector keeps its existing
+    // request shape and replay digest.
+    const value = { pipelineId: selected!.id, expectedVersion: library!.version, scope: filters, dryRun, ...(modelId ? { modelId } : {}), ...(thinkingLevel ? { thinkingLevel } : {}) };
     const signature = JSON.stringify(value);
     if (pending.current?.signature !== signature) pending.current = { signature, id: crypto.randomUUID() };
     const result = await post<{ item: Run }>("/api/ai/reports", { ...value, clientRequestId: pending.current.id });
     pending.current = null;
-    if (mounted.current) { setSelected(null); await openDetail(result.item.id); }
+    if (mounted.current) { setSelected(null); setThinkingLevel(""); await openDetail(result.item.id); }
   }, dryRun ? "空跑已排队，不调用模型，不发送通知。" : "已进入持久队列，可关闭页面；完成分析后等待人工复核。");
   const modelLabel = (run: Run) => {
     const id = run.modelId || run.selectedModelId;
     const name = models.find(model => model.id === id)?.name || id;
-    if (run.dryRun) return name ? `空跑 · 所选模型 ${name}` : "空跑";
+    const thinking = run.thinkingLevel ? ` · Thinking ${thinkingLabel(run.thinkingLevel)}` : "";
+    if (run.dryRun) return name ? `空跑 · 所选模型 ${name}${thinking}` : "空跑";
     if (!name) return "";
-    return `${name}${run.modelVersion ? ` · v${run.modelVersion}` : ""}`;
+    return `${name}${run.modelVersion ? ` · v${run.modelVersion}` : ""}${thinking}`;
   };
   const importSkill = async (file?: File) => {
     if (!file) return;
@@ -211,7 +217,7 @@ export default function AiReportWorkbenchView({ kind }: { kind: Kind }) {
       {kind === "skills" && <><label>一句话描述<input required maxLength={240} value={draft.description} onChange={e => change({ description: e.target.value })} /></label><label>触发词（每行一词，最多8个）<textarea required rows={3} value={draft.keywords?.join("\n")} onChange={e => change({ keywords: e.target.value.split("\n") })} /></label><fieldset><legend>适用领域</legend>{Object.entries(domains).map(([id,name]) => <label key={id} className="report-checkbox"><input type="checkbox" checked={draft.domains?.includes(id) ?? false} onChange={e => change({ domains: e.target.checked ? [...(draft.domains ?? []), id] : draft.domains?.filter(d => d !== id) })} />{name}</label>)}</fieldset><label>方法正文（Markdown，最多2000字）<textarea required rows={10} maxLength={2000} value={draft.body} onChange={e => change({ body: e.target.value })} /></label></>}
       {kind === "pipelines" && <><label>说明<input required maxLength={240} value={draft.description} onChange={e => change({ description: e.target.value })} /></label><label>报告模板<select value={draft.templateId} onChange={e => change({ templateId: e.target.value })}>{library?.config.templates.filter(t => t.scene === draft.scene).map(t => <option key={t.id} value={t.id}>{t.name}{!t.enabled ? "（已停用）" : ""}</option>)}</select></label><fieldset><legend>使用技能（1–3项）</legend>{library?.config.skills.map(s => <label className="report-checkbox" key={s.id}><input type="checkbox" checked={draft.skillIds?.includes(s.id) ?? false} disabled={!s.enabled && !draft.skillIds?.includes(s.id)} onChange={e => change({ skillIds: e.target.checked ? [...(draft.skillIds ?? []), s.id] : draft.skillIds?.filter(id => id !== s.id) })} />{s.name}{!s.enabled ? "（已停用）" : ""}</label>)}</fieldset><p className="report-note">每次手动启动。人工复核是固定步骤，通知须在复核后单独确认。</p></>}
       <button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存为新版本（基于 v" + draftVersion + "）"}</button></form></section>}
-    {selected && <section className="panel report-editor"><div className="section-header"><h3>{selected.name} · 运行范围</h3><button onClick={() => setSelected(null)} disabled={busy}>关闭</button></div><form onSubmit={e => { e.preventDefault(); void launch(false); }}><div className="report-fields"><label>平台<input required maxLength={100} value={filters.platform} onChange={e => setFilters({ ...filters, platform: e.target.value })} /></label><label>{selected.scene === "inventory" ? "仓别或监控范围" : "精确店铺名称"}<input required maxLength={100} value={filters.shop} onChange={e => setFilters({ ...filters, shop: e.target.value })} /></label><label>开始日期（含）<input type="date" required value={filters.startDate} onChange={e => setFilters({ ...filters, startDate: e.target.value })} /></label><label>结束日期（含）<input type="date" required value={filters.endDate} onChange={e => setFilters({ ...filters, endDate: e.target.value })} /></label></div><label>本次报告模型<select value={modelId} disabled={busy} onChange={e => setModelId(e.target.value)}><option value="">使用当前默认模型</option>{models.map(model => <option key={model.id} value={model.id}>{model.name}{model.isDefault ? " · 默认" : ""}</option>)}</select>{modelsUnavailable && <small>暂时无法读取模型列表，可关闭配置后重新打开，或使用默认模型。</small>}</label><p>正式运行会固定本次模型和版本，使用原有额度与权限；无需保持网页打开。空跑只检查流程结构。</p><div className="report-actions"><button type="button" className="secondary-button" disabled={busy || !filters.shop || !filters.startDate || !filters.endDate} onClick={() => void launch(true)}>空跑（不调用模型）</button><button className="primary-button" disabled={busy}>开始分析</button></div></form></section>}
+    {selected && <section className="panel report-editor"><div className="section-header"><h3>{selected.name} · 运行范围</h3><button onClick={() => setSelected(null)} disabled={busy}>关闭</button></div><form onSubmit={e => { e.preventDefault(); void launch(false); }}><div className="report-fields"><label>平台<input required maxLength={100} value={filters.platform} onChange={e => setFilters({ ...filters, platform: e.target.value })} /></label><label>{selected.scene === "inventory" ? "仓别或监控范围" : "精确店铺名称"}<input required maxLength={100} value={filters.shop} onChange={e => setFilters({ ...filters, shop: e.target.value })} /></label><label>开始日期（含）<input type="date" required value={filters.startDate} onChange={e => setFilters({ ...filters, startDate: e.target.value })} /></label><label>结束日期（含）<input type="date" required value={filters.endDate} onChange={e => setFilters({ ...filters, endDate: e.target.value })} /></label></div><label>本次报告模型<select value={modelId} disabled={busy} onChange={e => { setModelId(e.target.value); setThinkingLevel(""); }}><option value="">使用当前默认模型</option>{models.map(model => <option key={model.id} value={model.id}>{model.name}{model.isDefault ? " · 默认" : ""}</option>)}</select>{modelsUnavailable && <small>暂时无法读取模型列表，可关闭配置后重新打开，或使用默认模型。</small>}</label><ThinkingControl value={thinkingLevel} supported={(models.find(model => model.id === (modelId || models.find(m => m.isDefault)?.id))?.supportedThinkingLevels) ?? []} disabled={busy} onSelect={setThinkingLevel} /><p>正式运行会固定本次模型和版本，使用原有额度与权限；无需保持网页打开。空跑只检查流程结构。</p><div className="report-actions"><button type="button" className="secondary-button" disabled={busy || !filters.shop || !filters.startDate || !filters.endDate} onClick={() => void launch(true)}>空跑（不调用模型）</button><button className="primary-button" disabled={busy}>开始分析</button></div></form></section>}
     {detail && <section className="panel report-detail"><div className="section-header"><div><h3>{detail.item.name}</h3><small>{detail.item.id} · {statuses[detail.item.status]}</small></div><div className="report-actions"><button onClick={() => void openDetail(detail.item.id)}>刷新详情</button><button onClick={() => { detailGeneration.current++; detailController.current?.abort(); setDetail(null); }}>关闭</button></div></div><p>{detail.item.scope.platform} · {detail.item.scope.shop} · {detail.item.scope.startDate} 至 {detail.item.scope.endDate}</p><p>模板：{detail.item.template} · 资源库 v{detail.item.version} · 方法：{detail.item.skills.join("、")}</p>{modelLabel(detail.item) && <p>本次模型 · {modelLabel(detail.item)}</p>}<div className="report-flow">{detail.workflow.nodes.map(n => <span key={n.id}>{n.key} · {statuses[n.status] || n.status}{n.errorCode ? " · " + n.errorCode : ""}</span>)}</div>{detail.contentError && <p className="report-note">{detail.contentError}</p>}{(!isPromotion || promotionContentReady) && detail.sections?.map(s => <section key={s.title}><h4>{s.title}</h4><p className="report-body">{s.body}</p></section>)}{!isScreening && !isPromotion && <details><summary>原始节点输出与复核依据</summary>{detail.workflow.nodes.map(n => <div key={n.id}><h4>{n.key}</h4><pre>{JSON.stringify(n.output ?? {}, null, 2)}</pre></div>)}</details>}
       {isScreening && <AiBusinessScreeningDetail key={detail.item.id+":"+detail.workflow.version} reportId={detail.item.id} preparation={detail.screeningPreparation} screening={detail.screening} professionalAnalyses={detail.professionalAnalyses} budget={detail.budget} />}
       {isPromotion && <AiBusinessPromotionDetail key={detail.item.id+":"+detail.workflow.version} detail={detail} />}
