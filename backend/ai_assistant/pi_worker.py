@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "teruisi_backend.settings")
@@ -53,7 +54,7 @@ def native_admission(op):
     return admission(op)
 
 
-def runner_dispatch(op, command, payload, *, request_id=None, terminal_control=False):
+def runner_dispatch(op, command, payload, *, request_id=None, terminal_control=False, freeze_on_unknown=True):
     from django.utils import timezone
     from .pi_models import PiDispatch, PiOperation
     from .pi_gateway import freeze
@@ -111,7 +112,14 @@ def runner_dispatch(op, command, payload, *, request_id=None, terminal_control=F
         with mutation():
             dispatch.status, dispatch.error_code, dispatch.completed_at = "unknown", getattr(error, "code", "pi_runner_unknown"), timezone.now()
             dispatch.save()
-        freeze(op, getattr(error, "code", "pi_runner_unknown"))
+        # Task brief item 3 (prewarm): a prewarm create's own failure/unknown
+        # must never freeze the session -- the user has not sent anything
+        # yet, and freezing here would turn an invisible backend optimization
+        # into a visible, user-facing "已隔离会话". freeze_on_unknown=False is
+        # only ever passed by claim_prewarm() below; every other caller keeps
+        # the original freezing behavior unchanged.
+        if freeze_on_unknown:
+            freeze(op, getattr(error, "code", "pi_runner_unknown"))
         raise
 
 
@@ -200,6 +208,199 @@ def claim():
         session.save(update_fields=["status"])
         service.event(session, "status", {"status": "running"}, op)
         return op
+
+
+PREWARM_DISPATCH_KIND = "prewarm:request"
+
+
+def claim_prewarm():
+    """Task brief item 3: claims one PiDispatch(kind="prewarm:request",
+    status="prepared") -- the Runner-side todo pi_service.create_session
+    (item 2) leaves behind for a session that was admitted for pre-warm --
+    under select_for_update, same FIFO discipline as claim()'s own queued
+    PiOperation scan. Marks it "sent" (claimed) before returning so a second
+    worker pass (or a second worker process) can never pick up the same row
+    twice; execute_prewarm() below always resolves it to a terminal status
+    ("completed" or "unknown", the only two PiDispatch.status values besides
+    prepared/sent) no matter how it ends.
+
+    Returns the claimed PiDispatch (with its operation already selected),
+    or None if there is no prewarm work pending.
+    """
+    from .pi_models import PiDispatch
+    from .policy import mutation
+    with mutation():
+        dispatch = PiDispatch.objects.select_for_update().select_related("operation", "operation__session").filter(
+            kind=PREWARM_DISPATCH_KIND, status="prepared").order_by("created_at", "id").first()
+        if not dispatch:
+            return None
+        dispatch.status = "sent"
+        dispatch.save(update_fields=["status"])
+        return dispatch
+
+
+def _finish_prewarm_dispatch(dispatch, *, status, response):
+    from django.utils import timezone
+    from .policy import canonical, mutation
+    with mutation():
+        dispatch.status, dispatch.response_json, dispatch.completed_at = status, canonical(response), timezone.now()
+        dispatch.save(update_fields=["status", "response_json", "completed_at"])
+
+
+def execute_prewarm(dispatch):
+    """Task brief item 3: runs the one Runner `create` call a prewarm
+    session actually needs, with no gateway capability and no model bound
+    (prewarm never talks to a model) -- just an admission fence and an
+    empty skill selection, exactly like a signed-but-unprompted environment
+    the Runner can idle-stop and reclaim like any other.
+
+    Pre-checks (task brief): the session must not be frozen, its epoch/
+    generation must be unchanged since the prewarm operation was created,
+    and operation_seq must still be exactly 1 (no real prompt has started
+    racing this prewarm). Any of these failing, or the dispatched `create`
+    itself failing/unknown, resolves the dispatch as a known, terminal
+    "skipped" outcome -- never raises, never freezes the session (this
+    function's own runner_dispatch call always passes
+    freeze_on_unknown=False), and never writes a PiEvent (prewarm stays
+    invisible in the ordinary timeline, same as create_session's own
+    comment on this).
+    """
+    from .pi_models import PiSession
+    from . import pi_service as service
+    op = dispatch.operation
+    try:
+        session = PiSession.objects.get(pk=op.session_id)
+    except PiSession.DoesNotExist:
+        _finish_prewarm_dispatch(dispatch, status="unknown", response={"skipped": True, "reason": "session_missing"})
+        return
+    if (session.status == "frozen" or session.epoch != op.epoch or session.generation != op.generation
+            or session.operation_seq != 1):
+        _finish_prewarm_dispatch(dispatch, status="completed", response={"skipped": True, "reason": "prewarm_superseded"})
+        return
+    payload = json.loads(op.payload_json)
+    engine = payload.get("engine", "pi")
+    try:
+        create_payload = {"admission": native_admission(op), "skillIds": [], "skillVersion": os.getenv("PI_SKILL_VERSION", "1.0.0"),
+            "engine": engine, "prewarm": True}
+        runner_dispatch(op, "create", create_payload, request_id="prewarm-create", terminal_control=True, freeze_on_unknown=False)
+        _finish_prewarm_dispatch(dispatch, status="completed", response={"skipped": False})
+    except Exception as error:
+        # Task brief item 3: any dispatch failure here only ever marks this
+        # one dispatch row terminal ("unknown" -- the real cause is already
+        # recorded on the runner:create dispatch row runner_dispatch() itself
+        # wrote, with freeze_on_unknown=False so it never froze the session).
+        # The session itself is left exactly as create_session made it:
+        # idle, no active operation, ready for a real first prompt to create
+        # its own environment normally through the ordinary claim()/perform()
+        # path -- a failed prewarm is purely a missed optimization, never a
+        # user-visible failure.
+        logging.getLogger(__name__).info(
+            "pi_worker prewarm create failed for session %s, operation %s: %s", op.session_id, op.id,
+            getattr(error, "code", type(error).__name__))
+        _finish_prewarm_dispatch(dispatch, status="unknown", response={"skipped": True, "reason": "prewarm_create_failed"})
+
+
+PREWARM_IDLE_CLEANUP_SECONDS = 900  # 15 minutes (task brief item 5).
+
+
+def _unprompted_prewarm_sessions(idle_since):
+    from .pi_models import PiSession
+    return PiSession.objects.filter(status="idle", operation_seq=1, updated_at__lt=idle_since,
+        pioperation__seq=1, pioperation__kind="environment:prewarm")
+
+
+def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANUP_SECONDS, limit=8):
+    """Task brief item 5: an unprompted prewarm session (never real-prompted
+    -- same operation_seq==1/environment:prewarm read as everywhere else
+    this concept is checked) idle for idle_seconds bumps generation, then
+    disposes the Runner-side environment pi_service.create_session's own
+    prewarm admission built.
+
+    The dispose key is chosen so a *later* real first prompt's own
+    perform() (`previous = PiOperation.objects.filter(session_id=op.
+    session_id, generation__lt=op.generation)...; dispose_environment(
+    previous, current=op)`) hits this exact same cached PiDispatch row
+    instead of re-dispatching a second real `dispose` command against a
+    Runner-side session this sweep has already removed --
+    dispose_environment's own key is "generation-"+str(current.generation),
+    which only ever reads current.generation; a lightweight stand-in
+    carrying just that one attribute, set to the *new* (already-bumped)
+    session.generation, produces the identical key perform() will later
+    compute for its own op (whose generation is this same bumped value,
+    since nothing else rotates generation between this sweep and that
+    prompt unless scope/selection/role itself changes first, which starts
+    an independent rotation of its own and is unaffected by this one).
+
+    Returns the number of sessions cleaned up.
+    """
+    from django.utils import timezone
+    from .pi_models import PiSession, PiOperation
+    from .policy import mutation
+    cutoff = timezone.now() - timedelta(seconds=idle_seconds)
+    cleaned = 0
+    for session_id in list(_unprompted_prewarm_sessions(cutoff).values_list("id", flat=True)[:limit]):
+        with mutation():
+            session = PiSession.objects.select_for_update().get(pk=session_id)
+            # Re-check every condition fresh under the lock: a real prompt or
+            # another sweep pass may have raced ahead since the query above.
+            if (session.status != "idle" or session.operation_seq != 1 or session.active_operation_id
+                    or session.updated_at >= cutoff):
+                continue
+            prewarm_op = PiOperation.objects.filter(session=session, seq=1, kind="environment:prewarm").first()
+            if not prewarm_op:
+                continue
+            session.generation += 1
+            session.save(update_fields=["generation"])
+            new_generation = session.generation
+        try:
+            dispose_environment(prewarm_op, current=SimpleNamespace(generation=new_generation))
+            cleaned += 1
+        except Exception:
+            # Never fatal to the sweep: an unknown dispose result here stays
+            # recorded on the dispatch row itself (dispose_environment's own
+            # except block) -- the next sweep pass simply will not find this
+            # session again until/unless the dispatch resolves (it is no
+            # longer "idle, operation_seq==1, active_operation_id empty" the
+            # moment a real prompt runs regardless of this dispose outcome).
+            logging.getLogger(__name__).exception(
+                "pi_worker prewarm idle cleanup dispose failed for session %s", session_id)
+    return cleaned
+
+
+def prewarm_cleanup_settings():
+    interval = int(os.getenv("PI_PREWARM_CLEANUP_SWEEP_SECONDS", "60"))
+    idle_seconds = int(os.getenv("PI_PREWARM_CLEANUP_IDLE_SECONDS", str(PREWARM_IDLE_CLEANUP_SECONDS)))
+    limit = int(os.getenv("PI_PREWARM_CLEANUP_BATCH_LIMIT", "8"))
+    if not 10 <= interval <= 3600:
+        raise SystemExit("PI_PREWARM_CLEANUP_SWEEP_SECONDS out of bounds")
+    if not 60 <= idle_seconds <= 24 * 3600:
+        raise SystemExit("PI_PREWARM_CLEANUP_IDLE_SECONDS out of bounds")
+    if not 1 <= limit <= 64:
+        raise SystemExit("PI_PREWARM_CLEANUP_BATCH_LIMIT out of bounds")
+    return interval, idle_seconds, limit
+
+
+def prewarm_cleanup_loop(stopped, interval, idle_seconds, limit):
+    from django.db import connections
+    try:
+        return _prewarm_cleanup_loop(stopped, interval, idle_seconds, limit)
+    finally:
+        connections.close_all()
+
+
+def _prewarm_cleanup_loop(stopped, interval, idle_seconds, limit):
+    from django.db import close_old_connections
+    while not stopped.wait(interval):
+        close_old_connections()
+        if not ensure_loop_connection(stopped):
+            break
+        try:
+            cleaned = cleanup_idle_unprompted_prewarm_sessions(idle_seconds=idle_seconds, limit=limit)
+            if cleaned:
+                logging.getLogger(__name__).info("pi prewarm cleanup disposed %d idle unprompted session(s)", cleaned)
+        except Exception:
+            # One bad sweep must never stop future sweeps or the queue worker.
+            logging.getLogger(__name__).exception("pi prewarm idle cleanup sweep failed")
 
 
 def gateway_capability(op):
@@ -1612,6 +1813,7 @@ def main():
     if settings.DJANGO_PROCESS_ROLE != "ai_writer":
         raise SystemExit("Pi worker requires the independent AI writer runtime configuration")
     reclaim_interval, reclaim_idle_seconds, reclaim_limit = reclaim_settings()
+    prewarm_cleanup_interval, prewarm_cleanup_idle_seconds, prewarm_cleanup_limit = prewarm_cleanup_settings()
     if args.check:
         from .pi_transport import secret
         from .pi_service import skills
@@ -1635,6 +1837,10 @@ def main():
     reclaim_thread = threading.Thread(target=reclaim_loop,
         args=(stopped, reclaim_interval, reclaim_idle_seconds, reclaim_limit), name="pi-reclaim-sweep", daemon=True)
     reclaim_thread.start()
+    prewarm_cleanup_thread = threading.Thread(target=prewarm_cleanup_loop,
+        args=(stopped, prewarm_cleanup_interval, prewarm_cleanup_idle_seconds, prewarm_cleanup_limit),
+        name="pi-prewarm-cleanup-sweep", daemon=True)
+    prewarm_cleanup_thread.start()
     try:
         running = {}
         def execute_operation(operation):
@@ -1649,6 +1855,12 @@ def main():
                     perform(operation, stopped)
             finally:
                 connections.close_all()
+        def execute_prewarm_dispatch(dispatch):
+            from django.db import connections
+            try:
+                execute_prewarm(dispatch)
+            finally:
+                connections.close_all()
         while not stopped.is_set():
             close_old_connections()
             if not ensure_loop_connection(stopped):
@@ -1661,6 +1873,19 @@ def main():
                 worker = threading.Thread(target=execute_operation, args=(op,), name="pi-run-"+op.id, daemon=True)
                 running[op.id] = worker
                 worker.start()
+                continue
+            # Task brief item 3: prewarm dispatches are claimed on the same
+            # loop pass whenever there is no real queued operation to run
+            # first -- a real prompt's own runner:create always takes
+            # priority over a backend-initiated prewarm. Registered in the
+            # same `running` dict as every op thread, so main()'s own
+            # shutdown join (below) waits for an in-flight prewarm create
+            # exactly like it already waits for an in-flight operation.
+            prewarm = claim_prewarm()
+            if prewarm:
+                worker = threading.Thread(target=execute_prewarm_dispatch, args=(prewarm,), name="pi-prewarm-"+prewarm.id, daemon=True)
+                running[prewarm.id] = worker
+                worker.start()
             else:
                 stopped.wait(.5)
     except KeyboardInterrupt:
@@ -1669,6 +1894,7 @@ def main():
         stopped.set()
         thread.join(timeout=5)
         reclaim_thread.join(timeout=5)
+        prewarm_cleanup_thread.join(timeout=5)
         for worker in running.values():
             worker.join(timeout=5)
         if any(worker.is_alive() for worker in running.values()):

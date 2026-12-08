@@ -138,9 +138,66 @@ def get_session(session_id, principal, *, lock=False):
     return row
 
 
+PREWARM_OWNER_COOLDOWN_SECONDS = 1800  # 30 minutes (task brief).
+PREWARM_GLOBAL_LIMIT = 2
+
+
+def _prewarm_eligible(principal):
+    """Backend-driven pre-warm admission (task brief item 2): silently skip
+    creating the prewarm operation/dispatch -- never reject create_session
+    itself -- when the owner already has an unprompted prewarm session
+    younger than PREWARM_OWNER_COOLDOWN_SECONDS, or when the whole system
+    already has PREWARM_GLOBAL_LIMIT or more unprompted prewarm sessions.
+
+    "Unprompted prewarm" is read the same way everywhere this concept
+    matters (here, the Runner-side skip check, and the 15-minute cleanup
+    sweep): a session whose own operation_seq is still exactly 1 and whose
+    seq=1 PiOperation.kind is "environment:prewarm" -- the first real
+    prompt always bumps operation_seq to 2 and creates a seq=2 operation
+    (pi_service.prompt), so this can never still be true once a user has
+    actually sent anything.
+    """
+    from django.utils import timezone
+    from datetime import timedelta
+    cutoff = timezone.now() - timedelta(seconds=PREWARM_OWNER_COOLDOWN_SECONDS)
+    unprompted = PiSession.objects.filter(operation_seq=1,
+        pioperation__seq=1, pioperation__kind="environment:prewarm")
+    if unprompted.filter(owner_email=principal.email.lower(), created_at__gt=cutoff).exists():
+        return False
+    if unprompted.count() >= PREWARM_GLOBAL_LIMIT:
+        return False
+    return True
+
+
+def _create_prewarm_operation(session, engine, selection):
+    """Task brief item 2: a terminal, never-dispatched-to-the-model
+    PiOperation that exists only so the worker has a durable row to attach
+    a PiDispatch(kind="prewarm:request") todo to, and so later reads
+    (engine_for, admission()/pi_native's state_for, dispose_environment's
+    "previous generation" scan) see a normal seq=1 operation shape. Written
+    directly as "succeeded" -- this operation itself never runs on the
+    model/gateway path, never sets session.active_operation_id, never
+    changes session.status, and never writes a PiEvent (contract: prewarm
+    is invisible in the ordinary event timeline; only detail()/listing()'s
+    own kind filter, below, is what actually hides it from the UI -- this
+    just avoids generating anything that filter would otherwise have to
+    suppress).
+    """
+    session.operation_seq += 1
+    op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=uid("pi-prewarm-op"),
+        request_digest=digest({"prewarm": True, "sessionId": session.id}), kind="environment:prewarm",
+        status="succeeded", epoch=session.epoch, generation=session.generation, seq=session.operation_seq,
+        actor_role=session.actor_role, scope_json=session.scope_json,
+        payload_json=canonical({"engine": engine, "prewarm": True, "shopSelection": selection}))
+    session.save(update_fields=["operation_seq"])
+    PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind="prewarm:request", request_id="prewarm",
+        request_digest=digest({"operationId": op.id, "kind": "prewarm:request"}), status="prepared")
+    return op
+
+
 def create_session(payload, principal):
     from . import pi_selection
-    fields(payload, {"clientRequestId", "title", "scope", "shopSelection", "engine"}, {"clientRequestId"})
+    fields(payload, {"clientRequestId", "title", "scope", "shopSelection", "engine", "prewarm"}, {"clientRequestId"})
     key = identifier(payload["clientRequestId"], "clientRequestId")
     title = text(payload.get("title", "新对话"), "标题", 160)
     scope = payload.get("scope", principal.scope)
@@ -155,6 +212,16 @@ def create_session(payload, principal):
     engine = payload.get("engine", "pi")
     if engine not in ("pi", "codex"):
         raise AiError("Pi 引擎类型无效")
+    # Task brief item 1/2: only the explicit "新建任务/新建对话/新建空白对话"
+    # buttons ever send this (app/ai-pi-agent-view.tsx's own createSession);
+    # must be a plain bool, never truthy-coerced, and participates in the
+    # binding digest exactly like every other field here (the full raw
+    # `payload` dict, prewarm included, is already what digest() hashes
+    # below) -- replaying the same clientRequestId with a different prewarm
+    # value is a conflicting request body, never a silent no-op.
+    prewarm = payload.get("prewarm", False)
+    if not isinstance(prewarm, bool):
+        raise AiError("Pi 预热标记无效")
     binding = digest({"payload": payload, "scope": scope, "role": principal.role, "shopSelection": selection})
     with mutation(principal):
         existing = PiSession.objects.filter(owner_email=principal.email.lower(), client_request_id=key).first()
@@ -178,6 +245,8 @@ def create_session(payload, principal):
         # into that operation's own payload_json (engine_for()'s first,
         # preferred source).
         event(row, "session_created", {"engine": engine})
+        if prewarm and _prewarm_eligible(principal):
+            _create_prewarm_operation(row, engine, selection)
         return {"session": session_record(row, engine=engine), "replayed": False}
 
 
@@ -186,7 +255,13 @@ def listing(params, principal):
     limit = number(params.get("limit", "30"), "limit", 1, 100)
     current_principal(principal)
     from django.db.models import OuterRef, Subquery
-    latest = PiOperation.objects.filter(session_id=OuterRef("pk")).order_by("-seq").values("status")[:1]
+    # Task brief item 2: an environment:prewarm operation is a backend-only
+    # bootstrap step the user never asked for and never sees a status for --
+    # excluded here (and from detail()'s own operations list below) so it
+    # can never surface as e.g. "succeeded" on a session the user has not
+    # actually prompted yet.
+    latest = PiOperation.objects.filter(session_id=OuterRef("pk")).exclude(
+        kind="environment:prewarm").order_by("-seq").values("status")[:1]
     query = PiSession.objects.filter(owner_email=principal.email.lower())
     q = params.get("q")
     if isinstance(q, str) and q.strip():
@@ -240,7 +315,10 @@ def detail(session_id, principal):
     row = get_session(session_id, principal)
     if row.status == "frozen":
         return {"session": {**session_record(row), "title": "已隔离会话"}, "operations": [], "files": []}
-    operations = list(PiOperation.objects.filter(session=row, generation=row.generation).order_by("-seq")[:100])
+    # Task brief item 2: environment:prewarm never appears in the operations
+    # list the UI renders -- see listing()'s own matching exclude for why.
+    operations = list(PiOperation.objects.filter(session=row, generation=row.generation).exclude(
+        kind="environment:prewarm").order_by("-seq")[:100])
     loaded_ids = set(PiDispatch.objects.filter(operation_id__in=[op.id for op in operations], kind="control:skills_loaded", status="completed").values_list("operation_id", flat=True))
     return {"session": session_record(row),
         "operations": [operation_record(op, skills_loaded=op.id in loaded_ids) for op in operations],

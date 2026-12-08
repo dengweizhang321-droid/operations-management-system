@@ -1083,6 +1083,22 @@ def reclaim_stopped(session_id, principal, *, request_id=None, expected=None):
         # through "ready"/ingest), so requireLocalRestore below -- computed
         # from workspace.status == "paused" -- is correctly False for it
         # without any extra condition.
+        # Backend-driven pre-warm (design doc 2026-12-09): `operations`
+        # above includes a session's own environment:prewarm operation
+        # (status "succeeded", never excluded here). Its PiDispatch(kind=
+        # "prewarm:request") stays "prepared"/"sent" until pi_worker.
+        # claim_prewarm()/execute_prewarm() resolves it -- correctly
+        # blocking reclaim until that resolves, same as any other
+        # unresolved dispatch. If that resolution ends in "unknown" (a
+        # failed prewarm create), the PiDispatch.exclude(status="completed")
+        # check below stays permanently unsatisfied for that session, so a
+        # prewarm-failed session is never reclaimed by this path -- it is
+        # not blocked from an ordinary real first prompt (prompt()/
+        # perform() never calls reclaim_stopped for their own session; the
+        # Runner's own create() has its own narrow discard-and-rebuild
+        # exception for exactly this shape), only from the background
+        # idle-reclaim sweep that frees container capacity for *other*
+        # sessions. A known, narrow janitorial gap, not a correctness bug.
         if (session.status != "idle" or session.active_operation_id or not operation or operation.epoch != session.epoch
                 or status not in {"ready", "paused", "uninitialized"}
                 or operations.exclude(status__in=["succeeded", "failed", "canceled"]).exists()

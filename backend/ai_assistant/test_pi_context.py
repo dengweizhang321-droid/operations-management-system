@@ -314,10 +314,23 @@ class RecoveryTests(TestCase):
         with mutation(): PiWorkspace.objects.create(session_id=previous.session_id,status="ready",model_id=self.model.id,model_version=self.model.version)
         compact=self.send(previous.session_id,"compact");current=worker.claim()
         manifest=build(Path(__file__).resolve().parents[1]/"pi_runner"/"bundled_skills"/selected["version"])
+        # Backend-driven pre-warm (design doc 2026-12-09): Broker.create's
+        # existing-session branch now reads value_get(existing,
+        # "prewarmUnprompted"), which needs a real session.broker.ledger --
+        # a tiny temp-dir Ledger, the same fixture test_codex.py's own
+        # make_broker() already uses for the identical reason.
+        import tempfile
+        from pi_runner.server import Ledger
+        from pi_runner.workspace import init_ledger
+        ledger_dir=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ledger=Ledger(ledger_dir/"ledger.sqlite3");self.addCleanup(ledger.db.close);init_ledger(ledger)
         native=SimpleNamespace(phase="settled",active={"operationId":previous.id},skills=[s for s in manifest["skills"] if s["id"]=="excel-report"],
-            skill_version=selected["version"],bind=Mock(),baseline_processes={"pi"},metadata_lock=threading.RLock())
+            skill_version=selected["version"],bind=Mock(),baseline_processes={"pi"},metadata_lock=threading.RLock(),
+            key=workspace_key(worker.identity(current)))
         broker=SimpleNamespace(lock=threading.RLock(),sessions={workspace_key(worker.identity(current)):native},skill_bundles={selected["version"]:manifest},
-            transfer=Mock(return_value=manifest),workspace_active=Mock(return_value=True),process_inventory=Mock(return_value=["pi","background"]))
+            transfer=Mock(return_value=manifest),workspace_active=Mock(return_value=True),process_inventory=Mock(return_value=["pi","background"]),
+            ledger=ledger)
+        native.broker=broker
         broker.update_skills=lambda *args: Broker.update_skills(broker,*args)
         broker._update_skills=lambda *args: Broker._update_skills(broker,*args)
         control=PiControl.objects.get(pk=compact["control"]["id"])
