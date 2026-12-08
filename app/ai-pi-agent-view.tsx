@@ -493,7 +493,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   };
   const createSession = async (engine: PiEngine = "pi") => {
     if (pendingRef.current.some(item => item.kind === "create")) { setError("新建环境的结果尚未核实，请先刷新环境列表。"); return; }
-    const result = await mutate<{ session: PiSession }>("create", "sessions", { ...(frozen ? {} : { scope: piScopeFromDraft(scope, allowedScope), shopSelection }), ...(engine === "codex" ? { engine } : {}) });
+    // Backend-driven pre-warm (design doc 2026-12-09): only this explicit
+    // "新建任务/新建对话/新建空白对话" entry point ever sends prewarm:true --
+    // send()'s own `!detail` create branch (the create+immediate-prompt
+    // path) deliberately does not call createSession() and never sends it.
+    const result = await mutate<{ session: PiSession }>("create", "sessions", { ...(frozen ? {} : { scope: piScopeFromDraft(scope, allowedScope), shopSelection }), ...(engine === "codex" ? { engine } : {}), prewarm: true });
     if (result) { selectSession(result.session.id); }
   };
   const renameSession = async (id: string, title: string) => {
