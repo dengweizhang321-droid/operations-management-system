@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { build } from "esbuild";
 import { isPublicAiPath, requestDjangoAi } from "../lib/django/ai-service";
-import { mergePiEvents, piOperationBlocksSend, piScopeFromDraft, reconcilePiPending, piFailureLabel, piEventDetail, type PiEvent, type PiPending } from "../app/ai-pi-agent-view";
+import { mergePiEvents, piOperationBlocksSend, piScopeFromDraft, reconcilePiPending, piFailureLabel, piEventDetail, shouldPrewarmTreeControl, shouldSchedulePrewarmCreate, type PiEvent, type PiPending, type PiEngine } from "../app/ai-pi-agent-view";
 import { commandFromDraft, reconcileWorkspaceIntents } from "../app/ai-pi-workspace";
 
 const principal = { email: "pi-fixture@example.invalid", displayName: "镜像", role: "analyst" as const, scope: { platforms: ["京东"], warehouses: [], channels: [] } };
@@ -17,6 +17,40 @@ test("workspace controls recover only registered stable IDs and preserve native 
   const intents = [{ clientRequestId: "received", command: "steer" }, { clientRequestId: "unknown", command: "terminal_input" }];
   assert.deepEqual(reconcileWorkspaceIntents(intents, [{ id: "control-1", clientRequestId: "received", controlSeq: 3, command: "steer", status: "queued" }]), intents.slice(1));
   assert.deepEqual(reconcileWorkspaceIntents(intents, []), intents);
+});
+
+test("shouldPrewarmTreeControl fires only for a page-created, never-prompted, Pi-engine, unfrozen, not-yet-fired session (prewarm batch S1/G1/G2)", () => {
+  const base = { pageCreated: true, operationsCount: 0, isCodexSession: false, frozen: false, alreadyFired: false };
+  assert.equal(shouldPrewarmTreeControl(base), true);
+  // G1: never for a session not created by this page (opened from history,
+  // or a stale zero-operation session from some other source).
+  assert.equal(shouldPrewarmTreeControl({ ...base, pageCreated: false }), false);
+  // Already has at least one operation -- no longer "genuinely never prompted".
+  assert.equal(shouldPrewarmTreeControl({ ...base, operationsCount: 1 }), false);
+  // S1: never for a Codex session -- Runner rejects every control for one
+  // regardless of command (engine_unsupported), independent of Django's own
+  // CODEX_ALLOWED_COMMANDS gate, which happens to allow "tree" itself.
+  assert.equal(shouldPrewarmTreeControl({ ...base, isCodexSession: true }), false);
+  assert.equal(shouldPrewarmTreeControl({ ...base, frozen: true }), false);
+  // G2: at most once per session -- already fired must never fire again.
+  assert.equal(shouldPrewarmTreeControl({ ...base, alreadyFired: true }), false);
+});
+
+test("shouldSchedulePrewarmCreate fires only for a brand-new Pi-engine draft with no competing create in flight (prewarm batch S1/G3)", () => {
+  const base = { enabled: true, sessionId: "", draft: "帮我查一下", alreadyAttempted: false, canWrite: true, storageReady: true, busy: false, createPending: false, engine: "pi" as PiEngine };
+  assert.equal(shouldSchedulePrewarmCreate(base), true);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, enabled: false }), false);
+  // Already has a session -- send()'s own existing create path owns this case.
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, sessionId: "s1" }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, draft: "   " }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, draft: "" }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, alreadyAttempted: true }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, canWrite: false }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, storageReady: false }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, busy: true }), false);
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, createPending: true }), false);
+  // S1: never for Codex -- pre-warm is Pi-only end to end.
+  assert.equal(shouldSchedulePrewarmCreate({ ...base, engine: "codex" }), false);
 });
 
 test("Pi failure cause is visible ahead of unknown status, including after refresh", () => {
