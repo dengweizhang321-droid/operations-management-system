@@ -17,16 +17,13 @@ by a central read-only tool or by the user.
 from __future__ import annotations
 
 import json
+import os
 import re
-
-from django.utils import timezone
 
 from . import models as m, pi_research, transport
 from .chat import _day, audit
-from .policy import AiError, canonical, choice, current_principal, digest, fields, identifier, integer, mutation, text, uid
+from .policy import AiError, canonical, choice, current_principal, digest, fields, identifier, text, uid
 
-SETTINGS_KEY = "ai_web_search_config"
-PRICING_KEY = "ai_space_agent_image_pricing"
 SEARCH_PROVIDERS = {"bocha", "tavily"}
 TOOLS = {"web_search", "web_fetch", "image_generate"}
 MAX_RESULTS = 8
@@ -42,22 +39,26 @@ _PII_PATTERN = re.compile(
     r"|\d{17}[\dXx]"  # CN resident ID (18 digits, last may be X)
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"  # email
 )
-
-
-def _settings_row(lock=False):
-    query = m.AiSystemSettings.objects.filter(pk=SETTINGS_KEY)
-    return (query.select_for_update() if lock else query).first()
+_PROVIDER_DEFAULT_BASE_URL = {"bocha": "https://api.bochaai.com/v1/web-search", "tavily": "https://api.tavily.com/search"}
 
 
 def search_config():
-    row = _settings_row()
-    if not row:
-        return {"configured": False, "provider": None, "enabled": False}
-    value = json.loads(row.value_json)
-    return {"configured": True, "provider": value["provider"], "enabled": value["enabled"],
-        "baseUrl": value["baseUrl"], "apiKeySuffix": value["apiKeySuffix"],
-        "version": value["version"], "updatedBy": row.updated_by,
-        "updatedAt": row.updated_at.isoformat()}
+    """Read-only: ai_system_settings has no INSERT/UPDATE grant for the
+    writer role in production (database_contract.py's WRITER_PRIVILEGES
+    only allows SELECT there) -- there is no writable store this process
+    can use for the search provider's config, so it lives entirely in
+    environment variables, read fresh on every call and never logged.
+    TERUISI_WEB_SEARCH_PROVIDER selects the adapter; TERUISI_WEB_SEARCH_API_KEY
+    (and optionally TERUISI_WEB_SEARCH_BASE_URL) are read only inside
+    _search_credentials() below, at the moment of an actual outbound call.
+    """
+    provider = os.getenv("TERUISI_WEB_SEARCH_PROVIDER", "").strip().lower()
+    key = os.getenv("TERUISI_WEB_SEARCH_API_KEY", "")
+    if provider not in SEARCH_PROVIDERS or not key:
+        return {"configured": False, "provider": provider or None, "enabled": False, "apiKeySuffix": None}
+    base_url = os.getenv("TERUISI_WEB_SEARCH_BASE_URL", "").strip() or _PROVIDER_DEFAULT_BASE_URL[provider]
+    return {"configured": True, "provider": provider, "enabled": True,
+        "baseUrl": base_url, "apiKeySuffix": key[-4:]}
 
 
 def read_search_settings(principal):
@@ -65,86 +66,45 @@ def read_search_settings(principal):
     return {"config": search_config(), "providers": sorted(SEARCH_PROVIDERS)}
 
 
-_PROVIDER_DEFAULT_BASE_URL = {"bocha": "https://api.bochaai.com/v1/web-search", "tavily": "https://api.tavily.com/search"}
-
-
-def save_search_settings(body, principal):
-    current_principal(principal, admin=True)
-    fields(body, {"provider", "enabled", "apiKey", "baseUrl", "expectedVersion"}, {"provider", "enabled", "expectedVersion"})
-    provider = choice(body["provider"], sorted(SEARCH_PROVIDERS), "provider")
-    if type(body["enabled"]) is not bool:
-        raise AiError("启用开关必须为布尔值")
-    if type(body["expectedVersion"]) is not int or body["expectedVersion"] < 0:
-        raise AiError("expectedVersion 无效")
-    base_url = text(body.get("baseUrl") or _PROVIDER_DEFAULT_BASE_URL[provider], "API 地址", 500)
-    from .configuration import endpoint
-    endpoint(base_url)
-    key = text(body.get("apiKey", ""), "API Key", 2000, empty=True)
-    from .secrets import encrypt
-    with mutation(principal):
-        row = _settings_row(lock=True)
-        existing = json.loads(row.value_json) if row else None
-        if (existing is None and body["expectedVersion"] != 0) or (existing and existing["version"] != body["expectedVersion"]):
-            raise AiError("配置已被修改，请重新加载后保存", "version_conflict", 409)
-        if key:
-            key_encrypted, key_suffix = encrypt(key), key[-4:]
-        elif existing:
-            key_encrypted, key_suffix = existing["apiKeyEncrypted"], existing["apiKeySuffix"]
-        else:
-            raise AiError("请先配置搜索服务的 API Key")
-        value = {"provider": provider, "enabled": body["enabled"], "baseUrl": base_url,
-            "apiKeyEncrypted": key_encrypted, "apiKeySuffix": key_suffix,
-            "version": (existing["version"] if existing else 0) + 1}
-        m.AiSystemSettings.objects.update_or_create(pk=SETTINGS_KEY,
-            defaults={"value_json": canonical(value), "updated_by": principal.email, "updated_at": timezone.now()})
-    return read_search_settings(principal)
-
-
-def _image_pricing():
-    row = m.AiSystemSettings.objects.filter(pk=PRICING_KEY).first()
-    if not row:
+def _agent_image_pricing_from_environment():
+    """Read-only, same reasoning as search_config(): no writable store for
+    per-size image pricing, so TERUISI_AGENT_IMAGE_PRICING_JSON (a JSON
+    object of profileId -> {size: priceCents}) is read fresh on every call.
+    Malformed JSON or shape fails closed to "no pricing known" rather than
+    raising -- a misconfigured price must never block image generation
+    itself, only leave estimatedCostCents null.
+    """
+    raw = os.getenv("TERUISI_AGENT_IMAGE_PRICING_JSON", "").strip()
+    if not raw:
         return {}
-    value = json.loads(row.value_json)
-    return value if isinstance(value, dict) else {}
-
-
-def read_image_pricing(principal):
-    current_principal(principal, admin=True)
-    return {"pricing": _image_pricing()}
-
-
-def save_image_pricing(body, principal):
-    current_principal(principal, admin=True)
-    fields(body, {"pricing"}, {"pricing"})
-    pricing = body["pricing"]
-    if not isinstance(pricing, dict) or len(pricing) > 200:
-        raise AiError("单价配置结构无效")
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(value, dict):
+        return {}
     result = {}
-    for profile_id, sizes in pricing.items():
-        identifier(profile_id, "modelProfileId")
-        if not isinstance(sizes, dict) or not sizes:
-            raise AiError("单价配置结构无效")
+    for profile_id, sizes in value.items():
+        if not isinstance(profile_id, str) or not isinstance(sizes, dict):
+            continue
         normalized = {}
         for size, cents in sizes.items():
-            if not re.fullmatch(r"\d{2,5}x\d{2,5}", size):
-                raise AiError("尺寸格式无效")
-            normalized[size] = integer(cents, "priceCents", 0, 10_000_000)
-        result[profile_id] = normalized
-    with mutation(principal):
-        m.AiSystemSettings.objects.update_or_create(pk=PRICING_KEY,
-            defaults={"value_json": canonical(result), "updated_by": principal.email, "updated_at": timezone.now()})
-    return read_image_pricing(principal)
+            if isinstance(size, str) and re.fullmatch(r"\d{2,5}x\d{2,5}", size) and type(cents) is int and 0 <= cents <= 10_000_000:
+                normalized[size] = cents
+        if normalized:
+            result[profile_id] = normalized
+    return result
 
 
 def _search_credentials():
-    row = _settings_row()
-    if not row:
+    provider = os.getenv("TERUISI_WEB_SEARCH_PROVIDER", "").strip().lower()
+    key = os.getenv("TERUISI_WEB_SEARCH_API_KEY", "")
+    if provider not in SEARCH_PROVIDERS or not key:
         raise AiError("搜索服务尚未配置", "service_unavailable", 503)
-    value = json.loads(row.value_json)
-    if not value["enabled"]:
-        raise AiError("搜索服务未启用", "service_unavailable", 503)
-    from .secrets import decrypt
-    return value["provider"], value["baseUrl"], decrypt(value["apiKeyEncrypted"])
+    base_url = os.getenv("TERUISI_WEB_SEARCH_BASE_URL", "").strip() or _PROVIDER_DEFAULT_BASE_URL[provider]
+    from .configuration import endpoint
+    base_url = endpoint(base_url)
+    return provider, base_url, key
 
 
 def _bocha_search(base_url, key, query, count):
@@ -279,7 +239,7 @@ def image_generate(args, principal, request_id, *, session, operation, grant):
     except AiError as error:
         audit(principal, request_id, "image_generate", "failed", arguments=arguments, error_code=error.code, surface="pi_business")
         raise
-    pricing = _image_pricing().get(profile.id, {})
+    pricing = _agent_image_pricing_from_environment().get(profile.id, {})
     price_cents = pricing.get(size)
     dispatch = m.AiSpaceDispatchReceipts.objects.create(id=uid("ai-image-dispatch"), item_id="agent-"+uid("item"),
         job_id="agent-"+uid("job"), owner_email=principal.email.lower(), actor_role=principal.role,

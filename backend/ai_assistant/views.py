@@ -237,8 +237,7 @@ def _dispatch(request, path=""):
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
             r"prompt-settings": {"GET", "POST"},
-            r"network-settings": {"GET", "POST"},
-            r"space/agent-image-pricing": {"GET", "POST"},
+            r"network-settings": {"GET"},
             r"dingtalk-settings": {"GET", "PATCH"},
             r"dingtalk-schedules": {"GET", "POST"},
             r"dingtalk-schedules/run": {"POST"},
@@ -344,7 +343,6 @@ def _dispatch(request, path=""):
         if root in {"models", "model-costs", "channels", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
-            ["space", "agent-image-pricing"],
         ]:
             current_principal(principal, admin=True)
         request_id = request.headers["X-Teruisi-Request-Id"]
@@ -809,10 +807,6 @@ def read(parts, params, principal):
         section = parts[1]
         if section == "meta":
             return space.meta(principal)
-        if section == "agent-image-pricing":
-            from . import pi_network
-            fields(params, set())
-            return pi_network.read_image_pricing(principal)
         if section == "profiles":
             return {
                 "items": [
@@ -864,10 +858,6 @@ def mutate(parts, params, payload, principal, request_id, method):
     if root == "dingtalk-settings":
         fields(params, set())
         return dingtalk_settings.save(payload, principal), 200
-    if root == "network-settings":
-        from . import pi_network
-        fields(params, set())
-        return pi_network.save_search_settings(payload, principal), 200
     if root == "dingtalk-schedules":
         fields(params, set())
         return (dingtalk_schedules.run_now(payload, principal) if parts[1:] == ["run"] else dingtalk_schedules.save(payload, principal)), 200
@@ -925,10 +915,6 @@ def mutate(parts, params, payload, principal, request_id, method):
         return chat.csv_download(parts[1], principal, request_id), 200
     if root == "space":
         section = parts[1]
-        if section == "agent-image-pricing":
-            from . import pi_network
-            fields(params, set())
-            return pi_network.save_image_pricing(payload, principal), 200
         if section == "profiles":
             if payload.get("action") == "test":
                 return space.test_profile(payload, principal, request_id), 200
