@@ -149,6 +149,27 @@ try {
   Check ((ConvertTo-SafePortProbeCommandLine 'list tools/secret files here') -eq 'list tools/secret files here') 'no-false-positive-path-like-secret-word'
   Check ((ConvertTo-SafePortProbeCommandLine 'show /pwd here') -eq 'show /pwd here') 'no-false-positive-bare-slash-word'
 
+  # 4b-ii. New ConvertTo-SafePortProbeCommandLine-only coverage: quoted separate flag/value args, a
+  #    quoted value containing an embedded space (must be redacted as one unit, not split at the
+  #    space), a slash-prefixed flag, and a forward-slash drive path. ConvertTo-SafeDingTalkFailureText
+  #    is asserted to NOT redact any of these (it is untouched and stays on the e19a443b baseline rules).
+  Check ((ConvertTo-SafePortProbeCommandLine 'evil.exe "--token" "s3cr3tvalue"') -notmatch 's3cr3tvalue') 'redact-quoted-flag-and-quoted-value'
+  Check ((ConvertTo-SafePortProbeCommandLine 'evil.exe --token "s3cr3t value"') -notmatch 's3cr3t value') 'redact-quoted-value-with-embedded-space-as-one-unit'
+  Check ((ConvertTo-SafePortProbeCommandLine 'evil.exe --password "my secret pass"') -notmatch 'my secret pass') 'redact-quoted-value-with-multiple-embedded-spaces'
+  Check ((ConvertTo-SafePortProbeCommandLine 'evil.exe /password s3cr3t') -notmatch 's3cr3t\b') 'redact-slash-prefixed-flag-with-credential-shaped-value'
+  Check ((ConvertTo-SafePortProbeCommandLine 'copy C:/Users/someone/secret/file.txt out') -notmatch 'someone') 'redact-forward-slash-drive-path'
+  # The slash-flag rule must stay restricted to credential-shaped values: a bare dictionary word after a
+  # slash-prefixed sensitive key (not quoted, no digit) is NOT redacted, exactly like the pre-existing
+  # "show /pwd here" non-match test above -- "/pwd here" and "/password s3cr3t" are syntactically
+  # identical shapes (slash + sensitive-key word + space + bare word), so only the value's own shape can
+  # tell a real flag from ordinary prose.
+  Check ((ConvertTo-SafePortProbeCommandLine 'show /pwd here') -eq 'show /pwd here') 'slash-flag-restriction-still-spares-bare-word-value'
+  Check ((ConvertTo-SafePortProbeCommandLine 'evil.exe /password plainword') -eq 'evil.exe /password plainword') 'slash-flag-restriction-spares-plain-alphabetic-value'
+  # ConvertTo-SafeDingTalkFailureText itself must remain completely untouched by any of the above forms.
+  Check ((ConvertTo-SafeDingTalkFailureText 'evil.exe "--token" "s3cr3tvalue"') -eq 'evil.exe "--token" "s3cr3tvalue"') 'dingtalk-fn-unaffected-by-quoted-flag-form'
+  Check ((ConvertTo-SafeDingTalkFailureText 'evil.exe /password s3cr3t') -eq 'evil.exe /password s3cr3t') 'dingtalk-fn-unaffected-by-slash-flag-form'
+  Check ((ConvertTo-SafeDingTalkFailureText 'copy C:/Users/someone/secret/file.txt out') -match 'someone') 'dingtalk-fn-unaffected-by-forward-slash-path-form'
+
   # 4c. ConvertTo-SafeDingTalkFailureText must stay byte-for-byte identical to the e19a443b baseline: a
   #    golden set of representative inputs (key=value, Bearer, URL, path, long token, and the
   #    space-separated flag form it deliberately does NOT redact) compared against the exact baseline
@@ -298,8 +319,10 @@ try {
   #    an unrelated "method not found" that would make the test pass for the wrong reason.
   $entrySnap = [pscustomobject]@{ ProcessId = 200; ParentProcessId = 1; Name = 'node.exe'; CreationDate = $t0 }
 
-  # Kill() is called every retry and always throws; the process is still reported alive (same identity)
-  # on every re-check: must report NOT stopped after exhausting the retry budget.
+  # Kill() throws on its first (and, by the retry loop's own catch { break }, only) call attempt; the
+  # loop does NOT keep calling Kill() across every remaining retry budget slot -- it breaks out of the
+  # for loop as soon as any single Kill() attempt throws. The process is still reported alive (same
+  # identity) at the final re-check: must report NOT stopped.
   $script:killAttempts = 0
   function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) $entrySnap }
   function Get-Process {
@@ -309,7 +332,7 @@ try {
     return $handle
   }
   $stopped = Stop-KnownSupervisorPlanEntry $entrySnap 3 1
-  Check ($stopped -eq $false -and $script:killAttempts -gt 0) 'stop-entry-kill-throws-reports-not-stopped'
+  Check ($stopped -eq $false -and $script:killAttempts -eq 1) 'stop-entry-kill-throws-reports-not-stopped'
   Remove-Item Function:Get-CimInstance
   Remove-Item Function:Get-Process
 
@@ -402,6 +425,54 @@ try {
   #    failure reason, no grace at all.
   $r = Get-StartupPollRoundDecision (NewRound $false $false 'RetryForeign' $null 'Port 3000 has a wildcard...pid=5555, name=evil.exe') $t $t $t
   Check ($r.Action -eq 'Fail' -and $r.FailImmediately -eq $true -and $r.FailureReason -like '*5555*') 'round-strict-wildcard-retry-foreign-fails-immediately-with-detail'
+
+  # 9h. The transient clock must only measure CONSECUTIVE transient hits, not elapsed time since the
+  #    first-ever transient hit regardless of what happened in between. Reproduces the exact scenario
+  #    from independent review: 0ms transient, 500ms Wait(starting_exact_release), 2500ms Wait, 3600ms
+  #    transient again -- helper binds port 5791 immediately while wrangler takes several seconds to bind
+  #    3000, which is ordinary startup progress (two Status/Wait rounds), not a continuously-running
+  #    anomaly. None of these four rounds may Fail.
+  function Drive([object[]]$Rounds) {
+    $startupAt = $null; $transientAt = $null
+    $results = @()
+    foreach ($entry in $Rounds) {
+      $d = Get-StartupPollRoundDecision $entry.Round $startupAt $transientAt $entry.At
+      $startupAt = $d.StartupAnomalyAt; $transientAt = $d.TransientProbeAnomalyAt
+      $results += $d
+    }
+    return $results
+  }
+  $sequence = @(
+    @{ Round = (NewRound $false $true); At = $t }                                   # 0ms: transient (helper 5791 only)
+    @{ Round = (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'starting_exact_release' })); At = $t.AddMilliseconds(500) }
+    @{ Round = (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'starting_exact_release' })); At = $t.AddMilliseconds(2500) }
+    @{ Round = (NewRound $false $true); At = $t.AddMilliseconds(3600) }               # 3600ms: a FRESH transient hit
+  )
+  $results = Drive $sequence
+  Check (@($results | Where-Object { $_.Action -eq 'Fail' }).Count -eq 0) 'round-transient-non-consecutive-across-wait-does-not-fail'
+  Check ($results[3].TransientProbeAnomalyAt -eq $t.AddMilliseconds(3600)) 'round-transient-non-consecutive-hit-restarts-its-own-clock'
+
+  # 9i. The same transient signal, but with no intervening non-transient round, still fails once its own
+  #    clock has genuinely run past the 3 s grace continuously.
+  $continuousSequence = @(
+    @{ Round = (NewRound $false $true); At = $t }
+    @{ Round = (NewRound $false $true); At = $t.AddMilliseconds(1000) }
+    @{ Round = (NewRound $false $true); At = $t.AddMilliseconds(3500) }
+  )
+  $continuousResults = Drive $continuousSequence
+  Check ($continuousResults[2].Action -eq 'Fail' -and $continuousResults[2].FailImmediately -eq $true) 'round-transient-consecutive-exceeding-grace-still-fails'
+
+  # 9j. A real Get-WorkerStatusInternal anomaly's own clock must not be disturbed by an intervening
+  #    transient-probe round landing in between two Status reads of the SAME anomaly: this is the
+  #    counterpart to 9h, confirming the fix did not start clearing $StartupAnomalyAt anywhere.
+  $mixedSequence = @(
+    @{ Round = (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'stopped' })); At = $t }
+    @{ Round = (NewRound $false $true); At = $t.AddMilliseconds(500) }
+    @{ Round = (NewRound $false $false 'Status' ([pscustomobject]@{ State = 'stopped' })); At = $t.AddMilliseconds(3100) }
+  )
+  $mixedResults = Drive $mixedSequence
+  Check ($mixedResults[0].StartupAnomalyAt -eq $t) 'round-mixed-real-anomaly-clock-starts'
+  Check ($mixedResults[2].Action -eq 'Fail' -and $mixedResults[2].FailImmediately -eq $false -and $mixedResults[2].StartupAnomalyAt -eq $t) 'round-mixed-real-anomaly-clock-unaffected-by-intervening-transient'
 
   [Console]::Out.WriteLine((@{passed=$true;checks=@($script:checks.ToArray())}|ConvertTo-Json -Compress))
 } finally {

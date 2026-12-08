@@ -958,25 +958,43 @@ function Remove-ExactSupervisorPrelaunchVerificationReceipt([string]$ExpectedSha
 
 # Redacts a foreign process's logged CommandLine before it goes into a thrown error message. Starts
 # from the same baseline rules as ConvertTo-SafeDingTalkFailureText (URL, key=value/key:value, Bearer,
-# Windows/UNC path, long bare token) and adds one rule that function does not have: a space-separated
-# sensitive flag, e.g. "--token abc" or "--password abc" (as opposed to only "token=abc"/"token: abc").
-# The flag prefix is deliberately narrow -- (?<![\w/])--?, i.e. a run of 1-2 literal dashes not itself
-# preceded by a word character or a slash -- so it only matches an actual CLI flag and not a sensitive
-# word that happens to appear after a path separator or as a bare word, e.g. "docs/token handling",
-# "tools/secret files", or "/pwd here" must NOT be redacted; only "--token abc"/"-password abc" forms are.
+# Windows/UNC path, long bare token) and adds coverage that function does not have, all specific to this
+# surface only (ConvertTo-SafeDingTalkFailureText itself is never touched):
+#   - a space-separated dash flag, e.g. "--token abc" or "--password abc" (as opposed to only
+#     "token=abc"/"token: abc"), optionally with the flag name itself quoted (`"--token" value`) and/or a
+#     quoted value containing spaces (`--token "s3cr3t value"`, redacted as a single unit);
+#   - a space-separated slash flag, e.g. "/password s3cr3t" -- but ONLY when the value itself looks
+#     credential-shaped (quoted, or contains a digit), never for a bare dictionary-word value. Without
+#     that restriction, "/pwd here" (prose referring to the pwd command, not a flag) and "/password s3cr3t"
+#     (an actual flag) are syntactically identical -- both are "slash + sensitive-key-list word + space +
+#     bare word" -- so they cannot be told apart by flag shape alone; the credential-shaped-value
+#     requirement is what keeps "/pwd here" from being swept up while still catching "/password s3cr3t".
+#     The dash-flag rule above does NOT have this restriction (it still redacts ANY value, as before) --
+#     only the slash-flag rule is restricted, since "-"/"--" (unlike "/") is unambiguous CLI-flag syntax
+#     and never collides with a path separator or ordinary prose the way "/" does.
+#   - a forward-slash Windows drive path, e.g. "C:/Users/..." (the existing rule only matched the
+#     backslash form "C:\Users\...").
+# The dash/slash flag prefix is deliberately narrow -- (?<![\w/]) -- so it only matches at an actual
+# argument-token boundary, not a sensitive word that happens to appear after a path separator or as a
+# bare word, e.g. "docs/token handling" or "tools/secret files" must NOT be redacted.
 function ConvertTo-SafePortProbeCommandLine([string]$Text) {
   if ([string]::IsNullOrEmpty($Text)) { return '' }
   $sensitiveKey = '(token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|authorization|cookie|signature|credentials?)'
+  # A dash-flag value may be a double- or single-quoted run (kept as one unit even if it contains spaces)
+  # or an ordinary bare token.
+  $dashFlagValue = '(?:"[^"]*"|''[^'']*''|\S+)'
+  # A slash-flag value must look credential-shaped: quoted (any content), or a bare token containing at
+  # least one digit. A plain alphabetic dictionary word (e.g. "here") never matches this.
+  $slashFlagCredentialValue = '(?:"[^"]*"|''[^'']*''|\S*\d\S*)'
   $safe = [regex]::Replace($Text, '\s+', ' ')
   $safe = [regex]::Replace($safe, '(?i)https?://\S+', '<url>')
   # Bearer runs before the generic key forms below: "--authorization Bearer <token>" would otherwise be
   # matched first by the space-separated flag rule with "Bearer" captured as the (unredacted) value.
   $safe = [regex]::Replace($safe, '(?i)\bbearer\s+\S+', 'Bearer <redacted>')
   $safe = [regex]::Replace($safe, "(?i)\b$sensitiveKey\s*[=:]\s*\S+", '$1=<redacted>')
-  # Space-separated flag form, e.g. "--token abc" or "--password abc": narrow (?<![\w/])--? prefix keeps
-  # path-like text ("docs/token handling") and bare words ("/pwd here") from matching.
-  $safe = [regex]::Replace($safe, "(?i)(?<![\w/])(--?$sensitiveKey)\s+(?!-)\S+", '$1 <redacted>')
-  $safe = [regex]::Replace($safe, '(?i)[a-z]:\\[^\s''"<>|]*', '<path>')
+  $safe = [regex]::Replace($safe, "(?i)(?<![\w/])([""']?--?$sensitiveKey[""']?)\s+(?!-)$dashFlagValue", '$1 <redacted>')
+  $safe = [regex]::Replace($safe, "(?i)(?<![\w/])(/$sensitiveKey)\s+(?!-)$slashFlagCredentialValue", '$1 <redacted>')
+  $safe = [regex]::Replace($safe, '(?i)[a-z]:[\\/][^\s''"<>|]*', '<path>')
   $safe = [regex]::Replace($safe, '\\\\[^\s''"<>|]+', '<path>')
   $safe = [regex]::Replace($safe, '[A-Za-z0-9+/_\-]{32,}={0,2}', '<redacted>')
   if ($safe.Length -gt 200) { $safe = $safe.Substring(0, 200) }
@@ -1384,17 +1402,26 @@ function Get-StartupOwnershipDecision(
 #     'RetryForeign'    - the strict call threw the marked exception, but the SupervisorProcessId retry
 #                         found a genuinely foreign owner (or the retry itself threw a different error):
 #                         hard fail, no grace. $Round.Detail carries the already-redacted description.
-#     'OtherException'  - the strict call threw something other than the marked wildcard exception:
-#                         unchanged hard-fail-immediately behaviour, no grace. $Round.Detail carries the
-#                         exception message.
+#   There is no 'OtherException' outcome: the caller only ever builds a $Round at all after catching the
+#   ONE exact marked PortProcessIdsStrictWildcard exception from the strict call; any other exception is
+#   rethrown immediately at that catch site, before this function is ever invoked for that poll, exactly
+#   as an unmarked exception always propagated.
 # Returns Action in {Continue, Ready, Fail} (Wait is folded into Continue -- the loop never special-cased
 # it beyond "keep polling"), the two updated clocks, and a ReadyStatus (populated on Ready, and also on a
 # Status-sourced Fail so the caller can still report .State/.Reason exactly as the pre-refactor code did
 # via its own $readyStatus variable). FailImmediately distinguishes the two historically-different Fail
-# reporting paths: the transient-probe-grace-exceeded and RetryForeign/OtherException cases throw
-# immediately with a fixed/short message (as they always have), while a real Status-sourced Fail must
-# NOT throw here -- the caller breaks out of its loop instead and builds a richer message (process-exit
-# detection, stderr tail) from ReadyStatus, exactly as the original code's post-loop block did.
+# reporting paths: the transient-probe-grace-exceeded and RetryForeign cases throw immediately with a
+# fixed/short message (as they always have), while a real Status-sourced Fail must NOT throw here -- the
+# caller breaks out of its loop instead and builds a richer message (process-exit detection, stderr tail)
+# from ReadyStatus, exactly as the original code's post-loop block did.
+#
+# TransientProbeAnomalyAt only measures CONSECUTIVE transient hits: every branch below that is not itself
+# a transient hit (PortsEmpty, Status, RetryForeign) clears it to $null. Without this, a transient hit
+# followed by any number of genuinely-normal non-transient rounds (e.g. the helper binds port 5791 while
+# wrangler takes several more seconds to bind 3000, which is ordinary startup progress, not an anomaly)
+# would leave the clock still "running" from the earlier hit, so an unrelated LATER transient hit could
+# be failed for exceeding a grace window that was never actually continuous. $StartupAnomalyAt (the real
+# Get-WorkerStatusInternal anomaly clock) is never touched by the transient-hit branch, and vice versa.
 function Get-StartupPollRoundDecision(
   [object]$Round,
   [object]$StartupAnomalyAt,
@@ -1417,16 +1444,24 @@ function Get-StartupPollRoundDecision(
       ReadyStatus = $null; FailureReason = $failureReason; FailImmediately = ($action -eq "Fail")
     }
   }
-  if ($Round.StrictOutcome -eq 'RetryForeign' -or $Round.StrictOutcome -eq 'OtherException') {
+  if ($Round.StrictOutcome -eq 'RetryForeign') {
     return [pscustomobject]@{
-      Action = "Fail"; StartupAnomalyAt = $StartupAnomalyAt; TransientProbeAnomalyAt = $TransientProbeAnomalyAt
+      Action = "Fail"; StartupAnomalyAt = $StartupAnomalyAt; TransientProbeAnomalyAt = $null
       ReadyStatus = $null; FailureReason = [string]$Round.Detail; FailImmediately = $true
     }
   }
+  # Every branch reaching here is NOT a transient hit (Status, or -- defensively -- any other
+  # non-transient outcome): the transient clock only measures CONSECUTIVE transient rounds, so it is
+  # cleared here exactly as the PortsEmpty branch above already clears it. Without this, a transient hit
+  # followed by any number of genuinely-normal Wait/Grace rounds (e.g. helper binds port 5791 first, then
+  # worker does not bind 3000 for several seconds while the supervisor is still legitimately starting it)
+  # would still fail once a LATER, unrelated transient hit happened to land more than
+  # GraceMilliseconds after the first one -- even though the clock was never actually running
+  # continuously. $startupAnomalyAt (the real anomaly clock) is untouched here, as always.
   $decision = Get-StartupOwnershipDecision $Round.Status $StartupAnomalyAt $ObservedAt $GraceMilliseconds
   $action = switch ($decision.Action) { "Ready" { "Ready" }; "Fail" { "Fail" }; default { "Continue" } }
   return [pscustomobject]@{
-    Action = $action; StartupAnomalyAt = $decision.FirstAnomalyAt; TransientProbeAnomalyAt = $TransientProbeAnomalyAt
+    Action = $action; StartupAnomalyAt = $decision.FirstAnomalyAt; TransientProbeAnomalyAt = $null
     ReadyStatus = $(if ($action -in @("Ready", "Fail")) { $Round.Status } else { $null }); FailureReason = $null
     FailImmediately = $false
   }
