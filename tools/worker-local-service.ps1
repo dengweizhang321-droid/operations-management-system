@@ -292,35 +292,21 @@ function Get-DingTalkRetryDelayMilliseconds([int]$FailedAttempt) {
   return [int]$delays[[Math]::Max(1, [Math]::Min($FailedAttempt, $delays.Count)) - 1]
 }
 
-# Shared secret/URL/path redaction core. Both ConvertTo-SafeDingTalkFailureText and
-# ConvertTo-SafePortProbeCommandLine delegate here so the two call sites cannot drift apart again:
-# redaction coverage for one failure-text surface is redaction coverage for the other. Covers, in order:
-# URLs (which also removes embedded https://user:pass@host credentials, since the whole URL is replaced),
-# key=value/key:value sensitive assignments, space-separated sensitive flags (e.g. "--token abc", a form
-# neither predecessor function covered), Bearer tokens, Windows drive-letter and UNC paths, and long
-# base64/hex-looking bare tokens.
-function ConvertTo-SafeDiagnosticText([string]$Text) {
+# Byte-for-byte the e19a443b baseline. Deliberately NOT shared with ConvertTo-SafePortProbeCommandLine:
+# independent review required this function's output to stay identical to the pre-port-probe-tolerance
+# baseline (tests/start-timing.test.ps1 and other DingTalk failure-text consumers depend on its exact
+# shape), while the port-probe command-line surface below carries the additional coverage instead.
+function ConvertTo-SafeDingTalkFailureText([string]$Text) {
   if ([string]::IsNullOrEmpty($Text)) { return '' }
-  # Capturing group: $1 below is the matched key name, preserved in the redacted output.
-  $sensitiveKey = '(token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|authorization|cookie|signature|credentials?)'
   $safe = [regex]::Replace($Text, '\s+', ' ')
   $safe = [regex]::Replace($safe, '(?i)https?://\S+', '<url>')
-  # Bearer runs before the generic key forms below: "--authorization Bearer <token>" would otherwise be
-  # matched first by the space-separated flag form with "Bearer" captured as the (unredacted) value.
+  $safe = [regex]::Replace($safe, '(?i)\b(token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|authorization|cookie|signature|credentials?)\s*[=:]\s*\S+', '$1=<redacted>')
   $safe = [regex]::Replace($safe, '(?i)\bbearer\s+\S+', 'Bearer <redacted>')
-  $safe = [regex]::Replace($safe, "(?i)\b$sensitiveKey\s*[=:]\s*\S+", '$1=<redacted>')
-  # Space-separated flag form, e.g. "--token abc" or "--password abc": a sensitive flag name immediately
-  # followed by whitespace then a value token (not itself another flag).
-  $safe = [regex]::Replace($safe, "(?i)([-/]{1,2}$sensitiveKey)\s+(?!-)\S+", '$1 <redacted>')
   $safe = [regex]::Replace($safe, '(?i)[a-z]:\\[^\s''"<>|]*', '<path>')
   $safe = [regex]::Replace($safe, '\\\\[^\s''"<>|]+', '<path>')
   $safe = [regex]::Replace($safe, '[A-Za-z0-9+/_\-]{32,}={0,2}', '<redacted>')
   if ($safe.Length -gt 200) { $safe = $safe.Substring(0, 200) }
   return $safe
-}
-
-function ConvertTo-SafeDingTalkFailureText([string]$Text) {
-  return ConvertTo-SafeDiagnosticText $Text
 }
 
 function Get-DingTalkFailureClassification([object]$ErrorRecord) {
@@ -970,11 +956,31 @@ function Remove-ExactSupervisorPrelaunchVerificationReceipt([string]$ExpectedSha
   Remove-Item -LiteralPath $receiptPath -Force
 }
 
-# Delegates to the same redaction core ConvertTo-SafeDingTalkFailureText uses, so this surface
-# (a foreign process's logged CommandLine) gets the full URL/path/long-token/space-separated-flag
-# coverage, not a narrower subset.
+# Redacts a foreign process's logged CommandLine before it goes into a thrown error message. Starts
+# from the same baseline rules as ConvertTo-SafeDingTalkFailureText (URL, key=value/key:value, Bearer,
+# Windows/UNC path, long bare token) and adds one rule that function does not have: a space-separated
+# sensitive flag, e.g. "--token abc" or "--password abc" (as opposed to only "token=abc"/"token: abc").
+# The flag prefix is deliberately narrow -- (?<![\w/])--?, i.e. a run of 1-2 literal dashes not itself
+# preceded by a word character or a slash -- so it only matches an actual CLI flag and not a sensitive
+# word that happens to appear after a path separator or as a bare word, e.g. "docs/token handling",
+# "tools/secret files", or "/pwd here" must NOT be redacted; only "--token abc"/"-password abc" forms are.
 function ConvertTo-SafePortProbeCommandLine([string]$Text) {
-  return ConvertTo-SafeDiagnosticText $Text
+  if ([string]::IsNullOrEmpty($Text)) { return '' }
+  $sensitiveKey = '(token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|authorization|cookie|signature|credentials?)'
+  $safe = [regex]::Replace($Text, '\s+', ' ')
+  $safe = [regex]::Replace($safe, '(?i)https?://\S+', '<url>')
+  # Bearer runs before the generic key forms below: "--authorization Bearer <token>" would otherwise be
+  # matched first by the space-separated flag rule with "Bearer" captured as the (unredacted) value.
+  $safe = [regex]::Replace($safe, '(?i)\bbearer\s+\S+', 'Bearer <redacted>')
+  $safe = [regex]::Replace($safe, "(?i)\b$sensitiveKey\s*[=:]\s*\S+", '$1=<redacted>')
+  # Space-separated flag form, e.g. "--token abc" or "--password abc": narrow (?<![\w/])--? prefix keeps
+  # path-like text ("docs/token handling") and bare words ("/pwd here") from matching.
+  $safe = [regex]::Replace($safe, "(?i)(?<![\w/])(--?$sensitiveKey)\s+(?!-)\S+", '$1 <redacted>')
+  $safe = [regex]::Replace($safe, '(?i)[a-z]:\\[^\s''"<>|]*', '<path>')
+  $safe = [regex]::Replace($safe, '\\\\[^\s''"<>|]+', '<path>')
+  $safe = [regex]::Replace($safe, '[A-Za-z0-9+/_\-]{32,}={0,2}', '<redacted>')
+  if ($safe.Length -gt 200) { $safe = $safe.Substring(0, 200) }
+  return $safe
 }
 
 function Get-PortProcessOwnerDetail([object]$Connection) {
@@ -1047,29 +1053,29 @@ function Get-PortProcessIds([int]$Port = $WorkerPort, [string]$ExpectedHost = $W
       if ($ids.Count -lt 1) { throw "Port $Port is listening without an enumerable owning process" }
       return $ids
     }
-    if ($SupervisorProcessId -gt 0) {
-      $ownerPids = @($nonLocalRecheck | Select-Object -ExpandProperty OwningProcess -Unique)
-      $unenumerable = $false
-      $allOwnedBySupervisorTree = $true
-      try {
-        $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-      } catch {
-        $unenumerable = $true
-        $processes = @()
-      }
-      if (-not $unenumerable) {
-        foreach ($ownerPid in $ownerPids) {
-          if ([int]$ownerPid -eq [int]$SupervisorProcessId) { continue }
-          if (-not (Test-MonotonicAncestor ([int]$ownerPid) ([int]$SupervisorProcessId) $processes)) {
-            $allOwnedBySupervisorTree = $false
-            break
-          }
+    # SupervisorProcessId is already known to be -gt 0 here: the -le 0 case returned via the
+    # immediate-throw short-circuit above, before any recheck ran.
+    $ownerPids = @($nonLocalRecheck | Select-Object -ExpandProperty OwningProcess -Unique)
+    $unenumerable = $false
+    $allOwnedBySupervisorTree = $true
+    try {
+      $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    } catch {
+      $unenumerable = $true
+      $processes = @()
+    }
+    if (-not $unenumerable) {
+      foreach ($ownerPid in $ownerPids) {
+        if ([int]$ownerPid -eq [int]$SupervisorProcessId) { continue }
+        if (-not (Test-MonotonicAncestor ([int]$ownerPid) ([int]$SupervisorProcessId) $processes)) {
+          $allOwnedBySupervisorTree = $false
+          break
         }
       }
-      if (-not $unenumerable -and $allOwnedBySupervisorTree) {
-        if ($TransientProbeDetected) { $TransientProbeDetected.Value = $true }
-        return @($ownerPids)
-      }
+    }
+    if (-not $unenumerable -and $allOwnedBySupervisorTree) {
+      if ($TransientProbeDetected) { $TransientProbeDetected.Value = $true }
+      return @($ownerPids)
     }
     $details = @($nonLocalRecheck | ForEach-Object { Get-PortProcessOwnerDetail $_ })
     throw "Port $Port has a wildcard, IPv6, or non-loopback listener; refusing controlled ownership: $($details -join '; ')"
@@ -1390,6 +1396,31 @@ function Get-StopHelperOwnershipContext([object[]]$Tree, [object]$Identity, [int
     }
   }
   return [pscustomobject]@{ Helper = $null; Helpers = @($helpers.Process); HelperIds = $helperIds; DescendantIds = $descendants }
+}
+
+# Pure: computes which already-known-supervisor processes to stop, from a SINGLE live process
+# snapshot taken before anything is killed. Must run against a snapshot where the supervisor is still
+# alive -- Get-ProcessTree cannot discover descendants of a root that has already exited and dropped out
+# of the snapshot, which is why this is split out from Stop-ByKnownSupervisorIdentity rather than taking
+# a fresh Get-CimInstance read after the supervisor is stopped. Builds a proper Helper ownership context
+# (Get-StopHelperOwnershipContext) so Test-AllowedTreeProcess recognises the helper node.exe process and
+# its own descendants, not just wrangler/workerd under the supervisor directly. Returns an ordered list
+# (supervisor first, then descendants by depth) of the exact snapshot entries to stop; the caller is
+# responsible for re-verifying each entry's PID + creation identity against a fresh read immediately
+# before killing it, to guard against PID reuse in the time between this snapshot and the kill.
+function Get-KnownSupervisorStopPlan([object]$SupervisorSnapshot, [object]$Identity, [object[]]$Processes) {
+  $supervisorPid = [int]$SupervisorSnapshot.ProcessId
+  $current = Get-UniqueProcess $supervisorPid $Processes
+  if (-not $current -or -not (Test-SameProcessIdentity $current $SupervisorSnapshot)) { return @() }
+  if (-not (Test-AllowedTreeProcess $current $Identity $supervisorPid)) { return @() }
+  $tree = @(Get-ProcessTree $supervisorPid $Processes)
+  if ($tree.Count -lt 1 -or -not (Test-SameProcessIdentity $tree[0].Process $SupervisorSnapshot)) { return @() }
+  $helperContext = Get-StopHelperOwnershipContext $tree $Identity $supervisorPid
+  $plan = @($tree | Where-Object {
+    [int]$_.Process.ProcessId -eq $supervisorPid -or
+    (Test-AllowedTreeProcess $_.Process $Identity $supervisorPid $helperContext)
+  } | Sort-Object Depth)
+  return @($plan | ForEach-Object { $_.Process })
 }
 
 function Test-BlankProcessText([object]$Value) {
@@ -1934,7 +1965,16 @@ function Start-VerifiedWorkerSupervisor(
     Write-ProcessReceipt $Identity $supervisor
     $receiptWritten = $true
     $readyStatus = $null
+    # Two independent grace clocks: $startupAnomalyAt tracks a real Get-WorkerStatusInternal anomaly
+    # state (stopped/stale_or_invalid_receipt/foreign_or_ambiguous); $transientProbeAnomalyAt tracks only
+    # the probeAnyLocalPort transient-wildcard-probe signal below. They must not share one clock: an empty
+    # "ports not bound yet" poll is specific to the transient-probe source (its continue below never
+    # calls Get-WorkerStatusInternal at all) and must only ever reset $transientProbeAnomalyAt. Resetting
+    # $startupAnomalyAt there too would let port flicker indefinitely extend a real anomaly's 3 s grace
+    # (previously fixed in the wrong direction, flagged by independent review), leaving only the 30-minute
+    # WorkerOperationDeadline as a backstop.
     $startupAnomalyAt = $null
+    $transientProbeAnomalyAt = $null
     while ($true) {
       [void](Get-ProcessRemaining $WorkerOperationDeadline)
       Start-Sleep -Milliseconds 250
@@ -1947,28 +1987,34 @@ function Start-VerifiedWorkerSupervisor(
       if ($workerPortOwners.Count -eq 0 -and $helperPortOwners.Count -eq 0) {
         # Both ports are genuinely empty right now (not "transient wildcard probe owned by this
         # supervisor", which is reported separately via *ProbeWasTransient below): this is the normal
-        # "wrangler/helper have not bound yet" state, not an anomaly. Clear any grace clock a PRIOR
-        # transient-probe hit may have started; otherwise it keeps counting from that earlier instant
-        # and the first genuinely-abnormal Get-WorkerStatusInternal state right after wrangler binds the
-        # port can be failed immediately for exceeding a grace window that had nothing to do with it.
-        $startupAnomalyAt = $null
+        # "wrangler/helper have not bound yet" state, not an anomaly. Only the transient-probe clock is
+        # cleared here; a real Get-WorkerStatusInternal anomaly's clock ($startupAnomalyAt) is untouched
+        # by this branch, since this branch never consults Get-WorkerStatusInternal.
+        $transientProbeAnomalyAt = $null
         continue
       }
       # probeAnyLocalPort's own wildcard/IPv6 bind-then-close (tools/worker-local-release.mjs, called by
       # this exact supervisor before it spawns wrangler/helper) can land inside this 250 ms poll as a
       # momentary wildcard listener. Get-PortProcessIds only recognises it as transient when every non-local
       # owner is this supervisor's own PID or a live descendant of it, and it still throws immediately for
-      # any other process. Folding that signal into the existing startup-anomaly grace, instead of treating
-      # it as the normal "not ready yet" continue, keeps the grace deadline counting from the first time
-      # readiness looked abnormal rather than resetting on every transient hit.
+      # any other process. This feeds its own $transientProbeAnomalyAt grace clock, separate from the
+      # Get-WorkerStatusInternal anomaly clock below, so the two sources cannot extend or reset each other.
       if ($workerProbeWasTransient -or $helperProbeWasTransient) {
-        $transientDecision = Get-StartupOwnershipDecision ([pscustomobject]@{ State = "foreign_or_ambiguous" }) $startupAnomalyAt (Get-Date)
-        $startupAnomalyAt = $transientDecision.FirstAnomalyAt
+        $transientDecision = Get-StartupOwnershipDecision ([pscustomobject]@{ State = "foreign_or_ambiguous" }) $transientProbeAnomalyAt (Get-Date)
+        $transientProbeAnomalyAt = $transientDecision.FirstAnomalyAt
         if ($transientDecision.Action -eq "Fail") {
           throw "Immutable Worker/helper did not establish stable exact 3000/5791 ownership: state=transient_port_probe_grace_exceeded"
         }
         continue
       }
+      # Small residual race: this strict-mode Get-PortProcessIds-based call does its own non-local-listener
+      # reads with SupervisorProcessId defaulted to 0 (no transient tolerance), a few milliseconds after
+      # the tolerant checks above saw both ports occupied by this exact supervisor's tree. A new transient
+      # wildcard probe landing inside that narrow window would still throw here as a hard foreign-listener
+      # error rather than being folded into either grace clock. This is accepted as-is: narrowing it further
+      # would mean passing SupervisorProcessId into Get-WorkerStatusInternal's own strict ports check too,
+      # which is out of scope for this fix and would weaken that call site's unconditional-throw guarantee
+      # for every other caller that relies on it.
       $readyStatus = Get-WorkerStatusInternal $Identity
       $decision = Get-StartupOwnershipDecision $readyStatus $startupAnomalyAt (Get-Date)
       $startupAnomalyAt = $decision.FirstAnomalyAt
@@ -2004,48 +2050,39 @@ function Start-VerifiedWorkerSupervisor(
     # Stop-ByKnownSupervisorIdentity is the shared fallback: it only ever stops the exact supervisor PID
     # this call already verified (same creation identity, same allow-listed shape), never an unrelated
     # process reusing that PID, and then -- using that same already-verified identity as the anchor --
-    # sweeps any wrangler/workerd/helper descendant Test-AllowedTreeProcess recognises as belonging to
+    # sweeps any wrangler/workerd/helper descendant Get-KnownSupervisorStopPlan recognises as belonging to
     # this exact supervisor's lineage, so a failed start cannot leave those children running unmanaged.
     # It is used both from the normal branch below and from the handler for a second exception, so a
     # Get-WorkerStatusInternal failure here (e.g. Get-PortProcessIds now throwing on a genuinely foreign
     # wildcard/IPv6 listener) can no longer be swallowed by an empty catch while the receipt is still
     # removed afterwards, which used to orphan the known supervisor PID (and its children) unmanaged.
+    #
+    # The process snapshot used to build the stop plan MUST be taken while the supervisor is still alive:
+    # Get-ProcessTree cannot discover descendants of a root PID that has already exited and dropped out of
+    # the snapshot, which silently reduced the earlier version of this function to "stop the supervisor
+    # only" even though it called Get-ProcessTree. Get-KnownSupervisorStopPlan is pure (snapshot in, plan
+    # out) so its PID-reuse-safe selection logic can be unit tested without spawning real processes; each
+    # planned entry is still re-verified here (PID + creation identity) immediately before being killed.
     function Stop-ByKnownSupervisorIdentity {
-      $currentSupervisor = Get-CimInstance Win32_Process -Filter "ProcessId = $($supervisor.ProcessId)" -ErrorAction SilentlyContinue
-      if (-not ($currentSupervisor -and (Get-CreationIdentity $currentSupervisor) -ceq (Get-CreationIdentity $supervisor) -and
-          (Test-AllowedTreeProcess $currentSupervisor $Identity $supervisor.ProcessId))) {
-        return $false
-      }
-      $supervisorPid = [int]$currentSupervisor.ProcessId
-      # Stop the supervisor itself first (it is the only process allowed to spawn new children), waiting
-      # up to 1 s for it to actually exit before sweeping descendants below.
-      $current = $currentSupervisor
-      for ($attempt = 0; $attempt -lt 20 -and $current; $attempt++) {
-        try {
-          $handle = Get-Process -Id $supervisorPid -ErrorAction Stop
-          if (-not $handle.HasExited) { $handle.Kill() }
-        } catch { }
-        Start-Sleep -Milliseconds 50
-        $current = Get-CimInstance Win32_Process -Filter "ProcessId = $supervisorPid" -ErrorAction SilentlyContinue
-        if ($current -and (Get-CreationIdentity $current) -cne (Get-CreationIdentity $currentSupervisor)) { $current = $null }
-      }
-      # Best-effort descendant sweep: identity re-validated against the already-approved supervisor/
-      # Identity pair via Test-AllowedTreeProcess, exactly as the controlled Stop path validates lineage.
-      # A failure anywhere here (WMI unavailable, process already gone) does not block reporting the
-      # supervisor itself as stopped; it only means some child may need a later Stop/cleanup pass.
-      try {
-        $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-        $tree = @(Get-ProcessTree $supervisorPid $allProcesses)
-        $descendants = @($tree | Where-Object { [int]$_.Process.ProcessId -ne $supervisorPid } | Sort-Object Depth)
-        foreach ($entry in $descendants) {
-          if (-not (Test-AllowedTreeProcess $entry.Process $Identity $supervisorPid)) { continue }
+      $liveSnapshot = $null
+      try { $liveSnapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { return $false }
+      $plan = @(Get-KnownSupervisorStopPlan $supervisor $Identity $liveSnapshot)
+      if ($plan.Count -lt 1) { return $false }
+      $anyStopped = $false
+      foreach ($entry in $plan) {
+        $entryPid = [int]$entry.ProcessId
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+          $recheck = Get-CimInstance Win32_Process -Filter "ProcessId = $entryPid" -ErrorAction SilentlyContinue
+          if (-not $recheck -or -not (Test-SameProcessIdentity $recheck $entry)) { break }
           try {
-            $childHandle = Get-Process -Id ([int]$entry.Process.ProcessId) -ErrorAction Stop
-            if (-not $childHandle.HasExited) { $childHandle.Kill() }
-          } catch { }
+            $handle = Get-Process -Id $entryPid -ErrorAction Stop
+            if (-not $handle.HasExited) { $handle.Kill() } else { break }
+          } catch { break }
+          Start-Sleep -Milliseconds 50
         }
-      } catch { }
-      return $true
+        $anyStopped = $true
+      }
+      return $anyStopped
     }
     $cleanupStoppedKnownSupervisor = $false
     try {
