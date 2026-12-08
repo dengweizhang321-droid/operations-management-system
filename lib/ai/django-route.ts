@@ -28,7 +28,7 @@ export async function forwardAiRequest(request: Request) {
       if ((await service.aiEnvironment()).AI_MARKET_V2_HUMAN_CAP_ENABLED !== "true")
         throw new PublicApiError(409, "conflict", "市场单报告费用上限审批尚未启用。");
     }
-    if (/^\/api\/ai\/(?:report-library|prompt-settings|dingtalk-settings|dingtalk-schedules(?:\/run)?|models|model-costs|channels|space\/(?:profiles|templates))$/.test(url.pathname)) {
+    if (/^\/api\/ai\/(?:report-library|prompt-settings|network-settings|dingtalk-settings|dingtalk-schedules(?:\/run)?|models|model-costs|channels|space\/(?:profiles|templates|agent-image-pricing))$/.test(url.pathname)) {
       if (principal.role !== "admin") throw new PublicApiError(403, "access_denied", "AI 管理仅允许管理员。");
       requireUnrestrictedDataScope(principal, "AI 管理");
     }
