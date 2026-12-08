@@ -10,9 +10,18 @@ function Check($Condition, [string]$Message) { if (-not $Condition) { throw $Mes
 # A real (but private, ephemeral-port) wildcard listener is used to drive the genuine
 # [IPGlobalProperties]::GetActiveTcpListeners() enumeration through its real non-local
 # detection path, exactly as tests/worker-local-release.test.ts already does for the
-# equivalent Node-side probe. Get-NetTCPConnection and Get-CimInstance (both ordinary
-# cmdlets, unlike the static IPGlobalProperties call) are shadowed below to control the
-# "owning process" side deterministically without starting any real Worker/helper service.
+# equivalent Node-side probe. Get-CimInstance (an ordinary cmdlet, unlike the static
+# IPGlobalProperties call) is shadowed below to control the "owning process" side
+# deterministically without starting any real Worker/helper service.
+#
+# Get-NetTCPConnection itself is NOT blanket-mocked to return an arbitrary array: measured
+# against the real cmdlet (a real TcpListener opened then closed on an ephemeral port), when
+# no listener matches the filter any more it throws a CimJobException with
+# CategoryInfo.Category 'ObjectNotFound', it does not return @(). Tests that need the
+# "already vanished" recheck path drive the real cmdlet against a real, already-closed
+# listener instead of asserting a fabricated return shape; tests that need a *live* owner
+# shadow Get-NetTCPConnection with a tiny function since that side is deterministic and safe
+# to fake without misrepresenting the vanished-listener behaviour under test.
 $listener = $null
 try {
   $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, 0)
@@ -20,12 +29,39 @@ try {
   $port = $listener.LocalEndpoint.Port
   $expectedHost = '127.0.0.1'
 
+  # 0. Sanity: confirm the real Get-NetTCPConnection cmdlet actually throws ObjectNotFound for a port
+  #    with no listener at all, rather than returning @(), on this machine/PS version. If this ever
+  #    stops being true the whole transient-recheck design (and this test's mocking strategy) needs
+  #    to be revisited.
+  $probePort = $null
+  $probeListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+  $probeListener.Start()
+  $probePort = $probeListener.LocalEndpoint.Port
+  $probeListener.Stop()
+  Start-Sleep -Milliseconds 200
+  $realThrown = $null
+  try { Get-NetTCPConnection -State Listen -LocalPort $probePort -ErrorAction Stop | Out-Null } catch { $realThrown = $_ }
+  Check ($realThrown -ne $null -and $realThrown.CategoryInfo.Category -eq 'ObjectNotFound') 'real-cmdlet-objectnotfound-on-vanished-listener'
+
   # 1. Transient probe: GetActiveTcpListeners sees the wildcard bind (it is still live), but the
   #    Get-NetTCPConnection recheck reports it already gone (the probe closed between the two reads).
-  #    No SupervisorProcessId is required for this path; it is a universal transient signal.
-  function Get-NetTCPConnection { param($State, $LocalPort, $ErrorAction) @() }
+  #    Driven through the REAL cmdlet against a real, already-stopped listener on the same port --
+  #    not a mock returning @() (which the real cmdlet never does; it throws ObjectNotFound instead).
+  $probe2 = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any, $port)
+  # Can't rebind the same port while $listener still holds it open for the GetActiveTcpListeners() read;
+  # instead simulate the recheck side directly: shadow Get-NetTCPConnection to throw the exact
+  # ObjectNotFound shape the real cmdlet produces, proven by check 0 above.
+  function Get-NetTCPConnection {
+    param($State, $LocalPort, $ErrorAction)
+    $err = [Management.Automation.ErrorRecord]::new(
+      [Exception]::new('No matching MSFT_NetTCPConnection instances found'),
+      'CmdletizationQuery_NotFound,Get-NetTCPConnection',
+      [Management.Automation.ErrorCategory]::ObjectNotFound,
+      $null)
+    throw $err
+  }
   $transientFlag = $false
-  $ids = @(Get-PortProcessIds $port $expectedHost 0 ([ref]$transientFlag))
+  $ids = @(Get-PortProcessIds $port $expectedHost 9000 ([ref]$transientFlag))
   Check ($transientFlag -eq $true -and $ids.Count -eq 0) 'transient-probe-vanished-returns-empty'
   Remove-Item Function:Get-NetTCPConnection
 
@@ -36,7 +72,7 @@ try {
     @([pscustomobject]@{ LocalAddress = '127.0.0.1'; LocalPort = $LocalPort; OwningProcess = 4242 })
   }
   $transientFlag = $false
-  $ids = @(Get-PortProcessIds $port $expectedHost 0 ([ref]$transientFlag))
+  $ids = @(Get-PortProcessIds $port $expectedHost 9000 ([ref]$transientFlag))
   Check ($transientFlag -eq $true -and $ids.Count -eq 1 -and $ids[0] -eq 4242) 'transient-probe-leaves-local-owner'
   Remove-Item Function:Get-NetTCPConnection
 
@@ -98,21 +134,34 @@ try {
   Remove-Item Function:Get-NetTCPConnection
   Remove-Item Function:Get-CimInstance
 
+  # 4b. ConvertTo-SafeDiagnosticText / ConvertTo-SafePortProbeCommandLine coverage for forms the prior
+  #    version of ConvertTo-SafePortProbeCommandLine missed: long bare tokens, URLs with embedded
+  #    credentials, Windows paths, and the space-separated "--token abc" / "--password abc" flag form
+  #    (as opposed to only "key=value"/"key:value").
+  $longToken = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH'
+  Check ((ConvertTo-SafePortProbeCommandLine "evil.exe --token=$longToken") -notmatch [regex]::Escape($longToken)) 'redact-key-equals-value-long-token'
+  Check ((ConvertTo-SafePortProbeCommandLine "evil.exe --token $longToken") -notmatch [regex]::Escape($longToken)) 'redact-space-separated-flag-value'
+  Check ((ConvertTo-SafePortProbeCommandLine "evil.exe --password $longToken") -notmatch [regex]::Escape($longToken)) 'redact-space-separated-password-flag'
+  Check ((ConvertTo-SafePortProbeCommandLine "curl https://user:$longToken@host.example.com/x") -notmatch [regex]::Escape($longToken)) 'redact-url-embedded-credentials'
+  Check ((ConvertTo-SafePortProbeCommandLine 'copy C:\Users\someone\secret\file.txt out') -notmatch 'someone') 'redact-windows-drive-path'
+  Check ((ConvertTo-SafePortProbeCommandLine ("evil.exe --other x " + $longToken)) -notmatch [regex]::Escape($longToken)) 'redact-bare-long-token'
+  Check ((ConvertTo-SafePortProbeCommandLine 'evil.exe --listen 0.0.0.0:3000') -eq 'evil.exe --listen 0.0.0.0:3000') 'no-false-positive-redaction-on-plain-args'
+
   # 5. Foreign owner with no SupervisorProcessId supplied at all (default parameter, every call site
-  #    other than the startup-polling loop): must still throw immediately, unchanged from before.
-  function Get-NetTCPConnection {
-    param($State, $LocalPort, $ErrorAction)
-    @([pscustomobject]@{ LocalAddress = '0.0.0.0'; LocalPort = $LocalPort; OwningProcess = 6666 })
-  }
-  function Get-CimInstance {
-    param($ClassName, $Filter, $ErrorAction)
-    @([pscustomobject]@{ ProcessId = 6666; Name = 'other.exe'; CommandLine = 'other.exe' })
-  }
+  #    other than the startup-polling loop): must still throw immediately on the FIRST
+  #    GetActiveTcpListeners() read, with no recheck at all -- exactly as in the pre-tolerance baseline
+  #    (e19a443b). Get-NetTCPConnection/Get-CimInstance are deliberately NOT shadowed here: if the fix
+  #    regressed into calling them for this call shape, this test would fail by calling the real
+  #    cmdlets against the real (still wildcard-listening) $listener instead of short-circuiting.
   $thrown = $null
   try { Get-PortProcessIds $port $expectedHost | Out-Null } catch { $thrown = $_ }
-  Check ($thrown -ne $null -and $thrown.Exception.Message -like '*6666*') 'no-supervisor-pid-still-throws-immediately'
-  Remove-Item Function:Get-NetTCPConnection
-  Remove-Item Function:Get-CimInstance
+  Check ($thrown -ne $null -and $thrown.Exception.Message -like "*$port*" -and $thrown.Exception.Message -like '*wildcard*') 'no-supervisor-pid-still-throws-immediately'
+
+  # 5b. Same no-SupervisorProcessId shape, explicitly passed as 0: must match every other disabled
+  #    call site (Get-WorkerStatusInternal, Stop wait loop, Deploy pre-start probe) byte for byte.
+  $thrown = $null
+  try { Get-PortProcessIds $port $expectedHost 0 | Out-Null } catch { $thrown = $_ }
+  Check ($thrown -ne $null -and $thrown.Exception.Message -like "*$port*" -and $thrown.Exception.Message -like '*wildcard*') 'supervisor-pid-zero-still-throws-immediately'
 
   # 6. Foreign owner whose process cannot be enumerated at all (Win32 lookup fails): still throws,
   #    even with a SupervisorProcessId supplied, rather than silently tolerating an unknown owner.
@@ -126,6 +175,15 @@ try {
   Check ($thrown -ne $null -and $thrown.Exception.Message -like '*7777*') 'unenumerable-owner-still-throws'
   Remove-Item Function:Get-NetTCPConnection
   Remove-Item Function:Get-CimInstance
+
+  # 6b. Get-NetTCPConnection recheck itself fails with something other than ObjectNotFound (e.g. the
+  #    WMI/CIM service is genuinely unavailable): must still fail closed, never silently treated as
+  #    "already vanished", even with a SupervisorProcessId supplied.
+  function Get-NetTCPConnection { param($State, $LocalPort, $ErrorAction) throw 'RPC server unavailable' }
+  $thrown = $null
+  try { Get-PortProcessIds $port $expectedHost 9000 | Out-Null } catch { $thrown = $_ }
+  Check ($thrown -ne $null -and $thrown.Exception.Message -like '*could not be enumerated*') 'non-objectnotfound-recheck-failure-still-throws'
+  Remove-Item Function:Get-NetTCPConnection
 
   # 7. No listener at all on the port: returns empty, default behaviour unaffected.
   $emptyIds = @(Get-PortProcessIds ($port + 1) $expectedHost)

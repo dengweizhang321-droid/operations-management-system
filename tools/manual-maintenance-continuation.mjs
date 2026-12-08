@@ -368,18 +368,28 @@ export const processPriorityNormalizeDjangoScriptSha256='3504c8501c6909ed39dd69c
 // list below: every older generation, including the bytes installed in production, stays registered so forward
 // adoption and rollback both remain admissible. The hash is over the git-stored bytes (UTF-8 BOM + CRLF, -text).
 export const salesSubdivisionEditsDjangoScriptSha256='26fea33e0afbb46f469665ddcfe1cc7827fa3cf0442e778c7a42d8b1ceaeb050';
-// Port 3000 wildcard-probe tolerance (codex/port3000-probe-tolerance-20261208): Get-PortProcessIds no longer
-// throws immediately on a wildcard/IPv6/non-loopback listener; it rechecks via Get-NetTCPConnection and, only
-// when every non-local owner is the caller-supplied supervisor PID or a live descendant of it (the startup
-// polling loop is the only caller that supplies one), reports the hit back as transient instead of throwing,
-// feeding the existing StartupOwnershipGraceMilliseconds grace. Any other foreign wildcard/IPv6 owner still
-// throws immediately, now with per-listener address/PID/name/command-line detail. The Start-VerifiedWorkerSupervisor
-// catch block also falls back to stopping the already-verified supervisor PID directly when the inner
-// Get-WorkerStatusInternal cleanup probe itself throws, so the receipt is never removed out from under a still-running
-// orphaned supervisor. Candidate-only entry appended to the list below; every older generation, including the
+// Port 3000 wildcard-probe tolerance (codex/port3000-probe-tolerance-20261208, revised after independent
+// review): Get-PortProcessIds no longer throws immediately on a wildcard/IPv6/non-loopback listener for
+// callers that supply a SupervisorProcessId (only the startup polling loop does; every other call site
+// keeps the original immediate throw, unconditionally). It rechecks via a second
+// GetActiveTcpListeners()/Get-NetTCPConnection read, recognising Get-NetTCPConnection's measured
+// ObjectNotFound failure (not an empty array -- the real cmdlet throws CimJobException/ObjectNotFound when
+// nothing matches any more) as "already vanished", and, only when every still-foreign owner is the
+// caller-supplied supervisor PID or a live descendant of it, reports the hit back as transient instead of
+// throwing, feeding the existing StartupOwnershipGraceMilliseconds grace (reset to null whenever both ports
+// are genuinely empty, so an earlier transient hit cannot consume grace meant for a later, unrelated
+// anomaly). Any other foreign wildcard/IPv6 owner, or any other recheck failure, still throws immediately
+// with per-listener address/PID/name/command-line detail. Secret redaction for that detail
+// (ConvertTo-SafePortProbeCommandLine) now delegates to the same core as ConvertTo-SafeDingTalkFailureText
+// (ConvertTo-SafeDiagnosticText), adding URL/path/long-token/space-separated-flag coverage it previously
+// lacked. The Start-VerifiedWorkerSupervisor catch block's known-supervisor fallback now also sweeps
+// Test-AllowedTreeProcess-verified wrangler/workerd/helper descendants of that supervisor (not just the
+// supervisor PID itself) and stops processes via Process.Kill() with a HasExited guard rather than
+// Stop-Process. Candidate-only entry appended to the list below; every older generation, including the
 // bytes installed in production, stays registered so forward adoption and rollback both remain admissible.
-// The hash is over the git-stored bytes (UTF-8 BOM + CRLF, -text in .gitattributes).
-export const portProbeToleranceWorkerScriptSha256='402a6a65df1cfb56d15c80449a59ab6f0fd96f305e5cc574f6e65697fbcc74ba';
+// The hash is over the git-stored bytes (UTF-8 BOM + CRLF, -text in .gitattributes). The prior candidate for
+// this same branch (21e85a0b) was never adopted/released and its hash is intentionally not retained.
+export const portProbeToleranceWorkerScriptSha256='68560195d97bcb10a944a0509b889486d8f0f8b2cbc02169e3de96623a014487';
 export const piNativeCandidateControllerSha256=Object.freeze({
  'django-local-service.ps1':Object.freeze([piNativeCandidateDjangoScriptSha256,aDescendantCreationGuardDjangoScriptSha256,sales154SchemaAdditionDjangoScriptSha256,batchedStatusEnumerationDjangoScriptSha256,workflowAutomationSchemaAdditionDjangoScriptSha256,aiTaskFeedbackCandidatesDjangoScriptSha256,aiUnifiedTasksDjangoScriptSha256,releaseChainTripleFixDjangoScriptSha256,djangoSupervisorRelaunchDjangoScriptSha256,opsQueryIndexDjangoScriptSha256,processPriorityNormalizeDjangoScriptSha256,salesSubdivisionEditsDjangoScriptSha256]),
  'worker-local-service.ps1':Object.freeze(['83705551d9a9b2f3d2948d7b7eb8b41f3c6cfae5a8747949ffd8d6e3a4ee7058',bWorkerJsonFailureCauseScriptSha256,releaseChainTripleFixWorkerScriptSha256,workerStopExitingProcessWorkerScriptSha256,dingTalkObserverRetryWorkerScriptSha256,dingTalkObserverRetryBudgetWorkerScriptSha256,portProbeToleranceWorkerScriptSha256]),
