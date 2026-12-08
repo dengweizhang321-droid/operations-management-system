@@ -387,7 +387,13 @@ def _central_readonly(name, args, op, principal, request_id, *, catalog_entries=
         data = result["data"]
         data["items"] = [item for item in data.get("items", []) if item.get("id") in pi_selection.DATASETS]
         data.update(total=len(data["items"]), count=len(data["items"]), returned=len(data["items"]), hasMore=False)
-    return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
+    # C3 phase 1: only the model-visible text is ever slimmed here -- `details`
+    # (stored above and returned to every other caller: pi_exports paging,
+    # gateway-extension.mjs's details.data.file lookup, pi_codex.mcp's own
+    # isError check on result["details"]) stays the untouched `result` dict.
+    from .tool_result_view import model_view
+    text, _ = model_view(name, result)
+    return {"content": [{"type": "text", "text": text}], "details": result}, {}, ""
 
 
 def _file(payload, op, principal):
