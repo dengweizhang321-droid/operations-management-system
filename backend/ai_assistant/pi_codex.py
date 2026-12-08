@@ -177,7 +177,7 @@ def _reject(code):
     return {"status": 400, "contentType": "application/json", "json": {"error": code}}, {}, ""
 
 
-def tool_policy(tools, mcp_tool_names, *, is_subagent=False):
+def tool_policy(tools, mcp_tool_names):
     """Contract 4.2's tool_policy. `mcp_tool_names` is a set of raw MCP tool
     names (no `mcp__teruisi__` prefix -- contract 4.3's own naming note:
     Codex's `function_call` carries the raw name plus a separate
@@ -197,18 +197,22 @@ def tool_policy(tools, mcp_tool_names, *, is_subagent=False):
     not against mcp_tool_names (that set is specific to the MCP catalog;
     the collaborator tools are never MCP tools).
 
-    `is_subagent` (suggestion item, 2026-12-07 review): True when this
-    request body is itself a spawned collaborator thread's own request
-    (model_relay's _is_subagent_request). The container's own
-    agents.max_depth=1 (codex-config.toml) is supposed to stop a
-    collaborator from spawning a further nested collaborator; this is the
-    second, independent Django-side guard for the same rule -- the same
-    defense-in-depth role every other check in this function already
-    plays against its own config.toml counterpart. A subagent's own
-    request is never offered `spawn_agent` at all, regardless of what its
-    own tools catalog claims to include, so a max_depth bug or a
-    misconfigured container can never let a nested spawn reach the
-    provider through Django.
+    Subagent note (suggestion item, 2026-12-07 review, revised): a spawned
+    collaborator thread's own request (model_relay's _is_subagent_request)
+    used to be rejected outright here whenever its multi_agent_v1 catalog
+    listed `spawn_agent`, as a second, independent Django-side guard behind
+    the container's own agents.max_depth=1 (codex-config.toml). There is no
+    real-container evidence that codex-cli 0.172.0 ever omits `spawn_agent`
+    from a subagent's own catalog under max_depth=1 -- if the container
+    does include it there (as it does for the main thread), that rejection
+    would fail every single subagent turn. tool_policy therefore now
+    validates a subagent's catalog exactly like the main thread's
+    (`spawn_agent` still passes, since it stays in CODEX_MULTI_AGENT_TOOLS
+    and is never subagent-specific here); model_relay is the one that
+    strips `spawn_agent` back out of the relayed multi_agent_v1 namespace
+    for a subagent request before it ever reaches the provider, so the
+    request still succeeds and the nested-spawn rule is still enforced --
+    as a strip rather than as a whole-request rejection.
 
     Returns None. Raises AiError (pi_codex_tool_rejected, 403) on any
     rejection -- model_relay() catches that itself and turns it into
@@ -243,8 +247,6 @@ def tool_policy(tools, mcp_tool_names, *, is_subagent=False):
             if (not isinstance(entry, dict) or entry.get("type") != "function"
                     or entry.get("name") not in allowed_inner):
                 raise AiError("Codex 命名空间内层工具不在授权目录", "pi_codex_tool_rejected", 403)
-            if is_subagent and name == CODEX_MULTI_AGENT_NAMESPACE and entry.get("name") == "spawn_agent":
-                raise AiError("子代理禁止再派生子代理", "pi_codex_tool_rejected", 403)
 
 
 def mcp_catalog(principal, op):
@@ -291,6 +293,34 @@ def _is_subagent_request(body):
     return isinstance(metadata, dict) and metadata.get("x-openai-subagent") == "collab_spawn"
 
 
+def _strip_spawn_agent(tools):
+    """Batch 2 item 1 (revised, 2026-12-07 review): the second, Django-side
+    max_depth=1 guard against a subagent re-spawning a further nested
+    collaborator. tool_policy() already validated `tools` (so every item
+    here is a dict with a known "type"); this rebuilds the same list,
+    replacing only the multi_agent_v1 namespace entry's own inner tools
+    list with a copy that omits `spawn_agent`, so the relayed body never
+    offers the real provider a tool this gateway intends to refuse to
+    execute anyway. Every other namespace/tool entry (including the
+    multi_agent_v1 entry's own other keys) passes through unchanged, as
+    the same object -- only the one list that could contain `spawn_agent`
+    is ever copied.
+
+    Mirrors tool_policy's own shape assumptions exactly (list of dicts;
+    `tools.get("tools")` is the namespace's inner function list) rather
+    than re-deriving them, so the two can never silently drift apart on
+    what counts as "the multi_agent_v1 namespace's tools".
+    """
+    result = []
+    for item in tools:
+        if isinstance(item, dict) and item.get("type") == "namespace" and item.get("name") == CODEX_MULTI_AGENT_NAMESPACE:
+            inner = item.get("tools")
+            if isinstance(inner, list):
+                item = {**item, "tools": [entry for entry in inner if not (isinstance(entry, dict) and entry.get("name") == "spawn_agent")]}
+        result.append(item)
+    return result
+
+
 def model_relay(payload, op, principal):
     """Contract 4.2's model_relay. Called only from pi_gateway._codex_model,
     itself only reached through pi_gateway.execute()'s existing capability
@@ -323,7 +353,8 @@ def model_relay(payload, op, principal):
         require_codex_model(model)
         if not isinstance(body, dict):
             raise AiError("Codex 请求体无效", "pi_codex_body_rejected", 400)
-        tool_policy(body.get("tools", []), {entry["name"] for entry in mcp_catalog(principal, op)}, is_subagent=_is_subagent_request(body))
+        is_subagent = _is_subagent_request(body)
+        tool_policy(body.get("tools", []), {entry["name"] for entry in mcp_catalog(principal, op)})
     except AiError as error:
         if error.code not in ("pi_codex_model_unsupported", "pi_codex_tool_rejected", "pi_codex_body_rejected"):
             raise
@@ -378,6 +409,8 @@ def model_relay(payload, op, principal):
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
                    instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES)
+    if is_subagent:
+        relayed["tools"] = _strip_spawn_agent(relayed.get("tools", []))
     if "service_tier" not in relayed or relayed["service_tier"] is None:
         relayed.pop("service_tier", None)
     else:
@@ -417,7 +450,7 @@ def model_relay(payload, op, principal):
     # own commentary/final_answer multi-messageId case (4.2a) is unaffected:
     # this only ever suppresses a request this check identifies as a
     # collaborator's, never the main thread's.
-    stream = RawResponsesStream(op, payload["requestId"], echo_live_text=not _is_subagent_request(relayed))
+    stream = RawResponsesStream(op, payload["requestId"], echo_live_text=not is_subagent)
 
     from .pi_cancellation import model_checks
     parent_cancel = transport._cancel_check.get()

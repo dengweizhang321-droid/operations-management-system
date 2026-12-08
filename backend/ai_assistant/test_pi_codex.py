@@ -102,35 +102,64 @@ class ToolPolicyTests(TestCase):
             {"type": "namespace", "name": "mcp__teruisi", "tools": [{"type": "function", "name": "get_data_freshness"}]},
         ], MCP_CATALOG)
 
-    def test_subagent_request_offering_spawn_agent_is_rejected(self):
-        # Suggestion item (2026-12-07 review): agents.max_depth=1
-        # (codex-config.toml) is supposed to stop a spawned collaborator
-        # from itself spawning a further nested collaborator. This is the
-        # second, independent Django-side guard for the same rule -- a
-        # subagent's own request (is_subagent=True) must never be allowed
-        # to offer spawn_agent, even though the same namespace/tool
-        # combination is allowed for the main thread's own request
-        # (test_multi_agent_v1_namespace_with_whitelisted_inner_tools_allowed).
-        with self.assertRaises(AiError) as caught:
-            pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": [
-                {"type": "function", "name": "spawn_agent"},
-            ]}], MCP_CATALOG, is_subagent=True)
-        self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
+    def test_tool_policy_allows_spawn_agent_regardless_of_subagent_origin(self):
+        # Revised (2026-12-07 review): tool_policy no longer takes an
+        # is_subagent kwarg or rejects a subagent's whole request over
+        # spawn_agent -- there is no real-container evidence codex-cli
+        # 0.172.0 omits spawn_agent from a subagent's own catalog under
+        # agents.max_depth=1, so rejecting on sight would fail every
+        # subagent turn whose container does include it (the same way the
+        # main thread's own request already does). The actual max_depth=1
+        # guard now lives in model_relay's _strip_spawn_agent, which runs
+        # after this whitelist check, not in tool_policy itself.
+        pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": [
+            {"type": "function", "name": "spawn_agent"},
+        ]}], MCP_CATALOG)
 
     def test_subagent_request_with_other_collaborator_tools_but_no_spawn_agent_still_allowed(self):
-        # The guard is specific to spawn_agent -- a subagent's own request
-        # for its other four collaborator tools (close_agent, resume_agent,
-        # send_input, wait_agent) must stay allowed; only re-spawning is
-        # ever actually blocked.
+        # The collaborator namespace's other four tools (close_agent,
+        # resume_agent, send_input, wait_agent) stay allowed regardless of
+        # origin -- only spawn_agent is ever stripped, and only by
+        # model_relay, never rejected here.
         pi_codex.tool_policy([{"type": "namespace", "name": "multi_agent_v1", "tools": [
             {"type": "function", "name": name} for name in pi_codex.CODEX_MULTI_AGENT_TOOLS if name != "spawn_agent"
-        ]}], MCP_CATALOG, is_subagent=True)
+        ]}], MCP_CATALOG)
 
     def test_multi_agent_v1_duplicate_namespace_rejected(self):
         one = {"type": "namespace", "name": "multi_agent_v1", "tools": [{"type": "function", "name": "spawn_agent"}]}
         with self.assertRaises(AiError) as caught:
             pi_codex.tool_policy([one, dict(one)], MCP_CATALOG)
         self.assertEqual(caught.exception.code, "pi_codex_tool_rejected")
+
+    def test_strip_spawn_agent_removes_it_from_multi_agent_v1_namespace_only(self):
+        tools = [
+            {"type": "namespace", "name": "multi_agent_v1", "tools": [
+                {"type": "function", "name": name} for name in pi_codex.CODEX_MULTI_AGENT_TOOLS
+            ]},
+            {"type": "namespace", "name": "mcp__teruisi", "tools": [{"type": "function", "name": "get_data_freshness"}]},
+            {"type": "function", "name": "exec_command"},
+        ]
+        stripped = pi_codex._strip_spawn_agent(tools)
+        multi_agent = next(item for item in stripped if item["name"] == "multi_agent_v1")
+        self.assertNotIn("spawn_agent", {entry["name"] for entry in multi_agent["tools"]})
+        self.assertEqual({entry["name"] for entry in multi_agent["tools"]}, pi_codex.CODEX_MULTI_AGENT_TOOLS - {"spawn_agent"})
+        # Every other entry (including the mcp__teruisi namespace's own
+        # tools list) passes through untouched, as the same object.
+        mcp_namespace = next(item for item in stripped if item.get("name") == "mcp__teruisi")
+        self.assertIs(mcp_namespace, tools[1])
+        self.assertIs(stripped[2], tools[2])
+
+    def test_strip_spawn_agent_is_a_noop_without_the_multi_agent_v1_namespace(self):
+        tools = [{"type": "namespace", "name": "mcp__teruisi", "tools": [{"type": "function", "name": "get_data_freshness"}]}]
+        self.assertEqual(pi_codex._strip_spawn_agent(tools), tools)
+
+    def test_strip_spawn_agent_tolerates_missing_or_malformed_inner_tools(self):
+        # tool_policy() already rejects a malformed/missing inner tools
+        # list before this ever runs in model_relay -- this only proves
+        # the helper itself does not crash if ever called on something
+        # tool_policy would not have let through.
+        tools = [{"type": "namespace", "name": "multi_agent_v1", "tools": "not-a-list"}]
+        self.assertEqual(pi_codex._strip_spawn_agent(tools), tools)
 
     def test_multi_agent_v1_inner_tool_outside_whitelist_rejects_whole_request(self):
         with self.assertRaises(AiError) as caught:
@@ -364,29 +393,43 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(result["json"]["error"], "pi_codex_tool_rejected")
         self.assertEqual(PiDispatch.objects.get(operation=op, kind="codex_model").status, "completed")
 
-    def test_subagent_marked_request_offering_spawn_agent_is_known_rejection_end_to_end(self):
-        # Suggestion item (2026-12-07 review): the second, Django-side
-        # max_depth=1 guard (pi_codex.tool_policy's is_subagent branch)
-        # exercised through the real model_relay()->gateway.execute() path,
-        # not just the pure tool_policy() unit test above -- proving
-        # model_relay actually derives is_subagent from this exact request
-        # body's client_metadata (same marker
+    def test_subagent_marked_request_offering_spawn_agent_has_it_stripped_not_rejected_end_to_end(self):
+        # Revised (2026-12-07 review): the second, Django-side max_depth=1
+        # guard used to reject a subagent's whole request on sight whenever
+        # its multi_agent_v1 catalog listed spawn_agent. There is no
+        # real-container evidence codex-cli 0.172.0 omits spawn_agent from
+        # a subagent's own catalog -- if the container includes it there
+        # (as it does for the main thread), that rejection would fail every
+        # subagent turn. Exercised through the real model_relay()->
+        # gateway.execute() path, not just the pure unit tests above, to
+        # prove model_relay actually derives is_subagent from this exact
+        # request body's client_metadata (same marker
         # test_subagent_marked_request_body_suppresses_live_text_echo uses)
-        # and wires it through to tool_policy.
+        # and wires it through to the strip, not to a rejection.
         op, token = self.running_codex()
         payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
             "instructions": "x", "client_metadata": {"x-openai-subagent": "collab_spawn", "thread_id": "sub-thread-1"},
-            "tools": [{"type": "namespace", "name": "multi_agent_v1", "tools": [{"type": "function", "name": "spawn_agent"}]}]})
-        with patch.object(pi_codex.transport, "bounded_sse") as send:
+            "tools": [{"type": "namespace", "name": "multi_agent_v1", "tools": [
+                {"type": "function", "name": name} for name in pi_codex.CODEX_MULTI_AGENT_TOOLS
+            ]}]})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
             result = gateway.execute(payload, secrets.token_hex(16))
-        self.assertFalse(send.called)
-        self.assertEqual(result["json"]["error"], "pi_codex_tool_rejected")
+        self.assertTrue(send.called)
+        self.assertNotIn("error", result.get("json", {}))
+        sent_body = send.call_args.args[1]
+        sent_multi_agent = next(item for item in sent_body["tools"] if item["name"] == "multi_agent_v1")
+        sent_names = {entry["name"] for entry in sent_multi_agent["tools"]}
+        self.assertNotIn("spawn_agent", sent_names)
+        self.assertEqual(sent_names, pi_codex.CODEX_MULTI_AGENT_TOOLS - {"spawn_agent"})
 
     def test_main_thread_request_offering_spawn_agent_is_still_allowed_end_to_end(self):
         # Zero-regression: the exact same tools array as the test above,
         # but without the subagent marker -- the main thread's own request
         # must still be allowed to offer spawn_agent (that is the whole
-        # point of the feature: the main thread spawns collaborators).
+        # point of the feature: the main thread spawns collaborators), and
+        # unlike a subagent's request, spawn_agent must reach the provider
+        # untouched -- the strip is specific to a subagent's own request.
         op, token = self.running_codex()
         payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
             "instructions": "x",
@@ -396,6 +439,9 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
             result = gateway.execute(payload, secrets.token_hex(16))
         self.assertTrue(send.called)
         self.assertNotIn("error", result.get("json", {}))
+        sent_body = send.call_args.args[1]
+        sent_multi_agent = next(item for item in sent_body["tools"] if item["name"] == "multi_agent_v1")
+        self.assertIn("spawn_agent", {entry["name"] for entry in sent_multi_agent["tools"]})
 
     # -- body rewrite ---------------------------------------------------
 
