@@ -269,9 +269,17 @@ def mcp_catalog(principal, op):
     `name`/`description`/`inputSchema`), never raw names -- mcp()'s
     tools/list needs the full entries to build its MCP response; tool_
     policy only needs {entry["name"] for entry in result}.
+
+    External-network tools (web_search/web_fetch/image_generate) are added
+    separately via pi_gateway.network_admission(), which reads the same
+    per-operation admin authorization pi_service.prompt() froze onto `op`
+    for a Pi session -- this does not widen catalog(principal)'s own
+    no-operation call above, so pi_native/pi_business still never enter a
+    Codex session's MCP namespace.
     """
     _, readonly = pi_gateway.catalog(principal)
-    selected = pi_selection.filter_catalog(readonly, pi_selection.for_operation(op))
+    _, admitted_network = pi_gateway.network_admission(principal, op)
+    selected = pi_selection.filter_catalog([*readonly, *admitted_network], pi_selection.for_operation(op))
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
 
 
@@ -571,6 +579,17 @@ def mcp(payload, op, principal):
                 raise
             return _mcp_call_error(str(error)), {}, ""
         service.principal_for_work(op)
+        from . import pi_network
+        if name in pi_network.TOOLS:
+            # Same freeze-on-doubt default pi_gateway._tool's own pi_network
+            # branch uses for a Pi session: no soft catch here either, so a
+            # post-dispatch image_generate failure (paid call already sent)
+            # still freezes instead of settling as a known MCP tool error.
+            result = pi_network.run_command(name, arguments, op, principal, payload["requestId"])
+            from .pi_workspace import result_summary
+            result = result_summary(result, 40000)
+            return {"status": 200, "contentType": "application/json", "json": {
+                "content": [{"type": "text", "text": canonical(result)}], "isError": False}}, {}, ""
         try:
             result, _, _ = pi_gateway._central_readonly(name, arguments, op, principal, payload["requestId"])
         except AiError as error:

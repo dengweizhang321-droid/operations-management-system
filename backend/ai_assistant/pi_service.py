@@ -534,9 +534,17 @@ def discard_codex_follow_up(operation, reason, *, session=None):
 def prompt(session_id, payload, principal):
     from . import pi_selection
     from . import pi_business
+    from . import pi_network
     fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds",
-        "shopSelection", "businessExecution", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
+        "shopSelection", "businessExecution", "network", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
     business_grants = pi_business.grants(payload.get("businessExecution"))
+    # Admin-only, per-round authorization for the external-network tools
+    # (web_search/web_fetch/image_generate). Validated once here, before the
+    # operation is created, then frozen into that operation's own
+    # payload_json.network below -- no tool argument and no later model text
+    # can grant or widen it afterwards (pi_network.authorized() only ever
+    # reads it back from the operation it was stored on).
+    network_grant = pi_network.validate_network_grant(payload.get("network"), principal)
     raw_thinking = payload.get("thinkingLevel")
     if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
         raise AiError("思考等级无效")
@@ -667,7 +675,8 @@ def prompt(session_id, payload, principal):
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
                 "engine": engine,
-                **({"thinkingLevel": effective_thinking} if effective_thinking else {})}))
+                **({"thinkingLevel": effective_thinking} if effective_thinking else {}),
+                **({"network": network_grant} if network_grant else {})}))
         pi_business.create_intents(session, op, business_grants, message, principal)
         session.active_operation_id, session.status = op.id, "queued"
         session.save()
