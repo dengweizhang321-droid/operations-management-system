@@ -20,6 +20,27 @@ class AiDingTalkSettings(models.Model):
         ]
 
 
+class AiCustomerServiceAutoAnalysisSettings(models.Model):
+    """Admin on/off switch for the customer-service scheduled auto-analysis.
+
+    A singleton like AiDingTalkSettings; no row means both lanes are OFF
+    (the Worker treats a missing row and an explicit False the same way).
+    """
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    auto_analysis_enabled = models.BooleanField(default=False)
+    backlog_enabled = models.BooleanField(default=False)
+    version = models.PositiveIntegerField(default=1)
+    updated_by = models.CharField(max_length=320)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "ai_customer_service_auto_analysis_settings"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name="ai_cs_auto_analysis_singleton"),
+            models.CheckConstraint(condition=models.Q(version__gte=1), name="ai_cs_auto_analysis_version"),
+        ]
+
+
 class AiDingTalkSession(models.Model):
     id = models.CharField(primary_key=True, max_length=64)
     config_digest = models.CharField(max_length=64)

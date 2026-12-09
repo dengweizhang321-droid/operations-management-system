@@ -17,6 +17,7 @@ const AiReportWorkbenchView = lazy(() => import("./ai-report-workbench-view"));
 const AiPromptSettingsView = lazy(() => import("./ai-prompt-settings-view"));
 const AiDailyTaskDrafts = lazy(() => import("./ai-daily-task-drafts"));
 const AiDingTalkSchedulesView = lazy(() => import("./ai-dingtalk-schedules-view"));
+const AiCustomerServiceAutoAnalysisSettingsView = lazy(() => import("./ai-customer-service-auto-analysis-settings-view"));
 
 type AiView = ModuleViewKey<"ai">;
 
@@ -130,6 +131,7 @@ export default function AiModuleView({
     {moduleView === "scheduled" && canManage && <div id="ai-panel-scheduled" role="tabpanel" aria-labelledby="ai-tab-scheduled" tabIndex={0}>
       <Suspense fallback={<AiViewLoading label={aiViewLabels.scheduled} />}>
         <AiDingTalkSchedulesView />
+        <AiCustomerServiceAutoAnalysisSettingsView />
         <AiDailyTaskDrafts key={currentUser.email} owner={currentUser.email} />
       </Suspense>
     </div>}

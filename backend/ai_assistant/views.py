@@ -30,6 +30,7 @@ from . import (
     business_evidence,
     business_reports,
     dingtalk_schedules,
+    customer_service_auto_analysis_settings,
 )
 from .control_models import AiWriteReceipt, AiMutationAudit
 from .policy import (
@@ -240,6 +241,7 @@ def _dispatch(request, path=""):
             r"network-settings": {"GET"},
             r"dingtalk-settings": {"GET", "PATCH"},
             r"dingtalk-schedules": {"GET", "POST"},
+            r"customer-service-auto-analysis-settings": {"GET", "PATCH"},
             r"dingtalk-schedules/run": {"POST"},
             r"datasets(?:/[a-z][a-z0-9_]{0,63})?": {"GET"},
             r"datasets/[a-z][a-z0-9_]{0,63}/query": {"POST"},
@@ -262,7 +264,7 @@ def _dispatch(request, path=""):
                 "GET"
             },
             r"space/assets/[A-Za-z0-9_-]{1,160}": {"PATCH"},
-            r"consumer|scheduler|callback/[A-Za-z0-9_-]{1,160}": {"POST"},
+            r"consumer|scheduler|callback/[A-Za-z0-9_-]{1,160}|customer-service-auto-analysis-switch": {"POST"},
         }
         methods = next(
             (
@@ -335,12 +337,12 @@ def _dispatch(request, path=""):
         if any(len(request.GET.getlist(k)) != 1 for k in request.GET):
             raise AiError("查询参数不能重复")
         params = request.GET.dict()
-        if root not in {"callback", "scheduler"}:
+        if root not in {"callback", "scheduler", "customer-service-auto-analysis-switch"}:
             principal = current_principal(
                 principal, write=writer and not (model_admin_read or chat_status_read) and
                     root not in {"consumer", "artifacts", "reports"}
             )
-        if root in {"models", "model-costs", "channels", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "market-v2-cap-approvals"} or parts[:2] in [
+        if root in {"models", "model-costs", "channels", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "customer-service-auto-analysis-settings", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
         ]:
@@ -647,6 +649,16 @@ def _dispatch(request, path=""):
                 raise AiError("回调传输身份无效", "access_denied", 403)
             with mutation():
                 return response(channels.callback(parts[1], payload))
+        if root == "customer-service-auto-analysis-switch":
+            if (
+                principal.email != "ai-scheduler@teruisi.internal"
+                or principal.role != "operator"
+                or principal.scope is not None
+            ):
+                raise AiError("调度身份无效", "access_denied", 403)
+            fields(payload, set())
+            auto_analysis_enabled, backlog_enabled = customer_service_auto_analysis_settings.switch_for_background()
+            return response({"autoAnalysisEnabled": auto_analysis_enabled, "backlogEnabled": backlog_enabled})
         if credential_read:
             # Read-only credential relay belongs to the protected writer
             # process.  Keep it outside write() so it creates no mutation
@@ -748,6 +760,9 @@ def read(parts, params, principal):
     if root == "dingtalk-settings":
         fields(params, set())
         return dingtalk_settings.read(principal)
+    if root == "customer-service-auto-analysis-settings":
+        fields(params, set())
+        return customer_service_auto_analysis_settings.read(principal)
     if root == "network-settings":
         from . import pi_network
         fields(params, set())
@@ -858,6 +873,9 @@ def mutate(parts, params, payload, principal, request_id, method):
     if root == "dingtalk-settings":
         fields(params, set())
         return dingtalk_settings.save(payload, principal), 200
+    if root == "customer-service-auto-analysis-settings":
+        fields(params, set())
+        return customer_service_auto_analysis_settings.save(payload, principal), 200
     if root == "dingtalk-schedules":
         fields(params, set())
         return (dingtalk_schedules.run_now(payload, principal) if parts[1:] == ["run"] else dingtalk_schedules.save(payload, principal)), 200
@@ -1074,6 +1092,11 @@ def consumer(payload, principal, request_id):
             # Scheduling hint only (selects the background execution slots in dispatch()); the
             # signature check there decides whether it is honoured, never this field alone.
             boolean(payload["background"], "background")
+        # The admin switch only governs the Worker's unattended scheduled lane; a human-triggered
+        # (non-background) analysis-reply from the customer-service pages always proceeds.
+        if payload.get("background") is True and payload.get("surface") == "customer_service_ai":
+            if not customer_service_auto_analysis_settings.enabled_for_background():
+                raise AiError("客服自动分析已被管理员关闭", "conflict", 409)
         model = configuration.resolve_model(payload.get("modelId"))
         prompt = configuration.text(payload["prompt"], "prompt", 48000)
         system = configuration.text(payload["systemPrompt"], "systemPrompt", 16000)

@@ -67,6 +67,8 @@ type BackgroundPrincipalResult =
 
 export type CustomerServiceAutoAnalysisDependencies = {
   settings?: () => Promise<CustomerServiceAutoAnalysisSettings>;
+  /** Admin-controlled DB switch (AiCustomerServiceAutoAnalysisSettings); a read failure is treated as OFF. */
+  readSwitch?: () => Promise<{ autoAnalysisEnabled: boolean; backlogEnabled: boolean } | null>;
   resolvePrincipal?: (owner: string) => Promise<BackgroundPrincipalResult>;
   loadCandidates?: (principal: AppPrincipal, limit: number, signal: AbortSignal, lane: CustomerServiceAutoAnalysisLane) => Promise<CustomerServiceAutoAnalysisCandidates>;
   hasChatModel?: (principal: AppPrincipal) => Promise<boolean>;
@@ -74,7 +76,7 @@ export type CustomerServiceAutoAnalysisDependencies = {
   analyze?: (ids: number[], principal: AppPrincipal, options: { background: true }) => Promise<{ analyzed: number; requested: number; conflicts: number; failed: number }>;
 };
 
-type SkipReason = "disabled" | "owner_unavailable" | "owner_invalid" | "daily_limit" | "no_candidates" | "no_model" | "quota" | "model_unavailable";
+type SkipReason = "disabled" | "owner_unavailable" | "owner_invalid" | "daily_limit" | "no_candidates" | "no_model" | "quota" | "model_unavailable" | "switch_unavailable";
 
 export type CustomerServiceAutoAnalysisResult =
   | { skipped: SkipReason; analyzedToday?: number; lane?: CustomerServiceAutoAnalysisLane }
@@ -106,6 +108,22 @@ export async function runScheduledCustomerServiceAnalysis(
 ): Promise<CustomerServiceAutoAnalysisResult> {
   const settings = await (dependencies.settings ?? readCustomerServiceAutoAnalysisSettings)();
   if (!settings.enabled) return { skipped: "disabled" };
+
+  // The admin DB switch is an additional gate on top of the env hard override above: default OFF
+  // when no row exists, and a read failure (outage, unexpected shape) is also treated as OFF so an
+  // unreachable control plane cannot silently keep background analysis running.
+  const readSwitch = dependencies.readSwitch ?? (async () => {
+    const { readCustomerServiceAutoAnalysisSwitch } = await import("@/lib/django/ai-service");
+    try {
+      return await readCustomerServiceAutoAnalysisSwitch();
+    } catch {
+      return null;
+    }
+  });
+  const switchState = await readSwitch();
+  if (!switchState) return { skipped: "switch_unavailable" };
+  if (!switchState.autoAnalysisEnabled) return { skipped: "disabled" };
+  settings.backlogEnabled = settings.backlogEnabled && switchState.backlogEnabled;
 
   const owner = await (dependencies.resolvePrincipal ?? (async (email: string) => {
     const { resolveAiBackgroundPrincipal } = await import("@/lib/ai/background-principal");

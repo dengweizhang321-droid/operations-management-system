@@ -171,4 +171,7 @@ TASK_FEEDBACK_TABLES = ("ai_task_feedback",)
 SKILL_CANDIDATE_TABLES = ("ai_skill_candidates",)
 AI_TABLES_PRE_UNIFIED_TASKS = (*AI_TABLES_PRE_TASK_FEEDBACK, *TASK_FEEDBACK_TABLES, *SKILL_CANDIDATE_TABLES)
 UNIFIED_TASK_TABLES = ("ai_task_definitions", "ai_task_revisions", "ai_task_grants", "ai_task_runs", "ai_task_incidents")
-AI_TABLES = (*AI_TABLES_PRE_UNIFIED_TASKS, *UNIFIED_TASK_TABLES)
+# 0091 adds only a column and a CHECK constraint on the existing ai_dingtalk_schedules table; no new table.
+AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS = (*AI_TABLES_PRE_UNIFIED_TASKS, *UNIFIED_TASK_TABLES)
+CS_AUTO_ANALYSIS_SETTINGS_TABLES = ("ai_customer_service_auto_analysis_settings",)
+AI_TABLES = (*AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS, *CS_AUTO_ANALYSIS_SETTINGS_TABLES)

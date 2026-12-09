@@ -7,8 +7,8 @@ import { isReportDetailPath, REPORT_DETAIL_BYTES, allowReportDetailBytes } from 
 type Environment = Record<string, string | undefined>;
 const encoder = new TextEncoder();
 const ENTITY = "[A-Za-z0-9_-]{1,160}";
-const PUBLIC_PATH = new RegExp(`^/api/ai/(?:business-plan/preview|business-reports|market-v2-parked-reports(?:/${ENTITY}/preview)?|market-v2-cap-approvals/[0-9a-f]{64}(?:/(?:preview|outcome|revoke))?|business-files/${ENTITY}(?:/control|/chunks/(?:html|xlsx)|/volumes/(?:0|[1-9][0-9]?|100)/chunks/(?:html|xlsx|json))?|business-evidence(?:/${ENTITY}(?:/(?:collect|finish|control|mapping|mapping-v2|analysis|budget-targets|budget-preview)|/sources(?:/${ENTITY})?|/chunks/${ENTITY})?)?|report-library|reports(?:/${ENTITY}(?:/(?:content|send|files|budget|budget-preview|budget-reference|integrated-directory|integrated-analysis-table|integrated-budget|promotion-keyword-sku|screening/(?:package|analysis|budget)))?)?|datasets(?:/[a-z][a-z0-9_]{0,63}(?:/query)?)?|prompt-settings|network-settings|dingtalk-settings|dingtalk-schedules(?:/run)?|models|model-costs|channels|conversations|chat(?:/cancel)?|memories(?:/${ENTITY})?|sandbox|agent-jobs(?:/${ENTITY}(?:/(?:cancel|resume))?)?|workflow-runs(?:/${ENTITY}(?:/(?:cancel|resume)|/nodes/${ENTITY}/review)?)?|artifacts/${ENTITY}|space/(?:meta|profiles|templates|jobs(?:/${ENTITY}(?:/cancel)?)?|assets(?:/${ENTITY}(?:/content)?)?))$`);
-export const AI_INTERNAL_PATHS = new Set(["/api/ai/consumer", "/api/ai/scheduler"]);
+const PUBLIC_PATH = new RegExp(`^/api/ai/(?:business-plan/preview|business-reports|market-v2-parked-reports(?:/${ENTITY}/preview)?|market-v2-cap-approvals/[0-9a-f]{64}(?:/(?:preview|outcome|revoke))?|business-files/${ENTITY}(?:/control|/chunks/(?:html|xlsx)|/volumes/(?:0|[1-9][0-9]?|100)/chunks/(?:html|xlsx|json))?|business-evidence(?:/${ENTITY}(?:/(?:collect|finish|control|mapping|mapping-v2|analysis|budget-targets|budget-preview)|/sources(?:/${ENTITY})?|/chunks/${ENTITY})?)?|report-library|reports(?:/${ENTITY}(?:/(?:content|send|files|budget|budget-preview|budget-reference|integrated-directory|integrated-analysis-table|integrated-budget|promotion-keyword-sku|screening/(?:package|analysis|budget)))?)?|datasets(?:/[a-z][a-z0-9_]{0,63}(?:/query)?)?|prompt-settings|network-settings|dingtalk-settings|dingtalk-schedules(?:/run)?|customer-service-auto-analysis-settings|models|model-costs|channels|conversations|chat(?:/cancel)?|memories(?:/${ENTITY})?|sandbox|agent-jobs(?:/${ENTITY}(?:/(?:cancel|resume))?)?|workflow-runs(?:/${ENTITY}(?:/(?:cancel|resume)|/nodes/${ENTITY}/review)?)?|artifacts/${ENTITY}|space/(?:meta|profiles|templates|jobs(?:/${ENTITY}(?:/cancel)?)?|assets(?:/${ENTITY}(?:/content)?)?))$`);
+export const AI_INTERNAL_PATHS = new Set(["/api/ai/consumer", "/api/ai/scheduler", "/api/ai/customer-service-auto-analysis-switch"]);
 const INTERNAL_PROMOTION_DISPATCH_PATH = new RegExp(`^/api/ai/promotion-tool-dispatch/(${ENTITY})$`);
 const INTERNAL_MARKET_V2_CANDIDATE_PATH = new RegExp(`^/api/ai/market-v2-tool-candidate/(${ENTITY})$`);
 const INTERNAL_MARKET_V2_BASE_CANDIDATE_PATH = new RegExp(`^/api/ai/market-v2-base-tool-candidate/(${ENTITY})$`);
@@ -146,4 +146,16 @@ export async function aiConsumer<T>(principal: AppPrincipal, payload: Record<str
 
 export async function wakeAiQueue(queue: "agent" | "workflow" | "space" | "evidence" | "files") {
   return (await requestDjangoAi({ email: "ai-scheduler@teruisi.internal", displayName: "AI scheduler", role: "operator", scope: null }, { path: "/api/ai/scheduler", method: "POST", payload: { queue } })).data;
+}
+
+/** The admin on/off switch for customer-service scheduled auto-analysis, read once per tick. */
+export async function readCustomerServiceAutoAnalysisSwitch(options: Parameters<typeof requestDjangoAi>[2] = {}) {
+  const result = await requestDjangoAi<{ autoAnalysisEnabled: unknown; backlogEnabled: unknown }>(
+    { email: "ai-scheduler@teruisi.internal", displayName: "AI scheduler", role: "operator", scope: null },
+    { path: "/api/ai/customer-service-auto-analysis-switch", method: "POST", payload: {}, service: "writer" },
+    options,
+  );
+  const { autoAnalysisEnabled, backlogEnabled } = result.data;
+  if (typeof autoAnalysisEnabled !== "boolean" || typeof backlogEnabled !== "boolean") throw unavailable();
+  return { autoAnalysisEnabled, backlogEnabled };
 }

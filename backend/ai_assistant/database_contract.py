@@ -72,6 +72,7 @@ MODELS = {
     "ai_dingtalk_receipts": m.AiDingTalkReceipt,
     "ai_dingtalk_schedules": m.AiDingTalkSchedule,
     "ai_dingtalk_schedule_runs": m.AiDingTalkScheduleRun,
+    "ai_customer_service_auto_analysis_settings": m.AiCustomerServiceAutoAnalysisSettings,
     **m.HISTORICAL_MODELS,
     "ai_space_asset_payloads": m.AiSpaceAssetPayload,
     "ai_conversation_workspaces": m.AiConversationWorkspace,
@@ -204,6 +205,7 @@ for table in {
     "ai_dingtalk_receipts",
     "ai_dingtalk_schedules",
     "ai_dingtalk_schedule_runs",
+    "ai_customer_service_auto_analysis_settings",
     "ai_memory_entries",
     "ai_chat_request_receipts",
     "ai_agent_provider_dispatches",
@@ -254,6 +256,7 @@ def provision(connection, reader_password, writer_password):
         from .table_manifest import (
             PI_TABLES, PI_WORKSPACE_TABLES, PI_BUSINESS_TABLES, PI_NATIVE_TABLES,
             TASK_FEEDBACK_TABLES, SKILL_CANDIDATE_TABLES, UNIFIED_TASK_TABLES,
+            CS_AUTO_ANALYSIS_SETTINGS_TABLES,
         )
         cursor.execute("SELECT name FROM public.django_migrations WHERE app='ai_assistant' AND name='0084_pi_agent_independent_runtime'")
         pi_receipt = cursor.fetchone() is not None
@@ -297,6 +300,12 @@ def provision(connection, reader_password, writer_password):
         task_present = {row[0] for row in cursor.fetchall()}
         if bool(task_present) != task_receipt or task_present and task_present != set(UNIFIED_TASK_TABLES):
             raise ValueError("Unified task receipt/table inventory mismatch")
+        cursor.execute("SELECT name FROM public.django_migrations WHERE app='ai_assistant' AND name='0092_customer_service_auto_analysis_settings'")
+        cs_auto_analysis_receipt = cursor.fetchone() is not None
+        cursor.execute("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=ANY(%s)", [list(CS_AUTO_ANALYSIS_SETTINGS_TABLES)])
+        cs_auto_analysis_present = {row[0] for row in cursor.fetchall()}
+        if bool(cs_auto_analysis_present) != cs_auto_analysis_receipt or cs_auto_analysis_present and cs_auto_analysis_present != set(CS_AUTO_ANALYSIS_SETTINGS_TABLES):
+            raise ValueError("Customer service auto-analysis settings receipt/table inventory mismatch")
         for role, password in [
             ("teruisi_ai_reader", reader_password),
             ("teruisi_ai_writer", writer_password),
@@ -367,6 +376,8 @@ def provision(connection, reader_password, writer_password):
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in SKILL_CANDIDATE_TABLES}
             if not task_receipt:
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in UNIFIED_TASK_TABLES}
+            if not cs_auto_analysis_receipt:
+                privileges = {table: allowed for table, allowed in privileges.items() if table not in CS_AUTO_ANALYSIS_SETTINGS_TABLES}
             # Historical isolated upgrade rehearsals provision exact pre-0032
             # schemas with today's code. Only the newly introduced receipt
             # table is conditional; every predecessor grant remains unchanged.
