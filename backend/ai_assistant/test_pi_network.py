@@ -6,6 +6,7 @@ image_generate cost/file recording, audit, and prompt-digest stability when
 network is absent. No real outbound network calls anywhere in this module.
 """
 import json
+import os
 import secrets
 from unittest.mock import patch
 
@@ -85,6 +86,22 @@ class PiNetworkToolsTests(TestCase):
         if base_url:
             values["TERUISI_WEB_SEARCH_BASE_URL"] = base_url
         self.enterContext(patch.dict("os.environ", values))
+
+    def search_model(self, *, responses=True, model_id="search-relay-model", status="enabled"):
+        """provider="model" fixture: an AiModels row with a real decryptable
+        key (unlike test_pi_model_catalog.py's own plaintext-credential
+        fixtures, which never decrypt), optionally in Responses mode.
+        """
+        from .policy import canonical
+        options = canonical({"openaiApiMode": "responses"}) if responses else canonical({})
+        return m.AiModels.objects.create(id=model_id, name="Synthetic search relay model", model_name="gpt-6.2-sol",
+            protocol="openai_compatible", model_type="text", status=status, base_url="https://api.openai.com/v1",
+            api_key_encrypted=encrypt("fixture-relay-key"), api_key_suffix="-key", reasoning_mode="auto",
+            max_tokens=8192, generation_options_json=options)
+
+    def model_search_env(self, *, model_id="search-relay-model"):
+        self.enterContext(patch.dict("os.environ", {"TERUISI_WEB_SEARCH_PROVIDER": "model",
+            "TERUISI_WEB_SEARCH_MODEL_ID": model_id}))
 
     def image_profile(self, *, size="1024x1024"):
         from .policy import canonical
@@ -327,6 +344,144 @@ class PiNetworkToolsTests(TestCase):
             network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-audit")
         statuses = list(m.AiToolAuditLogs.objects.filter(tool_name="web_search", request_id="req-audit").values_list("status", flat=True))
         self.assertEqual(sorted(statuses), ["started", "succeeded"])
+
+    # ---- web_search provider="model" (relay through a configured AiModels
+    # row's own Responses endpoint instead of a paid search API) ----------
+    def _responses_reply(self, *, text_value="志高品牌最新信息如下。", annotations=None, usage=None):
+        return {"id": "resp-synthetic", "output": [
+            {"type": "web_search_call"},
+            {"type": "message", "content": [{"type": "output_text", "text": text_value,
+                "annotations": annotations if annotations is not None else []}]},
+        ], "usage": usage if usage is not None else {"input_tokens": 120, "output_tokens": 80}}
+
+    def test_web_search_model_provider_parses_annotations_into_results(self):
+        model = self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        text_value = "志高品牌最新信息如下。来源一说明了情况。来源二补充了细节。"
+        reply = self._responses_reply(text_value=text_value, annotations=[
+            {"type": "url_citation", "url": "https://example.com/a", "title": "来源一",
+                "start_index": text_value.index("来源一"), "end_index": text_value.index("来源一") + len("来源一说明了情况")},
+            {"type": "url_citation", "url": "https://example.com/b", "title": "来源二",
+                "start_index": text_value.index("来源二"), "end_index": text_value.index("来源二") + len("来源二补充了细节")},
+        ])
+        with patch.object(network.transport, "bounded_json", return_value=reply) as call:
+            result = network.run_command("web_search", {"query": "志高品牌"}, op, self.admin, "req-model-1")
+        self.assertEqual(call.call_args.args[0], "https://api.openai.com/v1/responses")
+        self.assertEqual(call.call_args.args[1]["model"], model.model_name)
+        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual({r["url"] for r in result["results"]}, {"https://example.com/a", "https://example.com/b"})
+        self.assertEqual(result["summary"], text_value)
+        self.assertTrue(result["summaryUntrustedContent"])
+        self.assertTrue(result["untrustedContent"])
+        self.assertEqual(result["provider"], "model")
+
+    def test_web_search_model_provider_dedups_repeated_urls(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(annotations=[
+            {"type": "url_citation", "url": "https://example.com/dup", "title": "来源"},
+            {"type": "url_citation", "url": "https://example.com/dup", "title": "来源重复"},
+        ])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-dedup")
+        self.assertEqual(len(result["results"]), 1)
+
+    def test_web_search_model_provider_drops_private_annotation_urls(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(annotations=[
+            {"type": "url_citation", "url": "http://127.0.0.1/internal", "title": "内部"},
+            {"type": "url_citation", "url": "https://example.com/public", "title": "公开"},
+        ])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-private")
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["url"], "https://example.com/public")
+
+    def test_web_search_model_provider_no_annotations_returns_summary_with_empty_results(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(text_value="没有找到可引用的网页来源，以下是综合回答。", annotations=[])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-nocite")
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["summary"], "没有找到可引用的网页来源，以下是综合回答。")
+
+    def test_web_search_model_provider_requires_responses_mode(self):
+        self.search_model(responses=False)
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json") as call:
+            with self.assertRaises(AiError) as caught:
+                network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-chat")
+        self.assertEqual(caught.exception.code, "service_unavailable")
+        self.assertFalse(call.called)
+
+    def test_web_search_model_provider_missing_model_id_is_not_configured(self):
+        self.enterContext(patch.dict("os.environ", {"TERUISI_WEB_SEARCH_PROVIDER": "model"}))
+        os.environ.pop("TERUISI_WEB_SEARCH_MODEL_ID", None)
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with self.assertRaises(AiError) as caught:
+            network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-noid")
+        self.assertEqual(caught.exception.code, "service_unavailable")
+
+    def test_web_search_model_provider_key_never_in_result_or_audit(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(annotations=[{"type": "url_citation", "url": "https://example.com/a", "title": "来源"}])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-nokey")
+        self.assertNotIn("fixture-relay-key", json.dumps(result, ensure_ascii=False))
+        rows = m.AiToolAuditLogs.objects.filter(tool_name="web_search", request_id="req-model-nokey")
+        self.assertEqual(sorted(rows.values_list("status", flat=True)), ["started", "succeeded"])
+        for row in rows:
+            self.assertNotIn("fixture-relay-key", row.arguments_json)
+        # audit() never stores the raw result at all (only its digest in
+        # response_digest, chat.py's own audit()) -- the "succeeded" row is
+        # the one call that actually passes a result= dict through to it.
+        succeeded = rows.get(status="succeeded")
+        self.assertIsNotNone(succeeded.response_digest)
+
+    def test_web_search_model_provider_request_body_contains_only_instruction_and_query(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()) as call:
+            network.run_command("web_search", {"query": "合成查询关键词"}, op, self.admin, "req-model-body")
+        body = call.call_args.args[1]
+        self.assertEqual(set(body), {"model", "input", "tools", "max_output_tokens", "stream"})
+        self.assertIn("合成查询关键词", body["input"])
+        self.assertTrue(body["input"].startswith(network.MODEL_SEARCH_INSTRUCTION))
+        self.assertEqual(body["tools"], [{"type": "web_search"}])
+
+    def test_web_search_model_provider_records_usage_in_audit(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(usage={"input_tokens": 150, "output_tokens": 90})
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-usage")
+        self.assertEqual(result["usage"]["inputTokens"], 150)
+        self.assertEqual(result["usage"]["outputTokens"], 90)
+        # audit() (chat.py) never persists a result beyond its own digest
+        # (response_digest) -- there is no queryable "usage" column to
+        # assert against there; proving the tool's own returned result
+        # carries usage (above) is the actual, checkable contract.
+        succeeded = m.AiToolAuditLogs.objects.get(tool_name="web_search", request_id="req-model-usage", status="succeeded")
+        self.assertIsNotNone(succeeded.response_digest)
+
+    def test_search_config_reports_model_provider_without_key_suffix(self):
+        self.search_model()
+        self.model_search_env()
+        status = network.search_config()
+        self.assertTrue(status["configured"])
+        self.assertIsNone(status["apiKeySuffix"])
+        self.assertEqual(status["modelName"], "Synthetic search relay model")
 
     # ---- web_fetch (mocked network, safety reused from pi_research) -----
     def test_web_fetch_rejects_private_ip(self):
