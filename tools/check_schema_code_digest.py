@@ -30,6 +30,8 @@ SPECS = {
                               "sales-subdivision-edits-mandatory-code-checks-v1"),
     "AiScheduleThinkingAndCsSwitch": ("ai_schedule_thinking_cs_switch_candidate", (163,), 165,
                               "ai-schedule-thinking-cs-switch-mandatory-code-checks-v1"),
+    "AiWebSearchSettings": ("ai_web_search_settings_candidate", (165,), 166,
+                              "ai-web-search-settings-mandatory-code-checks-v1"),
     "AiUnifiedTasks": ("ai_unified_tasks_candidate", (158,), 159,
                            "ai-unified-tasks-mandatory-code-checks-v1"),
     "AiTaskFeedbackCandidates": ("ai_task_feedback_candidates_candidate", (156,), 158,
@@ -41,7 +43,7 @@ SPECS = {
 # edit cannot retain an old CHECKS source map. Earlier kinds predate that
 # binding and keep their historical, weaker validation mode.
 EXECUTION_MATERIAL_KINDS = {"SalesPreflightIndex", "WorkflowAutomation", "AiTaskFeedbackCandidates", "AiUnifiedTasks",
-                            "OpsQueryIndex", "SalesSubdivisionEdits", "AiScheduleThinkingAndCsSwitch"}
+                            "OpsQueryIndex", "SalesSubdivisionEdits", "AiScheduleThinkingAndCsSwitch", "AiWebSearchSettings"}
 RECIPE_FIELDS = {"version", "additionKind", "fromGeneration", "toGeneration", "steps",
                  "stepFiles", "validation", "validationSha256", "codeSha256"}
 
@@ -156,7 +158,7 @@ def check_recipe(root, recipe_name):
         if kind in EXECUTION_MATERIAL_KINDS:
             if kind == "AiUnifiedTasks":
                 gate.verify_structure_evidence(root, proof)
-            elif kind in {"OpsQueryIndex", "SalesSubdivisionEdits", "AiScheduleThinkingAndCsSwitch"}:
+            elif kind in {"OpsQueryIndex", "SalesSubdivisionEdits", "AiScheduleThinkingAndCsSwitch", "AiWebSearchSettings"}:
                 # Merge-time only: never reached from admission or any release path.
                 gate.verify_rehearsal_evidence(root, proof)
             # These records also bind the new execution material, preventing a

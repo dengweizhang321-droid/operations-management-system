@@ -43,7 +43,14 @@ export const salesSubdivisionEditsMigrations=['backend/sales/migrations/0014_pro
 // ordinary Django start (database_contract.provision), like SalesSubdivisionEdits.
 export const aiScheduleThinkingAndCsSwitchSchema={version:'teruisi-main-schema-release-v1',additionKind:'AiScheduleThinkingAndCsSwitch',fromGeneration:163,toGeneration:165,steps:['ai_assistant.0091_schedule_thinking_level','ai_assistant.0092_customer_service_auto_analysis_settings']};
 export const aiScheduleThinkingAndCsSwitchMigrations=['backend/ai_assistant/migrations/0091_schedule_thinking_level.py','backend/ai_assistant/migrations/0092_customer_service_auto_analysis_settings.py'];
+// 165 -> 166: one ai_assistant migration creating the one-row ai_web_search_settings singleton
+// (admin-editable web-search provider config for pi_network's web_search tool). ACL for the new
+// table is provisioned by the ordinary Django start (database_contract.provision), like
+// AiScheduleThinkingAndCsSwitch.
+export const aiWebSearchSettingsSchema={version:'teruisi-main-schema-release-v1',additionKind:'AiWebSearchSettings',fromGeneration:165,toGeneration:166,steps:['ai_assistant.0093_web_search_settings']};
+export const aiWebSearchSettingsMigrations=['backend/ai_assistant/migrations/0093_web_search_settings.py'];
 const finite=[
+ {schema:aiWebSearchSettingsSchema,migrations:aiWebSearchSettingsMigrations,recipe:'config/main-schema-releases/ai-0093.json',binder:'ai_web_search_settings_candidate.py',evidence:'ai-0093-evidence.json'},
  {schema:aiScheduleThinkingAndCsSwitchSchema,migrations:aiScheduleThinkingAndCsSwitchMigrations,recipe:'config/main-schema-releases/ai-0091-0092.json',binder:'ai_schedule_thinking_cs_switch_candidate.py',evidence:'ai-0091-0092-evidence.json'},
  {schema:salesSubdivisionEditsSchema,migrations:salesSubdivisionEditsMigrations,recipe:'config/main-schema-releases/sales-0014.json',binder:'sales_subdivision_edits_candidate.py',evidence:'sales-0014-evidence.json'},
  {schema:opsQueryIndexSchema,migrations:opsQueryIndexMigrations,recipe:'config/main-schema-releases/ops-query-index-0162.json',binder:'ops_query_index_candidate.py',evidence:'ops-query-index-0162-evidence.json'},
@@ -70,6 +77,7 @@ function planSpec(plan){
 export function assertMainSchemaPlanSupported(plan){return plan.migrate?planSpec(plan).schema:null;}
 
 export const schemaAclContractScripts=Object.freeze({
+ AiWebSearchSettings:Object.freeze(['tests/ai166-acl-catalog-boundary.py']),
  AiScheduleThinkingAndCsSwitch:Object.freeze(['tests/ai165-acl-catalog-boundary.py']),
  AiUnifiedTasks:Object.freeze(['tests/ai159-acl-catalog-boundary.py']),
  AiTaskFeedbackCandidates:Object.freeze(['tests/ai158-acl-catalog-boundary.py']),

@@ -1825,6 +1825,36 @@ function Assert-NoUnapprovedProtectedAiMigration([string]$Operation, [string]$Ca
   # sales_preflight_addition._verify_active_with_base, plus the exact
   # workflow-only delta against this generation's own baseline.
   # Ai158 is a finite schema-only child of the verified Workflow156 parent.
+  # AiWebSearchSettings166 is a finite schema-only child of the verified
+  # AiScheduleThinkingAndCsSwitch165 parent: one ai_assistant migration (the new
+  # ai_web_search_settings singleton table, admin-editable web-search provider config),
+  # one generation. It is checked before every older marker, so the parent chain stays
+  # fully retained through
+  # ai_web_search_settings_addition.parent_proof -> ai_schedule_thinking_cs_switch_addition._verify_active_with_base,
+  # plus the exact one-migration delta against its own baseline. The new table's ACL is provisioned
+  # by the ordinary Django start, so the gate accepts the owner-only or the exact reviewed ACL.
+  $aiWebSearchSettingsGate = Join-Path $candidateRoot 'tools\ai_web_search_settings_addition.py'
+  $aiWebSearchSettingsDeployment = $Operation -ceq 'DeployApp' -and $IntegrationOperationId -cmatch '^[a-f0-9]{32}$' -and
+    (Test-Path -LiteralPath (Join-Path $RuntimeRoot ('ai-web-search-settings-additions\' + $IntegrationOperationId + '\plan.json')) -PathType Leaf)
+  if ([string]$biEvidence.version -ceq 'teruisi-ai-web-search-settings-schema-addition-v1' -or $aiWebSearchSettingsDeployment -or
+      (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'ai-web-search-settings-addition-active.json'))) {
+    if (-not (Test-Path -LiteralPath $aiWebSearchSettingsGate -PathType Leaf)) {throw 'AiWebSearchSettings166 requires its exact verifier'}
+    $aiWebSearchSettingsCommand = if ($Operation -ceq 'PrepareApp') {if ($null -ne $biEvidence) {'admission'} else {'successor'}} elseif ($Operation -ceq 'DeployApp') {if ([string]::IsNullOrWhiteSpace($IntegrationOperationId)) {'successor'} else {'deployment'}} elseif ($Operation -ceq 'Django migrate') {'release'} else {throw 'Unsupported AiWebSearchSettings166 lifecycle operation'}
+    $aiWebSearchSettingsArgs = @($aiWebSearchSettingsGate,$aiWebSearchSettingsCommand,'--root',$candidateRoot,'--runtime',$RuntimeRoot)
+    if ($aiWebSearchSettingsCommand -ceq 'admission') {$aiWebSearchSettingsArgs += @('--evidence',$IntegrationEvidencePath,'--evidence-sha',$IntegrationEvidenceSha256)}
+    if ($aiWebSearchSettingsCommand -ceq 'deployment') {$aiWebSearchSettingsArgs += @('--operation',$IntegrationOperationId)}
+    $aiWebSearchSettingsRun = Invoke-BoundedNativeProcess $Python $aiWebSearchSettingsArgs $candidateRoot
+    if ($aiWebSearchSettingsRun -isnot [pscustomobject] -or $aiWebSearchSettingsRun.ExitCode -isnot [int] -or
+        $aiWebSearchSettingsRun.LaunchFailed -isnot [bool] -or $aiWebSearchSettingsRun.LaunchFailed -or
+        $aiWebSearchSettingsRun.Diagnostic.OutputTruncated -isnot [bool] -or $aiWebSearchSettingsRun.Diagnostic.OutputTruncated -or
+        @($aiWebSearchSettingsRun.Output | Where-Object {$_ -is [string] -and $_.TrimStart().StartsWith('{')}).Count -ne 1) {
+      throw 'AiWebSearchSettings166 requires one complete typed native JSON object'
+    }
+    $aiWebSearchSettingsProof = ConvertFrom-UniqueNativeJson $aiWebSearchSettingsRun 'Verify finite AiWebSearchSettings166 schema addition'
+    if ($aiWebSearchSettingsProof -isnot [pscustomobject] -or $aiWebSearchSettingsProof.status -isnot [string] -or
+        $aiWebSearchSettingsProof.status -cne 'verified') {throw 'AiWebSearchSettings166 schema addition gate refused'}
+    return
+  }
   # AiScheduleThinkingAndCsSwitch165 is a finite schema-only child of the verified
   # SalesSubdivisionEdits163 parent: two ai_assistant migrations (a thinking_level column plus
   # CHECK constraint on ai_dingtalk_schedules, and the new ai_customer_service_auto_analysis_settings
@@ -2404,6 +2434,9 @@ function Prepare-Application {
       "tools\ai_schedule_thinking_cs_switch_addition.py",
       "tools\ai_schedule_thinking_cs_switch_catalog.py",
       "tools\ai_schedule_thinking_cs_switch_candidate.py",
+      "tools\ai_web_search_settings_addition.py",
+      "tools\ai_web_search_settings_catalog.py",
+      "tools\ai_web_search_settings_candidate.py",
       "tools\ops_query_index_addition.py",
       "tools\ops_query_index_catalog.py",
       "tools\ops_query_index_candidate.py",
