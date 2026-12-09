@@ -147,7 +147,16 @@ def distill(operation_id, body, principal):
     # have widened. Only tools available under the original scope can be cited.
     run_principal = replace(principal, scope=json.loads(op.scope_json))
     _, permitted = pi_gateway.catalog(run_principal, op)
-    tools = {entry["name"] for entry in pi_selection.filter_catalog(permitted, pi_selection.for_operation(op))}
+    from . import pi_network
+    # N3 (coordinator review): a distilled skill's own permitted-tools list
+    # is cited by a later replay that carries no admin-set, per-turn
+    # network grant at all (pi_network.authorized() only ever reads the
+    # exact operation prompt() stored it on, never a skill). Excluding
+    # these three here, regardless of whether this original run happened to
+    # have them authorized, keeps a skill from ever citing a capability a
+    # later, possibly non-admin, replay could not itself obtain.
+    tools = {entry["name"] for entry in pi_selection.filter_catalog(permitted, pi_selection.for_operation(op))
+        if entry["name"] not in pi_network.TOOLS}
     contract = output_schemas.resolve(skill_candidates.SCHEMA_REF)
     structured = {"name": contract["name"], "schema": contract["schema"]}
     with mutation(principal):

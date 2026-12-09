@@ -12,6 +12,7 @@ const AiAgentWorkflowView = lazy(() => import("./ai-agent-workflow-view"));
 const AiMemoryView = lazy(() => import("./ai-memory-view"));
 const AiSpaceView = lazy(() => import("./ai-space-view"));
 const AiSpaceManagementView = lazy(() => import("./ai-space-management-view"));
+const AiNetworkToolsSettingsView = lazy(() => import("./ai-network-tools-settings-view"));
 const AiReportWorkbenchView = lazy(() => import("./ai-report-workbench-view"));
 const AiPromptSettingsView = lazy(() => import("./ai-prompt-settings-view"));
 const AiDailyTaskDrafts = lazy(() => import("./ai-daily-task-drafts"));
@@ -123,6 +124,7 @@ export default function AiModuleView({
       <Suspense fallback={<AiViewLoading label={aiViewLabels.management} />}>
         <AiAssistantView currentUser={currentUser} workspace="management" />
         <AiSpaceManagementView currentUser={currentUser} />
+        <AiNetworkToolsSettingsView />
       </Suspense>
     </div>}
     {moduleView === "scheduled" && canManage && <div id="ai-panel-scheduled" role="tabpanel" aria-labelledby="ai-tab-scheduled" tabIndex={0}>

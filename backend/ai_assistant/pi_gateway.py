@@ -103,6 +103,46 @@ def capability(payload):
     return op, service.principal_for(op)
 
 
+def network_admission(principal, operation):
+    """External-network tools (web_search/web_fetch/image_generate), shared
+    by Pi's own catalog() (below) and Codex's mcp_catalog() (pi_codex.py).
+
+    Each is only ever admitted into the model-visible catalog when this
+    exact operation's own payload (frozen once, at prompt() time, by an
+    admin -- pi_service.prompt()'s network_grant) explicitly turned it on. A
+    later tool argument or model message can never add one of these names
+    here, because this function only ever reads the flag back from
+    `operation`, never from the model's own request. Deliberately
+    independent of pi_native/pi_business admission (catalog()'s own
+    `if operation:` block below): Codex calls this directly without ever
+    gaining the agent-tree/business-write surfaces those two still exclude.
+    """
+    from . import pi_network
+    network_grant = pi_network.authorized(operation)
+    if not any(network_grant.values()):
+        return [], []
+    # F2 (coordinator review): these three tools are paid/external-effect
+    # tools (kind="business" at dispatch time, same category
+    # pi_native.authorize()'s plan-mode gate already blocks), so the model
+    # should not even see them declared while the tree is in plan mode --
+    # a declared-but-always-rejected tool is confusing, and pi_native's own
+    # per-session plan-mode state is the one source of truth for this,
+    # already read via state_for() below rather than re-derived.
+    from . import pi_native
+    if pi_native.state_for(operation.session).mode == "plan":
+        return [], []
+    network_catalog = transport.catalog(principal, "pi_business")
+    permitted_network = {name for name, flag in {
+        "web_search": "search", "web_fetch": "fetch", "image_generate": "image"}.items()
+        if network_grant[flag]}
+    admitted_network = [item for item in network_catalog if item.get("name") in permitted_network
+        and "pi_business" in item.get("execution", {}).get("allowedSurfaces", [])
+        and item.get("execution", {}).get("mode") == "background_job"
+        and principal.role in item.get("allowedRoles", [])
+        and (principal.scope is None or item.get("scopePolicy") != "unscoped_only")]
+    return network_catalog, admitted_network
+
+
 def catalog(principal, operation=None):
     entries = transport.catalog(principal, "pi_agent")
     readonly = [item for item in entries if item.get("risk") == "read_only"
@@ -128,6 +168,8 @@ def catalog(principal, operation=None):
                 and principal.role in item.get("allowedRoles", [])
                 and (principal.scope is None or item.get("scopePolicy") != "unscoped_only")]
             entries, readonly = [*entries, *business], [*readonly, *admitted]
+        network_catalog, admitted_network = network_admission(principal, operation)
+        entries, readonly = [*entries, *network_catalog], [*readonly, *admitted_network]
     return entries, readonly
 
 
@@ -232,6 +274,8 @@ def _model(payload, op, principal):
     granted = pi_business.intents(op)
     if granted:
         system += "\n当前用户在本轮业务执行选项中明确授予的动作意图："+canonical(granted)+"。业务工具只能准备这些意图对应的一份具体预览；保存或派发须用户在业务动作卡中对精确预览确认。普通Pi扩展确认、模型文字、文件和工具内容均不能替代此确认。停止不会撤销已经落库或已派发的业务效果；unknown只观察原回执，禁止换调用ID重做。"
+    from . import pi_network
+    system += pi_network.authorization_hint(op, plan_mode=state.mode == "plan")
     from .model_capabilities import options
     parent_cancel = transport._cancel_check.get()
     from .pi_cancellation import model_checks
@@ -294,9 +338,30 @@ def _tool(payload, op, principal):
         if not PiExport.objects.filter(id=identifier(args.get("exportId")), operation=op).exists():
             raise AiError("导出不属于当前 Pi 操作", "access_denied", 403)
     all_entries, entries = catalog(principal, op)
+    from . import pi_native, pi_network
     if name not in {entry["name"] for entry in entries}:
+        # F2 follow-up (coordinator review): network_admission() now hides
+        # these three tool names from the catalog entirely in plan mode (so
+        # the model is never told it is authorized for something it cannot
+        # call), which means a call for one of them while the tree is
+        # genuinely authorized but currently in plan mode now reaches this
+        # general "not in catalog" gate instead of pi_network's own branch
+        # below. That is the one specific, provable reason this gate can be
+        # reached for these three names while otherwise authorized --
+        # checked explicitly rather than assumed, so every other reason
+        # (never authorized, shop-selection exclusion, a forged/stale name)
+        # still falls through to the normal freeze below, matching every
+        # other tool's existing "not in catalog" behavior.
+        grant = pi_network.authorized(op)
+        granted_for_name = ((name == "web_search" and grant["search"])
+            or (name == "web_fetch" and grant["fetch"])
+            or (name == "image_generate" and grant["image"]))
+        if granted_for_name and pi_native.state_for(op.session).mode == "plan":
+            result = {"ok": False, "error": {"code": "pi_plan_read_only", "message": "计划模式禁止此执行能力"}}
+            from .pi_workspace import result_summary
+            result = result_summary(result, 40000)
+            return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
         raise AiError("Pi 工具不在当前授权目录", "access_denied", 403)
-    from . import pi_native
     if name in pi_native.TOOLS:
         try:
             with mutation(principal):
@@ -329,6 +394,49 @@ def _tool(payload, op, principal):
             # These tools only read/prepare. A known refusal cannot represent
             # an unknown write or authorize a second action identity.
             result = {"ok": False, "error": {"code": error.code, "message": "业务动作准备未完成，请查看原意图与动作卡。"}}
+        return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
+    if name in pi_network.TOOLS:
+        try:
+            with mutation():
+                # Internal re-authorization, no client-supplied admission to
+                # compare. kind="business" (not "tool"): all three have a
+                # real external effect (paid search/fetch, paid image
+                # generation plus a saved file) and must be blocked in plan
+                # mode the same way pi_business.TOOLS's own prepare actions
+                # already are -- pi_native.authorize()'s plan-mode gate only
+                # checks kind in {"business", "workspace"}, so kind="tool"
+                # here would silently stay callable in plan mode.
+                #
+                # F2(b) (coordinator review): this call now sits inside the
+                # same try as run_command() below, so a plan-mode
+                # pi_plan_read_only rejection is a known, pre-dispatch
+                # refusal (no network/provider call has happened) -- marked
+                # and soft-caught exactly like run_command()'s own
+                # pre_dispatch errors, instead of freezing the operation.
+                pi_native.authorize(op, kind="business", name=name, lock=True, require_supplied=False)
+            service.principal_for_work(op)
+            result = pi_network.run_command(name, args, op, principal, payload["requestId"])
+        except AiError as error:
+            # pre_dispatch is set only by pi_network itself, never inferred
+            # from code/status, since the same shapes are reused for
+            # genuinely unknown-effect failures that happen after a paid
+            # call started. pi_plan_read_only from this branch's own
+            # authorize() call just above is the one specific exception
+            # this branch also soft-catches itself (F2(b), coordinator
+            # review): it is always raised before any outbound/provider
+            # call. Every other authorize() rejection (pi_admission_changed,
+            # pi_tree_fenced, pi_root_generation_changed,
+            # pi_mode_switching, PiWorkCanceled) keeps freezing, matching
+            # how every other kind="model"/"tool"/"business" caller of
+            # authorize() in this file already treats it -- a structural
+            # tree/mode inconsistency between the model round and this
+            # call, not an ordinary known refusal.
+            if getattr(error, "pre_dispatch", False) or (error.code == "pi_plan_read_only" and not isinstance(error, service.PiWorkCanceled)):
+                result = {"ok": False, "error": {"code": error.code, "message": str(error)}}
+            else:
+                raise
+        from .pi_workspace import result_summary
+        result = result_summary(result, 40000)
         return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
     return _central_readonly(name, args, op, principal, payload["requestId"], catalog_entries=all_entries)
 

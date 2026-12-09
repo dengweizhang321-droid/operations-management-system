@@ -15,7 +15,21 @@ export type AiToolAnnotations = {
   openWorldHint: boolean;
 };
 
-export type AiToolRisk = "read_only" | "write" | "dangerous";
+/**
+ * "external_network" tools (web_search/web_fetch/image_generate) reach the
+ * public internet or a paid image provider rather than internal system
+ * data. They are never admitted by role/surface alone the way "write" is:
+ * pi_gateway.catalog() (backend/ai_assistant/pi_gateway.py) only ever adds
+ * one of these names to a session's model-visible catalog when that exact
+ * operation's own payload carries an admin-set authorization frozen at
+ * prompt() time -- a tool argument or later model text can never grant or
+ * widen it. Structurally they still execute through the same pi_business
+ * background_job path "write" tools use (see getToolsForPrincipal below);
+ * the separate risk value exists so a reviewer auditing allowedRoles/risk
+ * never confuses one of these three with an ordinary internal business
+ * write.
+ */
+export type AiToolRisk = "read_only" | "write" | "dangerous" | "external_network";
 export const aiToolSurfaces = ["ai_chat", "dingtalk_chat", "ai_agent", "pi_agent", "pi_business", "ai_sandbox", "market_ai", "customer_service_ai", "codex_mcp", "test", "business_collection", "business_agent_v2", "business_agent_budget_v1", "business_agent_integrated_v1", "business_agent_screening_v1", "business_agent_screening_promotion_v1", "business_agent_screening_promotion_market_v2"] as const;
 export type AiToolSurface = (typeof aiToolSurfaces)[number];
 export type AiToolScopePolicy = "unscoped_only" | "principal_scope" | "metadata_safe";
@@ -168,6 +182,15 @@ export function validateToolRegistry(entries: readonly AiToolEntry[]): void {
     if (entry.risk === "dangerous" && !entry.annotations.destructiveHint) {
       throw new Error(`危险工具必须声明 destructiveHint：${entry.name}`);
     }
+    if (entry.risk === "external_network") {
+      if (!entry.annotations.openWorldHint) throw new Error(`外部联网工具必须声明 openWorldHint：${entry.name}`);
+      if (entry.allowedRoles.length !== 1 || entry.allowedRoles[0] !== "admin") {
+        throw new Error(`外部联网工具只能限定管理员角色：${entry.name}`);
+      }
+      if (policy.allowedSurfaces.length !== 1 || policy.allowedSurfaces[0] !== "pi_business") {
+        throw new Error(`外部联网工具只能声明 pi_business 入口：${entry.name}`);
+      }
+    }
   }
 }
 
@@ -180,7 +203,7 @@ export function getToolsForPrincipal(
     && entry.execution.allowedSurfaces.includes(surface)
     && ["worker_inline", "isolated_container"].includes(entry.execution.environment)
     && (entry.execution.mode === "direct" && entry.risk === "read_only"
-      || surface === "pi_business" && entry.execution.mode === "background_job" && entry.risk === "write")
+      || surface === "pi_business" && entry.execution.mode === "background_job" && (entry.risk === "write" || entry.risk === "external_network"))
     && (principal.scope === null || entry.scopePolicy !== "unscoped_only"));
 }
 
@@ -293,7 +316,7 @@ export async function executeToolCallWithRegistry(
       throw new RegistryToolError("forbidden", "写入或危险工具不能由当前执行环境直接执行");
     }
     if (entry.execution.mode !== "direct" && !(context.surface === "pi_business"
-      && context.persistentPiGateway === true && entry.execution.mode === "background_job" && entry.risk === "write")) {
+      && context.persistentPiGateway === true && entry.execution.mode === "background_job" && (entry.risk === "write" || entry.risk === "external_network"))) {
       throw new RegistryToolError(
         entry.execution.mode === "confirmation_required" ? "confirmation_required" : "background_job_required",
         entry.execution.mode === "confirmation_required" ? "此工具必须经过服务端人工确认流程" : "此工具必须通过持久化后台任务执行",

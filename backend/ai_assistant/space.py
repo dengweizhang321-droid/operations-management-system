@@ -104,7 +104,16 @@ def image_dispatch_budget(owner, profile_id):
     probes = m.AiToolAuditLogs.objects.filter(created_at__gte=day, tool_name=IMAGE_PROBE_AUDIT, status="started")
     profile_probes = probes.annotate(_args=Cast("arguments_json", JSONField())).filter(_args__modelId=profile_id)
     if (jobs.count() + probes.count() >= LIMITS["maximumDailyDispatchesGlobal"]
-            or jobs.filter(owner_email=owner).count() + probes.filter(actor_email=owner).count() >= LIMITS["maximumDailyImagesPerOwner"]
+            # G1 (coordinator review): pi_network.image_generate's own Agent
+            # dispatches (scene="agent_image_generate") share this same
+            # receipts table but must never draw on a human's personal AI
+            # 空间 quota here -- the user decision for the Agent tool is no
+            # per-person cap at all, enforced instead (or not) entirely in
+            # pi_network._image_dispatch_budget's own global/per-profile-only
+            # check. Excluding that one scene keeps this per-owner count
+            # exactly what it already was before the Agent tool existed.
+            or jobs.exclude(scene="agent_image_generate").filter(owner_email=owner).count()
+                + probes.filter(actor_email=owner).count() >= LIMITS["maximumDailyImagesPerOwner"]
             or jobs.filter(model_profile_id=profile_id).count() + profile_probes.count() >= LIMITS["maximumDailyDispatchesPerProfile"]):
         raise AiError("今日图片实际派发达到上限", "rate_limited", 429)
 
