@@ -237,6 +237,7 @@ def _dispatch(request, path=""):
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
             r"prompt-settings": {"GET", "POST"},
+            r"network-settings": {"GET"},
             r"dingtalk-settings": {"GET", "PATCH"},
             r"dingtalk-schedules": {"GET", "POST"},
             r"dingtalk-schedules/run": {"POST"},
@@ -339,7 +340,7 @@ def _dispatch(request, path=""):
                 principal, write=writer and not (model_admin_read or chat_status_read) and
                     root not in {"consumer", "artifacts", "reports"}
             )
-        if root in {"models", "model-costs", "channels", "prompt-settings", "dingtalk-settings", "dingtalk-schedules", "market-v2-cap-approvals"} or parts[:2] in [
+        if root in {"models", "model-costs", "channels", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
         ]:
@@ -747,6 +748,10 @@ def read(parts, params, principal):
     if root == "dingtalk-settings":
         fields(params, set())
         return dingtalk_settings.read(principal)
+    if root == "network-settings":
+        from . import pi_network
+        fields(params, set())
+        return pi_network.read_search_settings(principal)
     if root == "dingtalk-schedules":
         fields(params, set())
         return dingtalk_schedules.listing(principal)

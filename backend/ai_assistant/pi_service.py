@@ -534,8 +534,9 @@ def discard_codex_follow_up(operation, reason, *, session=None):
 def prompt(session_id, payload, principal):
     from . import pi_selection
     from . import pi_business
+    from . import pi_network
     fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds",
-        "shopSelection", "businessExecution", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
+        "shopSelection", "businessExecution", "network", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
     business_grants = pi_business.grants(payload.get("businessExecution"))
     raw_thinking = payload.get("thinkingLevel")
     if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
@@ -550,6 +551,32 @@ def prompt(session_id, payload, principal):
     if not valid_scope(scope) or not scope_covers(principal.scope, scope):
         raise AiError("本轮数据范围超出当前授权", "access_denied", 403)
     selection = pi_selection.normalize(payload.get("shopSelection", json.loads(existing_session.selection_json)), principal)
+    # Admin-only, per-round authorization for the external-network tools
+    # (web_search/web_fetch/image_generate). Validated once here, before the
+    # operation is created, then frozen into that operation's own
+    # payload_json.network below -- no tool argument and no later model text
+    # can grant or widen it afterwards (pi_network.authorized() only ever
+    # reads it back from the operation it was stored on). Rejected outright
+    # alongside a single-shop `selection`: pi_selection.filter_catalog()
+    # already hides every pi_business-surface tool from that environment's
+    # catalog regardless of this grant, so storing "granted" here would only
+    # ever sit stored-but-inert against what the model can actually call.
+    # F2(a) (coordinator review): also rejected outright in plan mode, but
+    # only when the payload actually asks for at least one flag -- an
+    # all-false (or absent) `network` is already a no-op everywhere else
+    # and must stay one here too. Same reasoning as the Codex engine's own
+    # mode check just below (an unlocked read of the current mode is enough
+    # for this fast, clear rejection at prompt() time; the authoritative
+    # check that actually blocks a paid dispatch still happens at tool-
+    # dispatch time via pi_native.authorize(kind="business"), since a user
+    # can switch into plan mode after this exact prompt() call already
+    # queued).
+    raw_network = payload.get("network")
+    if (isinstance(raw_network, dict) and any(raw_network.get(key) is True for key in ("search", "fetch", "image"))):
+        from .pi_native import state_for as _network_state_for
+        if _network_state_for(existing_session).mode != "execute":
+            raise AiError("计划模式不支持联网或生图授权，请先切换到执行模式", "pi_plan_read_only", 403)
+    network_grant = pi_network.validate_network_grant(payload.get("network"), principal, shop_selection=selection)
     skill_ids, skill_refs = skill_selection(payload)
     file_ids = payload.get("fileIds", [])
     if not isinstance(file_ids, list) or len(file_ids)>16:
@@ -667,7 +694,8 @@ def prompt(session_id, payload, principal):
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
                 "engine": engine,
-                **({"thinkingLevel": effective_thinking} if effective_thinking else {})}))
+                **({"thinkingLevel": effective_thinking} if effective_thinking else {}),
+                **({"network": network_grant} if network_grant else {})}))
         pi_business.create_intents(session, op, business_grants, message, principal)
         session.active_operation_id, session.status = op.id, "queued"
         session.save()

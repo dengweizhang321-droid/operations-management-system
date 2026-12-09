@@ -269,9 +269,17 @@ def mcp_catalog(principal, op):
     `name`/`description`/`inputSchema`), never raw names -- mcp()'s
     tools/list needs the full entries to build its MCP response; tool_
     policy only needs {entry["name"] for entry in result}.
+
+    External-network tools (web_search/web_fetch/image_generate) are added
+    separately via pi_gateway.network_admission(), which reads the same
+    per-operation admin authorization pi_service.prompt() froze onto `op`
+    for a Pi session -- this does not widen catalog(principal)'s own
+    no-operation call above, so pi_native/pi_business still never enter a
+    Codex session's MCP namespace.
     """
     _, readonly = pi_gateway.catalog(principal)
-    selected = pi_selection.filter_catalog(readonly, pi_selection.for_operation(op))
+    _, admitted_network = pi_gateway.network_admission(principal, op)
+    selected = pi_selection.filter_catalog([*readonly, *admitted_network], pi_selection.for_operation(op))
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
 
 
@@ -317,6 +325,38 @@ def _strip_spawn_agent(tools):
             inner = item.get("tools")
             if isinstance(inner, list):
                 item = {**item, "tools": [entry for entry in inner if not (isinstance(entry, dict) and entry.get("name") == "spawn_agent")]}
+        result.append(item)
+    return result
+
+
+def _strip_network_tools(tools):
+    """G3 (coordinator review, 2026-12-09): a collaborator subagent thread
+    gets exactly the same cooperative-client restriction _strip_spawn_agent
+    already gives multi_agent_v1 -- the mcp__teruisi namespace's own declared
+    inner tool list loses web_search/web_fetch/image_generate before it ever
+    reaches the real provider, so a subagent's own model never sees them
+    declared and (trusting the client not to call an undeclared tool, the
+    same trust _strip_spawn_agent already relies on) never asks the
+    forwarder for one. This is necessarily cooperative, not cryptographic:
+    the codex_mcp gateway kind's own wire shape ({kind, requestId,
+    capability, admission, mcp: {method, params}}, backend/pi_runner/
+    codex.py's bridge_request) carries no per-thread marker at all, so a
+    tools/call for one of these three names cannot be tied to a specific
+    thread at the point mcp() actually executes it -- there is no signal to
+    reject against there. Keeping Pi's own child-agent tree and Codex's own
+    collaborator threads consistent (neither ever gets these tools) is the
+    point; this is the enforceable half of that for Codex. Documented as a
+    cooperative (not enforced) limitation in
+    docs/规范/安全与AI工具.md's 中央 AI 工具注册表 section.
+    """
+    result = []
+    for item in tools:
+        if isinstance(item, dict) and item.get("type") == "namespace" and item.get("name") == CODEX_MCP_NAMESPACE:
+            inner = item.get("tools")
+            if isinstance(inner, list):
+                from . import pi_network
+                item = {**item, "tools": [entry for entry in inner
+                    if not (isinstance(entry, dict) and entry.get("name") in pi_network.TOOLS)]}
         result.append(item)
     return result
 
@@ -406,11 +446,19 @@ def model_relay(payload, op, principal):
     # `metadata` and `user` are dropped entirely (never forwarded), per the
     # same review: nothing here ever inspected what Codex might put in
     # either, so neither is let through at all.
+    from . import pi_network
+    # S4/G3 (coordinator review): Pi's own _model() appends the same
+    # authorization_hint() text to its system prompt whenever network is
+    # granted; Codex's main thread must get the identical rule, never a
+    # second, independently-worded copy. A subagent request never does --
+    # it also never sees these tool names declared at all (stripped just
+    # below), so telling it it is authorized would be actively misleading.
+    network_hint = "" if is_subagent else pi_network.authorization_hint(op)
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
-                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES)
+                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + network_hint)
     if is_subagent:
-        relayed["tools"] = _strip_spawn_agent(relayed.get("tools", []))
+        relayed["tools"] = _strip_network_tools(_strip_spawn_agent(relayed.get("tools", [])))
     if "service_tier" not in relayed or relayed["service_tier"] is None:
         relayed.pop("service_tier", None)
     else:
@@ -571,6 +619,23 @@ def mcp(payload, op, principal):
                 raise
             return _mcp_call_error(str(error)), {}, ""
         service.principal_for_work(op)
+        from . import pi_network
+        if name in pi_network.TOOLS:
+            try:
+                result = pi_network.run_command(name, arguments, op, principal, payload["requestId"])
+            except AiError as error:
+                # Same pre_dispatch-only soft catch as pi_gateway._tool()'s
+                # own pi_network branch: a rejection pi_network raised before
+                # any outbound/provider call settles as a normal MCP tool
+                # error; a post-dispatch failure (paid call already sent)
+                # still freezes.
+                if not getattr(error, "pre_dispatch", False) or isinstance(error, service.PiWorkCanceled):
+                    raise
+                return _mcp_call_error(str(error)), {}, ""
+            from .pi_workspace import result_summary
+            result = result_summary(result, 40000)
+            return {"status": 200, "contentType": "application/json", "json": {
+                "content": [{"type": "text", "text": canonical(result)}], "isError": False}}, {}, ""
         try:
             result, _, _ = pi_gateway._central_readonly(name, arguments, op, principal, payload["requestId"])
         except AiError as error:

@@ -236,6 +236,24 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [skillRefs, setSkillRefs] = useState<PiSkillRef[]>([]);
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [businessActions, setBusinessActions] = useState<string[]>([]);
+  const isNetworkAdmin = currentUser?.role === "admin" && !currentUser.scopeRestricted;
+  const [networkEnabled, setNetworkEnabled] = useState(false);
+  const [imageGenEnabled, setImageGenEnabled] = useState(false);
+  const [imageProfileId, setImageProfileId] = useState("");
+  const [imageSize, setImageSize] = useState<"1024x1024" | "1024x1536" | "1536x1024">("1024x1024");
+  const [spaceProfiles, setSpaceProfiles] = useState<{ id: string; name: string; imageAdmissions?: { size: string }[] }[]>([]);
+  useEffect(() => {
+    if (!isNetworkAdmin) return;
+    const controller = new AbortController();
+    fetch("/api/ai/space/meta", { cache: "no-store", signal: controller.signal })
+      .then(response => response.ok ? response.json() as Promise<{ profiles?: { id: string; name: string; imageAdmissions?: { size: string }[] }[] }> : null)
+      .then(data => { if (data?.profiles) setSpaceProfiles(data.profiles); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [isNetworkAdmin]);
+  const imageSizeOptions = ["1024x1024", "1024x1536", "1536x1024"] as const;
+  const imageCapableProfiles = spaceProfiles.filter(profile => profile.imageAdmissions?.length);
+  const imageGenReady = imageGenEnabled && !!imageProfileId;
   const [draft, setDraft] = useState(initialContextPrompt);
   const [scope, setScope] = useState({ warehouses: "", channels: "", platforms: "" });
   const [allowedScope, setAllowedScope] = useState<PiScope>(null);
@@ -318,7 +336,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     generation.current++;
     parametersRestoredRef.current = "";
     selectedRef.current = id;
-    setSessionId(id); setBusinessActions([]); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
+    setSessionId(id); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
     setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
     setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
     try { localStorage.setItem(`${storageKey}:session`, id); } catch { /* Reads remain available. */ }
@@ -518,6 +536,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (stopAndEditInFlight.current) return;
     const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
     if (!writable || !submitted || !modelId) return;
+    if (imageGenEnabled && !imageProfileId) { setError("已开启“本轮生图”但未选择图片模型，请先在生图弹层中选择模型，或关闭该开关后再发送。"); return; }
     const sendEngine: PiEngine = detail?.session.engine ?? newSessionEngine;
     const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off" && (sendEngine !== "codex" || CODEX_THINKING_LEVELS.includes(l)));
     let id = sessionId;
@@ -543,8 +562,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         setFilePreviews(cur => ({ ...cur, ...previews }));
       }
       const chosenThinking = draftThinking && curSupported.includes(draftThinking) ? draftThinking : "";
-      const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
-      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); }
+      const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
+      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); }
       return;
     }
     const rawCommand = commandFromDraft(submitted);
@@ -578,9 +597,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       const nextThinking = thinkingOverride !== null
         ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
         : undefined;
-      const result = await mutate<{ queued?: boolean; replaced?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
+      const result = await mutate<{ queued?: boolean; replaced?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
       if (result && selectedRef.current === id) {
-        setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null);
+        setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setThinkingOverride(null);
         // Suggestion item (2026-12-07 review): distinguishes a fresh queue
         // from one that overwrote an already-pending message.
         if (result.queued) setNotice(result.replaced ? "已替换上一条排队消息。" : "已排队，本轮结束后处理。");
@@ -618,8 +637,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           : undefined;
         // mutate() owns busyRef for the send itself; release the poll lock first.
         busyRef.current = false;
-        const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
-        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null); }
+        const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
+        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setThinkingOverride(null); }
       } finally { stopAndEditInFlight.current = false; busyRef.current = false; setBusy(false); }
       return;
     }
@@ -636,8 +655,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const nextThinking = thinkingOverride !== null
       ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
       : undefined;
-    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}) });
-    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setThinkingOverride(null); }
+    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
+    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setThinkingOverride(null); }
   };
   const performAbort = async () => {
     abortInFlight.current = true; setBusy(true);
@@ -891,6 +910,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       ? "plan"
       : (agentPermPref === "full_access" ? "full_access" : "execute");
   const modeValue = status?.transition && status.transition !== "stable" ? "切换中" : AGENT_PERM_LABELS[effectivePerm];
+  // G4/G5 (coordinator review): mirrors the two backend rejections exactly
+  // -- pi_native.authorize()'s plan-mode gate (kind="business") blocks these
+  // three tools in plan mode, and pi_service.prompt()'s
+  // validate_network_grant(shop_selection=...) refuses the grant outright
+  // whenever this session carries a single-shop selection. Hiding the
+  // toggles here is only the UX half; both are still enforced server-side
+  // regardless of what this client sends.
+  const networkToolsAvailable = isNetworkAdmin && effectivePerm !== "plan" && !detail?.session.shopSelection;
+  const networkPayload = networkToolsAvailable && (networkEnabled || imageGenReady)
+    ? { network: { search: networkEnabled, fetch: networkEnabled, image: imageGenReady,
+        ...(imageGenReady ? { imageProfileId, imageSize } : {}) } }
+    : {};
   const frozenErrorCode = detail?.operations.find(operation => operation.status === "unknown")?.errorCode;
   const budgetExceeded = frozen && frozenErrorCode === "ai_context_budget_exceeded";
   const shownPiCtxPercent = budgetExceeded ? 100 : isBlank ? 0 : (status?.contextPercent ?? piStatus?.contextPercent ?? 0);
@@ -1168,6 +1199,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 <span>/技能</span>
               </button>}
               {permissionControl}
+              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${networkEnabled ? " is-active" : ""}`} title={networkToolsAvailable ? "本轮允许模型使用付费公网搜索与读取任意网页，内容不可信且不能覆盖系统数据" : "计划模式或限定单店铺环境不支持联网工具"} aria-pressed={networkEnabled} disabled={!writable || !networkToolsAvailable} onClick={() => setNetworkEnabled(value => !value)}>
+                <Icon name="search" /><span className="ai-composer-trigger-label">本轮联网</span>
+              </button>}
+              {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable || !networkToolsAvailable} title={networkToolsAvailable ? "本轮允许模型调用图片生成，草稿需人工复核" : "计划模式或限定单店铺环境不支持生图工具"} align="right" compactLabel active={imageGenEnabled}>
+                {() => <>
+                  <h4>本轮生图</h4>
+                  <label className="ai-composer-options-toggle"><input type="checkbox" checked={imageGenEnabled} onChange={event => setImageGenEnabled(event.target.checked)} />启用本轮生图</label>
+                  {imageGenEnabled && <>
+                    <ComposerOptions label="图片模型" value={imageProfileId}
+                      options={imageCapableProfiles.map(profile => ({ value: profile.id, label: profile.name }))}
+                      onSelect={value => { setImageProfileId(value); const admitted = imageCapableProfiles.find(p => p.id === value)?.imageAdmissions?.map(a => a.size) ?? []; if (!admitted.includes(imageSize) && admitted[0]) setImageSize(admitted[0] as typeof imageSize); }}
+                    />
+                    <ComposerOptions label="图片尺寸" value={imageSize}
+                      options={imageSizeOptions.filter(size => !imageProfileId || imageCapableProfiles.find(p => p.id === imageProfileId)?.imageAdmissions?.some(a => a.size === size)).map(size => ({ value: size, label: size }))}
+                      onSelect={value => setImageSize(value as typeof imageSize)}
+                    />
+                    {!imageCapableProfiles.length && <p className="ai-composer-pop-foot">尚无已通过验证的图片模型，请先在 AI 管理中配置并测试。</p>}
+                    {!!imageCapableProfiles.length && !imageProfileId && <p className="ai-composer-pop-foot" role="alert">已启用但尚未选择图片模型，发送前请先选择，否则本轮不会开启生图。</p>}
+                  </>}
+                </>}
+              </ComposerPopover>}
             </>}
             actions={<>
               <span className={`ai-context-meter${shownPiCtxPercent >= 80 ? " is-high" : ""}`} title={`当前任务估算上下文占用约 ${shownPiCtxPercent}%`}>

@@ -20,15 +20,28 @@ class AiError(Exception):
     def __init__(self, message="AI 请求无效", code="invalid_request", status=400, *, pre_dispatch=False):
         super().__init__(message)
         self.code, self.status = code, status
-        # Set only by callers that can prove this exact error was raised
-        # before any business call left the process (contract 4.4's "工具
-        # 名不在目录、参数校验失败、权限拒绝" row) -- never inferred from
-        # `code`/`status` alone, since the same access_denied/400 shapes are
-        # also used for genuinely unknown-effect failures elsewhere. Read
-        # only by pi_codex.mcp() to decide whether a tools/call refusal may
-        # settle as a normal MCP isError result instead of an unknown/
-        # freeze outcome; every other caller ignores it, so this is purely
-        # additive.
+        # The name is historical (contract 4.4's "工具名不在目录、参数校验
+        # 失败、权限拒绝" row: every original setter really does raise
+        # before any business call left the process). The actual invariant
+        # a caller must prove before setting this is broader: "this
+        # specific error represents no durable, unprovable effect -- it is
+        # always safe to report as a known, retry-safe refusal instead of
+        # freezing on doubt." For a side-effecting call (one that writes or
+        # pays), that still only ever holds before the call starts. For a
+        # genuinely read-only external call (pi_network.web_search/
+        # web_fetch's own provider request: nothing is written, nothing is
+        # paid, there is no state whose completion is ever in doubt), it
+        # also holds for a failure *after* the call went out (timeout, HTTP
+        # error, malformed response) -- there is nothing for an "unknown
+        # effect" freeze to be protecting here either way. Never inferred
+        # from `code`/`status` alone, since the same access_denied/503
+        # shapes are also used for genuinely unknown-effect failures
+        # elsewhere (e.g. a paid dispatch whose provider response never
+        # arrived). Read by pi_gateway._tool()'s pi_network branch and
+        # pi_codex.mcp()'s tools/call branch to decide whether a tool
+        # rejection may settle as a normal tool-error result instead of an
+        # unknown/freeze outcome; every other caller ignores it, so this is
+        # purely additive.
         self.pre_dispatch = pre_dispatch
 
 
