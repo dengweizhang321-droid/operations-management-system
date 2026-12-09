@@ -952,13 +952,17 @@ def dispatch_budget(owner, model_id):
     auxiliary_model = auxiliary.annotate(
         _args=Cast("arguments_json", JSONField())
     ).filter(_args__modelId=model_id)
+    per_owner_maximum = dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER")
     counts = [
         (chat.count() + agent.count() + auxiliary.count(), dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL")),
-        (
-            auxiliary.filter(actor_email=owner).count()
-            + chat.filter(owner_email=owner).count()
-            + agent.filter(owner_email=owner).count(),
-            dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER"),
+        *(
+            [(
+                auxiliary.filter(actor_email=owner).count()
+                + chat.filter(owner_email=owner).count()
+                + agent.filter(owner_email=owner).count(),
+                per_owner_maximum,
+            )]
+            if per_owner_maximum is not None else []
         ),
         (
             auxiliary_model.count()
@@ -967,7 +971,7 @@ def dispatch_budget(owner, model_id):
             dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_MODEL"),
         ),
     ]
-    if any(count >= maximum for count, maximum in counts):
+    if any(maximum is not None and count >= maximum for count, maximum in counts):
         raise AiError("今日模型实际派发次数已达上限", "ai_chat_quota_exceeded", 429)
 
 
