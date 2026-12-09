@@ -243,12 +243,20 @@ def _recover_lost_prewarm_dispatches():
     from django.utils import timezone
     from .pi_models import PiDispatch
     from .policy import canonical, mutation
-    cutoff = timezone.now() - timedelta(seconds=PREWARM_SENT_LOST_SECONDS)
+    now = timezone.now()
     with mutation():
+        # Review fix round 3 (S1): filtered in Python against the real
+        # claim time (_prewarm_claimed_at, stored in response_json by
+        # claim_prewarm() itself) rather than created_at at the query
+        # level -- status="sent" rows are always few (at most one per
+        # in-flight prewarm create), so this never scans anything of a
+        # size that matters.
         for dispatch in PiDispatch.objects.select_for_update().filter(
-                kind=PREWARM_DISPATCH_KIND, status="sent", created_at__lt=cutoff):
+                kind=PREWARM_DISPATCH_KIND, status="sent"):
+            if now - _prewarm_claimed_at(dispatch) <= timedelta(seconds=PREWARM_SENT_LOST_SECONDS):
+                continue
             dispatch.status, dispatch.response_json, dispatch.completed_at = (
-                "completed", canonical({"skipped": True, "reason": "prewarm_worker_lost"}), timezone.now())
+                "completed", canonical({"skipped": True, "reason": "prewarm_worker_lost"}), now)
             dispatch.save(update_fields=["status", "response_json", "completed_at"])
 
 
@@ -270,17 +278,52 @@ def claim_prewarm():
     Returns the claimed PiDispatch (with its operation already selected),
     or None if there is no prewarm work pending.
     """
+    from django.utils import timezone
     from .pi_models import PiDispatch
-    from .policy import mutation
+    from .policy import canonical, mutation
     _recover_lost_prewarm_dispatches()
     with mutation():
         dispatch = PiDispatch.objects.select_for_update().select_related("operation", "operation__session").filter(
             kind=PREWARM_DISPATCH_KIND, status="prepared").order_by("created_at", "id").first()
         if not dispatch:
             return None
-        dispatch.status = "sent"
-        dispatch.save(update_fields=["status"])
+        # Review fix round 3 (S1): the 2-minute staleness/lost thresholds
+        # must measure from when this row was actually *claimed*, not from
+        # dispatch.created_at (set back at create_session() time, before
+        # this dispatch was ever picked up -- a slow queue plus a slow but
+        # genuinely still-in-flight Runner create could together exceed 2
+        # minutes measured from created_at while the create itself has only
+        # been running a fraction of that). No new column is available
+        # (migrations are out of scope here) -- response_json is unused
+        # while status=="prepared"/"sent" (only ever written at a terminal
+        # transition otherwise), so the claim timestamp is stored there;
+        # claimed_at()/_recover_lost_prewarm_dispatches below read it back
+        # with created_at as the fallback for a row claimed before this fix
+        # shipped (response_json still "{}" from create_session()).
+        dispatch.status, dispatch.response_json = "sent", canonical({"claimedAt": timezone.now().isoformat()})
+        dispatch.save(update_fields=["status", "response_json"])
         return dispatch
+
+
+def _prewarm_claimed_at(dispatch):
+    """Review fix round 3 (S1): see claim_prewarm()'s own comment on why
+    this is stored in response_json instead of created_at/a new column.
+    Falls back to created_at for a row claimed before this fix shipped
+    (response_json still the "{}" create_session() default) or any other
+    shape this can't parse -- never raises, since this only ever feeds a
+    staleness check that must fail safe (treat as "just claimed", not
+    stale) rather than crash the worker loop on a row this old.
+    """
+    try:
+        value = json.loads(dispatch.response_json or "{}").get("claimedAt")
+        if isinstance(value, str):
+            from django.utils.dateparse import parse_datetime
+            parsed = parse_datetime(value)
+            if parsed is not None:
+                return parsed
+    except (ValueError, TypeError):
+        pass
+    return dispatch.created_at
 
 
 def _finish_prewarm_dispatch(dispatch, *, status, response):
@@ -332,13 +375,16 @@ def execute_prewarm(dispatch):
     PREWARM_STALE_EXECUTE_SECONDS by the time this function actually gets
     to run it -- defense in depth alongside claim_prewarm()'s own recovery
     sweep for the same staleness, covering the case where this function is
-    called directly (e.g. a retry) long after it was claimed.
+    called directly (e.g. a retry) long after it was claimed. Measured
+    from the real claim time (review fix round 3, S1: see claim_prewarm()
+    and _prewarm_claimed_at()'s own comments for why dispatch.created_at
+    alone is the wrong reference point here), not dispatch.created_at.
     """
     from django.utils import timezone
     from .pi_models import PiSession
     from . import pi_service as service
     op = dispatch.operation
-    if timezone.now() - dispatch.created_at > timedelta(seconds=PREWARM_STALE_EXECUTE_SECONDS):
+    if timezone.now() - _prewarm_claimed_at(dispatch) > timedelta(seconds=PREWARM_STALE_EXECUTE_SECONDS):
         _finish_prewarm_dispatch(dispatch, status="completed", response={"skipped": True, "reason": "prewarm_dispatch_stale"})
         return
     try:
@@ -378,62 +424,88 @@ def execute_prewarm(dispatch):
 PREWARM_IDLE_CLEANUP_SECONDS = 900  # 15 minutes (task brief item 5).
 
 
-PREWARM_CLEANED_ERROR_CODE = "prewarm_idle_cleanup"
+PREWARM_CLEANUP_DISPATCH_KIND = "prewarm:cleanup"
+PREWARM_CLEANUP_REQUEST_ID = "cleanup"
 
 
 def _unprompted_prewarm_sessions(idle_since):
     from .pi_models import PiSession, PiDispatch
-    # Review fix (item 2): a session this sweep already cleaned must never
-    # be reselected. Without this exclusion, session.save(update_fields=
-    # ["generation"]) below never touches updated_at (not an auto_now
-    # field), so status="idle"/operation_seq=1/updated_at<idle_since would
-    # all still match on every subsequent sweep pass forever, bumping
-    # generation and creating a fresh dispose dispatch each time.
-    # _mark_prewarm_cleaned() below is the only writer of this exact
-    # error_code, always paired with status="completed" -- a plain
-    # TextField equality check, not a JSON substring match, keeps this
-    # exclusion exact and index-friendly regardless of response_json's own
-    # key order.
+    # Review fix round 3 (F1): a session this sweep already visited to a
+    # terminal outcome must never be reselected. A dedicated dispatch kind
+    # (never written by anything but _mark_prewarm_cleanup_done below,
+    # unique per (prewarm_op, kind, request_id) the same way every other
+    # PiDispatch identity is) is independent of prewarm:request's own
+    # status -- the previous attempt used prewarm:request's own status/
+    # error_code as the marker, but execute_prewarm() (review round 2's
+    # own fix #3) always resolves prewarm:request to "completed" on every
+    # outcome, so that marker could never actually be written once a
+    # prewarm had already run: the session was cleaned every single sweep
+    # pass (generation +1, a fresh control:rotate dispatch, every time).
     cleaned_session_ids = PiDispatch.objects.filter(
-        kind=PREWARM_DISPATCH_KIND, status="completed", error_code=PREWARM_CLEANED_ERROR_CODE
+        kind=PREWARM_CLEANUP_DISPATCH_KIND, request_id=PREWARM_CLEANUP_REQUEST_ID
     ).values_list("operation__session_id", flat=True)
     return PiSession.objects.filter(status="idle", operation_seq=1, updated_at__lt=idle_since,
         pioperation__seq=1, pioperation__kind="environment:prewarm").exclude(id__in=cleaned_session_ids)
 
 
-def _mark_prewarm_cleaned(prewarm_op):
-    """Review fix (item 2): durable, idempotent marker that this prewarm's
-    own environment has already been disposed by the idle cleanup sweep --
-    _unprompted_prewarm_sessions() above excludes any session whose
-    prewarm:request dispatch carries this marker, so a session is cleaned
-    at most once no matter how many further sweep passes run. Never
-    touches a dispatch that execute_prewarm() itself already resolved
-    (status already "completed" with its own skip reason, or a
-    successful, non-skipped create) -- overwriting that would lose which
-    outcome actually happened; this is a plain conditional update, not a
-    get_or_create, since create_session() always creates this exact row
-    up front.
+def _mark_prewarm_cleanup_done(prewarm_op, *, disposed):
+    """Review fix round 3 (F1): durable, idempotent, independent-of-
+    prewarm:request marker that this sweep has already finished with this
+    prewarm (whether or not a real Runner environment was ever disposed --
+    see `disposed`) -- _unprompted_prewarm_sessions() above excludes any
+    session whose prewarm operation carries this exact (kind, request_id),
+    so a session is ever visited to completion by this sweep at most once,
+    independent of whatever prewarm:request's own status/error_code is by
+    the time this runs. get_or_create on the same (operation, kind,
+    request_id) triple every other PiDispatch identity already uses for
+    exactly-once semantics -- a second call for the same prewarm_op (e.g.
+    a racing second worker process) is a no-op, never a duplicate row
+    (the unique constraint would reject one anyway).
     """
     from django.utils import timezone
     from .pi_models import PiDispatch
-    from .policy import canonical, mutation
+    from .policy import canonical, digest, mutation, uid
     with mutation():
-        dispatch = PiDispatch.objects.select_for_update().filter(
-            operation=prewarm_op, kind=PREWARM_DISPATCH_KIND).first()
-        if dispatch is None or dispatch.status == "completed":
-            return
-        dispatch.status, dispatch.error_code = "completed", PREWARM_CLEANED_ERROR_CODE
-        dispatch.response_json, dispatch.completed_at = (
-            canonical({"skipped": True, "reason": PREWARM_CLEANED_ERROR_CODE}), timezone.now())
-        dispatch.save(update_fields=["status", "error_code", "response_json", "completed_at"])
+        PiDispatch.objects.get_or_create(operation=prewarm_op, kind=PREWARM_CLEANUP_DISPATCH_KIND,
+            request_id=PREWARM_CLEANUP_REQUEST_ID,
+            defaults={"id": uid("pi-prewarm-cleanup"), "request_digest": digest({"operation": prewarm_op.id}),
+                "status": "completed", "response_json": canonical({"disposed": disposed}), "completed_at": timezone.now()})
+
+
+def _prewarm_create_actually_registered(prewarm_op):
+    """Review fix round 3 (F2): true only when the Runner genuinely has a
+    live session for this prewarm -- its own runner:create dispatch
+    (request_id="prewarm-create", the exact one execute_prewarm() sends)
+    completed with no error_code. A known rejection (session_limit,
+    session_creating, etc.) or a genuinely unknown transport failure both
+    still leave this dispatch row either "completed" with a non-empty
+    error_code or "unknown" -- in either case the Runner's own create()
+    never actually built a session for this workspace_key, so a `dispose`
+    command against it would hit session_unavailable (Runner: "no
+    session for this key") and leave a *second*, independently-cached
+    PiDispatch (dispose_environment's own control:rotate row, keyed by
+    the generation this sweep is about to bump to) stuck "unknown" --
+    exactly the row the user's own first real prompt would later find and
+    trip pi_cleanup_unknown on, freezing a session over a prewarm attempt
+    it never even knew existed. Checked instead of ever attempting the
+    dispose for this shape.
+    """
+    from .pi_models import PiDispatch
+    return PiDispatch.objects.filter(operation=prewarm_op, kind="runner:create",
+        request_id="prewarm-create", status="completed", error_code="").exists()
 
 
 def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANUP_SECONDS, limit=8):
     """Task brief item 5: an unprompted prewarm session (never real-prompted
     -- same operation_seq==1/environment:prewarm read as everywhere else
-    this concept is checked) idle for idle_seconds bumps generation, then
-    disposes the Runner-side environment pi_service.create_session's own
-    prewarm admission built.
+    this concept is checked) idle for idle_seconds disposes the Runner-side
+    environment pi_service.create_session's own prewarm admission built,
+    if one was ever actually registered there (review fix F2 -- see
+    _prewarm_create_actually_registered); a prewarm that failed/was
+    skipped before ever reaching the Runner is simply marked done, with no
+    dispose attempt and no generation bump at all (nothing real exists to
+    dispose, and bumping generation only exists to align the later dispose
+    cache key below, which is moot with no dispose to align).
 
     The dispose key is chosen so a *later* real first prompt's own
     perform() (`previous = PiOperation.objects.filter(session_id=op.
@@ -450,7 +522,16 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
     prompt unless scope/selection/role itself changes first, which starts
     an independent rotation of its own and is unaffected by this one).
 
-    Returns the number of sessions cleaned up.
+    updated_at is deliberately left untouched (review fix F1: bumping it
+    would reorder this session to the top of every owner-scoped listing
+    just from a backend sweep the user never asked about) -- the
+    _mark_prewarm_cleanup_done() exclusion above is what stops a cleaned
+    session from being reselected, not updated_at.
+
+    Returns the number of sessions this sweep disposed a real environment
+    for (never counts a failed/skipped prewarm marked done with no
+    dispose -- callers only ever log/observe this as "work actually
+    done").
     """
     from django.utils import timezone
     from .pi_models import PiSession, PiOperation, PiFile, PiControl, PiWorkspace
@@ -477,22 +558,30 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
             # regardless would make prompt()'s/detail()'s own
             # generation-scoped PiFile/PiControl/PiWorkspace lookups miss
             # exactly what the user just uploaded/touched the moment the
-            # real first prompt finally arrives. Skipped (not retried
-            # specially -- a session with real activity is, by
+            # real first prompt finally arrives. Skipped entirely (never
+            # marked done either -- a session with real activity is, by
             # definition, not "abandoned" the way this sweep is meant to
-            # catch) whenever any such row exists for the current
-            # generation.
+            # catch, and must still be reconsidered on a later pass once
+            # that activity is gone or a real prompt supersedes it)
+            # whenever any such row exists for the current generation.
             if (PiFile.objects.filter(session=session, generation=session.generation).exists()
                     or PiControl.objects.filter(session=session, generation=session.generation).exists()
                     or PiWorkspace.objects.filter(session=session, generation=session.generation).exclude(status="uninitialized").exists()):
                 continue
+            # Review fix F2: a prewarm the Runner never actually registered
+            # (failed before/at create, or was itself skipped) has nothing
+            # real to dispose -- marked done directly, no generation bump,
+            # no dispose attempt, so there is no "generation-N" dispose key
+            # for a later real prompt to ever trip over.
+            if not _prewarm_create_actually_registered(prewarm_op):
+                _mark_prewarm_cleanup_done(prewarm_op, disposed=False)
+                continue
             session.generation += 1
-            session.updated_at = timezone.now()
-            session.save(update_fields=["generation", "updated_at"])
+            session.save(update_fields=["generation"])
             new_generation = session.generation
         try:
             dispose_environment(prewarm_op, current=SimpleNamespace(generation=new_generation))
-            _mark_prewarm_cleaned(prewarm_op)
+            _mark_prewarm_cleanup_done(prewarm_op, disposed=True)
             cleaned += 1
         except Exception:
             # Never fatal to the sweep: an unknown dispose result here stays
@@ -501,11 +590,23 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
             # session again until/unless the dispatch resolves (it is no
             # longer "idle, operation_seq==1, active_operation_id empty" the
             # moment a real prompt runs regardless of this dispose outcome).
-            # _mark_prewarm_cleaned is deliberately not called here: a
+            # _mark_prewarm_cleanup_done is deliberately not called here: a
             # dispose that itself raised has not actually settled (its own
             # PiDispatch is "unknown", not "completed"), so this session
             # must still be revisited rather than being excluded from
-            # future sweep passes by the "already cleaned" marker.
+            # future sweep passes by the "already done" marker.
+            #
+            # Review fix F2's own scope: _prewarm_create_actually_registered
+            # above already rules out the common trigger for this except
+            # branch (a prewarm that never reached the Runner at all --
+            # session_limit and similar). What remains here is the Runner
+            # itself disappearing (crash/restart) in the narrow window
+            # between that check and this dispatch actually running -- the
+            # exact same residual exposure dispose_environment(previous,
+            # current=op) already carries for *any* stale-generation
+            # dispose, prewarm or not (perform()'s own unwrapped call at its
+            # own call site), not something this sweep can close on its own
+            # without changing that shared function's fail-closed contract.
             logging.getLogger(__name__).exception(
                 "pi_worker prewarm idle cleanup dispose failed for session %s", session_id)
     return cleaned

@@ -301,8 +301,17 @@ class PrewarmIdleCleanupTests(TestCase):
     def test_idle_sweep_bumps_generation_and_disposes_with_a_key_the_real_first_prompt_later_reuses(self):
         result = self.session_result(prewarm=True)
         session_id = result["session"]["id"]
-        PiSession.objects.filter(pk=session_id).update(updated_at=timezone.now() - timedelta(minutes=16))
         prewarm_op = PiOperation.objects.get(session_id=session_id, kind="environment:prewarm")
+        # Review fix F2: the sweep only disposes a prewarm the Runner
+        # actually registered a session for -- run execute_prewarm() to a
+        # real success first (same as a worker pass actually would) so
+        # its own runner:create dispatch exists and is "completed".
+        claimed = worker.claim_prewarm()
+        with patch("ai_assistant.pi_transport.command") as fake_create:
+            fake_create.return_value = {"status": "idle", "state": {}, "skills": [], "events": [], "hasMore": False,
+                "files": [], "filesCollected": False, "terminalReceipt": None, "pendingGatewayRequests": []}
+            worker.execute_prewarm(claimed)
+        PiSession.objects.filter(pk=session_id).update(updated_at=timezone.now() - timedelta(minutes=16))
 
         with patch("ai_assistant.pi_transport.command") as fake:
             fake.return_value = {"status": "disposed"}

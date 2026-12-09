@@ -985,9 +985,18 @@ def control(session_id, body, principal):
             _finish_init(operation)
         return {**detail(session_id, {}, principal, poll=False), "control": control_record(row), "replayed": False}
     except Exception as error:
-        from .pi_transport import SessionLimitRejected
+        from .pi_transport import SessionLimitRejected, SessionCreatingRejected
         known_capacity = False
-        if initialize and isinstance(error, SessionLimitRejected):
+        # Review fix round 3 (S2): SessionCreatingRejected (a real create's
+        # 45s wait on a racing prewarm that timed out) is routed through
+        # fail_before_prompt the same way SessionLimitRejected already is --
+        # both are known, retryable rejections that must never fall through
+        # to the generic unknown/freeze branch below. known_capacity's own
+        # name stays as-is (it also gates the later "needsImageUpgrade
+        # never applies to a capacity rejection" branch, which is likewise
+        # correct to skip for this rejection -- see fail_before_prompt's own
+        # scoping fix from the previous review round).
+        if initialize and isinstance(error, (SessionLimitRejected, SessionCreatingRejected)):
             from .pi_worker import fail_before_prompt
             known_capacity = fail_before_prompt(operation, error)
         # The catch remains deliberately wide. This
@@ -1564,10 +1573,10 @@ def _rotate(row, session, workspace, operation, principal):
         workspace.generation, workspace.status, workspace.state_json = current.generation, "uninitialized", "{}"
         workspace.save()
         new = _new_operation(current, workspace, principal, "workspace:init", {"controlId": row.id}, queued=False)
-    from .pi_transport import SessionLimitRejected
+    from .pi_transport import SessionLimitRejected, SessionCreatingRejected
     try:
         result = _create_environment(new, engine)
-    except SessionLimitRejected as error:
+    except (SessionLimitRejected, SessionCreatingRejected) as error:
         if not pi_worker.fail_before_prompt(new, error):
             from .pi_gateway import freeze
             freeze(new, "pi_create_rejection_unmatched")
