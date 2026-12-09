@@ -46,11 +46,12 @@ import re
 
 from django.utils import timezone
 
-from . import models as m, pi_research, transport
+from . import models as m, pi_research, provider, transport
 from .chat import _day, audit
 from .policy import AiError, canonical, choice, current_principal, digest, fields, identifier, mutation, text, uid
 
-SEARCH_PROVIDERS = {"bocha", "tavily"}
+EXTERNAL_SEARCH_PROVIDERS = {"bocha", "tavily"}
+SEARCH_PROVIDERS = EXTERNAL_SEARCH_PROVIDERS | {"model"}
 TOOLS = {"web_search", "web_fetch", "image_generate"}
 MAX_RESULTS = 8
 MAX_QUERY_CHARS = 200
@@ -108,28 +109,70 @@ def _truncate_utf8(value, maximum):
     return cut.decode("utf-8", errors="ignore"), True
 
 
-def search_config():
-    """Read-only: ai_system_settings has no INSERT/UPDATE grant for the
-    writer role in production (database_contract.py's WRITER_PRIVILEGES
-    only allows SELECT there) -- there is no writable store this process
-    can use for the search provider's config, so it lives entirely in
-    environment variables, read fresh on every call and never logged.
-    TERUISI_WEB_SEARCH_PROVIDER selects the adapter; TERUISI_WEB_SEARCH_API_KEY
-    (and optionally TERUISI_WEB_SEARCH_BASE_URL) are read only inside
-    _search_credentials() below, at the moment of an actual outbound call.
+def _env_search_config():
+    """TERUISI_WEB_SEARCH_PROVIDER/_API_KEY/_BASE_URL/_MODEL_ID: the only config
+    surface before ai_web_search_settings existed, and still the fallback
+    whenever that table has no row or an explicitly blank provider. Read
+    fresh on every call and never logged.
     """
     provider = os.getenv("TERUISI_WEB_SEARCH_PROVIDER", "").strip().lower()
+    if provider == "model":
+        model_id = os.getenv("TERUISI_WEB_SEARCH_MODEL_ID", "").strip()
+        if not model_id:
+            return None
+        return {"provider": "model", "modelId": model_id, "apiKeySuffix": None}
     key = os.getenv("TERUISI_WEB_SEARCH_API_KEY", "")
-    if provider not in SEARCH_PROVIDERS or not key:
-        return {"configured": False, "provider": provider or None, "enabled": False, "apiKeySuffix": None}
+    if provider not in EXTERNAL_SEARCH_PROVIDERS or not key:
+        return None
     base_url = os.getenv("TERUISI_WEB_SEARCH_BASE_URL", "").strip() or _PROVIDER_DEFAULT_BASE_URL[provider]
-    return {"configured": True, "provider": provider, "enabled": True,
-        "baseUrl": base_url, "apiKeySuffix": key[-4:]}
+    return {"provider": provider, "baseUrl": base_url, "apiKeySuffix": key[-4:], "_envKey": key}
+
+
+def search_config():
+    """DB first (ai_web_search_settings, admin-editable), environment variables
+    only when no row exists or the stored provider is "" -- see
+    web_search_settings.stored_config(). Never returns the key itself, only
+    its suffix; the key is read again, fresh, inside _search_credentials()
+    at the moment of an actual outbound call.
+    """
+    from . import web_search_settings
+    row = web_search_settings.stored_config()
+    if row:
+        if row.provider == "model":
+            return {"configured": True, "provider": "model", "enabled": True,
+                "modelId": row.model_id, "apiKeySuffix": None}
+        return {"configured": True, "provider": row.provider, "enabled": True,
+            "baseUrl": row.base_url or _PROVIDER_DEFAULT_BASE_URL[row.provider],
+            "apiKeySuffix": row.api_key_suffix or None}
+    value = _env_search_config()
+    if not value:
+        provider = os.getenv("TERUISI_WEB_SEARCH_PROVIDER", "").strip().lower()
+        return {"configured": False, "provider": provider or None, "enabled": False, "apiKeySuffix": None}
+    result = {"configured": True, "enabled": True, **{k: v for k, v in value.items() if not k.startswith("_")}}
+    result.setdefault("apiKeySuffix", None)
+    return result
 
 
 def read_search_settings(principal):
+    """Admin GET for app/ai-network-tools-settings-view.tsx: the saved
+    ai_web_search_settings row (version/key-suffix/updatedBy, never the key
+    itself), the eligible model list for the "model" provider's dropdown,
+    and the effective runtime status (DB row if present, else the
+    environment-variable fallback -- same precedence as a real dispatch).
+    """
     current_principal(principal, admin=True)
-    return {"config": search_config(), "providers": sorted(SEARCH_PROVIDERS)}
+    from . import web_search_settings, configuration, pi_codex, models as model_table
+    model_columns = (*configuration.MODEL_AVAILABLE_COLUMNS, "reasoning_mode", "generation_options_json", "max_tokens")
+    models = [configuration.model_record(row, available=True) | {"codexEligible": pi_codex.codex_eligible(row)}
+        for row in model_table.AiModels.objects.only(*model_columns).filter(
+            status="enabled", model_type="text").order_by("-is_default_text_model", "id")[:100]]
+    return {"config": web_search_settings.read(principal)["config"], "status": search_config(),
+        "providers": sorted(SEARCH_PROVIDERS), "models": [m for m in models if m["codexEligible"]]}
+
+
+def save_search_settings(body, principal):
+    from . import web_search_settings
+    return web_search_settings.save(body, principal)
 
 
 def _agent_image_pricing_from_environment():
@@ -163,14 +206,34 @@ def _agent_image_pricing_from_environment():
 
 
 def _search_credentials():
-    provider = os.getenv("TERUISI_WEB_SEARCH_PROVIDER", "").strip().lower()
-    key = os.getenv("TERUISI_WEB_SEARCH_API_KEY", "")
-    if provider not in SEARCH_PROVIDERS or not key:
+    """DB first (ai_web_search_settings), environment fallback -- same
+    precedence as search_config(), but this is the path that actually reads
+    the live key/model, fresh, at the moment of an outbound call.
+
+    Returns (provider, base_url_or_None, key_or_None, model_id_or_None).
+    provider == "model" never has a base_url/key here: resolve_model() below
+    (called from web_search()) re-validates the model is still enabled,
+    Responses-mode and within its own endpoint allowlist, the same way any
+    other model dispatch does.
+    """
+    from . import web_search_settings
+    row = web_search_settings.stored_config()
+    if row:
+        if row.provider == "model":
+            return "model", None, None, row.model_id
+        from .secrets import decrypt
+        if not row.api_key_encrypted:
+            raise AiError("搜索服务尚未配置", "service_unavailable", 503)
+        base_url = row.base_url or _PROVIDER_DEFAULT_BASE_URL[row.provider]
+        from .configuration import endpoint
+        return row.provider, endpoint(base_url), decrypt(row.api_key_encrypted), None
+    value = _env_search_config()
+    if not value:
         raise AiError("搜索服务尚未配置", "service_unavailable", 503)
-    base_url = os.getenv("TERUISI_WEB_SEARCH_BASE_URL", "").strip() or _PROVIDER_DEFAULT_BASE_URL[provider]
+    if value["provider"] == "model":
+        return "model", None, None, value["modelId"]
     from .configuration import endpoint
-    base_url = endpoint(base_url)
-    return provider, base_url, key
+    return value["provider"], endpoint(value["baseUrl"]), value["_envKey"], None
 
 
 def _bocha_search(base_url, key, query, count):
@@ -212,6 +275,37 @@ def _tavily_search(base_url, key, query, count):
     return items
 
 
+# Fixed daily ceiling on model-dispatched searches, independent of
+# space.py's image quotas and of the paid third-party providers above (which
+# have no local quota of their own -- the provider's own account limits are
+# the only ceiling for bocha/tavily). Counts AiToolAuditLogs "started" rows
+# for this exact tool, the same ledger web_search already writes to, so no
+# new table is needed.
+MAX_DAILY_MODEL_SEARCH_DISPATCHES = 200
+
+
+def _model_search_dispatch_budget():
+    from django.db.models import JSONField
+    from django.db.models.functions import Cast
+    started = m.AiToolAuditLogs.objects.filter(created_at__gte=_day(), tool_name="web_search", status="started")
+    count = started.annotate(_args=Cast("arguments_json", JSONField())).filter(_args__provider="model").count()
+    if count >= MAX_DAILY_MODEL_SEARCH_DISPATCHES:
+        raise AiError("今日模型搜索已达到上限", "rate_limited", 429)
+
+
+def _model_search(model_id, query, count):
+    from . import configuration, pi_codex
+    model = configuration.resolve_model(model_id)
+    pi_codex.require_codex_model(model)
+    system = ("你是联网搜索助手。请基于你已知的信息，尽可能准确地回答下面的查询，并在可能时给出信息来源网址。"
+        "回答必须是纯文本，不要使用 Markdown 标题或代码块。")
+    result = provider.turn(model, [{"role": "user", "content": query}], system, [])
+    text_value = str(result.get("text", "") or "")
+    if not text_value:
+        raise AiError("搜索模型未返回内容", "invalid_provider_response", 503)
+    return [{"title": "模型搜索结果", "url": "", "snippet": text_value}][:count]
+
+
 def web_search(args, principal, request_id):
     # F1 (coordinator review): fields()/text() here raise before any
     # dispatch too (an over-long query, an extra argument the model
@@ -223,14 +317,19 @@ def web_search(args, principal, request_id):
         query = text(args["query"], "query", MAX_QUERY_CHARS)
         if _PII_PATTERN.search(query):
             raise AiError("搜索内容包含可能的手机号、身份证号或邮箱，已拒绝发往外部搜索服务", "access_denied", 403)
-        provider, base_url, key = _search_credentials()
+        provider, base_url, key, model_id = _search_credentials()
+        if provider == "model":
+            _model_search_dispatch_budget()
     except AiError as error:
         error.pre_dispatch = True
         raise
     with mutation(principal):
         audit(principal, request_id, "web_search", "started", arguments={"queryDigest": digest(query), "provider": provider}, surface="pi_business")
     try:
-        items = (_bocha_search if provider == "bocha" else _tavily_search)(base_url, key, query, MAX_RESULTS)
+        if provider == "model":
+            items = _model_search(model_id, query, MAX_RESULTS)
+        else:
+            items = (_bocha_search if provider == "bocha" else _tavily_search)(base_url, key, query, MAX_RESULTS)
     except AiError as error:
         with mutation():
             audit(principal, request_id, "web_search", "failed", arguments={"queryDigest": digest(query), "provider": provider},

@@ -238,7 +238,7 @@ def _dispatch(request, path=""):
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
             r"prompt-settings": {"GET", "POST"},
-            r"network-settings": {"GET"},
+            r"network-settings": {"GET", "PATCH"},
             r"dingtalk-settings": {"GET", "PATCH"},
             r"dingtalk-schedules": {"GET", "POST"},
             r"customer-service-auto-analysis-settings": {"GET", "PATCH"},
@@ -297,7 +297,7 @@ def _dispatch(request, path=""):
         # Cost summary aggregates chat receipts and Pi dispatch ledgers, which
         # only the writer role may read (the reader role is deliberately
         # denied those tables), so it is routed like the model admin GET.
-        model_admin_read = root in {"models", "model-costs"} and request.method == "GET"
+        model_admin_read = root in {"models", "model-costs", "network-settings"} and request.method == "GET"
         chat_status_read = path == "chat" and request.method == "GET" and "clientRequestId" in request.GET
         report_detail_shape = (request.method == "GET" and
             re.fullmatch(r"reports/[A-Za-z0-9_-]{1,160}", endpoint) is not None)
@@ -876,6 +876,10 @@ def mutate(parts, params, payload, principal, request_id, method):
     if root == "customer-service-auto-analysis-settings":
         fields(params, set())
         return customer_service_auto_analysis_settings.save(payload, principal), 200
+    if root == "network-settings":
+        from . import pi_network
+        fields(params, set())
+        return pi_network.save_search_settings(payload, principal), 200
     if root == "dingtalk-schedules":
         fields(params, set())
         return (dingtalk_schedules.run_now(payload, principal) if parts[1:] == ["run"] else dingtalk_schedules.save(payload, principal)), 200
