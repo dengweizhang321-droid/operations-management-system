@@ -1,0 +1,37 @@
+{
+  "version": "ai-web-search-settings-mandatory-code-checks-v1",
+  "status": "code-checked",
+  "checkedAt": "2026-12-09T13:46:58.888257+00:00",
+  "productionTouched": false,
+  "functionalValidationPerformed": false,
+  "fullBackupOrRestorePerformed": false,
+  "generations": [
+    165,
+    166
+  ],
+  "parentVariants": [
+    [
+      165,
+      166
+    ]
+  ],
+  "steps": [
+    "ai_assistant.0093_web_search_settings"
+  ],
+  "codeSha256": "838f97e5e86bcd20570c20ca1834518f5a644406f2451dfce2e2afcfcdac73a7",
+  "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
+  "checks": [
+    "migration-closure",
+    "node-syntax",
+    "powershell-syntax",
+    "python-syntax"
+  ],
+  "evidence": {
+    "path": "docs/cs-switch-dingtalk-thinking-20261209/ai-web-search-settings-execution.json",
+    "sha256": "c7d7da22d15a4aa881ce68a666445f6ce176de78ef8978ec6097071988bf2ca9"
+  },
+  "rehearsalEvidence": {
+    "path": "docs/cs-switch-dingtalk-thinking-20261209/ai166-rehearsal-result.json",
+    "sha256": "96c052d2e74afedb87aa71d3ab6a745af86f7cf9500e13d60ba42bb0ef1f8d9a"
+  }
+}
