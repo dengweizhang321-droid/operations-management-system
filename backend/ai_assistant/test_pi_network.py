@@ -6,6 +6,7 @@ image_generate cost/file recording, audit, and prompt-digest stability when
 network is absent. No real outbound network calls anywhere in this module.
 """
 import json
+import os
 import secrets
 from unittest.mock import patch
 
@@ -87,6 +88,26 @@ class PiNetworkToolsTests(TestCase):
             values["TERUISI_WEB_SEARCH_BASE_URL"] = base_url
         self.enterContext(patch.dict("os.environ", values))
 
+    def search_model(self, *, responses=True, model_id="search-relay-model", status="enabled"):
+        """provider="model" fixture: an AiModels row with a real decryptable
+        key (unlike test_pi_model_catalog.py's own plaintext-credential
+        fixtures, which never decrypt), optionally in Responses mode. Used by
+        both the environment-fallback path (model_search_env()) and the DB
+        path (search_db(provider="model", model_id=...)) -- either source
+        resolves to this same kind of row through the identical
+        configuration.resolve_model()/pi_codex.require_codex_model() gate.
+        """
+        from .policy import canonical
+        options = canonical({"openaiApiMode": "responses"}) if responses else canonical({})
+        return m.AiModels.objects.create(id=model_id, name="Synthetic search relay model", model_name="gpt-6.2-sol",
+            protocol="openai_compatible", model_type="text", status=status, base_url="https://api.openai.com/v1",
+            api_key_encrypted=encrypt("fixture-relay-key"), api_key_suffix="-key", reasoning_mode="auto",
+            max_tokens=8192, generation_options_json=options)
+
+    def model_search_env(self, *, model_id="search-relay-model"):
+        self.enterContext(patch.dict("os.environ", {"TERUISI_WEB_SEARCH_PROVIDER": "model",
+            "TERUISI_WEB_SEARCH_MODEL_ID": model_id}))
+
     def search_db(self, *, provider="bocha", key=None, base_url="", model_id="", version=0, principal=None):
         """ai_web_search_settings row, the admin-editable DB config pi_network
         now reads first. Returns settings_module.save()'s own {"config": ...}.
@@ -102,6 +123,14 @@ class PiNetworkToolsTests(TestCase):
         return settings_module.save(body, principal or self.admin)
 
     def responses_model(self, *, model=None):
+        """Flips an already-created AiModels row (self.model, the shared
+        placeholder fixture from domain.AiDomainTests.setUp -- a plain,
+        non-decryptable api_key_encrypted string) into Responses mode for
+        tests that only exercise admin CRUD (web_search_settings.save()'s own
+        validation) and never actually dispatch a search through it. Tests
+        that dispatch a real "model" search use search_model() instead, whose
+        key is real ciphertext decrypt() can round-trip.
+        """
         from .policy import canonical
         target = model or self.model
         target.generation_options_json = canonical({"openaiApiMode": "responses"})
@@ -334,35 +363,52 @@ class PiNetworkToolsTests(TestCase):
         with self.assertRaises(AiError):
             web_search_settings.save({"provider": "model", "modelId": self.model.id, "apiKey": "x", "expectedVersion": 0}, self.admin)
 
-    # ---- model-dispatched search: end to end with mocked provider.turn --
-    def test_model_search_works_end_to_end_with_mocked_provider_turn(self):
-        self.responses_model()
-        self.search_db(provider="model", model_id=self.model.id)
+    # ---- model-dispatched search sourced from the DB row: end to end,
+    # and sharing chat.dispatch_budget()'s ceilings like the environment-
+    # sourced path already covered below (test_web_search_model_provider_*). --
+    def test_model_search_works_end_to_end_when_sourced_from_the_db_row(self):
+        model = self.search_model()
+        self.search_db(provider="model", model_id=model.id)
         op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
-        with patch.object(network.provider, "turn", return_value={"text": "模型搜索的回答内容"}) as turn:
+        reply = self._responses_reply(annotations=[{"type": "url_citation", "url": "https://example.com/a", "title": "来源"}])
+        with patch.object(network.transport, "bounded_json", return_value=reply) as call:
             result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-search")
+        self.assertEqual(call.call_args.args[0], "https://api.openai.com/v1/responses")
         self.assertEqual(result["provider"], "model")
-        self.assertEqual(result["results"][0]["snippet"], "模型搜索的回答内容")
-        turn.assert_called_once()
+        self.assertEqual(result["results"][0]["url"], "https://example.com/a")
 
-    def test_model_search_dispatch_budget_applies(self):
-        self.responses_model()
-        self.search_db(provider="model", model_id=self.model.id)
-        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
-        with patch.object(network, "MAX_DAILY_MODEL_SEARCH_DISPATCHES", 1):
-            with patch.object(network.provider, "turn", return_value={"text": "第一次"}):
-                network.run_command("web_search", {"query": "合成查询一"}, op, self.admin, "req-budget-1")
-            with patch.object(network.provider, "turn", return_value={"text": "第二次"}):
+    def test_model_search_sourced_from_db_row_counts_toward_per_model_dispatch_ceiling(self):
+        model = self.search_model()
+        self.search_db(provider="model", model_id=model.id)
+        env = {"TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_MODEL": "1"}
+        with patch.dict(os.environ, env):
+            op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+            with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()):
+                network.run_command("web_search", {"query": "合成查询一"}, op, self.admin, "req-model-budget-1")
+            op2 = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+            with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()):
                 with self.assertRaises(AiError) as caught:
-                    network.run_command("web_search", {"query": "合成查询二"}, op, self.admin, "req-budget-2")
-        self.assertEqual(caught.exception.code, "rate_limited")
+                    network.run_command("web_search", {"query": "合成查询二"}, op2, self.admin, "req-model-budget-2")
+        self.assertEqual(caught.exception.code, "ai_chat_quota_exceeded")
+        self.assertTrue(getattr(caught.exception, "pre_dispatch", False))
 
-    def test_model_search_dispatch_budget_does_not_count_external_provider_searches(self):
-        self.search_env(provider="bocha")
-        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
-        with patch.object(network, "MAX_DAILY_MODEL_SEARCH_DISPATCHES", 0):
-            with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
-                network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-no-model-budget")
+    def test_model_search_sourced_from_db_row_does_not_count_bocha(self):
+        self.search_model(model_id="unrelated-model")
+        self.search_db(provider="bocha", key="synthetic-db-key")
+        env = {"TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_MODEL": "1"}
+        with patch.dict(os.environ, env):
+            for i in range(3):
+                op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+                with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
+                    network.run_command("web_search", {"query": f"合成查询{i}"}, op, self.admin, f"req-bocha-db-budget-{i}")
+        self.assertEqual(m.AiToolAuditLogs.objects.filter(tool_name="web_search", status="started").count(), 3)
+        from . import chat as chat_module
+        with patch.dict(os.environ, env):
+            chat_module.dispatch_budget(self.admin.email.lower(), "unrelated-model")
 
     def test_pi_network_never_writes_ai_system_settings(self):
         """database_contract.WRITER_PRIVILEGES grants only SELECT on
@@ -466,6 +512,247 @@ class PiNetworkToolsTests(TestCase):
             network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-audit")
         statuses = list(m.AiToolAuditLogs.objects.filter(tool_name="web_search", request_id="req-audit").values_list("status", flat=True))
         self.assertEqual(sorted(statuses), ["started", "succeeded"])
+
+    # ---- web_search provider="model" (relay through a configured AiModels
+    # row's own Responses endpoint instead of a paid search API) ----------
+    def _responses_reply(self, *, text_value="志高品牌最新信息如下。", annotations=None, usage=None):
+        return {"id": "resp-synthetic", "output": [
+            {"type": "web_search_call"},
+            {"type": "message", "content": [{"type": "output_text", "text": text_value,
+                "annotations": annotations if annotations is not None else []}]},
+        ], "usage": usage if usage is not None else {"input_tokens": 120, "output_tokens": 80}}
+
+    def test_web_search_model_provider_parses_annotations_into_results(self):
+        model = self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        text_value = "志高品牌最新信息如下。来源一说明了情况。来源二补充了细节。"
+        reply = self._responses_reply(text_value=text_value, annotations=[
+            {"type": "url_citation", "url": "https://example.com/a", "title": "来源一",
+                "start_index": text_value.index("来源一"), "end_index": text_value.index("来源一") + len("来源一说明了情况")},
+            {"type": "url_citation", "url": "https://example.com/b", "title": "来源二",
+                "start_index": text_value.index("来源二"), "end_index": text_value.index("来源二") + len("来源二补充了细节")},
+        ])
+        with patch.object(network.transport, "bounded_json", return_value=reply) as call:
+            result = network.run_command("web_search", {"query": "志高品牌"}, op, self.admin, "req-model-1")
+        self.assertEqual(call.call_args.args[0], "https://api.openai.com/v1/responses")
+        self.assertEqual(call.call_args.args[1]["model"], model.model_name)
+        self.assertEqual(len(result["results"]), 2)
+        self.assertEqual({r["url"] for r in result["results"]}, {"https://example.com/a", "https://example.com/b"})
+        self.assertEqual(result["summary"], text_value)
+        self.assertTrue(result["summaryUntrustedContent"])
+        self.assertTrue(result["untrustedContent"])
+        self.assertEqual(result["provider"], "model")
+
+    def test_web_search_model_provider_dedups_repeated_urls(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(annotations=[
+            {"type": "url_citation", "url": "https://example.com/dup", "title": "来源"},
+            {"type": "url_citation", "url": "https://example.com/dup", "title": "来源重复"},
+        ])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-dedup")
+        self.assertEqual(len(result["results"]), 1)
+
+    def test_web_search_model_provider_drops_private_annotation_urls(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(annotations=[
+            {"type": "url_citation", "url": "http://127.0.0.1/internal", "title": "内部"},
+            {"type": "url_citation", "url": "https://example.com/public", "title": "公开"},
+        ])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-private")
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["url"], "https://example.com/public")
+
+    def test_web_search_model_provider_no_annotations_returns_summary_with_empty_results(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(text_value="没有找到可引用的网页来源，以下是综合回答。", annotations=[])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-nocite")
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["summary"], "没有找到可引用的网页来源，以下是综合回答。")
+
+    def test_web_search_model_provider_malformed_container_shapes_degrade_without_crashing(self):
+        """F1 (coordinator review): a relay returning the wrong JSON type for
+        a container this parse expects to iterate (content/annotations as a
+        non-list, e.g. "content": 1 or "annotations": true) must never raise
+        an unmarked TypeError that would freeze the whole Pi/Codex operation
+        in pi_gateway's own generic except Exception. Each malformed
+        per-item container is isinstance-guarded and simply skipped (the
+        rest of the output, if any is well-formed, still parses) rather than
+        failing the entire query over one bad entry.
+        """
+        self.search_model()
+        self.model_search_env()
+        malformed_entries = [
+            [{"type": "message", "content": 1}],
+            [{"type": "message", "content": [{"type": "output_text", "text": "t", "annotations": True}]}],
+            [{"type": "message", "content": [{"type": "output_text", "text": "t", "annotations": [1, "x", None]}]}],
+            [{"type": "message", "content": [1, "x", None]}],
+            [1, "x", None],
+        ]
+        for output in malformed_entries:
+            with self.subTest(output=output):
+                op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+                reply = {"id": "resp-malformed", "output": output, "usage": {}}
+                with patch.object(network.transport, "bounded_json", return_value=reply):
+                    result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-malformed")
+                self.assertEqual(result["results"], [])
+
+    def test_web_search_model_provider_non_list_output_is_a_soft_error(self):
+        """The one shape this parse never tolerates: "output" itself must be
+        a list at all -- anything else (a string, a dict, missing) is the
+        explicit, pre_dispatch-eligible invalid_provider_response rejection,
+        same as test_web_search_invalid_provider_response_after_dispatch_is_soft_error
+        already covers for the bocha/tavily adapters.
+        """
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json", return_value={"id": "resp-bad", "output": "not-a-list", "usage": {}}):
+            with self.assertRaises(AiError) as caught:
+                network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-badshape")
+        self.assertEqual(caught.exception.code, "invalid_provider_response")
+        self.assertTrue(getattr(caught.exception, "pre_dispatch", False))
+
+    def test_web_search_model_provider_requires_responses_mode(self):
+        self.search_model(responses=False)
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json") as call:
+            with self.assertRaises(AiError) as caught:
+                network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-chat")
+        self.assertEqual(caught.exception.code, "service_unavailable")
+        self.assertFalse(call.called)
+
+    def test_web_search_model_provider_missing_model_id_is_not_configured(self):
+        self.enterContext(patch.dict("os.environ", {"TERUISI_WEB_SEARCH_PROVIDER": "model"}))
+        os.environ.pop("TERUISI_WEB_SEARCH_MODEL_ID", None)
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with self.assertRaises(AiError) as caught:
+            network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-noid")
+        self.assertEqual(caught.exception.code, "service_unavailable")
+
+    def test_web_search_model_provider_key_never_in_result_or_audit(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(annotations=[{"type": "url_citation", "url": "https://example.com/a", "title": "来源"}])
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-nokey")
+        self.assertNotIn("fixture-relay-key", json.dumps(result, ensure_ascii=False))
+        rows = m.AiToolAuditLogs.objects.filter(tool_name="web_search", request_id="req-model-nokey")
+        self.assertEqual(sorted(rows.values_list("status", flat=True)), ["started", "succeeded"])
+        for row in rows:
+            self.assertNotIn("fixture-relay-key", row.arguments_json)
+        # audit() never stores the raw result at all (only its digest in
+        # response_digest, chat.py's own audit()) -- the "succeeded" row is
+        # the one call that actually passes a result= dict through to it.
+        succeeded = rows.get(status="succeeded")
+        self.assertIsNotNone(succeeded.response_digest)
+
+    def test_web_search_model_provider_request_body_contains_only_instruction_and_query(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()) as call:
+            network.run_command("web_search", {"query": "合成查询关键词"}, op, self.admin, "req-model-body")
+        body = call.call_args.args[1]
+        self.assertEqual(set(body), {"model", "input", "tools", "max_output_tokens", "stream", "store"})
+        self.assertIs(body["store"], False)
+        self.assertIn("合成查询关键词", body["input"])
+        self.assertTrue(body["input"].startswith(network.MODEL_SEARCH_INSTRUCTION))
+        self.assertEqual(body["tools"], [{"type": "web_search"}])
+
+    def test_web_search_model_provider_records_usage_in_audit(self):
+        self.search_model()
+        self.model_search_env()
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        reply = self._responses_reply(usage={"input_tokens": 150, "output_tokens": 90})
+        with patch.object(network.transport, "bounded_json", return_value=reply):
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-usage")
+        self.assertEqual(result["usage"]["inputTokens"], 150)
+        self.assertEqual(result["usage"]["outputTokens"], 90)
+        # audit() (chat.py) never persists a result beyond its own digest
+        # (response_digest) -- there is no queryable "usage" column to
+        # assert against there; proving the tool's own returned result
+        # carries usage (above) is the actual, checkable contract.
+        succeeded = m.AiToolAuditLogs.objects.get(tool_name="web_search", request_id="req-model-usage", status="succeeded")
+        self.assertIsNotNone(succeeded.response_digest)
+
+    def test_search_config_reports_model_provider_without_key_suffix(self):
+        self.search_model()
+        self.model_search_env()
+        status = network.search_config()
+        self.assertTrue(status["configured"])
+        self.assertIsNone(status["apiKeySuffix"])
+        self.assertEqual(status["modelName"], "Synthetic search relay model")
+
+    # ---- F2 (coordinator review): provider="model" shares chat.dispatch_
+    # budget()'s own daily ceilings with every other real model dispatch;
+    # bocha/tavily never touch a configured model and must not count. -----
+    def test_web_search_model_provider_counts_toward_per_model_dispatch_ceiling(self):
+        model = self.search_model()
+        self.model_search_env()
+        env = {"TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_MODEL": "1"}
+        with patch.dict(os.environ, env):
+            op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+            with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()):
+                network.run_command("web_search", {"query": "合成查询一"}, op, self.admin, "req-model-budget-1")
+            op2 = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+            with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()):
+                with self.assertRaises(AiError) as caught:
+                    network.run_command("web_search", {"query": "合成查询二"}, op2, self.admin, "req-model-budget-2")
+        self.assertEqual(caught.exception.code, "ai_chat_quota_exceeded")
+        self.assertTrue(getattr(caught.exception, "pre_dispatch", False))
+        # The rejected second call's own credential resolution already
+        # succeeded (same model, same admin) -- dispatch_budget() must be
+        # the thing that stopped it, never a side effect of resolution
+        # itself failing the second time.
+        self.assertEqual(m.AiModels.objects.get(pk=model.id).status, "enabled")
+
+    def test_web_search_model_provider_started_audit_carries_model_id(self):
+        self.search_model(model_id="search-relay-model")
+        self.model_search_env(model_id="search-relay-model")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json", return_value=self._responses_reply()):
+            network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-auditid")
+        started = m.AiToolAuditLogs.objects.get(tool_name="web_search", request_id="req-model-auditid", status="started")
+        self.assertEqual(json.loads(started.arguments_json)["modelId"], "search-relay-model")
+
+    def test_web_search_bocha_provider_does_not_count_toward_per_model_dispatch_ceiling(self):
+        """Bocha/Tavily never resolve or call a configured AiModels row at
+        all -- a per-model ceiling keyed to some other model's id must never
+        be affected by how many bocha/tavily searches happened today, and a
+        bocha search itself must never be blocked by dispatch_budget (it
+        never calls it).
+        """
+        self.search_model(model_id="unrelated-model")
+        self.search_env(provider="bocha")
+        env = {"TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER": "unlimited",
+               "TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_MODEL": "1"}
+        with patch.dict(os.environ, env):
+            for i in range(3):
+                op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+                with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
+                    network.run_command("web_search", {"query": f"合成查询{i}"}, op, self.admin, f"req-bocha-budget-{i}")
+        self.assertEqual(m.AiToolAuditLogs.objects.filter(tool_name="web_search", status="started").count(), 3)
+        from . import chat as chat_module
+        with patch.dict(os.environ, env):
+            # The per-model ceiling (1) for the unrelated configured model
+            # must still read as empty -- none of the three bocha searches
+            # above may have been folded into its count.
+            chat_module.dispatch_budget(self.admin.email.lower(), "unrelated-model")
 
     # ---- web_fetch (mocked network, safety reused from pi_research) -----
     def test_web_fetch_rejects_private_ip(self):

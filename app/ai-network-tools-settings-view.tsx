@@ -19,6 +19,7 @@ type Status = {
   enabled: boolean;
   baseUrl?: string;
   modelId?: string;
+  modelName?: string;
   apiKeySuffix?: string | null;
 };
 type Model = { id: string; name: string; modelName: string };
@@ -73,9 +74,12 @@ export default function AiNetworkToolsSettingsView() {
     } finally { setBusy(false); }
   };
 
+  // Status wording matches main's own read-only panel (provider + model
+  // name for "model", key suffix for bocha/tavily) -- only the editable
+  // form below is new.
   const statusText = (status: Status) => {
     if (!status.configured) return "尚未配置：数据库与环境变量（TERUISI_WEB_SEARCH_PROVIDER/_API_KEY/_MODEL_ID）均未生效，本轮联网搜索暂不可用。";
-    if (status.provider === "model") return `已配置：使用模型 ${status.modelId}`;
+    if (status.provider === "model") return `已配置：${providerLabels.model} · 模型 ${status.modelName ?? status.modelId ?? "----"}`;
     const label = status.provider ? providerLabels[status.provider] : "";
     return `已配置：${label} · 密钥尾号 ${status.apiKeySuffix || "----"}${status.baseUrl ? ` · 地址 ${status.baseUrl}` : ""}`;
   };

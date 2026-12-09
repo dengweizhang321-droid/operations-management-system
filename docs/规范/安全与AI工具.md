@@ -29,3 +29,5 @@
 - 每次注册表变更都要测试：名称唯一且条目完整、OpenAI/Anthropic schema 一致、handler 存在、角色与 scope 过滤、surface 和风险限制、参数/结果/调用次数边界，以及 registry/catalog/execution 同步。新增可检索业务数据却没有注册有界只读工具，或只有 schema 没有 handler，均视为失败。
 
 - `risk: "external_network"`（`web_search`/`web_fetch`/`image_generate`）仅限无数据范围限制的管理员在 Pi/Codex 每轮对话时显式授权，授权冻结进该次 `PiOperation.payload_json`，之后的工具参数或模型文字不能扩大授权；计划模式和限定单店铺环境一律不展示也不可调用这三个工具。Codex 协作子代理（`client_metadata["x-openai-subagent"]`）不会在自己声明的工具目录里看到这三个工具，且系统提示不会告诉它已获授权——这是协作式限制，依赖子代理模型不去调用未声明的工具；`codex_mcp` 网关通道本身不携带线程标识，技术上无法在工具真正执行时判断某次调用是否来自子代理，因此这不是强制执行的边界，不能当作独立安全层使用。
+
+- `web_search` 的服务商配置优先读取 `ai_web_search_settings`（管理员可在界面编辑的单行表），没有该行或其 `provider` 为空时回退到环境变量 `TERUISI_WEB_SEARCH_PROVIDER`/`_API_KEY`/`_BASE_URL`/`_MODEL_ID`；两条路径最终都汇入同一组适配器（`bocha`/`tavily`/`model`），凭据只在真正发起请求时解密，列表与状态接口都不回显密钥本身。`model` 适配器不调用独立搜索 API，而是复用已启用 Responses 协议（`generationOptions.openaiApiMode = "responses"`）的 `AiModels` 配置，向该模型自带的联网搜索能力发起一次 Responses 请求，解密凭据、校验来源 origin 白名单的方式与 Codex 主线程请求模型完全一致；该模型未启用 Responses 协议时报“未配置”，不会以错误协议发出请求。此模式下搜索实际在模型供应商一侧的服务器完成，我方既不触达也看不到具体检索过程或所访问的网页内容，只拿到模型返回的回答文本与引用链接；按 `chat.dispatch_budget` 的全局/单人/单模型日限额计入该模型的真实派发次数（`bocha`/`tavily` 不计入），不产生独立搜索 API 费用。
