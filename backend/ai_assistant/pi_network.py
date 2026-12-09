@@ -434,11 +434,15 @@ def web_search(args, principal, request_id):
             with mutation(principal):
                 from . import chat as _chat
                 _chat.dispatch_budget(principal.email.lower(), model.id)
+                # Same transaction as the budget check, so concurrent searches
+                # are serialized by the revision lock and can't overshoot.
+                audit(principal, request_id, "web_search", "started", arguments=audit_arguments, surface="pi_business")
         except AiError as error:
             error.pre_dispatch = True
             raise
-    with mutation(principal):
-        audit(principal, request_id, "web_search", "started", arguments=audit_arguments, surface="pi_business")
+    else:
+        with mutation(principal):
+            audit(principal, request_id, "web_search", "started", arguments=audit_arguments, surface="pi_business")
     try:
         if provider == "model":
             items, summary, usage = _model_search(model, base_url, key, query, MAX_RESULTS)
