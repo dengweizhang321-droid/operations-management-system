@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
-import {monitoringSchema,monitoringMigration,monitoringRecipe,schemaForRequest,readSchemaRecipe,prepareMainSchemaRelease,verifyMainSchemaRelease,schemaPreparationEnvironment,aiTaskFeedbackCandidatesSchema,aiTaskFeedbackCandidatesMigrations,aiUnifiedTasksSchema,opsQueryIndexSchema,opsQueryIndexMigrations,salesSubdivisionEditsSchema,salesSubdivisionEditsMigrations,assertMainSchemaPlanSupported} from '../tools/main-schema-release.mjs';
+import {monitoringSchema,monitoringMigration,monitoringRecipe,schemaForRequest,readSchemaRecipe,prepareMainSchemaRelease,verifyMainSchemaRelease,schemaPreparationEnvironment,aiTaskFeedbackCandidatesSchema,aiTaskFeedbackCandidatesMigrations,aiUnifiedTasksSchema,opsQueryIndexSchema,opsQueryIndexMigrations,salesSubdivisionEditsSchema,salesSubdivisionEditsMigrations,aiScheduleThinkingAndCsSwitchSchema,aiScheduleThinkingAndCsSwitchMigrations,assertMainSchemaPlanSupported} from '../tools/main-schema-release.mjs';
 const sourceRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 async function fixture(t){
@@ -108,5 +108,15 @@ test('SalesSubdivisionEdits supports only the exact sales 0014 addition and noth
  assert.equal(salesSubdivisionEditsSchema.fromGeneration,opsQueryIndexSchema.toGeneration);
  assert.equal(salesSubdivisionEditsSchema.toGeneration,salesSubdivisionEditsSchema.fromGeneration+salesSubdivisionEditsSchema.steps.length);
  for(const bad of [[{...changes[0],status:'M'}],[...changes,{status:'A',path:'backend/sales/migrations/0015_unknown.py'}],[...changes,{status:'A',path:'backend/ai_assistant/migrations/0091_unknown.py'}],[]])
+  assert.throws(()=>assertMainSchemaPlanSupported({migrate:true,changes:bad}));
+});
+
+test('AiScheduleThinkingAndCsSwitch supports only the exact ai_assistant 0091+0092 addition, in any change order, and nothing less or more',()=>{
+ const changes=aiScheduleThinkingAndCsSwitchMigrations.map(path=>({status:'A',path}));
+ assert.deepEqual(assertMainSchemaPlanSupported({migrate:true,changes}),aiScheduleThinkingAndCsSwitchSchema);
+ assert.deepEqual(assertMainSchemaPlanSupported({migrate:true,changes:[...changes].reverse()}),aiScheduleThinkingAndCsSwitchSchema);
+ assert.equal(aiScheduleThinkingAndCsSwitchSchema.fromGeneration,salesSubdivisionEditsSchema.toGeneration);
+ assert.equal(aiScheduleThinkingAndCsSwitchSchema.toGeneration,aiScheduleThinkingAndCsSwitchSchema.fromGeneration+aiScheduleThinkingAndCsSwitchSchema.steps.length);
+ for(const bad of [changes.slice(0,1),changes.slice(1),[{...changes[0],status:'M'},changes[1]],[...changes,{status:'A',path:'backend/ai_assistant/migrations/0093_unknown.py'}],[]])
   assert.throws(()=>assertMainSchemaPlanSupported({migrate:true,changes:bad}));
 });

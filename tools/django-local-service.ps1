@@ -1825,6 +1825,36 @@ function Assert-NoUnapprovedProtectedAiMigration([string]$Operation, [string]$Ca
   # sales_preflight_addition._verify_active_with_base, plus the exact
   # workflow-only delta against this generation's own baseline.
   # Ai158 is a finite schema-only child of the verified Workflow156 parent.
+  # AiScheduleThinkingAndCsSwitch165 is a finite schema-only child of the verified
+  # SalesSubdivisionEdits163 parent: two ai_assistant migrations (a thinking_level column plus
+  # CHECK constraint on ai_dingtalk_schedules, and the new ai_customer_service_auto_analysis_settings
+  # singleton table), one generation. It is checked before every older marker, so the parent chain
+  # stays fully retained through
+  # ai_schedule_thinking_cs_switch_addition.parent_proof -> sales_subdivision_edits_addition._verify_active_with_base,
+  # plus the exact two-migration delta against its own baseline. The new table's ACL is provisioned
+  # by the ordinary Django start, so the gate accepts the owner-only or the exact reviewed ACL.
+  $aiScheduleThinkingCsSwitchGate = Join-Path $candidateRoot 'tools\ai_schedule_thinking_cs_switch_addition.py'
+  $aiScheduleThinkingCsSwitchDeployment = $Operation -ceq 'DeployApp' -and $IntegrationOperationId -cmatch '^[a-f0-9]{32}$' -and
+    (Test-Path -LiteralPath (Join-Path $RuntimeRoot ('ai-schedule-thinking-cs-switch-additions\' + $IntegrationOperationId + '\plan.json')) -PathType Leaf)
+  if ([string]$biEvidence.version -ceq 'teruisi-ai-schedule-thinking-cs-switch-schema-addition-v1' -or $aiScheduleThinkingCsSwitchDeployment -or
+      (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'ai-schedule-thinking-cs-switch-addition-active.json'))) {
+    if (-not (Test-Path -LiteralPath $aiScheduleThinkingCsSwitchGate -PathType Leaf)) {throw 'AiScheduleThinkingAndCsSwitch165 requires its exact verifier'}
+    $aiScheduleThinkingCsSwitchCommand = if ($Operation -ceq 'PrepareApp') {if ($null -ne $biEvidence) {'admission'} else {'successor'}} elseif ($Operation -ceq 'DeployApp') {if ([string]::IsNullOrWhiteSpace($IntegrationOperationId)) {'successor'} else {'deployment'}} elseif ($Operation -ceq 'Django migrate') {'release'} else {throw 'Unsupported AiScheduleThinkingAndCsSwitch165 lifecycle operation'}
+    $aiScheduleThinkingCsSwitchArgs = @($aiScheduleThinkingCsSwitchGate,$aiScheduleThinkingCsSwitchCommand,'--root',$candidateRoot,'--runtime',$RuntimeRoot)
+    if ($aiScheduleThinkingCsSwitchCommand -ceq 'admission') {$aiScheduleThinkingCsSwitchArgs += @('--evidence',$IntegrationEvidencePath,'--evidence-sha',$IntegrationEvidenceSha256)}
+    if ($aiScheduleThinkingCsSwitchCommand -ceq 'deployment') {$aiScheduleThinkingCsSwitchArgs += @('--operation',$IntegrationOperationId)}
+    $aiScheduleThinkingCsSwitchRun = Invoke-BoundedNativeProcess $Python $aiScheduleThinkingCsSwitchArgs $candidateRoot
+    if ($aiScheduleThinkingCsSwitchRun -isnot [pscustomobject] -or $aiScheduleThinkingCsSwitchRun.ExitCode -isnot [int] -or
+        $aiScheduleThinkingCsSwitchRun.LaunchFailed -isnot [bool] -or $aiScheduleThinkingCsSwitchRun.LaunchFailed -or
+        $aiScheduleThinkingCsSwitchRun.Diagnostic.OutputTruncated -isnot [bool] -or $aiScheduleThinkingCsSwitchRun.Diagnostic.OutputTruncated -or
+        @($aiScheduleThinkingCsSwitchRun.Output | Where-Object {$_ -is [string] -and $_.TrimStart().StartsWith('{')}).Count -ne 1) {
+      throw 'AiScheduleThinkingAndCsSwitch165 requires one complete typed native JSON object'
+    }
+    $aiScheduleThinkingCsSwitchProof = ConvertFrom-UniqueNativeJson $aiScheduleThinkingCsSwitchRun 'Verify finite AiScheduleThinkingAndCsSwitch165 schema addition'
+    if ($aiScheduleThinkingCsSwitchProof -isnot [pscustomobject] -or $aiScheduleThinkingCsSwitchProof.status -isnot [string] -or
+        $aiScheduleThinkingCsSwitchProof.status -cne 'verified') {throw 'AiScheduleThinkingAndCsSwitch165 schema addition gate refused'}
+    return
+  }
   # SalesSubdivisionEdits163 is a finite schema-only child of the verified OpsQueryIndex162 parent:
   # one sales migration creating two empty subdivision edit tables. It is checked before every
   # older marker, so the parent chain stays fully retained through
@@ -2371,6 +2401,9 @@ function Prepare-Application {
       "tools\sales_subdivision_edits_addition.py",
       "tools\sales_subdivision_edits_catalog.py",
       "tools\sales_subdivision_edits_candidate.py",
+      "tools\ai_schedule_thinking_cs_switch_addition.py",
+      "tools\ai_schedule_thinking_cs_switch_catalog.py",
+      "tools\ai_schedule_thinking_cs_switch_candidate.py",
       "tools\ops_query_index_addition.py",
       "tools\ops_query_index_catalog.py",
       "tools\ops_query_index_candidate.py",

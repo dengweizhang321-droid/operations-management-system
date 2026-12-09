@@ -37,7 +37,14 @@ export const opsQueryIndexMigrations=['backend/sales/migrations/0013_customer_se
 // 162 -> 163: one sales migration creating two empty subdivision edit tables; ACL is provisioned by the ordinary Django start.
 export const salesSubdivisionEditsSchema={version:'teruisi-main-schema-release-v1',additionKind:'SalesSubdivisionEdits',fromGeneration:162,toGeneration:163,steps:['sales.0014_product_subdivision_edits']};
 export const salesSubdivisionEditsMigrations=['backend/sales/migrations/0014_product_subdivision_edits.py'];
+// 163 -> 165: two ai_assistant migrations in one generation. 0091 adds a column and a CHECK constraint
+// on the existing ai_dingtalk_schedules table (no new table); 0092 creates the one-row
+// ai_customer_service_auto_analysis_settings singleton. ACL for the new table is provisioned by the
+// ordinary Django start (database_contract.provision), like SalesSubdivisionEdits.
+export const aiScheduleThinkingAndCsSwitchSchema={version:'teruisi-main-schema-release-v1',additionKind:'AiScheduleThinkingAndCsSwitch',fromGeneration:163,toGeneration:165,steps:['ai_assistant.0091_schedule_thinking_level','ai_assistant.0092_customer_service_auto_analysis_settings']};
+export const aiScheduleThinkingAndCsSwitchMigrations=['backend/ai_assistant/migrations/0091_schedule_thinking_level.py','backend/ai_assistant/migrations/0092_customer_service_auto_analysis_settings.py'];
 const finite=[
+ {schema:aiScheduleThinkingAndCsSwitchSchema,migrations:aiScheduleThinkingAndCsSwitchMigrations,recipe:'config/main-schema-releases/ai-0091-0092.json',binder:'ai_schedule_thinking_cs_switch_candidate.py',evidence:'ai-0091-0092-evidence.json'},
  {schema:salesSubdivisionEditsSchema,migrations:salesSubdivisionEditsMigrations,recipe:'config/main-schema-releases/sales-0014.json',binder:'sales_subdivision_edits_candidate.py',evidence:'sales-0014-evidence.json'},
  {schema:opsQueryIndexSchema,migrations:opsQueryIndexMigrations,recipe:'config/main-schema-releases/ops-query-index-0162.json',binder:'ops_query_index_candidate.py',evidence:'ops-query-index-0162-evidence.json'},
  {schema:aiUnifiedTasksSchema,migrations:['backend/ai_assistant/migrations/0090_unified_tasks.py'],recipe:'config/main-schema-releases/ai-0090.json',binder:'ai_unified_tasks_candidate.py',evidence:'ai-0090-evidence.json'},
@@ -63,6 +70,7 @@ function planSpec(plan){
 export function assertMainSchemaPlanSupported(plan){return plan.migrate?planSpec(plan).schema:null;}
 
 export const schemaAclContractScripts=Object.freeze({
+ AiScheduleThinkingAndCsSwitch:Object.freeze(['tests/ai165-acl-catalog-boundary.py']),
  AiUnifiedTasks:Object.freeze(['tests/ai159-acl-catalog-boundary.py']),
  AiTaskFeedbackCandidates:Object.freeze(['tests/ai158-acl-catalog-boundary.py']),
  PiBusiness:Object.freeze(['tests/pi152-acl-catalog-boundary.py']),

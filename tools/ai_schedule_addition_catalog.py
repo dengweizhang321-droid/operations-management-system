@@ -416,10 +416,44 @@ def constraint_rows(cursor, table):
     return cursor.fetchall()
 
 
-def verify_catalog(cursor, *, installed):
+# The ai_assistant 0091 migration (AiScheduleThinkingAndCsSwitch, generation 165) adds one more
+# column and CHECK constraint to this same table, after this 0083 generation's own installed
+# state. This frozen 0083 catalogue must still recognize that later, equally real state --
+# otherwise every verify_receipt_generation call (postgres_no_key_backup and every gate that
+# calls it) fails as soon as 0091 is installed, even though 0083's own closed catalogue is
+# otherwise completely unchanged. See tools/ai_schedule_thinking_cs_switch_catalog.py for the
+# canonical definition; duplicated here (not imported) to keep this frozen-0083 module's only
+# dependency on a later generation a plain data literal, never an import that could change
+# behind it.
+POST_0091_COLUMN = ("thinking_level", "character varying(16)")
+POST_0091_CONSTRAINT = ("ai_schedule_thinking_level",
+    "CHECK ((((thinking_level)::text = ANY ((ARRAY[''::character varying, 'off'::character varying, "
+    "'minimal'::character varying, 'low'::character varying, 'medium'::character varying, "
+    "'high'::character varying, 'xhigh'::character varying, 'max'::character varying])::text[])) "
+    "AND (((thinking_level)::text = ''::text) OR ((content_type)::text = 'text'::text))))")
+
+
+def _thinking_level_installed(cursor):
+    cursor.execute("SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.ai_dingtalk_schedules') "
+                   "AND attname='thinking_level' AND NOT attisdropped")
+    return cursor.fetchone() is not None
+
+
+def verify_catalog(cursor, *, installed, thinking_level_installed=None):
+    """``thinking_level_installed=None`` (the default) auto-detects whether ai_assistant 0091
+    (AiScheduleThinkingAndCsSwitch, generation 165) has added its column and constraint to
+    ai_dingtalk_schedules, the same auto-detect convention
+    postgres_no_key_backup.verify_receipt_generation uses for workflow_automation_permissions.
+    Only ever meaningful when ``installed`` is also true: at any generation before 0083 the
+    whole table shape this module verifies does not exist yet, and 0091 cannot have installed
+    without 0083 (0091 depends on migrations well after 0083 in the same app)."""
     from postgres_restore_semantics import normalize_dump_expression
     if set(REFERENCE142) != set(COLUMNS) or not REFERENCE_FUNCTIONS:
         raise ValueError("AI schedule reference catalogue is not frozen")
+    if thinking_level_installed is None:
+        thinking_level_installed = _thinking_level_installed(cursor)
+    if thinking_level_installed and not installed:
+        raise ValueError("AI schedule thinking_level cannot be installed without 0083")
     expected = copy.deepcopy(REFERENCE142)
     if installed:
         for table, columns in COLUMNS.items():
@@ -427,6 +461,10 @@ def verify_catalog(cursor, *, installed):
                 expected[table]["columns"].append([name, kind, True, None, "", "", '"default"'])
             expected[table]["constraints"] += [[name, "c", True, False, False, normalize_dump_expression(expression)]
                 for name, expression in CONSTRAINTS[table].items()]
+            if table == "ai_dingtalk_schedules" and thinking_level_installed:
+                expected[table]["columns"].append([POST_0091_COLUMN[0], POST_0091_COLUMN[1], True, None, "", "", '"default"'])
+                expected[table]["constraints"].append([POST_0091_CONSTRAINT[0], "c", True, False, False,
+                    normalize_dump_expression(POST_0091_CONSTRAINT[1])])
             expected[table]["constraints"].sort(key=lambda row: row[0])
     if json.loads(json.dumps(inspect_tables(cursor))) != expected:
         raise ValueError("AI schedule complete table schema, identity, guards or ACL differs")
@@ -444,6 +482,11 @@ def verify_catalog(cursor, *, installed):
         checks = [(*row[:-1], normalize_dump_expression(row[-1])) for row in constraint_rows(cursor, table)]
         expected_checks = [(name, "c", True, False, False, normalize_dump_expression(expression))
             for name, expression in sorted(CONSTRAINTS.get(table, {}).items())] if installed else []
+        if table == "ai_dingtalk_schedules" and thinking_level_installed:
+            # constraint_rows() matches on the 'ai_schedule_%' name prefix, not a fixed column
+            # list, so 0091's own same-prefixed constraint is picked up here too.
+            expected_checks = sorted(expected_checks + [(POST_0091_CONSTRAINT[0], "c", True, False, False,
+                normalize_dump_expression(POST_0091_CONSTRAINT[1]))])
         if checks != expected_checks or installed and not expected_checks:
             raise ValueError("AI schedule constraint semantics differ from the exact recorded generation")
 

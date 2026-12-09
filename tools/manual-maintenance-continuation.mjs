@@ -417,8 +417,15 @@ export const salesSubdivisionEditsDjangoScriptSha256='26fea33e0afbb46f469665ddcf
 // branch (21e85a0b, 1a3bef20, 0b0dbccf, 35c71f46) were never adopted/released and their hashes are
 // intentionally not retained.
 export const portProbeToleranceWorkerScriptSha256='7d1e2f48f6099c10ccb8d1d5c3d2f88b1f26199ace5e2489663997b8d81f13cf';
+// AiScheduleThinkingAndCsSwitch 165 (codex/cs-switch-dingtalk-thinking-20261209): finite schema branch,
+// bi-app-adopt selectors and CopyApp members for ai_assistant migrations 0091+0092 (schedule thinking_level
+// column/constraint and the new ai_customer_service_auto_analysis_settings singleton). Candidate-only entry
+// appended to the list below: every older generation, including the bytes installed in production, stays
+// registered so forward adoption and rollback both remain admissible. The hash is over the exact working-tree
+// bytes (this file is LF-only with a UTF-8 BOM; .gitattributes' `-text` on it applies no further normalization).
+export const aiScheduleThinkingCsSwitchDjangoScriptSha256='6a5d6d2aa70ac1d9dfe1bd47411f9df5aa934815a5a8049d8a5ebb7f761c80a8';
 export const piNativeCandidateControllerSha256=Object.freeze({
- 'django-local-service.ps1':Object.freeze([piNativeCandidateDjangoScriptSha256,aDescendantCreationGuardDjangoScriptSha256,sales154SchemaAdditionDjangoScriptSha256,batchedStatusEnumerationDjangoScriptSha256,workflowAutomationSchemaAdditionDjangoScriptSha256,aiTaskFeedbackCandidatesDjangoScriptSha256,aiUnifiedTasksDjangoScriptSha256,releaseChainTripleFixDjangoScriptSha256,djangoSupervisorRelaunchDjangoScriptSha256,opsQueryIndexDjangoScriptSha256,processPriorityNormalizeDjangoScriptSha256,salesSubdivisionEditsDjangoScriptSha256]),
+ 'django-local-service.ps1':Object.freeze([piNativeCandidateDjangoScriptSha256,aDescendantCreationGuardDjangoScriptSha256,sales154SchemaAdditionDjangoScriptSha256,batchedStatusEnumerationDjangoScriptSha256,workflowAutomationSchemaAdditionDjangoScriptSha256,aiTaskFeedbackCandidatesDjangoScriptSha256,aiUnifiedTasksDjangoScriptSha256,releaseChainTripleFixDjangoScriptSha256,djangoSupervisorRelaunchDjangoScriptSha256,opsQueryIndexDjangoScriptSha256,processPriorityNormalizeDjangoScriptSha256,salesSubdivisionEditsDjangoScriptSha256,aiScheduleThinkingCsSwitchDjangoScriptSha256]),
  'worker-local-service.ps1':Object.freeze(['83705551d9a9b2f3d2948d7b7eb8b41f3c6cfae5a8747949ffd8d6e3a4ee7058',bWorkerJsonFailureCauseScriptSha256,releaseChainTripleFixWorkerScriptSha256,workerStopExitingProcessWorkerScriptSha256,dingTalkObserverRetryWorkerScriptSha256,dingTalkObserverRetryBudgetWorkerScriptSha256,portProbeToleranceWorkerScriptSha256]),
  'process-deadline.ps1':Object.freeze([])
 });
