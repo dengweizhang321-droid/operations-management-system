@@ -35,6 +35,7 @@ function harness(overrides: CustomerServiceAutoAnalysisDependencies = {}) {
   const calls = { candidates: 0, model: 0, analyze: [] as number[][], lanes: [] as string[], limits: [] as number[], options: [] as unknown[] };
   const dependencies: CustomerServiceAutoAnalysisDependencies = {
     settings: async () => settings,
+    readSwitch: async () => ({ autoAnalysisEnabled: true, backlogEnabled: true }),
     now: () => new Date("2026-11-19T02:00:00+08:00"),
     resolvePrincipal: async () => ({ ok: true, principal: admin }),
     loadCandidates: async (_who, _limit, _signal, which) => lane({ lane: which, ids: which === "new" ? [3, 1, 2] : [] }),
@@ -351,4 +352,16 @@ test("loadEffectiveState treats a non-boolean or failed analyze response as unkn
   assert.match(fn, /if \(!response\.ok\) return null;/);
   assert.match(fn, /if \(typeof auto\?\.enabled !== "boolean"\) return null;/);
   assert.match(fn, /return \{ enabled: auto\.enabled, backlogEnabled: auto\.backlogEnabled === true \};/);
+});
+
+test("the admin DB switch gates the run: off skips, unreadable skips, backlog off keeps only the new lane", async () => {
+  let h = harness({ readSwitch: async () => ({ autoAnalysisEnabled: false, backlogEnabled: true }) });
+  assert.deepEqual(await runScheduledCustomerServiceAnalysis(h.dependencies), { skipped: "disabled" });
+  assert.equal(h.calls.candidates, 0);
+  h = harness({ readSwitch: async () => null });
+  assert.deepEqual(await runScheduledCustomerServiceAnalysis(h.dependencies), { skipped: "switch_unavailable" });
+  assert.equal(h.calls.candidates, 0);
+  h = harness({ readSwitch: async () => ({ autoAnalysisEnabled: true, backlogEnabled: false }), loadCandidates: async (_w, _l, _s, which) => lane({ lane: which, ids: [] }) });
+  assert.deepEqual(await runScheduledCustomerServiceAnalysis(h.dependencies), { skipped: "no_candidates", lane: "new" });
+  assert.deepEqual(h.calls.lanes, ["new"]);
 });
