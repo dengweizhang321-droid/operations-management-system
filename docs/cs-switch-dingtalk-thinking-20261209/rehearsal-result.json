@@ -1,0 +1,40 @@
+{
+  "version": "teruisi-ai-schedule-thinking-cs-switch-pg-rehearsal-v1",
+  "status": "passed",
+  "generations": [
+    163,
+    165
+  ],
+  "checks": [
+    "committed165-not-replayed",
+    "exact163-parent",
+    "exact165-catalog-owner-only",
+    "exact165-catalog-provisioned-acl",
+    "excess-grant-rejected",
+    "missing-table-rejected-and-rolled-back",
+    "new-table-empty",
+    "old-rows-and-ACL-preserved",
+    "reader-writer-privileges-enforced",
+    "steps-applied-by-real-gate"
+  ],
+  "productionTouched": false,
+  "fullBackupOrRestorePerformed": false,
+  "database": {
+    "name": "teruisi_ai_schedule_thinking_cs_switch_rehearsal",
+    "user": "ai165_fixture",
+    "port": 55552,
+    "serverVersionNumber": 170011
+  },
+  "applyStepsSeconds": 3.0,
+  "totalSeconds": 42.484,
+  "syntheticScheduleRows": 5,
+  "migrationSha256": "77353e2f6dc0a2a992c74ff51739f7990dc8f3cf8fe4164b71d4a479839884dc",
+  "catalogSha256": "775b3079b5f23e0e4f58347fc4709dfbbaddf8c115e2a5696e58e92c53322830",
+  "cleanup": {
+    "started": true,
+    "stopped": true,
+    "privateDataRemoved": true,
+    "passwordFileRemoved": true,
+    "childExitZero": true
+  }
+}
