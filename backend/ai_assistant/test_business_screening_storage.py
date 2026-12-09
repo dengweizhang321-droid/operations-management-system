@@ -30,8 +30,9 @@ from .table_manifest import (AI_TABLES, AI_TABLES_PRE_TOOL_RECEIPTS, AI_TABLES_P
     AI_TABLES_PRE_BUDGET_V11_ATTESTATIONS, AI_TABLES_PRE_MARKET_V2_PAID_REHEARSAL,
     AI_TABLES_PRE_PI_RUNTIME, AI_TABLES_PRE_PI_BUSINESS, AI_TABLES_PRE_PI_NATIVE,
     AI_TABLES_PRE_TASK_FEEDBACK, AI_TABLES_PRE_UNIFIED_TASKS, AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS,
+    AI_TABLES_PRE_WEB_SEARCH_SETTINGS,
     PI_TABLES, PI_WORKSPACE_TABLES, PI_BUSINESS_TABLES, PI_NATIVE_TABLES, TASK_FEEDBACK_TABLES,
-    SKILL_CANDIDATE_TABLES, UNIFIED_TASK_TABLES, CS_AUTO_ANALYSIS_SETTINGS_TABLES)
+    SKILL_CANDIDATE_TABLES, UNIFIED_TASK_TABLES, CS_AUTO_ANALYSIS_SETTINGS_TABLES, WEB_SEARCH_SETTINGS_TABLES)
 
 
 def row_values(bundle, tag):
@@ -92,7 +93,7 @@ class InventoryTests(TestCase):
         # AI_TABLES is the live export and must be bumped here whenever a
         # migration adds an AI table; the AI_TABLES_PRE_* checkpoints below
         # are the true frozen historical proofs and must never be rewritten.
-        self.assertEqual(len(AI_TABLES),118)
+        self.assertEqual(len(AI_TABLES),119)
         self.assertEqual(len(AI_TABLES_PRE_TOOL_RECEIPTS), 65)
         self.assertEqual(len(AI_TABLES_PRE_V3_REPORT_INTENTS), 66)
         self.assertEqual(set(AI_TABLES_PRE_V3_REPORT_INTENTS) - set(AI_TABLES_PRE_TOOL_RECEIPTS),
@@ -164,8 +165,11 @@ class InventoryTests(TestCase):
         self.assertEqual(len(AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS), 117)
         self.assertEqual(set(AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS) - set(AI_TABLES_PRE_UNIFIED_TASKS),
                          set(UNIFIED_TASK_TABLES))
-        self.assertEqual(set(AI_TABLES) - set(AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS),
+        self.assertEqual(len(AI_TABLES_PRE_WEB_SEARCH_SETTINGS), 118)
+        self.assertEqual(set(AI_TABLES_PRE_WEB_SEARCH_SETTINGS) - set(AI_TABLES_PRE_CS_AUTO_ANALYSIS_SETTINGS),
                          set(CS_AUTO_ANALYSIS_SETTINGS_TABLES))
+        self.assertEqual(set(AI_TABLES) - set(AI_TABLES_PRE_WEB_SEARCH_SETTINGS),
+                         set(WEB_SEARCH_SETTINGS_TABLES))
         self.assertEqual(set(AI_TABLES),set(MODELS))
         for table in ("ai_business_v4_seal_tickets", "ai_business_v4_seal_claims",
                       "ai_business_v4_seal_consumptions",

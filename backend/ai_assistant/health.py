@@ -484,6 +484,7 @@ def check():
                 ("ai_space_asset_payloads", "ai_asset_payload_complete"),
                 ("ai_space_assets", "ai_asset_payload_complete"),
                 ("ai_customer_service_auto_analysis_settings", "ai_write_fence"),
+                ("ai_web_search_settings", "ai_write_fence"),
             }
             | {
                 (table, "ai_terminal_control")
@@ -672,6 +673,7 @@ def check():
             ("ai_dingtalk_schedule_runs", {"ai_ding_run_status", "ai_ding_schedule_slot_uq", "ai_schedule_artifacts_bound",
                 "ai_schedule_data_status", "ai_schedule_analysis_status", "ai_schedule_delivery_status"}),
             ("ai_customer_service_auto_analysis_settings", {"ai_cs_auto_analysis_singleton", "ai_cs_auto_analysis_version"}),
+            ("ai_web_search_settings", {"ai_web_search_singleton", "ai_web_search_version", "ai_web_search_provider"}),
         ):
             cursor.execute("SELECT conname FROM pg_constraint WHERE conrelid=%s::regclass AND convalidated", [table])
             if not expected <= {row[0] for row in cursor.fetchall()}:

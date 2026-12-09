@@ -41,6 +41,34 @@ class AiCustomerServiceAutoAnalysisSettings(models.Model):
         ]
 
 
+class AiWebSearchSettings(models.Model):
+    """Admin-editable web-search provider config for the Pi agent's "web_search" tool.
+
+    A singleton like AiDingTalkSettings; no row or an empty provider means
+    pi_network falls back to the TERUISI_WEB_SEARCH_* environment variables
+    (the only config surface before this table existed). provider="model"
+    means "use a configured Responses-mode text model to search" instead of
+    a paid third-party API; api_key_* then stay blank.
+    """
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    provider = models.CharField(default="", max_length=16)
+    model_id = models.TextField(default="")
+    base_url = models.TextField(default="")
+    api_key_encrypted = models.TextField(default="")
+    api_key_suffix = models.CharField(default="", max_length=8)
+    version = models.PositiveIntegerField(default=1)
+    updated_by = models.CharField(max_length=320)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "ai_web_search_settings"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(id=1), name="ai_web_search_singleton"),
+            models.CheckConstraint(condition=models.Q(version__gte=1), name="ai_web_search_version"),
+            models.CheckConstraint(condition=models.Q(provider__in=["", "bocha", "tavily", "model"]), name="ai_web_search_provider"),
+        ]
+
+
 class AiDingTalkSession(models.Model):
     id = models.CharField(primary_key=True, max_length=64)
     config_digest = models.CharField(max_length=64)
