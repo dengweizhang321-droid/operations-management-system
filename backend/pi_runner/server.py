@@ -123,24 +123,18 @@ class Ledger:
                 if old[1] in {"unknown", "dispatching"}:
                     raise ValueError("operation_unknown")
                 if old[1] == "discarded":
-                    # Round 6 (F1/F2): the only row this status is ever
-                    # written to by the same (operation,command) key a
-                    # caller can still resend is the narrow prewarm-dispose
-                    # exception below (_resolve_unknown_prewarm_dispose) --
-                    # every other 'discarded' write in this module targets
-                    # an abandoned operationId nothing ever re-sends. That
-                    # row carries no valid cached result (result is still
-                    # NULL; it was never 'complete'/'rejected'), so it must
-                    # never be replayed via decode(old[2]) below -- fall
-                    # through to a fresh reservation instead, the same as
-                    # a first-ever reserve() for this key. The conditional
-                    # UPDATE (not INSERT, since the primary key row already
-                    # exists) still only ever flips exactly one such row
-                    # from 'discarded' to 'dispatching' -- a concurrent
-                    # second reserve() for the same key still finds
-                    # 'dispatching' and still fails closed with
-                    # operation_unknown, preserving the usual single-flight
-                    # guarantee.
+                    # A 'discarded' row has no cached result (result is NULL),
+                    # so it is never replayed. Only dispose may be re-run from
+                    # it: the narrow prewarm-dispose exception
+                    # (_resolve_unknown_prewarm_dispose) marks exactly that row
+                    # so the retry can run. Every other discarded row (e.g. the
+                    # prewarm discard-rebuild marks residual rows, which can
+                    # include an in-flight create) is refused outright so a
+                    # resend never re-executes it. The conditional UPDATE flips
+                    # one row to 'dispatching'; a concurrent second reserve()
+                    # then sees 'dispatching' and fails closed.
+                    if job['command'] != 'dispose':
+                        raise ValueError("operation_discarded")
                     self.db.execute("UPDATE commands SET status='dispatching' WHERE operation=? AND command=? AND status='discarded'",
                         (job['operationId'],job['command']))
                     return None

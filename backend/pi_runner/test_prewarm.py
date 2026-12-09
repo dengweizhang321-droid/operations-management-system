@@ -13,6 +13,7 @@ test_codex.py's own make_broker() fixture already relies on for Session/
 CodexSession.
 """
 import hashlib
+import shutil
 import tempfile
 import threading
 import time
@@ -998,3 +999,28 @@ class PrewarmDisposeUnknownRunnerRestartReviewFixTests(PrewarmCreateTestCase):
                 (dispose_job['operationId'], 'dispose')).fetchone()[0]
         self.assertEqual(status, 'unknown')
         self.assertIn(container, containers)
+
+
+class LedgerDiscardedRowReviewFixTests(unittest.TestCase):
+    """Seventh review: a discarded row may be re-run only for dispose."""
+
+    def ledger_with_discarded(self, command):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        ledger = Ledger(tmp / 'ledger.sqlite3')
+        job = {'operationId': 'op-x', 'command': command, 'payload': {}, 'ownerId': 'o', 'conversationId': 'c', 'epoch': 1, 'generation': 1}
+        self.assertIsNone(ledger.reserve(job))
+        with ledger.lock, ledger.db:
+            ledger.db.execute("UPDATE commands SET status='discarded' WHERE operation=? AND command=?", ('op-x', command))
+        return ledger, job
+
+    def test_discarded_create_is_refused_on_resend(self):
+        ledger, job = self.ledger_with_discarded('create')
+        with self.assertRaisesRegex(ValueError, 'operation_discarded'):
+            ledger.reserve(job)
+
+    def test_discarded_dispose_is_re_reserved_once(self):
+        ledger, job = self.ledger_with_discarded('dispose')
+        self.assertIsNone(ledger.reserve(job))
+        with self.assertRaisesRegex(ValueError, 'operation_unknown'):
+            ledger.reserve(job)

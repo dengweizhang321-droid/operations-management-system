@@ -1484,7 +1484,8 @@ def _resolve_stuck_prewarm_cleanup_dispose(previous_operation, current_operation
     still froze exactly as before round 4's fix. Fixed on the Runner side
     instead (Broker.execute()'s own dedicated dispose branch,
     pi_runner/server.py): a dispose command whose cached ledger row is
-    already "unknown" now has that row deleted first -- but only when the
+    already "unknown" now has that row marked "discarded" (with an audit
+    event) first -- but only when the
     target workspace is an unprompted prewarm (prewarmUnprompted still
     set, last_seq==0) -- before Ledger.reserve() ever runs, so this call
     reaches a genuinely fresh dispatch instead of the cached rejection.
