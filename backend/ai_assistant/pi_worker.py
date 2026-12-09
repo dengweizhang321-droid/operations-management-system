@@ -1435,11 +1435,11 @@ def dispose_environment(operation, *, current=None):
 
 
 def _resolve_stuck_prewarm_cleanup_dispose(previous_operation, current_operation):
-    """Review fix round 4 (F1/F2 residual): narrowly closes the freeze risk
-    the F1 generation/dispatch-growth fix still left behind. Only ever
-    called from perform() immediately before its own
-    dispose_environment(previous, current=op) call, and only has an
-    effect when `previous_operation` is itself an environment:prewarm
+    """Review fix round 4 (F1/F2 residual), corrected in round 5 (R1):
+    narrowly closes the freeze risk the F1 generation/dispatch-growth fix
+    still left behind. Only ever called from perform() immediately before
+    its own dispose_environment(previous, current=op) call, and only has
+    an effect when `previous_operation` is itself an environment:prewarm
     operation AND its own control:rotate dispatch for this exact
     `current_operation.generation` is already "unknown" (the idle cleanup
     sweep's own dispose attempt genuinely failed/raised -- see
@@ -1453,15 +1453,31 @@ def _resolve_stuck_prewarm_cleanup_dispose(previous_operation, current_operation
     would otherwise immediately re-raise pi_cleanup_unknown for an
     "unknown" row without ever asking the Runner again) using the same
     operation identity the Runner's own command ledger is keyed on
-    (operationId + "dispose", pi_runner/server.py's Ledger.reserve) --
-    this is a genuine retry of the *same* logical dispose, not a new one,
-    and the Runner's own ledger treats it that way (replaying a cached
-    rejection rather than re-executing side effects if it already ran).
-    Two outcomes are both treated as "cleaned" and durably recorded as
-    such on the Django-side control:rotate row (so dispose_environment's
-    own future calls, and this function's own future calls for the same
-    generation, see a normal "completed" row and never touch the Runner
-    again):
+    (operationId + "dispose", pi_runner/server.py's Ledger.reserve).
+
+    Round 5 correction (R1): the round 4 version of this docstring claimed
+    the Runner's own ledger "replays a cached rejection rather than
+    re-executing side effects" for this retry -- that was wrong.
+    Ledger.reserve() unconditionally raises operation_unknown for *any*
+    cached row whose status is "unknown", regardless of command, which
+    means this retry got operation_unknown back immediately, never even
+    reached session_unavailable/disposed, and the user's first prompt
+    still froze exactly as before round 4's fix. Fixed on the Runner side
+    instead (Broker.execute()'s own dedicated dispose branch,
+    pi_runner/server.py): a dispose command whose cached ledger row is
+    already "unknown" now has that row deleted first -- but only when the
+    target workspace is an unprompted prewarm (prewarmUnprompted still
+    set, last_seq==0) -- before Ledger.reserve() ever runs, so this call
+    reaches a genuinely fresh dispatch instead of the cached rejection.
+    Every other unknown dispose (a real, prompted environment) is
+    untouched by that Runner-side exception and still gets
+    operation_unknown the same as before.
+
+    Two outcomes from that fresh dispatch are both treated as "cleaned"
+    here and durably recorded as such on the Django-side control:rotate
+    row (so dispose_environment's own future calls, and this function's
+    own future calls for the same generation, see a normal "completed"
+    row and never touch the Runner again):
     - the Runner now reports {"status": "disposed"} (the dispose that
       previously raised actually went through, just never got recorded
       on this side -- a transport failure after the Runner's own side

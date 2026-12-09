@@ -1456,6 +1456,45 @@ print(json.dumps(result))
             if session is None:raise ValueError('session_unavailable')
             if job['seq']<session.last_seq:raise ValueError('stale_sequence')
             return dispatch(session,job)
+        if command=='dispose':
+            # Review fix round 5 (R1): Ledger.reserve()'s own unconditional
+            # "status in {unknown,dispatching} -> operation_unknown" gate
+            # (its own docstring/call sites below) would otherwise reject
+            # *any* retry of a dispose whose own ledger row went 'unknown'
+            # (this broker crashing/restarting mid-dispose, or any other
+            # command-layer exception between the ledger marking
+            # 'dispatching' and ever reaching 'complete'/'rejected') --
+            # including Django's own narrow, documented retry for exactly
+            # this shape (pi_worker._resolve_stuck_prewarm_cleanup_dispose,
+            # backend/ai_assistant). Without this, that retry always got
+            # operation_unknown back before ever reaching this method's own
+            # session/session_unavailable logic below, and the user's real
+            # first prompt still froze -- the fix round 4 commit claimed
+            # covered this exact case, but did not actually reach it.
+            #
+            # Narrowly re-opens *only* a dispose whose cached row is
+            # already 'unknown' AND whose workspace is an unprompted
+            # prewarm: prewarmUnprompted still set, and last_seq==0 (the
+            # only thing that ever advances it is a real `prompt` command,
+            # which is also the only command that ever imports a file into
+            # the workspace -- so last_seq==0 already implies no imported
+            # file exists, without needing a separate file-count check).
+            # Disposing an environment with no business-visible state at
+            # all is safe to attempt again no matter how the previous
+            # attempt's own outcome was lost. Every other unknown command
+            # (dispose on a real, prompted environment; create; prompt;
+            # skills; anything else) is completely untouched by this
+            # branch and keeps today's fail-closed operation_unknown.
+            from .workspace import value_get
+            with self.ledger.lock:
+                cached_status=self.ledger.db.execute(
+                    'SELECT status FROM commands WHERE operation=? AND command=?',(job['operationId'],'dispose')).fetchone()
+            if cached_status and cached_status[0]=='unknown':
+                session=self.sessions.get(workspace_key(job))
+                if session is not None and session.last_seq==0 and value_get(session,'prewarmUnprompted'):
+                    with self.ledger.lock,self.ledger.db:
+                        self.ledger.db.execute(
+                            "DELETE FROM commands WHERE operation=? AND command=?",(job['operationId'],'dispose'))
         if command not in {'state','gateway_response'}:
             cached=self.ledger.reserve(job)
             if cached is not None:

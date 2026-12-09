@@ -42,18 +42,30 @@ class DisposeSessionUnavailable(AiError):
     no session currently exists there for this operation's workspace_key.
     Only ever raised for command=="dispose" (never "create", which keeps
     its own, differently-scoped SessionCreatingRejected for the identical
-    Runner-side error string). pi_worker._resolve_stuck_prewarm_cleanup_
-    dispose is the only caller that ever catches this on purpose, narrowly
-    scoped to an environment:prewarm operation whose own idle-cleanup
-    dispose previously ended "unknown" -- for that one shape, "no session"
-    is equivalent to "already disposed" (a prewarm environment never
-    carries user data: last_seq==0, no imported files), so this is treated
-    as success rather than re-raised. Every other dispose() caller that
-    does not explicitly catch this still sees a normal AiError (this class
-    IS an AiError) and keeps today's fail-closed behavior unchanged.
+    Runner-side error string).
+
+    pi_worker._resolve_stuck_prewarm_cleanup_dispose is the one caller
+    that catches this on purpose, narrowly scoped to an environment:
+    prewarm operation whose own idle-cleanup dispose previously ended
+    "unknown" -- for that one shape, "no session" is equivalent to
+    "already disposed" (a prewarm environment never carries user data:
+    last_seq==0, no imported files), so that caller alone treats it as
+    success.
+
+    Review fix round 5 (R2): every other dispose() caller (e.g.
+    pi_workspace._rotate's own real scope-change dispose, pi_worker's own
+    freeze/export-loop cleanup paths) does NOT catch this specially and
+    sees it propagate as a plain AiError failure -- for those callers this
+    is a genuine, unexplained loss of an environment the caller expected
+    to still exist, not a benign no-op. The message is deliberately
+    neutral (matching dispose_environment's own existing "停止结果未知"
+    wording for the same failure class, pi_worker.py) so it never reads
+    as "success"/"already handled" outside the one narrow retry path that
+    actually treats it that way -- round 4's original wording ("视为已
+    清理", "treated as cleaned up") was misleading for every other caller.
     """
     def __init__(self):
-        super().__init__("旧 Pi 环境已不存在，视为已清理", "pi_dispose_session_unavailable", 404)
+        super().__init__("旧 Pi 环境停止结果未知", "pi_dispose_session_unavailable", 503)
 
 
 class SessionCreatingRejected(AiError):

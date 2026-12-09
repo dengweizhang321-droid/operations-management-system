@@ -12,6 +12,7 @@ as Broker.create(fake_broker, job), the same unbound-call technique
 test_codex.py's own make_broker() fixture already relies on for Session/
 CodexSession.
 """
+import hashlib
 import tempfile
 import threading
 import time
@@ -696,3 +697,115 @@ class PrewarmRebuildUnknownReferencesReviewFixTests(PrewarmCreateTestCase):
         with broker.ledger.lock:
             row = broker.ledger.db.execute('SELECT 1 FROM sessions WHERE workspace=?', (key,)).fetchone()
         self.assertIsNotNone(row)  # Still present -- never discarded.
+
+
+@patch.object(Session, 'image_labels', lambda self: IMAGE_LABELS)
+@patch.object(Session, 'start', lambda self, labels=None: None)
+class PrewarmDisposeLedgerUnknownReviewFixTests(PrewarmCreateTestCase):
+    """Review fix round 5 (R1): Ledger.reserve() unconditionally rejects any
+    cached (operationId, command) row whose status is already "unknown"
+    with operation_unknown, regardless of command -- round 4's own
+    Django-side retry (pi_worker._resolve_stuck_prewarm_cleanup_dispose)
+    re-sends the identical `dispose` command expecting the Runner to
+    actually re-evaluate it (disposed, or session_unavailable), but
+    without this fix it always got operation_unknown back first and never
+    reached that logic at all. Broker.execute()'s own dedicated dispose
+    branch now clears a stuck "unknown" ledger row before Ledger.reserve()
+    ever runs, but only when the target workspace is an unprompted
+    prewarm (prewarmUnprompted set, last_seq==0) -- every other unknown
+    dispose (a real, prompted environment) is untouched and still fails
+    closed with operation_unknown.
+    """
+
+    def _dispose_job(self, create_job, session):
+        return {**create_job, 'operationId': 'op-' + uuid.uuid4().hex, 'command': 'dispose', 'payload': {}, 'seq': max(session.last_seq, 1)}
+
+    def _seed_unknown_dispose_row(self, broker, session, dispose_job):
+        """Seeds a `commands` ledger row for (dispose_job['operationId'],
+        "dispose") already "unknown" -- the exact shape a Runner crash/
+        restart mid-dispose leaves behind -- with the *real* digest
+        Ledger.reserve() will compute for this exact job, so a retry
+        against it reaches the status check (operation_unknown) rather
+        than being rejected earlier on a digest mismatch
+        (operation_payload_changed), which would test something else
+        entirely.
+        """
+        real_digest = hashlib.sha256(encode(dispose_job)).hexdigest()
+        with broker.ledger.lock, broker.ledger.db:
+            broker.ledger.db.execute(
+                "INSERT INTO commands (operation,command,digest,status,workspace) VALUES (?,?,?,?,?)",
+                (dispose_job['operationId'], 'dispose', real_digest, 'unknown', session.key))
+
+    def test_unknown_dispose_on_an_unprompted_prewarm_reexecutes_and_disposes(self):
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        self.assertIn(session.container, containers)
+        dispose_job = self._dispose_job(create_job, session)
+        self._seed_unknown_dispose_row(broker, session, dispose_job)
+        result = Broker.execute(broker, dispose_job)
+        self.assertEqual(result['status'], 'disposed')
+        self.assertEqual(session.phase, 'disposed')
+        self.assertNotIn(session.container, containers)
+        with broker.ledger.lock:
+            status = broker.ledger.db.execute(
+                "SELECT status FROM commands WHERE operation=? AND command=?",
+                (dispose_job['operationId'], 'dispose')).fetchone()[0]
+        self.assertEqual(status, 'complete')
+
+    def test_unknown_dispose_on_a_prompted_prewarm_still_fails_closed(self):
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        # A real prompt ran against this same session first -- the narrow
+        # exception must never apply once that is true, even though the
+        # session was originally built through the prewarm path.
+        from pi_runner.workspace import value_set
+        value_set(session, 'prewarmUnprompted', False)
+        session.last_seq = 1
+        dispose_job = self._dispose_job(create_job, session)
+        self._seed_unknown_dispose_row(broker, session, dispose_job)
+        with self.assertRaisesRegex(ValueError, 'operation_unknown'):
+            Broker.execute(broker, dispose_job)
+        # Never touched -- the stuck row, and the container, both survive
+        # exactly as a real, prompted environment's own fail-closed
+        # behavior requires.
+        self.assertIn(session.container, containers)
+        with broker.ledger.lock:
+            status = broker.ledger.db.execute(
+                "SELECT status FROM commands WHERE operation=? AND command=?",
+                (dispose_job['operationId'], 'dispose')).fetchone()[0]
+        self.assertEqual(status, 'unknown')
+
+    def test_unknown_dispose_on_a_non_prewarm_session_still_fails_closed(self):
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=False, payload={'gateway': {'url': 'http://127.0.0.1:8112/api/ai/pi/gateway', 'capability': 'x' * 20}})
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        dispose_job = self._dispose_job(create_job, session)
+        self._seed_unknown_dispose_row(broker, session, dispose_job)
+        with self.assertRaisesRegex(ValueError, 'operation_unknown'):
+            Broker.execute(broker, dispose_job)
+        self.assertIn(session.container, containers)
+
+    def test_unknown_dispose_for_a_different_operation_id_is_untouched(self):
+        # The exception only ever clears the *exact* (operationId, "dispose")
+        # row this call's own job identifies -- an unrelated stuck row for
+        # a different operationId against the same workspace must never
+        # be touched by this call.
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        dispose_job = self._dispose_job(create_job, session)
+        self._seed_unknown_dispose_row(broker, session, dispose_job)
+        other_job = self._dispose_job(create_job, session)
+        self._seed_unknown_dispose_row(broker, session, other_job)
+        Broker.execute(broker, dispose_job)
+        with broker.ledger.lock:
+            other_status = broker.ledger.db.execute(
+                "SELECT status FROM commands WHERE operation=? AND command=?",
+                (other_job['operationId'], 'dispose')).fetchone()[0]
+        self.assertEqual(other_status, 'unknown')
