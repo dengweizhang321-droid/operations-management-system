@@ -1,7 +1,7 @@
 {
   "version": "ai-web-search-settings-mandatory-code-checks-v1",
   "status": "code-checked",
-  "checkedAt": "2026-12-09T13:46:58.888257+00:00",
+  "checkedAt": "2026-12-09T14:42:12.614007+00:00",
   "productionTouched": false,
   "functionalValidationPerformed": false,
   "fullBackupOrRestorePerformed": false,
@@ -18,7 +18,7 @@
   "steps": [
     "ai_assistant.0093_web_search_settings"
   ],
-  "codeSha256": "838f97e5e86bcd20570c20ca1834518f5a644406f2451dfce2e2afcfcdac73a7",
+  "codeSha256": "3e7504badd288fcb714a3c9557f35f324025d79ba4d9aade4d958174bc6eb7e6",
   "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
   "checks": [
     "migration-closure",
@@ -28,7 +28,7 @@
   ],
   "evidence": {
     "path": "docs/cs-switch-dingtalk-thinking-20261209/ai-web-search-settings-execution.json",
-    "sha256": "c7d7da22d15a4aa881ce68a666445f6ce176de78ef8978ec6097071988bf2ca9"
+    "sha256": "a192aa72e0dac19807b0d94a8f4f416dd9d587feacd79a1c1492dac2e66fa62b"
   },
   "rehearsalEvidence": {
     "path": "docs/cs-switch-dingtalk-thinking-20261209/ai166-rehearsal-result.json",

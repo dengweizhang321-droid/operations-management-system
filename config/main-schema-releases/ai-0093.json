@@ -10,6 +10,6 @@
     "backend/ai_assistant/migrations/0093_web_search_settings.py": "ea682826d78492adf48889faae814982b5699e0642fb2f197c2020b37d0935bb"
   },
   "validation": "docs/cs-switch-dingtalk-thinking-20261209/ai-web-search-settings-checks.json",
-  "validationSha256": "52ac4fee9817be936da5fc4a04b2bf3104a912006c5066fac1512c816489f536",
-  "codeSha256": "838f97e5e86bcd20570c20ca1834518f5a644406f2451dfce2e2afcfcdac73a7"
+  "validationSha256": "b16e25e2c9a240c03e5cb5026589e6eb942a7609f445103f6cecfedb37652a88",
+  "codeSha256": "3e7504badd288fcb714a3c9557f35f324025d79ba4d9aade4d958174bc6eb7e6"
 }

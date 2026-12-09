@@ -1,7 +1,7 @@
 {
   "version": "teruisi-schema-mandatory-code-execution-v1",
-  "checkedAt": "2026-12-09T13:46:58.888257+00:00",
-  "baseCommit": "60c70b27a1766a70f70d30d11cbabdd0fbac7c9c",
+  "checkedAt": "2026-12-09T14:42:12.614007+00:00",
+  "baseCommit": "0321f961d164753d03db0ef91dbe4b540f62ae9b",
   "productionTouched": false,
   "functionalValidationPerformed": false,
   "fullBackupOrRestorePerformed": false,
@@ -11,7 +11,7 @@
     "powershell-syntax",
     "python-syntax"
   ],
-  "codeSha256": "838f97e5e86bcd20570c20ca1834518f5a644406f2451dfce2e2afcfcdac73a7",
+  "codeSha256": "3e7504badd288fcb714a3c9557f35f324025d79ba4d9aade4d958174bc6eb7e6",
   "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
   "sourceFiles": {
     "tools/jd_monitor_preferences_addition.py": "94e93413b02bde911c11cc251c437f9480d8b9b4d1922369c5b29991d9470267",
@@ -154,7 +154,7 @@
     "tools/ai_web_search_settings_candidate.py": "1736912a32557c1c0d302ff3bd68bf2aee12ab98538d5dffb2b39d93ebe3b538",
     "backend/ai_assistant/migrations/0093_web_search_settings.py": "ea682826d78492adf48889faae814982b5699e0642fb2f197c2020b37d0935bb",
     "backend/ai_assistant/web_search_settings.py": "c06143a77b0360eceffd3aa6c9bb10a5ad4c037630e29ff8adc0bcbe658ced41",
-    "backend/ai_assistant/pi_network.py": "b0802bfc7bafc5c27111d93f11aa37400e211061a60c134b3375c93d54b9dd5a"
+    "backend/ai_assistant/pi_network.py": "be9a46683b1d62eb28316306e4d4696a72a74c4a964f9b93f47aaa59b4166e2a"
   },
   "supplementalSourceFiles": {
     "backend/teruisi_backend/settings.py": "5dfbce87a44d8c972deeb4b3e1b93fde9b57cabb41051d29318d79db952674ea",
@@ -328,9 +328,9 @@
         },
         {
           "host": "pwsh.exe",
-          "version": "7.7.0",
           "files": 11,
-          "status": "passed"
+          "status": "passed",
+          "version": "7.7.0"
         }
       ]
     }
