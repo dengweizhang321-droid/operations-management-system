@@ -75,16 +75,38 @@ class PiNetworkToolsTests(TestCase):
         return [{"name": name, **base} for name in ("web_search", "web_fetch", "image_generate")] + list(extra)
 
     def search_env(self, *, provider="bocha", key="synthetic-search-key", base_url=None):
-        """The only configuration surface for the search provider in
-        production: environment variables, read fresh by pi_network at call
-        time. There is no database row to seed -- this patches the process
-        environment for the duration of one test, same as the existing
+        """The only configuration surface for the search provider before
+        ai_web_search_settings existed, and still the fallback whenever that
+        table has no row or an explicitly blank provider. There is no
+        database row to seed here -- this patches the process environment
+        for the duration of one test, same as the existing
         AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST pattern in setUp.
         """
         values = {"TERUISI_WEB_SEARCH_PROVIDER": provider, "TERUISI_WEB_SEARCH_API_KEY": key}
         if base_url:
             values["TERUISI_WEB_SEARCH_BASE_URL"] = base_url
         self.enterContext(patch.dict("os.environ", values))
+
+    def search_db(self, *, provider="bocha", key=None, base_url="", model_id="", version=0, principal=None):
+        """ai_web_search_settings row, the admin-editable DB config pi_network
+        now reads first. Returns settings_module.save()'s own {"config": ...}.
+        """
+        from . import web_search_settings as settings_module
+        body = {"provider": provider, "expectedVersion": version}
+        if provider == "model":
+            body["modelId"] = model_id
+        elif key:
+            body["apiKey"] = key
+            if base_url:
+                body["baseUrl"] = base_url
+        return settings_module.save(body, principal or self.admin)
+
+    def responses_model(self, *, model=None):
+        from .policy import canonical
+        target = model or self.model
+        target.generation_options_json = canonical({"openaiApiMode": "responses"})
+        target.save(update_fields=["generation_options_json"])
+        return target
 
     def image_profile(self, *, size="1024x1024"):
         from .policy import canonical
@@ -224,6 +246,123 @@ class PiNetworkToolsTests(TestCase):
             with self.assertRaises(AiError) as caught:
                 network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-1")
         self.assertEqual(caught.exception.code, "invalid_request")
+
+    # ---- ai_web_search_settings: DB-over-env precedence, admin CRUD -----
+    def test_db_config_takes_precedence_over_environment_variables(self):
+        self.search_env(provider="tavily", key="env-key-value")
+        self.search_db(provider="bocha", key="db-key-value")
+        status = network.search_config()
+        self.assertEqual(status["provider"], "bocha")
+        self.assertEqual(status["apiKeySuffix"], "alue")
+
+    def test_blank_db_provider_falls_back_to_environment(self):
+        self.search_env(provider="tavily", key="env-key-value")
+        self.search_db(provider="bocha", key="db-key-value")
+        self.search_db(provider="", version=1)
+        status = network.search_config()
+        self.assertEqual(status["provider"], "tavily")
+
+    def test_no_db_row_falls_back_to_environment(self):
+        self.search_env(provider="bocha", key="env-key-value")
+        status = network.search_config()
+        self.assertEqual(status["provider"], "bocha")
+        self.assertEqual(status["apiKeySuffix"], "alue")
+
+    def test_db_config_used_for_an_actual_dispatch_not_just_status(self):
+        self.search_env(provider="tavily", key="env-key-value")
+        self.search_db(provider="bocha", key="db-key-value")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}) as call:
+            network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-1")
+        self.assertEqual(call.call_args.args[0], network._PROVIDER_DEFAULT_BASE_URL["bocha"])
+
+    def test_api_key_never_returned_by_read_or_save(self):
+        saved = self.search_db(provider="bocha", key="super-secret-key-value")
+        self.assertNotIn("apiKey", saved["config"])
+        self.assertEqual(saved["config"]["apiKeySuffix"], "alue")
+        read = network.read_search_settings(self.admin)
+        self.assertNotIn("apiKey", read["config"])
+        self.assertNotIn("super-secret-key-value", str(read))
+
+    def test_api_key_never_appears_in_audit_log(self):
+        self.search_db(provider="bocha", key="super-secret-key-value")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
+            network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-audit-key")
+        logs = m.AiToolAuditLogs.objects.filter(tool_name="web_search", request_id="req-audit-key")
+        for row in logs:
+            self.assertNotIn("super-secret-key-value", row.arguments_json)
+
+    def test_save_requires_admin(self):
+        with self.assertRaises(AiError):
+            from . import web_search_settings
+            web_search_settings.save({"provider": "", "expectedVersion": 0}, self.operator)
+
+    def test_save_rejects_version_conflict(self):
+        from . import web_search_settings
+        self.search_db(provider="bocha", key="first-key-value")
+        with self.assertRaises(AiError) as caught:
+            web_search_settings.save({"provider": "bocha", "apiKey": "second-key-value", "expectedVersion": 0}, self.admin)
+        self.assertEqual(caught.exception.code, "version_conflict")
+
+    def test_changing_provider_without_a_new_key_is_rejected(self):
+        from . import web_search_settings
+        self.search_db(provider="bocha", key="first-key-value")
+        with self.assertRaises(AiError):
+            web_search_settings.save({"provider": "tavily", "expectedVersion": 1}, self.admin)
+
+    def test_same_provider_without_a_new_key_keeps_the_existing_key(self):
+        self.search_db(provider="bocha", key="first-key-value")
+        from . import web_search_settings
+        saved = web_search_settings.save({"provider": "bocha", "expectedVersion": 1}, self.admin)["config"]
+        self.assertEqual(saved["apiKeySuffix"], "alue")
+
+    def test_model_provider_requires_an_enabled_responses_mode_text_model(self):
+        self.responses_model()
+        with self.assertRaises(AiError):
+            self.search_db(provider="model", model_id="nonexistent-model")
+        chat_only = m.AiModels.objects.create(id="model-not-responses", name="chat completions model",
+            protocol="openai_compatible", model_type="text", model_name="fixture-chat",
+            base_url="https://api.openai.com/v1", api_key_encrypted="x", status="enabled")
+        with self.assertRaises(AiError):
+            self.search_db(provider="model", model_id=chat_only.id)
+        self.search_db(provider="model", model_id=self.model.id)  # responses-mode, enabled: accepted
+
+    def test_model_provider_rejects_api_key_or_base_url(self):
+        self.responses_model()
+        from . import web_search_settings
+        with self.assertRaises(AiError):
+            web_search_settings.save({"provider": "model", "modelId": self.model.id, "apiKey": "x", "expectedVersion": 0}, self.admin)
+
+    # ---- model-dispatched search: end to end with mocked provider.turn --
+    def test_model_search_works_end_to_end_with_mocked_provider_turn(self):
+        self.responses_model()
+        self.search_db(provider="model", model_id=self.model.id)
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network.provider, "turn", return_value={"text": "模型搜索的回答内容"}) as turn:
+            result = network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-model-search")
+        self.assertEqual(result["provider"], "model")
+        self.assertEqual(result["results"][0]["snippet"], "模型搜索的回答内容")
+        turn.assert_called_once()
+
+    def test_model_search_dispatch_budget_applies(self):
+        self.responses_model()
+        self.search_db(provider="model", model_id=self.model.id)
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network, "MAX_DAILY_MODEL_SEARCH_DISPATCHES", 1):
+            with patch.object(network.provider, "turn", return_value={"text": "第一次"}):
+                network.run_command("web_search", {"query": "合成查询一"}, op, self.admin, "req-budget-1")
+            with patch.object(network.provider, "turn", return_value={"text": "第二次"}):
+                with self.assertRaises(AiError) as caught:
+                    network.run_command("web_search", {"query": "合成查询二"}, op, self.admin, "req-budget-2")
+        self.assertEqual(caught.exception.code, "rate_limited")
+
+    def test_model_search_dispatch_budget_does_not_count_external_provider_searches(self):
+        self.search_env(provider="bocha")
+        op = self.running(self.admin, network={"search": True, "fetch": False, "image": False})
+        with patch.object(network, "MAX_DAILY_MODEL_SEARCH_DISPATCHES", 0):
+            with patch.object(network.transport, "bounded_json", return_value={"data": {"webPages": {"value": []}}}):
+                network.run_command("web_search", {"query": "合成查询"}, op, self.admin, "req-no-model-budget")
 
     def test_pi_network_never_writes_ai_system_settings(self):
         """database_contract.WRITER_PRIVILEGES grants only SELECT on
