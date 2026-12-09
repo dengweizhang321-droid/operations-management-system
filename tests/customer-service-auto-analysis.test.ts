@@ -330,3 +330,25 @@ test("Django client signs a reader GET per lane and validates the payload", asyn
     await assert.rejects(requestDjangoCustomerServiceAutoAnalysisCandidates(admin, 8, { config, fetchImpl: respond(bad, "limit=8") }), PublicApiError);
   }
 });
+
+test("the admin switch card surfaces the env hard override instead of silently no-opping", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const view = await readFile(new URL("../app/ai-customer-service-auto-analysis-settings-view.tsx", import.meta.url), "utf8");
+  // Reuses /api/customer-service/analyze's already-computed effective state (env override
+  // folded in) instead of adding a second effective-state surface on the protected Django
+  // settings file (backend/ai_assistant/customer_service_auto_analysis_settings.py).
+  assert.match(view, /fetch\("\/api\/customer-service\/analyze", \{ cache: "no-store", signal \}\)/);
+  assert.match(view, /const envOverridesMain = draft\?\.autoAnalysisEnabled === true && effective\?\.enabled === false;/);
+  assert.match(view, /const envOverridesBacklog = !envOverridesMain && draft\?\.autoAnalysisEnabled === true && draft\?\.backlogEnabled === true && effective\?\.backlogEnabled === false;/);
+  assert.match(view, /\{envOverridesMain && <p role="alert">环境变量 CUSTOMER_SERVICE_AUTO_ANALYSIS 已强制关闭自动分析/);
+  assert.match(view, /\{envOverridesBacklog && <p role="alert">环境变量 CUSTOMER_SERVICE_BACKLOG_ANALYSIS 已强制关闭历史积压分析/);
+  assert.match(view, /实际生效状态：\{effective \? \(effective\.enabled \? `已生效/);
+});
+
+test("loadEffectiveState treats a non-boolean or failed analyze response as unknown, not disabled", async () => {
+  const view = await (await import("node:fs/promises")).readFile(new URL("../app/ai-customer-service-auto-analysis-settings-view.tsx", import.meta.url), "utf8");
+  const fn = view.slice(view.indexOf("async function loadEffectiveState"), view.indexOf("export default function"));
+  assert.match(fn, /if \(!response\.ok\) return null;/);
+  assert.match(fn, /if \(typeof auto\?\.enabled !== "boolean"\) return null;/);
+  assert.match(fn, /return \{ enabled: auto\.enabled, backlogEnabled: auto\.backlogEnabled === true \};/);
+});

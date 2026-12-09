@@ -8,18 +8,47 @@ const endpoint = "/api/ai/customer-service-auto-analysis-settings";
 
 const when = (value: string | null) => value ? new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(value)) : "尚未设置";
 
+// The scheduler also honours the CUSTOMER_SERVICE_AUTO_ANALYSIS / _BACKLOG_ANALYSIS env hard
+// override (see auto-analysis-scheduled.ts); this admin switch alone cannot turn the lane back
+// on while the env override is off. /api/customer-service/analyze already folds both gates into
+// one effective state for the customer-service page, so it is reused here instead of exposing a
+// second effective-state surface.
+type EffectiveState = { enabled: boolean; backlogEnabled: boolean } | null;
+
+async function loadEffectiveState(signal: AbortSignal): Promise<EffectiveState> {
+  const response = await fetch("/api/customer-service/analyze", { cache: "no-store", signal });
+  if (!response.ok) return null;
+  const payload = await response.json().catch(() => null) as { autoAnalysis?: { enabled?: unknown; backlogEnabled?: unknown } } | null;
+  const auto = payload?.autoAnalysis;
+  if (typeof auto?.enabled !== "boolean") return null;
+  return { enabled: auto.enabled, backlogEnabled: auto.backlogEnabled === true };
+}
+
 export default function AiCustomerServiceAutoAnalysisSettingsView() {
   const [draft, setDraft] = useState<Config | null>(null);
+  const [effective, setEffective] = useState<EffectiveState>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const load = useCallback(async () => {
     setBusy(true); setError(""); setNotice("");
-    try { setDraft((await requestJson<{ config: Config }>(endpoint)).config); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "客服自动分析开关读取失败"); }
+    const controller = new AbortController();
+    try {
+      const [config, nextEffective] = await Promise.all([
+        requestJson<{ config: Config }>(endpoint).then((result) => result.config),
+        loadEffectiveState(controller.signal).catch(() => null),
+      ]);
+      setDraft(config);
+      setEffective(nextEffective);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "客服自动分析开关读取失败"); }
     finally { setBusy(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  // The env override can only ever turn the lane OFF despite an ON admin switch, never the
+  // reverse (the scheduler requires both the admin switch and the env override), so a mismatch
+  // on an enabled switch unambiguously points at the env override.
+  const envOverridesMain = draft?.autoAnalysisEnabled === true && effective?.enabled === false;
+  const envOverridesBacklog = !envOverridesMain && draft?.autoAnalysisEnabled === true && draft?.backlogEnabled === true && effective?.backlogEnabled === false;
   const save = async (change: Partial<Pick<Config, "autoAnalysisEnabled" | "backlogEnabled">>) => {
     if (!draft || busy) return;
     const next = { ...draft, ...change };
@@ -39,10 +68,13 @@ export default function AiCustomerServiceAutoAnalysisSettingsView() {
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {!draft && !busy && !error && <p>正在加载…</p>}
+    {envOverridesMain && <p role="alert">环境变量 CUSTOMER_SERVICE_AUTO_ANALYSIS 已强制关闭自动分析，此开关当前不生效；需运维调整环境变量后才会生效。</p>}
+    {envOverridesBacklog && <p role="alert">环境变量 CUSTOMER_SERVICE_BACKLOG_ANALYSIS 已强制关闭历史积压分析，此开关当前不生效；需运维调整环境变量后才会生效。</p>}
     {draft && <fieldset disabled={busy}>
       <label className="ai-check-field"><input type="checkbox" checked={draft.autoAnalysisEnabled} onChange={(event) => void save({ autoAnalysisEnabled: event.target.checked, backlogEnabled: event.target.checked ? draft.backlogEnabled : false })} /><span>启用客服自动分析（主开关）</span></label>
       <label className="ai-check-field"><input type="checkbox" checked={draft.backlogEnabled} disabled={busy || !draft.autoAnalysisEnabled} onChange={(event) => void save({ backlogEnabled: event.target.checked })} /><span>同时分析历史积压会话</span></label>
       <small>最近更新：{draft.updatedBy ? `${draft.updatedBy} · ${when(draft.updatedAt)}` : "尚无记录（默认关闭）"}</small>
+      <small>实际生效状态：{effective ? (effective.enabled ? `已生效${effective.backlogEnabled ? "（含历史积压）" : "（不含历史积压）"}` : "未生效") : "未知（读取失败）"}</small>
     </fieldset>}
   </section>;
 }
