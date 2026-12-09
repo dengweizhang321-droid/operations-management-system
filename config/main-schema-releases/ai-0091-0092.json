@@ -1,0 +1,17 @@
+{
+  "version": "teruisi-main-schema-recipe-v1",
+  "additionKind": "AiScheduleThinkingAndCsSwitch",
+  "fromGeneration": 163,
+  "toGeneration": 165,
+  "steps": [
+    "ai_assistant.0091_schedule_thinking_level",
+    "ai_assistant.0092_customer_service_auto_analysis_settings"
+  ],
+  "stepFiles": {
+    "backend/ai_assistant/migrations/0091_schedule_thinking_level.py": "26e6ad00d239a5ef429b4234f413ad7cba2f97fc17f9886f73a2cbe43bdaeb70",
+    "backend/ai_assistant/migrations/0092_customer_service_auto_analysis_settings.py": "34ea7c6c13811f1c2fb9f2a6f27be7a4814a2178b31d35cee8dfcb48604032ba"
+  },
+  "validation": "docs/cs-switch-dingtalk-thinking-20261209/ai-schedule-thinking-cs-switch-checks.json",
+  "validationSha256": "bc391e6a61afce3abe864a86961b68dbf94a030c26c1ae4589c1e2631ad71cff",
+  "codeSha256": "ddf0fba02de6370696cb52f9cf2bdea09b58aff973f551447438a08a32c5d056"
+}
