@@ -1,7 +1,7 @@
 {
   "version": "teruisi-schema-mandatory-code-execution-v1",
-  "checkedAt": "2026-12-09T11:53:38.347994+00:00",
-  "baseCommit": "21d182421344166dd71466e392e8b305e99ea47a",
+  "checkedAt": "2026-12-09T15:00:42.883243+00:00",
+  "baseCommit": "117a41aac3e45d9ba23ca2950024f3b572bc6dfd",
   "productionTouched": false,
   "functionalValidationPerformed": false,
   "fullBackupOrRestorePerformed": false,
@@ -11,8 +11,8 @@
     "powershell-syntax",
     "python-syntax"
   ],
-  "codeSha256": "ddf0fba02de6370696cb52f9cf2bdea09b58aff973f551447438a08a32c5d056",
-  "migrationSha256": "77353e2f6dc0a2a992c74ff51739f7990dc8f3cf8fe4164b71d4a479839884dc",
+  "codeSha256": "ba544c5fc536b2a6028048872ca25f8b932400fb3550ba8c32a713ba995bc0f0",
+  "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
   "sourceFiles": {
     "tools/jd_monitor_preferences_addition.py": "94e93413b02bde911c11cc251c437f9480d8b9b4d1922369c5b29991d9470267",
     "tools/jd_monitor_preferences_catalog.py": "baea5a9392f2fdd623002da3115bac68986e893655c12658152b68c0ae56a383",
@@ -20,11 +20,11 @@
     "tools/jd_logistics_addition.py": "fd50a4d42a86f671b79458964328fd963926f2bc43b4938ab4be07afea48f939",
     "tools/jd_logistics_catalog.py": "7be356058c31b27e9af1c8ebbad000310bb0a0eedb11f841182f67d3f4ca75ec",
     "tools/jd_logistics_catalog.json": "987d06df53af7b53a5d0980f9ac1ad028ab696411785203b3044a9b98622fc59",
-    "tools/postgres_no_key_backup.py": "fe34a9e3f93161ed973ef9c0ad411c930a1571b1705df055d5526810e99cfdba",
-    "tools/integration_release_gate.py": "fb4040a1051510179910ddc3d3bbf2e803a012322e9f2aa27e7c269ab26fc9f2",
-    "tools/bi-app-adopt.ps1": "5d77c5c3f52ff1ecb651cbc3315cc220b6d173b32e19fbb5d8f1e46d6dd589be",
-    "tools/django-local-service.ps1": "6a5d6d2aa70ac1d9dfe1bd47411f9df5aa934815a5a8049d8a5ebb7f761c80a8",
-    "tools/django-postgres-maintenance.ps1": "2b4878e88713dbbba22895a3a96de3e91edc65731f797d285908c219bd18c72f",
+    "tools/postgres_no_key_backup.py": "a1c069f0931d533be1f9baab6af2f1d5d14b393590e83f991efa96b2f82ae76d",
+    "tools/integration_release_gate.py": "9ac5a18338d1be6334ecf55c93c8de9e083278ad0c379b31f6ab61cc895f3b75",
+    "tools/bi-app-adopt.ps1": "a039f72a8d94bfd478f7cbcd4f7ebf0d1a864ec77788e361879d5850541455fe",
+    "tools/django-local-service.ps1": "6b8f3ffdc19e57ff3f9f86a4194aad2f5653c089fcd630745d3450268847bed6",
+    "tools/django-postgres-maintenance.ps1": "9a17ce02f6e1e5f6c8a25d2c5386fb5970cb111586a65116c4dc679a74a1e367",
     "tools/django-inventory-service.ps1": "82f24f409bb0ad93be3fb68699eab79d511b49fa56cba0bc5567f0e913dcef08",
     "tools/ai_schedule_addition.py": "057b3b81bdc1e39a26b5b79a6b4a2a8e49448c52d11ca1e7dd8cc0fa6fc7a8eb",
     "tools/ai_schedule_addition_catalog.py": "9deac08436a81e95e9d58533c99630ec8a0cacfbe12b01204172a10918a3be9b",
@@ -38,7 +38,7 @@
     "tools/jd_product_monitoring_addition.py": "718e1c4d87720fb651f7114f90e599690682aa38c4da46df1413cc77741d6b08",
     "tools/jd_product_monitoring_catalog.py": "ad65e36a5e57bfc29345cfa21dba950d4754143f37358882ec4d4a584a347051",
     "tools/tmall_warehouse_candidate.py": "550525a555b642739f3ac6501ff7400f6be544269c20dc0fdd8d0bb0b79a0f6b",
-    "tools/main-schema-release.mjs": "2cb4a5dfb64472e19cbdf902a04184723a0cf63df08d2bf5e725c98878970a8b",
+    "tools/main-schema-release.mjs": "55db8366581bcf0af71950b1fc8efd0b8c5f8beb0a97b22c7140875aea30c268",
     "backend/teruisi_backend/health.py": "3adeb8f55bc78b6981ee5393db1567997e35309ec7669b2a458945ac98a287ee",
     "tools/integration_migration_plan.py": "94893e1cd60fb2ad693948e8b2d1e686882bc14664310acf7c6b24b8f53a74ec",
     "tools/integration_migration_journal.py": "cd8b857c90ef113f264b8fcbdf024ce88e7a48b75265e0b70bf776c5b02bf8be",
@@ -50,18 +50,18 @@
     "tools/pi_agent_catalog.py": "58ba8e6ecde77734a579e66ae85c1529107c598edf42459d2b07ef08a6567c68",
     "tools/pi_agent_catalog.json": "1e07e1b6dd99385437fe3b9c9691f9aed2c98b1e7fe5189387b68976e7dd4069",
     "tools/pi_agent_candidate.py": "834dfa84b0a8aa24c78e9fb5335c24427652bf17f424a4c9a2dd1e61b43b92da",
-    "tools/publish-prepared-main.mjs": "7c854a90bc69acc296c2156273c14c280f3fea8407027d9a69b376d788b95727",
+    "tools/publish-prepared-main.mjs": "fea31da6260968f1bf6f1a6fbaf71c71c730df8004ad12e324fc252b80c23bb4",
     "tools/pi_agent_prepare_runtime.py": "818bf6bc1ebbcef27576a4156312f85c94ca132f46cf8f8ad3a9ad7d7714410f",
     "tools/django-ai.ps1": "0a0bacfc9b97fa365352c878670f269afd49da6a333f02849e74b21a51abfe51",
     "tools/publish-main-command.mjs": "b711a41c401e7619e175347e6ba3490e5d5655d5dca5c9dc840ac345b8a7bfc7",
     "tools/manual-maintenance-start.ps1": "a7ab01a0136cb43aa66d0ce5d289f51bae694a8e62568d5582f3b351fd42bfc9",
     "tools/manual-maintenance-lock.psm1": "70041d738f8e076cc13b8391aaf3a31bcf15399ccfef81fdeb4f7d88f9411476",
-    "tools/manual-maintenance-continuation.mjs": "9e3588d5b22101993a9eb6f6682e6514fc6f67c9af6fb588b5ad82eddd796eaa",
+    "tools/manual-maintenance-continuation.mjs": "b7a61d5db1665994ebe53bc96715282623e9f6f32c5e123d015dce30fcd9ffa1",
     "tools/manual-maintenance-continuation.ps1": "359890e622739c501bf9cd6ab525a66aa280077f54d847847e2417f9c69c63a5",
     "backend/ai_assistant/pi_health.py": "2c830812f5715366d5be56a432928cd51d39167cd295b54c85eb5cfb1a22c047",
     "backend/ai_assistant/pi_models.py": "0fcbcf59983c80ec102612938893486d64e8d0948f3659082d25e01356741343",
-    "backend/ai_assistant/database_contract.py": "7940ecb1a4efac2d73366d81cb4d7757172a8f529c17a07e984d4c754d4e966e",
-    "backend/ai_assistant/table_manifest.py": "eb2465c5c11ecc1ad5a5f2492718bea50d3751aff7e135927e7cdf7eeef6df26",
+    "backend/ai_assistant/database_contract.py": "5b422fa30b03ce711d03717412833d066368f754f8359d4ac318a1633b604608",
+    "backend/ai_assistant/table_manifest.py": "73393e1ea5d8812bd2cd495019d9976d70a326676b7c39f9b22f5d42741d2225",
     "backend/ai_assistant/pi_worker.py": "6992bfccbd38adc4f655a013a77838c46160b98342f131aab438fa2e7a034eba",
     "backend/ai_assistant/pi_service.py": "f1fea2f47f8075580b26f026d3b238a0e75d01193e26fa4dc82cc3ee698104f0",
     "backend/ai_assistant/pi_gateway.py": "750f28bfa87949215202f2650fd71382e2fabbfe3b342b07667a5c99d0322953",
@@ -143,27 +143,27 @@
     "tools/ai_schedule_thinking_cs_switch_candidate.py": "cb4336e503081a8df73d5799d6bedbfb3ff573f9e3cc6acb88024d6683f91f59",
     "backend/ai_assistant/migrations/0091_schedule_thinking_level.py": "26e6ad00d239a5ef429b4234f413ad7cba2f97fc17f9886f73a2cbe43bdaeb70",
     "backend/ai_assistant/migrations/0092_customer_service_auto_analysis_settings.py": "34ea7c6c13811f1c2fb9f2a6f27be7a4814a2178b31d35cee8dfcb48604032ba",
-    "backend/ai_assistant/dingtalk_models.py": "8179bb4bf1cac29cc20158e4b88956119d41d517a1250d916d64913977259e53",
-    "backend/ai_assistant/models.py": "0bcd10581f5b5d510cecbc55a807f7a35cca6fe3a25b3703c397aea041e137a9",
-    "backend/ai_assistant/health.py": "1e17f7687ebb8725a6fad85366dbe48b1af1141b88e3cb734a0616549eae1056",
+    "backend/ai_assistant/dingtalk_models.py": "3986c3b3fbb7f31d5a9629f90ec88ec238d451df186e168491db4fb2a2d75871",
+    "backend/ai_assistant/models.py": "3c748ed49860afaeac91ff8dd6cb2eaaccc59cae6291c2a1caf8d9577b98f53e",
+    "backend/ai_assistant/health.py": "c13d49cbfa6dcb61bf603439f3ef7412fa94f9b08695ea4c06280627d3cd5f1c",
     "backend/ai_assistant/customer_service_auto_analysis_settings.py": "f236057c0c51a4185b46ed6b98b56a5c126ba4eb66d87b24ae4084d13e7a1cdb",
     "backend/ai_assistant/dingtalk_schedules.py": "76e4cbd9ad8c051e02919966980c4e7a940a5635125669eb23f5a7258ce16906",
-    "backend/ai_assistant/views.py": "63f26a301632962181b45ea934998094eee3b447f18672aea97b1f89daddd4c3"
+    "backend/ai_assistant/views.py": "0cbd21d08212c79b743342f711dd7d66942f7df5a637f29ecd5a076fc058f38f"
   },
   "supplementalSourceFiles": {
     "backend/teruisi_backend/settings.py": "5dfbce87a44d8c972deeb4b3e1b93fde9b57cabb41051d29318d79db952674ea",
-    "tools/check_schema_code_digest.py": "2f8dc82c7bdc8401c551c6c62253696645f8162357c1f5253ab39ca7a6d33ef9",
+    "tools/check_schema_code_digest.py": "18f6961f8d6cf77648254c283ea568a0b8f20d0a00273c5ea13696c7144cf6ec",
     "tools/check_catalog_baselines.py": "59aa5c75e02232d0cdf6df51b48dc2c93f7f6550af6bb0350e5f7cd642ca2a90",
-    "tools/manual-maintenance-continuation.mjs": "9e3588d5b22101993a9eb6f6682e6514fc6f67c9af6fb588b5ad82eddd796eaa",
-    "tools/postgres_no_key_backup.py": "fe34a9e3f93161ed973ef9c0ad411c930a1571b1705df055d5526810e99cfdba",
-    "tests/schema-addition-enumeration-consistency.test.mjs": "4d05a5066a4d6bda051843a15efdc97ab7982211fbebe4534ef4414f63ab6ce1",
-    "tests/main-schema-release.test.mjs": "1a78029c5fe46e435c8d6e5b70cc678a548cd751a8e5b9c74d73453943af3051",
-    "tests/manual-maintenance-continuation.test.mjs": "7d4a7c188a0d60ece782ae4fff81867078dd568555189c3ac605a341742e18c1",
+    "tools/manual-maintenance-continuation.mjs": "b7a61d5db1665994ebe53bc96715282623e9f6f32c5e123d015dce30fcd9ffa1",
+    "tools/postgres_no_key_backup.py": "a1c069f0931d533be1f9baab6af2f1d5d14b393590e83f991efa96b2f82ae76d",
+    "tests/schema-addition-enumeration-consistency.test.mjs": "8c66d075924c9aebe915d24060b41d95c18243c11c3924dd9be3f6fcb07679e0",
+    "tests/main-schema-release.test.mjs": "e35e6f72e2f45e57d1b6589da2a4efcf161388c4982932f30d0ac5745c4e821c",
+    "tests/manual-maintenance-continuation.test.mjs": "ce7d3f954dea8547ae1a5a0cbea390872f3b33a48813ba7db463d7b18c329a95",
     "tests/ai165-acl-catalog-boundary.py": "3871a4f17fae82a6473cc573ac0d280462a88540564459c69da58258a54318fa",
     "tools/ai_schedule_thinking_cs_switch_rehearsal.py": "119759be24e1e2f9e77b72d220da921a1d4516891a5c823d38315ea4a7aaa02c",
     "tools/ai_schedule_addition_catalog.py": "9deac08436a81e95e9d58533c99630ec8a0cacfbe12b01204172a10918a3be9b",
-    "tools/publish-prepared-main.mjs": "7c854a90bc69acc296c2156273c14c280f3fea8407027d9a69b376d788b95727",
-    "docs/cs-switch-dingtalk-thinking-20261209/run-mandatory-checks.py": "8c3003d250ffb9c1294580ab1ddb219428d7519a1093cc35fa4708c4b0e2d6a5"
+    "tools/publish-prepared-main.mjs": "fea31da6260968f1bf6f1a6fbaf71c71c730df8004ad12e324fc252b80c23bb4",
+    "docs/cs-switch-dingtalk-thinking-20261209/run-mandatory-checks-165-rebind.py": "bf18b99a9e930345d90cc2fe40bdfee577a154ba5d16b8d5731db29b817f4acd"
   },
   "syntax": {
     "python": {
@@ -276,7 +276,7 @@
         "tools/check_catalog_baselines.py",
         "tests/ai165-acl-catalog-boundary.py",
         "tools/ai_schedule_thinking_cs_switch_rehearsal.py",
-        "docs/cs-switch-dingtalk-thinking-20261209/run-mandatory-checks.py"
+        "docs/cs-switch-dingtalk-thinking-20261209/run-mandatory-checks-165-rebind.py"
       ]
     },
     "node": {
@@ -328,7 +328,7 @@
     "fromGeneration": 163,
     "toGeneration": 165,
     "baselineCommit": "edb73b60",
-    "migrationSha256": "77353e2f6dc0a2a992c74ff51739f7990dc8f3cf8fe4164b71d4a479839884dc",
+    "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
     "stepFiles": {
       "backend/ai_assistant/migrations/0091_schedule_thinking_level.py": "26e6ad00d239a5ef429b4234f413ad7cba2f97fc17f9886f73a2cbe43bdaeb70",
       "backend/ai_assistant/migrations/0092_customer_service_auto_analysis_settings.py": "34ea7c6c13811f1c2fb9f2a6f27be7a4814a2178b31d35cee8dfcb48604032ba"
@@ -337,7 +337,8 @@
       "backend/ai_assistant/migrations/0091_schedule_thinking_level.py",
       "backend/ai_assistant/migrations/0092_customer_service_auto_analysis_settings.py"
     ],
-    "graphMigrationNodes": 165,
+    "graphMigrationNodes": 166,
+    "scoped165GraphMigrationNodes": 165,
     "operations": {
       "ai_assistant.0091_schedule_thinking_level": [
         "AddField",
@@ -350,7 +351,11 @@
     },
     "modelsMatchMigrationState": true,
     "databaseContacted": false,
-    "installedParentVerified": false
+    "installedParentVerified": false,
+    "laterGenerationMigrationsExcludedFromScope": [
+      "backend/ai_assistant/migrations/0093_web_search_settings.py"
+    ],
+    "scoped165DeltaSha256": "77353e2f6dc0a2a992c74ff51739f7990dc8f3cf8fe4164b71d4a479839884dc"
   },
   "jsonSyntax": {
     "status": "passed",
@@ -374,5 +379,5 @@
       "tools/ai_unified_tasks_catalog.json"
     ]
   },
-  "executionScriptSha256": "8c3003d250ffb9c1294580ab1ddb219428d7519a1093cc35fa4708c4b0e2d6a5"
+  "executionScriptSha256": "bf18b99a9e930345d90cc2fe40bdfee577a154ba5d16b8d5731db29b817f4acd"
 }

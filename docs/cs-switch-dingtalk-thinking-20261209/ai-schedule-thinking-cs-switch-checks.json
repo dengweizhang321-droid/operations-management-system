@@ -1,7 +1,7 @@
 {
   "version": "ai-schedule-thinking-cs-switch-mandatory-code-checks-v1",
   "status": "code-checked",
-  "checkedAt": "2026-12-09T11:53:38.347994+00:00",
+  "checkedAt": "2026-12-09T15:00:42.883243+00:00",
   "productionTouched": false,
   "functionalValidationPerformed": false,
   "fullBackupOrRestorePerformed": false,
@@ -19,8 +19,8 @@
     "ai_assistant.0091_schedule_thinking_level",
     "ai_assistant.0092_customer_service_auto_analysis_settings"
   ],
-  "codeSha256": "ddf0fba02de6370696cb52f9cf2bdea09b58aff973f551447438a08a32c5d056",
-  "migrationSha256": "77353e2f6dc0a2a992c74ff51739f7990dc8f3cf8fe4164b71d4a479839884dc",
+  "codeSha256": "ba544c5fc536b2a6028048872ca25f8b932400fb3550ba8c32a713ba995bc0f0",
+  "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
   "checks": [
     "migration-closure",
     "node-syntax",
@@ -29,10 +29,10 @@
   ],
   "evidence": {
     "path": "docs/cs-switch-dingtalk-thinking-20261209/ai-schedule-thinking-cs-switch-execution.json",
-    "sha256": "882a1e21fbe13a089e7c3c3ee93cd56355e9017131e86bc346224941454fc6cc"
+    "sha256": "43cdf32aa1899ce3dd7fefcac9b783ca40ab6b2f2facc7356e69902a43a858fe"
   },
   "rehearsalEvidence": {
     "path": "docs/cs-switch-dingtalk-thinking-20261209/rehearsal-result.json",
-    "sha256": "d171aed2cb118e685cc457e411aa63db2339f42e6d172bbebc111d293192614c"
+    "sha256": "16e8d257511b103e22741825b74487913a0895ffd42a4c8410cc871bf7374dcd"
   }
 }
