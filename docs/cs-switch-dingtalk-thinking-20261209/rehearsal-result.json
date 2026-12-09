@@ -25,10 +25,10 @@
     "port": 55552,
     "serverVersionNumber": 170011
   },
-  "applyStepsSeconds": 3.0,
-  "totalSeconds": 42.484,
+  "applyStepsSeconds": 2.969,
+  "totalSeconds": 45.25,
   "syntheticScheduleRows": 5,
-  "migrationSha256": "77353e2f6dc0a2a992c74ff51739f7990dc8f3cf8fe4164b71d4a479839884dc",
+  "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
   "catalogSha256": "775b3079b5f23e0e4f58347fc4709dfbbaddf8c115e2a5696e58e92c53322830",
   "cleanup": {
     "started": true,
