@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from .protocol import encode, workspace_key
+from .protocol import decode, encode, workspace_key
 from .server import Broker, Ledger, Session
 from .workspace import init_ledger, value_get, value_set
 
@@ -121,6 +121,11 @@ class PrewarmCreateTestCase(unittest.TestCase):
         # calls) -- bound for real so review-fix tests (item 6) can assert
         # on it directly.
         broker.workspace_unresolved = Broker.workspace_unresolved.__get__(broker, Broker)
+        # _resolve_unknown_prewarm_dispose (review round 6, F1/F2) is the
+        # exact logic PrewarmDisposeLedgerUnknownReviewFixTests exercises,
+        # called from execute()'s own dispose branch -- bound for real,
+        # same technique as the two methods above.
+        broker._resolve_unknown_prewarm_dispose = Broker._resolve_unknown_prewarm_dispose.__get__(broker, Broker)
         return broker, existing_containers, managed_ids
 
     def job(self, **overrides):
@@ -753,6 +758,12 @@ class PrewarmDisposeLedgerUnknownReviewFixTests(PrewarmCreateTestCase):
                 "SELECT status FROM commands WHERE operation=? AND command=?",
                 (dispose_job['operationId'], 'dispose')).fetchone()[0]
         self.assertEqual(status, 'complete')
+        # F2: the re-run is recorded as a ledger.event, not just silently
+        # discarded -- an audit trail for exactly this narrow exception.
+        with broker.ledger.lock:
+            kinds = [decode(raw)['type'] for _, raw in broker.ledger.db.execute(
+                "SELECT event_seq,record FROM events WHERE workspace=?", (session.key,)).fetchall()]
+        self.assertIn('prewarm_cleanup_dispose_unknown_rerun', kinds)
 
     def test_unknown_dispose_on_a_prompted_prewarm_still_fails_closed(self):
         broker, containers, _ = self.make_broker()
@@ -809,3 +820,181 @@ class PrewarmDisposeLedgerUnknownReviewFixTests(PrewarmCreateTestCase):
                 "SELECT status FROM commands WHERE operation=? AND command=?",
                 (other_job['operationId'], 'dispose')).fetchone()[0]
         self.assertEqual(other_status, 'unknown')
+
+
+@patch.object(Session, 'image_labels', lambda self: IMAGE_LABELS)
+@patch.object(Session, 'start', lambda self, labels=None: None)
+class PrewarmDisposeUnknownRunnerRestartReviewFixTests(PrewarmCreateTestCase):
+    """Review fix round 6 (F1): round 5's own in-memory-only version of the
+    dispose-unknown exception (PrewarmDisposeLedgerUnknownReviewFixTests
+    above) only ever checked self.sessions.get(key) -- so it never fired
+    at all for the one case it was actually meant to also cover: the
+    Runner itself restarting mid-dispose. dispose's own command branch
+    persists phase='disposed' before its own `rm --force`, and
+    rebuild_unknown_references() never loads a 'disposed' row back into
+    self.sessions, so after a restart self.sessions.get(key) is always
+    None for a workspace that was already disposed (or marked unknown)
+    before the crash. These tests exercise the persisted-row fallback
+    directly, with no in-memory Session object at all for the target
+    workspace.
+    """
+
+    def _dispose_job(self, create_job, *, seq=1):
+        return {**create_job, 'operationId': 'op-' + uuid.uuid4().hex, 'command': 'dispose', 'payload': {}, 'seq': seq}
+
+    def _seed_unknown_dispose_row(self, broker, workspace_key_value, dispose_job):
+        real_digest = hashlib.sha256(encode(dispose_job)).hexdigest()
+        with broker.ledger.lock, broker.ledger.db:
+            broker.ledger.db.execute(
+                "INSERT INTO commands (operation,command,digest,status,workspace) VALUES (?,?,?,?,?)",
+                (dispose_job['operationId'], 'dispose', real_digest, 'unknown', workspace_key_value))
+
+    def _seed_persisted_row(self, broker, key, *, container, container_id, image, status='disposed', seq=0, prewarm_unprompted=True):
+        identity_payload = {'ownerId': 'fixture@example.invalid', 'conversationId': 'conv-' + uuid.uuid4().hex, 'epoch': 1, 'generation': 1}
+        with broker.ledger.lock, broker.ledger.db:
+            broker.ledger.db.execute(
+                'INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?)',
+                (key, encode(identity_payload), container, container + '-workspace', status, seq, container_id, image))
+            # The prewarm create() that originally built this session (in
+            # every caller of this helper) already set prewarmUnprompted
+            # True on it -- explicitly clear it here for the
+            # prewarm_unprompted=False case instead of merely skipping the
+            # write, or that earlier True would silently survive untouched.
+            if prewarm_unprompted:
+                broker.ledger.db.execute(
+                    "INSERT OR REPLACE INTO workspace_values VALUES (?,?,?)",
+                    (key, 'prewarmUnprompted', encode(True)))
+            else:
+                broker.ledger.db.execute(
+                    "DELETE FROM workspace_values WHERE workspace=? AND name='prewarmUnprompted'", (key,))
+
+    def test_restart_with_no_in_memory_session_still_resolves_an_unprompted_disposed_row(self):
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        key = session.key
+        container, container_id, image = session.container, session.container_id, session.image
+        # Simulate the Runner's own crash-and-restart: the in-memory Session
+        # is gone (a fresh process never built one for this workspace), but
+        # the persisted 'disposed' row and prewarmUnprompted marker survive,
+        # and the container itself is still present (the crash happened
+        # between save_session('disposed') and the `rm --force`).
+        del broker.sessions[key]
+        self._seed_persisted_row(broker, key, container=container, container_id=container_id, image=image, status='disposed', seq=0)
+        dispose_job = self._dispose_job(create_job)
+        self._seed_unknown_dispose_row(broker, key, dispose_job)
+        self.assertIn(container, containers)
+        with self.assertRaisesRegex(ValueError, 'session_unavailable'):
+            Broker.execute(broker, dispose_job)
+        # The container the crashed dispose never finished removing must
+        # still end up gone, verified absent, before the retry is allowed
+        # to resolve as session_unavailable.
+        self.assertNotIn(container, containers)
+        with broker.ledger.lock:
+            status = broker.ledger.db.execute(
+                "SELECT status FROM commands WHERE operation=? AND command=?",
+                (dispose_job['operationId'], 'dispose')).fetchone()[0]
+        self.assertEqual(status, 'rejected')
+        # F2: this persisted-row fallback path records the same audit
+        # event as the in-memory path -- no live Session object is needed
+        # for Ledger.event() to accept the call (job carries IDENTITY).
+        with broker.ledger.lock:
+            kinds = [decode(raw)['type'] for _, raw in broker.ledger.db.execute(
+                "SELECT event_seq,record FROM events WHERE workspace=?", (key,)).fetchall()]
+        self.assertIn('prewarm_cleanup_dispose_unknown_rerun', kinds)
+
+    def test_restart_with_unknown_persisted_status_also_resolves(self):
+        # rebuild_unknown_references()'s own 'unknown' branch (server.py
+        # ~718-734) *does* reload an 'unknown' row back into self.sessions
+        # at startup in the real Runner -- but only when that row's own
+        # container still exists in managed_containers(); if the container
+        # itself is also gone by the time the Runner restarts (the crash
+        # happened after `rm --force` succeeded but before the ledger row
+        # was ever updated past 'disposed'... impossible, since 'disposed'
+        # is written before `rm`), the row can still be 'unknown' with no
+        # in-memory session for workspaces that reached 'unknown' through
+        # a completely different path. This asserts the fallback does not
+        # require 'disposed' specifically -- 'unknown' persisted status
+        # with prewarmUnprompted and last_seq==0 resolves the same way.
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        key = session.key
+        container, container_id, image = session.container, session.container_id, session.image
+        del broker.sessions[key]
+        self._seed_persisted_row(broker, key, container=container, container_id=container_id, image=image, status='unknown', seq=0)
+        dispose_job = self._dispose_job(create_job)
+        self._seed_unknown_dispose_row(broker, key, dispose_job)
+        with self.assertRaisesRegex(ValueError, 'session_unavailable'):
+            Broker.execute(broker, dispose_job)
+        self.assertNotIn(container, containers)
+
+    def test_restart_with_real_prompt_history_still_fails_closed(self):
+        # last_seq>0 (a real prompt ran before the crash) must never be
+        # swept up by this fallback even though the row is 'disposed' and
+        # prewarmUnprompted happens to still be set from before that
+        # prompt -- the exception is for an environment that never carried
+        # any business-visible state, not merely one that is currently
+        # marked unprompted.
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        key = session.key
+        container, container_id, image = session.container, session.container_id, session.image
+        del broker.sessions[key]
+        self._seed_persisted_row(broker, key, container=container, container_id=container_id, image=image, status='disposed', seq=5)
+        dispose_job = self._dispose_job(create_job)
+        self._seed_unknown_dispose_row(broker, key, dispose_job)
+        with self.assertRaisesRegex(ValueError, 'operation_unknown'):
+            Broker.execute(broker, dispose_job)
+        self.assertIn(container, containers)
+
+    def test_restart_without_prewarm_unprompted_marker_still_fails_closed(self):
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        key = session.key
+        container, container_id, image = session.container, session.container_id, session.image
+        del broker.sessions[key]
+        self._seed_persisted_row(broker, key, container=container, container_id=container_id, image=image,
+            status='disposed', seq=0, prewarm_unprompted=False)
+        dispose_job = self._dispose_job(create_job)
+        self._seed_unknown_dispose_row(broker, key, dispose_job)
+        with self.assertRaisesRegex(ValueError, 'operation_unknown'):
+            Broker.execute(broker, dispose_job)
+        self.assertIn(container, containers)
+
+    def test_restart_fails_closed_when_container_cannot_be_verified_absent(self):
+        broker, containers, _ = self.make_broker()
+        create_job = self.create_job(prewarm=True)
+        with patch.object(Session, 'bind', lambda self, *a, **k: None):
+            session = Broker.create(broker, create_job)
+        key = session.key
+        container, container_id, image = session.container, session.container_id, session.image
+        del broker.sessions[key]
+        self._seed_persisted_row(broker, key, container=container, container_id=container_id, image=image, status='disposed', seq=0)
+        dispose_job = self._dispose_job(create_job)
+        self._seed_unknown_dispose_row(broker, key, dispose_job)
+        # rm never actually removes it (simulates a docker daemon that
+        # accepts the rm call but the container is somehow still present
+        # afterwards -- the same unverified-removal shape the existing
+        # create()-side fixture covers).
+        real_docker_command = broker.docker_command
+        def stuck_docker_command(args, raw=None, timeout=15, maximum=None):
+            if args[0] == 'rm':
+                return b''  # accepted, but never actually discarded below
+            return real_docker_command(args, raw=raw, timeout=timeout, maximum=maximum)
+        broker.docker_command = stuck_docker_command
+        with self.assertRaisesRegex(ValueError, 'operation_unknown'):
+            Broker.execute(broker, dispose_job)
+        # Row left exactly as it was: still 'unknown', never resolved.
+        with broker.ledger.lock:
+            status = broker.ledger.db.execute(
+                "SELECT status FROM commands WHERE operation=? AND command=?",
+                (dispose_job['operationId'], 'dispose')).fetchone()[0]
+        self.assertEqual(status, 'unknown')
+        self.assertIn(container, containers)

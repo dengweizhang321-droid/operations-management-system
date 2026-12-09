@@ -122,6 +122,28 @@ class Ledger:
                     raise ValueError("operation_payload_changed")
                 if old[1] in {"unknown", "dispatching"}:
                     raise ValueError("operation_unknown")
+                if old[1] == "discarded":
+                    # Round 6 (F1/F2): the only row this status is ever
+                    # written to by the same (operation,command) key a
+                    # caller can still resend is the narrow prewarm-dispose
+                    # exception below (_resolve_unknown_prewarm_dispose) --
+                    # every other 'discarded' write in this module targets
+                    # an abandoned operationId nothing ever re-sends. That
+                    # row carries no valid cached result (result is still
+                    # NULL; it was never 'complete'/'rejected'), so it must
+                    # never be replayed via decode(old[2]) below -- fall
+                    # through to a fresh reservation instead, the same as
+                    # a first-ever reserve() for this key. The conditional
+                    # UPDATE (not INSERT, since the primary key row already
+                    # exists) still only ever flips exactly one such row
+                    # from 'discarded' to 'dispatching' -- a concurrent
+                    # second reserve() for the same key still finds
+                    # 'dispatching' and still fails closed with
+                    # operation_unknown, preserving the usual single-flight
+                    # guarantee.
+                    self.db.execute("UPDATE commands SET status='dispatching' WHERE operation=? AND command=? AND status='discarded'",
+                        (job['operationId'],job['command']))
+                    return None
                 return decode(old[2])
             self.db.execute("INSERT INTO commands (operation,command,digest,status,workspace) VALUES (?,?,?,?,?)",
                 (job['operationId'],job['command'],digest,'dispatching',workspace_key(job)))
@@ -1446,6 +1468,131 @@ print(json.dumps(result))
             session.bind(session.gateway,metadata)
         session.phase='idle'
 
+    def _resolve_unknown_prewarm_dispose(self,job):
+        """Review fix round 5 (R1), extended round 6 (F1/F2): Ledger.
+        reserve()'s own unconditional "status in {unknown,dispatching} ->
+        operation_unknown" gate (its own docstring/call site in execute(),
+        below) would otherwise reject *any* retry of a dispose whose own
+        ledger row went 'unknown' (this broker crashing/restarting
+        mid-dispose, or any other command-layer exception between the
+        ledger marking 'dispatching' and ever reaching 'complete'/
+        'rejected') -- including Django's own narrow, documented retry for
+        exactly this shape (pi_worker._resolve_stuck_prewarm_cleanup_
+        dispose, backend/ai_assistant). Without this, that retry always
+        got operation_unknown back before ever reaching execute()'s own
+        session/session_unavailable dispatch logic, and the user's real
+        first prompt still froze.
+
+        Round 6 correction (F1): round 5's own version of this exception
+        only ever checked self.sessions.get(key) -- the in-memory Session
+        registry -- so it never fired at all for the one case it was
+        actually meant to also cover: the Runner itself restarting mid-
+        dispose. dispose's own command branch (below) sets phase=
+        'disposed' and persists that *before* its own `rm --force`, and
+        rebuild_unknown_references()'s own two passes (this class, above)
+        never load a 'disposed' row back into self.sessions at all (its
+        first pass only visits rows whose container still exists in
+        managed_containers(), and a disposed row's container is usually
+        already gone; its second pass only adopts 'stopped'/'unknown').
+        So after a restart, self.sessions.get(key) is always None for a
+        workspace that was already disposed (or marked unknown) before
+        the crash, and the round 5 exception could never reach it.
+
+        Fixed by falling back to the *persisted* ledger `sessions` row
+        (and workspace_values) directly -- by raw columns, never requiring
+        a live Session object -- whenever no in-memory session exists.
+        Narrowly re-opens *only* a dispose whose cached `commands` row is
+        already 'unknown' AND whose workspace (live or persisted) is an
+        unprompted prewarm: workspace_values still carries
+        prewarmUnprompted, and last_seq==0.
+
+        IMPORTANT -- last_seq==0 alone is not, on its own, proof that the
+        environment carries no business-visible state: workspace controls
+        such as file_write/terminal_create/bash never advance last_seq at
+        all (only a real `prompt` command does -- control() dispatches are
+        a completely separate code path in workspace.py). This exception
+        is safe here only because of a Django-side invariant this function
+        relies on and never re-verifies on its own: pi_worker.
+        cleanup_idle_unprompted_prewarm_sessions (the only caller whose
+        own retry, pi_worker._resolve_stuck_prewarm_cleanup_dispose, ever
+        exercises this exact path) only ever selects a session for
+        disposal when its current generation carries no PiFile, no
+        PiControl, and no initialized PiWorkspace row at all, and bumps
+        that session's own generation to a new value in the *same*
+        transaction that admits it for disposal -- so by the time any
+        dispose (first attempt or this retry) ever reaches the Runner for
+        that operation, Django itself has already durably recorded that
+        this exact generation was never touched by any workspace control
+        either. last_seq==0 here is read only as the Runner-side half of
+        that same already-established fact (a real prompt never ran),
+        not as independent proof on its own.
+
+        When the container (verified by persisted name and id, not only
+        whichever happens to still be known) cannot be confirmed absent --
+        rm --force itself fails, or the container still exists afterwards
+        -- this leaves the ledger row exactly as it was and lets
+        Ledger.reserve() fail closed with operation_unknown, same as
+        before this fix for a genuinely unresolved case.
+
+        Entirely a no-op (changes nothing, raises nothing) for every
+        other shape: no cached dispose row, a cached row that is not
+        'unknown', no persisted workspace_values match, or a workspace
+        that ever had a real prompt (last_seq>0, live or persisted).
+        """
+        from .workspace import value_get
+        key=workspace_key(job)
+        # Round 6 (F2): the whole check-verify-resolve sequence now runs
+        # under self.lock (the same broker-wide lock the ordinary dispose
+        # command branch below already holds across its own docker_command
+        # calls, not ledger.lock, which is reserved for brief SQLite-only
+        # critical sections) -- never two separate ledger.lock acquisitions
+        # racing an unguarded window between a check and a write.
+        with self.lock:
+            with self.ledger.lock:
+                cached=self.ledger.db.execute(
+                    'SELECT status FROM commands WHERE operation=? AND command=?',(job['operationId'],'dispose')).fetchone()
+            if not cached or cached[0]!='unknown':
+                return
+            session=self.sessions.get(key)
+            if session is not None:
+                last_seq,prewarm_unprompted=session.last_seq,value_get(session,'prewarmUnprompted')
+                container_name,container_id=session.container,session.container_id
+            else:
+                with self.ledger.lock:
+                    row=self.ledger.db.execute(
+                        'SELECT container,status,seq,container_id FROM sessions WHERE workspace=?',(key,)).fetchone()
+                    prewarm_value=self.ledger.db.execute(
+                        "SELECT value FROM workspace_values WHERE workspace=? AND name='prewarmUnprompted'",(key,)).fetchone()
+                if row is None or row[1] not in {'disposed','unknown'}:
+                    return
+                container_name,last_seq,container_id=row[0],row[2],row[3]
+                prewarm_unprompted=decode(prewarm_value[0]) if prewarm_value else False
+            if last_seq!=0 or not prewarm_unprompted:
+                return
+            if container_id and self.container_exists(container_id,by_id=True) or self.container_exists(container_name):
+                try:
+                    self.docker_command(['rm','--force',container_name])
+                except Exception:
+                    return
+                if self.container_exists(container_name) or (container_id and self.container_exists(container_id,by_id=True)):
+                    # Verification failed: leave the stuck row exactly as
+                    # it was and let Ledger.reserve() fail closed below.
+                    return
+            with self.ledger.lock,self.ledger.db:
+                self.ledger.db.execute(
+                    "UPDATE commands SET status='discarded' WHERE operation=? AND command=? AND status='unknown'",(job['operationId'],'dispose'))
+            # Round 6 (F2): kept as an audit row (ledger.event's own INSERT),
+            # never a bare DELETE -- records that the first dispose attempt
+            # for this exact operation ended unknown and was re-run under
+            # the narrow prewarm exception above, same as every other
+            # control-plane outcome this module already records this way.
+            # Ledger.event() only ever reads `session.key` off its first
+            # argument when `job` (its own third argument) is supplied
+            # explicitly, as it is here -- a bare SimpleNamespace carrying
+            # just that one attribute is enough, no live Session required.
+            from types import SimpleNamespace as _EventSessionStandIn
+            self.ledger.event(_EventSessionStandIn(key=key), {'type':'prewarm_cleanup_dispose_unknown_rerun'}, job=job)
+
     def execute(self,job):
         validate_command(job)
         command,payload=job['command'],job['payload']
@@ -1457,44 +1604,7 @@ print(json.dumps(result))
             if job['seq']<session.last_seq:raise ValueError('stale_sequence')
             return dispatch(session,job)
         if command=='dispose':
-            # Review fix round 5 (R1): Ledger.reserve()'s own unconditional
-            # "status in {unknown,dispatching} -> operation_unknown" gate
-            # (its own docstring/call sites below) would otherwise reject
-            # *any* retry of a dispose whose own ledger row went 'unknown'
-            # (this broker crashing/restarting mid-dispose, or any other
-            # command-layer exception between the ledger marking
-            # 'dispatching' and ever reaching 'complete'/'rejected') --
-            # including Django's own narrow, documented retry for exactly
-            # this shape (pi_worker._resolve_stuck_prewarm_cleanup_dispose,
-            # backend/ai_assistant). Without this, that retry always got
-            # operation_unknown back before ever reaching this method's own
-            # session/session_unavailable logic below, and the user's real
-            # first prompt still froze -- the fix round 4 commit claimed
-            # covered this exact case, but did not actually reach it.
-            #
-            # Narrowly re-opens *only* a dispose whose cached row is
-            # already 'unknown' AND whose workspace is an unprompted
-            # prewarm: prewarmUnprompted still set, and last_seq==0 (the
-            # only thing that ever advances it is a real `prompt` command,
-            # which is also the only command that ever imports a file into
-            # the workspace -- so last_seq==0 already implies no imported
-            # file exists, without needing a separate file-count check).
-            # Disposing an environment with no business-visible state at
-            # all is safe to attempt again no matter how the previous
-            # attempt's own outcome was lost. Every other unknown command
-            # (dispose on a real, prompted environment; create; prompt;
-            # skills; anything else) is completely untouched by this
-            # branch and keeps today's fail-closed operation_unknown.
-            from .workspace import value_get
-            with self.ledger.lock:
-                cached_status=self.ledger.db.execute(
-                    'SELECT status FROM commands WHERE operation=? AND command=?',(job['operationId'],'dispose')).fetchone()
-            if cached_status and cached_status[0]=='unknown':
-                session=self.sessions.get(workspace_key(job))
-                if session is not None and session.last_seq==0 and value_get(session,'prewarmUnprompted'):
-                    with self.ledger.lock,self.ledger.db:
-                        self.ledger.db.execute(
-                            "DELETE FROM commands WHERE operation=? AND command=?",(job['operationId'],'dispose'))
+            self._resolve_unknown_prewarm_dispose(job)
         if command not in {'state','gateway_response'}:
             cached=self.ledger.reserve(job)
             if cached is not None:
@@ -1643,6 +1753,20 @@ print(json.dumps(result))
             except Exception:unsafe+=1
         from .codex import CodexSession
         return {'version':1,'image':self.image,'sourceSha256':source_digest(),'namespace':self.namespace,
+            # Release-order safety (backend-driven pre-warm): advertises that
+            # this Runner's own create() understands payload.prewarm (and
+            # never requires payload.gateway for a prewarm create). Django's
+            # execute_prewarm (ai_assistant/pi_worker.py) checks this exact
+            # field before ever dispatching an environment:prewarm create,
+            # so a combined release that deploys new Django ahead of a Runner
+            # upgrade (tools/publish-prepared-main.mjs's own apply order --
+            # DeployApp before UpgradePi) never sends prewarm:true to an old
+            # Runner that would otherwise crash on job['payload']['gateway']
+            # and leave the workspace stuck 'unknown' for the user's real
+            # first prompt. An old Runner's health() response has no
+            # 'capabilities' key at all, which the capability check below
+            # treats the same as 'prewarm' being absent.
+            'capabilities':['prewarm'],
             'activeCount':sum(s.phase in {'dispatching','accepted','running','settling','creating','updating','freezing','reclaiming'} or self.workspace_active(s) for s in self.sessions.values()),
             'unresolvedCount':len(unknown),'unsafeUnknownCount':unsafe,'unknownStoppedVerifiedCount':safe,'closing':getattr(self,'closing',False),
             # Contract 3.1/7.3 (user decision): PreparePiUpgrade reads this

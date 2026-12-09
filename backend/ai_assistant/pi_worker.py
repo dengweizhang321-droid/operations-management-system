@@ -396,6 +396,25 @@ def execute_prewarm(dispatch):
             or session.operation_seq != 1):
         _finish_prewarm_dispatch(dispatch, status="completed", response={"skipped": True, "reason": "prewarm_superseded"})
         return
+    # Release-order safety (backend-driven pre-warm): a combined release
+    # deploys Django before the Runner's own PiNative upgrade (tools/
+    # publish-prepared-main.mjs's own apply order -- DeployApp runs before
+    # UpgradePi). During that window this exact (new) Django code can run
+    # against the still-old Runner, whose create() unconditionally reads
+    # payload['gateway'] at the end of building a fresh session -- a
+    # prewarm create (no gateway at all) would raise KeyError there, after
+    # already building a real container, and leave the workspace stuck
+    # 'unknown' for the user's own real first prompt (the old Runner has
+    # no F1-style self-heal for that shape). Checked fresh on every call
+    # (prewarm runs once per session, never a hot path) rather than
+    # cached -- pi_transport.runner_supports() fails toward "skip" on any
+    # doubt (old Runner, unreachable Runner, malformed response alike),
+    # so this can only ever turn a would-be prewarm into a plain skip,
+    # never block or freeze the ordinary create/prompt path.
+    from . import pi_transport
+    if not pi_transport.runner_supports("prewarm"):
+        _finish_prewarm_dispatch(dispatch, status="completed", response={"skipped": True, "reason": "runner_prewarm_unsupported"})
+        return
     payload = json.loads(op.payload_json)
     engine = payload.get("engine", "pi")
     try:

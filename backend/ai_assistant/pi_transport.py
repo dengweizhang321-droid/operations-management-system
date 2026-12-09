@@ -13,6 +13,15 @@ from django.conf import settings
 from .policy import AiError, canonical
 
 PATH = "/v1/command"
+# Release-order safety (backend-driven pre-warm): the same status path
+# pi_runner/protocol.py's own HEALTH_PATH names (and runtime_upgrade.py's
+# own Linux-side tooling already calls through pi_runner/client.py) --
+# health() below is the Django-side equivalent, used only to read the
+# Runner's own advertised 'capabilities' before ever dispatching a
+# prewarm create (pi_worker.execute_prewarm). Kept as a literal string,
+# not shared code, the same way this whole module already keeps its own
+# independent signature()/secret() rather than importing pi_runner.
+HEALTH_PATH = "/v1/status"
 from pandas_runner.native_isolation import native_port
 PORT = native_port(8123)
 MAX_RESPONSE = 13 * 1024 * 1024
@@ -108,8 +117,8 @@ def secret():
     return value.encode()
 
 
-def signature(key, stamp, nonce, raw, direction="request"):
-    message = "\n".join(("pi-runner-v1", direction, "POST", PATH, stamp, nonce, hashlib.sha256(raw).hexdigest()))
+def signature(key, stamp, nonce, raw, direction="request", path=PATH):
+    message = "\n".join(("pi-runner-v1", direction, "POST", path, stamp, nonce, hashlib.sha256(raw).hexdigest()))
     return hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
 
 
@@ -153,6 +162,53 @@ def command(value):
         raise AiError("PiRunner 响应未知，禁止重发", "pi_runner_unknown", 503) from error
     finally:
         conn.close()
+
+
+def health():
+    """Release-order safety (backend-driven pre-warm): reads the Runner's
+    own health()/HEALTH_PATH response -- {} payload, no IDENTITY fields to
+    echo, so this intentionally does not reuse command()'s identity-match
+    check at the end of that function. Any failure (old Runner without
+    this path at all would still answer 200 on the same path since
+    HEALTH_PATH predates this feature; a genuinely unreachable/unsigned
+    Runner; a malformed response) is treated as "capabilities unknown",
+    never raised -- the one caller (execute_prewarm) must stay a pure
+    skip-on-doubt check, not a new way for prewarm optimization to break
+    the ordinary create/prompt path.
+    """
+    try:
+        raw = canonical({}).encode()
+        stamp, nonce, key = str(int(time.time())), uuid.uuid4().hex, secret()
+        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
+        try:
+            conn.request("POST", HEALTH_PATH, raw, {"Content-Type": "application/json", "X-Timestamp": stamp,
+                "X-Nonce": nonce, "X-Signature": signature(key, stamp, nonce, raw, path=HEALTH_PATH)})
+            reply = conn.getresponse()
+            body = reply.read(MAX_RESPONSE + 1)
+            if (reply.status != 200 or len(body) > MAX_RESPONSE
+                    or reply.getheader("Content-Type", "").split(";")[0] != "application/json"
+                    or not hmac.compare_digest(reply.getheader("X-Signature", ""),
+                        signature(key, stamp, nonce, body, "response", path=HEALTH_PATH))):
+                return None
+            result = json.loads(body)
+            return result if isinstance(result, dict) else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+def runner_supports(capability):
+    """True only if the Runner's own health() response explicitly lists
+    `capability`. An old Runner's response has no 'capabilities' key at
+    all (health() predates this feature; the key is new), which reads as
+    an empty list here -- never a default-allow. A transport failure
+    (health() returning None) is equally "not advertised", not "unknown
+    treated as supported" -- execute_prewarm's only use of this is to
+    skip, which is always the safe side to fail toward.
+    """
+    result = health()
+    return isinstance(result, dict) and capability in (result.get("capabilities") or [])
 
 
 def verify_gateway(request):

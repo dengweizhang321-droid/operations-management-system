@@ -159,8 +159,16 @@ class PrewarmCreateSessionTests(TestCase):
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class ClaimPrewarmTests(TestCase):
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety: execute_prewarm() now checks the Runner's
+        # advertised capabilities before ever dispatching -- this suite has
+        # no real Runner, so default that check to "supported" the same way
+        # pi_transport.command is already patched per-test below. The one
+        # dedicated negative test overrides this with its own nested patch.
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     def session_result(self, actor=None, **kwargs):
         return service.create_session({"clientRequestId": secrets.token_hex(8), **kwargs}, actor or self.owner)
@@ -195,6 +203,26 @@ class ClaimPrewarmTests(TestCase):
         self.assertNotIn("gateway", sent["payload"])
         self.assertNotIn("model", sent["payload"])
         # The prewarm operation itself stays terminal/untouched; no freeze.
+        session = PiSession.objects.get(pk=result["session"]["id"])
+        self.assertEqual(session.status, "idle")
+        self.assertEqual(session.active_operation_id, "")
+
+    def test_execute_prewarm_skipped_when_runner_does_not_advertise_prewarm_support(self):
+        # Release-order safety: a combined release deploys this (new)
+        # Django ahead of the Runner's own PiNative upgrade -- during that
+        # window health() has no 'capabilities' key at all (an old Runner
+        # predates this field), so runner_supports("prewarm") reads False
+        # and execute_prewarm must never reach pi_transport.command at all,
+        # the same way it already skips for prewarm_superseded/frozen.
+        result = self.session_result(prewarm=True)
+        claimed = worker.claim_prewarm()
+        with patch("ai_assistant.pi_transport.runner_supports", return_value=False), \
+                patch("ai_assistant.pi_transport.command") as fake:
+            worker.execute_prewarm(claimed)
+        fake.assert_not_called()
+        claimed.refresh_from_db()
+        self.assertEqual(claimed.status, "completed")
+        self.assertEqual(json.loads(claimed.response_json), {"skipped": True, "reason": "runner_prewarm_unsupported"})
         session = PiSession.objects.get(pk=result["session"]["id"])
         self.assertEqual(session.status, "idle")
         self.assertEqual(session.active_operation_id, "")
@@ -291,8 +319,13 @@ class PrewarmIdleCleanupTests(TestCase):
     re-dispatching a real `dispose` against a session this sweep already
     removed.
     """
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety: see ClaimPrewarmTests.setUp for why this is
+        # defaulted to "supported" in every suite with no real Runner.
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     def session_result(self, actor=None, **kwargs):
         return service.create_session({"clientRequestId": secrets.token_hex(8), **kwargs}, actor or self.owner)

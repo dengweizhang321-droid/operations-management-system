@@ -56,6 +56,55 @@ class PiTransportTests(SimpleTestCase):
             self.assertEqual(connection.call_args.kwargs["timeout"], 60)
             self.assertEqual(connection.return_value.request.call_count, 1)
 
+    def test_runner_supports_true_when_runner_advertises_capability(self):
+        body = canonical({"version": 1, "capabilities": ["prewarm"], "closing": False}).encode()
+        with patch.object(pi_transport, "secret", return_value=b"x"*32), \
+                patch.object(pi_transport.http.client, "HTTPConnection") as connection:
+            reply = connection.return_value.getresponse.return_value
+            reply.status = 200
+            reply.read.return_value = body
+            def header(name, default=""):
+                if name == "Content-Type": return "application/json"
+                if name == "X-Signature":
+                    # health() recomputes its own expected signature from the
+                    # same stamp/nonce it sent -- stub getheader to always
+                    # satisfy hmac.compare_digest by handing back the exact
+                    # value health() itself will compute, captured from the
+                    # request call this same test already issued.
+                    sent_headers = connection.return_value.request.call_args[0][3]
+                    return pi_transport.signature(b"x"*32, sent_headers["X-Timestamp"], sent_headers["X-Nonce"],
+                        body, "response", path=pi_transport.HEALTH_PATH)
+                return default
+            reply.getheader.side_effect = header
+            self.assertTrue(pi_transport.runner_supports("prewarm"))
+            self.assertEqual(connection.return_value.request.call_args[0][1], pi_transport.HEALTH_PATH)
+
+    def test_runner_supports_false_when_capability_missing_from_response(self):
+        body = canonical({"version": 1, "closing": False}).encode()
+        with patch.object(pi_transport, "secret", return_value=b"x"*32), \
+                patch.object(pi_transport.http.client, "HTTPConnection") as connection:
+            reply = connection.return_value.getresponse.return_value
+            reply.status = 200
+            reply.read.return_value = body
+            def header(name, default=""):
+                if name == "Content-Type": return "application/json"
+                if name == "X-Signature":
+                    sent_headers = connection.return_value.request.call_args[0][3]
+                    return pi_transport.signature(b"x"*32, sent_headers["X-Timestamp"], sent_headers["X-Nonce"],
+                        body, "response", path=pi_transport.HEALTH_PATH)
+                return default
+            reply.getheader.side_effect = header
+            # An old Runner's health() response has no 'capabilities' key at
+            # all -- never a default-allow for an unrecognized capability.
+            self.assertFalse(pi_transport.runner_supports("prewarm"))
+
+    def test_runner_supports_false_when_runner_unreachable(self):
+        with patch.object(pi_transport, "secret", return_value=b"x"*32), \
+                patch.object(pi_transport.http.client, "HTTPConnection") as connection:
+            connection.return_value.request.side_effect = OSError("synthetic connection refused")
+            self.assertIsNone(pi_transport.health())
+            self.assertFalse(pi_transport.runner_supports("prewarm"))
+
     def test_control_stop_uses_exact_worker_token(self):
         with tempfile.TemporaryDirectory(prefix="pi-control-") as root:
             path = Path(root)/"control.json"

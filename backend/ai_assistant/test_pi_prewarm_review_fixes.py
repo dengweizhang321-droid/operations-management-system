@@ -84,8 +84,14 @@ class PrewarmAdmissionCapReviewFixTests(TestCase):
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class PrewarmIdleCleanupReviewFixTests(TestCase):
     """Review fix items 2 and 4."""
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety (round 6): execute_prewarm() now checks the
+        # Runner's advertised capabilities before ever dispatching -- this
+        # suite has no real Runner, so default that check to "supported".
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     @patch.dict("os.environ", {"AI_SECRET_ENCRYPTION_KEY": "isolated-prewarm-cleanup-review-fix-key-12"})
     def test_sweep_does_not_reselect_an_already_cleaned_session_and_does_not_grow_dispatches_unboundedly(self):
@@ -189,8 +195,12 @@ class PrewarmDispatchExclusionReviewFixTests(TestCase):
     dispatch state (prepared/sent/unknown) -- on top of execute_prewarm()
     itself no longer ever leaving prewarm:request "unknown" to begin with.
     """
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety (round 6): see PrewarmIdleCleanupReviewFixTests.setUp.
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     def test_quarantine_blocker_ignores_a_prewarm_runner_create_dispatch_left_unknown(self):
         result = session_result(self.owner, prewarm=True)
@@ -244,8 +254,12 @@ class PrewarmSentDispatchRecoveryReviewFixTests(TestCase):
     that dispatch stuck "sent" forever. Also covers the matching suggestion
     item (execute_prewarm's own staleness skip).
     """
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety (round 6): see PrewarmIdleCleanupReviewFixTests.setUp.
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     def _age_claim(self, dispatch, seconds):
         """Round 3 (S1): the real claim time lives in response_json
@@ -399,8 +413,12 @@ class PrewarmEndToEndChainReviewFixTests(TestCase):
     variant never disposes) -> the real first prompt's own perform()
     succeeds without ever freezing the session.
     """
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety (round 6): see PrewarmIdleCleanupReviewFixTests.setUp.
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     def _run_perform_create_prompt(self, session_id, *, create_result):
         """Runs worker.perform() for the real first prompt through to a
@@ -599,8 +617,12 @@ class PrewarmCleanupDisposeFailureReviewFixTests(TestCase):
       exact same dispose once and treats either "now disposed" or
       "Runner reports no such session" as cleaned.
     """
-    setUp = domain.AiDomainTests.setUp
     user = domain.AiDomainTests.user
+
+    def setUp(self):
+        domain.AiDomainTests.setUp(self)
+        # Release-order safety (round 6): see PrewarmIdleCleanupReviewFixTests.setUp.
+        self.enterContext(patch("ai_assistant.pi_transport.runner_supports", return_value=True))
 
     def _prewarm_registered_session(self):
         """A prewarm session whose own runner:create already succeeded
