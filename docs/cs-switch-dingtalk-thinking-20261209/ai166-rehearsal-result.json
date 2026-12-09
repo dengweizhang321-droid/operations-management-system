@@ -1,0 +1,39 @@
+{
+  "version": "teruisi-ai-web-search-settings-pg-rehearsal-v1",
+  "status": "passed",
+  "generations": [
+    165,
+    166
+  ],
+  "checks": [
+    "committed166-not-replayed",
+    "exact165-parent",
+    "exact166-catalog-owner-only",
+    "exact166-catalog-provisioned-acl",
+    "excess-grant-rejected",
+    "missing-table-rejected-and-rolled-back",
+    "new-table-empty",
+    "old-rows-and-ACL-preserved",
+    "reader-writer-privileges-enforced",
+    "steps-applied-by-real-gate"
+  ],
+  "productionTouched": false,
+  "fullBackupOrRestorePerformed": false,
+  "database": {
+    "name": "teruisi_ai_web_search_settings_rehearsal",
+    "user": "ai166_fixture",
+    "port": 55562,
+    "serverVersionNumber": 170011
+  },
+  "applyStepsSeconds": 3.171,
+  "totalSeconds": 60.781,
+  "migrationSha256": "2af9e97b591aa35d988d76076b4f5e32cda48e8784490867e173e649d5cb8602",
+  "catalogSha256": "5c796229263d97af3527a9196b9086a830275d4d1752e0fa67d97946b3a566ea",
+  "cleanup": {
+    "started": true,
+    "stopped": true,
+    "privateDataRemoved": true,
+    "passwordFileRemoved": true,
+    "childExitZero": true
+  }
+}
