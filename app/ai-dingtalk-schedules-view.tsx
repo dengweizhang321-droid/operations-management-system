@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { scheduleErrorLabel } from "@/lib/ai/schedule-presentation";
+import { ThinkingControl } from "./ai-composer-controls";
 
 type Schedule = { id: string; name: string; prompt: string; cadence: "daily" | "weekly" | "monthly"; hour: number; minute: number; day: number;
-  modelId: string; executionMode: "open_analysis" | "guangdong_monitor";
+  modelId: string; executionMode: "open_analysis" | "guangdong_monitor"; thinkingLevel: string;
   contentType: "text" | "screenshot" | "report_file"; sourceRef: string; targetType: "group" | "person"; targetId: string; senderId: string; enabled: boolean; version: number; nextRunAt: string | null; lastRunAt: string | null };
 type DeliveryObservation = { stage: string; outcome: string; elapsedMs?: number; platformCode?: string;
   platformCodeSha256?: string; requestIdSha256?: string; receiptSha256?: string; transport?: { httpStatus?: number } };
@@ -12,8 +13,8 @@ type Run = { id: string; scheduleId: string; scheduledAt: string; status: string
   dataStatus: string; analysisStatus: string; deliveryStatus: string;
   stages: Record<string, { errorCode: string; startedAt?: string; completedAt?: string; observation?: DeliveryObservation }>;
   modelSnapshot: { name?: string; version?: number; adapterVersion?: string } };
-type Draft = Pick<Schedule, "name" | "prompt" | "contentType" | "sourceRef" | "modelId" | "executionMode" | "cadence" | "hour" | "minute" | "day" | "targetType" | "targetId" | "senderId" | "enabled"> & { id?: string; expectedVersion?: number };
-type Model = { id: string; name: string; status: string; modelType: string };
+type Draft = Pick<Schedule, "name" | "prompt" | "contentType" | "sourceRef" | "modelId" | "executionMode" | "thinkingLevel" | "cadence" | "hour" | "minute" | "day" | "targetType" | "targetId" | "senderId" | "enabled"> & { id?: string; expectedVersion?: number };
+type Model = { id: string; name: string; status: string; modelType: string; supportedThinkingLevels?: string[] };
 type Group = { id: string; name: string; enabled: boolean };
 type Report = { id: string; name: string; status: string; dryRun: boolean };
 const pages = [
@@ -23,7 +24,7 @@ const pages = [
   ["sales:overview", "销售分析 · 总览"], ["inventory:overview", "库存管理 · 总览"],
   ["inventory:guangdong", "库存管理 · 广东仓"], ["market:ranking", "市场分析 · 榜单"],
 ] as const;
-const empty = (): Draft => ({ name: "", prompt: "", contentType: "text", sourceRef: "", modelId: "", executionMode: "open_analysis", cadence: "daily", hour: 9, minute: 0, day: 1, targetType: "person", targetId: "", senderId: "", enabled: false });
+const empty = (): Draft => ({ name: "", prompt: "", contentType: "text", sourceRef: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "", cadence: "daily", hour: 9, minute: 0, day: 1, targetType: "person", targetId: "", senderId: "", enabled: false });
 const stageLabels: Record<string, string> = { pending: "待执行", running: "进行中", succeeded: "完成", failed: "失败", unknown: "结果未知", not_required: "未执行或不适用" };
 const labels: Record<string, string> = { queued: "等待接收器", running: "执行中", ready: "准备投递", sending: "发送请求处理中", sent: "历史发送完成记录", unknown: "结果未知，未自动重发", denied: "已拒绝或错过时段", failed: "执行失败" };
 const deliveryLabels: Record<string, string> = { preparing: "准备投递", in_flight: "发送请求处理中", not_sent: "未发出消息请求", rejected: "平台拒绝投递", unknown: "平台受理结果未知，未自动重发", accepted: "平台已受理，送达及已读未核验" };
@@ -129,7 +130,7 @@ export default function AiDingTalkSchedulesView() {
       setNotice("已入队；刷新可查看执行状态。结果不明时不会自动重发。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "执行失败"); } finally { setBusy(false); }
   };
-  const edit = (item: Schedule) => { setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
+  const edit = (item: Schedule) => { setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
   return <section className="panel ai-admin-card ai-ding-schedules">
     <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送只读 AI 结果、指定系统页面截图或已复核的 Excel 报告。截图和文件由机器人身份发送；创建任务不会直接发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
     {(error || notice) && <p role={error ? "alert" : "status"} className={error ? "ai-ding-error" : "ai-ding-notice"}>{error || notice}</p>}
@@ -141,10 +142,11 @@ export default function AiDingTalkSchedulesView() {
       <div className="section-header"><h3>{draft.id ? "编辑定时任务" : "新增定时任务"}</h3><button type="button" className="text-button" onClick={() => setEditing(false)} aria-label="关闭">×</button></div>
       <form className="ai-config-form" onSubmit={event => void save(event)}>
         <label className="ai-form-wide"><span>任务名称</span><input required maxLength={100} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis" })}><option value="text">只读 AI 文字</option><option value="screenshot">运营系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
+        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "" })}><option value="text">只读 AI 文字</option><option value="screenshot">运营系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
         {draft.contentType === "text" && <>
           <label><span>分析方式</span><select value={draft.executionMode} onChange={e => setDraft({ ...draft, executionMode: e.target.value as Draft["executionMode"] })}><option value="open_analysis">开放分析 · 多轮工具与复杂推理</option><option value="guangdong_monitor">广东仓监控 · 系统取数与风险计算后解读</option></select></label>
-          <label><span>任务模型</span><select value={draft.modelId} onChange={e => setDraft({ ...draft, modelId: e.target.value })}><option value="">每轮采用当前默认模型</option>{draft.modelId && !models.some(model => model.id === draft.modelId) && <option value={draft.modelId}>已绑定模型不可用（需重新选择）</option>}{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</select><small>独立于历史会话；沿用该模型配置的输出、上下文和时限。显式绑定失效时停止执行。</small></label>
+          <label><span>任务模型</span><select value={draft.modelId} onChange={e => setDraft({ ...draft, modelId: e.target.value, thinkingLevel: "" })}><option value="">每轮采用当前默认模型</option>{draft.modelId && !models.some(model => model.id === draft.modelId) && <option value={draft.modelId}>已绑定模型不可用（需重新选择）</option>}{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</select><small>独立于历史会话；沿用该模型配置的输出、上下文和时限。显式绑定失效时停止执行。</small></label>
+          <label><span>思考强度</span><ThinkingControl value={draft.thinkingLevel} supported={models.find(model => model.id === draft.modelId)?.supportedThinkingLevels ?? []} disabled={busy} onSelect={level => setDraft({ ...draft, thinkingLevel: level })} /></label>
           {draft.executionMode === "guangdong_monitor" && <p className="ai-form-wide">只覆盖广东仓人工启用监控清单：完整系统汇总和前 20 行重点明细。沿用库存已有过期规则，并展示真实销售及库龄日期；AI不重算指标。来源、权限或配置变化时停止投递；不会自动发送基础简报。</p>}
         </>}
         {draft.contentType === "text" && <label className="ai-form-wide"><span>执行内容（只读 AI 指令）</span><textarea required maxLength={4000} rows={5} value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>此类型生成文字回复。要发送表格截图，请将“发送内容”改为“运营系统页面截图”，再选择对应表格。</small></label>}
