@@ -941,17 +941,29 @@ def dispatch_budget(owner, model_id):
     today = _day()
     chat = m.AiChatProviderDispatches.objects.filter(reserved_at__gte=today)
     agent = m.AiAgentProviderDispatches.objects.filter(reserved_at__gte=today)
-    auxiliary = m.AiToolAuditLogs.objects.filter(
-        created_at__gte=today,
-        status="started",
-        tool_name__in=["configured_analysis", "model_probe", "skill_distillation"],
-    )
-    from django.db.models import JSONField
+    from django.db.models import JSONField, Q
     from django.db.models.functions import Cast
 
-    auxiliary_model = auxiliary.annotate(
+    # pi_network.web_search's provider="model" adapter is a real model call
+    # (billed, and capable of saturating a model's own rate limit) like
+    # configured_analysis/model_probe/skill_distillation, so it must count
+    # against the same ceilings here -- but the bocha/tavily adapters never
+    # touch a configured model at all and must never be counted. Folding this
+    # into the one `auxiliary` queryset (rather than a fourth, separate
+    # queryset with its own .count() calls) keeps the query count identical
+    # to before this addition (test_chat_dispatch_budget_settings.py's own
+    # assertNumQueries(6)/assertNumQueries(9) depend on that). The provider
+    # check is a JSON-field lookup (not a raw substring match on
+    # arguments_json) the same way auxiliary_model's own _args__modelId
+    # lookup below is, so it stays correct regardless of key order or an
+    # unrelated field value that happens to contain the same characters.
+    auxiliary = m.AiToolAuditLogs.objects.annotate(
         _args=Cast("arguments_json", JSONField())
-    ).filter(_args__modelId=model_id)
+    ).filter(created_at__gte=today, status="started").filter(
+        Q(tool_name__in=["configured_analysis", "model_probe", "skill_distillation"])
+        | Q(tool_name="web_search", _args__provider="model"))
+
+    auxiliary_model = auxiliary.filter(_args__modelId=model_id)
     per_owner_maximum = dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER")
     counts = [
         (chat.count() + agent.count() + auxiliary.count(), dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL")),

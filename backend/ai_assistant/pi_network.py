@@ -60,9 +60,14 @@ MAX_QUERY_CHARS = 200
 # configured chat model's own Responses endpoint instead of a paid search
 # API, which can take longer than either paid adapter (the vendor performs
 # its own web search before the model answers), so it gets its own, longer
-# timeout rather than sharing this one.
+# timeout -- but it must still finish comfortably inside this tool's own
+# caller-side ceilings (lib/ai/tool-registry.ts web_search execution.
+# timeoutMs: 30_000; Codex MCP's tool_timeout_sec: 45), or the caller would
+# time this call out and report it as an unknown failure before this
+# process's own, cleaner invalid_provider_response/service_unavailable
+# rejection ever has a chance to return.
 SEARCH_TIMEOUT_SECONDS = 20
-MODEL_SEARCH_TIMEOUT_SECONDS = 60
+MODEL_SEARCH_TIMEOUT_SECONDS = 25
 MODEL_SEARCH_MAX_OUTPUT_TOKENS = 800
 # Short, fixed instruction prefixed to the query for the "model" provider
 # only -- never conversation or business data, only this fixed instruction
@@ -331,41 +336,64 @@ def _model_search(model, base_url, key, query, count):
     conversation or business data of any kind.
     """
     body = {"model": model.model_name, "input": MODEL_SEARCH_INSTRUCTION + query,
-        "tools": [{"type": "web_search"}], "max_output_tokens": MODEL_SEARCH_MAX_OUTPUT_TOKENS, "stream": False}
+        "tools": [{"type": "web_search"}], "max_output_tokens": MODEL_SEARCH_MAX_OUTPUT_TOKENS,
+        "stream": False, "store": False}
     result = transport.bounded_json(base_url + "/responses", body, {"Authorization": "Bearer " + key},
         timeout=MODEL_SEARCH_TIMEOUT_SECONDS, maximum=2 * 1024 * 1024)
-    output = result.get("output")
-    if not isinstance(output, list):
-        raise AiError("搜索服务返回格式无效", "invalid_provider_response", 503)
-    summary_parts = []
-    items, seen = [], set()
-    for entry in output:
-        if not isinstance(entry, dict) or entry.get("type") != "message":
-            continue
-        for content in entry.get("content") or []:
-            if not isinstance(content, dict):
+    # F1 (coordinator review): the relay's response shape is not a reviewed,
+    # versioned contract -- a field this parse expects to be a list/dict can
+    # arrive as some other JSON type (e.g. "content": 1, "annotations": true)
+    # from a misbehaving or future relay. Every container is isinstance-
+    # checked before iterating (never `x.get(...) or []`, which still lets a
+    # truthy non-list like `True` or `1` through to a `for` loop), and the
+    # whole parse is additionally wrapped so any TypeError/ValueError/
+    # AttributeError/KeyError that still slips through becomes the same
+    # known, pre_dispatch-eligible AiError the explicit shape check below
+    # already raises -- never an unmarked TypeError that would freeze the
+    # whole Pi/Codex operation in pi_gateway's generic except Exception.
+    try:
+        output = result.get("output")
+        if not isinstance(output, list):
+            raise AiError("搜索服务返回格式无效", "invalid_provider_response", 503)
+        summary_parts = []
+        items, seen = [], set()
+        for entry in output:
+            if not isinstance(entry, dict) or entry.get("type") != "message":
                 continue
-            text_value = content.get("text")
-            if not isinstance(text_value, str):
+            content_list = entry.get("content")
+            if not isinstance(content_list, list):
                 continue
-            summary_parts.append(text_value)
-            for annotation in content.get("annotations") or []:
-                if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
+            for content in content_list:
+                if not isinstance(content, dict):
                     continue
-                raw_url = annotation.get("url")
-                if not isinstance(raw_url, str):
+                text_value = content.get("text")
+                if not isinstance(text_value, str):
                     continue
-                try:
-                    url = pi_research.public_url(raw_url)
-                except pi_research.ResearchError:
+                summary_parts.append(text_value)
+                annotations = content.get("annotations")
+                if not isinstance(annotations, list):
                     continue
-                if url in seen or len(items) >= count:
-                    continue
-                seen.add(url)
-                title = annotation.get("title")
-                items.append({"title": str(title) if isinstance(title, str) and title else url,
-                    "url": url, "snippet": _annotation_snippet(text_value, annotation)})
-    summary = "\n".join(part for part in summary_parts if part).strip()
+                for annotation in annotations:
+                    if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
+                        continue
+                    raw_url = annotation.get("url")
+                    if not isinstance(raw_url, str):
+                        continue
+                    try:
+                        url = pi_research.public_url(raw_url)
+                    except pi_research.ResearchError:
+                        continue
+                    if url in seen or len(items) >= count:
+                        continue
+                    seen.add(url)
+                    title = annotation.get("title")
+                    items.append({"title": str(title) if isinstance(title, str) and title else url,
+                        "url": url, "snippet": _annotation_snippet(text_value, annotation)})
+        summary = "\n".join(part for part in summary_parts if part).strip()
+    except AiError:
+        raise
+    except (TypeError, ValueError, AttributeError, KeyError) as error:
+        raise AiError("搜索服务返回格式无效", "invalid_provider_response", 503) from error
     return items, summary, result.get("usage")
 
 
@@ -389,8 +417,28 @@ def web_search(args, principal, request_id):
     except AiError as error:
         error.pre_dispatch = True
         raise
+    audit_arguments = {"queryDigest": digest(query), "provider": provider}
+    if provider == "model":
+        # F2 (coordinator review): provider="model" is a real, billed call
+        # against a configured model -- it must be admitted under the same
+        # chat.dispatch_budget() global/per-owner/per-model daily ceilings
+        # every other model dispatch (chat, Agent, configured_analysis,
+        # model_probe, skill_distillation) already goes through, not left to
+        # bypass them just because it is dispatched from pi_network instead
+        # of chat.py. A 429 here is raised before any outbound call (same
+        # mutation() this function's credential resolution already uses),
+        # so it is exactly as safe to mark pre_dispatch as every other
+        # argument-shaped rejection above.
+        audit_arguments["modelId"] = model.id
+        try:
+            with mutation(principal):
+                from . import chat as _chat
+                _chat.dispatch_budget(principal.email.lower(), model.id)
+        except AiError as error:
+            error.pre_dispatch = True
+            raise
     with mutation(principal):
-        audit(principal, request_id, "web_search", "started", arguments={"queryDigest": digest(query), "provider": provider}, surface="pi_business")
+        audit(principal, request_id, "web_search", "started", arguments=audit_arguments, surface="pi_business")
     try:
         if provider == "model":
             items, summary, usage = _model_search(model, base_url, key, query, MAX_RESULTS)
@@ -398,7 +446,7 @@ def web_search(args, principal, request_id):
             items, summary, usage = (_bocha_search if provider == "bocha" else _tavily_search)(base_url, key, query, MAX_RESULTS), "", None
     except AiError as error:
         with mutation():
-            audit(principal, request_id, "web_search", "failed", arguments={"queryDigest": digest(query), "provider": provider},
+            audit(principal, request_id, "web_search", "failed", arguments=audit_arguments,
                 error_code=error.code, surface="pi_business")
         # F3 (coordinator review): unlike image_generate's paid dispatch,
         # a search request writes nothing and pays nothing -- a provider
@@ -422,7 +470,7 @@ def web_search(args, principal, request_id):
         usage_numbers = _usage_numbers(usage)
         audit_result["usage"] = usage_numbers
     with mutation():
-        audit(principal, request_id, "web_search", "succeeded", arguments={"queryDigest": digest(query), "provider": provider},
+        audit(principal, request_id, "web_search", "succeeded", arguments=audit_arguments,
             result=audit_result, surface="pi_business")
     result = {"schemaVersion": 1, "kind": "web_search", "provider": provider, "query": query,
         "results": results, "returned": len(results), "truncated": truncated_any,
