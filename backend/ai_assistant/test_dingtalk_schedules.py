@@ -444,6 +444,34 @@ class DingTalkScheduleTests(TestCase):
             schedules.save({**self.payload, "contentType": "screenshot", "sourceRef": "dashboard:overview",
                 "prompt": "", "thinkingLevel": "low"}, ADMIN)
 
+    def test_disabling_task_is_not_blocked_by_a_revoked_model_or_level(self):
+        """A dependency revocation cannot prevent stopping its existing task (same rule as the model check)."""
+        from .test_thinking_level_probe import leveled_model
+        model = leveled_model()
+        item = schedules.save({**self.payload, "modelId": model.id, "thinkingLevel": "low"}, ADMIN)["item"]
+        model.status = "disabled"
+        model.save(update_fields=["status"])
+        # An old client that omits modelId/thinkingLevel on a bare disable must still succeed:
+        # the stored model_id and thinking_level are unchanged and neither is re-validated.
+        omitted = {k: v for k, v in self.payload.items() if k not in ("modelId", "thinkingLevel")}
+        disabled = schedules.save({**omitted, "id": item["id"], "expectedVersion": 1, "enabled": False}, ADMIN)["item"]
+        self.assertEqual(disabled["enabled"], False)
+        self.assertEqual(disabled["modelId"], model.id)
+        self.assertEqual(disabled["thinkingLevel"], "low")
+        # Explicitly resending the same still-revoked model/level while disabled (not enabling,
+        # not changing either) must also succeed -- it is not a change to validate against.
+        resaved = schedules.save({**self.payload, "id": item["id"], "expectedVersion": 2, "modelId": model.id,
+            "thinkingLevel": "low", "enabled": False}, ADMIN)["item"]
+        self.assertEqual(resaved["enabled"], False)
+        # But re-enabling with the now-revoked model must still fail (unchanged rule).
+        with self.assertRaises(AiError):
+            schedules.save({**self.payload, "id": item["id"], "expectedVersion": 3, "modelId": model.id,
+                "thinkingLevel": "low", "enabled": True}, ADMIN)
+        # And actually changing the level while still disabled must be validated too.
+        with self.assertRaises(AiError):
+            schedules.save({**self.payload, "id": item["id"], "expectedVersion": 3, "modelId": model.id,
+                "thinkingLevel": "high", "enabled": False}, ADMIN)
+
     def test_thinking_level_persists_and_defaults_to_auto(self):
         from .test_thinking_level_probe import leveled_model
         model = leveled_model()

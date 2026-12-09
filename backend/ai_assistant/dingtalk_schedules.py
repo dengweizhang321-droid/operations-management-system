@@ -136,7 +136,11 @@ def save(body, principal):
             thinking_level = row.thinking_level
         if model_id and (body["enabled"] or row.model_id != model_id):
             resolve_model(model_id)
-        if thinking_level:
+        # A dependency revocation cannot prevent stopping its existing task:
+        # only check when the task will actually run (enabled) or the bound
+        # model/level is changing, never on a bare disable or an old client
+        # that omits the field.
+        if thinking_level and (body["enabled"] or row.model_id != model_id or row.thinking_level != thinking_level):
             # Validated against the model this task will actually run on (the
             # explicit binding, or the default resolved fresh at each run),
             # the same supported-level check chat.py's own thinkingLevel path

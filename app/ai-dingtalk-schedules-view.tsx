@@ -14,7 +14,7 @@ type Run = { id: string; scheduleId: string; scheduledAt: string; status: string
   stages: Record<string, { errorCode: string; startedAt?: string; completedAt?: string; observation?: DeliveryObservation }>;
   modelSnapshot: { name?: string; version?: number; adapterVersion?: string } };
 type Draft = Pick<Schedule, "name" | "prompt" | "contentType" | "sourceRef" | "modelId" | "executionMode" | "thinkingLevel" | "cadence" | "hour" | "minute" | "day" | "targetType" | "targetId" | "senderId" | "enabled"> & { id?: string; expectedVersion?: number };
-type Model = { id: string; name: string; status: string; modelType: string; supportedThinkingLevels?: string[] };
+type Model = { id: string; name: string; status: string; modelType: string; isDefault?: boolean; supportedThinkingLevels?: string[] };
 type Group = { id: string; name: string; enabled: boolean };
 type Report = { id: string; name: string; status: string; dryRun: boolean };
 const pages = [
@@ -110,6 +110,12 @@ export default function AiDingTalkSchedulesView() {
   }, []);
   useEffect(() => { void load(); return () => { controller.current?.abort(); }; }, [load]);
   useEffect(() => {
+    if (!editing || draft.contentType !== "text" || !draft.thinkingLevel) return;
+    const resolved = models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id));
+    const supported = (resolved?.supportedThinkingLevels ?? []).filter(level => level !== "off");
+    if (!supported.includes(draft.thinkingLevel)) setDraft(current => ({ ...current, thinkingLevel: "" }));
+  }, [editing, draft.contentType, draft.modelId, draft.thinkingLevel, models]);
+  useEffect(() => {
     if (!runs.some(run => ["queued", "running", "ready", "sending"].includes(run.status))) return;
     const timer = window.setTimeout(() => void load(), 5000);
     return () => window.clearTimeout(timer);
@@ -146,7 +152,7 @@ export default function AiDingTalkSchedulesView() {
         {draft.contentType === "text" && <>
           <label><span>分析方式</span><select value={draft.executionMode} onChange={e => setDraft({ ...draft, executionMode: e.target.value as Draft["executionMode"] })}><option value="open_analysis">开放分析 · 多轮工具与复杂推理</option><option value="guangdong_monitor">广东仓监控 · 系统取数与风险计算后解读</option></select></label>
           <label><span>任务模型</span><select value={draft.modelId} onChange={e => setDraft({ ...draft, modelId: e.target.value, thinkingLevel: "" })}><option value="">每轮采用当前默认模型</option>{draft.modelId && !models.some(model => model.id === draft.modelId) && <option value={draft.modelId}>已绑定模型不可用（需重新选择）</option>}{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</select><small>独立于历史会话；沿用该模型配置的输出、上下文和时限。显式绑定失效时停止执行。</small></label>
-          <label><span>思考强度</span><ThinkingControl value={draft.thinkingLevel} supported={models.find(model => model.id === draft.modelId)?.supportedThinkingLevels ?? []} disabled={busy} onSelect={level => setDraft({ ...draft, thinkingLevel: level })} /></label>
+          <label><span>思考强度</span><ThinkingControl value={draft.thinkingLevel} supported={models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id))?.supportedThinkingLevels ?? []} disabled={busy} onSelect={level => setDraft({ ...draft, thinkingLevel: level })} note={!draft.modelId && !(models.find(m => m.isDefault)?.supportedThinkingLevels?.filter(level => level !== "off").length) && <small>当前默认模型未开放思考档位选择；将按该模型固定方式执行。</small>} /></label>
           {draft.executionMode === "guangdong_monitor" && <p className="ai-form-wide">只覆盖广东仓人工启用监控清单：完整系统汇总和前 20 行重点明细。沿用库存已有过期规则，并展示真实销售及库龄日期；AI不重算指标。来源、权限或配置变化时停止投递；不会自动发送基础简报。</p>}
         </>}
         {draft.contentType === "text" && <label className="ai-form-wide"><span>执行内容（只读 AI 指令）</span><textarea required maxLength={4000} rows={5} value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>此类型生成文字回复。要发送表格截图，请将“发送内容”改为“运营系统页面截图”，再选择对应表格。</small></label>}
