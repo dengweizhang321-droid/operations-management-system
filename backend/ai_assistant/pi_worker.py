@@ -429,6 +429,7 @@ PREWARM_CLEANUP_REQUEST_ID = "cleanup"
 
 
 def _unprompted_prewarm_sessions(idle_since):
+    from django.db.models import F
     from .pi_models import PiSession, PiDispatch
     # Review fix round 3 (F1): a session this sweep already visited to a
     # terminal outcome must never be reselected. A dedicated dispatch kind
@@ -441,11 +442,28 @@ def _unprompted_prewarm_sessions(idle_since):
     # outcome, so that marker could never actually be written once a
     # prewarm had already run: the session was cleaned every single sweep
     # pass (generation +1, a fresh control:rotate dispatch, every time).
+    #
+    # Review fix round 4 (F1 residual): that marker alone was not enough --
+    # a dispose that itself failed/raised (Runner restarted mid-dispose,
+    # a transport timeout, etc.) used to leave this session un-marked (see
+    # cleanup_idle_unprompted_prewarm_sessions's own except branch, now
+    # fixed to always mark too) while session.generation had *already*
+    # been bumped and saved before the dispose was even attempted -- every
+    # later sweep pass matched this same session again, bumped generation
+    # a second time, and sent a second real dispose, unboundedly. Excluding
+    # by generation=F("pioperation__generation") is the second,
+    # independent half of the fix: once a session's generation has moved
+    # past its own prewarm operation's generation (which only ever happens
+    # inside this same function's caller, right before the dispose
+    # attempt), it can never be reselected again regardless of whether the
+    # marker write itself also succeeds -- two different ways the same
+    # invariant is enforced, not just one.
     cleaned_session_ids = PiDispatch.objects.filter(
         kind=PREWARM_CLEANUP_DISPATCH_KIND, request_id=PREWARM_CLEANUP_REQUEST_ID
     ).values_list("operation__session_id", flat=True)
     return PiSession.objects.filter(status="idle", operation_seq=1, updated_at__lt=idle_since,
-        pioperation__seq=1, pioperation__kind="environment:prewarm").exclude(id__in=cleaned_session_ids)
+        generation=F("pioperation__generation"), pioperation__seq=1, pioperation__kind="environment:prewarm"
+    ).exclude(id__in=cleaned_session_ids)
 
 
 def _mark_prewarm_cleanup_done(prewarm_op, *, disposed):
@@ -489,6 +507,33 @@ def _prewarm_create_actually_registered(prewarm_op):
     trip pi_cleanup_unknown on, freezing a session over a prewarm attempt
     it never even knew existed. Checked instead of ever attempting the
     dispose for this shape.
+
+    Known, documented leak (review fix round 4): "completed with no
+    error_code" is read off Django's own dispatch row, which only
+    reaches that state if the Runner's *response* to the original
+    `create` actually made it back here. pi_transport.command's own
+    transport-failure branch (OSError/http.client.HTTPException, e.g. a
+    connection dropped or timed out after the request was already sent)
+    marks runner:create "unknown" by way of runner_dispatch's own generic
+    except branch -- but the Runner itself may well have already received
+    that request and built a real container before the response was
+    lost. _prewarm_create_actually_registered() returns False for this
+    shape (same as a genuine create failure), so this sweep never
+    disposes it and never bumps generation -- deliberately: Django cannot
+    tell this case apart from a real failure without asking the Runner,
+    and the narrower, already-covered risk of doing so wrongly (freezing
+    a real prompt over a prewarm dispose race) outweighs this one. The
+    container itself is not abandoned forever even so: Broker.monitor()'s
+    own idle-stop still applies to it like any other session once it
+    looks unused (min(idleSeconds, 600) for a session still carrying
+    prewarmUnprompted, pi_runner/server.py), and a later real create() on
+    the same workspace_key either reclaims it normally (if it is stopped
+    with no retainedShell marker) or, if it is still unknown with
+    last_seq==0, qualifies for create()'s own narrow discard-and-rebuild
+    exception. Only the container's own idle-stop-then-reclaim window
+    (up to ~10 minutes, not indefinite) is the actual gap this leaves --
+    not a permanent leak -- and it is accepted here rather than having
+    this sweep itself probe the Runner just to find out.
     """
     from .pi_models import PiDispatch
     return PiDispatch.objects.filter(operation=prewarm_op, kind="runner:create",
@@ -584,29 +629,35 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
             _mark_prewarm_cleanup_done(prewarm_op, disposed=True)
             cleaned += 1
         except Exception:
-            # Never fatal to the sweep: an unknown dispose result here stays
-            # recorded on the dispatch row itself (dispose_environment's own
-            # except block) -- the next sweep pass simply will not find this
-            # session again until/unless the dispatch resolves (it is no
-            # longer "idle, operation_seq==1, active_operation_id empty" the
-            # moment a real prompt runs regardless of this dispose outcome).
-            # _mark_prewarm_cleanup_done is deliberately not called here: a
-            # dispose that itself raised has not actually settled (its own
-            # PiDispatch is "unknown", not "completed"), so this session
-            # must still be revisited rather than being excluded from
-            # future sweep passes by the "already done" marker.
+            # Review fix round 4 (F1 residual): a dispose that itself
+            # raised (Runner restarted mid-dispose, a transport timeout,
+            # etc.) used to leave this session un-marked here -- but
+            # session.generation was *already* bumped and saved above,
+            # before this dispose was even attempted. Every later sweep
+            # pass still matched this exact session (the dedicated marker
+            # was never written, and the old code had no generation-based
+            # exclusion either), bumped generation a second time, and sent
+            # a second real dispose -- unboundedly, each pass creating one
+            # more control:rotate dispatch row. Marked done here too now
+            # (disposed="unknown", distinct from the True/False outcomes
+            # above -- the real dispose result genuinely never resolved,
+            # not "known to need no dispose" like the False case), so
+            # _unprompted_prewarm_sessions() never reselects this session
+            # again regardless of this exact failure mode. The real,
+            # possibly-unresolved dispose outcome itself stays fully
+            # recorded on dispose_environment's own control:rotate
+            # dispatch row (its own except block already marked that
+            # "unknown") -- this marker is bookkeeping for the sweep's own
+            # selection query only, never a claim that the Runner-side
+            # environment is actually gone.
             #
-            # Review fix F2's own scope: _prewarm_create_actually_registered
-            # above already rules out the common trigger for this except
-            # branch (a prewarm that never reached the Runner at all --
-            # session_limit and similar). What remains here is the Runner
-            # itself disappearing (crash/restart) in the narrow window
-            # between that check and this dispatch actually running -- the
-            # exact same residual exposure dispose_environment(previous,
-            # current=op) already carries for *any* stale-generation
-            # dispose, prewarm or not (perform()'s own unwrapped call at its
-            # own call site), not something this sweep can close on its own
-            # without changing that shared function's fail-closed contract.
+            # The later freeze risk this used to also create (perform()'s
+            # own dispose_environment(previous, current=op) call finding
+            # that same cached "unknown" control:rotate row and raising
+            # pi_cleanup_unknown for the user's real first prompt) is
+            # handled separately, in perform() itself -- see
+            # _resolve_stuck_prewarm_cleanup_dispose's own docstring.
+            _mark_prewarm_cleanup_done(prewarm_op, disposed="unknown")
             logging.getLogger(__name__).exception(
                 "pi_worker prewarm idle cleanup dispose failed for session %s", session_id)
     return cleaned
@@ -1383,6 +1434,94 @@ def dispose_environment(operation, *, current=None):
         raise
 
 
+def _resolve_stuck_prewarm_cleanup_dispose(previous_operation, current_operation):
+    """Review fix round 4 (F1/F2 residual): narrowly closes the freeze risk
+    the F1 generation/dispatch-growth fix still left behind. Only ever
+    called from perform() immediately before its own
+    dispose_environment(previous, current=op) call, and only has an
+    effect when `previous_operation` is itself an environment:prewarm
+    operation AND its own control:rotate dispatch for this exact
+    `current_operation.generation` is already "unknown" (the idle cleanup
+    sweep's own dispose attempt genuinely failed/raised -- see
+    cleanup_idle_unprompted_prewarm_sessions's own except branch). Every
+    other case (no such dispatch yet, or it is "prepared"/"sent"/
+    "completed") returns False immediately and changes nothing --
+    dispose_environment() runs exactly as it always has.
+
+    For that one narrow shape, re-sends the identical `dispose` command
+    directly (bypassing dispose_environment's own cached-row gate, which
+    would otherwise immediately re-raise pi_cleanup_unknown for an
+    "unknown" row without ever asking the Runner again) using the same
+    operation identity the Runner's own command ledger is keyed on
+    (operationId + "dispose", pi_runner/server.py's Ledger.reserve) --
+    this is a genuine retry of the *same* logical dispose, not a new one,
+    and the Runner's own ledger treats it that way (replaying a cached
+    rejection rather than re-executing side effects if it already ran).
+    Two outcomes are both treated as "cleaned" and durably recorded as
+    such on the Django-side control:rotate row (so dispose_environment's
+    own future calls, and this function's own future calls for the same
+    generation, see a normal "completed" row and never touch the Runner
+    again):
+    - the Runner now reports {"status": "disposed"} (the dispose that
+      previously raised actually went through, just never got recorded
+      on this side -- a transport failure after the Runner's own side
+      effect, not before it);
+    - the Runner reports session_unavailable (no session exists there for
+      this workspace_key at all). A prewarm environment never carries any
+      business-visible state (last_seq==0 -- prompt() is the only thing
+      that ever advances it past 0, and this function is never reached
+      for a prewarm operation that ever got that far, since perform()'s
+      own `previous` scan only ever considers *this* session's own
+      generation history, and a real prompt always rotates past any
+      prewarm first) and no imported file, so "no session" is exactly
+      equivalent to "already disposed" for this one operation kind --
+      never generalized to any other dispose target.
+
+    Any other outcome (a different exception, or a disposed-but-mismatched
+    response) is logged and returns False -- dispose_environment() then
+    runs normally and raises pi_cleanup_unknown exactly as it already did,
+    the same fail-closed behavior as before this fix for a genuinely
+    still-unresolved case.
+    """
+    from .pi_models import PiDispatch
+    from .policy import canonical, mutation
+    from django.utils import timezone
+    if previous_operation.kind != "environment:prewarm":
+        return False
+    key = "generation-"+str(current_operation.generation)
+    record = PiDispatch.objects.filter(operation=previous_operation, kind="control:rotate", request_id=key).first()
+    if record is None or record.status != "unknown":
+        return False
+    from . import pi_transport
+    from .pi_transport import DisposeSessionUnavailable
+    try:
+        result = pi_transport.command({**identity(previous_operation), "command": "dispose", "payload": {}})
+        cleaned = result.get("status") == "disposed"
+    except DisposeSessionUnavailable:
+        cleaned = True
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "pi_worker stuck prewarm cleanup dispose retry failed for operation %s", previous_operation.id)
+        return False
+    if not cleaned:
+        logging.getLogger(__name__).warning(
+            "pi_worker stuck prewarm cleanup dispose retry got a non-disposed response for operation %s", previous_operation.id)
+        return False
+    with mutation():
+        current = PiDispatch.objects.select_for_update().get(pk=record.pk)
+        if current.status != "unknown":
+            # Raced with another resolution of the same row (another
+            # worker thread/process) -- whatever it settled to stands;
+            # this call still reports success to its own caller since the
+            # environment is, either way, no longer "unknown" by the time
+            # this returns.
+            return current.status == "completed"
+        current.status, current.error_code = "completed", ""
+        current.response_json, current.completed_at = canonical({"status": "disposed", "resolvedBy": "prewarm_cleanup_retry"}), timezone.now()
+        current.save(update_fields=["status", "error_code", "response_json", "completed_at"])
+    return True
+
+
 def handled(result):
     return result.get("status") == "handled" and any(
         isinstance(event, dict) and event.get("type") == "response"
@@ -1621,7 +1760,20 @@ def perform(op, stopped=None):
         principal = service.principal_for(op)
         previous = PiOperation.objects.filter(session_id=op.session_id, generation__lt=op.generation).order_by("-generation", "-seq").first()
         if previous:
-            dispose_environment(previous, current=op)
+            # Review fix round 4 (F1/F2 residual): a stuck "unknown"
+            # control:rotate row left behind by the idle cleanup sweep's
+            # own failed dispose attempt (see cleanup_idle_unprompted_
+            # prewarm_sessions's own except branch and
+            # _resolve_stuck_prewarm_cleanup_dispose's own docstring) must
+            # never freeze the user's real first prompt just because a
+            # purely backend-initiated cleanup of an invisible prewarm
+            # environment did not resolve cleanly. Narrowly scoped to
+            # `previous.kind == "environment:prewarm"`; every other
+            # dispose target (a real prior generation this session's own
+            # user actually used) is untouched and keeps the exact same
+            # fail-closed dispose_environment() call as before.
+            if not _resolve_stuck_prewarm_cleanup_dispose(previous, op):
+                dispose_environment(previous, current=op)
         gateway = gateway_capability(op)
         payload = json.loads(op.payload_json)
         if op.kind == "workspace:compact":

@@ -36,6 +36,26 @@ class SessionLimitRejected(AiError):
         super().__init__("Pi 环境名额已满，本次环境创建未执行", "pi_session_limit", 409)
 
 
+class DisposeSessionUnavailable(AiError):
+    """Review fix round 4 (F1/F2 residual, backend-driven pre-warm): a
+    `dispose` command the Runner rejected with 'session_unavailable' --
+    no session currently exists there for this operation's workspace_key.
+    Only ever raised for command=="dispose" (never "create", which keeps
+    its own, differently-scoped SessionCreatingRejected for the identical
+    Runner-side error string). pi_worker._resolve_stuck_prewarm_cleanup_
+    dispose is the only caller that ever catches this on purpose, narrowly
+    scoped to an environment:prewarm operation whose own idle-cleanup
+    dispose previously ended "unknown" -- for that one shape, "no session"
+    is equivalent to "already disposed" (a prewarm environment never
+    carries user data: last_seq==0, no imported files), so this is treated
+    as success rather than re-raised. Every other dispose() caller that
+    does not explicitly catch this still sees a normal AiError (this class
+    IS an AiError) and keeps today's fail-closed behavior unchanged.
+    """
+    def __init__(self):
+        super().__init__("旧 Pi 环境已不存在，视为已清理", "pi_dispose_session_unavailable", 404)
+
+
 class SessionCreatingRejected(AiError):
     """Review suggestion (backend-driven pre-warm): the Runner's own
     create() rejected a real (non-prewarm) create with 'session_unavailable'
@@ -102,6 +122,8 @@ def command(value):
             raise SessionLimitRejected()
         if reply.status == 400 and body == b'{"error":"session_creating"}' and value.get("command") == "create":
             raise SessionCreatingRejected()
+        if reply.status == 400 and body == b'{"error":"session_unavailable"}' and value.get("command") == "dispose":
+            raise DisposeSessionUnavailable()
         result = json.loads(body)
         if (reply.status == 400 and result == {"error":"skill_update_while_busy"}
                 and value.get("command") == "create" and isinstance(value.get("payload", {}).get("compactControlId"), str)):

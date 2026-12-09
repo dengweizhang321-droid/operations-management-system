@@ -586,3 +586,173 @@ class SessionCreatingRejectedWorkspaceInitReviewFixTests(TestCase):
         self.assertNotEqual(session.status, "unknown")
         self.assertEqual(row.status, "failed")
         self.assertEqual(row.error_code, "pi_session_creating")
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class PrewarmCleanupDisposeFailureReviewFixTests(TestCase):
+    """Round 4 review fix (F1 residual): a cleanup dispose that itself
+    raises/ends "unknown" (Runner restarted mid-dispose, a transport
+    timeout) must still:
+    - be marked done so the session is never reselected by a later sweep
+      pass (no unbounded generation/dispatch growth), and
+    - never freeze the user's real first prompt -- perform() retries the
+      exact same dispose once and treats either "now disposed" or
+      "Runner reports no such session" as cleaned.
+    """
+    setUp = domain.AiDomainTests.setUp
+    user = domain.AiDomainTests.user
+
+    def _prewarm_registered_session(self):
+        """A prewarm session whose own runner:create already succeeded
+        (review fix F2's own registration gate), ready for the idle
+        cleanup sweep to actually attempt a dispose.
+        """
+        result = session_result(self.owner, prewarm=True)
+        session_id = result["session"]["id"]
+        prewarm_op = PiOperation.objects.get(session_id=session_id, kind="environment:prewarm")
+        claimed = worker.claim_prewarm()
+        with patch("ai_assistant.pi_transport.command") as fake_create:
+            fake_create.return_value = {"status": "idle", "state": {}, "skills": [], "events": [], "hasMore": False,
+                "files": [], "filesCollected": False, "terminalReceipt": None, "pendingGatewayRequests": []}
+            worker.execute_prewarm(claimed)
+        PiSession.objects.filter(pk=session_id).update(updated_at=timezone.now() - timedelta(minutes=16))
+        return session_id, prewarm_op
+
+    @patch.dict("os.environ", {"AI_SECRET_ENCRYPTION_KEY": "isolated-prewarm-cleanup-failure-review-key-01"})
+    def test_failed_cleanup_dispose_is_marked_done_and_never_regrows_generation_or_dispatches(self):
+        session_id, prewarm_op = self._prewarm_registered_session()
+
+        # First sweep pass: the dispose itself raises (e.g. the Runner
+        # restarted mid-dispose) -- generation is bumped once (to 2) as
+        # part of this same pass, then the dispose fails.
+        with patch("ai_assistant.pi_transport.command", side_effect=RuntimeError("synthetic runner restart")):
+            first_pass = worker.cleanup_idle_unprompted_prewarm_sessions(idle_seconds=900, limit=8)
+        self.assertEqual(first_pass, 0)  # Never counted -- the dispose did not actually succeed.
+        session = PiSession.objects.get(pk=session_id)
+        self.assertEqual(session.generation, 2)
+        dispatch_count_after_first_pass = PiDispatch.objects.count()
+        cleanup_marker = PiDispatch.objects.get(operation=prewarm_op, kind=worker.PREWARM_CLEANUP_DISPATCH_KIND,
+            request_id=worker.PREWARM_CLEANUP_REQUEST_ID)
+        self.assertEqual(cleanup_marker.status, "completed")
+        self.assertEqual(json.loads(cleanup_marker.response_json), {"disposed": "unknown"})
+        rotate_dispatch = PiDispatch.objects.get(operation=prewarm_op, kind="control:rotate", request_id="generation-2")
+        self.assertEqual(rotate_dispatch.status, "unknown")
+
+        # Round 4's actual bug being fixed: two more sweep passes must
+        # neither reselect this session (the F1 dedicated marker, now
+        # always written) nor bump generation again (the new generation=
+        # F(...) exclusion, belt-and-suspenders with the marker) nor
+        # create any further dispatch rows.
+        for _ in range(2):
+            with patch("ai_assistant.pi_transport.command") as fake:
+                cleaned = worker.cleanup_idle_unprompted_prewarm_sessions(idle_seconds=900, limit=8)
+            fake.assert_not_called()
+            self.assertEqual(cleaned, 0)
+        self.assertEqual(PiSession.objects.get(pk=session_id).generation, 2)
+        self.assertEqual(PiDispatch.objects.count(), dispatch_count_after_first_pass)
+
+    def _run_first_prompt_after_stuck_cleanup(self, session_id, *, runner_dispose_response):
+        """The real first prompt's own perform() -- its create() dispatch
+        is faked directly (never reaches a real Runner); the dispose
+        retry for the stuck prewarm cleanup goes through the real
+        _resolve_stuck_prewarm_cleanup_dispose()/pi_transport.command
+        path, faked only at the raw HTTP/transport boundary via
+        runner_dispose_response (a callable: takes the request dict,
+        returns a result dict or raises).
+        """
+        from . import pi_worker as worker_module
+        prompt_result = service.prompt(session_id, {"clientRequestId": "first-real-prompt", "message": "合成问题"}, self.owner)
+        op = worker.claim()
+        commands = []
+        def runner(operation, command, payload, **kwargs):
+            commands.append(command)
+            if command == "create":
+                return {"status": "idle", "state": {"commands": []}, "skills": [], "events": [], "hasMore": False,
+                    "files": [], "filesCollected": False, "terminalReceipt": None, "pendingGatewayRequests": []}
+            self.assertEqual(command, "prompt")
+            return {"status": "settled", "events": [{**worker_module.identity(op), "eventSeq": 1, "type": "agent_settled"}],
+                "files": [], "filesCollected": True,
+                "terminalReceipt": {"operationId": op.id, "status": "settled", "eventSeq": 1, "files": []}}
+        with patch.object(worker_module, "heartbeat"), patch.object(worker_module, "runner_dispatch", side_effect=runner), \
+                patch("ai_assistant.pi_transport.command", side_effect=runner_dispose_response):
+            worker_module.perform(op)
+        op.refresh_from_db()
+        return op
+
+    @patch.dict("os.environ", {"AI_SECRET_ENCRYPTION_KEY": "isolated-prewarm-cleanup-failure-review-key-02"})
+    def test_first_prompt_succeeds_without_freeze_when_runner_now_reports_disposed(self):
+        session_id, prewarm_op = self._prewarm_registered_session()
+        with patch("ai_assistant.pi_transport.command", side_effect=RuntimeError("synthetic runner restart")):
+            worker.cleanup_idle_unprompted_prewarm_sessions(idle_seconds=900, limit=8)
+        rotate_dispatch = PiDispatch.objects.get(operation=prewarm_op, kind="control:rotate", request_id="generation-2")
+        self.assertEqual(rotate_dispatch.status, "unknown")
+
+        def runner_dispose_response(request):
+            self.assertEqual(request["command"], "dispose")
+            self.assertEqual(request["operationId"], prewarm_op.id)
+            return {"status": "disposed", **{k: request[k] for k in ("operationId", "ownerId", "conversationId", "epoch", "generation", "seq")}}
+
+        op = self._run_first_prompt_after_stuck_cleanup(session_id, runner_dispose_response=runner_dispose_response)
+        self.assertEqual(op.status, "succeeded")
+        self.assertEqual(op.error_code, "")
+        session = PiSession.objects.get(pk=session_id)
+        self.assertEqual(session.status, "idle")
+        rotate_dispatch.refresh_from_db()
+        self.assertEqual(rotate_dispatch.status, "completed")
+
+    @patch.dict("os.environ", {"AI_SECRET_ENCRYPTION_KEY": "isolated-prewarm-cleanup-failure-review-key-03"})
+    def test_first_prompt_succeeds_without_freeze_when_runner_reports_no_such_session(self):
+        from .pi_transport import DisposeSessionUnavailable
+        session_id, prewarm_op = self._prewarm_registered_session()
+        with patch("ai_assistant.pi_transport.command", side_effect=RuntimeError("synthetic runner restart")):
+            worker.cleanup_idle_unprompted_prewarm_sessions(idle_seconds=900, limit=8)
+        rotate_dispatch = PiDispatch.objects.get(operation=prewarm_op, kind="control:rotate", request_id="generation-2")
+        self.assertEqual(rotate_dispatch.status, "unknown")
+
+        def runner_dispose_response(request):
+            self.assertEqual(request["command"], "dispose")
+            raise DisposeSessionUnavailable()
+
+        op = self._run_first_prompt_after_stuck_cleanup(session_id, runner_dispose_response=runner_dispose_response)
+        self.assertEqual(op.status, "succeeded")
+        self.assertEqual(op.error_code, "")
+        session = PiSession.objects.get(pk=session_id)
+        self.assertEqual(session.status, "idle")
+        rotate_dispatch.refresh_from_db()
+        self.assertEqual(rotate_dispatch.status, "completed")
+
+    @patch.dict("os.environ", {"AI_SECRET_ENCRYPTION_KEY": "isolated-prewarm-cleanup-failure-review-key-04"})
+    def test_first_prompt_still_freezes_if_the_retry_itself_still_cannot_resolve(self):
+        # Negative control: a genuinely still-unresolved retry (neither
+        # disposed nor session_unavailable) must still fail closed exactly
+        # like before this fix -- the narrow retry is not a blanket bypass.
+        session_id, prewarm_op = self._prewarm_registered_session()
+        with patch("ai_assistant.pi_transport.command", side_effect=RuntimeError("synthetic runner restart")):
+            worker.cleanup_idle_unprompted_prewarm_sessions(idle_seconds=900, limit=8)
+        rotate_dispatch = PiDispatch.objects.get(operation=prewarm_op, kind="control:rotate", request_id="generation-2")
+        self.assertEqual(rotate_dispatch.status, "unknown")
+
+        def runner_dispose_response(request):
+            self.assertEqual(request["command"], "dispose")
+            raise RuntimeError("still unreachable")
+
+        op = self._run_first_prompt_after_stuck_cleanup(session_id, runner_dispose_response=runner_dispose_response)
+        self.assertEqual(op.status, "unknown")
+        rotate_dispatch.refresh_from_db()
+        self.assertEqual(rotate_dispatch.status, "unknown")
+
+    def test_resolve_stuck_dispose_is_a_no_op_for_a_non_prewarm_previous_operation(self):
+        # Narrow-scope guard: a real prior generation (an operation the
+        # user actually prompted) must never be treated as "equivalent to
+        # disposed" just because the Runner reports no session -- only
+        # ever applies to environment:prewarm.
+        from . import pi_worker as worker_module
+        from .pi_models import PiSession as SessionModel
+        result = session_result(self.owner)
+        session_id = result["session"]["id"]
+        service.prompt(session_id, {"clientRequestId": "p-1", "message": "合成问题"}, self.owner)
+        real_op = PiOperation.objects.get(session_id=session_id, seq=1)
+        with patch("ai_assistant.pi_transport.command") as fake:
+            handled = worker_module._resolve_stuck_prewarm_cleanup_dispose(real_op, real_op)
+        self.assertFalse(handled)
+        fake.assert_not_called()
