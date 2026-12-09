@@ -61,7 +61,10 @@ export default function AiNetworkToolsSettingsView() {
       const body: Record<string, JsonValue> = { provider: draft.provider, expectedVersion: settings.config.version };
       if (draft.provider === "model") body.modelId = draft.modelId;
       if (draft.provider === "bocha" || draft.provider === "tavily") {
-        if (draft.baseUrl.trim()) body.baseUrl = draft.baseUrl.trim();
+        // Always send baseUrl, even empty: an explicit "" tells the backend to use the
+        // provider's default endpoint. Omitting the field instead would make it keep
+        // whatever base_url was stored for the previous provider (see web_search_settings.save).
+        body.baseUrl = draft.baseUrl.trim();
         if (draft.apiKey.trim()) body.apiKey = draft.apiKey.trim();
       }
       const next = await requestJson<Settings>(endpoint, { method: "PATCH", body });
@@ -95,7 +98,7 @@ export default function AiNetworkToolsSettingsView() {
     {settings && <p>{statusText(settings.status)}</p>}
     {settings && draft && <fieldset disabled={busy}>
       <label><span>搜索服务提供方</span>
-        <select value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as SearchProvider, apiKey: "" })}>
+        <select value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as SearchProvider, apiKey: "", baseUrl: "" })}>
           <option value="">不使用（回退到环境变量）</option>
           <option value="bocha">博查 Bocha</option>
           <option value="tavily">Tavily</option>
