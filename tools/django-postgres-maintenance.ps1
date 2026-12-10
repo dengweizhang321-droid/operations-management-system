@@ -436,14 +436,20 @@ function Assert-MaintenanceNoKeyGeneration([object]$Evidence) {
 }
 
 function Get-MaintenanceAiTaskTables([object[]]$Migrations, [string[]]$TableNames) {
-  # ai_assistant 0088/0089/0090 各自新增的表；只看回执与表名，不看代际数。
+  # ai_assistant 0088/0089/0090/0092/0093 各自新增的表；只看回执与表名，不看代际数。
   $feedback = @($Migrations | Where-Object { $_.app -ceq "ai_assistant" -and $_.name -ceq "0088_task_feedback" })
   $candidates = @($Migrations | Where-Object { $_.app -ceq "ai_assistant" -and $_.name -ceq "0089_skill_candidates" })
   $unified = @($Migrations | Where-Object { $_.app -ceq "ai_assistant" -and $_.name -ceq "0090_unified_tasks" })
-  if ($feedback.Count -gt 1 -or $candidates.Count -gt 1 -or $unified.Count -gt 1) { throw "Duplicate AI task backup migration receipt" }
+  $thinking = @($Migrations | Where-Object { $_.app -ceq "ai_assistant" -and $_.name -ceq "0091_schedule_thinking_level" })
+  $csSwitch = @($Migrations | Where-Object { $_.app -ceq "ai_assistant" -and $_.name -ceq "0092_customer_service_auto_analysis_settings" })
+  $webSearch = @($Migrations | Where-Object { $_.app -ceq "ai_assistant" -and $_.name -ceq "0093_web_search_settings" })
+  if ($feedback.Count -gt 1 -or $candidates.Count -gt 1 -or $unified.Count -gt 1 -or
+      $thinking.Count -gt 1 -or $csSwitch.Count -gt 1 -or $webSearch.Count -gt 1) { throw "Duplicate AI task backup migration receipt" }
   $feedbackTables = @("ai_task_feedback")
   $candidateTables = @("ai_skill_candidates")
   $unifiedTables = @("ai_task_definitions", "ai_task_revisions", "ai_task_grants", "ai_task_runs", "ai_task_incidents")
+  $csSwitchTables = @("ai_customer_service_auto_analysis_settings")
+  $webSearchTables = @("ai_web_search_settings")
   $tables = @()
   if ($feedback.Count -eq 1) {
     $tables += $feedbackTables
@@ -456,6 +462,14 @@ function Get-MaintenanceAiTaskTables([object[]]$Migrations, [string[]]$TableName
     if ($candidates.Count -ne 1) { throw "AI unified tasks backup lacks its skill candidates predecessor" }
     $tables += $unifiedTables
   } elseif (@($TableNames | Where-Object { $_ -cin $unifiedTables }).Count -gt 0) { throw "AI unified task tables lack their migration receipt" }
+  if ($csSwitch.Count -eq 1) {
+    if ($thinking.Count -ne 1 -or $unified.Count -ne 1) { throw "AI customer service switch backup lacks its 0091 predecessor" }
+    $tables += $csSwitchTables
+  } elseif (@($TableNames | Where-Object { $_ -cin $csSwitchTables }).Count -gt 0) { throw "AI customer service switch table lacks its migration receipt" }
+  if ($webSearch.Count -eq 1) {
+    if ($csSwitch.Count -ne 1) { throw "AI web search settings backup lacks its 0092 predecessor" }
+    $tables += $webSearchTables
+  } elseif (@($TableNames | Where-Object { $_ -cin $webSearchTables }).Count -gt 0) { throw "AI web search settings table lacks its migration receipt" }
   return ,@($tables)
 }
 
