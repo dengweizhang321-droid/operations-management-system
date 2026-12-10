@@ -40,8 +40,15 @@ def check(command):
                               tail[2].isdigit() and 1 <= int(tail[2]) <= 50):
             return
     paths = []
-    if action == 'start' and len(tail) == 4 and tail[0] == '--cwd' and tail[2] == '--task':
-        paths = [tail[1], tail[3]]
+    # start takes --cwd/--task, optionally followed by --model <name>. The model
+    # name is a bare token, not a path, so it is validated here and kept out of
+    # the absolute-path check below; everything else about start is unchanged.
+    if action == 'start' and tail[:1] == ['--cwd'] and tail[2:3] == ['--task']:
+        if len(tail) == 4:
+            paths = [tail[1], tail[3]]
+        elif (len(tail) == 6 and tail[4] == '--model'
+              and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', tail[5])):
+            paths = [tail[1], tail[3]]
     if action == 'resume' and len(tail) == 3 and re.fullmatch(run, tail[0]) and tail[1] == '--task':
         paths = [tail[2]]
     if paths and all(Path(p).is_absolute() and not p.startswith('-') for p in paths):

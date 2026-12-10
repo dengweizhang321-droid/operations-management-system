@@ -162,7 +162,7 @@ export const salesRetirementMigrationSha256 = "f981a62efd0515a7f64dd9f174151b8cf
 // mutable-root, resource and health tests.  The trusted Django verifier uses
 // this as the build-code trust root; the candidate cannot self-certify a
 // weakened bundle builder.
-export const trustedHelperBuilderSha256 = "d92131f6bf5dbc5eb22c7d3b6925f31e22eff971859d80019a5921c7a0987d09";
+export const trustedHelperBuilderSha256 = "aa919e100f32600bde1a66b82276e700d5ce427e7d671ca03d24d742a3a7dd51";
 const trustedHelperBuilderByVersion = Object.freeze({
   "teruisi-worker-helper-build-v1": "ccf1e8252dce50b7cbe20fa84ea9dfa654b03ec689993d3504f469e7c366ad38",
   "teruisi-worker-helper-build-v2": trustedHelperBuilderSha256,
@@ -177,9 +177,6 @@ const requiredHelperMutableRootRewrites = Object.freeze([
   "lib/jackyun/run-lock.ts",
   "lib/jd/chromium-run-lock.ts",
   "tools/jackyun-api-export.ts",
-  "tools/jackyun-automation-runner.ts",
-  "tools/jackyun-browser-controller.ts",
-  "tools/jackyun-daily-runner.ts",
   "tools/jackyun-download-runner.ts",
   "tools/jackyun-n8n-pipeline.ts",
   "tools/jd-market-ranking-daily.ts",
@@ -196,9 +193,6 @@ const requiredHelperMutableRootRewrites = Object.freeze([
   "tools/tmall-sycm-cookie-pipeline.ts",
 ]);
 const requiredHelperImportMetaNeutralizedPaths = Object.freeze([
-  "tools/jackyun-automation-runner.ts",
-  "tools/jackyun-browser-controller.ts",
-  "tools/jackyun-daily-runner.ts",
   "tools/jackyun-download-runner.ts",
   "tools/jd-multi-store-runner.ts",
   "tools/jd-promotion-export.ts",
@@ -212,16 +206,29 @@ const requiredHelperMutableConfigPaths = Object.freeze([
   "config/tmall-store-accounts.json",
 ]);
 const requiredHelperImmutableResourceUrlPaths = Object.freeze([
+  "tools/autoimport/needs-human-alert.ts",
   "tools/jd-secure-credential.ts",
   "tools/tmall-secure-credential.ts",
 ]);
+// Order matches immutablePowerShellResources in build-worker-helper.mjs exactly:
+// validateResourceFiles compares resourceInputFiles/resourceOutputFiles positionally.
 const requiredHelperResourceInputPaths = Object.freeze([
   "tools/jd-credential-vault.ps1",
   "tools/tmall-credential-vault.ps1",
+  "tools/n8n-manual-action-alert.ps1",
+  "tools/operations-system-watchdog.ps1",
+  "tools/process-deadline.ps1",
+  "tools/watchdog-install.ps1",
+  "tools/watchdog-driver-closure.ps1",
 ]);
 const requiredHelperResourceOutputPaths = Object.freeze([
   "jd-credential-vault.ps1",
   "tmall-credential-vault.ps1",
+  "n8n-manual-action-alert.ps1",
+  "operations-system-watchdog.ps1",
+  "process-deadline.ps1",
+  "watchdog-install.ps1",
+  "watchdog-driver-closure.ps1",
 ]);
 export const workerLegacyGuardEntrypointPaths = Object.freeze([
   "package.json",
@@ -2362,9 +2369,9 @@ async function verifyHardLinks(manifest, releaseRoot) {
   }
 }
 
-export async function probeAnyLocalPort(port) {
+export async function probeAnyLocalPort(port, { connect = createConnection } = {}) {
   const canConnect = (host) => new Promise((resolveProbe, rejectProbe) => {
-    const socket = createConnection({ host, port });
+    const socket = connect({ host, port });
     let settled = false;
     const finish = (value) => {
       if (settled) return;
@@ -2396,7 +2403,12 @@ export async function probeAnyLocalPort(port) {
       server.close((error) => (error ? rejectProbe(error) : resolveProbe(false)));
     });
   });
-  if (await canConnect("127.0.0.1") || await canConnect("::1")) return true;
+  // sing-box/v2rayN TUN 下 TCP connect ::1 一律 EACCES；此时以独占 bind ::1 判定是否存在仅监听 ::1 的占用（通配 bind 不覆盖 ::1），bind 失败仍 fail-closed。
+  const canConnectLoopback6 = () => canConnect("::1").catch((error) => {
+    if (error?.code === "EACCES") return cannotBind("::1", { ipv6Only: true });
+    throw error;
+  });
+  if (await canConnect("127.0.0.1") || await canConnectLoopback6()) return true;
   if (await cannotBind("0.0.0.0")) return true;
   return cannotBind("::", { ipv6Only: true });
 }

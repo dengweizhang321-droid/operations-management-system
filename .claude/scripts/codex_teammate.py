@@ -243,15 +243,22 @@ def task_text(path):
     return text
 
 
-def launch(p, meta, text, session=None):
+def launch(p, meta, text, session=None, model=None):
     rd = p / f"round-{meta['round']:03d}"
+    if model is None and meta['round'] > 1:
+        # Resume must stay on the model the run started with: the recorded
+        # session belongs to that model, so silently falling back to MODEL
+        # here would switch models mid-run.
+        prior = p / f"round-{meta['round'] - 1:03d}" / 'request.json'
+        if prior.is_file():
+            model = json.loads(prior.read_text(encoding='utf-8')).get('model')
     rd.mkdir()
     payload = (PREFIX + text).encode('utf-8')
     (rd / 'task.md').write_text(text, encoding='utf-8')
     (rd / 'prompt.txt').write_bytes(payload)
     dump(rd / 'request.json', {'sha256': hashlib.sha256(payload).hexdigest(),
                               'session': session, 'codex': executable(),
-                              'model': MODEL, 'effort': EFFORT})
+                              'model': model or MODEL, 'effort': EFFORT})
     dump(p / 'meta.json', meta)
     with (rd / 'worker.log').open('wb') as log:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '_worker', p.name],
@@ -396,6 +403,10 @@ def parser():
     start = subs.add_parser('start')
     start.add_argument('--cwd', required=True)
     start.add_argument('--task', required=True)
+    # Optional per-run model override. Omitted means the module default above;
+    # resume reuses whatever the run's own request.json recorded, so a run never
+    # switches model mid-flight.
+    start.add_argument('--model')
     for action in ['status', 'wait', 'verify', 'resume', 'stop', '_worker']:
         sub = subs.add_parser(action)
         sub.add_argument('run')
@@ -426,7 +437,7 @@ def main():
         meta = {'cwd': str(cwd), 'branch': branch, 'base': git(cwd, 'rev-parse', 'HEAD'), 'round': 1}
         print('RUN=' + p.name, flush=True)
         with lock(p / 'control.lock'):
-            launch(p, meta, text)
+            launch(p, meta, text, model=a.model)
         return 0
     p = run_dir(a.run)
     if a.action in {'resume', 'stop'}:
