@@ -67,9 +67,10 @@ export default function AiNetworkToolsSettingsView() {
         body.baseUrl = draft.baseUrl.trim();
         if (draft.apiKey.trim()) body.apiKey = draft.apiKey.trim();
       }
-      const next = await requestJson<Settings>(endpoint, { method: "PATCH", body });
-      setSettings(next);
-      setDraft(draftFromConfig(next.config));
+      // PATCH returns only { config }; reload the full settings (status, providers, models)
+      // instead of rendering the partial response, which crashed the module.
+      await requestJson<{ config: Config }>(endpoint, { method: "PATCH", body });
+      await load();
       setNotice("联网搜索配置已保存，立即生效。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "保存失败");
