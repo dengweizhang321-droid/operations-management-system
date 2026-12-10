@@ -42,6 +42,18 @@ export async function GET(request: Request) {
     const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"]);
     requireUnrestrictedDataScope(principal, "备货计划");
     const params = new URL(request.url).searchParams;
+    if (params.has("fieldOptions")) {
+      if ([...params.keys()].some((key) => key !== "fieldOptions")
+        || params.getAll("fieldOptions").length !== 1 || params.get("fieldOptions") !== "true") {
+        throw new InventoryQueryContractError("fieldOptions 只能单独使用且值必须是 true");
+      }
+      const options = await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+        principal,
+        { method: "GET", path: INVENTORY_REPLENISHMENT_PATH, service: "reader", rawQuery: params.toString() },
+        { signal: request.signal },
+      );
+      return Response.json(options.data, { headers: { "cache-control": "no-store", "x-inventory-data-revision": options.revision } });
+    }
     if ([...params.keys()].some((key) => !["id", "status", "includeCancelled", "q", "page", "pageSize"].includes(key))) {
       throw new InventoryQueryContractError("备货计划包含未知查询参数");
     }

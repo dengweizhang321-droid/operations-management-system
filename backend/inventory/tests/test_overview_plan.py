@@ -8,8 +8,9 @@ from unittest.mock import patch
 from django.test import RequestFactory, SimpleTestCase, TestCase
 from django.utils import timezone
 
-from inventory.models import InventoryImportScopeHead, InventoryWriteAuthority, ReplenishmentPlanItem
-from inventory.plans import plan_payload, upsert_plan
+from inventory.models import InventoryImportBatch, InventoryStockLine, InventoryImportScopeHead, InventoryWriteAuthority, ReplenishmentPlanItem
+from inventory.errors import InventoryApiError
+from inventory.plans import plan_field_options, plan_payload, upsert_plan
 from inventory.query import (
     _filtered_overview,
     _health,
@@ -274,6 +275,53 @@ class ReplenishmentPlanDetailsTests(TestCase):
         self.assertTrue(payload["requiresInspection"])
         self.assertEqual(payload["sales30dQuantity"], 37)
         self.assertEqual(payload["notes"], "优先安排")
+
+
+class ReplenishmentFieldOptionsTests(TestCase):
+    @staticmethod
+    def add_plan(code: str, warehouse: str, *, buyer: str = "", operator: str = "", plan_type: str = "", status: str = "draft") -> None:
+        ReplenishmentPlanItem.objects.create(
+            id=f"plan-{code}-{warehouse}", source_batch_id="b", product_code=code, warehouse=warehouse,
+            product_name="货品", buyer=buyer, operator_name=operator, plan_type=plan_type, status=status, suggested_quantity=0, planned_quantity=1,
+        )
+
+    def get(self, query: str):
+        request = RequestFactory().get("/api/inventory/replenishment" + query)
+        with patch("inventory.views._principal", return_value=Principal("v@example.test", "查看", "viewer", None)):
+            return replenishment(request)
+
+    def test_history_values_split_deduplicated_and_ranked(self) -> None:
+        self.add_plan("A", "W", buyer=" 采购乙 ", operator="张三、李四", plan_type="补货", status="cancelled")
+        self.add_plan("B", "W", buyer="采购甲", operator="张三/王五", plan_type="常规")
+        self.add_plan("C", "W", buyer="采购乙", operator="张三,", plan_type="补货")
+        self.add_plan("D", "W", buyer="  ", operator="")
+        options = plan_field_options()
+        self.assertEqual(options["buyers"], ["采购乙", "采购甲"])
+        self.assertEqual(options["operators"], ["张三", "李四", "王五"])
+        self.assertEqual(options["planTypes"], ["常规", "促销", "新品首单", "活动", "补货"])
+        self.assertEqual(options["departments"], ["志高项目组", "自品牌项目组", "佛山市亿用电器科技有限公司-运营部"])
+
+    def test_warehouses_empty_without_snapshot_and_distinct_with_one(self) -> None:
+        InventoryImportScopeHead.objects.filter(dataset="stock").update(status="ready", current_batch_id="")
+        self.assertEqual(plan_field_options()["warehouses"], [])
+        InventoryImportBatch.objects.create(id="fo-stock", dataset="stock", source="test", file_name="t.xlsx", file_size_bytes=1, file_hash="a" * 64, raw_file_hash="b" * 64, content_hash="c" * 64, scope_key="test", sheet_name="t", snapshot_date=date(2026, 9, 1), status="completed", completed_at=timezone.now())
+        for index, warehouse in enumerate(["乙仓", "甲仓", "甲仓"]):
+            InventoryStockLine.objects.create(batch_id="fo-stock", row_key=f"r{index}", source_row_number=1, snapshot_date=date(2026, 9, 1), warehouse=warehouse, product_code=f"P{index}", available_quantity=1)
+        InventoryImportScopeHead.objects.filter(dataset="stock").update(status="ready", current_batch_id="fo-stock")
+        self.assertEqual(plan_field_options()["warehouses"], ["乙仓", "甲仓"])
+        self.assertFalse(plan_field_options()["warehousesTruncated"])
+        with patch("inventory.plans.WAREHOUSE_OPTION_LIMIT", 1):
+            limited = plan_field_options()
+        self.assertEqual(limited["warehouses"], ["乙仓"])
+        self.assertTrue(limited["warehousesTruncated"])
+
+    def test_field_options_endpoint_and_parameter_validation(self) -> None:
+        response = self.get("?fieldOptions=true")
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.content)
+        self.assertEqual(set(body["fieldOptions"]), {"warehouses", "warehousesTruncated", "buyers", "operators", "planTypes", "departments"})
+        for query in ("?fieldOptions=false", "?fieldOptions=true&page=1", "?fieldOptions=true&fieldOptions=true"):
+            self.assertEqual(self.get(query).status_code, 400, query)
 
 
 class ReplenishmentPlanImportTests(TestCase):

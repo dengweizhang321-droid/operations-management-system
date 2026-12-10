@@ -1,6 +1,15 @@
 "use client";
 import { toggleSingleFilter, toggleFilterGroup } from "@/lib/ui/summary-filter";
 import { inventoryWarehouseCategoryLabel } from "@/lib/inventory/warehouse-classification";
+import {
+  DEFAULT_REPLENISHMENT_DEPARTMENT,
+  REPLENISHMENT_DEPARTMENTS,
+  REPLENISHMENT_NAME_JOINER,
+  REPLENISHMENT_PLAN_TYPE_PRESETS,
+  mergeReplenishmentChoices,
+  splitReplenishmentNames,
+  type ReplenishmentFieldOptions,
+} from "@/lib/inventory/replenishment-field-options";
 
 import { useAiPageDetails } from "./ai-page-context-provider";
 
@@ -316,14 +325,71 @@ function planDraftFromCandidate(candidate: {
     expectedConsumptionDays: consumptionDays,
     buyer: "",
     orderDate: shanghaiIsoToday(),
-    planType: "",
+    planType: "常规",
     operatorName: "",
-    department: "志高项目组",
+    department: DEFAULT_REPLENISHMENT_DEPARTMENT,
     expectedArrivalDate: "",
     status: "draft",
     requiresInspection: false,
     notes: "",
   };
+}
+
+const PLAN_OTHER_VALUE = "__other__";
+const PLAN_MAX_OPERATORS = 10;
+
+function PlanChoiceSelect({ label, value, options, maxLength, placeholder, onChange, blankLabel, title }: {
+  label: string;
+  value: string;
+  options: readonly string[];
+  maxLength: number;
+  placeholder: string;
+  onChange: (value: string) => void;
+  blankLabel?: string;
+  title?: string;
+}) {
+  const [otherMode, setOtherMode] = useState(false);
+  const inList = value === "" || options.includes(value);
+  const showOther = otherMode || !inList;
+  return <label title={title}><span>{label}</span>
+    <select value={showOther ? PLAN_OTHER_VALUE : value} onChange={(event) => {
+      if (event.target.value === PLAN_OTHER_VALUE) { setOtherMode(true); return; }
+      setOtherMode(false);
+      onChange(event.target.value);
+    }}>
+      {blankLabel !== undefined && <option value="">{blankLabel}</option>}
+      {options.map((option) => <option key={option} value={option}>{option}</option>)}
+      <option value={PLAN_OTHER_VALUE}>其他（手动填写）</option>
+    </select>
+    {showOther && <input maxLength={maxLength} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} aria-label={`${label}手动填写`} />}
+  </label>;
+}
+
+function PlanOperatorPicker({ value, options, onChange }: { value: string; options: readonly string[]; onChange: (value: string) => void }) {
+  const [extra, setExtra] = useState("");
+  const [otherOpen, setOtherOpen] = useState(false);
+  const selected = splitReplenishmentNames(value);
+  const choices = mergeReplenishmentChoices(options, selected);
+  const commit = (names: string[]) => onChange(names.join(REPLENISHMENT_NAME_JOINER));
+  const full = selected.length >= PLAN_MAX_OPERATORS;
+  const toggle = (name: string) => {
+    if (selected.includes(name)) commit(selected.filter((item) => item !== name));
+    else if (!full) commit([...selected, name]);
+  };
+  const addExtra = () => {
+    const names = splitReplenishmentNames(extra);
+    if (names.length) commit([...new Set([...selected, ...names])].slice(0, PLAN_MAX_OPERATORS));
+    setExtra("");
+  };
+  return <div className="plan-operator-field"><span>对应运营<small>（可多选，最多{PLAN_MAX_OPERATORS}人）</small></span>
+    <div className="plan-operator-chips" role="group" aria-label="对应运营">
+      {choices.map((name) => <button key={name} type="button" className={selected.includes(name) ? "selected" : ""} aria-pressed={selected.includes(name)} disabled={full && !selected.includes(name)} onClick={() => toggle(name)}>{selected.includes(name) ? "✓ " : ""}{name}</button>)}
+      <button type="button" className={otherOpen ? "selected" : ""} onClick={() => setOtherOpen((open) => !open)}>其他（手动填写）</button>
+      {full && <em>最多{PLAN_MAX_OPERATORS}人</em>}
+      {choices.length === 0 && !otherOpen && <em>暂无历史运营，可手动填写</em>}
+    </div>
+    {otherOpen && <div className="plan-operator-extra"><input maxLength={50} value={extra} onChange={(event) => setExtra(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addExtra(); } }} placeholder="输入姓名后添加" disabled={full} aria-label="手动添加运营" /><button type="button" className="row-action" disabled={full || !extra.trim()} onClick={addExtra}>添加</button></div>}
+  </div>;
 }
 
 function InventoryThirtyDayTable({
@@ -483,6 +549,9 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const guangdongPlanController = useRef<AbortController | null>(null);
   const [selectedPlanIds, setSelectedPlanIds] = useState<Set<string>>(() => new Set());
   const [groupPreview, setGroupPreview] = useState<DingTalkGroupPreview | null>(null);
+  const planDragRef = useRef<{ value: boolean } | null>(null);
+  const planLastClickedRef = useRef<string | null>(null);
+  const [fieldOptionsState, setFieldOptionsState] = useState<{ principalKey: string; value: ReplenishmentFieldOptions | null } | null>(null);
   const [groupMessageLoading, setGroupMessageLoading] = useState(false);
   const [planImporting, setPlanImporting] = useState(false);
   const [batchDingTalkLoading, setBatchDingTalkLoading] = useState(false);
@@ -623,6 +692,8 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     [canManageInventory, overview?.plans],
   );
   const selectablePlanIds = useMemo(() => new Set(selectablePlans.map((plan) => plan.id)), [selectablePlans]);
+  const selectedPlanIdsRef = useRef(selectedPlanIds);
+  useEffect(() => { selectedPlanIdsRef.current = selectedPlanIds; }, [selectedPlanIds]);
   const selectedPlans = useMemo(
     () => selectablePlans.filter((plan) => selectedPlanIds.has(plan.id)),
     [selectablePlans, selectedPlanIds],
@@ -1007,6 +1078,18 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     return [...candidates.values()].sort((left, right) => left.productCode.localeCompare(right.productCode, "zh-CN"));
   }, [planSource]);
 
+  const planModalOpen = planDraft !== null;
+  const fieldOptionsLoaded = fieldOptionsState?.principalKey === principalKey;
+  useEffect(() => {
+    if (!planModalOpen || fieldOptionsLoaded) return;
+    const controller = new AbortController();
+    void requestJson<{ fieldOptions?: ReplenishmentFieldOptions }>("/api/inventory/replenishment?fieldOptions=true", { signal: controller.signal })
+      .then((payload) => { if (!controller.signal.aborted) setFieldOptionsState({ principalKey, value: payload.fieldOptions ?? null }); })
+      .catch(() => { /* 失败不缓存，下次打开弹窗重新拉取 */ });
+    return () => controller.abort();
+  }, [fieldOptionsLoaded, planModalOpen, principalKey]);
+  const planFieldOptions = fieldOptionsState?.principalKey === principalKey ? fieldOptionsState.value : null;
+
   const openPlanModal = useCallback((productCode: string, preferredKey?: string) => {
     if (!canManageInventory) return;
     const candidate = planCandidates.find((item) => item.productCode === productCode);
@@ -1107,6 +1190,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         });
       }
       setPlanDraft(null);
+      setFieldOptionsState(null);
       if (activeTab === "guangdong") setGuangdongRefresh((value) => value + 1);
       else await refreshActiveInventoryTab();
     } catch (requestError) {
@@ -1228,6 +1312,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       });
       const payload = await response.json().catch(() => null) as ReplenishmentImportResponse | null;
       if (!response.ok || !payload?.ok) throw new Error(payload?.message || "备货计划导入失败");
+      setFieldOptionsState(null);
       await refreshActiveInventoryTab();
       const confirmedIds = Array.isArray(payload.confirmedPlanIds) ? payload.confirmedPlanIds : [];
       setSelectedPlanIds(new Set(confirmedIds));
@@ -1331,6 +1416,54 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     });
     setGroupPreview(null);
   }, [selectablePlanIds]);
+
+  const planOrderRef = useRef<{ id: string; ok: boolean }[]>([]);
+  const setPlanSelectionValue = useCallback((ids: string[], value: boolean) => {
+    if (ids.length === 0) return;
+    setSelectedPlanIds((current) => {
+      const next = new Set(current);
+      for (const id of ids) {
+        if (value) next.add(id);
+        else next.delete(id);
+      }
+      return next.size === current.size && [...next].every((id) => current.has(id)) ? current : next;
+    });
+    setGroupPreview(null);
+  }, []);
+  const planSelectionMouseDown = useCallback((event: React.MouseEvent, planId: string) => {
+    if (event.button !== 0) return;
+    const order = planOrderRef.current;
+    const row = order.find((item) => item.id === planId);
+    if (!row?.ok) return;
+    event.preventDefault();
+    const value = !selectedPlanIdsRef.current.has(planId);
+    const last = planLastClickedRef.current;
+    if (event.shiftKey && last && last !== planId) {
+      const from = order.findIndex((item) => item.id === last);
+      const to = order.findIndex((item) => item.id === planId);
+      if (from >= 0 && to >= 0) {
+        const [start, end] = from < to ? [from, to] : [to, from];
+        setPlanSelectionValue(order.slice(start, end + 1).filter((item) => item.ok).map((item) => item.id), value);
+        planLastClickedRef.current = planId;
+        return;
+      }
+    }
+    planLastClickedRef.current = planId;
+    planDragRef.current = { value };
+    setPlanSelectionValue([planId], value);
+  }, [setPlanSelectionValue]);
+  const planSelectionMouseEnter = useCallback((event: React.MouseEvent, planId: string) => {
+    const drag = planDragRef.current;
+    if (!drag) return;
+    if ((event.buttons & 1) === 0) { planDragRef.current = null; return; }
+    if (!planOrderRef.current.some((item) => item.id === planId && item.ok)) return;
+    setPlanSelectionValue([planId], drag.value);
+  }, [setPlanSelectionValue]);
+  useEffect(() => {
+    const stop = () => { planDragRef.current = null; };
+    window.addEventListener("mouseup", stop, true);
+    return () => window.removeEventListener("mouseup", stop, true);
+  }, []);
 
   const toggleAllPlanSelections = useCallback(() => {
     setSelectedPlanIds(allSelectablePlansSelected ? new Set() : new Set(selectablePlans.map((plan) => plan.id)));
@@ -1479,19 +1612,25 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     };
   }, [ageAnalysis, inboundMonitor, overviewResponse]);
   const planRowsSource = overview?.plans;
+  useEffect(() => {
+    planOrderRef.current = (planRowsSource ?? []).map((plan) => ({
+      id: plan.id,
+      ok: selectablePlanIds.has(plan.id) && !(planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading),
+    }));
+  }, [planRowsSource, selectablePlanIds, planActionId, batchDraftConfirmLoading, batchDingTalkLoading]);
   const planRows = useMemo(() => {
     if (!planRowsSource) return null;
     return planRowsSource.map((plan) => {
               const selectable = selectablePlanIds.has(plan.id);
               const rowBusy = planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading;
               return <tr key={plan.id}>
-                <td className="plan-selection-cell"><input
+                <td className="plan-selection-cell" onMouseDown={(event) => planSelectionMouseDown(event, plan.id)} onMouseEnter={(event) => planSelectionMouseEnter(event, plan.id)}><input
                   type="checkbox"
                   aria-label={`选择 ${plan.productName}`}
                   checked={selectedPlanIds.has(plan.id)}
                   disabled={!selectable || rowBusy}
                   title={selectable ? (plan.status === "draft" ? "加入批量确认并提交钉钉" : "加入批量钉钉操作") : "只有草稿或已确认计划可批量操作"}
-                  onChange={() => togglePlanSelection(plan.id)}
+                  onChange={(event) => { if ((event.nativeEvent as MouseEvent).detail > 0) return; planLastClickedRef.current = plan.id; togglePlanSelection(plan.id); }}
                 /></td>
                 <td><div className="product-cell"><span className="product-thumb">{plan.productName.slice(0, 1) || "货"}</span><span><strong>{plan.productName}</strong><small>{plan.productCode} · {plan.category || "未分类"}</small></span></div></td>
                 <td><div className="inventory-number-cell"><strong>{plan.brand || "—"}</strong><small>{plan.supplier || "未映射供应商"}</small></div></td>
@@ -1522,6 +1661,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
             });
   }, [planRowsSource, selectablePlanIds, selectedPlanIds, planActionId, batchDraftConfirmLoading,
       batchDingTalkLoading, canManageInventory, planQuantities, togglePlanSelection,
+      planSelectionMouseDown, planSelectionMouseEnter,
       updatePlanStatus, syncPlanToDingTalk, openProcurementWorkItem]);
   const activeRegionKey = usesInventoryAgeAnalysis ? ageRequestKey : usesInboundMonitor ? inboundRequestKey : overviewRequestKey;
   const activeRegions = usesInventoryAgeAnalysis ? ageState : usesInboundMonitor ? inboundState : overviewState;
@@ -1564,7 +1704,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
             <label className="inventory-plan-name-field"><span>货品名称</span><input readOnly value={planDraft.productName} /></label>
             <label><span>品牌</span><input readOnly value={planDraft.brand || "—"} /></label>
             <label><span>供应商</span><input readOnly value={planDraft.supplier || "未映射供应商"} /></label>
-            <label><span>对应采购</span><input maxLength={200} value={planDraft.buyer} onChange={(event) => setPlanDraft((current) => current ? { ...current, buyer: event.target.value } : current)} placeholder="填写采购负责人" /></label>
+            <PlanChoiceSelect key={`buyer-${planDraft.productCode}`} label="对应采购" value={planDraft.buyer} options={planFieldOptions?.buyers ?? []} maxLength={200} placeholder="填写采购负责人" blankLabel="请选择" onChange={(value) => setPlanDraft((current) => current ? { ...current, buyer: value } : current)} />
             <label><span className="required-field">入库库房</span><select required value={planDraft.warehouse} onChange={(event) => setPlanDraft((current) => {
               if (!current) return current;
               const option = current.warehouseOptions.find((item) => item.warehouse === event.target.value);
@@ -1579,9 +1719,9 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
             <label><span className="required-field">备货数量</span><input required type="number" min={1} max={10000000} value={planDraft.plannedQuantity} onChange={(event) => setPlanDraft((current) => current ? { ...current, plannedQuantity: Math.max(0, Math.min(10000000, Math.trunc(Number(event.target.value) || 0))) } : current)} /></label>
             <label><span>预计消耗周期(天)</span><div className="inventory-plan-unit-input"><input type="number" min={0} max={3650} step={0.1} value={planDraft.expectedConsumptionDays ?? ""} onChange={(event) => { const value = event.target.valueAsNumber; setPlanDraft((current) => current ? { ...current, expectedConsumptionDays: Number.isFinite(value) ? Math.max(0, Math.min(3650, Math.round(value * 10) / 10)) : null } : current); }} placeholder="可手工调整" /><em>天</em></div></label>
             <label><span>下单日期</span><input type="date" value={planDraft.orderDate} onChange={(event) => setPlanDraft((current) => current ? { ...current, orderDate: event.target.value } : current)} /></label>
-            <label><span>备货类型</span><input maxLength={100} value={planDraft.planType} onChange={(event) => setPlanDraft((current) => current ? { ...current, planType: event.target.value } : current)} placeholder="如 常规/促销" /></label>
-            <label><span>对应运营</span><input maxLength={200} value={planDraft.operatorName} onChange={(event) => setPlanDraft((current) => current ? { ...current, operatorName: event.target.value } : current)} placeholder="填写运营负责人" /></label>
-            <label><span>部门（选填）</span><input maxLength={200} value={planDraft.department} onChange={(event) => setPlanDraft((current) => current ? { ...current, department: event.target.value } : current)} placeholder="默认志高项目组，可留空" /></label>
+            <PlanChoiceSelect label="备货类型" value={planDraft.planType} options={mergeReplenishmentChoices(REPLENISHMENT_PLAN_TYPE_PRESETS, planFieldOptions?.planTypes ?? [])} maxLength={100} placeholder="填写备货类型" onChange={(value) => setPlanDraft((current) => current ? { ...current, planType: value } : current)} />
+            <PlanOperatorPicker key={`operator-${planDraft.productCode}`} value={planDraft.operatorName} options={planFieldOptions?.operators ?? []} onChange={(value) => setPlanDraft((current) => current ? { ...current, operatorName: value } : current)} />
+            <label title="只列钉钉能唯一识别的部门"><span>部门</span><select value={planDraft.department} onChange={(event) => setPlanDraft((current) => current ? { ...current, department: event.target.value } : current)}>{REPLENISHMENT_DEPARTMENTS.map((department) => <option key={department} value={department}>{department}</option>)}</select></label>
             <label><span>预计到货日</span><input type="date" value={planDraft.expectedArrivalDate} onChange={(event) => setPlanDraft((current) => current ? { ...current, expectedArrivalDate: event.target.value } : current)} /></label>
             <label><span>状态</span><select value={planDraft.status} onChange={(event) => setPlanDraft((current) => current ? { ...current, status: event.target.value as ReplenishmentPlanDraft["status"] } : current)}><option value="draft">草稿</option><option value="confirmed">已确认</option></select></label>
             <label><span>是否验货</span><select value={planDraft.requiresInspection ? "yes" : "no"} onChange={(event) => setPlanDraft((current) => current ? { ...current, requiresInspection: event.target.value === "yes" } : current)}><option value="no">否</option><option value="yes">是</option></select></label>
@@ -1766,6 +1906,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
           <div className="table-toolbar">
             <div className="title-with-hint"><h2>备货计划</h2><HintBadge content="草稿可多选后一键确认并提交钉钉；已确认计划可批量重试钉钉表或发送群消息。" label="备货计划说明" /></div>
             <span className="soft-tag">本页 {overview.plansPagination.returned} / 共 {overview.plansPagination.total} 项</span>
+            {canManageInventory && <span className="soft-text plan-selection-hint">可按住鼠标拖动或 Shift 连选</span>}
             <div className="inventory-toolbar-actions">
               {canManageInventory && <>
                 <HoverTip content="下载标准 Excel 备货计划导入模板">

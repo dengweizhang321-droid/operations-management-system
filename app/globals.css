@@ -2650,3 +2650,15 @@ body { font-size: var(--font-size-body); line-height: var(--line-height-body); }
 .product-components table { min-width: 1000px; }
 .product-kind-note { margin: 0 20px 12px; color: var(--color-text-secondary); font-size: 12px; line-height: 1.7; }
 .product-kind-note summary { cursor: pointer; }
+
+.plan-selection-cell { user-select: none; cursor: pointer; }
+.plan-selection-hint { font-size: var(--font-size-caption); color: var(--color-text-muted); }
+.plan-operator-field { display: grid; gap: 6px; align-content: start; }
+.plan-operator-field > span small { margin-left: 4px; color: var(--color-text-muted); }
+.plan-operator-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.plan-operator-chips button { min-height: 28px; padding: 0 10px; border: 1px solid var(--color-border-default); border-radius: 14px; color: var(--color-brand-hover); background: #fff; font-size: var(--font-size-label); cursor: pointer; }
+.plan-operator-chips button.selected { border-color: var(--color-brand-border); color: var(--color-brand); background: var(--color-brand-soft); font-weight: 700; }
+.plan-operator-chips em { color: var(--color-text-muted); font-size: var(--font-size-caption); font-style: normal; }
+.plan-operator-extra { display: flex; gap: 6px; }
+.plan-operator-extra input { flex: 1; min-width: 0; }
+.inventory-plan-create-fields > label > input + input, .inventory-plan-create-fields > label > select + input { margin-top: 6px; }

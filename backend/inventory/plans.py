@@ -4,8 +4,9 @@ import re
 import uuid
 
 from django.db import IntegrityError, transaction
-from django.db.models import Case, IntegerField, Q, Sum, When
+from django.db.models import Case, Count, IntegerField, Q, Sum, When
 
+from .dingtalk_sync import NAME_SPLIT_RE
 from .errors import InventoryApiError
 from .models import InventoryImportScopeHead, InventoryStockLine, ReplenishmentPlanItem
 from .revisions import bump_revision
@@ -156,6 +157,49 @@ def plan_summary(current_batch_id: str | None = None) -> dict[str, int]:
         "completedCount": counts["completed"],
         "cancelledCount": counts["cancelled"],
         "activeQuantity": int(active_quantity),
+    }
+
+
+FIELD_OPTION_LIMIT = 100
+WAREHOUSE_OPTION_LIMIT = 1000
+PLAN_TYPE_PRESETS = ("常规", "促销", "新品首单", "活动")
+# Only names that resolve to exactly one DingTalk department; a bare "运营部" is ambiguous.
+PLAN_DEPARTMENTS = ("志高项目组", "自品牌项目组", "佛山市亿用电器科技有限公司-运营部")
+
+
+def _ranked_history(counts: dict[str, int]) -> list[str]:
+    return [name for name, _count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+
+
+def plan_field_options() -> dict[str, object]:
+    plans = ReplenishmentPlanItem.objects.all()
+    buyer_counts: dict[str, int] = {}
+    for value, total in plans.values_list("buyer").annotate(total=Count("id")):
+        name = (value or "").strip()
+        if name:
+            buyer_counts[name] = buyer_counts.get(name, 0) + total
+    operator_counts: dict[str, int] = {}
+    for value, total in plans.values_list("operator_name").annotate(total=Count("id")):
+        for name in dict.fromkeys(part.strip() for part in NAME_SPLIT_RE.split(value or "") if part.strip()):
+            operator_counts[name] = operator_counts.get(name, 0) + total
+    type_counts: dict[str, int] = {}
+    for value, total in plans.values_list("plan_type").annotate(total=Count("id")):
+        name = (value or "").strip()
+        if name:
+            type_counts[name] = type_counts.get(name, 0) + total
+    plan_types = list(PLAN_TYPE_PRESETS) + [name for name in _ranked_history(type_counts) if name not in PLAN_TYPE_PRESETS]
+    head = InventoryImportScopeHead.objects.filter(dataset="stock", status="ready").first()
+    warehouses: list[str] = []
+    if head is not None and head.current_batch_id:
+        names = InventoryStockLine.objects.filter(batch_id=head.current_batch_id).values_list("warehouse", flat=True).distinct()
+        warehouses = sorted({(name or "").strip() for name in names if (name or "").strip()})
+    return {
+        "warehouses": warehouses[:WAREHOUSE_OPTION_LIMIT],
+        "warehousesTruncated": len(warehouses) > WAREHOUSE_OPTION_LIMIT,
+        "buyers": _ranked_history(buyer_counts)[:FIELD_OPTION_LIMIT],
+        "operators": _ranked_history(operator_counts)[:FIELD_OPTION_LIMIT],
+        "planTypes": plan_types[:FIELD_OPTION_LIMIT],
+        "departments": list(PLAN_DEPARTMENTS),
     }
 
 

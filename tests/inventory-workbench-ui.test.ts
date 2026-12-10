@@ -78,7 +78,7 @@ test("库存健康明细与备货计划钉钉协作使用统一受控口径", as
   assert.match(view, /库存周转大于 180 天；工厂代发仓不计入/);
   assert.match(query, /HEALTH_WAREHOUSE_CATEGORIES/);
   assert.match(query, /\{"jd", "cainiao", "guangdong", "selfOperated"\}/);
-  assert.match(view, /department: "志高项目组"/);
+  assert.match(view, /department: DEFAULT_REPLENISHMENT_DEPARTMENT/);
   assert.match(query, /mapping_samples = _mapping_samples\(workbench_filtered, 30/);
   assert.match(query, /"supplier": row\.supplier\.strip\(\) or/);
   assert.match(route, /"manual"/);
