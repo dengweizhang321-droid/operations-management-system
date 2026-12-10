@@ -297,7 +297,7 @@ def _dispatch(request, path=""):
         # Cost summary aggregates chat receipts and Pi dispatch ledgers, which
         # only the writer role may read (the reader role is deliberately
         # denied those tables), so it is routed like the model admin GET.
-        model_admin_read = root in {"models", "model-costs", "network-settings"} and request.method == "GET"
+        model_admin_read = root in {"models", "model-costs", "network-settings", "customer-service-auto-analysis-settings"} and request.method == "GET"
         chat_status_read = path == "chat" and request.method == "GET" and "clientRequestId" in request.GET
         report_detail_shape = (request.method == "GET" and
             re.fullmatch(r"reports/[A-Za-z0-9_-]{1,160}", endpoint) is not None)
@@ -1227,7 +1227,9 @@ def dispatch(request, path=""):
     gate = None
     analysis_reply_request = False
     dataset_request = path == "datasets" or path.startswith("datasets/")
-    if request.method != "GET" and not path.endswith("/cancel"):
+    # The scheduler's once-per-tick switch read is a single-row SELECT; keep it out of the
+    # model-call slots so a busy writer does not turn it into a 429 (treated as OFF).
+    if request.method != "GET" and not path.endswith("/cancel") and path != "customer-service-auto-analysis-switch":
         if path == "consumer":
             try:
                 payload = body(request)

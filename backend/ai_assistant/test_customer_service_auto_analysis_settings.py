@@ -107,6 +107,25 @@ class CustomerServiceAutoAnalysisSettingsModuleTests(TestCase):
         self.assertEqual(self.call("/api/ai/customer-service-auto-analysis-switch", {}, principal=wrong_role).status_code, 403)
 
 
+    def test_admin_settings_get_is_served_by_writer_not_reader(self):
+        # Production splits ai_reader/ai_writer; the reader DB role has no grant on this table.
+        for path in ("/api/ai/customer-service-auto-analysis-settings", "/api/ai/network-settings"):
+            with override_settings(DJANGO_PROCESS_ROLE="ai_reader"), patch("ai_assistant.views.authority"):
+                self.assertEqual(self.call(path, method="GET", principal=ADMIN).status_code, 403, path)
+            with override_settings(DJANGO_PROCESS_ROLE="ai_writer"), patch("ai_assistant.views.authority"):
+                response = self.call(path, method="GET", principal=ADMIN)
+                self.assertEqual(response.status_code, 200, (path, response.content))
+
+    def test_switch_read_is_not_rejected_when_model_slots_are_busy(self):
+        self.assertTrue(views._primary_slots.acquire(blocking=False))
+        self.assertTrue(views._primary_slots.acquire(blocking=False))
+        try:
+            response = self.call("/api/ai/customer-service-auto-analysis-switch", {}, principal=SCHEDULER)
+            self.assertEqual(response.status_code, 200, response.content)
+        finally:
+            views._primary_slots.release()
+            views._primary_slots.release()
+
 @contextmanager
 def no_mutation(_principal=None):
     yield

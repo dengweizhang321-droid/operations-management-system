@@ -48,9 +48,10 @@ export async function forwardAiRequest(request: Request) {
     }
     const chatStatus = read && url.pathname === "/api/ai/chat" && url.searchParams.has("clientRequestId");
     const result = await requestDjangoAi<Record<string, unknown>>(principal, { path: url.pathname, method: request.method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE", query: url.searchParams, payload,
-      // model-costs aggregates chat receipts and Pi dispatches, which the
-      // reader database role cannot read; Django serves it on the writer.
-      ...(chatStatus || ((url.pathname === "/api/ai/models" || url.pathname === "/api/ai/model-costs") && read)
+      // model-costs aggregates chat receipts and Pi dispatches, and the network-search and
+      // customer-service switch settings tables are writer-only; the reader database role
+      // cannot read them, so Django serves these admin GETs on the writer.
+      ...(chatStatus || ((url.pathname === "/api/ai/models" || url.pathname === "/api/ai/model-costs" || url.pathname === "/api/ai/network-settings" || url.pathname === "/api/ai/customer-service-auto-analysis-settings") && read)
         ? { service: "writer" as const }
         : (marketSourceQualification || url.pathname === "/api/ai/business-plan/preview" || /^\/api\/ai\/(?:reports|business-evidence)\/[A-Za-z0-9_-]{1,160}\/budget-preview$/.test(url.pathname)) && request.method === "POST"
           ? { service: "reader" as const }

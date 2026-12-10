@@ -33,12 +33,14 @@ test("admin model list and cost summary GETs are sent to the writer service", as
   const calls: Array<{ path: string; service?: string }> = [];
   (globalThis as unknown as { __aiServiceCalls: typeof calls }).__aiServiceCalls = calls;
   const route = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`) as { forwardAiRequest(request: Request): Promise<Response> };
-  for (const path of ["/api/ai/models", "/api/ai/model-costs"]) {
+  for (const path of ["/api/ai/models", "/api/ai/model-costs", "/api/ai/network-settings", "/api/ai/customer-service-auto-analysis-settings"]) {
     const response = await route.forwardAiRequest(new Request("https://fixture.invalid" + path));
     assert.equal(response.status, 200, path);
   }
   assert.deepEqual(calls, [
     { path: "/api/ai/models", service: "writer" },
     { path: "/api/ai/model-costs", service: "writer" },
+    { path: "/api/ai/network-settings", service: "writer" },
+    { path: "/api/ai/customer-service-auto-analysis-settings", service: "writer" },
   ]);
 });
