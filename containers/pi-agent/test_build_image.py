@@ -210,8 +210,6 @@ class FetchCodexBinariesTests(unittest.TestCase):
         self.assertEqual(binaries['codex'], CODEX_FILES['codex'])
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class ImageInputsPinTests(unittest.TestCase):
@@ -234,3 +232,81 @@ class ImageInputsPinTests(unittest.TestCase):
         runner = Path(install_linux.__file__).parent
         self.assertTrue((runner / 'image-inputs.sha256').is_file())
         self.assertEqual(build_image.IMAGE_INPUTS_PIN, 'backend/pi_runner/image-inputs.sha256')
+
+
+class PlatformLockTests(unittest.TestCase):
+    def _lock(self):
+        import json
+        return json.loads((Path(__file__).resolve().parent / 'runtime-lock.json').read_text(encoding='utf-8'))
+
+    def test_amd64_keeps_top_level_entries(self):
+        lock = self._lock()
+        resolved = build_image.platform_lock(lock, 'linux/amd64')
+        self.assertEqual(resolved['codex'], lock['codex'])
+        self.assertEqual(resolved['node'], lock['node'])
+
+    def test_arm64_replaces_only_node_uv_codex(self):
+        lock = self._lock()
+        resolved = build_image.platform_lock(lock, 'linux/arm64')
+        for name in ('node', 'uv', 'codex'):
+            self.assertEqual(resolved[name], lock['platforms']['linux/arm64'][name])
+        for name in ('npm', 'baseImage', 'piVersion', 'piIntegrity'):
+            self.assertEqual(resolved[name], lock[name])
+        self.assertIn('arm64', resolved['node']['mirror'])
+        self.assertIn('aarch64', resolved['uv']['filename'])
+        for entry in resolved['codex']['binaries'].values():
+            self.assertTrue(entry['path'].startswith('vendor/aarch64-unknown-linux-musl/'))
+            self.assertRegex(entry['sha256'], r'^[0-9a-f]{64}$')
+
+    def test_rejects_unknown_platform(self):
+        with self.assertRaisesRegex(ValueError, 'unsupported_pi_image_platform'):
+            build_image.platform_lock(self._lock(), 'linux/riscv64')
+
+    def test_rejects_incomplete_or_version_drifting_override(self):
+        lock = self._lock()
+        del lock['platforms']['linux/arm64']['uv']
+        with self.assertRaisesRegex(ValueError, 'pi_image_platform_lock_incomplete'):
+            build_image.platform_lock(lock, 'linux/arm64')
+        lock = self._lock()
+        lock['platforms']['linux/arm64']['codex']['version'] = '0.173.0'
+        with self.assertRaisesRegex(ValueError, 'pi_image_platform_version_mismatch'):
+            build_image.platform_lock(lock, 'linux/arm64')
+        lock = self._lock()
+        del lock['platforms']['linux/arm64']['codex']['binaries']['rg']
+        with self.assertRaisesRegex(ValueError, 'pi_image_platform_binaries_mismatch'):
+            build_image.platform_lock(lock, 'linux/arm64')
+
+    def test_codex_asset_cache_name_follows_platform(self):
+        raw = build_tarball()
+        codex = lock_fixture(raw)
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            (cache / 'codex-0.172.0-linux-arm64-mirror.tgz').write_bytes(raw)
+            with patch.object(build_image.urllib.request, 'urlopen', side_effect=AssertionError('network')):
+                binaries = build_image.fetch_codex_binaries(codex, cache, 'arm64')
+        self.assertEqual(set(binaries), set(CODEX_FILES))
+
+
+class DockerPrefixTests(unittest.TestCase):
+    def test_wsl_prefix_is_unchanged(self):
+        self.assertEqual(build_image.docker_prefix('wsl', 'TERUISI-Pandas', 'teruisi-ai', 'limactl'),
+                         ['wsl', '-d', 'TERUISI-Pandas', '--exec', '/usr/bin/docker'])
+
+    def test_lima_prefix_runs_docker_as_rootless_broker_account(self):
+        prefix = build_image.docker_prefix('lima', 'TERUISI-Pandas', 'teruisi-ai', '/opt/lima/bin/limactl')
+        self.assertEqual(prefix[:4], ['/opt/lima/bin/limactl', 'shell', 'teruisi-ai', '--'])
+        self.assertEqual(prefix[-1], '/usr/bin/docker')
+        self.assertIn('teruisi-pandas', prefix)
+        self.assertIn('-i', prefix)
+        self.assertIn('DOCKER_HOST=unix:///run/user/1000/docker.sock', prefix)
+
+    def test_rejects_unknown_transport_and_bad_instance(self):
+        with self.assertRaisesRegex(ValueError, 'unsupported_builder_transport'):
+            build_image.docker_prefix('ssh', 'x', 'teruisi-ai', 'limactl')
+        with self.assertRaisesRegex(ValueError, 'invalid_lima_instance'):
+            build_image.docker_prefix('lima', 'x', 'bad;name', 'limactl')
+
+
+if __name__ == '__main__':
+    unittest.main()
