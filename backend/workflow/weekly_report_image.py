@@ -105,6 +105,7 @@ def _chrome_executable() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     candidates = [
         Path(configured) if configured else None,
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome") if os.name != "nt" else None,
         Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
         Path(local_app_data) / "Chromium" / "Application" / "chrome.exe" if local_app_data else None,

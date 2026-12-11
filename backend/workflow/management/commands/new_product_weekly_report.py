@@ -83,6 +83,9 @@ def _dws_command() -> list[str]:
     if os.name != "nt":
         executable = shutil.which("dws")
         if not executable:
+            fallback = Path.home() / ".local/bin/dws"
+            executable = str(fallback) if fallback.is_file() else None
+        if not executable:
             raise CommandError("钉钉 dws 命令不可用")
         return [executable]
     launcher = shutil.which("dws.cmd") or shutil.which("dws.ps1")

@@ -72,6 +72,44 @@ class EnterpriseCredentialsTests(SimpleTestCase):
         with self.assertRaises(AiError): vault.read_credentials(CONFIG)
 
 
+@skipUnless(os.uname().sysname == "Darwin" if hasattr(os, "uname") else False, "macOS Keychain AES-256-GCM tests")
+class MacEnterpriseCredentialsTests(SimpleTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name).resolve() / "bot.mac.json"
+        self.master_key = os.urandom(32)
+        self.env = patch.dict(os.environ, {"TERUISI_DINGTALK_BOT_CREDENTIALS": str(self.path)})
+        self.key_patch = patch("ai_assistant.dingtalk_bot_credentials._mac_master_key", return_value=self.master_key)
+        self.env.start()
+        self.key_patch.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.key_patch.stop)
+
+    def provision(self):
+        with patch("ai_assistant.dingtalk_provision.credentials", return_value=("bot", "fixture-secret")):
+            vault.provision(CONFIG, str(self.path))
+
+    def test_macos_aes256gcm_roundtrip_is_bound_and_not_plaintext(self):
+        self.provision()
+        self.assertNotIn(b"fixture-secret", self.path.read_bytes())
+        self.assertEqual(vault.read_credentials(CONFIG), ("bot", "fixture-secret"))
+        for key in ("profile", "corpId", "unifiedAppId", "robotCode", "robotName"):
+            changed = {**CONFIG, key: "other"}
+            with self.subTest(key=key), self.assertRaises(AiError):
+                vault.read_credentials(changed)
+
+    def test_macos_tampered_ciphertext_and_hardlinks_fail_closed(self):
+        self.provision()
+        outer = json.loads(self.path.read_bytes())
+        raw = base64.b64decode(outer["ciphertextBase64"])
+        damaged = {**outer, "ciphertextBase64": base64.b64encode(raw[:-1] + bytes([raw[-1] ^ 1])).decode()}
+        self.path.write_bytes(json.dumps(damaged).encode())
+        with self.assertRaises(AiError) as error:
+            vault.read_credentials(CONFIG)
+        self.assertEqual(error.exception.code, "bot_credentials_unavailable")
+
+
 class EnterpriseDeliveryTests(SimpleTestCase):
     def setUp(self):
         self.requests = []

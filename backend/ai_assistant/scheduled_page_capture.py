@@ -48,7 +48,12 @@ def capture(page_key, owner_email):
                 raise AiError("定时截图专用浏览器仍在运行，请先关闭登录窗口", "channel_unavailable", 503)
         except (OSError, ValueError, IndexError):
             port_file.unlink()  # Stale Chrome marker inside the dedicated profile.
-    chrome = Path(os.environ.get("TERUISI_DINGTALK_CHROME", r"C:\Program Files\Google\Chrome\Application\chrome.exe"))
+    default_chrome = (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        if os.name != "nt" and Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").is_file()
+        else r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    )
+    chrome = Path(os.environ.get("TERUISI_DINGTALK_CHROME", default_chrome))
     if not chrome.is_file():
         raise AiError("截图浏览器不可用", "channel_unavailable", 503)
     module, view = PAGES[page_key]
