@@ -65,7 +65,12 @@ export async function writeJsonDurable(filePath: string, value: unknown, createO
   await mkdir(path.dirname(filePath), { recursive: true });
   for (let cursor = path.resolve(path.dirname(filePath)); ; cursor = path.dirname(cursor)) {
     const info = await lstat(cursor);
-    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("恢复记录目录身份异常。 ");
+    const isMacSystemRootSymlink = process.platform === "darwin"
+      && info.isSymbolicLink()
+      && (cursor === "/var" || cursor === "/tmp" || cursor === "/etc");
+    if (!isMacSystemRootSymlink && (!info.isDirectory() || info.isSymbolicLink())) {
+      throw new Error("恢复记录目录身份异常。 ");
+    }
     if (path.dirname(cursor) === cursor) break;
   }
   const existing = await lstat(filePath).catch(error => {

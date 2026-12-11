@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { readJsonFile } from "./json-file";
 import { jackyunDpapiProgram } from "./dpapi-program";
+import { checkMacVaultCredentialStatus, setupMacVaultCredential } from "./mac-vault";
 
 export type JackyunLoginConfig = {
   version: 1;
-  loginMode: "windows_dpapi_credentials";
+  loginMode: "windows_dpapi_credentials" | "macos_workflow_vault";
+  vaultAccountKey?: string;
   tenantId: string;
   profileDirectory: string;
   debuggingPort: number;
@@ -69,13 +71,19 @@ export function windowsPowerShellEnvironment() {
 }
 
 export function assertJackyunLoginConfig(value: JackyunLoginConfig) {
-  if (value?.version !== 1 || value.loginMode !== "windows_dpapi_credentials"
-    || !/^\d{4,12}$/.test(value.tenantId) || !path.win32.isAbsolute(value.profileDirectory)
-    || value.profileDirectory.startsWith("\\\\") || !Number.isInteger(value.debuggingPort)
+  const isMacVault = value?.loginMode === "macos_workflow_vault";
+  const isValidMode = isMacVault || value?.loginMode === "windows_dpapi_credentials";
+  const isValidProfile = isMacVault
+    ? typeof value.profileDirectory === "string" && path.posix.isAbsolute(value.profileDirectory)
+    : typeof value.profileDirectory === "string" && path.win32.isAbsolute(value.profileDirectory) && !value.profileDirectory.startsWith("\\\\");
+  const isValidAccountKey = !isMacVault || (typeof value.vaultAccountKey === "string" && /^[a-z0-9][a-z0-9_-]{1,63}$/.test(value.vaultAccountKey));
+  if (value?.version !== 1 || !isValidMode || !isValidAccountKey
+    || !/^\d{4,12}$/.test(value.tenantId) || !isValidProfile
+    || !Number.isInteger(value.debuggingPort)
     || value.debuggingPort < 1024 || value.debuggingPort > 65535
     || !Number.isInteger(value.initialWaitMs) || value.initialWaitMs < 1000 || value.initialWaitMs > 60000
     || !Number.isInteger(value.afterSubmitWaitMs) || value.afterSubmitWaitMs < 1000 || value.afterSubmitWaitMs > 60000) {
-    throw new Error("吉客云 DPAPI 登录绑定配置无效。");
+    throw new Error("吉客云登录绑定配置无效。");
   }
   return value;
 }
@@ -210,6 +218,16 @@ export async function readJackyunRuntimeCredential(config: JackyunLoginConfig, d
 }
 
 export async function manageJackyunCredential(action: "setup" | "status", config: JackyunLoginConfig, signal?: AbortSignal) {
+  assertJackyunLoginConfig(config);
+  if (config.loginMode === "macos_workflow_vault") {
+    const accountKey = config.vaultAccountKey ?? "jackyun";
+    if (action === "setup") {
+      const res = await setupMacVaultCredential(accountKey, signal);
+      return { ok: res.ok, ready: res.ready, status: res.status };
+    }
+    const res = await checkMacVaultCredentialStatus(accountKey, signal);
+    return { ok: res.ok, ready: res.ready, status: res.status };
+  }
   const raw = await invokeJackyunVault(action, config, undefined, signal);
   let status: JackyunCredentialStatus;
   try { status = JSON.parse(raw) as JackyunCredentialStatus; }

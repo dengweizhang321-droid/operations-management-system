@@ -16,14 +16,14 @@
     "tableStableTimeoutMs": 20000,
     "exportTimeoutMs": 300000,
     "stableSamples": 2,
-    "downloadDirectory": "D:\\谷歌浏览器",
+    "downloadDirectory": "/Users/zhang/Library/Application Support/WorkflowVault/downloads",
     "allowedDownloadHosts": [
       "jackyun-shortterm.oss-cn-zhangjiakou.aliyuncs.com"
     ],
     "controller": {
-      "chromePath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      "profileDirectory": "D:\\运营管理系统\\.runtime\\jackyun-chrome-profile",
-      "debuggingPort": 9223,
+      "chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "profileDirectory": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/jackyun",
+      "debuggingPort": 9401,
       "startUrl": "https://web.jackyun.com/home/mainframe_web_horizontal.html"
     },
     "eventTimeoutMs": 900000

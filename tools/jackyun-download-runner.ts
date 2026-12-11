@@ -1,6 +1,7 @@
 import { workflowLocalDate } from "../lib/imports/local-time";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -189,7 +190,7 @@ class RunnerHttpError extends Error {
 }
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const defaultDownloadDirectory = "D:\\谷歌浏览器";
+const defaultDownloadDirectory = path.join(os.homedir(), "Library", "Application Support", "WorkflowVault", "downloads");
 const dailyPolicyPath = path.join(projectRoot, "config", "jackyun-daily-policy.json");
 
 function isIsoDate(value: string | undefined): value is string {

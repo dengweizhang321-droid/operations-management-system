@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser, PlaywrightPageClient } from "../lib/jackyun/playwright-client";
 import { readJackyunLoginConfig } from "../lib/jackyun/windows-dpapi";
+import { authenticateMacVaultSession, getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
 import { inspectJackyunLoginSurface, submitJackyunDpapiLogin, verifyJackyunBrowserBinding, waitForJackyunDpapiSession, isJackyunLoginOrigin, resolveJackyunChromiumExecutable } from "../lib/jackyun/dpapi-login";
 import { createDirectSession, readDirectTasks } from "../lib/jackyun/direct-export";
 import { apiTaskWindowObserved, apiTaskWindowStart, assertApiServerClock } from "../lib/jackyun/api-clock";
@@ -86,6 +87,57 @@ export async function waitForUniqueJackyunLoginPage<T extends LoginPage>(
 /** Caller owns the profile/run lock. Browser is used only for authentication and token publication. */
 export async function withJackyunApiSession<T>(callback: (http: JackyunHttpSession, tenantId: string) => Promise<T>): Promise<T> {
   const login = await readJackyunLoginConfig(projectRoot);
+  if (login.loginMode === "macos_workflow_vault") {
+    const accountKey = login.vaultAccountKey ?? "jackyun";
+    const before = await getMacVaultChromeStatus(accountKey);
+    if (before.portOccupiedByOther) {
+      throw new Error(`waiting_login：吉客云专用调试端口 ${login.debuggingPort} 已被其他进程占用，拒绝接管。`);
+    }
+    const launchedByUs = !before.running;
+    const useHeadless = process.env.TERUISI_JACKYUN_VISIBLE !== "1";
+    const auth = await authenticateMacVaultSession(accountKey, {
+      launchIfNeeded: true,
+      headless: launchedByUs ? useHeadless : false,
+      waitSeconds: Math.max(10, Math.round(login.initialWaitMs / 1000)),
+      afterSubmitWaitSeconds: Math.max(15, Math.round(login.afterSubmitWaitMs / 1000)),
+    });
+    if (auth.chromePort !== login.debuggingPort) {
+      throw new Error(`waiting_login：workflow-vault 返回端口 ${auth.chromePort} 与配置端口 ${login.debuggingPort} 不一致。`);
+    }
+    try {
+      const browser = await connectPlaywrightBrowser(login.debuggingPort);
+      const context = browser.contexts()[0];
+      let client: PlaywrightPageClient | undefined;
+      try {
+        if (!context) throw new Error("API_LOGIN_PAGE_NOT_UNIQUE: no_context");
+        const page = await waitForUniqueJackyunLoginPage(context);
+        if (!page.url().includes("mainframe_web_horizontal.html")) {
+          await page.goto("https://web.jackyun.com/home/mainframe_web_horizontal.html", { waitUntil: "domcontentloaded", timeout: 60000 });
+        }
+        // Wait for Jackyun main shell + tenant label + signing utility to finish booting
+        await page.waitForFunction(
+          (expectedTenant: string) => {
+            const sn = document.querySelector("#jlink-sn")?.textContent?.trim();
+            const hasSign = typeof (window as unknown as { jkUtils?: { jkGetSign?: unknown } }).jkUtils?.jkGetSign === "function";
+            return location.origin === "https://web.jackyun.com" && sn === expectedTenant && hasSign;
+          },
+          login.tenantId,
+          { timeout: Math.max(15_000, login.initialWaitMs) },
+        );
+        client = new PlaywrightPageClient(page, await context.newCDPSession(page));
+        await context.setOffline(true);
+        return await callback(await createDirectSession(client, login.tenantId), login.tenantId);
+      } finally {
+        await context?.setOffline(false);
+        client?.close();
+        await browser.close();
+      }
+    } finally {
+      if (launchedByUs) {
+        await stopMacVaultChrome(accountKey).catch(() => {});
+      }
+    }
+  }
   const chromePath = resolveJackyunChromiumExecutable();
   if (!(await stat(chromePath).catch(() => null))?.isFile()) {
     throw new Error("waiting_login：独立 Chromium 未安装，自动任务已停止。");

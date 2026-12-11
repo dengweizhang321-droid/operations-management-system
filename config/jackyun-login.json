@@ -1,9 +1,10 @@
 {
   "version": 1,
-  "loginMode": "windows_dpapi_credentials",
+  "loginMode": "macos_workflow_vault",
+  "vaultAccountKey": "jackyun",
   "tenantId": "771168",
-  "profileDirectory": "D:\\运营管理系统\\.runtime\\jackyun-chrome-profile",
-  "debuggingPort": 9223,
+  "profileDirectory": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/jackyun",
+  "debuggingPort": 9401,
   "initialWaitMs": 30000,
   "afterSubmitWaitMs": 45000
 }
