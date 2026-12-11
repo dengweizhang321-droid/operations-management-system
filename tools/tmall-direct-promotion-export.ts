@@ -327,6 +327,9 @@ export async function discoverTmallAlimamaIdentifiers(
     const enterDownloadList = async () => {
       if (page.url() === TMALL_PROMOTION_DOWNLOAD_LIST_URL) {
         await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
+      } else if (page.url().startsWith("https://one.alimama.com/index.html")) {
+        await page.goto(TMALL_PROMOTION_DOWNLOAD_LIST_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
       } else {
         await page.goto(TMALL_PROMOTION_DOWNLOAD_LIST_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
       }

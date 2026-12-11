@@ -123,6 +123,22 @@ export async function ensureAlimamaLogin(
       attempts.set(page.context(), store.storeKey);
       try {
         if (store.loginMode === "macos_workflow_vault") {
+          for (const frame of frames) {
+            if (typeof frame.evaluate !== "function") continue;
+            await frame.evaluate(() => {
+              const visible = (el: Element) => {
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return rect.width > 2 && rect.height > 2 && style.display !== "none" && style.visibility !== "hidden";
+              };
+              const hasVisiblePassword = Array.from(document.querySelectorAll('input[type="password"]')).some(visible);
+              if (hasVisiblePassword) return;
+              const toggles = Array.from(document.querySelectorAll('button,a,[role="button"],[role="tab"]'))
+                .filter(visible)
+                .filter((el) => ["密码登录", "账号密码登录"].includes(String(el.textContent ?? "").replace(/\s+/g, "").trim()));
+              if (toggles.length === 1) (toggles[0] as HTMLElement).click();
+            }).catch(() => undefined);
+          }
           await (options.macVaultLogin ?? authenticateMacVaultSession)(store.storeKey, {
             launchIfNeeded: false,
             targetUrl: new URL(page.url()).hostname,
