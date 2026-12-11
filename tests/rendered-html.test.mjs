@@ -860,7 +860,7 @@ test("requires an authenticated principal for reads and keeps writes on their de
 });
 
 test("exposes the centrally registered, fail-closed Codex MCP connection", async () => {
-  const [mcpRoute, registry, contract, budget, audit, config, agents] = await Promise.all([
+  const [mcpRoute, registry, contract, budget, audit, config, ...ruleDocs] = await Promise.all([
     readFile(new URL("../app/mcp/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/ai/tool-registry.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/ai/tool-registry-contract.ts", import.meta.url), "utf8"),
@@ -868,7 +868,11 @@ test("exposes the centrally registered, fail-closed Codex MCP connection", async
     readFile(new URL("../lib/ai/tool-audit.ts", import.meta.url), "utf8"),
     readFile(new URL("../.codex/config.toml", import.meta.url), "utf8"),
     readFile(new URL("../AGENTS.md", import.meta.url), "utf8"),
+    readFile(new URL("../docs/规范/业务口径.md", import.meta.url), "utf8"),
+    readFile(new URL("../docs/规范/安全与AI工具.md", import.meta.url), "utf8"),
   ]);
+  // AGENTS.md is an index; the MCP query and registry rules live in the specs it links.
+  const agents = ruleDocs.join("\n");
 
   assert.match(mcpRoute, /CODEX_MCP_TOKEN/);
   assert.match(mcpRoute, /tools\/list/);
@@ -897,6 +901,8 @@ test("exposes the centrally registered, fail-closed Codex MCP connection", async
   assert.match(domainAudit, /entry\["actorRole"\] != principal.role/);
   assert.match(config, /mcp_servers\.teruisi_operations/);
   assert.match(config, /TERUISI_CODEX_MCP_TOKEN/);
+  assert.match(config, /url = "http:\/\/127\.0\.0\.1:3000\/mcp"/);
+  assert.doesNotMatch(config, /chatgpt\.site/);
   assert.match(agents, /get_data_freshness/);
   assert.match(agents, /read-only/i);
   assert.match(agents, /lib\/ai\/tool-registry\.ts/);
