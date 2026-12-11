@@ -9,6 +9,14 @@
 3. 连接和查询均为只读。不得导入、修改、删除业务数据，也不得声称已执行过这些操作。
 4. 不得用记忆、样例数据或估算结果代替可查询的运营数据。
 
+### 1.1 `teruisi_operations` 连接配置
+
+- 地址：本机运行的前端 Worker `http://127.0.0.1:3000/mcp`（项目 `.codex/config.toml`，仅回环地址）。原 `https://teruisi-ops-console.dengweizhang321.chatgpt.site/mcp` 已停用（返回 404），不再作为数据源。
+- 鉴权：Bearer 令牌，至少 32 位随机值。系统侧读取运行目录 `.dev.vars` 的 `CODEX_MCP_TOKEN`；未配置时 `/mcp` 返回 503 "MCP access is not configured"，令牌不符返回 401。
+- Codex 侧：从环境变量 `TERUISI_CODEX_MCP_TOKEN` 读取，值须与 `CODEX_MCP_TOKEN` 一致。Codex 桌面应用从 Dock/Finder 启动时只继承 launchd 用户环境，须用 `launchctl setenv` 注入（登录时由本机 LaunchAgent 从 `.dev.vars` 读取并注入），注入后重启 Codex 应用生效。只在项目被 Codex 标记为可信时加载项目级 `.codex/config.toml`。
+- 令牌不得打印、提交、写入日志或聊天；轮换时同时更新两侧，改 `.dev.vars` 后须重启 3000 前端 Worker 才生效（属上线动作，须授权）。
+- MCP 以服务身份（管理员、无数据范围限制）执行，只开放注册表中允许 `codex_mcp` surface 的只读工具，每次调用照常写工具审计。
+
 ## 2. 查询前的固定检查
 
 1. 读取并记录数据覆盖截止时间；输出结果时必须给出数据截止日期。
