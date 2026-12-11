@@ -32,14 +32,19 @@ def operation_record(row, *, skills_loaded=None):
         "businessIntents": pi_business.intents(row)}
 
 
-def session_record(row, *, engine=None):
+def session_record(row, *, engine=None, retired_view=False):
+    # retired_view: pi_retirement.viewable() already proved this frozen
+    # session is a retired-host session the caller may read (owner, role and
+    # scope unchanged). Every other frozen session stays hidden as before.
     result = record(row, "id title status epoch generation active_operation_id created_at updated_at")
     result["createClientRequestId"] = row.client_request_id
-    if row.status == "frozen":
+    if row.status == "frozen" and not retired_view:
         result["title"] = "已隔离会话"
-    if row.status != "frozen":
+    if row.status != "frozen" or retired_view:
         result["scope"] = json.loads(row.scope_json)
         result["shopSelection"] = json.loads(row.selection_json)
+    if retired_view:
+        result["retired"] = True
     # Contract 4.5: every session_record carries its engine. `engine=None`
     # means the caller has not already batch-resolved it (detail(), and
     # every other single-session call site) -- a single extra lookup per
@@ -328,14 +333,17 @@ def listing(params, principal):
         if engine is None and session_id in created_events:
             engine = json.loads(created_events[session_id]).get("engine")
         engines[session_id] = engine or "pi"
+    from . import pi_retirement
+    retired_ids = pi_retirement.retired_session_ids(ids)
     items = []
     for row in page:
         last_status = row.latest_operation_status
         row = get_session(row.id, principal)
-        value = session_record(row, engine=engines[row.id])
-        if row.status != "frozen":
+        retired_view = pi_retirement.viewable(row, principal, retired=row.id in retired_ids)
+        value = session_record(row, engine=engines[row.id], retired_view=retired_view)
+        if row.status != "frozen" or retired_view:
             value["latestOperationStatus"] = last_status
-        if row.status == "frozen":
+        if row.status == "frozen" and not retired_view:
             value["title"] = "已隔离会话"
         items.append(value)
     return {"items": items, "hasMore": len(rows) > limit}
@@ -356,15 +364,17 @@ def rename_session(session_id, payload, principal):
 
 
 def detail(session_id, principal):
+    from . import pi_retirement
     row = get_session(session_id, principal)
-    if row.status == "frozen":
+    retired_view = pi_retirement.viewable(row, principal)
+    if row.status == "frozen" and not retired_view:
         return {"session": {**session_record(row), "title": "已隔离会话"}, "operations": [], "files": []}
     # Task brief item 2: environment:prewarm never appears in the operations
     # list the UI renders -- see listing()'s own matching exclude for why.
     operations = list(PiOperation.objects.filter(session=row, generation=row.generation).exclude(
         kind="environment:prewarm").order_by("-seq")[:100])
     loaded_ids = set(PiDispatch.objects.filter(operation_id__in=[op.id for op in operations], kind="control:skills_loaded", status="completed").values_list("operation_id", flat=True))
-    return {"session": session_record(row),
+    return {"session": session_record(row, retired_view=retired_view),
         "operations": [operation_record(op, skills_loaded=op.id in loaded_ids) for op in operations],
         "files": [file_record(f) for f in PiFile.objects.filter(session=row, generation=row.generation).defer("payload").order_by("-created_at")[:100]],
         "controlRequests": [{"clientRequestId": d.request_id, "operationId": d.operation_id, "status": d.status}
@@ -380,8 +390,10 @@ def number(value, name, lo, hi):
 def events(session_id, params, principal):
     fields(params, {"after", "limit"})
     after, limit = number(params.get("after", "0"), "after", 0, 2**53-1), number(params.get("limit", "100"), "limit", 1, 200)
+    from . import pi_retirement
     session = get_session(session_id, principal)
-    if session.status == "frozen":
+    retired_view = pi_retirement.viewable(session, principal)
+    if session.status == "frozen" and not retired_view:
         return {"items": [], "after": after, "hasMore": False, "session": {**session_record(session), "title": "已隔离会话"}}
     rows = list(PiEvent.objects.filter(session=session, generation=session.generation, event_seq__gt=after).order_by("event_seq")[:limit+1])
     items, used = [], 0
@@ -395,7 +407,7 @@ def events(session_id, params, principal):
         used += size
     return {"items": items,
         "after": items[-1]["eventSeq"] if items else after, "hasMore": len(rows)>len(items),
-        "session": session_record(session)}
+        "session": session_record(session, retired_view=retired_view)}
 
 
 def skills():
@@ -665,7 +677,10 @@ def prompt(session_id, payload, principal):
         raise AiError("思考等级无效")
     key, message = identifier(payload["clientRequestId"], "clientRequestId"), text(payload["message"], "消息", 200000)
     existing_session = get_session(session_id, principal)
-    from . import pi_codex
+    from . import pi_codex, pi_retirement
+    # A frozen session is normally revived into a new generation below; a
+    # retired-host session must never be, it stays read-only history.
+    pi_retirement.refuse_if_retired(existing_session)
     engine = pi_codex.engine_for(existing_session)
     if "engine" in payload and payload["engine"] != engine:
         raise AiError("Pi 引擎与会话不一致", "pi_engine_mismatch", 409)
@@ -951,7 +966,9 @@ def download(file_id, principal, *, content=False):
     if not f:
         raise AiError("文件不存在", "not_found", 404)
     session = get_session(f.session_id, principal)
-    if session.status == "frozen" or session.generation != f.generation or not scope_covers(principal.scope, f.scope_json):
+    from . import pi_retirement
+    hidden = session.status == "frozen" and not pi_retirement.viewable(session, principal)
+    if hidden or session.generation != f.generation or not scope_covers(principal.scope, f.scope_json):
         raise AiError("文件不在当前授权范围", "not_found", 404)
     if not content:
         return {"file": file_record(f)}
