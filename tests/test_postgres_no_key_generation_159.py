@@ -203,6 +203,11 @@ class NoKeyGeneration159Tests(unittest.TestCase):
         m88 = {"app": "ai_assistant", "name": "0088_task_feedback"}
         m89 = {"app": "ai_assistant", "name": "0089_skill_candidates"}
         m90 = {"app": "ai_assistant", "name": "0090_unified_tasks"}
+        m91 = {"app": "ai_assistant", "name": "0091_schedule_thinking_level"}
+        m92 = {"app": "ai_assistant", "name": "0092_customer_service_auto_analysis_settings"}
+        m93 = {"app": "ai_assistant", "name": "0093_web_search_settings"}
+        cs_switch = tuple_of("CS_AUTO_ANALYSIS_SETTINGS_TABLES")
+        web_search = tuple_of("WEB_SEARCH_SETTINGS_TABLES")
         cases = [
             {"label": "none", "migrations": [], "tables": [], "expect": []},
             {"label": "only88", "migrations": [m88], "tables": feedback, "expect": feedback},
@@ -213,6 +218,14 @@ class NoKeyGeneration159Tests(unittest.TestCase):
             {"label": "bad-duplicate-90", "migrations": [m88, m89, m90, m90], "tables": [], "expect": None},
             {"label": "bad-runs-table-without-90", "migrations": [m88, m89], "tables": ["ai_task_runs"], "expect": None},
             {"label": "bad-feedback-table-without-88", "migrations": [], "tables": ["ai_task_feedback"], "expect": None},
+            {"label": "88-93", "migrations": [m88, m89, m90, m91, m92, m93], "tables": [],
+             "expect": feedback + candidates + unified + cs_switch + web_search},
+            {"label": "88-92", "migrations": [m88, m89, m90, m91, m92], "tables": [], "expect": feedback + candidates + unified + cs_switch},
+            {"label": "bad-92-without-91", "migrations": [m88, m89, m90, m92], "tables": [], "expect": None},
+            {"label": "bad-93-without-92", "migrations": [m88, m89, m90, m91, m93], "tables": [], "expect": None},
+            {"label": "bad-duplicate-92", "migrations": [m88, m89, m90, m91, m92, m92], "tables": [], "expect": None},
+            {"label": "bad-cs-table-without-92", "migrations": [m88, m89, m90, m91], "tables": cs_switch, "expect": None},
+            {"label": "bad-web-table-without-93", "migrations": [m88, m89, m90, m91, m92], "tables": web_search, "expect": None},
         ]
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
