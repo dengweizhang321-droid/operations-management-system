@@ -1,0 +1,44 @@
+# TERUISI AI isolation layer on macOS (replaces the Windows WSL distribution
+# TERUISI-Pandas). Brokers and rootless Docker live only inside this VM; the
+# Docker socket never leaves it. See docs/技术专题/AI助手/pi-agent-runtime.md.
+#
+# Create: limactl start --name=teruisi-ai --tty=false tools/mac/lima/teruisi-ai.yaml
+# Then:   python3 tools/mac/ai_runtime.py provision
+minimumLimaVersion: 2.3.0
+base:
+- template:_images/ubuntu-24.04
+vmType: vz
+arch: aarch64
+cpus: 4
+memory: 12GiB
+disk: 80GiB
+# Never share any host directory with the VM (Lima mounts $HOME by default).
+mounts: []
+# Lima's own nerdctl/containerd stack is not used.
+containerd:
+  system: false
+  user: false
+ssh:
+  forwardAgent: false
+  forwardX11: false
+  loadDotSSHPubKeys: false
+# Only the pandas broker (8121) and Pi runner (8123) reach the Mac loopback.
+# Every other guest port, including the reverse-tunnelled 8112, is ignored.
+portForwards:
+- guestIP: 127.0.0.1
+  guestPort: 8121
+  hostIP: 127.0.0.1
+  hostPort: 8121
+- guestIP: 127.0.0.1
+  guestPort: 8123
+  hostIP: 127.0.0.1
+  hostPort: 8123
+- guestIP: 0.0.0.0
+  guestPortRange: [1, 65535]
+  ignore: true
+- guestIP: 127.0.0.1
+  guestPortRange: [1, 65535]
+  ignore: true
+- guestIP: "::"
+  guestPortRange: [1, 65535]
+  ignore: true
