@@ -102,6 +102,10 @@ TimeoutStopSec=35
 
 broker 由 AI 控制器显式启动，不单独启用 user unit 的自启动。AI Status 和总控 AggregateStatus 会进行签名就绪检查；既有持续守护继续监测 Django 进程及 HTTP 就绪，本次不增加 broker 自动恢复或任务重放。沙箱不可用时工具失败关闭；通过 `PandasCheck`、AI Status 或总控状态定位后受控处理。
 
+## macOS 运行方式
+
+Windows 停用后，broker 与 rootless Docker 运行在 Lima 虚拟机 `teruisi-ai` 内，账号、unit、安装器（`pandas_runner.install_linux`）、密钥结构和容器参数与 WSL 相同；Mac 侧密钥为 0600 原始文件，不再使用 DPAPI。镜像按同一 Dockerfile 以 arm64 构建，`PYTHON_BASE` 仍须是带 digest 的已审查引用（多架构索引即可）。首次安装用 `python3 tools/mac/ai_runtime.py prepare-pandas --image <精确镜像ID>`，启动时依次完成签名探针与合成自检；停止后回查零残留容器。详见 [Pi Agent macOS 运行方式](pi-agent-runtime.md#macos-运行方式)。
+
 ## 本次验证边界
 
 隔离测试使用合成输入、临时 SQLite、固定 HTTP/模型协议夹具；未在宿主执行模型生成代码。已有数据集/AI 回归、双模型协议工具结果与私有表格、签名 HTTP、防重、权限收窄、字段截断/分页超限、清理失败抑制结果均覆盖。源码构建及后端边界检查通过。全仓 `tsc --noEmit` 存在其他既有文件诊断，需与当前 main 做同一配置差异核对，不能报告全仓类型检查通过。
