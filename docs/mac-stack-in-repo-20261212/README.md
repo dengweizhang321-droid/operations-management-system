@@ -1,8 +1,8 @@
 # Mac 运行栈脚本迁入仓库
 
 日期：2026-12-12
-分支：`codex/mac-stack-scripts`
-状态：开发完成、离线检查通过；未合并、未切换。切换属于上线，需另行授权。
+分支：`codex/mac-stack-scripts`（合并提交 `ec8a1c5`）
+状态：2026-12-12 00:54–00:58 已在本机切换上线；第 6 步（退役旧脚本）待一次 03:30 定时发布和一天守护运行正常后执行。
 
 ## 背景
 
@@ -29,9 +29,9 @@ Mac 运行栈的 7 个脚本原放在 `本机文件/运营系统迁移/`，该�
 
 未启动、停止或重启任何服务，未改动 launchd、`~/Applications` 或运行副本。
 
-## 待授权的切换步骤
+## 切换步骤
 
-以下全部属于上线动作，需用户另行明确授权后按顺序执行。变量约定：
+以下全部属于上线动作，需用户明确授权后按顺序执行（本次已于 2026-12-12 获授权并执行，记录见下一节）。变量约定：
 
 ```bash
 HOST="$HOME/Documents/Codex/2026-12-10/b/outputs/运营管理系统/本机文件/运营系统迁移"
@@ -97,6 +97,22 @@ BK="$HOST/backup/2026-12-12-mac-stack-cutover"
 ### 回退
 
 把 `$BK` 中的两个 plist 复制回 `~/Library/LaunchAgents/` 并分别 bootout/bootstrap，把 `.command` 与 `start.py` 复制回原位（`start.py` 回退后同样重新临时签名）。旧脚本在第 6 步之前一直可用。
+
+## 切换记录（2026-12-12）
+
+| 步骤 | 结果 |
+| --- | --- |
+| 预检 | 外层仓库干净；5791 `busy=false`；无暂停锁；上次发布 `2097aff`。外层本地 `main` 已由其他会话前进到 `f3dbf3a`，其中 `.codex/config.toml`、文档、`tests/rendered-html.test.mjs`、`tools/mac/lima/provision-root.sh` 随本次一并发布（原本也会在 03:30 发布） |
+| 备份 | 两个 LaunchAgent plist（另含 `com.teruisi.codex-mcp-env.plist`）、两个 `.command`、`start.py` 复制到 `本机文件/运营系统迁移/backup/2026-12-12-mac-stack-cutover/` |
+| 1. 发布 | 本地 `main` 快进到 `ec8a1c5`；旧 `mac_publish.py publish` 同步 15 个文件，范围仅 `helperTools`，只重启 5791；发布后核验 PostgreSQL、23/23、Worker 就绪，回执 `ec8a1c5` |
+| 2. 原位核验 | 运行副本内 49 项测试通过；新旧 `mac_verify_stack.py status` 输出逐字相同（含 AI 运行层状态）；`mac_publish.py status` 无待发布文件 |
+| 3. 03:30 定时发布 | `schedule enable` 重写并重新加载，与备份相比仅脚本路径一行变化；launchd 显示 03:30 |
+| 4. 常驻守护 | 切换前进程组只有守护自身；改路径、bootout/bootstrap 后新 PID 运行，日志出现带 `appRoot` 的 `supervisor_started`、`ai_runtime_ready`、`local_scheduled_ok`，未退出 |
+| 5. 桌面入口 | 两个 `.command` 与 `start.py` 改为新路径；`start.py` 实跑返回 `http://127.0.0.1:3000/`，退出码 0（服务已就绪时只做核对） |
+
+应用包签名在本次修改前已是“sealed resource is missing or invalid”（临时签名），应用照常可用；重新临时签名因包内 Finder 扩展属性被拒。清除扩展属性会改动包的来源标记，属于安全相关操作，未执行，签名状态与切换前相同。
+
+切换后，`本机文件/运营系统迁移/` 下的旧脚本已无调用方，但保留原位以便回退，按第 6 步择期移入备份目录。
 
 ## 后续事项（未在本次处理）
 
