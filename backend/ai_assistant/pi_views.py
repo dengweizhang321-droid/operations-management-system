@@ -60,6 +60,9 @@ def dispatch(request, path, principal):
     if parts == ["pi", "sessions"]:
         return response(service.listing(params, principal) if request.method == "GET" else service.create_session(payload, principal), 200 if request.method == "GET" else 201)
     if len(parts) >= 3 and parts[:2] == ["pi", "sessions"]:
+        if request.method in {"POST", "PATCH"}:
+            from . import pi_retirement
+            pi_retirement.refuse_write(parts[2], principal, name=parts[3] if len(parts) >= 4 else None, payload=payload)
         if len(parts) == 3 and request.method == "GET":
             fields(params, set())
             return response(service.detail(parts[2], principal))

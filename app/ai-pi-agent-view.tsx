@@ -16,7 +16,7 @@ import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
-type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine };
+type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
 type PiOperation = { id: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
 type PiFile = { id: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
@@ -31,6 +31,10 @@ type PiScope = Record<"warehouses" | "channels" | "platforms", string[]> | null;
 export type PiPending = { clientRequestId: string; sessionId: string; kind: "create" | "message" | "abort" | "file" };
 const labels: Record<string, string> = { ready: "可用", available: "可用", idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", completed: "已完成", succeeded: "已完成", failed: "失败", cancelled: "已停止", canceled: "已停止", aborted: "已停止", aborting: "正在停止", canceling: "正在停止", unknown: "结果待核实", frozen: "环境已冻结", revoked: "权限已变更", disabled: "未启用", enabled: "可用", unavailable: "不可用" };
 const stateLabel = (value: string) => labels[value] ?? value;
+/** A retired-host session is frozen server-side but its history stays readable. */
+export const PI_RETIRED_LABEL = "已退役·只读";
+export const piSessionStateLabel = (item: Pick<PiSession, "status" | "latestOperationStatus" | "retired">) =>
+  item.retired ? PI_RETIRED_LABEL : stateLabel(item.latestOperationStatus ?? item.status);
 export const piFailureLabel = (code?: string) => ({
   invalid_provider_response: "模型响应校验失败，执行已暂停。",
   provider_output_limit: "模型输出达到配置上限，执行已暂停。",
@@ -384,7 +388,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         if (controller.signal.aborted || generation.current !== currentGeneration) return;
         const effective = page.session ?? snapshot.session;
         const environment = `${sessionId}:${effective.epoch}:${effective.generation}`;
-        if (["frozen", "revoked"].includes(effective.status)) {
+        if (["frozen", "revoked"].includes(effective.status) && !effective.retired) {
           setDetail({ session: effective, operations: [], files: [] }); setEvents([]); setFileIds([]); setSkillRefs([]); setDraft("");
           setScope({ warehouses: "", channels: "", platforms: "" }); setShopName("");
           environmentRef.current = environment; cursor = 0;
@@ -977,7 +981,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   ) : undefined;
   const headerKey = detail && !frozen ? `${connLabel}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
   const shared = useConversationSurface("agent", { title: detail?.session.title || "新对话", titleBadge: isCodexSession ? "Codex" : undefined, selectedId: sessionId,
-    entries: sessions.map(item => ({ id: item.id, title: item.title, badge: item.engine === "codex" ? "Codex" : undefined, updatedAt: item.updatedAt, status: stateLabel(item.latestOperationStatus ?? item.status) })),
+    entries: sessions.map(item => ({ id: item.id, title: item.title, badge: item.engine === "codex" ? "Codex" : undefined, updatedAt: item.updatedAt, status: piSessionStateLabel(item) })),
     canNew: canWrite && storageReady && !busy && !pending.some(item => item.kind === "create"), busy,
     loading, hasMore: hasMoreSessions && listLimit < 100, headerKey, headerSlot,
     // The real "新建对话" button (AiConversationShell) always creates with
@@ -1065,7 +1069,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         </div>
         <div className="ai-workbench-history-title">任务记录 <small>{sessions.length}</small></div>
         <label className="ai-workbench-search"><input aria-label="搜索已加载任务标题" placeholder="搜索任务标题" value={sessionQuery} onChange={event => setSessionQuery(event.target.value)} /></label>
-        <div className="ai-workbench-history-list">{sessions.filter(item => item.title.toLowerCase().includes(sessionQuery.toLowerCase())).map(item => <div key={item.id} className={`ai-workbench-history-row ${item.id === sessionId ? "is-selected" : ""}`}><button type="button" disabled={busy} onClick={() => selectSession(item.id)}><span><strong>{item.engine === "codex" && <span className="ai-pi-engine-badge">Codex</span>}{item.title || "未命名任务"}</strong><small>{stateLabel(item.latestOperationStatus ?? item.status)}</small></span></button></div>)}{!sessions.length && <p>{loading ? "正在加载…" : "暂无记录，发送任务后自动创建。"}</p>}</div>
+        <div className="ai-workbench-history-list">{sessions.filter(item => item.title.toLowerCase().includes(sessionQuery.toLowerCase())).map(item => <div key={item.id} className={`ai-workbench-history-row ${item.id === sessionId ? "is-selected" : ""}`}><button type="button" disabled={busy} onClick={() => selectSession(item.id)}><span><strong>{item.engine === "codex" && <span className="ai-pi-engine-badge">Codex</span>}{item.title || "未命名任务"}</strong><small>{piSessionStateLabel(item)}</small></span></button></div>)}{!sessions.length && <p>{loading ? "正在加载…" : "暂无记录，发送任务后自动创建。"}</p>}</div>
         {hasMoreSessions && (listLimit < 100 ? <button type="button" className="ai-workbench-text" onClick={() => setListLimit(value => Math.min(100, value + 30))}>加载更多记录</button> : <p>仅展示最近 100 条记录，列表已截断。</p>)}
         <p className="ai-workbench-history-foot">刷新与断线只恢复已存记录。结果待核实时保留原请求，不自动重新执行。</p>
       </aside>
@@ -1085,13 +1089,20 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>
           </div>
         )}
-        {!shared && <div className="ai-workbench-conversation-title ai-pi-conversation-meta"><h2>{isCodexSession && <span className="ai-pi-engine-badge">Codex</span>}{detail?.session.title || "新建智能体任务"}</h2>{detail && <span>{stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>}
+        {!shared && <div className="ai-workbench-conversation-title ai-pi-conversation-meta"><h2>{isCodexSession && <span className="ai-pi-engine-badge">Codex</span>}{detail?.session.title || "新建智能体任务"}</h2>{detail && <span>{detail.session.retired ? PI_RETIRED_LABEL : stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>}
         {detail && (!shared || detail.session.shopSelection) && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle ai-pi-loaded-skills" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
         {error && <div className="ai-workbench-feedback is-error" role="alert">{error}</div>}
         {notice && <div className="ai-workbench-feedback" role="status">{notice}</div>}
         {frozen && (
-          budgetExceeded ? (
+          detail?.session.retired ? (
+            <div className="ai-workbench-feedback ai-pi-frozen-banner ai-pi-retired-banner" role="status">
+              <span>原 Windows 执行环境已退役：本会话只能查看历史对话和下载文件，不能继续执行。如需继续，请新建对话。</span>
+              <span className="ai-pi-frozen-actions">
+                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
+              </span>
+            </div>
+          ) : budgetExceeded ? (
             <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
               <span>对话上下文超过模型配置预算（工具定义与查询结果超出「上下文窗口 − 最大输出预留」），执行已暂停。请新建对话缩小查询范围，或在模型配置中调大「上下文窗口」/ 调小「最大输出 Token」。</span>
               <span className="ai-pi-frozen-actions">

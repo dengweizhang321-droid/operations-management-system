@@ -1,0 +1,581 @@
+"""macOS operator control of the TERUISI AI isolation layer.
+
+Replaces the Pi/pandas parts of tools/django-ai.ps1 on the Mac host:
+
+  provision        root + rootless provisioning of the teruisi-ai Lima VM
+  preflight        exact broker isolation preflight and VM clock check
+  prepare-pi       first-use Pi runner install (create-only, never started)
+  prepare-pandas   first-use pandas broker install (create-only, never started)
+  start | stop     brokers and the gateway reverse tunnel, in fixed order
+  status           read-only summary
+
+Django AI reader/writer and the Pi worker stay owned by the Mac service stack;
+it imports django_env(), start_pi_worker() and stop_pi_worker() from here so
+there is exactly one definition of the AI runtime files and their checks.
+
+Files live in ~/Library/Application Support/TeruisiMac/ai-runtime (0700):
+  config/pi-agent.json, config/pandas-sandbox.json, config/ai-settings.json
+  secrets/pi-agent.key, secrets/pandas-sandbox.key   (raw 32 bytes, 0600)
+  run/                                               (tunnel and worker receipts)
+No key is ever printed, logged, passed as an argument or written to Git.
+"""
+import argparse
+import base64
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lima_control  # noqa: E402
+from lima_control import BACKEND, REPO, Lima  # noqa: E402
+
+RUNTIME = Path(os.environ.get("TERUISI_MAC_AI_RUNTIME")
+               or Path.home() / "Library/Application Support/TeruisiMac/ai-runtime")
+CONFIG = RUNTIME / "config"
+SECRETS = RUNTIME / "secrets"
+RUN = RUNTIME / "run"
+PI_CONFIG = CONFIG / "pi-agent.json"
+PI_KEY = SECRETS / "pi-agent.key"
+PI_INTENT = CONFIG / "pi-agent-prepare-intent.json"
+PANDAS_CONFIG = CONFIG / "pandas-sandbox.json"
+PANDAS_KEY = SECRETS / "pandas-sandbox.key"
+PANDAS_INTENT = CONFIG / "pandas-prepare-intent.json"
+SETTINGS = CONFIG / "ai-settings.json"
+TUNNEL_RECEIPT = RUN / "gateway-tunnel.json"
+PI_WORKER_RECEIPT = RUN / "pi-worker.json"
+PI_WORKER_CONTROL = RUN / "pi-worker.control.json"
+GATEWAY_PORT = 8112
+MAX_CLOCK_DRIFT_SECONDS = 5
+ORIGIN = re.compile(r"https://[a-z0-9.-]+(:[0-9]{1,5})?")
+
+
+# ---------------------------------------------------------------- files
+
+def ensure_private_tree():
+    for directory in (RUNTIME, CONFIG, SECRETS, RUN):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.is_symlink():
+            raise ValueError("runtime_links_forbidden")
+        os.chmod(directory, 0o700)
+    # Keys must not travel with Time Machine backups. Best effort: tmutil is
+    # absent in some sandboxes and an exclusion is not a security boundary.
+    subprocess.run(["/usr/bin/tmutil", "addexclusion", str(RUNTIME)], capture_output=True, timeout=20)
+
+
+def publish(path, raw):
+    """Create-only, 0600, fsynced. Existing files are never replaced here."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def publish_json(path, value):
+    publish(path, json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def replace_json(path, value):
+    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    publish_json(temp, value)
+    os.replace(temp, path)
+
+
+def private_file(path):
+    info = path.lstat()
+    if (path.is_symlink() or not path.is_file() or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1):
+        raise ValueError("private_runtime_file_required")
+    return path
+
+
+def read_settings():
+    if not SETTINGS.exists():
+        return {"version": 1, "modelOriginAllowlist": []}
+    value = json.loads(private_file(SETTINGS).read_bytes())
+    allow = value.get("modelOriginAllowlist")
+    if (set(value) != {"version", "modelOriginAllowlist"} or value["version"] != 1 or not isinstance(allow, list)
+            or any(not isinstance(v, str) or not ORIGIN.fullmatch(v) for v in allow)):
+        raise ValueError("invalid_ai_settings")
+    return value
+
+
+def set_model_origins(origins):
+    ensure_private_tree()
+    origins = sorted(set(origins))
+    if any(not ORIGIN.fullmatch(v) for v in origins):
+        raise ValueError("exact_https_origin_required")
+    replace_json(SETTINGS, {"version": 1, "modelOriginAllowlist": origins})
+    return {"modelOriginAllowlist": origins}
+
+
+def pi_configured():
+    if not PI_CONFIG.exists():
+        return None
+    config, _ = lima_control.read_pi_config(private_file(PI_CONFIG), private_file(PI_KEY))
+    return config
+
+
+def pandas_configured():
+    if not PANDAS_CONFIG.exists():
+        return None
+    return lima_control.read_pandas_config(private_file(PANDAS_CONFIG), private_file(PANDAS_KEY))
+
+
+# ---------------------------------------------------------------- Django env
+
+def django_env(role):
+    """Extra environment for the AI services. Paths and identities only."""
+    if role not in {"ai_reader", "ai_writer"}:
+        raise ValueError("ai_role_required")
+    env = {"AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST": ",".join(read_settings()["modelOriginAllowlist"])}
+    if role == "ai_writer":
+        pi = pi_configured()
+        pandas = pandas_configured()
+        env.update({
+            "PI_RUNNER_HMAC_KEY_FILE": str(PI_KEY) if pi else "",
+            "PI_RUNNER_HMAC_SECRET": "",
+            "PI_SKILL_VERSION": pi["skillVersion"] if pi else "",
+            "PI_GATEWAY_URL": "",
+            "TERUISI_PANDAS_RUNNER_KEY_FILE": str(PANDAS_KEY) if pandas else "",
+            "TERUISI_PANDAS_RUNNER_IMAGE": pandas["image"] if pandas else "",
+        })
+    return env
+
+
+# ---------------------------------------------------------------- VM
+
+def preflight(lima):
+    """The exact Broker.preflight isolation predicate, plus VM clock drift."""
+    state = lima.status()
+    if not state or state.get("status") != "Running":
+        raise ValueError("lima_vm_not_running")
+    raw = lima.user(["/usr/bin/docker", "info", "--format", "{{json .}}"], timeout=30, docker=True)
+    info = json.loads(raw)
+    security = " ".join(info.get("SecurityOptions", []))
+    checks = {
+        "OSType": info.get("OSType") == "linux", "rootless": "rootless" in security, "seccomp": "seccomp" in security,
+        "CgroupVersion": info.get("CgroupVersion") == "2", "CgroupDriver": info.get("CgroupDriver") == "systemd",
+        **{k: info.get(k) is True for k in ("MemoryLimit", "SwapLimit", "PidsLimit", "CpuCfsQuota")},
+    }
+    failed = sorted(k for k, ok in checks.items() if not ok)
+    if failed:
+        raise ValueError("rootless_isolation_unavailable:" + ",".join(failed))
+    drift = clock_drift(lima)
+    if abs(drift) > MAX_CLOCK_DRIFT_SECONDS:
+        # After macOS sleep the guest clock can lag; HMAC windows are 60s.
+        lima.root(["/usr/bin/date", "-u", "-s", "@" + str(int(time.time()))], timeout=15)
+        drift = clock_drift(lima)
+        if abs(drift) > MAX_CLOCK_DRIFT_SECONDS:
+            raise ValueError("vm_clock_drift")
+    return {"isolation": "verified", "clockDriftSeconds": round(drift, 2), "architecture": info.get("Architecture"),
+            "dockerVersion": info.get("ServerVersion")}
+
+
+def clock_drift(lima):
+    before = time.time()
+    guest = float(lima.user(["/usr/bin/date", "+%s.%N"], timeout=15).decode().strip())
+    after = time.time()
+    return guest - (before + after) / 2
+
+
+def provision(lima):
+    script_dir = Path(__file__).resolve().parent / "lima"
+    root = lima.root(["/usr/bin/bash", "-s"], stdin=(script_dir / "provision-root.sh").read_bytes(), timeout=900)
+    user = lima.user(["/usr/bin/bash", "-s"], stdin=(script_dir / "provision-rootless.sh").read_bytes(), timeout=300)
+    if b"root_provisioned" not in root or b"rootless_provisioned" not in user:
+        raise ValueError("provision_result_unknown")
+    return {"provisioned": True, **preflight(lima)}
+
+
+def require_image(lima, image, entrypoint):
+    inspected = json.loads(lima.user(["/usr/bin/docker", "image", "inspect", image], timeout=20, docker=True))[0]
+    if (inspected.get("Id") != image or inspected.get("Os") != "linux"
+            or inspected["Config"].get("Volumes") or inspected["Config"].get("Entrypoint") != entrypoint):
+        raise ValueError("reviewed_exact_image_required")
+    return inspected
+
+
+# ---------------------------------------------------------------- prepare
+
+def prepare_pi(lima, image, skill_version, authority_epoch, cutover_id):
+    """macOS port of tools/pi_agent_prepare_runtime.py; same Linux half."""
+    from pi_runner.install_linux import source_digest
+    from pi_runner.skills import build
+    sys.path.insert(0, str(REPO / "tools"))
+    from pi_agent_prepare_runtime import LINUX_PREPARE
+    if (not re.fullmatch(r"sha256:[a-f0-9]{64}", image) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", skill_version)
+            or not authority_epoch or not cutover_id):
+        raise ValueError("exact_reviewed_runtime_identity_required")
+    digest = source_digest()
+    build(BACKEND / "pi_runner/bundled_skills" / skill_version)
+    ensure_private_tree()
+    if any(p.exists() for p in (PI_CONFIG, PI_KEY, PI_INTENT)):
+        raise ValueError("existing_or_unknown_pi_preparation_retained")
+    preflight(lima)
+    require_image(lima, image, ["node", "/opt/pi/entrypoint.mjs"])
+    operation = uuid.uuid4().hex
+    publish_json(PI_INTENT, {"operationId": operation, "at": datetime.now(timezone.utc).isoformat(),
+                             "sourceSha256": digest, "image": image})
+    key = os.urandom(32)
+    publish(PI_KEY, key)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.GNU_FORMAT) as bundle:
+        for file in sorted((BACKEND / "pi_runner").rglob("*")):
+            if not file.is_file() or "__pycache__" in file.parts or file.name.startswith("test_"):
+                continue
+            if file.is_symlink() or file.stat().st_nlink != 1:
+                raise ValueError("unsafe_runner_source")
+            bundle.add(file, arcname=file.relative_to(BACKEND).as_posix(), recursive=False)
+    payload = {"operationId": operation, "namespace": lima_control.PI_NAMESPACE, "image": image, "sourceSha256": digest,
+               "key": base64.b64encode(key).decode(), "archive": base64.b64encode(archive.getvalue()).decode()}
+    try:
+        raw = lima.user(["/usr/bin/python3", "-I", "-B", "-c", LINUX_PREPARE],
+                        stdin=json.dumps(payload).encode(), timeout=180)
+    except ValueError as error:
+        raise ValueError("pi_preparation_outcome_unknown_inspect_intent") from error
+    finally:
+        payload = None
+    report = json.loads(raw.decode().splitlines()[-1])
+    if not report.get("prepared") or report.get("started") is not False or report.get("sourceSha256") != digest:
+        raise ValueError("pi_preparation_result_unknown")
+    config = {"version": 1, "enabled": True, "keyFileSha256": hashlib.sha256(PI_KEY.read_bytes()).hexdigest(),
+              "channelKeySha256": hashlib.sha256(key).hexdigest(), "skillVersion": skill_version,
+              "authorityEpoch": authority_epoch, "cutoverId": cutover_id, "runnerImage": image, "runnerSourceSha256": digest}
+    publish_json(PI_CONFIG, config)
+    publish_json(CONFIG / "pi-agent-prepared.json", {"operationId": operation, **report,
+                 "configSha256": hashlib.sha256(PI_CONFIG.read_bytes()).hexdigest()})
+    return {"prepared": True, "started": False, "sourceSha256": digest, "image": image, "operationId": operation}
+
+
+PANDAS_INSTALL = r'''
+import base64,io,json,sys,tarfile,tempfile
+from pathlib import Path
+v=json.load(sys.stdin)
+with tempfile.TemporaryDirectory(prefix='pandas-prepare-') as staging:
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(v['archive'])),mode='r:gz') as archive:
+        archive.extractall(staging,filter='data')
+    sys.path.insert(0,staging)
+    from pandas_runner.protocol import package_digest
+    if package_digest()!=v['digest']:raise ValueError('pandas source changed')
+    from pandas_runner.install_linux import install
+    install(v['image'],v['digest'],base64.b64decode(v['key']))
+    import subprocess
+    subprocess.run(['/usr/bin/systemctl','--machine=teruisi-pandas@','--user','daemon-reload'],capture_output=True,check=True,timeout=20)
+'''
+
+
+def prepare_pandas(lima, image):
+    from pandas_runner.protocol import package_digest
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+        raise ValueError("exact_pandas_image_required")
+    digest = package_digest()
+    ensure_private_tree()
+    if any(p.exists() for p in (PANDAS_CONFIG, PANDAS_KEY, PANDAS_INTENT)):
+        raise ValueError("existing_or_unknown_pandas_preparation_retained")
+    preflight(lima)
+    require_image(lima, image, ["python", "-I", "-B", "/opt/entrypoint.py"])
+    operation = uuid.uuid4().hex
+    publish_json(PANDAS_INTENT, {"operationId": operation, "at": datetime.now(timezone.utc).isoformat(),
+                                 "runnerSha256": digest, "image": image})
+    key = os.urandom(32)
+    publish(PANDAS_KEY, key)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.GNU_FORMAT) as bundle:
+        for file in sorted((BACKEND / "pandas_runner").glob("*.py")):
+            if file.name.startswith("test_"):
+                continue
+            if file.is_symlink() or file.stat().st_nlink != 1:
+                raise ValueError("unsafe_pandas_source")
+            bundle.add(file, arcname="pandas_runner/" + file.name, recursive=False)
+    payload = {"image": image, "digest": digest, "key": base64.b64encode(key).decode(),
+               "archive": base64.b64encode(archive.getvalue()).decode()}
+    try:
+        raw = lima.root(["/usr/bin/python3", "-I", "-B", "-c", PANDAS_INSTALL], stdin=json.dumps(payload).encode(), timeout=120)
+    except ValueError as error:
+        raise ValueError("pandas_preparation_outcome_unknown_inspect_intent") from error
+    finally:
+        payload = None
+    report = json.loads(raw.decode().splitlines()[-1])
+    if report.get("status") != "installed_stopped" or report.get("runnerSha256") != digest or report.get("image") != image:
+        raise ValueError("pandas_preparation_result_unknown")
+    publish_json(PANDAS_CONFIG, {"version": 1, "image": image, "keySha256": hashlib.sha256(PANDAS_KEY.read_bytes()).hexdigest()})
+    return {"prepared": True, "started": False, "runnerSha256": digest, "image": image, "operationId": operation}
+
+
+# ---------------------------------------------------------------- tunnel
+
+def _process_alive(pid):
+    # A child started by this same process (long-lived supervisor) stays a
+    # zombie until reaped, and kill(pid, 0) would keep reporting it alive.
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+PS_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "en_US.UTF-8"}  # otherwise non-ASCII paths are escaped
+
+
+def _process_field(pid, field):
+    completed = subprocess.run(["/bin/ps", "-o", field + "=", "-p", str(pid)], capture_output=True, timeout=10, env=PS_ENV)
+    return completed.stdout.decode().strip() if completed.returncode == 0 else None
+
+
+def _process_identity(pid):
+    """(start time, exact command) of a live PID; guards against PID reuse."""
+    return _process_field(pid, "lstart"), _process_field(pid, "command")
+
+
+def _owned(receipt):
+    pid = receipt.get("pid")
+    return (isinstance(pid, int) and _process_alive(pid)
+            and _process_identity(pid) == (receipt.get("startedAtProcess"), " ".join(receipt["argv"])))
+
+
+def tunnel_argv(lima):
+    # Lima's ssh.config multiplexes through a persistent ControlMaster. A
+    # forward requested through it would outlive this process and could not be
+    # stopped by it, so the tunnel always owns its own connection.
+    return ["/usr/bin/ssh", "-F", str(lima.ssh_config()), "-N", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", "-o", "ClearAllForwardings=no",
+            "-R", f"127.0.0.1:{GATEWAY_PORT}:127.0.0.1:{GATEWAY_PORT}", "lima-" + lima.instance]
+
+
+def tunnel_owned():
+    """Return the receipt only when its PID is alive with the exact command."""
+    if not TUNNEL_RECEIPT.exists():
+        return None
+    receipt = json.loads(private_file(TUNNEL_RECEIPT).read_bytes())
+    return receipt if _owned(receipt) else None
+
+
+def tunnel_check(lima):
+    """Gateway reachability from inside the VM, as the broker account."""
+    code = ("import urllib.request;r=urllib.request.build_opener(urllib.request.ProxyHandler({}))"
+            f".open('http://127.0.0.1:{GATEWAY_PORT}/health/ready',timeout=5);print(r.status)")
+    status = lima.user(["/usr/bin/python3", "-I", "-c", code], timeout=20).decode().strip()
+    if status != "200":
+        raise ValueError("gateway_tunnel_unreachable")
+    return {"gatewayTunnel": "verified"}
+
+
+def tunnel_start(lima):
+    ensure_private_tree()
+    if tunnel_owned():
+        return tunnel_check(lima)
+    argv = tunnel_argv(lima)
+    log = open(RUN / "gateway-tunnel.log", "ab")
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                               env=lima.host_env())
+    log.close()
+    TUNNEL_RECEIPT.unlink(missing_ok=True)
+    publish_json(TUNNEL_RECEIPT, {"pid": process.pid, "argv": argv, "startedAtProcess": _process_field(process.pid, "lstart"),
+                                  "startedAt": datetime.now(timezone.utc).isoformat()})
+    deadline = time.monotonic() + 15
+    while True:
+        if process.poll() is not None:
+            raise ValueError("gateway_tunnel_exited")
+        try:
+            return tunnel_check(lima)
+        except ValueError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(.5)
+
+
+def tunnel_stop():
+    receipt = tunnel_owned()
+    if receipt:
+        os.kill(receipt["pid"], signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while _process_alive(receipt["pid"]):
+            if time.monotonic() > deadline:
+                raise ValueError("gateway_tunnel_stop_unknown")
+            time.sleep(.2)
+    TUNNEL_RECEIPT.unlink(missing_ok=True)
+    return {"gatewayTunnel": "stopped"}
+
+
+# ---------------------------------------------------------------- lifecycle
+
+def start(lima):
+    """VM preflight -> pandas -> Pi runner -> gateway tunnel. Stops at first failure."""
+    result = {"preflight": preflight(lima)}
+    if pandas_configured():
+        result["pandas"] = lima_control.pandas_control("start", PANDAS_CONFIG, PANDAS_KEY, lima)
+        lima_control.pandas_control("probe", PANDAS_CONFIG, PANDAS_KEY, lima)
+        result["pandasSelfTest"] = lima_control.pandas_control("self-test", PANDAS_CONFIG, PANDAS_KEY, lima)
+    if pi_configured():
+        result["pi"] = lima_control.pi_control("start", PI_CONFIG, PI_KEY, lima)
+    result["tunnel"] = tunnel_start(lima)
+    return result
+
+
+def stop(lima):
+    """The Pi worker must already be stopped by the service stack."""
+    if pi_worker_owned():
+        raise ValueError("stop_pi_worker_first")
+    result = {}
+    if pi_configured():
+        result["pi"] = lima_control.pi_control("stop", PI_CONFIG, PI_KEY, lima)
+    if pandas_configured():
+        result["pandas"] = lima_control.pandas_control("stop", PANDAS_CONFIG, PANDAS_KEY, lima)
+    result["tunnel"] = tunnel_stop()
+    return result
+
+
+def status(lima):
+    state = lima.status()
+    result = {"vm": state.get("status") if state else "missing", "piConfigured": bool(pi_configured()),
+              "pandasConfigured": bool(pandas_configured()), "tunnel": bool(tunnel_owned()),
+              "piWorker": bool(pi_worker_owned()),
+              "modelOriginAllowlist": read_settings()["modelOriginAllowlist"]}
+    if result["piConfigured"]:
+        try:
+            result["piProbe"] = lima_control.pi_control("probe", PI_CONFIG, PI_KEY, lima)
+        except (OSError, ValueError) as error:
+            result["piProbe"] = {"error": type(error).__name__}
+    if result["pandasConfigured"]:
+        try:
+            result["pandasProbe"] = lima_control.pandas_control("probe", PANDAS_CONFIG, PANDAS_KEY, lima)
+        except (OSError, ValueError) as error:
+            result["pandasProbe"] = {"error": type(error).__name__}
+    return result
+
+
+# ---------------------------------------------------------------- Pi worker
+
+def pi_worker_argv(python, token):
+    return [str(python), "-u", "-B", "-m", "ai_assistant.pi_worker",
+            "--control-file", str(PI_WORKER_CONTROL), "--control-token", token]
+
+
+def pi_worker_owned():
+    if not PI_WORKER_RECEIPT.exists():
+        return None
+    receipt = json.loads(private_file(PI_WORKER_RECEIPT).read_bytes())
+    return receipt if _owned(receipt) else None
+
+
+def start_pi_worker(python, env, logs_dir):
+    """Start the independent Pi queue with the exact ai_writer environment.
+
+    `env` is the AI writer environment the service stack already built
+    (database URL with application_name teruisi_ai_pi_queue, authority,
+    secrets) merged with django_env("ai_writer").
+    """
+    config = pi_configured()
+    if not config:
+        return {"piWorker": "not_configured"}
+    if pi_worker_owned():
+        lima_control.pi_control("probe", PI_CONFIG, PI_KEY)
+        return {"piWorker": "running"}
+    if env.get("TERUISI_DJANGO_PROCESS_ROLE") != "ai_writer" or env.get("PI_RUNNER_HMAC_KEY_FILE") != str(PI_KEY):
+        raise ValueError("ai_writer_environment_required")
+    lima_control.pi_control("probe", PI_CONFIG, PI_KEY)
+    check = subprocess.run([str(python), "-B", "-m", "ai_assistant.pi_worker", "--check"], cwd=BACKEND, env=env,
+                           capture_output=True, timeout=120)
+    lines = check.stdout.decode().strip().splitlines()
+    value = json.loads(lines[-1]) if check.returncode == 0 and lines else {}
+    if (value.get("status") != "verified" or value.get("providerCalls") != 0
+            or value.get("skillVersion") != config["skillVersion"]):
+        raise ValueError("pi_queue_preflight_failed")
+    ensure_private_tree()
+    token = uuid.uuid4().hex
+    Path(str(PI_WORKER_CONTROL) + ".stopped").unlink(missing_ok=True)
+    PI_WORKER_CONTROL.unlink(missing_ok=True)
+    publish_json(PI_WORKER_CONTROL, {"version": 1, "token": token, "intent": "running"})
+    argv = pi_worker_argv(python, token)
+    logs_dir = Path(logs_dir)
+    with open(logs_dir / "ai.pi-worker.stdout.log", "ab") as out, open(logs_dir / "ai.pi-worker.stderr.log", "ab") as err:
+        process = subprocess.Popen(argv, cwd=BACKEND, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                   start_new_session=True)
+    PI_WORKER_RECEIPT.unlink(missing_ok=True)
+    publish_json(PI_WORKER_RECEIPT, {"pid": process.pid, "argv": argv, "startedAtProcess": _process_field(process.pid, "lstart"),
+                                     "startedAt": datetime.now(timezone.utc).isoformat()})
+    time.sleep(2)
+    if process.poll() is not None:
+        raise ValueError("pi_worker_exited_at_start")
+    return {"piWorker": "started", "pid": process.pid}
+
+
+def stop_pi_worker(timeout=45):
+    receipt = pi_worker_owned()
+    if not receipt:
+        PI_WORKER_RECEIPT.unlink(missing_ok=True)
+        return {"piWorker": "stopped"}
+    control = json.loads(private_file(PI_WORKER_CONTROL).read_bytes())
+    if set(control) != {"version", "token", "intent"} or control["version"] != 1:
+        raise ValueError("invalid_pi_worker_control")
+    replace_json(PI_WORKER_CONTROL, {"version": 1, "token": control["token"], "intent": "stop"})
+    deadline = time.monotonic() + timeout
+    while _process_alive(receipt["pid"]):
+        if time.monotonic() > deadline:
+            raise ValueError("pi_queue_stop_unknown_writer_and_runner_preserved")
+        time.sleep(.25)
+    stopped = json.loads(Path(str(PI_WORKER_CONTROL) + ".stopped").read_bytes())
+    if stopped != {"version": 1, "token": control["token"], "status": "stopped"}:
+        raise ValueError("pi_queue_stop_receipt_mismatch")
+    PI_WORKER_RECEIPT.unlink(missing_ok=True)
+    return {"piWorker": "stopped"}
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--instance", default=lima_control.INSTANCE)
+    parser.add_argument("--limactl")
+    sub = parser.add_subparsers(dest="action", required=True)
+    for name in ("provision", "preflight", "start", "stop", "status", "tunnel-check"):
+        sub.add_parser(name)
+    pi = sub.add_parser("prepare-pi")
+    pi.add_argument("--image", required=True)
+    pi.add_argument("--skill-version", default="1.0.0")
+    pi.add_argument("--authority-epoch", required=True)
+    pi.add_argument("--cutover-id", required=True)
+    pandas = sub.add_parser("prepare-pandas")
+    pandas.add_argument("--image", required=True)
+    origins = sub.add_parser("set-model-origins")
+    origins.add_argument("origin", nargs="*")
+    env = sub.add_parser("django-env")
+    env.add_argument("--role", required=True, choices=["ai_reader", "ai_writer"])
+    args = parser.parse_args(argv)
+    lima = Lima(args.instance, args.limactl)
+    actions = {
+        "provision": lambda: provision(lima), "preflight": lambda: preflight(lima),
+        "start": lambda: start(lima), "stop": lambda: stop(lima), "status": lambda: status(lima),
+        "tunnel-check": lambda: tunnel_check(lima),
+        "prepare-pi": lambda: prepare_pi(lima, args.image, args.skill_version, args.authority_epoch, args.cutover_id),
+        "prepare-pandas": lambda: prepare_pandas(lima, args.image),
+        "set-model-origins": lambda: set_model_origins(args.origin),
+        "django-env": lambda: django_env(args.role),
+    }
+    try:
+        print(json.dumps(actions[args.action](), ensure_ascii=False, sort_keys=True))
+    except Exception as error:  # fixed error code on stdout; detail on stderr only
+        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        print(json.dumps({"error": "ai_runtime_failed_closed", "action": args.action}))
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

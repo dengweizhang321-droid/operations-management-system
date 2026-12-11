@@ -101,14 +101,14 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
     const controller = new AbortController();
     void fetch("/api/ai/pi/sessions?limit=30", { cache: "no-store", signal: controller.signal })
       .then(async (res) => (res.ok ? await res.json().catch(() => null) : null))
-      .then((payload: { items?: { id: string; title?: string; updatedAt?: string; status?: string; latestOperationStatus?: string }[] } | null) => {
+      .then((payload: { items?: { id: string; title?: string; updatedAt?: string; status?: string; latestOperationStatus?: string; retired?: boolean }[] } | null) => {
         if (controller.signal.aborted || !Array.isArray(payload?.items)) return;
         const statusMap: Record<string, string> = { idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", succeeded: "已完成", failed: "失败", canceled: "已停止", frozen: "已冻结", unknown: "结果待核实" };
         setPreviewAgentEntries(payload.items.map(item => ({
           id: item.id,
           title: item.title || "新对话",
           updatedAt: item.updatedAt,
-          status: statusMap[item.latestOperationStatus ?? item.status ?? ""] ?? item.latestOperationStatus ?? item.status,
+          status: item.retired ? "已退役·只读" : statusMap[item.latestOperationStatus ?? item.status ?? ""] ?? item.latestOperationStatus ?? item.status,
         })));
       })
       .catch(() => undefined);

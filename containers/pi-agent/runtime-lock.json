@@ -40,5 +40,40 @@
       "codex-code-mode-host": {"path": "vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host", "sha256": "1800682c85429ff546b23a1aa96b5c1405fe74ac6743690d89d6dc5cfaf3b4f1"},
       "rg": {"path": "vendor/x86_64-unknown-linux-musl/codex-path/rg", "sha256": "e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849"}
     }
+  },
+  "platforms": {
+    "linux/arm64": {
+      "node": {
+        "version": "24.8.0",
+        "registryMetadata": "https://registry.npmjs.org/node-linux-arm64/24.8.0",
+        "url": "https://registry.npmjs.org/node-linux-arm64/-/node-linux-arm64-24.8.0.tgz",
+        "mirror": "https://registry.npmmirror.com/node-linux-arm64/-/node-linux-arm64-24.8.0.tgz",
+        "integrity": "sha512-gyISxhTuINtymGn//ekCSeukhf6KBvFeYoCrcKvRLKeja6G9mXqBuoKU3qUI4wAyfsohkZa6LapOZjQ+FtTLEA=="
+      },
+      "uv": {
+        "version": "0.13.1",
+        "url": "https://files.pythonhosted.org/packages/09/f6/52e2136653a1f3a4dc489da83444f062ed588570cc3e5242fda50996951a/uv-0.13.1-py3-none-manylinux_2_28_aarch64.whl",
+        "sha256": "ccbe233d4bce39865af7c30ec1fb28b0cc353f9d51711629f54fca71b8db7382",
+        "sizeBytes": 16577060,
+        "filename": "uv-0.13.1-py3-none-manylinux_2_28_aarch64.whl",
+        "binaryPath": "uv-0.13.1.data/scripts/uv",
+        "registryMetadata": "https://pypi.org/pypi/uv/0.13.1/json",
+        "binarySha256": "43c648f0632c625bf5c70ae844cdd69a44c2d4461ef2d4acf08e0720ccdfdf22"
+      },
+      "codex": {
+        "version": "0.172.0",
+        "package": "@openai/codex",
+        "platformVersion": "0.172.0-linux-arm64",
+        "registryMetadata": "https://registry.npmjs.org/@openai/codex/0.172.0-linux-arm64",
+        "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-arm64.tgz",
+        "mirror": "https://registry.npmmirror.com/@openai/codex/-/codex-0.172.0-linux-arm64.tgz",
+        "integrity": "sha512-qLH5VdeTkPlknWgKkU11IlGMyyxKXp9vcj65libT3Zp4P3Kt7gEbK4YDXlDBqWtA09+fGnIUpWERs6BaNo86DA==",
+        "binaries": {
+          "codex": {"path": "vendor/aarch64-unknown-linux-musl/bin/codex", "sha256": "28c24ad7fb3bf29c95cd66a12e72d2219f06170efefae8b02002ceb50e2866b9"},
+          "codex-code-mode-host": {"path": "vendor/aarch64-unknown-linux-musl/bin/codex-code-mode-host", "sha256": "1d3fe18a94191af82b5d58af3441b04016f8256501f309388f2a05a011b90bd7"},
+          "rg": {"path": "vendor/aarch64-unknown-linux-musl/codex-path/rg", "sha256": "e36d0eb52e70696bdf1781392722e05a21bb91d3b7b762ef5ec20e5df2ec687b"}
+        }
+      }
+    }
   }
 }

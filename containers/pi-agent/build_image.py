@@ -1,4 +1,9 @@
-"""Reproducible independent image build (Windows -> WSL tar stdin, no mounts)."""
+"""Reproducible independent image build (tar context over stdin, no mounts).
+
+Two builder transports reach the same rootless Docker account
+(teruisi-pandas, UID 1000): Windows -> WSL (`--transport wsl`, amd64) and
+macOS -> Lima VM (`--transport lima`, arm64 on Apple silicon).
+"""
 import argparse
 import base64
 import hashlib
@@ -20,6 +25,46 @@ IGNORED = {"__pycache__", "node_modules"}
 # not hardcoded a second time alongside the Dockerfile ARG/LABEL plumbing.
 REQUIRED_LABELS = {"teruisi.pi.workspace": "2", "teruisi.pi.native-capabilities": "1", "teruisi.pi.local-restore": "1"}
 
+# Top-level node/uv/codex entries in runtime-lock.json are linux/amd64.
+# Other platforms replace exactly those three entries from lock["platforms"].
+PLATFORMS = {"linux/amd64": ("x64", "amd64"), "linux/arm64": ("arm64", "arm64")}
+PLATFORM_ENTRIES = ("node", "uv", "codex")
+LIMA_DOCKER_ENV = ("HOME=/home/teruisi-pandas", "PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=/run/user/1000",
+                   "DOCKER_HOST=unix:///run/user/1000/docker.sock")
+
+
+def platform_lock(lock, platform):
+    """Return the lock with node/uv/codex resolved for one platform.
+
+    npm, Pi, the package lock and the multi-arch base image index are shared;
+    an override must keep the same versions so one lock describes one runtime.
+    """
+    if platform not in PLATFORMS:
+        raise ValueError("unsupported_pi_image_platform")
+    if platform == "linux/amd64":
+        return dict(lock)
+    override = (lock.get("platforms") or {}).get(platform)
+    if not isinstance(override, dict) or set(override) != set(PLATFORM_ENTRIES):
+        raise ValueError("pi_image_platform_lock_incomplete")
+    for name in PLATFORM_ENTRIES:
+        if override[name].get("version") != lock[name]["version"]:
+            raise ValueError("pi_image_platform_version_mismatch")
+    if set(override["codex"]["binaries"]) != set(lock["codex"]["binaries"]):
+        raise ValueError("pi_image_platform_binaries_mismatch")
+    return {**lock, **{name: override[name] for name in PLATFORM_ENTRIES}}
+
+
+def docker_prefix(transport, distribution, lima_instance, limactl):
+    """Exact argv prefix that runs /usr/bin/docker as the rootless broker account."""
+    if transport == "wsl":
+        return ["wsl", "-d", distribution, "--exec", "/usr/bin/docker"]
+    if transport == "lima":
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", lima_instance):
+            raise ValueError("invalid_lima_instance")
+        return [limactl, "shell", lima_instance, "--", "sudo", "-n", "-u", "teruisi-pandas",
+                "/usr/bin/env", "-i", *LIMA_DOCKER_ENV, "/usr/bin/docker"]
+    raise ValueError("unsupported_builder_transport")
+
 
 def checked(raw,integrity):
     actual='sha512-'+base64.b64encode(hashlib.sha512(raw).digest()).decode()
@@ -27,12 +72,12 @@ def checked(raw,integrity):
     return raw
 
 
-def fetch_codex_binaries(codex,asset_directory=None):
+def fetch_codex_binaries(codex,asset_directory=None,arch='x64'):
     """Download (or reuse a cached asset), verify sha512 integrity, then
     extract and verify sha256 for exactly the three binaries listed in
     runtime-lock.json's codex.binaries. Rejects symlinks, hardlinks,
     absolute paths and `..` segments, same rule as node/npm archives."""
-    asset=asset_directory/f'codex-{codex["version"]}-linux-x64-mirror.tgz' if asset_directory else None
+    asset=asset_directory/f'codex-{codex["version"]}-linux-{arch}-mirror.tgz' if asset_directory else None
     if asset and asset.is_file():raw=asset.read_bytes()
     else:
         with urllib.request.urlopen(codex['mirror'],timeout=120) as response:raw=response.read(200*1024*1024)
@@ -107,20 +152,26 @@ def main():
     parser.add_argument('--uv-wheel',type=Path)
     parser.add_argument('--source-commit')
     parser.add_argument('--source-tree')
+    parser.add_argument('--platform',choices=sorted(PLATFORMS),default='linux/amd64')
+    parser.add_argument('--transport',choices=['wsl','lima'],default='wsl')
+    parser.add_argument('--lima-instance',default='teruisi-ai')
+    parser.add_argument('--limactl',default='limactl')
     args=parser.parse_args()
+    node_arch,docker_arch=PLATFORMS[args.platform]
+    docker=docker_prefix(args.transport,args.distribution,args.lima_instance,args.limactl)
     if not re.fullmatch(r'pi-[a-z0-9-]+:[a-z0-9.-]+',args.tag):raise ValueError('isolated_pi_tag_required')
     if args.source_commit is not None or args.source_tree is not None:
         if not all(re.fullmatch(r'[a-f0-9]{40}', v or '') for v in (args.source_commit,args.source_tree)):
             raise ValueError('frozen_pi_image_source_required')
     root=Path(__file__).resolve().parents[2]
     files=source_inputs(root)
-    lock=json.loads(files['containers/pi-agent/runtime-lock.json'])
+    lock=platform_lock(json.loads(files['containers/pi-agent/runtime-lock.json']),args.platform)
     input_manifest,inputs_sha256=inputs_digest(files)
     check_image_inputs_pin(root,inputs_sha256)
     assets={}
     for name in ['node','npm']:
         metadata=lock[name]
-        asset=args.asset_directory/(f'{"node-linux-x64" if name=="node" else "npm"}-{metadata["version"]}-mirror.tgz') if args.asset_directory else None
+        asset=args.asset_directory/(f'{"node-linux-"+node_arch if name=="node" else "npm"}-{metadata["version"]}-mirror.tgz') if args.asset_directory else None
         if asset and asset.is_file():raw=asset.read_bytes()
         else:
             with urllib.request.urlopen(metadata['mirror'],timeout=120) as response:raw=response.read(100*1024*1024)
@@ -135,7 +186,7 @@ def main():
     with zipfile.ZipFile(io.BytesIO(uv_raw)) as archive:uv_binary=archive.read(lock['uv']['binaryPath'])
     if hashlib.sha256(uv_binary).hexdigest()!=lock['uv']['binarySha256']:raise ValueError('uv_binary_changed')
     codex=lock['codex']
-    codex_binaries=fetch_codex_binaries(codex,args.asset_directory)
+    codex_binaries=fetch_codex_binaries(codex,args.asset_directory,node_arch)
     with tempfile.TemporaryDirectory(prefix='pi-image-') as temp:
         context=Path(temp)
         (context/'.pi-build').mkdir()
@@ -160,21 +211,23 @@ def main():
         tarpath=context/'context.tar'
         with tarfile.open(tarpath,'w:gz',format=tarfile.GNU_FORMAT) as archive:
             for directory in ['.pi-build','containers','backend']:archive.add(context/directory,arcname=directory)
-        process=subprocess.run(['wsl','-d',args.distribution,'--exec','/usr/bin/docker','build','--pull=false',
+        platform_args=[] if args.platform=='linux/amd64' else ['--platform',args.platform]
+        process=subprocess.run([*docker,'build','--pull=false',*platform_args,
             '--build-arg','PYTHON_BASE='+lock['baseImage'],'--build-arg','CODEX_VERSION='+codex['version'],
             '--file','containers/pi-agent/Dockerfile','--tag',args.tag,'-'],input=tarpath.read_bytes())
         if process.returncode:raise ValueError('image_build_failed')
-    raw=subprocess.check_output(['wsl','-d',args.distribution,'--exec','/usr/bin/docker','image','inspect',args.tag],timeout=20)
+    raw=subprocess.check_output([*docker,'image','inspect',args.tag],timeout=20)
     inspected=json.loads(raw)[0]
     labels=inspected['Config'].get('Labels') or {}
     # The codex label's expected value comes only from the lock (single
     # source of truth); REQUIRED_LABELS never repeats the version string.
     expected_labels={**REQUIRED_LABELS,'teruisi.pi.codex':codex['version']}
     if (not re.fullmatch(r'sha256:[a-f0-9]{64}',inspected.get('Id','')) or inspected.get('Os')!='linux'
+            or inspected.get('Architecture')!=docker_arch
             or any(labels.get(key)!=value for key,value in expected_labels.items())):
         raise ValueError('pi_image_contract_unverified')
     result={'version':'teruisi-pi-image-build-v1','sourceCommit':args.source_commit,'sourceTree':args.source_tree,
-        'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'labels':expected_labels,
+        'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'platform':args.platform,'labels':expected_labels,
         'piVersion':lock['piVersion'],'runtimeLockSha256':input_manifest['containers/pi-agent/runtime-lock.json'],
         'packageLockSha256':input_manifest['containers/pi-agent/package-lock.json'],'nodeVersion':lock['node']['version'],
         'npmVersion':lock['npm']['version'],'uvVersion':lock['uv']['version'],'uvBinarySha256':lock['uv']['binarySha256'],'baseImage':lock['baseImage'],

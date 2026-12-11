@@ -712,8 +712,11 @@ def close_codex_session(session_id, principal):
     dispose_environment) -- never talks to Runner/Docker directly, and
     never deletes a row.
     """
-    from . import pi_codex
+    from . import pi_codex, pi_retirement
     session = service.get_session(session_id, principal)
+    # A retired-host session has no environment on this Runner; closing it
+    # would only queue a dispose the new Runner cannot resolve.
+    pi_retirement.refuse_if_retired(session)
     if pi_codex.engine_for(session) != "codex":
         # Last bullet of the review finding: this entry point must never
         # change a Pi session's own behavior. A Pi session has its own
@@ -739,10 +742,12 @@ def close_codex_session(session_id, principal):
 
 
 def control(session_id, body, principal):
-    from . import pi_native
+    from . import pi_native, pi_retirement
     command = body.get("command") if isinstance(body, dict) else None
     if command == "close":
         return close_codex_session(session_id, principal)
+    # Every workspace command needs a live environment on this Runner.
+    pi_retirement.refuse_if_retired(service.get_session(session_id, principal))
     if command is not None:
         from . import pi_codex
         session = service.get_session(session_id, principal)

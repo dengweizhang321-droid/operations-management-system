@@ -35,6 +35,21 @@ Pi Agent 位于“AI 对话 → 输入区 Agent”，可在同一页面切换 Ch
 
 正式准备、迁移、服务启停和采用按当前原生发布规范及当次授权执行；不默认要求用户点击BAT。有限结构recipe、Runner升级安装器及隔离证明随任务交付，准备不等于上线。
 
+## macOS 运行方式
+
+2026-12 起 Windows 停用，Mac 为唯一运行环境。Linux 隔离层由 Lima 虚拟机 `teruisi-ai`（Apple Virtualization、aarch64、Ubuntu 24.04）代替原 WSL 发行版 `TERUISI-Pandas`，其余边界不变：
+
+- 虚拟机内仍是 `teruisi-pandas`（UID 1000）账号、rootless Docker、`teruisi-pi-runner.service` 与 `teruisi-pandas.service` 两个 systemd user unit；Linux 侧安装、升级和 broker 代码与 WSL 相同。Docker socket 不出虚拟机，Mac 上的 Django 账号接触不到它。
+- 虚拟机不挂载任何 Mac 目录，只把 8121、8123 转发到 Mac 回环地址，其余端口一律不转发（`tools/mac/lima/teruisi-ai.yaml`）。模型网关通过独立 ssh 连接反向映射到虚拟机内 `127.0.0.1:8112`，不复用 Lima 的 ControlMaster，进程退出即撤销。
+- 镜像原生 arm64：`containers/pi-agent/runtime-lock.json` 的 `platforms."linux/arm64"` 固定 Node、uv 与 Codex 的 arm64 包和二进制摘要；Pi、npm、package-lock 和多架构基础镜像索引与 amd64 共用。构建：`python3 containers/pi-agent/build_image.py --platform linux/arm64 --transport lima ...`。
+- Mac 侧控制入口 `tools/mac/ai_runtime.py`：`provision`（固定版本 Docker 并锁定升级、委派 cgroup、rootlesskit AppArmor 放行）、`preflight`（与 broker 完全相同的九项隔离条件，并在时差超过 5 秒时校时）、`prepare-pi` / `prepare-pandas`（只创建、不启动、不覆盖，复用 Linux 侧安装逻辑）、`start` / `stop` / `status`。密钥为 `~/Library/Application Support/TeruisiMac/ai-runtime/secrets/` 下的 0600 原始文件，目录 0700 并排除出 Time Machine；不打印、不进 Git、不作为参数传递。
+- 启动顺序：虚拟机预检 → pandas 启动、签名探针与合成自检 → Pi Runner 启动与签名探针 → 网关反向隧道 → Django AI reader/writer → `pi_worker --check` → Pi worker。停止倒序，Runner 停止前必须通过停止就绪检查。Mac 服务栈通过 `ai_runtime.django_env()`、`start_pi_worker()`、`stop_pi_worker()` 取得环境与生命周期，不另写一份配置。
+- `AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST` 存于同目录的 `config/ai-settings.json`（`ai_runtime.py set-model-origins`），同时提供给 AI reader 与 writer。
+
+- 原 Windows Runner 的会话无法迁移运行环境，按"退役只读"处理：会话保持 `frozen`（所有写入口和后台清理/预热照旧关闭），另记一条 `environment_retired` 事件；只有原账号、角色与范围仍覆盖原会话时，列表标题、详情、历史事件和文件下载才重新开放，界面标注"已退役·只读"，只提供"新建对话"。退役不调用 Runner、不排队清理、不改写"未知"操作、不删除任何行。普通冻结（权限变化、维护隔离）仍然隐藏。对已退役会话发消息、上传、工作区和"关闭环境"一律拒绝（`pi_environment_retired`）；业务动作只保留取消与核对。执行：先 `python manage.py pi_retire_host_sessions --created-before <切换时间>` 查看候选，再加 `--apply --request-id <标识> --confirm-count <候选数>`；候选集变化或存在排队/执行中的操作时整批拒绝。须在新 Pi worker 启动前执行。
+
+可行性与实施证据见 [Mac AI 运行层](../../mac-ai-runtime-20261211/README.md)。
+
 ## 恢复、资源与保留
 
 - Pi 正常收尾必须有真实 `agent_settled` 和文件收集完成回执；`agent_end` 不独立代表完成。`disposition=handled` 无 run 另按命令回执完成。
