@@ -1,8 +1,8 @@
 # Mac AI 运行层（Codex / Pi Agent / pandas 沙箱）
 
 日期：2026-12-11
-分支：`codex/mac-ai-runtime`
-状态：代码与文档完成；本机部署、镜像构建与启动门禁尚未执行（需另行授权）
+分支：`codex/mac-ai-runtime`（合并提交 `2097aff`）；补充修正 `codex/mac-ai-runtime-provision-fix`
+状态：2026-12-12 已在本机上线，启动门禁全部通过；功能由用户上线后检测
 
 ## 背景与根因
 
@@ -56,9 +56,30 @@ Windows 停用后，Mac 上的 AI 助手无法使用 Codex：`/api/ai/pi/skills`
 2. 本次只更新 AI 相关文档；"发布入口改为 Mac 版"另立任务。
 3. 76 个旧 Windows 会话不迁移运行环境，选择"退役只读"（方案 B）：界面上仍可查看历史对话和下载文件，不能继续执行。会话盘点：全部属于同一管理员账号，范围不限；约 30 次真实业务分析（京东志高商用设备旗舰店、直饮机、吉客云），约 9 个有业务价值的文件，其余为功能测试和能力询问。
 
-## 尚未执行
+## 上线记录（2026-12-12）
 
-- 在本机创建正式虚拟机 `teruisi-ai`，构建 arm64 镜像（需下载 Python 基础镜像和 npm 依赖）。
-- `prepare-pi` / `prepare-pandas`，修改 Mac 服务栈（`本机文件/运营系统迁移/` 下的启动与守护脚本），设置模型白名单。
-- 启动门禁：签名探针、pandas 合成自检、`pi_worker --check`。Mac 睡眠唤醒后的时钟、开机自启动。
-- 旧会话退役：在本机先看候选，再按确认数执行 `pi_retire_host_sessions`（需另行授权，会写数据库）。
+| 项目 | 结果 |
+|---|---|
+| 代码 | `2097aff` 经 `mac_publish.py` 发布到运行副本；23 个 Django 服务与前端 Worker 就绪；无迁移 |
+| 虚拟机 | `teruisi-ai`（vz、aarch64、4 核、12 GiB），无主机挂载；预检九项通过 |
+| Pi 镜像 | `sha256:dd973323af8bf8d0b6cb89fe013561a355eb586993aa12241cbcb2567e55e7b0`，linux/arm64，源提交 `2097aff`，输入摘要 `d1b5f6df…` |
+| pandas 镜像 | `sha256:f6bad69f3b471404785b6997aaad887a38d62a061d2a1a6cd6a6b6baac47009b`，linux/arm64，基础镜像与 Pi 相同（Python 3.12.14 slim 多架构索引） |
+| Runner 源摘要 | Pi `053b5eee…`；pandas `2c8147c5…`（运行副本与合并提交一致） |
+| 启动门禁 | pandas 签名探针与合成自检（清理已核验）；Pi Runner 签名探针（镜像、源摘要、命名空间一致，0 活动、0 未知）；网关隧道；`pi_worker --check`；Django 侧签名通道与 3 个技能加载 |
+| 模型白名单 | `https://chingsub2api.ccwu.cc`；"GPT（Responses 测试）"可供 Codex 使用 |
+| 旧会话 | 76 个按 `mac-cutover-20261212` 退役只读；操作状态未改写，未新增清理派发 |
+| 守护 | 每 60 秒 `ai-ensure` |
+
+上线中现场处理的问题（均已补入本分支）：
+
+1. 首次 `prepare-pi` 因虚拟机内缺少 `~/.cache` 在第一步失败；已核实虚拟机内无任何残留，Mac 侧意图与未用密钥归档到 `ai-runtime/config/failed-attempts/`，补建目录后重做成功。
+2. pandas broker 在 systemd 下预检失败：AppArmor 拒绝 PrivateTmp 用户命名空间内的 Docker socket 连接；以 drop-in 只对该 unit 关闭 PrivateTmp。
+3. Mac 发布脚本重启 Django 时不处理 Pi worker；服务栈改为 AI writer 重启时同步重启 Pi worker。
+4. 复查初始化脚本时发现每次运行都会重启 broker 账号的 user manager（会停掉 Docker 和两个 broker）；改为仅在委派配置变化时重启，已在测试虚拟机核实重跑不重启。
+
+`本机文件/运营系统迁移/` 下的启动与守护脚本不在 Git 中，改动前已备份到同目录 `backup/2026-12-12-mac-ai-runtime/`。
+
+## 仍未覆盖
+
+- Mac 睡眠唤醒后的时钟实测与整机重启后的自动恢复实测（守护逻辑已具备）。
+- 测试虚拟机 `teruisi-ai-p0` 仍保留（已停止）。
