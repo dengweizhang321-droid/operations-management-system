@@ -1,0 +1,654 @@
+"""Offline tests for tools/mac/stack (no PostgreSQL, Django, Worker, launchd or network).
+
+Every script is imported against a throwaway host tree through
+TERUISI_MAC_STACK_CONFIG, so nothing touches the running copy or its services.
+"""
+import importlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+REAL_RUN = subprocess.run
+sys.path.insert(0, str(HERE))
+import stack_layout  # noqa: E402
+
+SCRIPTS = ("mac_verify_stack", "mac_daemon_supervisor", "mac_publish",
+           "mac_dingtalk_service", "mac_postgres_backup", "mac_onboard_stores")
+
+
+class FakeTree:
+    """outer/本机文件/运营系统迁移/{系统源码,PostgreSQL} plus a private support dir and HOME."""
+
+    def __init__(self, root: Path, with_venv: bool = True):
+        self.root = root
+        self.outer = root / "outer"
+        self.host = self.outer / "本机文件/运营系统迁移"
+        self.app = self.host / "系统源码"
+        self.pg_root = self.host / "PostgreSQL"
+        self.support = root / "support"
+        self.home = root / "home"
+        for path in (self.app, self.pg_root, self.support, self.home):
+            path.mkdir(parents=True, exist_ok=True)
+        if with_venv:
+            python = self.app / ".runtime/mac-pg-runtime/venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("#!/bin/sh\n", encoding="utf-8")
+            python.chmod(0o755)
+        self.config = root / "mac-stack.json"
+        self.config.write_text(json.dumps({"appRoot": str(self.app), "supportDir": str(self.support)}),
+                               encoding="utf-8")
+
+    def env(self):
+        return {stack_layout.CONFIG_ENV: str(self.config), "HOME": str(self.home)}
+
+    def load(self, name):
+        with patch.dict(os.environ, self.env()):
+            sys.modules.pop(name, None)
+            return importlib.import_module(name)
+
+
+class TreeCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = FakeTree(Path(self._tmp.name))
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(lambda: [sys.modules.pop(name, None) for name in SCRIPTS])
+
+
+# ---------------------------------------------------------------- layout
+
+class LayoutTests(unittest.TestCase):
+    def test_defaults_follow_the_host_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = FakeTree(Path(tmp))
+            layout = stack_layout.load(environ={}, home=tree.home, app_root=tree.app)
+            support = tree.home / "Library/Application Support/TeruisiMac"
+            self.assertEqual(layout.app_root, tree.app)
+            self.assertEqual(layout.host_root, tree.host)
+            self.assertEqual(layout.pg_root, tree.pg_root)
+            self.assertEqual(layout.source_repo, tree.outer)
+            self.assertEqual(layout.support_dir, support)
+            self.assertEqual(layout.pg_bin, tree.pg_root / "Postgres.app/Contents/Versions/17/bin")
+            self.assertEqual(layout.pg_data, tree.pg_root / "pgdata")
+            self.assertEqual(layout.pg_sock, support / "pgsocket17")
+            self.assertEqual(layout.node_bin_dir, support / "tools/bin")
+            self.assertEqual(layout.local_bin_dir, tree.home / ".local/bin")
+            self.assertEqual(layout.backend, tree.app / "backend")
+            self.assertEqual(layout.runtime_dir, tree.app / ".runtime/mac-pg-runtime")
+            self.assertEqual(layout.venv_python, tree.app / ".runtime/mac-pg-runtime/venv/bin/python")
+            self.assertEqual(layout.pause_file, tree.app / ".runtime/mac-pg-runtime/supervisor.pause")
+            self.assertEqual(layout.script("mac_publish.py"), tree.app / "tools/mac/stack/mac_publish.py")
+
+    def test_checkout_root_is_the_repository_holding_this_file(self):
+        root = stack_layout.checkout_root()
+        self.assertEqual(root / "tools/mac/stack", HERE)
+        self.assertTrue((root / "tools/mac/ai_runtime.py").is_file())
+        self.assertTrue((root / "backend/manage.py").is_file())
+
+    def test_default_config_location_and_env_override(self):
+        home = Path("/h")
+        self.assertEqual(stack_layout.config_path({}, home),
+                         home / "Library/Application Support/TeruisiMac/mac-stack.json")
+        self.assertEqual(stack_layout.config_path({stack_layout.CONFIG_ENV: "/x/c.json"}, home), Path("/x/c.json"))
+
+    def test_config_overrides_every_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "c.json"
+            cfg.write_text(json.dumps({"appRoot": "/a/app", "pgRoot": "/p", "sourceRepo": "/s",
+                                       "supportDir": "/t"}), encoding="utf-8")
+            layout = stack_layout.load(environ={stack_layout.CONFIG_ENV: str(cfg)}, home=Path(tmp))
+            self.assertEqual((layout.app_root, layout.pg_root, layout.source_repo, layout.support_dir),
+                             (Path("/a/app"), Path("/p"), Path("/s"), Path("/t")))
+            self.assertEqual(layout.host_root, Path("/a"))
+
+    def test_missing_config_means_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = stack_layout.load(environ={stack_layout.CONFIG_ENV: str(Path(tmp) / "none.json")},
+                                       home=Path(tmp))
+            self.assertEqual(layout.app_root, stack_layout.checkout_root())
+
+    def test_bad_config_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "c.json"
+            for payload in ([], {"appRoot": "relative/path"}, {"appRoot": ""}, {"appRoot": 1},
+                            {"pgData": "/x"}):
+                cfg.write_text(json.dumps(payload), encoding="utf-8")
+                with self.subTest(payload=payload), self.assertRaises(ValueError):
+                    stack_layout.read_config(cfg)
+
+    def test_running_copy_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = FakeTree(Path(tmp), with_venv=False)
+            layout = stack_layout.load(environ={}, home=tree.home, app_root=tree.app)
+            with self.assertRaises(SystemExit):
+                layout.require_running_copy()
+            layout.venv_python.parent.mkdir(parents=True)
+            layout.venv_python.touch()
+            layout.require_running_copy()
+
+    def test_source_repo_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = FakeTree(Path(tmp))
+            same = stack_layout.Layout(tree.app, tree.pg_root, tree.app, tree.support, tree.home)
+            with self.assertRaises(SystemExit):
+                same.require_source_repo()
+            layout = stack_layout.load(environ={}, home=tree.home, app_root=tree.app)
+            with self.assertRaises(SystemExit):
+                layout.require_source_repo()
+            (tree.outer / ".git").mkdir()
+            layout.require_source_repo()
+
+    def test_helper_env_carries_resolved_roots(self):
+        layout = stack_layout.Layout(Path("/a/app"), Path("/p"), Path("/s"), Path("/t"), Path("/h"))
+        env = layout.helper_env({"PATH": "/bin"})
+        self.assertEqual(env, {"PATH": "/bin", "TERUISI_MAC_APP_ROOT": "/a/app", "TERUISI_MAC_SUPPORT_DIR": "/t"})
+
+    def test_no_machine_specific_absolute_paths_in_scripts(self):
+        for path in HERE.iterdir():
+            if path.suffix in {".py", ".sh"} and path.name != Path(__file__).name:
+                text = path.read_text(encoding="utf-8")
+                with self.subTest(script=path.name):
+                    self.assertNotIn("/Users/", text)
+                    self.assertNotIn("Documents/Codex/2026", text)
+
+
+# ---------------------------------------------------------------- service stack
+
+CTX = {
+    "internal_secret": "i" * 40,
+    "ai_encryption_key": "k" * 40,
+    "django_secret": "d" * 96,
+    "role_passwords": {},
+    "authorities": {key: (f"{key.lower()}-epoch", f"{key.lower()}-cutover")
+                    for key in ("SALES", "ERP", "FINANCE", "NETSHOP", "MARKET", "PRODUCTS", "INVENTORY",
+                                "WORKFLOW", "WORKFLOW_OPERATIONS", "CUSTOMER_SERVICE", "ACCESS_CONTROL", "AI")},
+}
+EXTERNAL_OFF = ("TERUISI_PI_REPORT_DINGTALK_CONFIG", "TERUISI_DINGTALK_BOT_CREDENTIALS",
+                "TERUISI_PANDAS_RUNNER_KEY_FILE", "TERUISI_PANDAS_RUNNER_IMAGE", "PI_RUNNER_HMAC_SECRET",
+                "PI_RUNNER_HMAC_KEY_FILE", "PI_SKILL_VERSION", "PI_GATEWAY_URL", "AI_ALLOW_LOCAL_MODEL_ENDPOINTS")
+
+
+class VerifyStackTests(TreeCase):
+    def setUp(self):
+        super().setUp()
+        self.vs = self.tree.load("mac_verify_stack")
+        self.ctx = dict(CTX, role_passwords={item[2]: f"p@ss/{item[2]}:%" for item in self.vs.SERVICES})
+
+    def env_for(self, name, ai_env=None):
+        service = next(item for item in self.vs.SERVICES if item[0] == name)
+        with patch.object(self.vs, "ai_env", return_value=dict(ai_env or {})) as fake:
+            env = self.vs.build_service_env(service, self.ctx)
+        return env, fake
+
+    def test_paths_come_from_the_layout(self):
+        self.assertEqual(self.vs.REPO, self.tree.app)
+        self.assertEqual(self.vs.BASE, self.tree.host)
+        self.assertEqual(self.vs.PG_DATA, self.tree.pg_root / "pgdata")
+        self.assertEqual(self.vs.PG_LOG, self.tree.pg_root / "postgres.log")
+        self.assertEqual(self.vs.ROLES_SECRET_PATH, self.tree.pg_root / "service_roles.secret.json")
+        self.assertEqual(self.vs.DJANGO_SECRET_KEY_PATH, self.tree.pg_root / "django_secret_key.secret")
+        self.assertEqual(self.vs.PIDS_PATH, self.tree.app / ".runtime/mac-pg-runtime/services.pids.json")
+        self.assertEqual(self.vs.NODE_BIN, self.tree.support / "tools/bin/node")
+        self.assertEqual(self.vs.DWS_SCRIPT,
+                         self.tree.support / "tools/lib/node_modules/dingtalk-workspace-cli/bin/dws.js")
+        self.assertEqual(self.vs.VITE_BIN, self.tree.app / "node_modules/vite/bin/vite.js")
+
+    def test_service_table_is_unchanged(self):
+        self.assertEqual([(s[0], s[1]) for s in self.vs.SERVICES], [
+            ("sales.reader", 8001), ("sales.writer", 8002), ("finance.reader", 8011), ("finance.writer", 8012),
+            ("netshop.reader", 8021), ("netshop.writer", 8022), ("market.reader", 8031),
+            ("market.writer", 8032), ("products.reader", 8041), ("products.writer", 8042),
+            ("inventory.reader", 8051), ("inventory.writer", 8052), ("workflow.reader", 8061),
+            ("workflow.writer", 8062), ("customer_service.reader", 8071), ("customer_service.writer", 8072),
+            ("bi.reader", 8081), ("erp_reference.reader", 8091), ("erp_reference.writer", 8092),
+            ("access_control.reader", 8101), ("access_control.writer", 8102), ("ai.reader", 8111),
+            ("ai.writer", 8112)])
+        for name, _, db_role, process_role, read_only, _, _ in self.vs.SERVICES:
+            self.assertEqual(db_role, "teruisi_" + name.replace(".", "_"))
+            self.assertEqual(read_only, name.endswith(".reader"))
+        self.assertEqual(self.vs.AI_WRITER_SERVICE[0], "ai.writer")
+
+    def test_supervisor_watches_exactly_the_stack_ports(self):
+        sup = self.tree.load("mac_daemon_supervisor")
+        self.assertEqual(sup.DJANGO_PORTS, tuple(item[1] for item in self.vs.SERVICES))
+        self.assertEqual(sup.FRONTEND_PORT, self.vs.FRONTEND_PORT)
+        self.assertEqual(sup.PG_PORT, self.vs.PG_PORT)
+
+    def test_common_environment(self):
+        env, _ = self.env_for("sales.reader")
+        self.assertEqual(env["PATH"], f"{self.tree.support / 'tools/bin'}:/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertEqual(env["HOME"], str(self.tree.home))
+        self.assertEqual(env["DJANGO_SECRET_KEY"], CTX["django_secret"])
+        self.assertEqual(env["TERUISI_DJANGO_INTERNAL_SECRET"], CTX["internal_secret"])
+        self.assertEqual(env["TERUISI_DJANGO_ENVIRONMENT"], "development")
+        self.assertEqual(env["DJANGO_DEBUG"], "false")
+        self.assertEqual(env["TERUISI_DJANGO_PROCESS_ROLE"], "reader")
+        self.assertEqual(env["TERUISI_DJANGO_EXPECT_READ_ONLY"], "true")
+        self.assertEqual(env["TERUISI_DJANGO_SALES_CACHE_SECONDS"], "300")
+        self.assertEqual(env["TERUISI_DJANGO_SIGNATURE_MAX_AGE_SECONDS"], "60")
+        self.assertEqual(env["TERUISI_DJANGO_SALES_AUTHORITY_EPOCH"], "sales-epoch")
+        self.assertEqual(env["TERUISI_DJANGO_SALES_CUTOVER_ID"], "sales-cutover")
+        for key in EXTERNAL_OFF:
+            self.assertEqual(env[key], "", key)
+        self.assertNotIn("AI_SECRET_ENCRYPTION_KEY", env)
+        self.assertNotIn("TERUISI_DWS_NODE_PATH", env)
+
+    def test_database_url_quotes_role_password(self):
+        env, _ = self.env_for("finance.writer")
+        self.assertEqual(
+            env["TERUISI_DJANGO_DATABASE_URL"],
+            "postgresql://teruisi_finance_writer:p%40ss%2Fteruisi_finance_writer%3A%25@127.0.0.1:55432/"
+            "teruisi_sales?sslmode=disable&application_name=teruisi_mac_finance_writer&connect_timeout=5")
+        service = self.vs.AI_WRITER_SERVICE
+        with patch.object(self.vs, "ai_env", return_value={}):
+            env = self.vs.build_service_env(service, self.ctx, application_name="teruisi_ai_pi_queue")
+        self.assertIn("application_name=teruisi_ai_pi_queue&", env["TERUISI_DJANGO_DATABASE_URL"])
+
+    def test_body_limits_and_sales_cache_per_role(self):
+        expected = {"netshop.writer": 67_108_864, "market.writer": 67_108_864, "inventory.writer": 67_108_864,
+                    "erp_reference.writer": 67_108_864, "products.writer": 33_554_432,
+                    "customer_service.writer": 16_777_216, "finance.writer": 16_777_216,
+                    "ai.writer": 16_777_216, "sales.writer": 8_388_608}
+        for name, *_ in self.vs.SERVICES:
+            env, _ = self.env_for(name)
+            with self.subTest(service=name):
+                self.assertEqual(env["TERUISI_DJANGO_MAX_BODY_BYTES"], str(expected.get(name, 4_194_304)))
+                self.assertEqual(env["TERUISI_DJANGO_SALES_CACHE_SECONDS"], "300" if name == "sales.reader" else "0")
+
+    def test_authority_variables(self):
+        unprefixed = {"finance.reader", "netshop.reader", "market.reader", "products.reader", "inventory.reader",
+                      "workflow.reader", "customer_service.reader", "bi.reader", "erp_reference.reader",
+                      "access_control.reader"}
+        for name, _, _, _, _, _, prefix in self.vs.SERVICES:
+            env, _ = self.env_for(name)
+            keys = {k for k in env if k.endswith("_AUTHORITY_EPOCH")}
+            with self.subTest(service=name):
+                if name in unprefixed:
+                    self.assertEqual(keys, set())
+                elif name == "workflow.writer":
+                    self.assertEqual(keys, {"TERUISI_DJANGO_WORKFLOW_AUTHORITY_EPOCH",
+                                            "TERUISI_DJANGO_WORKFLOW_OPERATIONS_AUTHORITY_EPOCH"})
+                    self.assertEqual(env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_CUTOVER_ID"],
+                                     "workflow_operations-cutover")
+                else:
+                    self.assertEqual(keys, {f"TERUISI_DJANGO_{prefix}_AUTHORITY_EPOCH"})
+
+    def test_only_inventory_writer_gets_dingtalk_cli(self):
+        for name, *_ in self.vs.SERVICES:
+            env, _ = self.env_for(name)
+            with self.subTest(service=name):
+                if name == "inventory.writer":
+                    self.assertEqual(env["TERUISI_DWS_NODE_PATH"], str(self.tree.support / "tools/bin/node"))
+                    self.assertEqual(env["TERUISI_DWS_SCRIPT_PATH"], str(self.vs.DWS_SCRIPT))
+                else:
+                    self.assertNotIn("TERUISI_DWS_NODE_PATH", env)
+
+    def test_reader_fanout_urls(self):
+        netshop, _ = self.env_for("netshop.reader")
+        bi, _ = self.env_for("bi.reader")
+        for env in (netshop, bi):
+            self.assertEqual(env["TERUISI_DJANGO_SALES_READER_BASE_URL"], "http://127.0.0.1:8001")
+            self.assertEqual(env["TERUISI_DJANGO_FINANCE_READER_BASE_URL"], "http://127.0.0.1:8011")
+            self.assertEqual(env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"], "http://127.0.0.1:8061")
+        self.assertNotIn("TERUISI_DJANGO_INVENTORY_READER_BASE_URL", netshop)
+        self.assertEqual(bi["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"], "http://127.0.0.1:8051")
+        self.assertEqual(bi["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"], "http://127.0.0.1:8021")
+
+    def test_ai_services_take_runtime_env_and_only_writer_holds_the_key(self):
+        runtime = {"AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST": "https://example.test", "PI_GATEWAY_URL": "http://g"}
+        reader, fake_r = self.env_for("ai.reader", runtime)
+        writer, fake_w = self.env_for("ai.writer", runtime)
+        fake_r.assert_called_once_with("ai_reader")
+        fake_w.assert_called_once_with("ai_writer")
+        self.assertEqual(reader["AI_SECRET_ENCRYPTION_KEY"], "")
+        self.assertEqual(writer["AI_SECRET_ENCRYPTION_KEY"], CTX["ai_encryption_key"])
+        for env in (reader, writer):
+            self.assertEqual(env["TERUISI_DJANGO_AI_EDGE_BASE_URL"], "http://127.0.0.1:3000")
+            self.assertEqual(env["PI_GATEWAY_URL"], "http://g")  # runtime env overrides the blank default
+            self.assertEqual(env["TERUISI_DJANGO_AI_AUTHORITY_EPOCH"], "ai-epoch")
+        _, fake_other = self.env_for("sales.writer", runtime)
+        fake_other.assert_not_called()
+
+    def test_ai_env_fails_closed(self):
+        with patch.object(self.vs, "load_ai_runtime", side_effect=RuntimeError("bad config")):
+            self.assertEqual(self.vs.ai_env("ai_writer"), {})
+
+    def test_ai_runtime_is_loaded_from_the_running_copy(self):
+        mac_tools = self.tree.app / "tools/mac"
+        mac_tools.mkdir(parents=True)
+        (mac_tools / "ai_runtime.py").write_text("MARKER = 'running-copy'\n", encoding="utf-8")
+        saved = sys.modules.pop("ai_runtime", None)
+        try:
+            self.assertEqual(self.vs.load_ai_runtime().MARKER, "running-copy")
+        finally:
+            sys.modules.pop("ai_runtime", None)
+            if saved is not None:
+                sys.modules["ai_runtime"] = saved
+            sys.path.remove(str(mac_tools))
+
+    def test_dev_vars_are_read_in_place(self):
+        (self.tree.app / ".dev.vars").write_text("# c\nA = 1\nB=x=y\n\nbad\n", encoding="utf-8")
+        self.assertEqual(self.vs.parse_dev_vars(), {"A": "1", "B": "x=y"})
+
+    def test_main_refuses_a_checkout_without_the_mac_venv(self):
+        shutil.rmtree(self.tree.app / ".runtime")
+        with patch.object(sys, "argv", ["mac_verify_stack.py", "status"]), \
+                patch.object(self.vs, "status_stack") as status, self.assertRaises(SystemExit):
+            self.vs.main()
+        status.assert_not_called()
+
+
+# ---------------------------------------------------------------- publish
+
+def git(repo, *args):
+    REAL_RUN(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+class PublishTests(TreeCase):
+    def setUp(self):
+        super().setUp()
+        src = self.tree.outer
+        git(src.parent, "init", "-q", "-b", "main", str(src))
+        git(src, "config", "user.email", "t@example.invalid")
+        git(src, "config", "user.name", "t")
+        (src / "backend").mkdir()
+        (src / "backend/views.py").write_text("v1\n", encoding="utf-8")
+        (src / "README.md").write_text("doc\n", encoding="utf-8")
+        (src / ".gitignore").write_text("/本机文件/\n", encoding="utf-8")
+        git(src, "add", "-A")
+        git(src, "commit", "-q", "-m", "c1")
+        self.pub = self.tree.load("mac_publish")
+        self.calls = []
+
+    def fake_run(self, argv, *args, **kwargs):
+        self.calls.append(list(map(str, argv)))
+        if str(self.pub.VERIFY_STACK_SCRIPT) in map(str, argv):
+            self.assertTrue(self.pub.PAUSE_FILE.is_file(), "pause lock must be held while restarting")
+            return subprocess.CompletedProcess(argv, 0, stdout="PostgreSQL: running\nDjango services ready: 23/23\n"
+                                                                "Worker (127.0.0.1:3000): ready\n", stderr="")
+        return REAL_RUN(argv, *args, **kwargs)
+
+    def publish(self, **kwargs):
+        restarts = {}
+        with patch.object(self.pub.subprocess, "run", side_effect=self.fake_run), \
+                patch.object(self.pub, "check_helper_idle", return_value=(True, "idle")), \
+                patch.object(self.pub, "run_migrations") as migrate:
+            for name in ("restart_django_and_worker", "restart_worker_only", "restart_dingtalk_if_enabled",
+                         "restart_helper_if_idle"):
+                restarts[name] = patch.object(self.pub, name, side_effect=lambda *a, **k: self.assertTrue(
+                    self.pub.PAUSE_FILE.is_file())).start()
+            try:
+                self.pub.do_publish(**{"pull": False, "scheduled": True, "force": False, "include_dirty": False,
+                                       **kwargs})
+            finally:
+                patch.stopall()
+        return restarts, migrate
+
+    def test_paths_come_from_the_layout(self):
+        self.assertEqual(self.pub.OUTER_REPO, self.tree.outer)
+        self.assertEqual(self.pub.INNER_REPO, self.tree.app)
+        self.assertEqual(self.pub.MIGRATION_BASE, self.tree.host)
+        self.assertEqual(self.pub.VERIFY_STACK_SCRIPT, self.tree.app / "tools/mac/stack/mac_verify_stack.py")
+        self.assertEqual(self.pub.AUTOIMPORT_HELPER_SCRIPT, self.tree.app / "tools/mac/stack/mac_autoimport_helper.sh")
+        self.assertEqual(self.pub.SCHEDULE_PLIST, self.tree.home / "Library/LaunchAgents/com.teruisi.mac-auto-publish.plist")
+
+    def test_pause_lock_is_shared_with_the_supervisor(self):
+        sup = self.tree.load("mac_daemon_supervisor")
+        self.assertEqual(self.pub.PAUSE_FILE, sup.PAUSE_FILE)
+        self.assertEqual(self.pub.DINGTALK_ENABLED_FILE, sup.DINGTALK_ENABLED_FILE)
+
+    def test_scheduled_publish_ships_local_head_only(self):
+        src = self.tree.outer
+        (src / "backend/views.py").write_text("v2\n", encoding="utf-8")
+        git(src, "commit", "-qam", "c2")
+        head = REAL_RUN(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        restarts, migrate = self.publish()
+        self.assertEqual((self.tree.app / "backend/views.py").read_text(encoding="utf-8"), "v2\n")
+        self.assertEqual((self.tree.app / "README.md").read_text(encoding="utf-8"), "doc\n")
+        self.assertFalse(any("fetch" in c or "merge" in c or "pull" in c for c in self.calls), self.calls)
+        restarts["restart_django_and_worker"].assert_called_once_with(keep_worker=True)
+        restarts["restart_worker_only"].assert_not_called()
+        migrate.assert_not_called()
+        self.assertFalse(self.pub.PAUSE_FILE.exists())
+        receipt = json.loads(self.pub.PUBLISHED_RECEIPT.read_text(encoding="utf-8"))
+        self.assertEqual((receipt["commit"], receipt["mode"], receipt["status"]), (head, "scheduled", "deployed_and_ready"))
+
+    def test_scheduled_publish_is_postponed_when_source_is_dirty(self):
+        for dirty in ("backend/views.py", "backend/untracked.py"):
+            (self.tree.outer / dirty).write_text("half done\n", encoding="utf-8")
+            with self.subTest(dirty=dirty):
+                restarts, _ = self.publish()
+                self.assertFalse((self.tree.app / "backend").exists())
+                self.assertFalse(self.pub.PUBLISHED_RECEIPT.exists())
+                self.assertFalse(self.pub.PAUSE_FILE.exists())
+                for fake in restarts.values():
+                    fake.assert_not_called()
+            git(self.tree.outer, "checkout", "--", "backend/views.py")
+
+    def test_pause_lock_released_when_publish_fails(self):
+        with patch.object(self.pub, "sync_files", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            self.publish()
+        self.assertFalse(self.pub.PAUSE_FILE.exists())
+
+    def test_second_publish_is_refused_while_one_holds_the_lock(self):
+        import fcntl
+        self.pub.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with self.pub.PUBLISH_LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(SystemExit) as raised:
+                self.publish()
+        self.assertEqual(raised.exception.code, 1)
+
+    def test_scheduled_publish_waits_for_busy_helper(self):
+        (self.tree.outer / "backend/views.py").write_text("v3\n", encoding="utf-8")
+        git(self.tree.outer, "commit", "-qam", "c3")
+        with patch.object(self.pub, "check_helper_idle", return_value=(False, "busy")), \
+                patch.object(self.pub, "sync_files") as sync:
+            self.pub.do_publish(pull=False, scheduled=True, force=False, include_dirty=False)
+        sync.assert_not_called()
+
+    def test_scope_classification(self):
+        scope = self.pub.classify_scope
+        self.assertTrue(scope(["README.md"])["docsOnly"])
+        self.assertTrue(scope(["backend/sales/migrations/0001_x.py"])["migrations"])
+        self.assertTrue(scope(["backend/requirements-dingtalk.txt"])["pythonDeps"])
+        self.assertEqual({k for k, v in scope(["package-lock.json"]).items() if v}, {"npmDeps", "frontend", "helperTools"})
+        self.assertEqual({k for k, v in scope(["lib/a.ts"]).items() if v}, {"frontend", "helperTools"})
+        self.assertEqual({k for k, v in scope(["tools/mac/stack/mac_publish.py"]).items() if v}, {"helperTools"})
+        self.assertEqual({k for k, v in scope(["vite.config.ts"]).items() if v}, {"frontend"})
+
+    def test_protected_paths_are_never_synced(self):
+        for rel in (".dev.vars", ".env", ".env.local", ".runtime/x", ".wrangler/r2", "node_modules/a",
+                    "本机文件/a", "dist/x", "./.dev.vars"):
+            self.assertTrue(self.pub.is_protected(rel), rel)
+        for rel in ("backend/x.py", "tools/mac/stack/mac_publish.py", ".github/x"):
+            self.assertFalse(self.pub.is_protected(rel), rel)
+
+    def test_autoimport_rules_keep_local_switches(self):
+        src, dst = self.tree.root / "src.json", self.tree.root / "dst.json"
+        src.write_text(json.dumps({"v": 2, "rules": [{"ruleKey": "a", "enabled": False, "x": 2},
+                                                     {"ruleKey": "b", "enabled": True}]}), encoding="utf-8")
+        dst.write_text(json.dumps({"v": 1, "rules": [{"ruleKey": "a", "enabled": True, "x": 1}]}), encoding="utf-8")
+        merged = json.loads(self.pub.merge_autoimport_rules(src, dst))
+        self.assertEqual(merged, {"v": 2, "rules": [{"ruleKey": "a", "enabled": True, "x": 2},
+                                                    {"ruleKey": "b", "enabled": True}]})
+
+    def test_schedule_plist_runs_this_script_daily_at_0330_by_default(self):
+        with patch.object(sys, "argv", ["mac_publish.py", "schedule", "enable"]), \
+                patch.object(self.pub, "enable_schedule") as enable:
+            self.pub.main()
+        enable.assert_called_once_with(3, 30)
+        plist = plistlib.loads(self.pub.schedule_plist_content(3, 30).encode("utf-8"))
+        self.assertEqual(plist["Label"], "com.teruisi.mac-auto-publish")
+        self.assertEqual(plist["ProgramArguments"], [str(self.tree.app / ".runtime/mac-pg-runtime/venv/bin/python"),
+                                                     str(HERE / "mac_publish.py"), "publish", "--scheduled"])
+        self.assertEqual(plist["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
+        self.assertEqual(plist["WorkingDirectory"], str(self.tree.host))
+        self.assertEqual(plist["EnvironmentVariables"]["HOME"], str(self.tree.home))
+        self.assertTrue(plist["EnvironmentVariables"]["PATH"].startswith(
+            f"{self.tree.home / '.local/bin'}:{self.tree.support / 'tools/bin'}:"))
+        self.assertEqual(plist["StandardOutPath"],
+                         str(self.tree.app / ".runtime/mac-pg-runtime/logs/launchd-auto-publish.stdout.log"))
+
+    def test_publish_refuses_when_source_is_the_running_copy(self):
+        self.tree.config.write_text(json.dumps({"appRoot": str(self.tree.app), "supportDir": str(self.tree.support),
+                                                "sourceRepo": str(self.tree.app)}), encoding="utf-8")
+        pub = self.tree.load("mac_publish")
+        with patch.object(sys, "argv", ["mac_publish.py", "publish"]), \
+                patch.object(pub, "do_publish") as do_publish, self.assertRaises(SystemExit):
+            pub.main()
+        do_publish.assert_not_called()
+
+    def test_helper_restart_passes_resolved_roots(self):
+        with patch.object(self.pub, "check_helper_idle", return_value=(True, "idle")), \
+                patch.object(self.pub.subprocess, "run") as run, patch.object(self.pub.time, "sleep"):
+            self.pub.restart_helper_if_idle()
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["env"]["TERUISI_MAC_APP_ROOT"], str(self.tree.app))
+            self.assertEqual(call.args[0][1], str(self.pub.AUTOIMPORT_HELPER_SCRIPT))
+
+
+# ---------------------------------------------------------------- supervisor
+
+class SupervisorTests(TreeCase):
+    def setUp(self):
+        super().setUp()
+        self.sup = self.tree.load("mac_daemon_supervisor")
+
+    def test_paths_come_from_the_layout(self):
+        self.assertEqual(self.sup.VERIFY_STACK_SCRIPT, self.tree.app / "tools/mac/stack/mac_verify_stack.py")
+        self.assertEqual(self.sup.DINGTALK_SERVICE_SCRIPT, self.tree.app / "tools/mac/stack/mac_dingtalk_service.py")
+        self.assertEqual(self.sup.DESKTOP_LOCK, self.tree.app / ".runtime/mac-pg-runtime/desktop-launch.lock")
+        self.assertEqual(self.sup.SUPERVISOR_LOG, self.tree.app / ".runtime/mac-pg-runtime/logs/daemon-supervisor.log")
+
+    def test_pause_lock(self):
+        self.assertFalse(self.sup.is_paused())
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self.sup.PAUSE_FILE.write_text("now\n", encoding="utf-8")
+        self.assertTrue(self.sup.is_paused())
+        old = time.time() - self.sup.PAUSE_MAX_STALE_SECONDS - 5
+        os.utime(self.sup.PAUSE_FILE, (old, old))
+        self.assertFalse(self.sup.is_paused())
+        self.assertFalse(self.sup.PAUSE_FILE.exists())
+
+    def test_helper_start_passes_resolved_roots(self):
+        self.sup.AUTOIMPORT_HELPER_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+        self.sup.AUTOIMPORT_HELPER_SCRIPT.write_text("", encoding="utf-8")
+        with patch.object(self.sup, "is_port_listening", return_value=False), \
+                patch.object(self.sup.subprocess, "run",
+                             return_value=subprocess.CompletedProcess([], 1)) as run:
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+        self.assertEqual(run.call_args.kwargs["env"]["TERUISI_MAC_SUPPORT_DIR"], str(self.tree.support))
+        self.assertEqual(run.call_args.kwargs["cwd"], str(self.tree.host))
+
+    def test_ai_ensure_delegates_to_the_stack_script(self):
+        with patch.object(self.sup.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.assertTrue(self.sup.ensure_ai_runtime(None))
+        self.assertEqual(run.call_args.args[0], [str(self.sup.VENV_PYTHON), str(self.sup.VERIFY_STACK_SCRIPT), "ai-ensure"])
+
+    def test_main_refuses_a_checkout_without_the_mac_venv(self):
+        shutil.rmtree(self.tree.app / ".runtime")
+        with patch.object(self.sup, "log_event") as log, self.assertRaises(SystemExit):
+            self.sup.main()
+        log.assert_not_called()
+
+
+# ---------------------------------------------------------------- dingtalk, backup, onboarding, helper
+
+class DingtalkTests(TreeCase):
+    def setUp(self):
+        super().setUp()
+        self.dt = self.tree.load("mac_dingtalk_service")
+        (self.tree.app / ".dev.vars").write_text("TERUISI_DJANGO_INTERNAL_SECRET=i\nAI_SECRET_ENCRYPTION_KEY=k\n",
+                                                 encoding="utf-8")
+        (self.tree.pg_root / "django_secret_key.secret").write_text("d\n", encoding="utf-8")
+        (self.tree.pg_root / "service_roles.secret.json").write_text(
+            json.dumps({"teruisi_ai_writer": "a", "teruisi_workflow_writer": "w"}), encoding="utf-8")
+
+    def test_paths_come_from_the_layout(self):
+        self.assertEqual(self.dt.CONFIG_SOURCE,
+                         self.tree.host / "运营系统迁移到Mac/03-本机运行配置(不含密钥)/dingtalk-ask.json")
+        self.assertEqual(self.dt.BOT_CREDENTIALS_PATH, self.tree.pg_root / "dingtalk-bot.mac.json")
+        self.assertEqual(self.dt.SCREENSHOT_PROFILE_DIR, self.tree.support / "screenshot-chrome-profile")
+
+    def test_role_environments(self):
+        with patch.object(self.dt, "load_authority", side_effect=lambda table: (table + "-e", table + "-c")):
+            ai = self.dt.build_django_env("ai_writer")
+            wf = self.dt.build_django_env("workflow_writer")
+            with self.assertRaises(ValueError):
+                self.dt.build_django_env("sales_writer")
+        self.assertIn("teruisi_ai_writer:a@", ai["TERUISI_DJANGO_DATABASE_URL"])
+        self.assertIn("application_name=teruisi_mac_dingtalk_ai_writer", ai["TERUISI_DJANGO_DATABASE_URL"])
+        self.assertEqual(ai["TERUISI_DJANGO_AI_AUTHORITY_EPOCH"], "ai_write_authority-e")
+        self.assertEqual(ai["AI_SECRET_ENCRYPTION_KEY"], "k")
+        self.assertEqual(ai["DJANGO_SECRET_KEY"], "d")
+        self.assertEqual(wf["TERUISI_DJANGO_WORKFLOW_OPERATIONS_CUTOVER_ID"], "workflow_operations_write_authority-c")
+        self.assertNotIn("AI_SECRET_ENCRYPTION_KEY", wf)
+        self.assertTrue(ai["PATH"].startswith(f"{self.tree.home / '.local/bin'}:{self.tree.support / 'tools/bin'}:"))
+
+
+class BackupTests(TreeCase):
+    def test_paths_come_from_the_layout(self):
+        bk = self.tree.load("mac_postgres_backup")
+        self.assertEqual(bk.PG_DATA, self.tree.pg_root / "pgdata")
+        self.assertEqual(bk.PG_ADMIN_SECRET, self.tree.pg_root / "pg_admin.secret")
+        self.assertEqual(bk.EVIDENCE_TOOL, self.tree.app / "tools/postgres-consistent-backup.py")
+        self.assertEqual(bk.ARCHIVE_ROOT, self.tree.home / "运营管理系统业务数据")
+        self.assertEqual(bk.STATE_DIR, self.tree.support / "backup-state")
+
+
+class OnboardTests(TreeCase):
+    def test_vault_binary_resolution_matches_the_jackyun_client(self):
+        with patch.dict(os.environ, {"TERUISI_WORKFLOW_VAULT_BIN": ""}):
+            ob = self.tree.load("mac_onboard_stores")
+        self.assertEqual(ob.VAULT_BIN, self.tree.home / "Documents/Codex/工作流账户密码/bin/workflow-vault")
+        self.assertEqual(ob.RULES_PATH, self.tree.app / "backend/workflow/autoimport_rules.json")
+        with patch.dict(os.environ, {"TERUISI_WORKFLOW_VAULT_BIN": "/opt/vault"}):
+            ob = self.tree.load("mac_onboard_stores")
+        self.assertEqual(ob.VAULT_BIN, Path("/opt/vault"))
+
+
+class HelperScriptTests(TreeCase):
+    def install(self):
+        target = self.tree.app / "tools/mac/stack/mac_autoimport_helper.sh"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(HERE / "mac_autoimport_helper.sh", target)
+        return target
+
+    def run_helper(self, script, *args, env=None):
+        base = {"PATH": "/usr/bin:/bin", "HOME": str(self.tree.home)}
+        return REAL_RUN(["/bin/bash", str(script), *args], capture_output=True, text=True, env={**base, **(env or {})},
+                        timeout=20)
+
+    def test_derives_the_running_copy_from_its_own_location(self):
+        # An unknown action touches no service: it only prepares the derived dirs and prints usage.
+        result = self.run_helper(self.install(), "no-such-action")
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue((self.tree.app / ".runtime/mac-pg-runtime/logs").is_dir())
+        self.assertTrue((self.tree.home / "Library/Application Support/TeruisiMac/localappdata-placeholder").is_dir())
+
+    def test_env_overrides_reach_the_shell_script(self):
+        result = self.run_helper(self.install(), "no-such-action",
+                                 env={"TERUISI_MAC_SUPPORT_DIR": str(self.tree.support)})
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue((self.tree.support / "localappdata-placeholder").is_dir())
+
+    def test_refuses_a_checkout_without_the_mac_venv(self):
+        script = self.install()
+        shutil.rmtree(self.tree.app / ".runtime")
+        result = self.run_helper(script, "status")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse((self.tree.app / ".runtime").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

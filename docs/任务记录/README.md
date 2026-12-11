@@ -1,5 +1,7 @@
 # 任务记录目录
 
+[Mac 运行栈脚本迁入仓库](../mac-stack-in-repo-20261212/README.md)（`tools/mac/stack`；未合并，切换待上线授权）
+
 [macOS 工作流浏览器弹窗排查](../mac-workflow-browser-20261211/README.md)
 
 本轮方案：[工作流手动闭合盘点与方案](../manual-closure-audit-20261117/README.md)（只读盘点，17 条启用工作流逐条列出；推荐统一受控闭合外壳，零效果场景保持自动；未实现）。

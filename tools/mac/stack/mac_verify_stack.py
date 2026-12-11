@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Mac 运行副本服务栈启停工具（PostgreSQL、23 个 Django 服务、3000 前端、AI 运行层）。
+
+特点：
+- 从运行副本内的 tools/mac/stack 执行，路径由 stack_layout 推导；不修改 .dev.vars；
+- 不回显、不记录任何密钥或密码；
+- 使用恢复后的 PostgreSQL 17.12（127.0.0.1:55432/teruisi_sales）及 23 个最小权限数据库角色；
+- 除库存写服务的钉钉备货同步外，保持自动导入、n8n、定时任务、钉钉机器人与对外发送关闭。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import quote
+from urllib.request import ProxyHandler, Request, build_opener
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stack_layout  # noqa: E402
+
+os.umask(0o077)
+
+LAYOUT = stack_layout.load()
+BASE = LAYOUT.host_root
+REPO = LAYOUT.app_root
+BACKEND = LAYOUT.backend
+PG_ROOT = LAYOUT.pg_root
+PG_BIN = LAYOUT.pg_bin
+PG_DATA = LAYOUT.pg_data
+PG_LOG = PG_ROOT / "postgres.log"
+PG_SOCK = LAYOUT.pg_sock
+PG_PORT = 55432
+
+RUNTIME_DIR = LAYOUT.runtime_dir
+VENV_PYTHON = LAYOUT.venv_python
+PIDS_PATH = RUNTIME_DIR / "services.pids.json"
+LOGS_DIR = LAYOUT.logs_dir
+
+NODE_BIN_DIR = LAYOUT.node_bin_dir
+NODE_BIN = NODE_BIN_DIR / "node"
+# 备货计划同步钉钉（DWS CLI）；后端默认按 Windows %APPDATA%\npm 查找，Mac 须显式指定。
+DWS_SCRIPT = LAYOUT.support_dir / "tools/lib/node_modules/dingtalk-workspace-cli/bin/dws.js"
+VITE_BIN = REPO / "node_modules/vite/bin/vite.js"
+FRONTEND_PORT = 3000
+
+ROLES_SECRET_PATH = PG_ROOT / "service_roles.secret.json"
+DJANGO_SECRET_KEY_PATH = PG_ROOT / "django_secret_key.secret"
+
+OPENER = build_opener(ProxyHandler({}))
+
+# (name, port, db_role, process_role, read_only, expected_field, authority_env_prefix)
+SERVICES = [
+    ("sales.reader", 8001, "teruisi_sales_reader", "reader", True, "reader", "SALES"),
+    ("sales.writer", 8002, "teruisi_sales_writer", "sales_writer", False, "writer", "SALES"),
+    ("finance.reader", 8011, "teruisi_finance_reader", "finance_reader", True, "financeReader", ""),
+    ("finance.writer", 8012, "teruisi_finance_writer", "finance_writer", False, "financeWriter", "FINANCE"),
+    ("netshop.reader", 8021, "teruisi_netshop_reader", "netshop_reader", True, "netshopReader", ""),
+    ("netshop.writer", 8022, "teruisi_netshop_writer", "netshop_writer", False, "netshopWriter", "NETSHOP"),
+    ("market.reader", 8031, "teruisi_market_reader", "market_reader", True, "marketReader", ""),
+    ("market.writer", 8032, "teruisi_market_writer", "market_writer", False, "marketWriter", "MARKET"),
+    ("products.reader", 8041, "teruisi_products_reader", "products_reader", True, "productsReader", ""),
+    ("products.writer", 8042, "teruisi_products_writer", "products_writer", False, "productsWriter", "PRODUCTS"),
+    ("inventory.reader", 8051, "teruisi_inventory_reader", "inventory_reader", True, "inventoryReader", ""),
+    ("inventory.writer", 8052, "teruisi_inventory_writer", "inventory_writer", False, "inventoryWriter", "INVENTORY"),
+    ("workflow.reader", 8061, "teruisi_workflow_reader", "workflow_reader", True, "workflowReader", ""),
+    ("workflow.writer", 8062, "teruisi_workflow_writer", "workflow_writer", False, "workflowWriter", "WORKFLOW"),
+    ("customer_service.reader", 8071, "teruisi_customer_service_reader", "customer_service_reader", True, "customerServiceReader", ""),
+    ("customer_service.writer", 8072, "teruisi_customer_service_writer", "customer_service_writer", False, "customerServiceWriter", "CUSTOMER_SERVICE"),
+    ("bi.reader", 8081, "teruisi_bi_reader", "bi_reader", True, "biReader", ""),
+    ("erp_reference.reader", 8091, "teruisi_erp_reference_reader", "erp_reference_reader", True, "erpReferenceReader", ""),
+    ("erp_reference.writer", 8092, "teruisi_erp_reference_writer", "erp_reference_writer", False, "erpReferenceWriter", "ERP"),
+    ("access_control.reader", 8101, "teruisi_access_control_reader", "access_control_reader", True, "accessControlReader", ""),
+    ("access_control.writer", 8102, "teruisi_access_control_writer", "access_control_writer", False, "accessControlWriter", "ACCESS_CONTROL"),
+    ("ai.reader", 8111, "teruisi_ai_reader", "ai_reader", True, None, "AI"),
+    ("ai.writer", 8112, "teruisi_ai_writer", "ai_writer", False, None, "AI"),
+]
+
+AUTHORITY_TABLES = {
+    "SALES": "sales_write_authority",
+    "ERP": "erp_reference_write_authority",
+    "FINANCE": "finance_write_authority",
+    "NETSHOP": "netshop_write_authority",
+    "MARKET": "market_write_authority",
+    "PRODUCTS": "product_write_authority",
+    "INVENTORY": "inventory_write_authority",
+    "WORKFLOW": "workflow_write_authority",
+    "WORKFLOW_OPERATIONS": "workflow_operations_write_authority",
+    "CUSTOMER_SERVICE": "customer_service_write_authority",
+    "ACCESS_CONTROL": "access_control_write_authority",
+    "AI": "ai_write_authority",
+}
+
+
+def parse_dev_vars() -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in (REPO / ".dev.vars").read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k.strip()] = v.strip()
+    return values
+
+
+def ensure_django_secret_key() -> str:
+    if DJANGO_SECRET_KEY_PATH.is_file():
+        val = DJANGO_SECRET_KEY_PATH.read_text(encoding="utf-8").strip()
+        if len(val) >= 64:
+            return val
+    val = secrets.token_hex(48)
+    DJANGO_SECRET_KEY_PATH.write_text(val + "\n", encoding="utf-8")
+    return val
+
+
+def is_port_listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def ensure_postgres_running() -> None:
+    res = subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "status"], capture_output=True, text=True)
+    if res.returncode != 0:
+        print("Starting PostgreSQL 17.12 on 127.0.0.1:55432 ...", flush=True)
+        subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "-l", str(PG_LOG), "-w", "start"], check=True)
+
+
+def load_authorities() -> dict[str, tuple[str, str]]:
+    import psycopg  # only the venv has it; imported here so the module loads offline
+
+    result: dict[str, tuple[str, str]] = {}
+    with psycopg.connect(host=str(PG_SOCK), port=PG_PORT, dbname="teruisi_sales", user="postgres") as conn:
+        for key, table in AUTHORITY_TABLES.items():
+            row = conn.execute(f"SELECT authority_epoch::text, cutover_id FROM public.{table} WHERE id=1").fetchone()
+            if not row or not row[0] or not row[1]:
+                raise RuntimeError(f"Missing authority metadata in {table}")
+            result[key] = (str(row[0]), str(row[1]))
+    return result
+
+
+def stop_conflicting_old_sqlite_dev_ports() -> None:
+    """If the separate db82c90 SQLite dev backend holds 8001/8002, gracefully SIGTERM it without deleting files."""
+    for port in (8001, 8002):
+        res = subprocess.run(
+            ["/usr/sbin/lsof", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True,
+        )
+        for raw_pid in res.stdout.split():
+            pid = int(raw_pid)
+            cmd = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
+            if "TeruisiMac/local/.runtime/django-dev" in cmd and "waitress" in cmd:
+                print(f"Stopping old TeruisiMac/local SQLite dev process on port {port} (PID {pid})...", flush=True)
+                os.kill(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and is_port_listening(port):
+                    time.sleep(0.2)
+
+
+def probe_django_ready(port: int, expected_field: str | None, process_role: str) -> tuple[bool, str]:
+    try:
+        req = Request(f"http://127.0.0.1:{port}/health/ready", headers={"Accept": "application/json"})
+        with OPENER.open(req, timeout=4) as resp:
+            status = resp.status
+            data = json.loads(resp.read().decode("utf-8"))
+        if status != 200 or data.get("status") != "ready" or data.get("database") != "ready":
+            return False, f"http={status} code={data.get('code')}"
+        if expected_field is None:
+            ok = data.get("processRole") == process_role and data.get("authority") == "postgres"
+            return ok, "ready" if ok else "ai_identity_mismatch"
+        ok = data.get(expected_field) == "ready"
+        return ok, "ready" if ok else f"field_mismatch:{expected_field}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}"
+
+
+def probe_worker_ready() -> tuple[bool, dict]:
+    req = Request(
+        f"http://127.0.0.1:{FRONTEND_PORT}/_teruisi/local/health/ready",
+        headers={"x-teruisi-local-health": "1", "Accept": "application/json"},
+    )
+    with OPENER.open(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return resp.status == 200 and data.get("ok") is True, data
+
+
+def load_pids() -> dict:
+    if PIDS_PATH.is_file():
+        try:
+            return json.loads(PIDS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def save_pids(records: dict) -> None:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    PIDS_PATH.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def stack_context() -> dict:
+    dev_vars = parse_dev_vars()
+    internal_secret = dev_vars.get("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    ai_encryption_key = dev_vars.get("AI_SECRET_ENCRYPTION_KEY", "")
+    if len(internal_secret) < 32 or len(ai_encryption_key) < 32:
+        raise RuntimeError(".dev.vars 缺少必需的内部签名密钥或 AI 加密密钥")
+    return {"internal_secret": internal_secret, "ai_encryption_key": ai_encryption_key,
+            "django_secret": ensure_django_secret_key(),
+            "role_passwords": json.loads(ROLES_SECRET_PATH.read_text(encoding="utf-8")),
+            "authorities": load_authorities()}
+
+
+# ---- AI isolation layer (Lima VM teruisi-ai; repo tools/mac/ai_runtime.py) ----
+AI_WRITER_SERVICE = next(item for item in SERVICES if item[0] == "ai.writer")
+
+
+def load_ai_runtime():
+    mac_tools = str(REPO / "tools/mac")
+    if mac_tools not in sys.path:
+        sys.path.insert(0, mac_tools)
+    import ai_runtime  # noqa: E402
+    return ai_runtime
+
+
+def ai_env(process_role: str) -> dict[str, str]:
+    """Model origin allowlist + Pi/pandas key paths. Fails closed for AI only."""
+    try:
+        return load_ai_runtime().django_env(process_role)
+    except Exception as exc:
+        print(f"AI 执行器配置无效，本次保持关闭：{type(exc).__name__}: {exc}", flush=True)
+        return {}
+
+
+def ensure_ai_runtime(ctx: dict, restart_worker: bool = False, light: bool = False) -> bool:
+    """VM -> brokers -> gateway tunnel -> Pi worker. Never blocks the core stack."""
+    try:
+        rt = load_ai_runtime()
+        if not (rt.pi_configured() or rt.pandas_configured()):
+            return True
+        lima = rt.Lima()
+        if light and not restart_worker and rt.tunnel_owned() and (not rt.pi_configured() or rt.pi_worker_owned()):
+            if rt.pi_configured():
+                rt.lima_control.pi_control("probe", rt.PI_CONFIG, rt.PI_KEY, lima)
+            return True
+        state = lima.status()
+        if not state:
+            raise RuntimeError("lima_vm_missing")
+        if state.get("status") != "Running":
+            subprocess.run([lima.limactl, "start", lima.instance, "--tty=false"], check=True, timeout=300,
+                           capture_output=True, env=lima.host_env())
+        rt.start(lima)
+        if rt.pi_configured():
+            if restart_worker:
+                rt.stop_pi_worker()
+            env = build_service_env(AI_WRITER_SERVICE, ctx, application_name="teruisi_ai_pi_queue")
+            rt.start_pi_worker(VENV_PYTHON, env, LOGS_DIR)
+        print("AI 执行环境就绪（Lima 虚拟机、pandas、Pi Runner、网关隧道、Pi worker）", flush=True)
+        return True
+    except Exception as exc:
+        print(f"AI 执行环境未就绪：{type(exc).__name__}: {exc}", flush=True)
+        return False
+
+
+def run_manage(args: list[str]) -> int:
+    """manage.py under the exact AI writer environment (e.g. pi_retire_host_sessions)."""
+    env = build_service_env(AI_WRITER_SERVICE, stack_context(), application_name="teruisi_mac_ai_maintenance")
+    return subprocess.run([str(VENV_PYTHON), "-B", "manage.py", *args], cwd=str(BACKEND), env=env).returncode
+
+
+def build_service_env(service: tuple, ctx: dict, application_name: str | None = None) -> dict[str, str]:
+    """Exact environment of one Django service (also used for the Pi worker and manage.py)."""
+    name, port, db_role, process_role, read_only, expected_field, auth_prefix = service
+    role_passwords, authorities = ctx["role_passwords"], ctx["authorities"]
+    django_secret, internal_secret, ai_encryption_key = ctx["django_secret"], ctx["internal_secret"], ctx["ai_encryption_key"]
+    pw = quote(role_passwords[db_role], safe="")
+    app_name = quote(application_name or f"teruisi_mac_{process_role}", safe="")
+    db_url = f"postgresql://{quote(db_role, safe='')}:{pw}@127.0.0.1:{PG_PORT}/teruisi_sales?sslmode=disable&application_name={app_name}&connect_timeout=5"
+
+    max_body = (
+        67_108_864 if process_role in {"netshop_writer", "market_writer", "inventory_writer", "erp_reference_writer"}
+        else 33_554_432 if process_role == "products_writer"
+        else 16_777_216 if process_role in {"customer_service_writer", "finance_writer", "ai_writer"}
+        else 8_388_608 if process_role == "sales_writer"
+        else 4_194_304
+    )
+
+    env = {
+        "PATH": f"{NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(LAYOUT.home),
+        "LANG": "en_US.UTF-8",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
+        "DJANGO_SETTINGS_MODULE": "teruisi_backend.settings",
+        "TERUISI_DJANGO_ENVIRONMENT": "development",
+        "DJANGO_DEBUG": "false",
+        "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
+        "DJANGO_SECRET_KEY": django_secret,
+        "TERUISI_DJANGO_INTERNAL_SECRET": internal_secret,
+        "TERUISI_DJANGO_DATABASE_URL": db_url,
+        "TERUISI_DJANGO_PROCESS_ROLE": process_role,
+        "TERUISI_DJANGO_EXPECT_READ_ONLY": "true" if read_only else "false",
+        "TERUISI_DJANGO_SALES_CACHE_SECONDS": "300" if process_role == "reader" else "0",
+        "TERUISI_DJANGO_LOG_LEVEL": "INFO",
+        "TERUISI_DJANGO_SIGNATURE_MAX_AGE_SECONDS": "60",
+        "TERUISI_DJANGO_MAX_HEADER_BYTES": "32768",
+        "TERUISI_DJANGO_MAX_BODY_BYTES": str(max_body),
+        # 严格保持所有外部发送与独立执行器关闭
+        "TERUISI_PI_REPORT_DINGTALK_CONFIG": "",
+        "TERUISI_DINGTALK_BOT_CREDENTIALS": "",
+        "TERUISI_PANDAS_RUNNER_KEY_FILE": "",
+        "TERUISI_PANDAS_RUNNER_IMAGE": "",
+        "PI_RUNNER_HMAC_SECRET": "",
+        "PI_RUNNER_HMAC_KEY_FILE": "",
+        "PI_SKILL_VERSION": "",
+        "PI_GATEWAY_URL": "",
+        "AI_ALLOW_LOCAL_MODEL_ENDPOINTS": "",
+    }
+
+    if auth_prefix:
+        epoch, cutover = authorities[auth_prefix]
+        env[f"TERUISI_DJANGO_{auth_prefix}_AUTHORITY_EPOCH"] = epoch
+        env[f"TERUISI_DJANGO_{auth_prefix}_CUTOVER_ID"] = cutover
+    if process_role == "workflow_writer":
+        op_epoch, op_cutover = authorities["WORKFLOW_OPERATIONS"]
+        env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_AUTHORITY_EPOCH"] = op_epoch
+        env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_CUTOVER_ID"] = op_cutover
+    if process_role == "inventory_writer":
+        # 仅库存写服务开放钉钉备货表同步与备货群消息；其他服务仍保持外部发送关闭。
+        env["TERUISI_DWS_NODE_PATH"] = str(NODE_BIN)
+        env["TERUISI_DWS_SCRIPT_PATH"] = str(DWS_SCRIPT)
+    if process_role in {"netshop_reader", "bi_reader"}:
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_FINANCE_READER_BASE_URL"] = "http://127.0.0.1:8011"
+        env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
+    if process_role == "bi_reader":
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+    if process_role in {"ai_reader", "ai_writer"}:
+        env["TERUISI_DJANGO_AI_EDGE_BASE_URL"] = f"http://127.0.0.1:{FRONTEND_PORT}"
+        env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key if process_role == "ai_writer" else ""
+    if process_role in {"ai_reader", "ai_writer"}:
+        env.update(ai_env(process_role))
+    return env
+
+
+def start_stack() -> None:
+    ensure_postgres_running()
+    stop_conflicting_old_sqlite_dev_ports()
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    dev_vars = parse_dev_vars()
+    internal_secret = dev_vars.get("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    ai_encryption_key = dev_vars.get("AI_SECRET_ENCRYPTION_KEY", "")
+    if len(internal_secret) < 32 or len(ai_encryption_key) < 32:
+        raise RuntimeError(".dev.vars 缺少必需的内部签名密钥或 AI 加密密钥")
+
+    ctx = stack_context()
+    records = load_pids()
+    django_pids: dict[str, dict] = records.get("django", {})
+    ai_writer_started = False
+
+    for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
+        existing = django_pids.get(name)
+        if existing and pid_alive(existing["pid"]) and is_port_listening(port):
+            ok, _ = probe_django_ready(port, expected_field, process_role)
+            if ok:
+                continue
+
+        if is_port_listening(port):
+            raise RuntimeError(f"端口 {port} ({name}) 已被其他进程占用")
+
+        env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)
+        max_body = int(env["TERUISI_DJANGO_MAX_BODY_BYTES"])
+        if name == "ai.writer":
+            ai_writer_started = True
+        out_path = LOGS_DIR / f"{name}.stdout.log"
+        err_path = LOGS_DIR / f"{name}.stderr.log"
+        args = [
+            str(VENV_PYTHON), "-m", "waitress",
+            f"--listen=127.0.0.1:{port}",
+            "--threads=4",
+            "--connection-limit=40",
+            "--channel-timeout=35",
+            f"--ident=teruisi-mac-{process_role}",
+            "--max-request-header-size=32768",
+            f"--max-request-body-size={max_body}",
+            "--no-expose-tracebacks",
+            "teruisi_backend.wsgi:application",
+        ]
+        with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
+            proc = subprocess.Popen(
+                args, cwd=str(BACKEND), env=env,
+                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                start_new_session=True,
+            )
+        django_pids[name] = {"pid": proc.pid, "port": port, "processRole": process_role}
+
+    records["django"] = django_pids
+    save_pids(records)
+
+    print("Waiting for all 23 Django services to pass /health/ready ...", flush=True)
+    deadline = time.monotonic() + 45
+    pending = list(SERVICES)
+    last_reasons: dict[str, str] = {}
+    while pending and time.monotonic() < deadline:
+        still_pending = []
+        for item in pending:
+            name, port, _, process_role, _, expected_field, _ = item
+            ok, reason = probe_django_ready(port, expected_field, process_role)
+            last_reasons[name] = reason
+            if not ok:
+                still_pending.append(item)
+        pending = still_pending
+        if pending:
+            time.sleep(0.5)
+
+    if pending:
+        failed_summary = {item[0]: last_reasons.get(item[0], "unknown") for item in pending}
+        raise RuntimeError(f"以下 Django 服务未通过 /health/ready：{failed_summary}")
+    print("All 23/23 Django services are READY!", flush=True)
+    # A restarted AI writer means new backend code: the Pi worker must restart with it.
+    ensure_ai_runtime(ctx, restart_worker=ai_writer_started)
+
+    # 启动 Vite/Worker 前端 (127.0.0.1:3000)
+    worker_rec = records.get("worker")
+    if not (worker_rec and pid_alive(worker_rec["pid"]) and is_port_listening(FRONTEND_PORT)):
+        if is_port_listening(FRONTEND_PORT):
+            raise RuntimeError(f"前端端口 {FRONTEND_PORT} 已被其他进程占用")
+        w_out = LOGS_DIR / "worker.stdout.log"
+        w_err = LOGS_DIR / "worker.stderr.log"
+        w_env = dict(
+            os.environ,
+            PATH=f"{NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin",
+            WRANGLER_SEND_METRICS="false",
+            WRANGLER_WRITE_LOGS="false",
+        )
+        with w_out.open("ab") as out_f, w_err.open("ab") as err_f:
+            w_proc = subprocess.Popen(
+                [str(NODE_BIN), str(VITE_BIN), "--host", "127.0.0.1", "--port", str(FRONTEND_PORT), "--strictPort"],
+                cwd=str(REPO), env=w_env,
+                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                start_new_session=True,
+            )
+        records["worker"] = {"pid": w_proc.pid, "port": FRONTEND_PORT}
+        save_pids(records)
+
+    print(f"Waiting for Worker on http://127.0.0.1:{FRONTEND_PORT} ...", flush=True)
+    w_deadline = time.monotonic() + 90
+    while time.monotonic() < w_deadline:
+        if is_port_listening(FRONTEND_PORT):
+            try:
+                ok, payload = probe_worker_ready()
+                if ok:
+                    print(f"Worker READY: http://127.0.0.1:{FRONTEND_PORT}/ (23/23 backend services verified)", flush=True)
+                    return
+            except Exception:
+                pass
+        time.sleep(1.0)
+    raise RuntimeError("Worker 在 90 秒内未通过 /_teruisi/local/health/ready 探针")
+
+
+def stop_stack(with_postgres: bool = False) -> None:
+    try:
+        rt = load_ai_runtime()
+        print(json.dumps(rt.stop_pi_worker()), flush=True)
+    except Exception as exc:
+        print(f"Pi worker 停止结果未知（保留 AI writer 与 Runner 状态）：{type(exc).__name__}: {exc}", flush=True)
+    records = load_pids()
+    worker_rec = records.get("worker")
+    if worker_rec and pid_alive(worker_rec["pid"]):
+        try:
+            os.killpg(worker_rec["pid"], signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(worker_rec["pid"], signal.SIGTERM)
+            except OSError:
+                pass
+        print(f"Sent SIGTERM to Worker (PID {worker_rec['pid']})", flush=True)
+
+    for name, rec in records.get("django", {}).items():
+        pid = rec["pid"]
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        alive = [
+            rec["pid"] for rec in records.get("django", {}).values() if pid_alive(rec["pid"])
+        ]
+        if worker_rec and pid_alive(worker_rec["pid"]):
+            alive.append(worker_rec["pid"])
+        if not alive:
+            break
+        time.sleep(0.3)
+
+    save_pids({})
+    print("Worker and all 23 Django services stopped.", flush=True)
+
+    if with_postgres:
+        res = subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "status"], capture_output=True, text=True)
+        if res.returncode == 0:
+            subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "-m", "fast", "-w", "stop"], check=True)
+            print("PostgreSQL 17.12 stopped.", flush=True)
+
+
+def status_stack() -> None:
+    pg_res = subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "status"], capture_output=True, text=True)
+    print("PostgreSQL:", "running" if pg_res.returncode == 0 else "stopped")
+    ready_count = 0
+    not_ready = []
+    for name, port, _, process_role, _, expected_field, _ in SERVICES:
+        ok, reason = probe_django_ready(port, expected_field, process_role)
+        if ok:
+            ready_count += 1
+        else:
+            not_ready.append((name, port, reason))
+    print(f"Django services ready: {ready_count}/{len(SERVICES)}")
+    if not_ready:
+        print("Django not ready:", not_ready)
+    if is_port_listening(FRONTEND_PORT):
+        try:
+            ok, data = probe_worker_ready()
+            print(f"Worker (127.0.0.1:{FRONTEND_PORT}):", "ready" if ok else f"degraded ({data.get('unavailableServices')})")
+        except Exception as exc:
+            print(f"Worker (127.0.0.1:{FRONTEND_PORT}): listening, probe error {type(exc).__name__}")
+    else:
+        print(f"Worker (127.0.0.1:{FRONTEND_PORT}): not listening")
+    try:
+        rt = load_ai_runtime()
+        print("AI runtime:", json.dumps(rt.status(rt.Lima()), ensure_ascii=False))
+    except Exception as exc:
+        print(f"AI runtime: unavailable ({type(exc).__name__})")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "manage"))
+    parser.add_argument("--with-postgres", action="store_true")
+    args, extra = parser.parse_known_args()
+    LAYOUT.require_running_copy()
+    if args.action == "manage":
+        raise SystemExit(run_manage(extra))
+    if extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.action == "ai-ensure":
+        raise SystemExit(0 if ensure_ai_runtime(stack_context(), light=True) else 1)
+    if args.action == "start":
+        start_stack()
+    elif args.action == "stop":
+        stop_stack(with_postgres=args.with_postgres)
+    else:
+        status_stack()
+
+
+if __name__ == "__main__":
+    main()

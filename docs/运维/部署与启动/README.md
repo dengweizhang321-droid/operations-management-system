@@ -15,3 +15,4 @@
 | [发布交付工作单模板](release-delivery-templates.md) | `release-delivery-templates.md` |
 | [启动与发布诊断复核及优化](startup-release-optimization.md) | `startup-release-optimization.md` |
 | [发布门禁执行细则](发布门禁执行细则.md) | `发布门禁执行细则.md` |
+| [Mac 运行栈脚本（启停、守护、发布）](mac-stack-scripts.md) | `mac-stack-scripts.md` |
