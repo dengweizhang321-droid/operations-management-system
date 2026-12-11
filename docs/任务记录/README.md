@@ -1,6 +1,6 @@
 # 任务记录目录
 
-[Mac 运行栈脚本迁入仓库](../mac-stack-in-repo-20261212/README.md)（`tools/mac/stack`；未合并，切换待上线授权）
+[Mac 运行栈脚本迁入仓库](../mac-stack-in-repo-20261212/README.md)（`tools/mac/stack`；已合并 `ec8a1c5`，2026-12-12 已切换上线，旧脚本待退役）
 
 [macOS 工作流浏览器弹窗排查](../mac-workflow-browser-20261211/README.md)
 
