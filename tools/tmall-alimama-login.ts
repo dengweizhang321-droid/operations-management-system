@@ -1,4 +1,5 @@
 import type { Page } from "playwright-core";
+import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { autoLoginTmallWithWindowsDpapiCredential, inspectTmallLoginPageState, TmallAlimamaLoginInspectionError } from "./tmall-saved-login";
 
@@ -85,7 +86,8 @@ export async function ensureAlimamaLogin(
       if (error.message.startsWith("shop_identity_mismatch")) {
         const resetStoreKey = wrongSessionResets.get(page.context());
         const attemptStoreKey = attempts.get(page.context());
-        if (store.loginMode !== "windows_dpapi_credentials"
+        const isAutomatedLogin = store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault";
+        if (!isAutomatedLogin
           || (attemptStoreKey && attemptStoreKey !== store.storeKey)
           || (resetStoreKey && resetStoreKey !== store.storeKey)) {
           throw new Error("waiting_login：阿里妈妈店铺身份不符且无法安全切换，请人工登录");
@@ -112,19 +114,29 @@ export async function ensureAlimamaLogin(
     }
     const frames = page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true));
     if (needsLogin && !submitted && frames.length) {
-      if (store.loginMode !== "windows_dpapi_credentials" || attempts.has(page.context())) {
+      const isAutomatedLogin = store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault";
+      if (!isAutomatedLogin || attempts.has(page.context())) {
         throw new Error("waiting_login：阿里妈妈自动登录不可用或本轮已尝试，请人工登录");
       }
       // Context-level fencing also prevents a second attempt from a different tab/store.
       attempts.set(page.context(), store.storeKey);
       try {
-        // Existing helper only needs frames; prevent credentials from reaching arbitrary iframes.
-        const scoped = { frames: () => trustedAlimamaLoginUrl(page.url())
-          ? page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true)) : [] } as unknown as Page;
-        const result = await login(scoped, store.storeKey, undefined, undefined,
-          (frame) => trustedAlimamaLoginUrl(page.url()) && trustedAlimamaLoginUrl(frame.url(), true));
-        if (!result.submitted) throw new Error("not_submitted");
-        submitted = true;
+        if (store.loginMode === "macos_workflow_vault") {
+          await authenticateMacVaultSession(store.storeKey, {
+            launchIfNeeded: false,
+            waitSeconds: 15,
+            afterSubmitWaitSeconds: 25,
+          });
+          submitted = true;
+        } else {
+          // Existing helper only needs frames; prevent credentials from reaching arbitrary iframes.
+          const scoped = { frames: () => trustedAlimamaLoginUrl(page.url())
+            ? page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true)) : [] } as unknown as Page;
+          const result = await login(scoped, store.storeKey, undefined, undefined,
+            (frame) => trustedAlimamaLoginUrl(page.url()) && trustedAlimamaLoginUrl(frame.url(), true));
+          if (!result.submitted) throw new Error("not_submitted");
+          submitted = true;
+        }
       } catch {
         // Playwright fill errors may include their argument. Never propagate them.
         throw new Error("waiting_login：阿里妈妈加密凭据登录未确认成功，禁止自动重试");

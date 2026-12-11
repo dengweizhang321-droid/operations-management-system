@@ -9,7 +9,7 @@ export type TmallStore = {
   platform: "天猫";
   shopName: string;
   enabled: boolean;
-  loginMode?: "manual" | "saved_browser_credentials" | "windows_dpapi_credentials";
+  loginMode?: "manual" | "saved_browser_credentials" | "windows_dpapi_credentials" | "macos_workflow_vault";
   productMasterExportMode?: "product_manager" | "on_sale_pagewise_excel" | "direct_mtop";
   productMasterCadence?: {
     intervalDays: number;
@@ -85,7 +85,7 @@ export function validateTmallStoreRegistry(
     );
     if (!store.storeKey?.trim() || !/^[a-z0-9][a-z0-9-]*$/.test(store.storeKey)
       || store.platform !== "天猫" || !store.shopName?.trim() || typeof store.enabled !== "boolean"
-      || store.loginMode !== undefined && !["manual", "saved_browser_credentials", "windows_dpapi_credentials"].includes(store.loginMode)
+      || store.loginMode !== undefined && !["manual", "saved_browser_credentials", "windows_dpapi_credentials", "macos_workflow_vault"].includes(store.loginMode)
       || store.productMasterExportMode !== undefined
         && !["product_manager", "on_sale_pagewise_excel", "direct_mtop"].includes(store.productMasterExportMode)
       || store.productMasterCadence !== undefined && (

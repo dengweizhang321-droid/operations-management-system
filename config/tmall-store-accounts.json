@@ -6,7 +6,7 @@
       "platform": "天猫",
       "shopName": "天猫-志高亿玖专卖店",
       "enabled": true,
-      "loginMode": "windows_dpapi_credentials",
+      "loginMode": "macos_workflow_vault",
       "productMasterExportMode": "on_sale_pagewise_excel",
       "productMasterCadence": {
         "intervalDays": 1,
@@ -15,12 +15,12 @@
       "initialStartDate": "2026-07-28",
       "portalUrl": "https://sycm.taobao.com/portal/home.htm",
       "browser": {
-        "executablePath": "%LOCALAPPDATA%/Chromium/Application/chrome.exe",
-        "userDataDir": "%LOCALAPPDATA%/Chromium-Tmall-Yijiu/User Data",
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-yijiu",
         "profileName": "Default",
-        "profileDir": "%LOCALAPPDATA%/Chromium-Tmall-Yijiu/User Data/Default",
-        "debugPort": 9334,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-yijiu"
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-yijiu/Default",
+        "debugPort": 9402,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-yijiu"
       }
     },
     {
@@ -28,7 +28,7 @@
       "platform": "天猫",
       "shopName": "天猫-志高丽力专卖店",
       "enabled": true,
-      "loginMode": "windows_dpapi_credentials",
+      "loginMode": "macos_workflow_vault",
       "productMasterCadence": {
         "intervalDays": 1,
         "initialDueDate": "2026-08-27"
@@ -36,12 +36,12 @@
       "initialStartDate": "2026-08-01",
       "portalUrl": "https://sycm.taobao.com/portal/home.htm",
       "browser": {
-        "executablePath": "%LOCALAPPDATA%/Chromium/Application/chrome.exe",
-        "userDataDir": "%LOCALAPPDATA%/Chromium-Tmall-Lili/User Data",
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-lili",
         "profileName": "Default",
-        "profileDir": "%LOCALAPPDATA%/Chromium-Tmall-Lili/User Data/Default",
-        "debugPort": 9325,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-lili"
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-lili/Default",
+        "debugPort": 9411,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-lili"
       }
     },
     {
@@ -54,7 +54,7 @@
       "browser": {
         "profileDir": ".runtime/tmall-ledu-chrome-profile",
         "debugPort": 9326,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-ledu"
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-ledu"
       }
     },
     {
@@ -62,7 +62,7 @@
       "platform": "天猫",
       "shopName": "天猫-志高拓丰专卖店",
       "enabled": true,
-      "loginMode": "windows_dpapi_credentials",
+      "loginMode": "macos_workflow_vault",
       "productMasterExportMode": "on_sale_pagewise_excel",
       "productMasterCadence": {
         "intervalDays": 3,
@@ -71,12 +71,12 @@
       "initialStartDate": "2026-08-01",
       "portalUrl": "https://sycm.taobao.com/portal/home.htm",
       "browser": {
-        "executablePath": "%LOCALAPPDATA%/Chromium/Application/chrome.exe",
-        "userDataDir": "%LOCALAPPDATA%/Chromium-Tmall-Tuofeng/User Data",
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-tuofeng",
         "profileName": "Default",
-        "profileDir": "%LOCALAPPDATA%/Chromium-Tmall-Tuofeng/User Data/Default",
-        "debugPort": 9327,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-tuofeng"
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-tuofeng/Default",
+        "debugPort": 9412,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-tuofeng"
       }
     },
     {
@@ -84,7 +84,7 @@
       "platform": "天猫",
       "shopName": "天猫-志高亿用专卖店",
       "enabled": true,
-      "loginMode": "windows_dpapi_credentials",
+      "loginMode": "macos_workflow_vault",
       "productMasterCadence": {
         "intervalDays": 1,
         "initialDueDate": "2026-08-26"
@@ -92,12 +92,12 @@
       "initialStartDate": "2026-08-01",
       "portalUrl": "https://sycm.taobao.com/portal/home.htm",
       "browser": {
-        "executablePath": "%LOCALAPPDATA%/Chromium/Application/chrome.exe",
-        "userDataDir": "%LOCALAPPDATA%/Chromium-Tmall-Yiyong/User Data",
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-yiyong",
         "profileName": "Default",
-        "profileDir": "%LOCALAPPDATA%/Chromium-Tmall-Yiyong/User Data/Default",
-        "debugPort": 9328,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-yiyong"
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-yiyong/Default",
+        "debugPort": 9413,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-yiyong"
       }
     },
     {
@@ -105,7 +105,7 @@
       "platform": "天猫",
       "shopName": "天猫-志高炊之王专卖店",
       "enabled": true,
-      "loginMode": "windows_dpapi_credentials",
+      "loginMode": "macos_workflow_vault",
       "productMasterExportMode": "on_sale_pagewise_excel",
       "productMasterCadence": {
         "intervalDays": 3,
@@ -114,12 +114,12 @@
       "initialStartDate": "2026-08-01",
       "portalUrl": "https://sycm.taobao.com/portal/home.htm",
       "browser": {
-        "executablePath": "%LOCALAPPDATA%/Chromium/Application/chrome.exe",
-        "userDataDir": "%LOCALAPPDATA%/Chromium-Tmall-Cuizhiwang/User Data",
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-cuizhiwang",
         "profileName": "Default",
-        "profileDir": "%LOCALAPPDATA%/Chromium-Tmall-Cuizhiwang/User Data/Default",
-        "debugPort": 9329,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-cuizhiwang"
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-cuizhiwang/Default",
+        "debugPort": 9414,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-cuizhiwang"
       }
     },
     {
@@ -132,7 +132,7 @@
       "browser": {
         "profileDir": ".runtime/tmall-maidehao-chrome-profile",
         "debugPort": 9330,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-maidehao"
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-maidehao"
       }
     },
     {
@@ -140,7 +140,7 @@
       "platform": "天猫",
       "shopName": "天猫-志高马思图专卖店",
       "enabled": true,
-      "loginMode": "windows_dpapi_credentials",
+      "loginMode": "macos_workflow_vault",
       "productMasterExportMode": "on_sale_pagewise_excel",
       "productMasterCadence": {
         "intervalDays": 3,
@@ -149,12 +149,12 @@
       "initialStartDate": "2026-08-01",
       "portalUrl": "https://sycm.taobao.com/portal/home.htm",
       "browser": {
-        "executablePath": "%LOCALAPPDATA%/Chromium/Application/chrome.exe",
-        "userDataDir": "%LOCALAPPDATA%/Chromium-Tmall-Masitu/User Data",
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-masitu",
         "profileName": "Default",
-        "profileDir": "%LOCALAPPDATA%/Chromium-Tmall-Masitu/User Data/Default",
-        "debugPort": 9331,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-masitu"
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-masitu/Default",
+        "debugPort": 9415,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-masitu"
       }
     },
     {
@@ -167,7 +167,7 @@
       "browser": {
         "profileDir": ".runtime/tmall-chimeng-chrome-profile",
         "debugPort": 9332,
-        "downloadDir": "D:\\谷歌浏览器\\tmall-chimeng"
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/tmall-chimeng"
       }
     }
   ]

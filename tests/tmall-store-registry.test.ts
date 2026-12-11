@@ -117,11 +117,11 @@ test("服务端只接受注册表中启用的天猫店铺", () => {
   assert.throws(() => resolveEnabledTmallShop(), /必须明确指定已启用的店铺/);
   const yijiu = resolveEnabledTmallShop("天猫-志高亿玖专卖店");
   assert.equal(yijiu.storeKey, "tmall-yijiu");
-  assert.equal(yijiu.browser.userDataDir, "%LOCALAPPDATA%/Chromium-Tmall-Yijiu/User Data");
+  assert.equal(yijiu.browser.userDataDir, "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-yijiu");
   assert.equal(yijiu.browser.profileName, "Default");
-  assert.equal(yijiu.browser.profileDir, "%LOCALAPPDATA%/Chromium-Tmall-Yijiu/User Data/Default");
-  assert.equal(yijiu.browser.debugPort, 9334);
-  assert.equal(yijiu.loginMode, "windows_dpapi_credentials");
+  assert.equal(yijiu.browser.profileDir, "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/tmall-yijiu/Default");
+  assert.equal(yijiu.browser.debugPort, 9402);
+  assert.equal(yijiu.loginMode, "macos_workflow_vault");
   assert.equal(yijiu.productMasterCadence?.intervalDays, 1);
   assert.equal(resolveEnabledTmallShop("天猫-志高丽力专卖店").storeKey, "tmall-lili");
   assert.throws(() => resolveEnabledTmallShop("天猫-志高乐度专卖店"), /未注册或未启用/);
@@ -136,7 +136,7 @@ test("新增五店完成首次登录后启用且继续使用独立 Chromium 根�
   );
   const selected = selectedKeys.map((storeKey) => resolveRegisteredTmallStore(stores, storeKey));
   assert.equal(selected.every((item) => item.enabled === true), true);
-  assert.equal(selected.every((item) => item.loginMode === "windows_dpapi_credentials"), true);
+  assert.equal(selected.every((item) => item.loginMode === "macos_workflow_vault"), true);
   assert.equal(selected.every((item) => item.initialStartDate === "2026-08-01"), true);
   for (const item of selected) {
     assert.equal(item.productMasterCadence?.intervalDays, 1);

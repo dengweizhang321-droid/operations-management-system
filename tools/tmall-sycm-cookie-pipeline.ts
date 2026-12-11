@@ -14,6 +14,7 @@ import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { isolatedHelperProtocol, isolatedHelperTokenHeader, isolatedRequestIdentity, serveIsolatedHelper, type SlotIdentity } from "./tmall-isolated-helper";
 
 import { closeChromeBrowser, connectChromeBrowser } from "../lib/jackyun/cdp-client";
+import { stopMacVaultChrome } from "../lib/jackyun/mac-vault";
 import { createJackyunCredentialMonitor, jackyunCredentialProbeProtocol, runJackyunCredentialProbeWorker } from "../lib/jackyun/credential-health";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
@@ -1185,6 +1186,9 @@ async function windowsProcessIdentity(processId: number): Promise<TmallBrowserPr
 }
 
 export async function forceCloseRegisteredTmallBrowser(store: TmallStore) {
+  if (process.platform === "darwin") {
+    return stopMacVaultChrome(store.storeKey);
+  }
   const listeningPids = await windowsListeningProcessIds(store.browser.debugPort);
   if (listeningPids.length === 0) return false;
   if (listeningPids.length !== 1) throw new Error("天猫受控 Chromium 调试端口存在多个监听进程，拒绝结束进程");

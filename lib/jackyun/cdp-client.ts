@@ -292,7 +292,7 @@ export async function launchDedicatedChrome(options: {
   ];
   if (options.disableExtensions) args.unshift("--disable-extensions");
   if (options.headless) args.unshift("--headless=new");
-  if (options.keepWindowHidden) {
+  if (options.keepWindowHidden && process.platform === "win32") {
     args.unshift("--window-position=-32000,-32000");
   }
   if (options.startMinimized || options.keepWindowHidden) {
@@ -308,7 +308,7 @@ export async function launchDedicatedChrome(options: {
     if (!Number.isSafeInteger(child.pid) || Number(child.pid) <= 0) throw new Error("Chromium 启动进程 PID 无效。");
     child.unref();
     await waitForChrome(options.port);
-    if (options.keepWindowHidden && !options.headless) {
+    if (options.keepWindowHidden && !options.headless && process.platform === "win32") {
       await startChromiumWindowGuard(await readChromeBrowserProcessId(options.port), options.port);
     }
   } catch (error) {

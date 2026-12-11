@@ -46,7 +46,10 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 export const tmallAutomationProjectRoot = projectRoot;
 const artifactDirectory = path.join(projectRoot, "outputs", "tmall-product-master-export");
 const directMtopArtifactDirectory = path.join(projectRoot, "outputs", "tmall-direct-product-master-export");
-const defaultChromeExecutable = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
+const defaultChromeExecutable = process.platform === "darwin"
+  ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const maximumWorkbookBytes = 25 * 1024 * 1024;
 const exportResultTimeoutMs = 10 * 60 * 1000;
 const exportRecordTimeoutMs = 3 * 60 * 1000;
@@ -1779,7 +1782,7 @@ export async function launchStoreChrome(store: TmallStore, interactiveLogin = fa
 }
 
 export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
-  let authentication: "existing_session" | "saved_browser_credentials" | "windows_dpapi_credentials" = "existing_session";
+  let authentication: "existing_session" | "saved_browser_credentials" | "windows_dpapi_credentials" | "macos_workflow_vault" = "existing_session";
   await waitUntil(tmallSellerLoginRedirectGraceMs, async () => {
     const text = await combinedPageText(page);
     return text.includes("出售中") || isTmallSellerLoginUrl(page.url())
@@ -1790,7 +1793,24 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
     || /扫码登录|密码登录|账户登录|安全验证|人机验证|短信验证码|滑块验证/.test(initialText)
       && !initialText.includes("出售中");
   if (loginRequired) {
-    if (store.loginMode !== "saved_browser_credentials" && store.loginMode !== "windows_dpapi_credentials") {
+    if (store.loginMode === "macos_workflow_vault") {
+      try {
+        const vaultResult = await authenticateMacVaultSession(store.storeKey, {
+          launchIfNeeded: false,
+          waitSeconds: 20,
+          afterSubmitWaitSeconds: 30,
+        });
+        authentication = vaultResult.authentication === "existing_session" ? "existing_session" : "macos_workflow_vault";
+      } catch (vaultError) {
+        // Taobao's silent background risk-check iframe can take ~2s before auto-redirecting into myseller.
+        await new Promise((resolve) => setTimeout(resolve, 2_500));
+        if (!isTmallSellerBusinessUrl(page.url())) throw vaultError;
+        authentication = "macos_workflow_vault";
+      }
+      if (!page.url().includes("/sellmanage/on_sale")) {
+        await page.goto(TMALL_SELLER_ON_SALE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      }
+    } else if (store.loginMode !== "saved_browser_credentials" && store.loginMode !== "windows_dpapi_credentials") {
       if (isTmallSellerLoginUrl(page.url())) await waitForTmallSellerSessionUrl(() => page.url());
       else throw new Error(`waiting_login：${store.shopName} 独立浏览器尚未登录千牛，请先人工登录后重试`);
     } else {

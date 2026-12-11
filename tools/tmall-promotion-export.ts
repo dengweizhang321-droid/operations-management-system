@@ -37,7 +37,9 @@ export const TMALL_PROMOTION_DIMENSIONS = ["商品", "计划"] as const;
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const artifactDirectory = path.join(projectRoot, "outputs", "tmall-promotion-export");
 const directPromotionArtifactDirectory = path.join(projectRoot, "outputs", "tmall-direct-promotion-export");
-const defaultChromeExecutable = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+const defaultChromeExecutable = process.platform === "darwin"
+  ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const maximumDownloadBytes = 25 * 1024 * 1024;
 const maximumDaysPerRun = 30;
 const reportGenerationTimeoutMs = 10 * 60 * 1000;
