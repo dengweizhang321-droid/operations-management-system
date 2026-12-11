@@ -9,7 +9,7 @@ export { TmallAlimamaLoginInspectionError, type TmallAlimamaLoginInspection } fr
 
 const attempts = new WeakMap<object, string>();
 const wrongSessionResets = new WeakMap<object, string>();
-const loginHosts = new Set(["login.taobao.com", "loginmyseller.taobao.com"]);
+const loginHosts = new Set(["login.taobao.com", "loginmyseller.taobao.com", "havanalogin.taobao.com"]);
 
 export function trustedAlimamaLoginUrl(value: string, frame = false): boolean {
   try {
@@ -51,6 +51,7 @@ export async function ensureAlimamaLogin(
     wait?: () => Promise<void>;
     inspect?: typeof inspectTmallLoginPageState;
     login?: typeof autoLoginTmallWithWindowsDpapiCredential;
+    macVaultLogin?: typeof authenticateMacVaultSession;
     resetWrongSession?: (page: Page) => Promise<void>;
   } = {},
 ) {
@@ -122,10 +123,12 @@ export async function ensureAlimamaLogin(
       attempts.set(page.context(), store.storeKey);
       try {
         if (store.loginMode === "macos_workflow_vault") {
-          await authenticateMacVaultSession(store.storeKey, {
+          await (options.macVaultLogin ?? authenticateMacVaultSession)(store.storeKey, {
             launchIfNeeded: false,
+            targetUrl: new URL(page.url()).hostname,
+            submitOnly: true,
             waitSeconds: 15,
-            afterSubmitWaitSeconds: 25,
+            afterSubmitWaitSeconds: 20,
           });
           submitted = true;
         } else {

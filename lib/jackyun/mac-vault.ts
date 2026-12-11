@@ -42,7 +42,7 @@ export type MacVaultAutoLoginResult = {
   ok: boolean;
   accountKey: string;
   label: string;
-  status: string;
+  status: "authenticated" | "submitted";
   authentication: "existing_session" | "macos_keychain_vault";
   verificationMode: string;
   chromePort: number;
@@ -150,7 +150,15 @@ export async function getMacVaultChromeStatus(
 
 export async function authenticateMacVaultSession(
   accountKey: string,
-  options: { launchIfNeeded?: boolean; headless?: boolean; waitSeconds?: number; afterSubmitWaitSeconds?: number; signal?: AbortSignal } = {},
+  options: {
+    launchIfNeeded?: boolean;
+    headless?: boolean;
+    waitSeconds?: number;
+    afterSubmitWaitSeconds?: number;
+    targetUrl?: string;
+    submitOnly?: boolean;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<MacVaultAutoLoginResult> {
   const waitSec = options.waitSeconds ?? 25;
   const afterSubmitSec = options.afterSubmitWaitSeconds ?? 35;
@@ -164,20 +172,23 @@ export async function authenticateMacVaultSession(
   ];
   if (options.launchIfNeeded !== false) args.push("--launch-if-needed");
   if (options.headless) args.push("--headless");
+  if (options.targetUrl) args.push("--target-url", options.targetUrl);
+  if (options.submitOnly) args.push("--submit-only");
 
   const timeoutMs = (waitSec + afterSubmitSec + 30) * 1000;
   const res = await execWorkflowVault(args, timeoutMs, options.signal);
   const p = res.payload as VaultErrorPayload & Partial<MacVaultAutoLoginResult>;
-  if (!res.ok || p.status !== "authenticated" || typeof p.chromePort !== "number") {
+  const acceptedStatus = p.status === "authenticated" || (options.submitOnly === true && p.status === "submitted");
+  if (!res.ok || !acceptedStatus || typeof p.chromePort !== "number") {
     const code = typeof p.code === "string" ? p.code : "auto_login_failed";
-    const msg = typeof p.message === "string" ? p.message : "吉客云 macOS 钥匙串自动登录失败。";
+    const msg = typeof p.message === "string" ? p.message : "macOS 钥匙串自动登录失败。";
     throw new Error(`waiting_login：${msg}（${code}）`);
   }
   return {
     ok: true,
     accountKey,
     label: String(p.label ?? accountKey),
-    status: "authenticated",
+    status: p.status === "submitted" ? "submitted" : "authenticated",
     authentication: p.authentication === "existing_session" ? "existing_session" : "macos_keychain_vault",
     verificationMode: String(p.verificationMode ?? "explicit_selector_or_url"),
     chromePort: p.chromePort,

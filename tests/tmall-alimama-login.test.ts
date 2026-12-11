@@ -255,3 +255,28 @@ test("安全 URL 摘要丢弃 query 与 fragment，异常输入不抛出", () =>
   assert.equal(tmallSafeOriginPath("not-a-url"), "(unparsable)");
   assert.equal(tmallSafeOriginPath("javascript:alert(1)"), "(unsupported-scheme)");
 });
+
+test("macOS workflow vault targets the active Alimama tab in submit-only mode and confirms identity", async () => {
+  const f = fixture("https://one.alimama.com/index.html");
+  const calls: Array<{ key: string; targetUrl?: string; submitOnly?: boolean }> = [];
+  await ensureAlimamaLogin(f.page, { storeKey: "tmall-yijiu", loginMode: "macos_workflow_vault" }, f.identity, {
+    inspect: async () => clean,
+    wait: async () => {},
+    macVaultLogin: async (key, opts) => {
+      calls.push({ key, targetUrl: opts?.targetUrl, submitOnly: opts?.submitOnly });
+      f.state.authenticated = true;
+      return {
+        ok: true,
+        accountKey: key,
+        label: "天猫-志高亿玖专卖店",
+        status: "submitted",
+        authentication: "macos_keychain_vault",
+        verificationMode: "caller_verified",
+        chromePort: 9402,
+        chromePid: 12345,
+        safeOriginPath: "https://one.alimama.com/index.html",
+      };
+    },
+  });
+  assert.deepEqual(calls, [{ key: "tmall-yijiu", targetUrl: "one.alimama.com", submitOnly: true }]);
+});
