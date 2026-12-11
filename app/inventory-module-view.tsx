@@ -83,6 +83,7 @@ import {
   SectionHeader,
 } from "./module-view-shared";
 import { confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inventory/replenishment-batch";
+import { readReplenishmentNameMemory, recallReplenishmentNames, rememberReplenishmentNames, type RecalledReplenishmentNames } from "@/lib/inventory/replenishment-name-memory";
 
 import InventoryRegionNotice from "./inventory-region-notice";
 import { readInventoryRegions, mergeInventoryRegion, type InventoryRegionState, type InventoryReadSection } from "@/lib/inventory/read-regions";
@@ -301,7 +302,7 @@ function planDraftFromCandidate(candidate: {
   supplier: string;
   warehouseOptions: InventoryPlanWarehouseOption[];
   totalSalesQuantity: number | null;
-}, preferredKey?: string): ReplenishmentPlanDraft {
+}, preferredKey?: string, names?: RecalledReplenishmentNames): ReplenishmentPlanDraft {
   const option = candidate.warehouseOptions.find((item) => item.key === preferredKey)
     ?? candidate.warehouseOptions.find((item) => !item.inDraftPlan)
     ?? candidate.warehouseOptions[0];
@@ -323,10 +324,10 @@ function planDraftFromCandidate(candidate: {
     suggestedQuantity: option?.suggestedQuantity ?? null,
     plannedQuantity: Math.max(0, option?.suggestedQuantity ?? 0),
     expectedConsumptionDays: consumptionDays,
-    buyer: "",
+    buyer: names?.buyer ?? "",
     orderDate: shanghaiIsoToday(),
     planType: "常规",
-    operatorName: "",
+    operatorName: names?.operatorName ?? "",
     department: DEFAULT_REPLENISHMENT_DEPARTMENT,
     expectedArrivalDate: "",
     status: "draft",
@@ -637,6 +638,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const effectiveAgePage = effectivePageForScope(agePage, agePageScopeKey, committedAgePageScopeKey);
   const effectiveInboundPage = effectivePageForScope(inboundPage, inboundPageScopeKey, committedInboundPageScopeKey);
   const principalKey = JSON.stringify(currentUser);
+  const planNameMemoryIdentity = currentUser?.email ?? null;
   const linkedPlan = linkedPlanState?.principalKey === principalKey ? linkedPlanState.item : null;
   const overviewRequestKey = `${principalKey}:${activeTab}:${activeTab === "plan" ? planPageScopeKey : overviewPageScopeKey}:${activeTab === "plan" ? effectivePlanPage : effectiveOverviewPage}`;
   const ageRequestKey = `${principalKey}:${agePageScopeKey}:${effectiveAgePage}`;
@@ -1094,10 +1096,10 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     if (!canManageInventory) return;
     const candidate = planCandidates.find((item) => item.productCode === productCode);
     if (!candidate) return;
-    setPlanDraft(planDraftFromCandidate(candidate, preferredKey));
+    setPlanDraft(planDraftFromCandidate(candidate, preferredKey, recallReplenishmentNames(readReplenishmentNameMemory(planNameMemoryIdentity), candidate.supplier)));
     setPlanDraftScope(`${principalKey}:${activeTab}`);
     setSyncFeedback(null);
-  }, [activeTab, canManageInventory, planCandidates, principalKey]);
+  }, [activeTab, canManageInventory, planCandidates, planNameMemoryIdentity, principalKey]);
 
   useEffect(() => {
     return () => { guangdongPlanController.current?.abort(); };
@@ -1122,14 +1124,14 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       const option = candidate?.warehouseOptions.find((item) => item.warehouse === "广东仓");
       if (!candidate || !option) throw new Error("当前型号缺少可创建计划的广东仓库存记录，请先核对最新库存。");
       setGuangdongPlanSource({ ...payload, mapping: { ...payload.mapping, samples: [candidate] }, items: payload.items.filter((item) => item.productCode === productCode) });
-      setPlanDraft(planDraftFromCandidate(candidate, option.key));
+      setPlanDraft(planDraftFromCandidate(candidate, option.key, recallReplenishmentNames(readReplenishmentNameMemory(planNameMemoryIdentity), candidate.supplier)));
       setPlanDraftScope(`${principalKey}:${activeTab}`);
     } catch (requestError) {
       if (!controller.signal.aborted) setSyncFeedback({ tone: "error", title: "备货计划未打开", message: requestError instanceof Error ? requestError.message : "请稍后重试" });
     } finally {
       if (guangdongPlanController.current === controller) setPlanActionId("");
     }
-  }, [activeTab, canManageInventory, planSaving, principalKey]);
+  }, [activeTab, canManageInventory, planNameMemoryIdentity, planSaving, principalKey]);
 
   const submitPlan = useCallback(async () => {
     if (!planDraft || planDraftScope !== `${principalKey}:${activeTab}` || planSaving || !canManageInventory) return;
@@ -1167,6 +1169,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       });
       const payload = await response.json().catch(() => null) as { ok?: boolean; item?: ReplenishmentPlanItem; message?: string } | null;
       if (!response.ok || !payload?.ok || !payload.item?.id) throw new Error(payload?.message || "创建备货计划失败");
+      rememberReplenishmentNames(planNameMemoryIdentity, { supplier: planDraft.supplier, buyer: planDraft.buyer, operatorName: planDraft.operatorName });
       if (planDraft.status === "confirmed") {
         try {
           await requestPlanDingTalkSync(payload.item.id);
@@ -1199,7 +1202,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       setPlanSaving(false);
       setPlanActionId("");
     }
-  }, [activeTab, canManageInventory, planSource, planDraft, planDraftScope, planSaving, principalKey, refreshActiveInventoryTab]);
+  }, [activeTab, canManageInventory, planSource, planDraft, planDraftScope, planNameMemoryIdentity, planSaving, principalKey, refreshActiveInventoryTab]);
 
   const updatePlanStatus = useCallback(async (plan: ReplenishmentPlanItem, status: ReplenishmentPlanItem["status"]) => {
     if (!canManageInventory) return;
@@ -1700,7 +1703,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         <form className="inventory-work-item-modal inventory-plan-create-modal" role="dialog" aria-modal="true" aria-labelledby="inventory-plan-create-title" onSubmit={(event) => { event.preventDefault(); void submitPlan(); }}>
           <header><div><h2 id="inventory-plan-create-title">创建备货计划</h2><p>库存来自所选入库库房，销量固定为货品近30天正向总销量；人工字段会随计划保存。</p></div><button type="button" aria-label="关闭" disabled={planSaving} onClick={() => setPlanDraft(null)}>×</button></header>
           <div className="inventory-work-item-fields inventory-plan-create-fields">
-            <label><span className="required-field">货品编号</span><select required value={planDraft.productCode} onChange={(event) => { const candidate = planCandidates.find((item) => item.productCode === event.target.value); if (candidate) setPlanDraft(planDraftFromCandidate(candidate)); }}>{planCandidates.map((candidate) => <option key={candidate.productCode} value={candidate.productCode}>{candidate.productCode}</option>)}</select></label>
+            <label><span className="required-field">货品编号</span><select required value={planDraft.productCode} onChange={(event) => { const candidate = planCandidates.find((item) => item.productCode === event.target.value); if (candidate) setPlanDraft((current) => planDraftFromCandidate(candidate, undefined, recallReplenishmentNames(readReplenishmentNameMemory(planNameMemoryIdentity), candidate.supplier, current ?? undefined))); }}>{planCandidates.map((candidate) => <option key={candidate.productCode} value={candidate.productCode}>{candidate.productCode}</option>)}</select></label>
             <label className="inventory-plan-name-field"><span>货品名称</span><input readOnly value={planDraft.productName} /></label>
             <label><span>品牌</span><input readOnly value={planDraft.brand || "—"} /></label>
             <label><span>供应商</span><input readOnly value={planDraft.supplier || "未映射供应商"} /></label>
