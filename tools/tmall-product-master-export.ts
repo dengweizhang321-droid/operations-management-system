@@ -1807,7 +1807,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
         if (!isTmallSellerBusinessUrl(page.url())) throw vaultError;
         authentication = "macos_workflow_vault";
       }
-      if (!page.url().includes("/sellmanage/on_sale")) {
+      if (!/\/sellmanage\/on_sale/i.test(page.url())) {
         await page.goto(TMALL_SELLER_ON_SALE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
       }
     } else if (store.loginMode !== "saved_browser_credentials" && store.loginMode !== "windows_dpapi_credentials") {
@@ -1881,7 +1881,7 @@ export async function ensureTmallStoreAuthenticatedSession(storeKey = "tmall-yij
     ?? pages.find((candidate) => isTmallSellerLoginUrl(candidate.url()))
     ?? await context.newPage();
   page.setDefaultTimeout(15_000);
-  if (!isTmallSellerBusinessUrl(page.url()) && !isTmallSellerLoginUrl(page.url())) {
+  if (!/\/sellmanage\/on_sale/i.test(page.url()) && !isTmallSellerLoginUrl(page.url())) {
     await page.goto(TMALL_SELLER_ON_SALE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
   }
   const session = await ensureTmallSellerSession(page, store);
