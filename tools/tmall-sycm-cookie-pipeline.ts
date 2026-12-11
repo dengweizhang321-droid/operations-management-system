@@ -13,8 +13,8 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { isolatedHelperProtocol, isolatedHelperTokenHeader, isolatedRequestIdentity, serveIsolatedHelper, type SlotIdentity } from "./tmall-isolated-helper";
 
-import { closeChromeBrowser, connectChromeBrowser } from "../lib/jackyun/cdp-client";
-import { stopMacVaultChrome } from "../lib/jackyun/mac-vault";
+import { closeChromeBrowser, connectChromeBrowser, readChromeUserAgent } from "../lib/jackyun/cdp-client";
+import { getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
 import { createJackyunCredentialMonitor, jackyunCredentialProbeProtocol, runJackyunCredentialProbeWorker } from "../lib/jackyun/credential-health";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
@@ -1218,6 +1218,14 @@ export async function closeTmallWorkflowBrowser(
   const debugPort = typeof target === "number" ? target : target.browser.debugPort;
   if (!Number.isInteger(debugPort) || debugPort < 1 || debugPort > 65_535) {
     throw new Error("天猫工作流 Chromium 调试端口无效");
+  }
+  if (process.platform === "darwin" && typeof target !== "number" && target.loginMode === "macos_workflow_vault") {
+    const status = await getMacVaultChromeStatus(target.storeKey);
+    if (status.port !== debugPort || status.portOccupiedByOther) throw new Error("天猫专用浏览器端口归属无法确认。");
+    if (!status.running) return { ok: true as const, status: "already_closed" as const };
+    if (!/HeadlessChrome/i.test(await readChromeUserAgent(debugPort))) {
+      throw new Error("天猫专用浏览器处于人工操作模式，请关闭可见窗口后重试。");
+    }
   }
   try {
     const closed = await closeBrowser(debugPort);

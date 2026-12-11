@@ -5,7 +5,7 @@ import path from "node:path";
 import { connect } from "node:net";
 import type { Browser, BrowserContext, Download, Frame, Locator, Page, Response } from "playwright-core";
 import { withJdChromiumRunLock, defaultJdChromiumRunLockDirectory } from "../lib/jd/chromium-run-lock";
-import { jdBrowserLaunchMode, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
+import { allowJdAutomaticVerificationWindow, jdBrowserLaunchMode, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { jdManualVerifyWindowMarkerPath } from "../lib/jd/manual-verify-window";
 import { jdCustomerServiceWorkflow } from "../lib/jd/customer-service-workflow";
 import { JD_LOGISTICS_MAX_FILE_BYTES } from "../lib/inventory/jd-logistics-workbook";
@@ -821,7 +821,7 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
           if (!await logisticsDebugPortClosed(options.store.browser.debugPort)) fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED");
         } catch { fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED"); }
       }
-      if (revealVerifyWindow) {
+      if (allowJdAutomaticVerificationWindow && revealVerifyWindow) {
         // Only for the operator to clear verification; the run still fails and
         // nothing attaches to this window. Opening it is best effort.
         await revealJdBrowserForInteractiveFailure({

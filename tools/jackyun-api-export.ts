@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
+import { closeChromeBrowser, launchDedicatedChrome, readChromeUserAgent } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser, PlaywrightPageClient } from "../lib/jackyun/playwright-client";
 import { readJackyunLoginConfig } from "../lib/jackyun/windows-dpapi";
 import { authenticateMacVaultSession, getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
@@ -95,9 +95,12 @@ export async function withJackyunApiSession<T>(callback: (http: JackyunHttpSessi
     }
     const launchedByUs = !before.running;
     const useHeadless = process.env.TERUISI_JACKYUN_VISIBLE !== "1";
+    if (before.running && useHeadless && !/HeadlessChrome/i.test(await readChromeUserAgent(before.port))) {
+      throw new Error("waiting_login：吉客云后台任务检测到专用浏览器的可见窗口，请关闭该窗口后重试。");
+    }
     const auth = await authenticateMacVaultSession(accountKey, {
-      launchIfNeeded: true,
-      headless: launchedByUs ? useHeadless : false,
+      launchIfNeeded: launchedByUs,
+      headless: useHeadless,
       waitSeconds: Math.max(10, Math.round(login.initialWaitMs / 1000)),
       afterSubmitWaitSeconds: Math.max(15, Math.round(login.afterSubmitWaitMs / 1000)),
     });

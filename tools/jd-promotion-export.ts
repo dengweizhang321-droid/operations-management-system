@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { unzipSync } from "fflate";
 import type { Page } from "playwright-core";
 
-import { jdBrowserLaunchMode, isJdInteractiveBrowserFailure, isJdManualVerificationFailure, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
+import { allowJdAutomaticVerificationWindow, jdBrowserLaunchMode, isJdInteractiveBrowserFailure, isJdManualVerificationFailure, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import {
   inspectJdPromotionCsv,
@@ -590,7 +590,7 @@ async function runUnlocked(options: JdPromotionExportOptions): Promise<JdPromoti
   } finally {
     await browser?.close().catch(() => undefined);
     if (ownsBrowser && !options.interactiveLogin) await closeChromeBrowser(store.browser.debugPort);
-    if (revealInteractive) {
+    if (allowJdAutomaticVerificationWindow && revealInteractive) {
       await revealJdBrowserForInteractiveFailure({ executablePath: store.browser.executablePath, profileDirectory: store.browser.userDataDir, profileName: store.browser.profileName, port: store.browser.debugPort, startUrl: jdPromotionReportListUrl, storeKey: store.storeKey, shopName: store.shopName }).catch(() => undefined);
     }
   }

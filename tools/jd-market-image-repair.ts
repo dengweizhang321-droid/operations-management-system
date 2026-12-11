@@ -227,7 +227,7 @@ export async function runJdMarketImageRepair(options: { baseUrl?: string; signal
       profileName: store.browser.profileName,
       port: store.browser.debugPort,
       startUrl: "about:blank",
-      headless: false,
+      headless: process.platform === "darwin",
       visible: false,
       startMinimized: true,
       keepWindowHidden: true,

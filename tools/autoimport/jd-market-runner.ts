@@ -447,7 +447,7 @@ async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): Retu
       profileDirectory: store.browser.userDataDir,
       profileName: store.browser.profileName,
       port: store.browser.debugPort, startUrl: "about:blank",
-      headless: false, visible: false, startMinimized: true,
+      headless: process.platform === "darwin", visible: false, startMinimized: true,
       keepWindowHidden: true,
     });
     ownsBrowser = Boolean(launched);

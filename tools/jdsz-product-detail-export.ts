@@ -36,7 +36,7 @@ import { readJsonFileOr, writeJsonAtomic } from "../lib/jackyun/json-file";
 import { getJdStore } from "../lib/jd/store-registry";
 import { assertJdNaturalDateRange } from "../lib/jd/date-range";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
-import { hasJdInteractivePageGate, isJdInteractiveBrowserFailure, isJdManualVerificationFailure, jdBrowserLaunchMode, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
+import { allowJdAutomaticVerificationWindow, hasJdInteractivePageGate, isJdInteractiveBrowserFailure, isJdManualVerificationFailure, jdBrowserLaunchMode, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { assertJdProductDetailStoreIdentity, parseJdProductDetailStoreIdentity } from "../lib/jd/product-detail-store-identity";
 import { ensureJdStoreAuthenticatedSession } from "./jd-saved-login";
 
@@ -978,7 +978,7 @@ async function run() {
   } finally {
     await browser?.close().catch(() => undefined);
     if (ownsBrowser && !options.interactiveLogin) await closeChromeBrowser(options.port);
-    if (revealInteractiveBrowser) {
+    if (allowJdAutomaticVerificationWindow && revealInteractiveBrowser) {
       try {
         await revealJdBrowserForInteractiveFailure({
           executablePath: options.executablePath,

@@ -52,7 +52,7 @@ export async function exportTmallWarehouse(options: WorkflowCollectionDateContex
     const directory = path.join(options.root, "outputs", "tmall-warehouse", "downloads", options.runId);
     await mkdir(directory, { recursive: true });
     await mkdir(config.userDataDir, { recursive: true });
-    const context = await chromium.launchPersistentContext(config.userDataDir, { executablePath: config.executablePath, headless: false, acceptDownloads: true, downloadsPath: directory, args: [`--profile-directory=${config.profileName}`] });
+    const context = await chromium.launchPersistentContext(config.userDataDir, { executablePath: config.executablePath, headless: process.platform === "darwin", acceptDownloads: true, downloadsPath: directory, args: [`--profile-directory=${config.profileName}`] });
     try {
       const page = context.pages()[0] ?? await context.newPage();
       await page.goto(`https://scp.tmall.com/?frameUrl=${encodeURIComponent(tmallWarehouseSource)}#380972.682131.682503`, { waitUntil: "domcontentloaded", timeout: 60_000 });

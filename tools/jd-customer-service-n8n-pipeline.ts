@@ -5,7 +5,7 @@ import { defaultJdChromiumRunLockDirectory } from "../lib/jd/chromium-run-lock";
 import type { validateJdStoreRegistry } from "../lib/jd/store-registry";
 import { launchDedicatedChrome, closeChromeBrowser } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
-import { jdBrowserLaunchMode, isJdManualVerificationFailure, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
+import { allowJdAutomaticVerificationWindow, jdBrowserLaunchMode, isJdManualVerificationFailure, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { isJdManualVerifyWindowOpenError, jdManualVerifyWindowMarkerPath, jdManualVerifyWindowOpenCode } from "../lib/jd/manual-verify-window";
 import { ensureJdStoreAuthenticatedSession, jdLoginGateReason } from "./jd-saved-login";
 import { assertCustomerServiceShop, exportCustomerServiceView, openCustomerServicePage, type CustomerServiceExportCheckpoint } from "./jd-customer-service-export";
@@ -110,7 +110,7 @@ export async function exportCustomerServicePair(input: {
   } finally {
     try { await browser?.close(); }
     finally { if (ownsBrowser) { await closeChromeBrowser(store.browser.debugPort); browserClosed = true; input.onBrowserClosedChange?.(true); } }
-    if (revealVerifyWindowThisRun && browserClosed) {
+    if (allowJdAutomaticVerificationWindow && revealVerifyWindowThisRun && browserClosed) {
       // Only for the operator to clear verification; the run still fails
       // and nothing attaches to this window. Opening it is best effort.
       await revealJdBrowserForInteractiveFailure({ executablePath: store.browser.executablePath,

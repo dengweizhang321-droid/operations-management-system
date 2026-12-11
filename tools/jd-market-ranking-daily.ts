@@ -952,7 +952,7 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
         profileDirectory: store.browser.userDataDir,
         profileName: store.browser.profileName,
         port: store.browser.debugPort, startUrl: "about:blank",
-        headless: false, visible: false, startMinimized: true,
+        headless: process.platform === "darwin", visible: false, startMinimized: true,
         keepWindowHidden: plan.silentNoWindow,
       });
       ownsBrowser = Boolean(launched);

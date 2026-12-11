@@ -1769,7 +1769,7 @@ export async function launchStoreChrome(store: TmallStore, interactiveLogin = fa
     profileName: launchTarget.profileName,
     port: store.browser.debugPort,
     startUrl: TMALL_SELLER_ON_SALE_URL,
-    headless: false,
+    headless: process.platform === "darwin" && !interactiveLogin,
     visible: interactiveLogin,
     startMinimized: !interactiveLogin,
     keepWindowHidden: !interactiveLogin,

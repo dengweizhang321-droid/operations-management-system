@@ -19,7 +19,7 @@ import { connectPlaywrightBrowser, connectPlaywrightJackyunTarget } from "../lib
 import { readJsonFileOr, writeJsonAtomic } from "../lib/jackyun/json-file";
 import { getJdStore } from "../lib/jd/store-registry";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
-import { hasJdInteractivePageGate, isJdInteractiveBrowserFailure, isJdManualVerificationFailure, launchJdWareBrowser, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
+import { allowJdAutomaticVerificationWindow, hasJdInteractivePageGate, isJdInteractiveBrowserFailure, isJdManualVerificationFailure, launchJdWareBrowser, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { parseXlsxFirstSheet } from "../lib/imports/xlsx";
 import { ensureJdStoreAuthenticatedSession, inspectJdLoginPageState, inspectJdSessionSurfaceCounts, isJdLoginSurface } from "./jd-saved-login";
 import { JdWareQueryObservationError, jdWareQueryResponseTimeoutMs, observeJdWareInitialQuery, waitForJdWareLoginSurface, type JdWareQueryDiagnostics } from "./jd-ware-query-observer";
@@ -1391,6 +1391,7 @@ async function main() {
       // Starting Chrome at the target URL created an unobserved first page and
       // a second same-store query before the controlled page was attached.
       startUrl: options.interactiveLogin ? targetUrl : "about:blank",
+      headless: process.platform === "darwin" && !options.interactiveLogin,
       keepWindowHidden: !options.interactiveLogin && !options.visibleRecovery,
     }, options.interactiveLogin);
     ownsBrowser = Boolean(launchResult.launched);
@@ -1495,7 +1496,7 @@ async function main() {
     }
     if (ownsBrowser && !options.interactiveLogin) await closeChromeBrowser(options.port);
   }
-  if (revealInteractiveBrowser) {
+  if (allowJdAutomaticVerificationWindow && revealInteractiveBrowser) {
     try {
       await revealJdBrowserForInteractiveFailure({
         executablePath: options.executablePath,

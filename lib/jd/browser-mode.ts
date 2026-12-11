@@ -1,6 +1,8 @@
-import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../jackyun/cdp-client";
+import { closeChromeBrowser, launchDedicatedChrome, readChromeUserAgent, waitForChrome } from "../jackyun/cdp-client";
 import { defaultJdManualVerifyWindowMarkerPath } from "./chromium-run-lock";
 import { recordJdManualVerifyWindow } from "./manual-verify-window";
+
+export const allowJdAutomaticVerificationWindow = process.platform !== "darwin";
 
 export type JdBrowserLaunchMode = { headless: boolean; visible: boolean; disableExtensions: boolean };
 
@@ -83,16 +85,6 @@ type JdWareBrowserDependencies = Pick<JdBrowserLifecycleDependencies, "closeChro
   readUserAgent: (port: number) => Promise<string>;
 };
 
-async function readChromeUserAgent(port: number) {
-  const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5_000) });
-  if (!response.ok) throw new Error(`读取 Chromium 版本端点失败：HTTP ${response.status}。`);
-  const version = await response.json() as { "User-Agent"?: unknown };
-  if (typeof version["User-Agent"] !== "string" || !version["User-Agent"].trim()) {
-    throw new Error("Chromium 版本端点缺少 User-Agent。");
-  }
-  return version["User-Agent"];
-}
-
 const defaultWareBrowserDependencies: JdWareBrowserDependencies = {
   closeChromeBrowser,
   launchDedicatedChrome,
@@ -100,10 +92,15 @@ const defaultWareBrowserDependencies: JdWareBrowserDependencies = {
 };
 
 export async function launchJdWareBrowser(
-  options: JdInteractiveBrowserOptions,
+  options: JdInteractiveBrowserOptions & { headless?: boolean },
   interactiveLogin: boolean,
   dependencies: JdWareBrowserDependencies = defaultWareBrowserDependencies,
 ) {
+  if (options.headless && !interactiveLogin) {
+    const launched = await dependencies.launchDedicatedChrome({ ...options, ...jdBrowserLaunchMode(false) });
+    if (!launched) throw new Error("京东商品主数据后台任务需要独占店铺浏览器，请先关闭已有实例。");
+    return { launched, replacedHeadless: false };
+  }
   const userAgent = await dependencies.readUserAgent(options.port).catch(() => null);
   const replacingHeadless = typeof userAgent === "string" && /HeadlessChrome/i.test(userAgent);
   if (replacingHeadless) await dependencies.closeChromeBrowser(options.port);

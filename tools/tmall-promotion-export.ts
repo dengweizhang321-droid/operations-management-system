@@ -1908,7 +1908,7 @@ async function launchStoreChrome(store: TmallStore, interactiveLogin = false) {
     profileName: launchTarget.profileName,
     port: store.browser.debugPort,
     startUrl: TMALL_PROMOTION_ENTRY_URL,
-    headless: false,
+    headless: process.platform === "darwin" && !interactiveLogin,
     visible: interactiveLogin,
     startMinimized: !interactiveLogin,
     keepWindowHidden: !interactiveLogin,

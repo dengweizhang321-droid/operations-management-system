@@ -115,6 +115,16 @@ export async function listChromeTargets(port: number): Promise<ChromeTarget[]> {
   return await response.json() as ChromeTarget[];
 }
 
+export async function readChromeUserAgent(port: number) {
+  const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5_000) });
+  if (!response.ok) throw new Error(`读取 Chromium 版本端点失败：HTTP ${response.status}。`);
+  const version = await response.json() as { "User-Agent"?: unknown };
+  if (typeof version["User-Agent"] !== "string" || !version["User-Agent"].trim()) {
+    throw new Error("Chromium 版本端点缺少 User-Agent。");
+  }
+  return version["User-Agent"];
+}
+
 export async function connectChromeBrowser(port: number) {
   const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5_000) });
   if (!response.ok) throw new Error(`读取 Chrome 版本端点失败：HTTP ${response.status}。`);
@@ -271,11 +281,15 @@ export async function launchDedicatedChrome(options: {
   startMinimized?: boolean;
   keepWindowHidden?: boolean;
 }) {
-  try {
-    await listChromeTargets(options.port);
+  const alreadyRunning = await listChromeTargets(options.port).then(() => true, () => false);
+  if (alreadyRunning) {
+    if (process.platform === "darwin" && (options.headless || options.visible)) {
+      const isHeadless = /HeadlessChrome/i.test(await readChromeUserAgent(options.port));
+      if (isHeadless !== Boolean(options.headless)) {
+        throw new Error("专用浏览器已在另一种窗口模式下运行，请先关闭该实例再重试。");
+      }
+    }
     return null;
-  } catch {
-    // Launch below.
   }
   await mkdir(options.profileDirectory, { recursive: true });
   if (options.profileName && !/^(?:Default|Profile [1-9]\d*)$/.test(options.profileName)) {
@@ -295,7 +309,9 @@ export async function launchDedicatedChrome(options: {
   if (options.keepWindowHidden && process.platform === "win32") {
     args.unshift("--window-position=-32000,-32000");
   }
-  if (options.startMinimized || options.keepWindowHidden) {
+  if (process.platform === "darwin" && options.headless && (options.startMinimized || options.keepWindowHidden)) {
+    args.unshift("--window-size=1920,1080");
+  } else if (options.startMinimized || options.keepWindowHidden) {
     args.unshift(
       "--start-minimized",
       "--disable-background-timer-throttling",
