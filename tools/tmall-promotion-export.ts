@@ -831,6 +831,9 @@ async function combinedPageText(page: Page) {
 async function assertStoreIdentity(page: Page, store: TmallStore, surface: "千牛店铺后台" | "阿里妈妈") {
   const url = page.url();
   const text = await combinedPageText(page);
+  if (!text.trim()) {
+    throw new Error(`waiting_login：${store.shopName} ${surface}页面仍在加载中`);
+  }
   if (/login\.taobao\.com|passport|oauth|member\/login/i.test(url)
     || /扫码登录|密码登录|账户登录/.test(text) && !/商品报表|商品数据明细|下载任务管理/.test(text)) {
     throw new Error(`waiting_login：${store.shopName} 独立浏览器尚未登录${surface}，请先人工登录后重试`);
