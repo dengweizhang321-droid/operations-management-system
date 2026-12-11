@@ -9,7 +9,7 @@ export type JdStore = {
   shopName: string;
   shopId: string;
   enabled: boolean;
-  loginMode?: "manual" | "windows_dpapi_credentials";
+  loginMode?: "manual" | "windows_dpapi_credentials" | "macos_workflow_vault";
   promotionInitialStartDate?: string;
   browser: {
     executablePath: string;
@@ -63,7 +63,7 @@ export function validateJdStoreRegistry(parsed: unknown, rootDirectory = project
     assertNoSecrets(store, `stores.${store.storeKey}`);
     if (!store.storeKey?.trim() || !/^[a-z0-9][a-z0-9-]*$/.test(store.storeKey) || !store.accountLabel?.trim() || !store.shopName?.trim() || !/^\d+$/.test(store.shopId ?? "")
       || typeof store.enabled !== "boolean" || store.platform !== "京东" || !store.browser
-      || store.loginMode !== undefined && !["manual", "windows_dpapi_credentials"].includes(store.loginMode)
+      || store.loginMode !== undefined && !["manual", "windows_dpapi_credentials", "macos_workflow_vault"].includes(store.loginMode)
       || !validIsoDate(store.promotionInitialStartDate)
       || typeof store.browser.executablePath !== "string" || !store.browser.executablePath.trim()
       || typeof store.browser.userDataDir !== "string" || !store.browser.userDataDir.trim()

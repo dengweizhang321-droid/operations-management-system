@@ -68,13 +68,13 @@ export function isJdWareProductTargetPage(url: string) {
 }
 
 export async function reopenJdWareTargetAfterAutomatedLogin(input: {
-  authentication: "existing_session" | "windows_dpapi_credentials";
+  authentication: "existing_session" | "windows_dpapi_credentials" | "macos_workflow_vault";
   currentUrl: string;
   queryObserved?: boolean;
   gotoTarget: () => Promise<void>;
   verifyPostNavigation: () => Promise<void>;
 }) {
-  if (input.authentication !== "windows_dpapi_credentials" || isJdWareProductTargetPage(input.currentUrl)) return false;
+  if ((input.authentication !== "windows_dpapi_credentials" && input.authentication !== "macos_workflow_vault") || isJdWareProductTargetPage(input.currentUrl)) return false;
   if (input.queryObserved) throw new Error("waiting_login：登录与首屏查询发生交错，拒绝再次导航商品页，需要人工核验。");
   // JD sometimes completes password login on the merchant home page instead
   // of restoring the originally requested WareList URL. The first navigation
@@ -94,7 +94,7 @@ export type CliOptions = {
   storeKey: string;
   shopName: string;
   shopId: string;
-  loginMode?: "manual" | "windows_dpapi_credentials";
+  loginMode?: "manual" | "windows_dpapi_credentials" | "macos_workflow_vault";
   executablePath: string;
   userDataDirectory: string;
   profileName: string;
@@ -766,7 +766,7 @@ async function openTargetPage(
         });
         // Frame-aware observation continues during application loading; a
         // single immediate DOM sample misses late embedded login surfaces.
-        if (store.loginMode === "windows_dpapi_credentials") {
+        if (store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault") {
           return waitForJdWareQueryOrAutomatedLoginRedirect(
             query,
             login,

@@ -30,16 +30,17 @@ test("store registry resolves and rejects shared browser or download isolation p
 
 test("controlled registry maps all four JD shops to their Chromium profiles", async () => {
   const parsed = JSON.parse(await readFile("config/jd-store-accounts.json", "utf8"));
-  const stores = validateJdStoreRegistry(parsed, "D:/repo", "C:/Users/test/AppData/Local");
+  const stores = validateJdStoreRegistry(parsed, "/repo");
   assert.deepEqual(stores.map(({ shopName, browser }) => [shopName, browser.profileName]), [
     ["志高商用设备旗舰店", "Default"],
-    ["志高商用厨电旗舰店", "Profile 1"],
-    ["志高切肉机旗舰店", "Profile 2"],
-    ["志高商用洗碗机旗舰店", "Profile 3"],
+    ["志高商用厨电旗舰店", "Default"],
+    ["志高切肉机旗舰店", "Default"],
+    ["志高商用洗碗机旗舰店", "Default"],
   ]);
+  assert.equal(new Set(stores.map((item) => item.browser.userDataDir.toLowerCase())).size, 4);
   assert.equal(new Set(stores.map((item) => item.browser.profileDir.toLowerCase())).size, 4);
-  assert.ok(stores.every((item) => /Chromium[\\/]Application[\\/]chrome\.exe$/i.test(item.browser.executablePath)));
-  assert.ok(stores.every((item) => item.loginMode === "windows_dpapi_credentials"));
+  assert.ok(stores.every((item) => item.browser.executablePath === "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+  assert.ok(stores.every((item) => item.loginMode === "macos_workflow_vault"));
   assert.equal(stores.find((item) => item.storeKey === "jd-yiyong-director")?.promotionInitialStartDate, "2026-07-01");
   assert.equal(stores.find((item) => item.storeKey === "jd-maidehao-operator1")?.promotionInitialStartDate, "2026-07-01");
 });

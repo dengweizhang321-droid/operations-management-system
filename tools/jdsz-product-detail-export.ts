@@ -62,7 +62,7 @@ type CliOptions = {
   storeKey: string;
   shopId: string;
   shopName: string;
-  loginMode?: "manual" | "windows_dpapi_credentials";
+  loginMode?: "manual" | "windows_dpapi_credentials" | "macos_workflow_vault";
   startDate: string;
   endDate: string;
   dimension: "SKU" | "SPU";

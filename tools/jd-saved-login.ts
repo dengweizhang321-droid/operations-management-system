@@ -1,5 +1,6 @@
 import type { Frame, Locator, Page } from "playwright-core";
 
+import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { JdStore } from "../lib/jd/store-registry";
 import { readJdRuntimeCredential, type JdRuntimeCredential } from "./jd-secure-credential";
 
@@ -315,6 +316,52 @@ export async function ensureJdStoreAuthenticatedSession(
   }
   if (initialSurface === "pending") {
     throw new JdLoginGateError(`waiting_login：${store.shopName} 登录状态在有界等待后仍无法确认，需要人工检查`, "surface_pending");
+  }
+  if (store.loginMode === "macos_workflow_vault") {
+    try {
+      const vault = await authenticateMacVaultSession(store.storeKey, {
+        launchIfNeeded: false,
+        waitSeconds: 20,
+        afterSubmitWaitSeconds: 35,
+      });
+      if (vault.authentication === "existing_session") {
+        return { status: "authenticated" as const, authentication: "existing_session" as const };
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes("needs_human:challenge_present")) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} 出现验证码或安全验证，需要人工处理`, "challenge_present");
+      }
+      if (msg.includes("needs_human:credential_rejected")) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} 本机加密凭据未被平台接受，请重新配置并人工核验`, "credential_rejected");
+      }
+      if (msg.includes("needs_human:temporarily_locked")) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} 登录操作受限或过于频繁，需要稍后人工检查`, "temporarily_locked");
+      }
+      if (!msg.includes("needs_human:post_submit_unconfirmed")) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} macOS 钥匙串自动登录未完成，请人工检查`, "login_form_missing");
+      }
+      // If JD redirect is still settling after submit, fall through to the bounded surface verification loop below.
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const state = await inspectJdLoginPageState(page);
+      if (state.challengePresent) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} 自动登录后出现验证码或安全验证，需要人工处理`, "challenge_present");
+      }
+      if (state.credentialRejected) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} 本机加密凭据未被平台接受，请重新配置并人工核验`, "credential_rejected");
+      }
+      if (state.temporarilyLocked) {
+        throw new JdLoginGateError(`waiting_login：${store.shopName} 登录操作受限或过于频繁，需要稍后人工检查`, "temporarily_locked");
+      }
+      const surface = await readJdSessionSurface(page);
+      if (surface === "authenticated") {
+        return { status: "authenticated" as const, authentication: "macos_workflow_vault" as const };
+      }
+      await page.waitForTimeout(250);
+    }
+    throw new JdLoginGateError(`waiting_login：${store.shopName} 自动提交后仍未完成登录，可能需要人工安全验证`, "post_submit_unconfirmed");
   }
   if (store.loginMode !== "windows_dpapi_credentials") {
     throw new JdLoginGateError(`waiting_login：${store.shopName} 独立 Chromium 尚未登录，请先人工登录`, "session_absent");

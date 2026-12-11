@@ -4,6 +4,7 @@ import { jdLogisticsSourceUrls } from "../lib/jd/logistics-policy";
 import { jdCustomerServiceWorkflow } from "../lib/jd/customer-service-workflow";
 import type { JdLogisticsSource } from "../lib/inventory/jd-logistics-contract";
 import { autoLoginJdWithWindowsDpapiCredential, inspectJdLoginPageState, waitForJdSessionSurface } from "./jd-saved-login";
+import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import { readJdRuntimeCredential } from "./jd-secure-credential";
 
 const businessFrames: Record<JdLogisticsSource, RegExp> = {
@@ -50,7 +51,7 @@ export function createJdLogisticsSessionGuard(
   } = { login: autoLoginJdWithWindowsDpapiCredential, inspect: inspectJdLoginPageState, load: readJdRuntimeCredential },
 ) {
   let attempted = false;
-  let merchantAuthentication: "existing_session" | "windows_dpapi_credentials" | undefined;
+  let merchantAuthentication: "existing_session" | "windows_dpapi_credentials" | "macos_workflow_vault" | undefined;
   return async (page: Page, kind: JdLogisticsSource): Promise<Frame> => {
     await assertOwner();
     let merchantPhase = !merchantAuthentication;
@@ -92,7 +93,7 @@ export function createJdLogisticsSessionGuard(
       if (businesses.length > 1) fail("BUSINESS_FRAME_AMBIGUOUS");
       if (passports.length) {
         if (logins.length && !attempted) {
-          if (!store.enabled || store.loginMode !== "windows_dpapi_credentials") fail("LOGIN_REQUIRED");
+          if (!store.enabled || (store.loginMode !== "windows_dpapi_credentials" && store.loginMode !== "macos_workflow_vault")) fail("LOGIN_REQUIRED");
           const selected = logins[0];
           attempted = true; // Includes missing/rejected/unknown submission: never resubmit.
           const authorize = async (frame: Frame) => {
@@ -104,26 +105,46 @@ export function createJdLogisticsSessionGuard(
             if (frame !== selected || !isJdLogisticsLoginOrigin(frame.url()) || !(await browserStep(() => page.frames())).includes(frame)
               || ![expectedPortal, ...loginOrigins].includes(origin(page.url()))) fail("LOGIN_ORIGIN_REJECTED");
           };
-          let result;
-          try { result = await dependencies.login(page, store.storeKey, async key => {
-            if (key !== store.storeKey) fail("LOGIN_STORE_MISMATCH");
+          if (store.loginMode === "macos_workflow_vault") {
             await authorize(selected);
-            try { return await dependencies.load(key); } catch { return fail("LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION"); }
-          }, 20_000, authorize); }
-          catch (error) {
-            if (error instanceof Error && /^JD_LOGISTICS_[A-Z_]+$/.test(error.message)) throw error;
-            return fail("LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION");
-          }
-          if (!result.submitted) {
-            if (result.reason === "challenge_present") fail("LOGIN_CHALLENGE_MANUAL_ACTION");
-            if (result.reason === "login_control_ambiguous") fail("LOGIN_CONTROL_AMBIGUOUS");
-            fail("LOGIN_FORM_NOT_READY_MANUAL_ACTION");
+            try {
+              await authenticateMacVaultSession(store.storeKey, {
+                launchIfNeeded: false,
+                waitSeconds: 20,
+                afterSubmitWaitSeconds: 35,
+              });
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : String(error);
+              if (msg.includes("needs_human:challenge_present")) fail("LOGIN_CHALLENGE_MANUAL_ACTION");
+              if (msg.includes("needs_human:credential_rejected")) fail("LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION");
+              if (msg.includes("needs_human:temporarily_locked")) fail("LOGIN_LOCKED_MANUAL_ACTION");
+              if (msg.includes("needs_human:credential_not_ready")) fail("LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION");
+              if (!msg.includes("needs_human:post_submit_unconfirmed")) fail("LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION");
+            }
+          } else {
+            let result;
+            try { result = await dependencies.login(page, store.storeKey, async key => {
+              if (key !== store.storeKey) fail("LOGIN_STORE_MISMATCH");
+              await authorize(selected);
+              try { return await dependencies.load(key); } catch { return fail("LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION"); }
+            }, 20_000, authorize); }
+            catch (error) {
+              if (error instanceof Error && /^JD_LOGISTICS_[A-Z_]+$/.test(error.message)) throw error;
+              return fail("LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION");
+            }
+            if (!result.submitted) {
+              if (result.reason === "challenge_present") fail("LOGIN_CHALLENGE_MANUAL_ACTION");
+              if (result.reason === "login_control_ambiguous") fail("LOGIN_CONTROL_AMBIGUOUS");
+              fail("LOGIN_FORM_NOT_READY_MANUAL_ACTION");
+            }
           }
         }
       } else {
         if (merchantPhase && page.url() === merchantUrl
           && await browserStep(() => (dependencies.surface ?? waitForJdSessionSurface)(page, 0)) === "authenticated") {
-          merchantAuthentication = attempted ? "windows_dpapi_credentials" : "existing_session";
+          merchantAuthentication = attempted
+            ? (store.loginMode === "macos_workflow_vault" ? "macos_workflow_vault" : "windows_dpapi_credentials")
+            : "existing_session";
           merchantPhase = false;
           restoredTarget = false;
           await navigate();

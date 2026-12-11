@@ -200,8 +200,8 @@ test("captures only one signed task-specific JD browser download target", () => 
 test("fails closed for canceled, wrong-guid, stale-cross-store paths, and malformed JD workbooks", () => {
   assert.deepEqual(validateJdWareDownloadProgress("expected", { guid: "expected", state: "canceled" }), { kind: "reject", reason: "download_canceled" });
   assert.deepEqual(validateJdWareDownloadProgress("expected", { guid: "other", state: "completed" }), { kind: "reject", reason: "unexpected_download_guid" });
-  assert.equal(isJdWareDownloadPathInsideStaging("D:\\downloads\\shop-a\\.jd-ware-export-1", "D:\\downloads\\shop-a\\.jd-ware-export-1\\guid"), true);
-  assert.equal(isJdWareDownloadPathInsideStaging("D:\\downloads\\shop-a\\.jd-ware-export-1", "D:\\downloads\\shop-b\\old.xlsx"), false);
+  assert.equal(isJdWareDownloadPathInsideStaging(path.resolve("/downloads/shop-a/.jd-ware-export-1"), path.resolve("/downloads/shop-a/.jd-ware-export-1/guid")), true);
+  assert.equal(isJdWareDownloadPathInsideStaging(path.resolve("/downloads/shop-a/.jd-ware-export-1"), path.resolve("/downloads/shop-b/old.xlsx")), false);
   assert.throws(() => validateJdWareMasterWorkbook(new Uint8Array([0x50, 0x4b, 0x03, 0x04])), /workbook|工作簿|ZIP|解压/i);
   assert.throws(() => validateJdWareMasterWorkbook(jdWareWorkbook([["商品编码", "SKU ID"], ["A", "1"]]), 2), /行数/);
 });
