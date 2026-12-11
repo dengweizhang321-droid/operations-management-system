@@ -42,16 +42,23 @@ Windows 停用后，Mac 上的 AI 助手无法使用 Codex：`/api/ai/pi/skills`
 - `containers/pi-agent/runtime-lock.json`、`build_image.py`：新增 `platforms."linux/arm64"` 以及 `--platform`、`--transport lima`；WSL/amd64 调用不变；`backend/pi_runner/image-inputs.sha256` 同步更新。
 - `tools/mac/lima/`：虚拟机模板和两个初始化脚本。
 - `tools/mac/lima_control.py`、`tools/mac/ai_runtime.py`：Mac 侧控制，带离线单元测试 `tools/mac/test_ai_runtime.py`。
+- 退役只读：`backend/ai_assistant/pi_retirement.py`、管理命令 `pi_retire_host_sessions`；`pi_service` 的列表、详情、事件、下载四条读取路径，`pi_views` 的统一写入拦截，`prompt()` 与工作区控制的直接拦截；前端 `app/ai-pi-agent-view.tsx`、`app/ai-conversation-shell.tsx` 的只读展示。实现中发现：对普通冻结会话发消息，会把它"复活"为新环境代际，而不是报错，所以退役会话必须显式拦截。
+
+## 检查结果
+
+- 镜像构建脚本测试 24 项、Mac 工具测试 21 项通过。
+- Pi 后端全部测试模块：main 共 1200 项，分支共 1260 项（新增退役模块）；两边失败项完全相同，均为 9 项既有问题，无新增。
+- 前端：新增 2 项测试通过；`ai-pi-frontend` 的第 9 项在改动前就失败（既有）。TypeScript 诊断改动前后都是 173 条，无新增；ESLint 改动前后都是 2 条既有错误。
 
 ## 用户决定（2026-12-11）
 
 1. 中转地址 `https://chingsub2api.ccwu.cc` 允许继续使用。
 2. 本次只更新 AI 相关文档；"发布入口改为 Mac 版"另立任务。
-3. 76 个旧 Windows 会话不迁移运行环境。处理方式待定：现有冻结会在界面上同时隐藏历史和文件，与"可查看"的预期不符，需用户重新确认。
+3. 76 个旧 Windows 会话不迁移运行环境，选择"退役只读"（方案 B）：界面上仍可查看历史对话和下载文件，不能继续执行。会话盘点：全部属于同一管理员账号，范围不限；约 30 次真实业务分析（京东志高商用设备旗舰店、直饮机、吉客云），约 9 个有业务价值的文件，其余为功能测试和能力询问。
 
 ## 尚未执行
 
 - 在本机创建正式虚拟机 `teruisi-ai`，构建 arm64 镜像（需下载 Python 基础镜像和 npm 依赖）。
 - `prepare-pi` / `prepare-pandas`，修改 Mac 服务栈（`本机文件/运营系统迁移/` 下的启动与守护脚本），设置模型白名单。
 - 启动门禁：签名探针、pandas 合成自检、`pi_worker --check`。Mac 睡眠唤醒后的时钟、开机自启动。
-- 旧会话处理。
+- 旧会话退役：在本机先看候选，再按确认数执行 `pi_retire_host_sessions`（需另行授权，会写数据库）。

@@ -46,6 +46,8 @@ Pi Agent 位于“AI 对话 → 输入区 Agent”，可在同一页面切换 Ch
 - 启动顺序：虚拟机预检 → pandas 启动、签名探针与合成自检 → Pi Runner 启动与签名探针 → 网关反向隧道 → Django AI reader/writer → `pi_worker --check` → Pi worker。停止倒序，Runner 停止前必须通过停止就绪检查。Mac 服务栈通过 `ai_runtime.django_env()`、`start_pi_worker()`、`stop_pi_worker()` 取得环境与生命周期，不另写一份配置。
 - `AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST` 存于同目录的 `config/ai-settings.json`（`ai_runtime.py set-model-origins`），同时提供给 AI reader 与 writer。
 
+- 原 Windows Runner 的会话无法迁移运行环境，按"退役只读"处理：会话保持 `frozen`（所有写入口和后台清理/预热照旧关闭），另记一条 `environment_retired` 事件；只有原账号、角色与范围仍覆盖原会话时，列表标题、详情、历史事件和文件下载才重新开放，界面标注"已退役·只读"，只提供"新建对话"。退役不调用 Runner、不排队清理、不改写"未知"操作、不删除任何行。普通冻结（权限变化、维护隔离）仍然隐藏。对已退役会话发消息、上传、工作区和"关闭环境"一律拒绝（`pi_environment_retired`）；业务动作只保留取消与核对。执行：先 `python manage.py pi_retire_host_sessions --created-before <切换时间>` 查看候选，再加 `--apply --request-id <标识> --confirm-count <候选数>`；候选集变化或存在排队/执行中的操作时整批拒绝。须在新 Pi worker 启动前执行。
+
 可行性与实施证据见 [Mac AI 运行层](../../mac-ai-runtime-20261211/README.md)。
 
 ## 恢复、资源与保留
