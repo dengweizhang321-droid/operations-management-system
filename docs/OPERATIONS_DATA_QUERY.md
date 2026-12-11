@@ -16,6 +16,8 @@
 - Codex 侧：从环境变量 `TERUISI_CODEX_MCP_TOKEN` 读取，值须与 `CODEX_MCP_TOKEN` 一致。Codex 桌面应用从 Dock/Finder 启动时只继承 launchd 用户环境，须用 `launchctl setenv` 注入（登录时由本机 LaunchAgent 从 `.dev.vars` 读取并注入），注入后重启 Codex 应用生效。只在项目被 Codex 标记为可信时加载项目级 `.codex/config.toml`。
 - 令牌不得打印、提交、写入日志或聊天；轮换时同时更新两侧，改 `.dev.vars` 后须重启 3000 前端 Worker 才生效（属上线动作，须授权）。
 - MCP 以服务身份（管理员、无数据范围限制）执行，只开放注册表中允许 `codex_mcp` surface 的只读工具，每次调用照常写工具审计。
+- 服务身份必须在用户权限中登记为启用的管理员账号（数据范围不限），邮箱为 `mcp-<令牌 SHA-256 十六进制前 24 位>@service.teruisi.local`，显示名“Codex MCP 服务身份”，经 `/api/access-control/users` 由管理员创建并留权限审计。未登记时工具列表可用，但每次调用因工具审计被拒而返回 `audit_unavailable`。
+- 轮换令牌会改变服务身份邮箱：新令牌生效后登记新账号，并停用旧令牌对应的账号。
 
 ## 2. 查询前的固定检查
 
