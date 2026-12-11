@@ -47,9 +47,18 @@ grep -q '^teruisi-pandas:' /etc/subuid || usermod --add-subuids 200000-265535 te
 grep -q '^teruisi-pandas:' /etc/subgid || usermod --add-subgids 200000-265535 teruisi-pandas
 
 # The broker preflight requires cpu/memory/pids (and io/cpuset) delegation.
+# Only a changed delegation restarts the broker account's user manager below:
+# that restart stops rootless Docker and both brokers, so a re-run on a live
+# VM must never trigger it for nothing.
 mkdir -p /etc/systemd/system/user@.service.d
-printf '[Service]\nDelegate=cpu cpuset io memory pids\n' > /etc/systemd/system/user@.service.d/delegate.conf
-systemctl daemon-reload
+delegate='[Service]
+Delegate=cpu cpuset io memory pids'
+restart_user_manager=0
+if [ "$(cat /etc/systemd/system/user@.service.d/delegate.conf 2>/dev/null)" != "$delegate" ]; then
+  printf '%s\n' "$delegate" > /etc/systemd/system/user@.service.d/delegate.conf
+  systemctl daemon-reload
+  restart_user_manager=1
+fi
 
 # Ubuntu 24.04 restricts unprivileged user namespaces; allow only rootlesskit.
 cat > /etc/apparmor.d/usr.bin.rootlesskit <<'EOF'
@@ -65,11 +74,35 @@ EOF
 systemctl reload apparmor.service || systemctl restart apparmor.service
 
 loginctl enable-linger teruisi-pandas
-systemctl restart user@1000.service || true
+if [ "$restart_user_manager" = 1 ] || [ ! -S /run/user/1000/bus ]; then
+  systemctl restart user@1000.service || true
+fi
 for _ in $(seq 1 40); do [ -S /run/user/1000/bus ] && break; sleep 0.25; done
 [ -S /run/user/1000/bus ] || { echo "teruisi-pandas user manager not running" >&2; exit 1; }
 controllers=$(cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.controllers)
 for c in cpu memory pids; do
   case " $controllers " in *" $c "*) ;; *) echo "controller $c not delegated" >&2; exit 1;; esac
 done
+
+# Pi preparation (tools/pi_agent_prepare_runtime.py LINUX_PREPARE) stages under
+# ~/.cache without creating its parent; WSL images had it, cloud images do not.
+install -d -o teruisi-pandas -g teruisi-pandas -m 0700 /home/teruisi-pandas/.cache
+
+# The pandas unit (written later by pandas_runner.install_linux) sets
+# PrivateTmp=yes. In a systemd *user* unit that needs a user namespace, and
+# Ubuntu 24.04's apparmor_restrict_unprivileged_userns puts it under the
+# unprivileged_userns profile, which denies connect() to the rootless Docker
+# socket ("Failed name lookup - disconnected path"), so the broker's own
+# preflight fails. WSL kernels run without AppArmor, so this never showed
+# there. Turn off only PrivateTmp for this one unit; the host-wide userns
+# restriction stays on.
+install -d -m 0755 /etc/systemd/user/teruisi-pandas.service.d
+cat > /etc/systemd/user/teruisi-pandas.service.d/10-lima-apparmor.conf <<'EOF'
+# Lima/Ubuntu 24.04: PrivateTmp in a user unit creates a user namespace that the
+# apparmor unprivileged_userns profile denies Docker socket access from.
+[Service]
+PrivateTmp=no
+EOF
+chmod 0644 /etc/systemd/user/teruisi-pandas.service.d/10-lima-apparmor.conf
+systemctl --machine=teruisi-pandas@ --user daemon-reload
 echo '{"status":"root_provisioned"}'
