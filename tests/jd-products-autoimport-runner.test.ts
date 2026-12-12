@@ -17,6 +17,7 @@ import {
   jdProductsAutoimportPlanDateHeader,
   jdProductsAutoimportRuleKeyHeader,
   jdProductsAutoimportSourcesHeader,
+  jdDailyGapWindow,
   jdProductsHelperRequestError,
   jdProductsSources,
   parseJdProductsAutoimportTaskHeaders,
@@ -397,6 +398,39 @@ test("京东商品自动导入：本月只缺昨天一天时 sku_daily 仍能按
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents[0]?.status, "imported", JSON.stringify(sourceEvents[0]));
   assert.equal(sourceEvents[0]?.batchId, "batch-spu-yesterday");
+});
+
+test("京东商品自动导入：缺口窗口为截至昨天 45 天，跨月缺口按月拆开并从最近的补起", async () => {
+  // Regression: 2026-10-30/31 stayed missing because the old window restarted on the 1st.
+  const h = harness();
+  const s = store();
+  const now = new Date("2026-12-14T10:00:00+08:00");
+  assert.deepEqual(jdDailyGapWindow(now), { startDate: "2026-10-30", endDate: "2026-12-13" });
+  const missing = new Set(["2026-10-30", "2026-10-31", "2026-11-01", "2026-12-13"]);
+  const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+  const build = (options: MultiStoreOptions) => {
+    const batchId = `batch-${options.startDate}`;
+    for (const date of allDates(options.startDate, options.endDate)) missing.delete(date);
+    batches.set(batchId, { rowCount: 3, dataset: "sku_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
+    return completedItem("jd_sku_daily", options, { batchId });
+  };
+  const { run, calls } = fakeRun([build, build, build]);
+  const coverage = (async (input) => {
+    const url = new URL(String(input));
+    const startDate = url.searchParams.get("startDate")!;
+    const endDate = url.searchParams.get("endDate")!;
+    const dates = allDates(startDate, endDate);
+    return Response.json({
+      dimension: "sku", dataset: "sku_daily", requestedPeriod: { startDate, endDate },
+      coverage: { actualDates: dates.filter((date) => !missing.has(date)), missingDates: dates.filter((date) => missing.has(date)), truncated: false },
+    });
+  }) as typeof fetch;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
+    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run, now, request: withVerify(coverage, s, batches),
+  });
+  assert.deepEqual(calls.map(({ startDate, endDate }) => [startDate, endDate]),
+    [["2026-12-13", "2026-12-13"], ["2026-11-01", "2026-11-01"], ["2026-10-30", "2026-10-31"]]);
+  assert.equal(result.outcome, "finished");
 });
 
 test("京东商品自动导入：导入后重读覆盖仍有缺口时算失败，不算完成", async () => {

@@ -610,7 +610,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": 23
       },
       "sources": [
         "product_daily",
@@ -640,7 +640,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": 23
       },
       "sources": [
         "product_daily",
@@ -670,7 +670,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": 23
       },
       "sources": [
         "product_daily",
@@ -700,7 +700,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": 23
       },
       "sources": [
         "product_daily",
@@ -730,7 +730,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": 23
       },
       "sources": [
         "product_daily",
@@ -760,7 +760,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": 23
       },
       "sources": [
         "product_daily",

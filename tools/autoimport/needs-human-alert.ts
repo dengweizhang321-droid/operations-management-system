@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Immutable helper resource, not the mutable project root: build-worker-helper.mjs
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 // In dev/test (unbundled), this module's own URL is its real location under
 // tools/autoimport/, so the relative path resolves to the real tools/ script.
 const alertScript = fileURLToPath(new URL("../n8n-manual-action-alert.ps1", import.meta.url));
+const macAlertScript = path.join(path.dirname(alertScript), "needs-human-alert-mac.mjs");
 
 export type NeedsHumanTask = { ruleKey: string; planDate: string; logicalRunId: string; attemptId: string };
 type ReportEvent = { kind: string; outcome?: string; errorClass?: string };
@@ -17,9 +19,10 @@ export type AlertSpawn = (command: string, args: readonly string[], options: {
 export type NeedsHumanAlertDependencies = {
   spawn?: AlertSpawn;
   log?: (message: string) => void;
+  platform?: NodeJS.Platform;
 };
 
-/** Spawn only. PS1 owns names, reason text, identity checks and the durable
+/** Spawn only. The alert script (Mac: needs-human-alert-mac.mjs, Windows: PS1) owns names, reason text, identity checks and the durable
  * sending/sent/unknown dedup state; no webhook credentials or TS state files.
  * This async signature stays compatible with the existing reporter wrapper,
  * but never waits for the child to start or exit. */
@@ -37,9 +40,10 @@ export async function notifyNeedsHuman(task: NeedsHumanTask, event: ReportEvent,
       ruleKey: task.ruleKey, planDate: task.planDate, logicalRunId: task.logicalRunId,
       attemptId: task.attemptId, errorClass: event.errorClass ?? "UNKNOWN_REASON",
     }), "utf8").toString("base64");
-    const child = (deps.spawn ?? spawn)("pwsh.exe", [
-      "-NoProfile", "-NonInteractive", "-File", alertScript, "-TaskQueue", "-Execute", "-PayloadBase64", payload,
-    ], { windowsHide: true, stdio: "ignore" });
+    const [command, args] = (deps.platform ?? process.platform) === "darwin"
+      ? [process.execPath, [macAlertScript, "--payload-base64", payload, "--execute"]] as const
+      : ["pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", alertScript, "-TaskQueue", "-Execute", "-PayloadBase64", payload]] as const;
+    const child = (deps.spawn ?? spawn)(command, args, { windowsHide: true, stdio: "ignore" });
     child.once("error", logFailure);
     child.once("close", (code, signal) => { if (code !== 0 || signal) logFailure(); });
     child.unref();

@@ -38,6 +38,8 @@
 
 每次发送前读取当前 dws 技能。私人提醒通过 `dws profile list`、`dws contact user get-self` 与 `dws contact user search` 动态交叉核验：当前唯一组织账号应为“佛山市登荣科技有限公司”的“邓伟章”，搜索结果唯一且 userId 与本人一致；再用 `dws chat bot search` 唯一核验“志高助手”，以 `dws chat message send-by-bot --users <动态核验的本人userId>` 投递，绝不同时传 `--group`。群通知仍须动态唯一核验群标题、机器人及其已安装可用。不得在工作流或通知正文持久保存/暴露 userId、robotCode、凭据；身份、机器人或会话不能唯一确认时停止外发并在当前任务说明未投递，不回退群或其他个人。未经确认不得发送试探性消息。
 
+Mac 上任务表的人工协助提醒由 `tools/needs-human-alert-mac.mjs` 发送，身份核验、正文和“每次尝试最多发一条”与原 PowerShell 版一致；`--check` 只核验收件人和机器人，不发送。投递结果记入 `~/Library/Application Support/TeruisiMac/needs-human-alert/alerts.jsonl`，不含收件人标识。
+
 消息使用简短脱敏摘要：工作流/店铺名称、上海时间、业务日期范围、整体结果，以及适用的回查结果、剩余缺口或人工下一步。技术细节仅保留排障必要的 workflow/execution 标识，不发送 Cookie、Token、账号标识、本机路径、用户 ID 或原始业务数据。
 
 ## 核验示例
