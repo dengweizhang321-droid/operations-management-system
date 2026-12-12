@@ -3,7 +3,10 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { marketItem } from "../lib/market/cache-payload-validators";
-import { FILL_CANDIDATE_PAGE_SIZE, fetchJdImages, readFillCandidates, type JdMarketImageFillResult } from "../lib/market/jd-image-fill";
+import {
+  collectJdPageImages, FILL_CANDIDATE_PAGE_SIZE, fetchJdImages, fillMissingImagesOnOpenPage, installMarketImageCapture,
+  jdMarketRankingPageUrl, readFillCandidates, type JdMarketImageFillResult,
+} from "../lib/market/jd-image-fill";
 import { fillMissingImagesBestEffort } from "../tools/jd-market-ranking-daily";
 
 function rankingItem(overrides: Record<string, unknown> = {}) {
@@ -79,6 +82,73 @@ test("JD image fetch stops after three consecutive empty batches and at the dead
   assert.equal(deadlineState.stoppedEarly, true);
 });
 
+test("page images need an explicit SKU key and a JD main image; SPU rows and shop links are ignored", () => {
+  const { images } = collectJdPageImages({ data: { list: [
+    { skuId: 100001, skuImg: "//img11.360buyimg.com/n1/jfs/a.jpg" },
+    { spuId: 100002, imgUrl: "//img11.360buyimg.com/n1/jfs/b.jpg" },
+    { skuId: "100003", imgUrl: "https://example.com/n1/c.jpg" },
+    { skuId: "100004", link: "//img11.360buyimg.com/n1/jfs/d.jpg" },
+  ] } });
+  assert.deepEqual([...images], [["100001", "https://img11.360buyimg.com/n5/jfs/a.jpg"]]);
+});
+
+function fakeRankingPage(evaluate: (arg: { ids: string[]; requestHeaders: Record<string, string> }) => unknown, url = jdMarketRankingPageUrl) {
+  const listeners: Array<(response: unknown) => void> = [];
+  const visited: string[] = [];
+  return {
+    visited,
+    emit(endpoint: string, body: unknown, headers: Record<string, string> = {}) {
+      for (const listener of listeners) listener({ url: () => endpoint, status: () => 200, headers: () => ({ "content-type": "application/json" }),
+        request: () => ({ headers: () => headers }), text: async () => JSON.stringify(body) });
+    },
+    on: (_event: string, listener: (response: unknown) => void) => { listeners.push(listener); },
+    url: () => url,
+    goto: async (target: string) => { visited.push(target); },
+    mainFrame: () => ({ evaluate: async (_fn: unknown, arg: { ids: string[]; requestHeaders: Record<string, string> }) => evaluate(arg), waitForTimeout: async () => undefined }),
+  };
+}
+function fillBackend(skus: string[]) {
+  const posted: Array<{ skuCode: string; imageUrl: string }> = [];
+  const request = async (_url: unknown, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json({ items: skus.map((skuCode) => ({ category: "商用洗碗机", scope: "pop", rankingDimension: "SKU", skuCode })), pagination: { page: 1, pageSize: 1000, pageCount: 1, total: skus.length } });
+    const { fills } = JSON.parse(String(init.body)) as { fills: typeof posted };
+    posted.push(...fills);
+    return Response.json({ result: { entriesFilled: fills.length, snapshotsFilled: 0, skipped: 0 } });
+  };
+  return { posted, request };
+}
+
+test("image fill stays on the current ranking page, uses its own images first and asks the image API for the rest", async () => {
+  const asked: string[][] = [];
+  const page = fakeRankingPage(({ ids, requestHeaders }) => { asked.push(ids); assert.equal(requestHeaders.uuid, "page-uuid"); assert.equal(requestHeaders.cookie, undefined); return keyedBody(ids); });
+  installMarketImageCapture(page as never);
+  page.emit("https://szgateway.jd.com/api/lowcode/industryTop/indProductRank/list.ajax", { data: [{ skuId: "100001", imgUrl: "//img10.360buyimg.com/n1/jfs/page.jpg" }, { skuId: "999999", imgUrl: "//img10.360buyimg.com/n1/jfs/other.jpg" }] });
+  page.emit("https://jdsz.jd.com/sz/api/common/user.ajax", { name: "x" }, { uuid: "page-uuid", cookie: "secret" });
+  const backend = fillBackend(["100001", "100002"]);
+  const result = await fillMissingImagesOnOpenPage(page as never, planIdentity, { baseUrl: planIdentity.baseUrl, request: backend.request });
+  assert.deepEqual(page.visited, []);
+  assert.deepEqual(asked, [["100002"]]);
+  assert.deepEqual(backend.posted.map(({ skuCode, imageUrl }) => [skuCode, imageUrl]), [
+    ["100001", "https://img10.360buyimg.com/n5/jfs/page.jpg"], ["100002", "https://img10.360buyimg.com/n5/jfs/100002.jpg"]]);
+  assert.equal(result.source?.pageResponses, 1);
+  assert.equal(result.source?.imageApi, 1);
+  assert.ok(!JSON.stringify(result.source).includes("secret"));
+});
+
+test("an image API failure keeps earlier images and is reported; a redirect to login stops a standalone run", async () => {
+  const skus = Array.from({ length: 60 }, (_, index) => String(200000 + index));
+  let batch = 0;
+  const page = fakeRankingPage(({ ids }) => { batch += 1; if (batch === 2) throw new Error("HTTP 403"); return keyedBody(ids); });
+  const backend = fillBackend(skus);
+  const result = await fillMissingImagesOnOpenPage(page as never, planIdentity, { baseUrl: planIdentity.baseUrl, request: backend.request });
+  assert.equal(backend.posted.length, 50);
+  assert.equal(result.source?.imageApiError, "HTTP 403");
+  assert.equal(result.truncated, true);
+
+  const login = fakeRankingPage(() => { throw new Error("must not ask"); }, "https://passport.jd.com/new/login.aspx");
+  await assert.rejects(fillMissingImagesOnOpenPage(login as never, planIdentity, { baseUrl: planIdentity.baseUrl, request: fillBackend(skus).request }), /waiting_login/);
+});
+
 const planIdentity = { baseUrl: "http://127.0.0.1:3000", shopId: "shop-1", shopName: "店铺" };
 
 test("daily image fill turns every failure into a warning and never throws", async () => {
@@ -94,7 +164,7 @@ test("daily image fill turns every failure into a warning and never throws", asy
   assert.deepEqual("result" in ok ? ok.result : null, result);
   assert.equal(received!.store, planIdentity);
   assert.equal(received!.options.baseUrl, planIdentity.baseUrl);
-  assert.equal(received!.options.maxSkus, 5_000);
+  assert.equal(received!.options.maxSkus, 10_000);
   assert.equal(received!.options.delayMs, 500);
 
   const failed = await fillMissingImagesBestEffort({} as never, planIdentity, { requestDelayMs: 500 }, {

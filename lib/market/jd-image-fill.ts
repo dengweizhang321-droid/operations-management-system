@@ -5,7 +5,19 @@ import { normalizeJdMarketRepairImageUrl, type MarketImageFillCandidate, type Ma
 
 // Shared by tools/jd-market-image-repair.ts and tools/jd-market-ranking-daily.ts. It must stay free of
 // module-URL based path lookups so the immutable Worker helper bundle can include it.
-const targetUrl = "https://jdsz.jd.com/szweb/view/industry/industry-product-rank-temp.html?sz=%2Fszweb%2Fsz%2Fview%2FindustryMarket%2FproductRanks.html";
+/** The only supported ranking page. JD retired industry-product-rank-temp.html on 2026-09-15. */
+export const jdMarketRankingPageUrl = "https://jdsz.jd.com/szweb/view/industry/industry-top.html";
+
+export function isJdMarketRankingPageUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.hostname === "jdsz.jd.com"
+      && url.pathname === "/szweb/view/industry/industry-top.html"
+      && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
 
 export type MarketImageCacheRequest = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -20,10 +32,16 @@ export type JdMarketImageFillResult = {
   snapshotsFilled: number;
   skippedIdentityCount: number;
   truncated: boolean;
+  /** Where images came from, plus the shape of the page's own APIs; never contains response values. */
+  source?: JdMarketImageSourceReport;
 };
 
+export type JdMarketImageEndpoint = { endpoint: string; status: number; imageCount: number; keys: string[] };
+export type JdMarketImageSourceReport = { pageResponses: number; imageApi: number; imageApiError: string; endpoints: JdMarketImageEndpoint[] };
+
 const FILL_POST_BATCH_SIZE = 200;
-export const JD_MARKET_IMAGE_FILL_MAX_SKUS = 5_000;
+/** Above the 2026-12 backlog (about 8,200): candidates keep a fixed order, so a lower cap could starve the tail. */
+export const JD_MARKET_IMAGE_FILL_MAX_SKUS = 10_000;
 /** Each page recomputes the candidate set server-side, so keep the number of calls small. */
 export const FILL_CANDIDATE_PAGE_SIZE = 1_000;
 const JD_MARKET_IMAGE_FILL_DEADLINE_MS = 10 * 60_000;
@@ -77,9 +95,7 @@ async function applyFills(baseUrl: string, fills: MarketImageFillMapping[], requ
 }
 
 export async function assertStoreIdentity(page: Page, expected: { shopId: string; shopName: string }) {
-  // Product ranking rows also contain mall links after their data finishes
-  // loading. Only the signed-in shop link in the page header is authoritative.
-  const links = page.locator('.user-info .shop-name a[href*="mall.jd.com/index-"]').filter({ visible: true });
+  const links = page.locator('a[href*="mall.jd.com/index-"]').filter({ visible: true });
   await links.first().waitFor({ state: "visible", timeout: 30_000 });
   const candidates: Array<{ href: string | null; text: string }> = [];
   for (let index = 0; index < await links.count(); index += 1) {
@@ -89,100 +105,69 @@ export async function assertStoreIdentity(page: Page, expected: { shopId: string
   return assertJdProductDetailStoreIdentity(parseJdProductDetailStoreIdentity(candidates), expected);
 }
 
-async function ensureSkuDimension(frame: Frame) {
-  const surface = frame.locator("#sz-old-version").filter({ visible: true });
-  await surface.first().waitFor({ state: "visible", timeout: 30_000 });
-  if (await surface.count() !== 1) throw new Error("京东商品榜单受控业务容器不唯一");
-  const controls = surface.first().locator(".jmtd-base-input-top").filter({ visible: true });
-  await controls.first().waitFor({ state: "visible", timeout: 30_000 });
-  if (await controls.count() < 3) throw new Error("京东商品榜单筛选控件不完整");
-  if ((await controls.nth(0).innerText()).trim() === "SKU") return;
-  await controls.nth(0).click();
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const options = surface.first().locator(".jmtd-dropdown-option").filter({ visible: true }).filter({ hasText: /^SKU$/ });
-    if (await options.count() === 1 && await options.first().click({ timeout: 3_000, force: true }).then(() => true).catch(() => false)) return;
-    await frame.waitForTimeout(100);
-  }
-  throw new Error("京东商品榜单无法精确切换到 SKU 维度");
+type PageImageCapture = { images: Map<string, string>; endpoints: Map<string, JdMarketImageEndpoint>; headers: Record<string, string>; pending: Set<Promise<void>> };
+const pageImageCaptures = new WeakMap<object, PageImageCapture>();
+const replayableHeaderNames = new Set(["accept", "p-pin", "user-mnp", "user-mup", "uuid", "x-requested-with"]);
+const MAX_CAPTURED_BODY_BYTES = 5 * 1024 * 1024;
+const MAX_CAPTURED_ENDPOINTS = 30;
+
+/** SKU -> main image pairs found in one JSON body. Only explicit SKU keys count, never SPU or generic ids. */
+export function collectJdPageImages(body: unknown) {
+  const images = new Map<string, string>();
+  const keys = new Set<string>();
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 12 || !value || typeof value !== "object") return;
+    if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+    const row = value as Record<string, unknown>;
+    let image = "";
+    for (const [key, item] of Object.entries(row)) {
+      if (keys.size < 60) keys.add(key.slice(0, 40));
+      if (!image && typeof item === "string" && /img|image|pic|photo/i.test(key)) image = normalizeJdMarketRepairImageUrl(item);
+      visit(item, depth + 1);
+    }
+    const skuId = String(row.skuId ?? row.skuID ?? row.sku ?? row.skuCode ?? "").trim();
+    if (image && /^\d{5,20}$/.test(skuId)) images.set(skuId, image);
+  };
+  visit(body, 0);
+  return { images, keys: [...keys] };
 }
 
-async function captureSkuHeaders(page: Page) {
-  let networkState: { headers: Record<string, string>; url: string } | null = null;
-  let imageHeaders: Record<string, string> | null = null;
-  const replayableHeaderNames = new Set(["accept", "p-pin", "user-mnp", "user-mup", "uuid", "x-requested-with"]);
-  page.on("request", (request) => {
-    const replayableHeaders = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => replayableHeaderNames.has(name.toLowerCase())));
-    if (/\/sz\/api\/industry\/getImageURL\.ajax/.test(request.url())) {
-      imageHeaders = replayableHeaders;
-      return;
-    }
-    if (/\/sz\/api\/industryMarket\/getProductBillBoardDealData\.ajax/.test(request.url())
-      && new URL(request.url()).searchParams.get("unitType") === "1") {
-      networkState = { url: request.url(), headers: replayableHeaders };
-    }
-  });
-  await page.addInitScript(() => {
-    const target = window as typeof window & { __teruisiImageRepairRank?: { headers: Record<string, string>; url: string } };
-    const rawOpen = XMLHttpRequest.prototype.open;
-    const invokeOpen = rawOpen as unknown as (
-      this: XMLHttpRequest,
-      method: string,
-      url: string | URL,
-      async?: boolean,
-      username?: string | null,
-      password?: string | null,
-    ) => void;
-    const rawHeader = XMLHttpRequest.prototype.setRequestHeader;
-    const rawSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function (
-      method: string,
-      url: string | URL,
-      async?: boolean,
-      username?: string | null,
-      password?: string | null,
-    ) {
-      (this as XMLHttpRequest & { __teruisiUrl?: string }).__teruisiUrl = String(url);
-      return async === undefined
-        ? invokeOpen.call(this, method, url)
-        : invokeOpen.call(this, method, url, async, username, password);
-    };
-    XMLHttpRequest.prototype.setRequestHeader = function (...args: Parameters<XMLHttpRequest["setRequestHeader"]>) {
-      const request = this as XMLHttpRequest & { __teruisiHeaders?: Record<string, string> };
-      (request.__teruisiHeaders ??= {})[args[0]] = args[1];
-      return rawHeader.apply(this, args as never);
-    };
-    XMLHttpRequest.prototype.send = function (...args: Parameters<XMLHttpRequest["send"]>) {
-      const request = this as XMLHttpRequest & { __teruisiUrl?: string; __teruisiHeaders?: Record<string, string> };
-      if (/\/sz\/api\/industryMarket\/getProductBillBoardDealData\.ajax/.test(request.__teruisiUrl ?? "") && request.__teruisiHeaders) {
-        target.__teruisiImageRepairRank = { headers: { ...request.__teruisiHeaders }, url: request.__teruisiUrl! };
+/** Passively records what the ranking page itself loads. Call once, before the first navigation. */
+export function installMarketImageCapture(page: Pick<Page, "on">) {
+  if (pageImageCaptures.has(page)) return;
+  const capture: PageImageCapture = { images: new Map(), endpoints: new Map(), headers: {}, pending: new Set() };
+  pageImageCaptures.set(page, capture);
+  page.on("response", (response) => {
+    const work = (async () => {
+      const url = new URL(response.url());
+      if (url.protocol !== "https:" || !/(^|\.)jd\.com$/.test(url.hostname) || !/\.ajax$|\/api\//.test(url.pathname)
+        || !/json|javascript|text\/plain/i.test(response.headers()["content-type"] ?? "")) return;
+      if (url.hostname === "jdsz.jd.com" && url.pathname.startsWith("/sz/api/")) {
+        capture.headers = Object.fromEntries(Object.entries(response.request().headers())
+          .filter(([name]) => replayableHeaderNames.has(name.toLowerCase())));
       }
-      return rawSend.apply(this, args as never);
-    };
+      const text = await response.text();
+      if (text.length > MAX_CAPTURED_BODY_BYTES) return;
+      const found = collectJdPageImages(JSON.parse(text) as unknown);
+      for (const [skuId, imageUrl] of found.images) capture.images.set(skuId, imageUrl);
+      const endpoint = `${url.hostname}${url.pathname}`;
+      if (capture.endpoints.has(endpoint) || capture.endpoints.size < MAX_CAPTURED_ENDPOINTS) {
+        capture.endpoints.set(endpoint, { endpoint, status: response.status(),
+          imageCount: Math.max(found.images.size, capture.endpoints.get(endpoint)?.imageCount ?? 0), keys: found.keys });
+      }
+    })().catch(() => undefined);
+    capture.pending.add(work);
+    void work.finally(() => capture.pending.delete(work));
   });
-  await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
-  let frame = page.frames().find((candidate) => /productRanks\.html/.test(candidate.url()));
-  if (!frame) throw new Error("未找到京东商品榜单业务框架");
-  await ensureSkuDimension(frame);
-  let state: { headers: Record<string, string>; url: string } | null = null;
-  for (let attempt = 0; attempt < 300 && (!state || !imageHeaders); attempt += 1) {
-    state = await frame.evaluate(() => (window as typeof window & { __teruisiImageRepairRank?: { headers: Record<string, string>; url: string } }).__teruisiImageRepairRank ?? null).catch(() => null) ?? networkState;
-    if (!state || !imageHeaders) await frame.waitForTimeout(100);
-  }
-  if (!state || !imageHeaders || new URL(state.url, targetUrl).searchParams.get("unitType") !== "1") {
-    await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
-    frame = page.frames().find((candidate) => /productRanks\.html/.test(candidate.url()));
-    if (!frame) throw new Error("重新加载后未找到京东商品榜单业务框架");
-    await ensureSkuDimension(frame);
-    state = null;
-    networkState = null;
-    imageHeaders = null;
-    for (let attempt = 0; attempt < 300 && (!state || !imageHeaders); attempt += 1) {
-      state = await frame.evaluate(() => (window as typeof window & { __teruisiImageRepairRank?: { headers: Record<string, string>; url: string } }).__teruisiImageRepairRank ?? null).catch(() => null) ?? networkState;
-      if (!state || !imageHeaders) await frame.waitForTimeout(100);
-    }
-  }
-  if (!state || !imageHeaders || new URL(state.url, targetUrl).searchParams.get("unitType") !== "1") throw new Error("未捕获到京东商品榜单 SKU 与图片原生请求头");
-  return { headers: imageHeaders, frame };
+}
+
+/** Stays on the ranking page the caller already verified; only a standalone run navigates and verifies here. */
+async function ensureRankingPage(page: Page, expectedStore: { shopId: string; shopName: string }) {
+  if (isJdMarketRankingPageUrl(page.url())) return;
+  installMarketImageCapture(page);
+  await page.goto(jdMarketRankingPageUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  if (!isJdMarketRankingPageUrl(page.url())) throw new Error("waiting_login：京东商智行业榜单未打开，店铺登录可能已失效，请先登录后再补图");
+  await assertStoreIdentity(page, expectedStore);
 }
 
 export function recordValue(value: unknown): Record<string, unknown> | null {
@@ -238,10 +223,12 @@ type FetchJdImagesOptions = {
   deadlineAt?: number;
   /** Out-parameter: set when the loop stopped before every SKU was asked about. */
   state?: { stoppedEarly: boolean };
+  /** Out-parameter: filled batch by batch, so a later failure does not lose earlier images. */
+  images?: Map<string, string>;
 };
 
 export async function fetchJdImages(frame: Pick<Frame, "evaluate" | "waitForTimeout">, skuIds: string[], headers: Record<string, string>, options: FetchJdImagesOptions = {}) {
-  const images = new Map<string, string>();
+  const images = options.images ?? new Map<string, string>();
   const requestedBatchSize = Number(process.env.JD_MARKET_IMAGE_REPAIR_BATCH_SIZE ?? 50);
   const batchSize = Number.isInteger(requestedBatchSize) && requestedBatchSize >= 1 && requestedBatchSize <= 50 ? requestedBatchSize : 50;
   let emptyInARow = 0;
@@ -316,10 +303,29 @@ export async function fillMissingImagesOnOpenPage(
   const { items, truncated: candidatesTruncated } = await readFillCandidates(baseUrl, maxSkus, options.request);
   if (!items.length) return emptyFillResult({ truncated: candidatesTruncated });
   const skuIds = [...new Set(items.map((candidate) => candidate.skuCode))];
-  const { headers, frame } = await captureSkuHeaders(page);
-  await assertStoreIdentity(page, expectedStore);
+  await ensureRankingPage(page, expectedStore);
+  const capture = pageImageCaptures.get(page);
+  await Promise.race([Promise.allSettled([...capture?.pending ?? []]), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+  const wanted = new Set(skuIds);
+  const images = new Map([...capture?.images ?? []].filter(([skuId]) => wanted.has(skuId)));
+  const source: JdMarketImageSourceReport = { pageResponses: images.size, imageApi: 0, imageApiError: "", endpoints: [...capture?.endpoints.values() ?? []] };
   const state = { stoppedEarly: false };
-  const images = await fetchJdImages(frame, skuIds, headers, { delayMs: options.delayMs, tolerateEmptyBatches: true, deadlineAt, state });
+  const remaining = skuIds.filter((skuId) => !images.has(skuId));
+  if (remaining.length) {
+    const fetched = new Map<string, string>();
+    try {
+      const headers = { accept: "application/json, text/plain, */*", "x-requested-with": "XMLHttpRequest", ...capture?.headers };
+      await fetchJdImages(page.mainFrame(), remaining, headers, { delayMs: options.delayMs, tolerateEmptyBatches: true, deadlineAt, state, images: fetched });
+    } catch (error) {
+      // Keep the images the page already showed; the failure stays visible in the report.
+      state.stoppedEarly = true;
+      source.imageApiError = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200);
+    }
+    for (const skuId of remaining) {
+      const imageUrl = fetched.get(skuId);
+      if (imageUrl) { images.set(skuId, imageUrl); source.imageApi += 1; }
+    }
+  }
   const fills: MarketImageFillMapping[] = items.flatMap((candidate) => {
     const imageUrl = images.get(candidate.skuCode);
     return imageUrl ? [{
@@ -338,5 +344,6 @@ export async function fillMissingImagesOnOpenPage(
     snapshotsFilled: applied.snapshotsFilled,
     skippedIdentityCount: applied.skipped,
     truncated: candidatesTruncated || state.stoppedEarly,
+    source,
   };
 }

@@ -245,8 +245,8 @@ test("JD image repair aborts an in-flight cache poll with an explicit interrupti
   });
 });
 
-test("JD image repair verifies the signed-in header shop instead of ranking-row mall links", async () => {
+test("JD image repair uses the current ranking page and verifies the shop before any ranking rows load", async () => {
   const runner = await readFile(new URL("../lib/market/jd-image-fill.ts", import.meta.url), "utf8");
-  assert.match(runner, /\.user-info \.shop-name a\[href\*=\"mall\.jd\.com\/index-\"\]/);
-  assert.match(runner, /await assertStoreIdentity\(page, expectedStore\);[\s\S]*await fetchJdImages\(frame, skuIds, headers,/);
+  assert.doesNotMatch(runner, /industry-product-rank-temp\.html\?/);
+  assert.match(runner, /await page\.goto\(jdMarketRankingPageUrl[\s\S]*await assertStoreIdentity\(page, expectedStore\);[\s\S]*await ensureRankingPage\(page, expectedStore\);[\s\S]*await fetchJdImages\(page\.mainFrame\(\), remaining, headers,/);
 });
