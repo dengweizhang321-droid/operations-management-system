@@ -21,7 +21,8 @@ from sales.auth import Principal
 
 from .annotation_runtime import FAILURE_MESSAGES, blocked_until, record_failure, record_success, record_unknown_expirations, retry_snapshot
 from . import annotation_activity
-from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, build_job_items, record_human_reviews,
+from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_SIMILAR, build_job_items,
+    previous_image_result, record_human_reviews,
     record_selected_reviews)
 from teruisi_backend.automation_drain import AdmissionClosed, deployed_runtime, read_gate
 from .errors import MarketApiError
@@ -1385,6 +1386,7 @@ def _set_cloud_run(payload: dict[str, object], principal: Principal) -> dict[str
     return control_result(state == "running", quarantined)
 
 
+SIMILAR_IMAGE_REASON = "画面与上一张主图一致，沿用其结果："
 ACTIVE_JOB_STATUSES = ["queued", "running", "failed"]
 # Must match INTERNAL_ANNOTATION_PRINCIPAL in lib/market/django-annotation-scheduled.ts.
 INTERNAL_ANNOTATION_RUNNER_EMAIL = "market-annotation-runner@teruisi.internal"
@@ -1780,6 +1782,7 @@ def _claim_job_item(
             "recognitionMode": "price_only" if fixed_segment else "full", "receivedAt": iso(received_at),
             "recordedAt": iso(timezone.now()), "lockWaitMs": round(lock_wait_ms, 3),
             "candidateSelectionMs": round(selection_ms, 3), "admissionElapsedMs": round((time.perf_counter()-started)*1000, 3)})
+    previous = previous_image_result(item, prompt, fixed_segment) if executor == "cloud" else None
     issued_at = timezone.now()
     if (item.lease_expires_at < issued_at + timedelta(seconds=MIN_CLAIM_BUDGET_SECONDS)
         or (executor == "cloud" and coordinator_token and run.lease_expires_at <= issued_at)):
@@ -1805,6 +1808,9 @@ def _claim_job_item(
             "sourceImageUrl": item.source_image_url,
             "imageCache": {"objectKey": cache.object_key, "contentSha256": cache.content_sha256,
                            "mimeType": cache.mime_type, "sizeBytes": cache.size_bytes} if cache else None,
+            "previousImage": {"itemId": previous[0].id, "sourceImageUrl": previous[1].source_url,
+                              "imageCache": {"objectKey": previous[1].object_key, "contentSha256": previous[1].content_sha256,
+                                             "mimeType": previous[1].mime_type, "sizeBytes": previous[1].size_bytes}} if previous else None,
             "imageCandidates": (
                 [{"source": "imgzone", "url": item.source_image_url}]
                 if item.source_image_url
@@ -1916,6 +1922,23 @@ def _complete_job_item(payload: dict[str, object], principal: Principal) -> dict
         _refresh_job(item.job_id)
         return {"ok": True, "failed": True, "failureCode": failure_code}
     result = payload.get("result")
+    reused_item_id = _text(payload.get("reusedItemId", ""), "reusedItemId", 128)
+    if reused_item_id:
+        # The values always come from this database, never from the Worker.
+        reuse_prompt = MarketAnnotationPromptVersion.objects.get(id=job.prompt_version_id)
+        reuse_fixed = _fixed_segment(item, reuse_prompt)
+        previous = previous_image_result(item, reuse_prompt, reuse_fixed, source_id=reused_item_id)
+        if result is not None or previous is None:
+            raise _error("可沿用的上一张主图结果已变化", code="version_conflict", status=409)
+        source = previous[2]
+        result = {"segment": reuse_fixed or source.ai_segment, "imagePriceCents": source.ai_image_price_cents,
+                  "priceType": source.ai_price_type, "priceLowCents": source.ai_price_low_cents,
+                  "priceHighCents": source.ai_price_high_cents, "confidenceBps": source.ai_confidence_bps,
+                  "reason": (source.ai_reason if source.ai_reason.startswith(SIMILAR_IMAGE_REASON) else SIMILAR_IMAGE_REASON + source.ai_reason)[:1_000],
+                  "rawDigest": source.ai_raw_digest, "resolvedImageUrl": item.source_image_url,
+                  "imageSource": source.image_source, "timing": payload.get("timing", {})}
+        if not reuse_fixed:
+            item.reviewed_by = MODEL_REUSE_SIMILAR
     if not isinstance(result, dict):
         raise _error("标注结果必须是对象")
     if "price_type" in result or "image_price_yuan" in result:
@@ -2020,7 +2043,7 @@ def _complete_job_item(payload: dict[str, object], principal: Principal) -> dict
                              version=F("version") + 1, updated_at=timezone.now())
     _audit(principal, "market_annotation_model_completed", "market_annotation_execution", job.id, {},
            {"itemId": item.id, "attemptId": _digest(token), "attemptCount": item.attempt_count, "recognitionMode": "price_only" if fixed_segment else "full",
-            "reusedCount": reused, "timing": timing, "receivedAt": iso(received_at),
+            "reusedCount": reused, "previousImageItemId": reused_item_id, "timing": timing, "receivedAt": iso(received_at),
             "resultRecordedAt": iso(timezone.now()), "lockWaitMs": lock_wait_ms})
     # All months publish together. Rollback leaves the original lease valid for replaying
     # the same completion payload; the caller must never re-run the model to retry this write.

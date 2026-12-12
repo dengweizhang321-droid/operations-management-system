@@ -34,7 +34,9 @@ MODEL_IMAGE_FIELDS = ("category", "image_content_sha256")
 # the same image, prompt and model. They are never a human review.
 MODEL_REUSE_FULL = "model_same_image"
 MODEL_REUSE_PRICE = "model_same_image_price"
-MODEL_REUSE_MARKERS = (MODEL_REUSE_FULL, MODEL_REUSE_PRICE)
+# The image file changed but the Worker found the same picture content.
+MODEL_REUSE_SIMILAR = "model_similar_image"
+MODEL_REUSE_MARKERS = (MODEL_REUSE_FULL, MODEL_REUSE_PRICE, MODEL_REUSE_SIMILAR)
 MODEL_RESULT_STATUSES = ("review_pending", "approved", "committed", "rejected")
 MODEL_RESULT_FIELDS = ("ai_segment", "ai_image_price_cents", "ai_price_type", "ai_price_low_cents", "ai_price_high_cents",
     "ai_confidence_bps", "ai_reason", "ai_raw_digest", "resolved_image_url", "image_source")
@@ -200,6 +202,58 @@ def _model_results(prompt, model_id, executor, local_model_name):
     return any_result, full_result
 
 
+class _SavedResult:
+    """An earlier item read as a model result, with its saved human corrections applied."""
+    def __init__(self, item):
+        corrected = item.status in {"approved", "committed"} and _human(item.reviewed_by) and item.reviewed_price_type
+        for field in MODEL_RESULT_FIELDS:
+            setattr(self, field, getattr(item, field))
+        if corrected:
+            self.ai_segment = item.reviewed_segment or item.ai_segment
+            for suffix in ("image_price_cents", "price_type", "price_low_cents", "price_high_cents"):
+                setattr(self, "ai_" + suffix, getattr(item, "reviewed_" + suffix))
+
+
+def _previous_results(image_filter, prompt):
+    """Latest result of the exact same SKU and image, whatever prompt or model produced it.
+
+    User rule (2026-12-13): an unchanged image of the same SKU is never recognized
+    again, so replacing the prompt or the model does not re-run known images. A
+    segment the current prompt no longer offers, or a rejected latest result, still
+    needs a new recognition. Drafts of deleted or cancelled jobs do not count.
+    """
+    archived = MarketAnnotationJob.objects.filter(category=prompt.category, status__in=["deleted", "cancelled"])
+    rows = MarketAnnotationItem.objects.filter(image_filter, category=prompt.category, status__in=MODEL_RESULT_STATUSES,
+        ai_segment__in=[s for s in prompt.segments_json if s]).exclude(image_content_sha256="").exclude(
+            ~Q(status="committed"), job_id__in=archived.values("id"))
+    return {_key(row, IMAGE_FIELDS): row for row in _latest(rows, IMAGE_FIELDS, "updated_at") if row.status != "rejected"}
+
+
+def previous_image_result(item, prompt, fixed_segment, *, source_id=""):
+    """(item, cache, result) of this SKU's previous image, or None when it cannot be reused.
+
+    The caller compares both pictures; only a match may copy the result. A rejected
+    latest result, an unusable segment or an unprovable no-price claim is never offered.
+    source_id pins the item that was offered, so a newer row cannot swap the source.
+    """
+    archived = MarketAnnotationJob.objects.filter(category=prompt.category, status__in=["deleted", "cancelled"])
+    source = MarketAnnotationItem.objects.filter(**{field: getattr(item, field) for field in IDENTITY_FIELDS},
+        status__in=MODEL_RESULT_STATUSES).exclude(ai_segment="").exclude(
+        image_content_sha256__in=["", item.image_content_sha256]).exclude(
+        ~Q(status="committed"), job_id__in=archived.values("id"))
+    source = (source.filter(pk=source_id) if source_id else source.order_by("-updated_at", "pk")).first()
+    if source is None or source.status == "rejected":
+        return None
+    result = _SavedResult(source)
+    if not fixed_segment and result.ai_segment not in prompt.segments_json:
+        return None
+    if not result.ai_price_type or (result.ai_price_type == "明确无标价" and (
+            not result.ai_reason or (result.ai_confidence_bps or 0) < 9000)):
+        return None
+    cache = MarketImageCache.objects.filter(content_sha256=source.image_content_sha256, status="ready").order_by("source_url").first()
+    return (source, cache, result) if cache else None
+
+
 def _bounded_context(rows, prompt):
     identity_filter = _predicate((_key(row) for row in rows), IDENTITY_FIELDS)
     snapshot_filter = _predicate(((*_key(row), row.period_end[:7]) for row in rows), (*IDENTITY_FIELDS, "month"))
@@ -225,7 +279,8 @@ def _bounded_context(rows, prompt):
         image_filter, category=prompt.category).exclude(image_content_sha256="")}
     blocked = {_key(row, IMAGE_FIELDS): row for row in _latest(MarketAnnotationItem.objects.filter(
         image_filter, category=prompt.category, status="failed", attempt_count__gte=3).exclude(image_content_sha256=""), IMAGE_FIELDS, "updated_at")}
-    return snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked
+    previous = _previous_results(image_filter, prompt)
+    return snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous
 
 
 def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
@@ -242,7 +297,7 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
     items = []
     model_any, model_full = _model_results(prompt, model_id, executor, local_model_name)
     while rows := list(islice(iterator, PLANNING_CHUNK_SIZE)):
-        snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked = _bounded_context(rows, prompt)
+        snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous = _bounded_context(rows, prompt)
         for row in rows:
             if len(items) >= limit:
                 return items
@@ -281,10 +336,14 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
                 and history.reviewed_image_price_cents is not None)
             reused = bool(valid_segment and history and (formal_price or no_price))
             # Same category, image, prompt and model already has a model result:
-            # copy it instead of paying for the same recognition again.
+            # copy it instead of paying for the same recognition again. Otherwise the
+            # same SKU with the same image reuses its latest result from any prompt or model.
             model_source = None
             if not reused:
                 model_source = (model_any if valid_segment else model_full).get((row.category, image_hash))
+                earlier = None if model_source else previous.get(key)
+                if earlier:
+                    model_source = _SavedResult(earlier)
             if failed and model_source is None and (not reused or not history.reviewed_at or failed.updated_at >= history.reviewed_at):
                 # A later untrusted/sentinel row must not reopen an exhausted
                 # identity. Only a resolved later result that needs no new model
