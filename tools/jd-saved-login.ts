@@ -69,21 +69,37 @@ async function visibleCandidates(locator: Locator, limit = 20) {
   return candidates;
 }
 
+/**
+ * Only a login page JD actually displays can report a gate. Business pages may
+ * quote the same words (chat records, product names), and JD's logistics login
+ * carries a hidden phone-login frame with "获取验证码" in it.
+ */
 async function inspectFrameState(frame: Frame): Promise<JdLoginPageState> {
   return frame.evaluate(() => {
-    const visible = (element: Element) => {
-      const rect = element.getBoundingClientRect();
-      const style = element.ownerDocument.defaultView?.getComputedStyle(element);
-      return rect.width > 2 && rect.height > 2 && style?.display !== "none" && style?.visibility !== "hidden";
+    // A frame under display:none has a zero-sized viewport.
+    if (!["https://passport.jd.com", "https://passport.shop.jd.com"].includes(location.origin)
+      || window.innerWidth < 3 || window.innerHeight < 3) {
+      return { challengePresent: false, credentialRejected: false, temporarilyLocked: false };
+    }
+    // Object methods on purpose: tsx wraps `const visible = () => …` in
+    // `__name(…)`, which does not exist in the page and throws there.
+    const { visible, fieldName } = {
+      visible(element: Element) {
+        const rect = element.getBoundingClientRect();
+        const style = element.ownerDocument.defaultView?.getComputedStyle(element);
+        return rect.width > 2 && rect.height > 2 && style?.display !== "none" && style?.visibility !== "hidden";
+      },
+      fieldName(input: HTMLInputElement) {
+        return [
+          input.type,
+          input.name,
+          input.id,
+          input.getAttribute("autocomplete"),
+          input.getAttribute("placeholder"),
+          input.getAttribute("aria-label"),
+        ].filter(Boolean).join(" ");
+      },
     };
-    const fieldName = (input: HTMLInputElement) => [
-      input.type,
-      input.name,
-      input.id,
-      input.getAttribute("autocomplete"),
-      input.getAttribute("placeholder"),
-      input.getAttribute("aria-label"),
-    ].filter(Boolean).join(" ");
     const text = String(document.body?.innerText ?? "");
     const challengePresent = /验证码|短信验证|短信验证码|动态验证码|安全验证|安全校验|人机验证|滑块验证|请.{0,8}(?:滑动|拖动)|访问验证/.test(text)
       || Array.from(document.querySelectorAll("iframe")).some((element) => visible(element)

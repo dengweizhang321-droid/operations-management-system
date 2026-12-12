@@ -20,8 +20,6 @@ const esbuild = createRequire(require.resolve("tsx/package.json"))("esbuild") as
   transformSync(source: string, options: Record<string, unknown>): { code: string };
 };
 const pageMethods = new Set(["evaluate", "evaluateHandle", "evaluateAll", "$eval", "$$eval", "waitForFunction", "addInitScript"]);
-/** Known broken and not fixed yet. Must stay accurate: a fixed entry fails too. */
-const unfixed: string[] = ["tools/jd-saved-login.ts"];
 
 /** Names that tsx wraps inside callbacks this source sends to the page. */
 function wrappedInPage(source: string, loader: "ts" | "tsx") {
@@ -59,7 +57,7 @@ test("no callback sent to a page contains a function that tsx wraps in __name", 
       if (wrappedInPage(source, entry.endsWith("x") ? "tsx" : "ts").length) affected.push(file);
     }
   }
-  assert.deepEqual(affected.sort(), unfixed, "use object methods for helpers inside page callbacks");
+  assert.deepEqual(affected, [], "use object methods for helpers inside page callbacks");
 });
 
 const chrome = process.env.CHROME_PATH ?? [
