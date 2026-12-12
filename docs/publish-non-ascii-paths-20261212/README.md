@@ -1,6 +1,6 @@
 # Mac 发布漏同步中文路径文件（2026-12-12）
 
-状态：已提交分支 `codex/publish-non-ascii-paths`，未合并、未上线。
+状态：已合并到 `main`；上线以 `MAC-PUBLISHED.json` 回执为准。
 
 ## 现象与原因
 
