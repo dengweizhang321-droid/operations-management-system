@@ -151,6 +151,10 @@ class LayoutTests(unittest.TestCase):
         layout = stack_layout.Layout(Path("/a/app"), Path("/p"), Path("/s"), Path("/t"), Path("/h"))
         env = layout.helper_env({"PATH": "/bin"})
         self.assertEqual(env, {"PATH": "/bin", "TERUISI_MAC_APP_ROOT": "/a/app", "TERUISI_MAC_SUPPORT_DIR": "/t"})
+        proxied = {"PATH": "/bin", **{key: "x" for key in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "NODE_USE_ENV_PROXY")}}
+        self.assertEqual(layout.helper_env(proxied), env)
 
     def test_no_machine_specific_absolute_paths_in_scripts(self):
         for path in HERE.iterdir():
