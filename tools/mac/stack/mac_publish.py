@@ -109,6 +109,14 @@ def git_output(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def git_paths(repo: Path, *args: str) -> list[str]:
+    """`git ls-files` names, verbatim. Without -z git quotes non-ASCII names
+    ("\\346\\234..."), no such file exists, and the file was never published."""
+    res = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", *args],
+                         capture_output=True, encoding="utf-8", check=True)
+    return [name for name in res.stdout.split("\0") if name]
+
+
 def read_receipt() -> dict:
     if PUBLISHED_RECEIPT.is_file():
         try:
@@ -151,16 +159,13 @@ def check_helper_idle() -> tuple[bool, str]:
 
 
 def list_outer_source_files(include_dirty: bool) -> list[str]:
-    tracked = git_output(OUTER_REPO, "ls-files").splitlines()
-    files = list(tracked)
+    files = git_paths(OUTER_REPO)
     if include_dirty:
-        untracked = git_output(OUTER_REPO, "ls-files", "--others", "--exclude-standard").splitlines()
-        files.extend(untracked)
+        files += git_paths(OUTER_REPO, "--others", "--exclude-standard")
     result = []
     seen = set()
     for rel in files:
-        rel = rel.strip()
-        if not rel or rel in seen or is_protected(rel):
+        if rel in seen or is_protected(rel):
             continue
         seen.add(rel)
         if (OUTER_REPO / rel).is_file():
