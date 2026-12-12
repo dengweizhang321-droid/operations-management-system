@@ -68,6 +68,7 @@ test("Challenge, rejection and lock fail before credentials", async () => {
     const f = fixture();
     await assert.rejects(ensureAlimamaLogin(f.page, store, f.identity, {
       inspect: async () => ({ ...clean, [flag]: true }),
+      challengeSettleMs: 0,
       login: async () => { assert.fail("must not read credentials"); },
     }), /人工验证/);
   }
@@ -215,6 +216,7 @@ test("停止自动登录时附带可区分命中项的脱敏取证，且不泄�
   const f = fixture();
   // A real challenge and a business-page wording match must not look alike.
   const error = await ensureAlimamaLogin(f.page, store, f.identity, {
+    challengeSettleMs: 0,
     inspect: async () => ({
       challengePresent: true, credentialRejected: false, temporarilyLocked: false,
       findings: [{ index: 2, safeOriginPath: "https://one.alimama.com/index.html", rules: ["challenge.body"] }],
@@ -370,4 +372,41 @@ test("Login page counts as settled only after its last reload", async () => {
   assert.equal(await waitForAlimamaLoginSettled(page([main, login]), { stableMs: 150, pollMs: 10, timeoutMs: 2_000 }), "settled");
   assert.ok(Date.now() - started >= reloadAt + 150);
   assert.equal(await waitForAlimamaLoginSettled(page([main]), { stableMs: 20, pollMs: 5, timeoutMs: 60 }), "timeout");
+});
+
+test("A challenge that passes by itself neither stops the login nor lets credentials through meanwhile", async () => {
+  const f = fixture();
+  const challenged = { ...clean, challengePresent: true };
+  let inspections = 0;
+  await ensureAlimamaLogin(f.page, store, f.identity, {
+    inspect: async () => ++inspections <= 3 ? challenged : clean,
+    wait: async () => {},
+    login: async () => {
+      assert.equal(inspections, 4);
+      f.state.attempts++;
+      f.state.authenticated = true;
+      return { attempted: true, submitted: true, reason: "submitted" };
+    },
+  });
+  assert.equal(f.state.attempts, 1);
+});
+
+test("A lasting challenge stops without credentials or a session reset", async () => {
+  const f = fixture();
+  await assert.rejects(ensureAlimamaLogin(f.page, store, async () => { throw new Error("shop_identity_mismatch"); }, {
+    inspect: async () => ({ ...clean, challengePresent: true }),
+    challengeSettleMs: 60,
+    mismatchSettleMs: 0,
+    wait: () => new Promise((resolve) => setTimeout(resolve, 10)),
+    login: async () => { assert.fail("must not read credentials"); },
+    resetWrongSession: async () => { assert.fail("must not clear the session"); },
+  }), TmallAlimamaLoginInspectionError);
+});
+
+test("Challenge-like wording on a page that proves the store identity does not stop the run", async () => {
+  const f = fixture(); f.state.authenticated = true;
+  await ensureAlimamaLogin(f.page, store, f.identity, {
+    inspect: async () => ({ ...clean, challengePresent: true }),
+    login: async () => { assert.fail("must not login"); },
+  });
 });

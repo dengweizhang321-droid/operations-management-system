@@ -1,7 +1,7 @@
 import type { Page } from "playwright-core";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
-import { autoLoginTmallWithWindowsDpapiCredential, inspectTmallLoginPageState, TmallAlimamaLoginInspectionError } from "./tmall-saved-login";
+import { autoLoginTmallWithWindowsDpapiCredential, inspectTmallLoginPageState, TmallAlimamaLoginInspectionError, trackTmallChallenge } from "./tmall-saved-login";
 
 // Inspection payload and its error live in the leaf module so the helper
 // pipeline can `instanceof` them without eagerly loading this file.
@@ -96,6 +96,7 @@ export async function ensureAlimamaLogin(
     macVaultLogin?: typeof authenticateMacVaultSession;
     resetWrongSession?: (page: Page) => Promise<void>;
     mismatchSettleMs?: number;
+    challengeSettleMs?: number;
     waitForLoginSettled?: typeof waitForAlimamaLoginSettled;
   } = {},
 ) {
@@ -107,10 +108,13 @@ export async function ensureAlimamaLogin(
   let submitted = false;
   let loginSettleChecked = false;
   let mismatchSince: number | null = null;
+  const challengePersisted = trackTmallChallenge(options.challengeSettleMs);
   do {
     if (!trustedAlimamaLoginUrl(page.url())) throw new Error("waiting_login：阿里妈妈登录页面来源未经许可");
     const state = await inspect(page);
-    if (state.challengePresent || state.credentialRejected || state.temporarilyLocked) {
+    // A challenge that has not settled yet never stops a page that already
+    // proves the store identity, but it does block every credential step below.
+    if (challengePersisted(state.challengePresent) || state.credentialRejected || state.temporarilyLocked) {
       // Attribution is attached to the same inspection that decided to stop.
       // The page is never re-read after the fact: it may already have changed.
       // Message text is unchanged so existing matchers keep working.
@@ -132,6 +136,10 @@ export async function ensureAlimamaLogin(
       }
     } catch (error) {
       if (!(error instanceof Error) || !/^(waiting_login|shop_identity_mismatch)/.test(error.message)) throw error;
+      if (state.challengePresent) {
+        await pause();
+        continue;
+      }
       if (!error.message.startsWith("shop_identity_mismatch")) mismatchSince = null;
       if (error.message.startsWith("shop_identity_mismatch")) {
         const resetStoreKey = wrongSessionResets.get(page.context());
@@ -170,7 +178,7 @@ export async function ensureAlimamaLogin(
       }
     }
     const frames = page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true));
-    if (needsLogin && !submitted && frames.length) {
+    if (needsLogin && !submitted && !state.challengePresent && frames.length) {
       const isAutomatedLogin = store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault";
       if (!isAutomatedLogin || attempts.has(page.context())) {
         throw new Error("waiting_login：阿里妈妈自动登录不可用或本轮已尝试，请人工登录");
@@ -190,10 +198,13 @@ export async function ensureAlimamaLogin(
           for (const frame of frames) {
             if (typeof frame.evaluate !== "function") continue;
             await frame.evaluate(() => {
-              const visible = (el: Element) => {
-                const rect = el.getBoundingClientRect();
-                const style = window.getComputedStyle(el);
-                return rect.width > 2 && rect.height > 2 && style.display !== "none" && style.visibility !== "hidden";
+              // Object method on purpose: see probeLoginFrame in tmall-saved-login.ts.
+              const { visible } = {
+                visible(el: Element) {
+                  const rect = el.getBoundingClientRect();
+                  const style = window.getComputedStyle(el);
+                  return rect.width > 2 && rect.height > 2 && style.display !== "none" && style.visibility !== "hidden";
+                },
               };
               const hasVisiblePassword = Array.from(document.querySelectorAll('input[type="password"]')).some(visible);
               if (hasVisiblePassword) return;

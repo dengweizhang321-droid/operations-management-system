@@ -19,6 +19,7 @@ import {
   autoLoginTmallWithSavedBrowserCredentials,
   autoLoginTmallWithWindowsDpapiCredential,
   inspectTmallLoginPageState,
+  trackTmallChallenge,
 } from "./tmall-saved-login";
 import {
   hasExactTmallImportVerification,
@@ -1838,6 +1839,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
       }
     }
   }
+  const challengePersisted = trackTmallChallenge();
   try {
     await waitUntil(60_000, async () => {
       const text = await combinedPageText(page);
@@ -1849,7 +1851,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
         if (loginState.credentialRejected) {
           throw new Error(`waiting_login：${store.shopName} 本机加密凭据未被平台接受，请重新配置凭据并人工核验`);
         }
-        if (loginState.challengePresent
+        if (challengePersisted(loginState.challengePresent)
           || /安全验证|人机验证|短信验证码|动态验证码|滑块验证/.test(text)) {
           throw new Error(`waiting_login：${store.shopName} 自动登录后出现验证码或安全验证，需要人工处理`);
         }

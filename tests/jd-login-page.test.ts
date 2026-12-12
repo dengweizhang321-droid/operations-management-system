@@ -9,7 +9,7 @@ import { jdCustomerServiceWorkflow } from "../lib/jd/customer-service-workflow";
 import type { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import { captureJdLoginFailure, waitForJdLoginPageReady } from "../tools/jd-login-page";
 import { createJdLogisticsSessionGuard } from "../tools/jd-logistics-session";
-import { autoLoginJdWithWindowsDpapiCredential, ensureJdStoreAuthenticatedSession } from "../tools/jd-saved-login";
+import { autoLoginJdWithWindowsDpapiCredential, ensureJdStoreAuthenticatedSession, inspectJdLoginPageState } from "../tools/jd-saved-login";
 
 const chrome = process.env.CHROME_PATH ?? [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -132,4 +132,33 @@ test("shared JD vault login waits for readiness before its only submission and r
   }) as unknown as VaultLogin));
   assert.deepEqual(result, { status: "authenticated", authentication: "macos_workflow_vault" });
   assert.deepEqual(order, ["ready", "submit"]);
+});
+
+test("JD login gates are read from displayed JD login pages only", browserTest, async t => {
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  const phoneLogin = "https://passport.jd.com/common/mobile/loginPage";
+  const bodies = {
+    [loginUrl]: `<input id="loginname"><input type="password"><button>登录</button>`,
+    [phoneLogin]: `<input placeholder="请输入验证码"><button>获取验证码</button>`,
+    "https://wl.jdl.com/login": `<p>京东物流</p><iframe src="${loginUrl}"></iframe><div style="display:none"><iframe src="${phoneLogin}"></iframe></div>`,
+    "https://shop.jd.com/chat": "<p>客户：提示密码错误、操作频繁，验证码也收不到</p>",
+    "https://passport.jd.com/slider": "<p>请拖动滑块完成安全验证</p>",
+    "https://passport.jd.com/rejected": "<p>账号名与密码不匹配，请重新输入</p>",
+    "https://passport.jd.com/locked": "<p>登录过于频繁，请稍后再试</p>",
+  } as Record<string, string>;
+  await context.route("**/*", route => {
+    const body = bodies[route.request().url()];
+    return body === undefined ? route.abort() : route.fulfill({ contentType: "text/html; charset=utf-8", body });
+  });
+  const page = await context.newPage();
+  const gates = async (url: string) => {
+    await page.goto(url);
+    return Object.entries(await inspectJdLoginPageState(page)).filter(([, present]) => present).map(([name]) => name);
+  };
+  for (const url of [loginUrl, "https://wl.jdl.com/login", "https://shop.jd.com/chat"]) assert.deepEqual(await gates(url), [], url);
+  assert.deepEqual(await gates("https://passport.jd.com/slider"), ["challengePresent"]);
+  assert.deepEqual(await gates("https://passport.jd.com/rejected"), ["credentialRejected"]);
+  assert.deepEqual(await gates("https://passport.jd.com/locked"), ["temporarilyLocked"]);
 });

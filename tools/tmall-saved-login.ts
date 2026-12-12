@@ -80,20 +80,26 @@ type LoginFrameProbe = {
 
 async function probeLoginFrame(frame: Frame, action: "probe" | "submit" | "switch_password_mode" = "probe"): Promise<LoginFrameProbe> {
   return frame.evaluate((requestedAction) => {
-    const visible = (element: Element) => {
-      const rect = element.getBoundingClientRect();
-      const view = element.ownerDocument.defaultView;
-      const style = view?.getComputedStyle(element);
-      return rect.width > 2 && rect.height > 2 && style?.visibility !== "hidden" && style?.display !== "none";
+    // Object methods on purpose: tsx wraps `const visible = () => …` in
+    // `__name(…)`, which does not exist in the page and throws there.
+    const { visible, fieldName } = {
+      visible(element: Element) {
+        const rect = element.getBoundingClientRect();
+        const view = element.ownerDocument.defaultView;
+        const style = view?.getComputedStyle(element);
+        return rect.width > 2 && rect.height > 2 && style?.visibility !== "hidden" && style?.display !== "none";
+      },
+      fieldName(input: HTMLInputElement) {
+        return [
+          input.type,
+          input.name,
+          input.id,
+          input.getAttribute("autocomplete"),
+          input.getAttribute("placeholder"),
+          input.getAttribute("aria-label"),
+        ].filter(Boolean).join(" ");
+      },
     };
-    const fieldName = (input: HTMLInputElement) => [
-      input.type,
-      input.name,
-      input.id,
-      input.getAttribute("autocomplete"),
-      input.getAttribute("placeholder"),
-      input.getAttribute("aria-label"),
-    ].filter(Boolean).join(" ");
     const bodyText = String(document.body?.innerText ?? "");
     // Rule ids only. The three challenge sources are indistinguishable once
     // OR-ed, which made a real captcha and a business-page wording match look
@@ -106,11 +112,6 @@ async function probeLoginFrame(frame: Frame, action: "probe" | "submit" | "switc
       && /captcha|verify|challenge|punish/i.test(element.getAttribute("src") ?? ""))) {
       challengeRules.push("challenge.iframe");
     }
-    if (Array.from(document.querySelectorAll("input")).some((input) => visible(input)
-      && /captcha|verify|challenge|验证码|校验码|动态码/i.test(fieldName(input)))) {
-      challengeRules.push("challenge.input");
-    }
-    const challengePresent = challengeRules.length > 0;
     const inputs = Array.from(document.querySelectorAll("input")).filter(visible);
     const password = inputs.find((input) => String(input.type).toLowerCase() === "password"
       || /pass|密码/i.test(fieldName(input)));
@@ -121,6 +122,13 @@ async function probeLoginFrame(frame: Frame, action: "probe" | "submit" | "switc
     const passwordModeControls = Array.from(document.querySelectorAll('button,a,[role="button"],[role="tab"]'))
       .filter(visible)
       .filter((element) => ["密码登录", "账号密码登录"].includes(String(element.textContent ?? "").replace(/\s+/g, "").trim()));
+    // The ordinary SMS login tab has a code field too. It is not a challenge
+    // while the page still offers its one way back to the password form.
+    const smsLoginTab = !password && passwordModeControls.length === 1;
+    if (!smsLoginTab && inputs.some((input) => /captcha|verify|challenge|验证码|校验码|动态码/i.test(fieldName(input)))) {
+      challengeRules.push("challenge.input");
+    }
+    const challengePresent = challengeRules.length > 0;
     if (requestedAction === "switch_password_mode") {
       if (passwordModeControls.length === 1) (passwordModeControls[0] as HTMLElement).click();
       return {
@@ -265,6 +273,19 @@ export async function inspectTmallLoginPageState(page: Pick<Page, "frames">): Pr
     temporarilyLocked: combined.temporarilyLocked || state.temporarilyLocked,
     findings: combined.findings,
   }), { challengePresent: false, credentialRejected: false, temporarilyLocked: false, findings });
+}
+
+/** Taobao can show a silent risk-check frame that passes by itself within
+ * seconds, so a challenge only counts once it has stayed this long. */
+export const tmallChallengeSettleMs = 5_000;
+
+/** Feed it every inspection; true once the challenge has persisted. */
+export function trackTmallChallenge(settleMs = tmallChallengeSettleMs) {
+  let since: number | null = null;
+  return (present: boolean) => {
+    since = present ? since ?? Date.now() : null;
+    return since !== null && Date.now() - since >= settleMs;
+  };
 }
 
 /**
