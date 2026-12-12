@@ -179,6 +179,70 @@ test("首次下载页无列表请求时只重载一次，仍须通过身份守�
   assert.equal(listener, undefined);
 });
 
+const listRequest = (csrfId: string) => ({
+  url: () => `https://bpcommon.alimama.com/commonapi/report/async/findPage.json?csrfId=${csrfId}&loginPointId=${csrfId}-point`,
+}) as Request;
+const navigationRequest = (url: string, navigation = true) => ({ url: () => url, isNavigationRequest: () => navigation }) as unknown as Request;
+
+/** Fake download-list page: `onEnter` and `onIdentity` emit requests per round. */
+function identifierPage(onEnter: (round: number, emit: (request: Request) => void) => void,
+  onIdentity: (round: number, emit: (request: Request) => void) => void = () => {}) {
+  let url = "about:blank";
+  let listener: ((request: Request) => void) | undefined;
+  const waiters: Array<{ matches: (request: Request) => boolean; resolve: (request: Request) => void }> = [];
+  const state = { rounds: 0, identities: 0, attached: () => listener !== undefined };
+  const emit = (request: Request) => {
+    listener?.(request);
+    for (const waiter of waiters) if (waiter.matches(request)) waiter.resolve(request);
+  };
+  const enter = async () => { onEnter(++state.rounds, emit); };
+  const page = {
+    url: () => url,
+    on: (_event: string, next: typeof listener) => { listener = next; },
+    off: () => { listener = undefined; },
+    goto: async (target: string) => { url = target; await enter(); },
+    reload: enter,
+    waitForRequest: (matches: (request: Request) => boolean) => new Promise<Request>(resolve => { waiters.push({ matches, resolve }); }),
+  } as unknown as Page;
+  const options = { waitForIdentity: async () => { onIdentity(++state.identities, emit); }, captureTimeoutMs: 1 };
+  return { page, options, state };
+}
+const csrfStore = { storeKey: "tmall-yijiu" } as TmallStore;
+
+test("登录前捕获的 csrfId 在重新登录后作废，改用登录后列表请求的新值", async () => {
+  const f = identifierPage((_round, emit) => emit(listRequest("stale")), (_round, emit) => {
+    emit(navigationRequest("https://login.taobao.com/jump?target=x"));
+    emit(navigationRequest("https://pass.alimama.com/add?x=1"));
+    emit(listRequest("fresh"));
+  });
+  assert.deepEqual(await discoverTmallAlimamaIdentifiers(f.page, csrfStore, f.options), { csrfId: "fresh", loginPointId: "fresh-point" });
+  assert.equal(f.state.rounds, 1);
+  assert.equal(f.state.attached(), false);
+});
+
+test("重新登录后尚无列表请求时重进下载页取新值，不沿用旧值", async () => {
+  const f = identifierPage((round, emit) => emit(listRequest(round === 1 ? "stale" : "fresh")), (round, emit) => {
+    if (round === 1) emit(navigationRequest("https://pass.alimama.com/add"));
+  });
+  assert.equal((await discoverTmallAlimamaIdentifiers(f.page, csrfStore, f.options)).csrfId, "fresh");
+  assert.equal(f.state.rounds, 2);
+});
+
+test("重进后再次登录且没有新请求时在提交前停止", async () => {
+  const f = identifierPage((_round, emit) => emit(listRequest("stale")), (_round, emit) => {
+    emit(navigationRequest("https://pass.alimama.com/add"));
+  });
+  await assert.rejects(discoverTmallAlimamaIdentifiers(f.page, csrfStore, f.options), /未捕获到阿里妈妈下载列表的 csrfId/);
+  assert.equal(f.state.attached(), false);
+});
+
+test("未重新登录时取最新列表请求，登录域名的普通资源请求不影响", async () => {
+  const f = identifierPage((_round, emit) => { emit(listRequest("first")); emit(listRequest("second")); },
+    (_round, emit) => emit(navigationRequest("https://login.taobao.com/status.js", false)));
+  assert.equal((await discoverTmallAlimamaIdentifiers(f.page, csrfStore, f.options)).csrfId, "second");
+  assert.equal(f.state.rounds, 1);
+});
+
 test("P/M 临时下载链接限制在 HTTPS 阿里云 OSS，且旧业务动作清单阻止协议切换", () => {
   assert.match(assertTmallSignedDownloadUrl("https://example.oss-cn-hangzhou.aliyuncs.com/signed.zip"), /^https:/);
   assert.throws(() => assertTmallSignedDownloadUrl("https://evil.example/signed.zip"), /受控 HTTPS/);

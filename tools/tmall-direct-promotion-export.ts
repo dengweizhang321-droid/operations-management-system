@@ -302,6 +302,17 @@ async function boundedDownload(url: string, signal?: AbortSignal, request: typeo
   return bytes;
 }
 
+/** A page or frame navigating through Taobao/Alimama sign-in, including silent SSO. */
+function isAlimamaSignInNavigation(request: Request) {
+  try {
+    const url = new URL(request.url());
+    return url.protocol === "https:" && ["login.taobao.com", "pass.alimama.com"].includes(url.hostname)
+      && request.isNavigationRequest();
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverTmallAlimamaIdentifiers(
   page: Page,
   store: TmallStore,
@@ -312,9 +323,13 @@ export async function discoverTmallAlimamaIdentifiers(
 ) {
   const waitForIdentity = options.waitForIdentity ?? waitForAlimamaIdentity;
   const captureTimeoutMs = options.captureTimeoutMs ?? 60_000;
-  let identifiers: AlimamaIdentifiers | null = null;
+  // Asserted, not annotated: it is only assigned in the listener below.
+  let identifiers = null as AlimamaIdentifiers | null;
   const captureIdentifiers = (request: Request) => {
-    identifiers ??= parseTmallAlimamaIdentifiers(request.url());
+    // A sign-in replaces the session, and a report request carrying the csrfId
+    // of the old one is refused (HTTP 403). Drop it and keep the latest value.
+    if (isAlimamaSignInNavigation(request)) identifiers = null;
+    else identifiers = parseTmallAlimamaIdentifiers(request.url()) ?? identifiers;
   };
 
   // The download-list request can fire during the first authenticated
@@ -342,9 +357,10 @@ export async function discoverTmallAlimamaIdentifiers(
         { timeout: captureTimeoutMs },
       ).catch(() => null);
       await enterDownloadList();
-      const observed = await requestPromise;
+      await requestPromise;
+      // The listener holds the value. If this round signed in again after the
+      // request, it was dropped: stop below, before anything is submitted.
       await waitForIdentity(page, store);
-      identifiers = observed ? parseTmallAlimamaIdentifiers(observed.url()) : identifiers;
     }
     if (!identifiers) throw new Error("未捕获到阿里妈妈下载列表的 csrfId/loginPointId");
     return identifiers;
