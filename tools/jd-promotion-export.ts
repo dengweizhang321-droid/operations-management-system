@@ -19,6 +19,7 @@ import { getJdStore, type JdStore } from "../lib/jd/store-registry";
 import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../lib/jackyun/cdp-client";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { connectPlaywrightBrowser, connectPlaywrightJackyunTarget } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const artifactDirectory = path.join(projectRoot, "outputs", "jd-promotion-export");
@@ -558,7 +559,8 @@ async function runUnlocked(options: JdPromotionExportOptions): Promise<JdPromoti
     if (!options.interactiveLogin && !ownsBrowser) throw new Error("京准通自动流程拒绝复用不受本轮执行所有权控制的 Chromium 实例");
     await waitForChrome(store.browser.debugPort);
     browser = await connectPlaywrightBrowser(store.browser.debugPort);
-    const { page: reportPage, client } = await connectPlaywrightJackyunTarget(browser, { startUrl: jdPromotionReportListUrl, workerName: "codex-jd-promotion-worker", targetUrlPattern: /jzt\.jd\.com/i, requireMini: false });
+    const { page: reportPage, client } = await connectPlaywrightJackyunTarget(browser, { startUrl: jdPromotionReportListUrl, workerName: "codex-jd-promotion-worker", targetUrlPattern: /jzt\.jd\.com/i, requireMini: false,
+      ownedPage: ownsBrowser && !options.interactiveLogin ? await openOwnedJdPage(browser) : undefined });
     const context = reportPage.context();
     const downloadPage = await context.newPage();
     await openJdPromotionReport(reportPage, store);

@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Page } from "playwright-core";
 
 import { connectPlaywrightBrowser } from "../../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../../lib/jd/owned-page";
 import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../../lib/jackyun/cdp-client";
 import { getJdStore, type JdStore } from "../../lib/jd/store-registry";
 import { withJdChromiumRunLock, isJdChromiumRunLockBusyError } from "../../lib/jd/chromium-run-lock";
@@ -454,11 +455,7 @@ async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): Retu
     if (!ownsBrowser) throw new Error("京东市场榜单自动导入静默模式拒绝复用未受本次窗口守护控制的 Chromium 实例。");
     await waitForChrome(store.browser.debugPort);
     browser = await connectPlaywrightBrowser(store.browser.debugPort);
-    const context = browser.contexts()[0];
-    if (!context) throw new Error("京东商品榜单专用 Chromium 没有可用的浏览器上下文。");
-    const blankPages = context.pages().filter((candidate) => candidate.url() === "about:blank");
-    if (blankPages.length !== 1) throw new Error("京东商品榜单专用 Chromium 本轮空白启动页不唯一。");
-    const page = blankPages[0]!;
+    const page = await openOwnedJdPage(browser);
     await page.evaluate(() => { window.name = "teruisi-jd-market-ranking-autoimport"; });
     // 反审 阻断1: must be installed before the first navigation, same order
     // as the legacy n8n path (tools/jd-market-ranking-daily.ts's

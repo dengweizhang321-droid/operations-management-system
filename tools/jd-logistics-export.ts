@@ -12,6 +12,7 @@ import { JD_LOGISTICS_MAX_FILE_BYTES } from "../lib/inventory/jd-logistics-workb
 import { parseJdLogisticsSourceFile } from "./jd-logistics-source-file";
 import { launchDedicatedChrome, closeChromeBrowser, waitForChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 import { writeJsonDurable } from "../lib/jackyun/json-file";
 import { jdLogisticsSourceUrls, logisticsHash, logisticsDayAfter, jdLogisticsContractVersion,
   type JdLogisticsExportOptions, type JdLogisticsExportResult } from "../lib/jd/logistics-policy";
@@ -782,7 +783,7 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
       if (!owned) fail("JD_LOGISTICS_BROWSER_NOT_OWNED");
       await waitForChrome(options.store.browser.debugPort); browser = await connectPlaywrightBrowser(options.store.browser.debugPort);
       const context = browser.contexts()[0]; if (!context) fail("JD_LOGISTICS_BROWSER_CONTEXT_MISSING");
-      const page = await context.newPage();
+      const page = await openOwnedJdPage(browser);
       await page.setViewportSize(jdLogisticsViewport);
       const observedCodes = new Set<string>();
       page.on("request", request => {
