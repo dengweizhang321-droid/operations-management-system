@@ -5,6 +5,7 @@ import { defaultJdChromiumRunLockDirectory } from "../lib/jd/chromium-run-lock";
 import type { validateJdStoreRegistry } from "../lib/jd/store-registry";
 import { launchDedicatedChrome, closeChromeBrowser } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 import { allowJdAutomaticVerificationWindow, jdBrowserLaunchMode, isJdManualVerificationFailure, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { isJdManualVerifyWindowOpenError, jdManualVerifyWindowMarkerPath, jdManualVerifyWindowOpenCode } from "../lib/jd/manual-verify-window";
 import { ensureJdStoreAuthenticatedSession, jdLoginGateReason } from "./jd-saved-login";
@@ -94,7 +95,7 @@ export async function exportCustomerServicePair(input: {
     browser = await connectPlaywrightBrowser(store.browser.debugPort);
     const contexts = browser.contexts();
     if (contexts.length !== 1) reject("BROWSER_CONTEXT_AMBIGUOUS_MANUAL_ACTION");
-    const page = await contexts[0].newPage();
+    const page = await openOwnedJdPage(browser);
     await page.setViewportSize({ width: 1920, height: 1080 });
     step = "open_customer_service_page"; input.onStep(step);
     await openCustomerServicePage(page, () => ensureJdStoreAuthenticatedSession(page, store), storeKey);

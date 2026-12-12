@@ -16,6 +16,7 @@ import {
 } from "../lib/jd/ware-export";
 import { closeChromeBrowser, waitForChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser, connectPlaywrightJackyunTarget } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 import { readJsonFileOr, writeJsonAtomic } from "../lib/jackyun/json-file";
 import { getJdStore } from "../lib/jd/store-registry";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
@@ -1398,6 +1399,7 @@ async function main() {
     await waitForChrome(options.port);
     browser = await connectPlaywrightBrowser(options.port);
     const { page, client } = await connectPlaywrightJackyunTarget(browser, {
+      ownedPage: ownsBrowser && !options.interactiveLogin ? await openOwnedJdPage(browser) : undefined,
       workerName: "codex-jd-ware-export",
       targetUrlPattern: /wares-jdm\.jd\.com/i,
       requireMini: false,

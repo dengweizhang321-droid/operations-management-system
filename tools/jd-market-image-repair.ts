@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser, connectPlaywrightJackyunTarget } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import { getJdStore } from "../lib/jd/store-registry";
 import {
@@ -238,6 +239,7 @@ export async function runJdMarketImageRepair(options: { baseUrl?: string; signal
       await waitForChrome(store.browser.debugPort);
       browser = await connectPlaywrightBrowser(store.browser.debugPort);
       const { page } = await connectPlaywrightJackyunTarget(browser, {
+        ownedPage: await openOwnedJdPage(browser),
         workerName: "teruisi-jd-market-image-repair",
         targetUrlPattern: /jdsz\.jd\.com/i,
         requireMini: false,

@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Page } from "playwright-core";
 import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser, connectPlaywrightJackyunTarget } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 import {
   acquireJdProductDetailDownload,
   finalizeJdProductDetailDownload,
@@ -874,7 +875,7 @@ async function run() {
       profileDirectory: options.userDataDirectory,
       profileName: options.profileName,
       port: options.port,
-      startUrl: targetUrl,
+      startUrl: options.interactiveLogin ? targetUrl : "about:blank",
       ...jdBrowserLaunchMode(options.interactiveLogin),
     });
     ownsBrowser = Boolean(launched);
@@ -884,6 +885,7 @@ async function run() {
     await waitForChrome(options.port);
     browser = await connectPlaywrightBrowser(options.port);
     const { page, client } = await connectPlaywrightJackyunTarget(browser, {
+      ownedPage: ownsBrowser && !options.interactiveLogin ? await openOwnedJdPage(browser) : undefined,
       startUrl: targetUrl,
       workerName: "codex-jdsz-product-detail-worker",
       targetUrlPattern: /jdsz\.jd\.com/i,

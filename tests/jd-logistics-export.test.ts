@@ -365,5 +365,5 @@ test("export submission classifies raw click/response errors by whether the expo
 test("logistics export uses a desktop viewport wide enough for the JH two-month date picker", async () => {
   assert.deepEqual(jdLogisticsViewport, { width: 1920, height: 1080 });
   const source = await readFile(path.resolve(import.meta.dirname, "../tools/jd-logistics-export.ts"), "utf8");
-  assert.match(source, /const page = await context\.newPage\(\);\s*await page\.setViewportSize\(jdLogisticsViewport\);/);
+  assert.match(source, /const page = await openOwnedJdPage\(browser\);\s*await page\.setViewportSize\(jdLogisticsViewport\);/);
 });

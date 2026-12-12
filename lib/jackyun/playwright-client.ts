@@ -104,6 +104,8 @@ export async function connectPlaywrightJackyunTarget(browser: Browser, options: 
   targetUrlPattern?: RegExp;
   /** JD WareList has no MiniUI controls; disable this only for an explicit JD worker. */
   requireMini?: boolean;
+  /** Use exactly this page instead of searching the open tabs. */
+  ownedPage?: Page;
 } = {}) {
   const workerName = options.workerName ?? "codex-jackyun-worker";
   const targetUrlPattern = options.targetUrlPattern ?? /jackyun\.com/i;
@@ -112,8 +114,9 @@ export async function connectPlaywrightJackyunTarget(browser: Browser, options: 
     targetUrlPattern.lastIndex = 0;
     return targetUrlPattern.test(url);
   };
-  const pages = browser.contexts().flatMap((context) => context.pages());
-  let page: Page | undefined;
+  const pages = options.ownedPage ? [] : browser.contexts().flatMap((context) => context.pages());
+  let page: Page | undefined = options.ownedPage;
+  if (page) await page.evaluate((name) => { window.name = name; }, workerName);
   for (const candidate of pages) {
     const name = await candidate.evaluate(() => window.name).catch(() => "");
     if (name === workerName) {
