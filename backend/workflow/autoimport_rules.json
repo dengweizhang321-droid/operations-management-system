@@ -135,7 +135,7 @@
       "browserGroup": "tmall-yijiu",
       "sources": ["product_daily", "promotion_daily", "product_master"],
       "schedule": { "kind": "daily", "at": "11:00" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     },
     {
@@ -145,7 +145,7 @@
       "browserGroup": "tmall-lili",
       "sources": ["product_daily", "promotion_daily", "product_master"],
       "schedule": { "kind": "daily", "at": "11:10" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     },
     {
@@ -155,7 +155,7 @@
       "browserGroup": "tmall-tuofeng",
       "sources": ["product_daily", "promotion_daily", "product_master"],
       "schedule": { "kind": "daily", "at": "11:20" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     },
     {
@@ -165,7 +165,7 @@
       "browserGroup": "tmall-cuizhiwang",
       "sources": ["product_daily", "promotion_daily", "product_master"],
       "schedule": { "kind": "daily", "at": "11:30" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     },
     {
@@ -175,7 +175,7 @@
       "browserGroup": "tmall-masitu",
       "sources": ["product_daily", "promotion_daily", "product_master"],
       "schedule": { "kind": "daily", "at": "11:40" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     },
     {
@@ -185,7 +185,7 @@
       "browserGroup": "tmall-yiyong",
       "sources": ["product_daily", "promotion_daily", "product_master"],
       "schedule": { "kind": "daily", "at": "11:50" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
     },
     {

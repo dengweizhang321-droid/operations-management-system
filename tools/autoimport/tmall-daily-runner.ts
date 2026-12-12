@@ -372,14 +372,17 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
 type SourceOutcome = { status: SourceReportStatus; stage: string; errorClass?: string; rowCount: number; batchId?: string; needsHuman?: boolean };
 
 /** Runs `product_daily`/`promotion_daily` for one attempt (方案.md §4 item 2):
- * reads coverage fresh, selects the earliest missing day(s) (near-七日
- * window, at most 2 gap days this attempt), and for each selected day runs
+ * reads coverage fresh, selects the latest missing day(s) (rolling 45-day
+ * window, at most 2 gap days this attempt; newest first, so a long backlog or
+ * one unavailable old day never delays yesterday's data), and for each selected day runs
  * B (fetch) + C (import) + P (promotion) in that order -- the exact sequence
  * the real n8n A/B/C/P/N loop already runs per day, just driven here from a
  * plain loop instead of the `/next-day` stage machine. Re-reads coverage
  * once every selected day has been attempted; only a clean recheck with zero
- * remaining gap across the full seven-day window counts this source as
- * complete for today. `product_daily`/`promotion_daily` share one physical
+ * remaining gap across the full 45-day window counts this source as
+ * complete for today; otherwise the backend re-claims the task an hour later
+ * until the rule's retry.until. An ordinary failure of one day does not stop
+ * the other selected day; a failure that needs a human stops the loop. `product_daily`/`promotion_daily` share one physical
  * B/C/P loop (b/c always produce commodity-daily coverage, P always produces
  * promotion coverage in the same call) but are reported as two independent
  * sources, matching 方案.md §4 item 1's two listed sources -- both report the
@@ -416,7 +419,8 @@ async function runProductAndPromotionDaily(
     productDailyDates: coverage.productDailyDates, promotionDates: coverage.promotionDates,
     maximumDays: maximumGapDaysThisAttempt,
   });
-  if (gaps.selectedDates.length === 0) {
+  const selectedDates = latestTmallGapDates(gaps, maximumGapDaysThisAttempt);
+  if (selectedDates.length === 0) {
     return {
       product: { status: "duplicate", stage: "no_gap", rowCount: 0 },
       promotion: { status: "duplicate", stage: "no_gap", rowCount: 0 },
@@ -432,9 +436,13 @@ async function runProductAndPromotionDaily(
   // a union of both missing-date sets). A loop failure only supplies the
   // stage/errorClass/needsHuman to report if that source's own recheck still
   // shows a gap; it never substitutes for the recheck itself.
-  let loopFailure: ClassifiedFailure | null = null;
-  let loopFailureSide: "product_daily" | "promotion_daily" | null = null;
-  for (const businessDate of gaps.selectedDates) {
+  const loopFailures: Partial<Record<"product_daily" | "promotion_daily", ClassifiedFailure>> = {};
+  const recordLoopFailure = (side: "product_daily" | "promotion_daily", error: unknown) => {
+    const classified = classifyTmallDailyFailure(error);
+    if (!loopFailures[side] || classified.needsHuman) loopFailures[side] = classified;
+    return classified;
+  };
+  for (const businessDate of selectedDates) {
     try {
       await withStageHeartbeat(heartbeat, async () => {
         const planResult = await plan(["--store-key", store.storeKey, "--max-days", "1", "--start-date", businessDate, "--end-date", businessDate]);
@@ -447,9 +455,8 @@ async function runProductAndPromotionDaily(
       });
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      loopFailure = classifyTmallDailyFailure(error);
-      loopFailureSide = "product_daily";
-      break;
+      if (recordLoopFailure("product_daily", error).needsHuman) break;
+      continue;
     }
     try {
       await withStageHeartbeat(heartbeat, () => runTmallPromotionStageWithTimeout(
@@ -458,13 +465,11 @@ async function runProductAndPromotionDaily(
       ));
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      loopFailure = classifyTmallDailyFailure(error);
-      loopFailureSide = "promotion_daily";
-      break;
+      if (recordLoopFailure("promotion_daily", error).needsHuman) break;
     }
   }
 
-  // 方案.md §4 item 2 "结束后重读覆盖无缺口才算完成" -- the *full* seven-day
+  // 方案.md §4 item 2 "结束后重读覆盖无缺口才算完成" -- the *full* 45-day
   // window, not just the days this attempt happened to touch, since an
   // earlier attempt's partial progress plus this attempt's own 2-day budget
   // may still not cover every gap in the window. Re-read unconditionally
@@ -482,11 +487,11 @@ async function runProductAndPromotionDaily(
     // failure) falls back to the recheck's own failure classification.
     const classified = classifyTmallDailyFailure(error);
     return {
-      product: loopFailureSide === "product_daily"
-        ? { status: "failed", stage: "product_daily", errorClass: loopFailure!.errorClass, needsHuman: loopFailure!.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
+      product: loopFailures.product_daily
+        ? { status: "failed", stage: "product_daily", errorClass: loopFailures.product_daily.errorClass, needsHuman: loopFailures.product_daily.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
         : { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
-      promotion: loopFailureSide === "promotion_daily"
-        ? { status: "failed", stage: "promotion_daily", errorClass: loopFailure!.errorClass, needsHuman: loopFailure!.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
+      promotion: loopFailures.promotion_daily
+        ? { status: "failed", stage: "promotion_daily", errorClass: loopFailures.promotion_daily.errorClass, needsHuman: loopFailures.promotion_daily.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
         : { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId },
     };
   }
@@ -503,32 +508,42 @@ async function runProductAndPromotionDaily(
   const product: SourceOutcome = productGapRemaining
     ? {
         status: "failed", stage: "product_daily", rowCount: totalRowCount, batchId: lastBatchId,
-        errorClass: loopFailureSide === "product_daily"
-          ? loopFailure!.errorClass
+        errorClass: loopFailures.product_daily
+          ? loopFailures.product_daily.errorClass
           : `TMALL_DAILY_GAP_REMAINING:${recheckGaps.missingProductDates.join(",")}`.slice(0, 120),
-        needsHuman: loopFailureSide === "product_daily" ? loopFailure!.needsHuman : false,
+        needsHuman: loopFailures.product_daily?.needsHuman ?? false,
       }
     : { status: "imported", stage: "product_daily", rowCount: totalRowCount, batchId: lastBatchId };
   const promotion: SourceOutcome = promotionGapRemaining
     ? {
         status: "failed", stage: "promotion_daily", rowCount: totalRowCount, batchId: lastBatchId,
-        errorClass: loopFailureSide === "promotion_daily"
-          ? loopFailure!.errorClass
+        errorClass: loopFailures.promotion_daily
+          ? loopFailures.promotion_daily.errorClass
           : `TMALL_DAILY_GAP_REMAINING:${recheckGaps.missingPromotionDates.join(",")}`.slice(0, 120),
-        needsHuman: loopFailureSide === "promotion_daily" ? loopFailure!.needsHuman : false,
+        needsHuman: loopFailures.promotion_daily?.needsHuman ?? false,
       }
     : { status: "imported", stage: "promotion_daily", rowCount: totalRowCount, batchId: lastBatchId };
   return { product, promotion };
 }
 
-/** 方案.md §1/§4 item 2: the planner always looks at a fixed near-七日 window
+/** Rolling window of the task-queue chain (用户 2026-12-12 决定由 7 天改为 45 天).
+ * The retired n8n template keeps its own `tmallDailyLookbackDays`. */
+export const tmallDailyAutoimportLookbackDays = 45;
+
+/** Latest missing days first; a day counts when either dataset lacks it. */
+export function latestTmallGapDates(
+  gaps: { missingProductDates: readonly string[]; missingPromotionDates: readonly string[] }, maximumDays: number,
+): string[] {
+  return [...new Set([...gaps.missingProductDates, ...gaps.missingPromotionDates])].sort().reverse().slice(0, maximumDays);
+}
+
+/** 方案.md §1/§4 item 2: the planner always looks at a fixed rolling window
  * ending at the deadline date, clamped to the store's own registered start
  * date -- mirrors `resolveTmallDailyPlanRange`'s own clamp, computed here
  * directly against the fixed `deadlineDate` (not real "now") so a retry
  * after midnight still uses the exact same window as the first attempt. */
 function tmallDailyLookbackStart(deadlineDate: string, initialStartDate: string): string {
-  const lookbackDays = 7;
-  const windowStart = new Date(Date.parse(`${deadlineDate}T00:00:00Z`) - (lookbackDays - 1) * 86_400_000).toISOString().slice(0, 10);
+  const windowStart = new Date(Date.parse(`${deadlineDate}T00:00:00Z`) - (tmallDailyAutoimportLookbackDays - 1) * 86_400_000).toISOString().slice(0, 10);
   return windowStart > initialStartDate ? windowStart : initialStartDate;
 }
 
@@ -576,7 +591,7 @@ async function runProductMaster(options: RunnerDependencies, store: TmallStore, 
  *    the first attempt did.
  * 2. `product_daily`/`promotion_daily`: a fresh coverage read, up to two gap
  *    days' worth of B+C+P this attempt, then a recheck -- complete only once
- *    the full seven-day window has no remaining gap.
+ *    the full 45-day window has no remaining gap.
  * 3. `product_master`: cadence-gated M; `not_due` completes immediately with
  *    no M call, matching 方案.md's "节奏不到期 -> 直接完成".
  * 4. Every source granted by this claim (`task.sources`) runs independently;

@@ -23,7 +23,7 @@ function harness() {
     const child = new FakeChild(); children.push(child);
     return child as unknown as ReturnType<AlertSpawn>;
   };
-  return { calls, children, logs, deps: { spawn, log: (text: string) => { logs.push(text); } } };
+  return { calls, children, logs, deps: { platform: "win32" as NodeJS.Platform, spawn, log: (text: string) => { logs.push(text); } } };
 }
 function payload(args: readonly string[]) {
   return JSON.parse(Buffer.from(args[args.indexOf("-PayloadBase64") + 1], "base64").toString("utf8"));
@@ -43,6 +43,16 @@ test("launches the existing PS1/DWS transport with exact payload and hidden non-
   assert.deepEqual(payload(h.calls[0].args), { ...task, errorClass: human.errorClass });
   assert.equal(h.children[0].unrefs, 1);
   assert.ok((await readFile(h.calls[0].args[3], "utf8")).includes("[switch]$TaskQueue"));
+});
+
+test("on macOS the same payload goes to the Mac alert script through the current Node", async () => {
+  const h = harness();
+  await notifyNeedsHuman(task, human, { ...h.deps, platform: "darwin" });
+  assert.equal(h.calls[0].command, process.execPath);
+  assert.equal(h.calls[0].args[0], path.join(process.cwd(), "tools", "needs-human-alert-mac.mjs"));
+  assert.equal(h.calls[0].args.at(-1), "--execute");
+  const encoded = h.calls[0].args[h.calls[0].args.indexOf("--payload-base64") + 1]!;
+  assert.deepEqual(JSON.parse(Buffer.from(encoded, "base64").toString("utf8")), { ...task, errorClass: human.errorClass });
 });
 
 test("alert script path resolves via import.meta.url, independently of process.cwd()", async () => {

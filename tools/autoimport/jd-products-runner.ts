@@ -354,6 +354,29 @@ async function verifyAndFinalize(
   return outcome;
 }
 
+/** Rolling SKU/SPU gap window ending yesterday. The old month-to-date window
+ * lost any month-end gap that was still open on the 2nd of the next month. */
+export const jdDailyGapLookbackDays = 45;
+export function jdDailyGapWindow(now: Date) {
+  const { endDate } = shanghaiDefaultRange(now);
+  const startDate = new Date(Date.parse(`${endDate}T00:00:00Z`) - (jdDailyGapLookbackDays - 1) * 86_400_000).toISOString().slice(0, 10);
+  return { startDate, endDate };
+}
+
+/** One export per calendar month, the only range shape the 商智 date picker has been used with. */
+export function splitJdRangesByMonth(ranges: ReadonlyArray<{ startDate: string; endDate: string }>) {
+  return ranges.flatMap(({ startDate, endDate }) => {
+    const parts: Array<{ startDate: string; endDate: string }> = [];
+    for (let start = startDate; start <= endDate;) {
+      const monthEnd = new Date(Date.UTC(Number(start.slice(0, 4)), Number(start.slice(5, 7)), 0)).toISOString().slice(0, 10);
+      const end = monthEnd < endDate ? monthEnd : endDate;
+      parts.push({ startDate: start, endDate: end });
+      start = new Date(Date.parse(`${end}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+    }
+    return parts;
+  });
+}
+
 /** Runs one daily source (`sku_daily`/`spu_daily`) for one store end to end
  * (方案.md §3 item 2):
  * 1. Reads coverage now (always fresh at the start of this attempt, never
@@ -370,7 +393,7 @@ async function runDailySource(
   options: RunnerDependencies, store: JdStore, dimension: JdDailyDimension, source: JdProductsSource,
   baseUrl: string, attemptDir: string, heartbeat: Heartbeat, now: Date, attemptHasProgress: () => boolean,
 ): Promise<SourceOutcome> {
-  const defaults = shanghaiDefaultRange(now);
+  const defaults = jdDailyGapWindow(now);
   const step: Step = dimension === "sku" ? "jd_sku_daily" : "spu_daily";
   // 反审 阻断3: the opening coverage read must not be allowed to escape this
   // source and abort the whole attempt (reportRunnerFailure would then never
@@ -385,7 +408,9 @@ async function runDailySource(
   if (coverage.missingDates.length === 0) {
     return { status: "duplicate", stage: "no_gap", rowCount: 0 };
   }
-  const ranges = contiguousJdMissingRanges(coverage.missingDates);
+  // Newest range first: an old range the platform no longer serves must not
+  // block yesterday's data.
+  const ranges = splitJdRangesByMonth(contiguousJdMissingRanges(coverage.missingDates)).reverse();
   let lastBatchId: string | undefined;
   let totalRowCount = 0;
   let rangeFailureCode: string | undefined;
