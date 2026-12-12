@@ -34,7 +34,9 @@ MODEL_IMAGE_FIELDS = ("category", "image_content_sha256")
 # the same image, prompt and model. They are never a human review.
 MODEL_REUSE_FULL = "model_same_image"
 MODEL_REUSE_PRICE = "model_same_image_price"
-MODEL_REUSE_MARKERS = (MODEL_REUSE_FULL, MODEL_REUSE_PRICE)
+# The image file changed but the Worker found the same picture content.
+MODEL_REUSE_SIMILAR = "model_similar_image"
+MODEL_REUSE_MARKERS = (MODEL_REUSE_FULL, MODEL_REUSE_PRICE, MODEL_REUSE_SIMILAR)
 MODEL_RESULT_STATUSES = ("review_pending", "approved", "committed", "rejected")
 MODEL_RESULT_FIELDS = ("ai_segment", "ai_image_price_cents", "ai_price_type", "ai_price_low_cents", "ai_price_high_cents",
     "ai_confidence_bps", "ai_reason", "ai_raw_digest", "resolved_image_url", "image_source")
@@ -225,6 +227,31 @@ def _previous_results(image_filter, prompt):
         ai_segment__in=[s for s in prompt.segments_json if s]).exclude(image_content_sha256="").exclude(
             ~Q(status="committed"), job_id__in=archived.values("id"))
     return {_key(row, IMAGE_FIELDS): row for row in _latest(rows, IMAGE_FIELDS, "updated_at") if row.status != "rejected"}
+
+
+def previous_image_result(item, prompt, fixed_segment, *, source_id=""):
+    """(item, cache, result) of this SKU's previous image, or None when it cannot be reused.
+
+    The caller compares both pictures; only a match may copy the result. A rejected
+    latest result, an unusable segment or an unprovable no-price claim is never offered.
+    source_id pins the item that was offered, so a newer row cannot swap the source.
+    """
+    archived = MarketAnnotationJob.objects.filter(category=prompt.category, status__in=["deleted", "cancelled"])
+    source = MarketAnnotationItem.objects.filter(**{field: getattr(item, field) for field in IDENTITY_FIELDS},
+        status__in=MODEL_RESULT_STATUSES).exclude(ai_segment="").exclude(
+        image_content_sha256__in=["", item.image_content_sha256]).exclude(
+        ~Q(status="committed"), job_id__in=archived.values("id"))
+    source = (source.filter(pk=source_id) if source_id else source.order_by("-updated_at", "pk")).first()
+    if source is None or source.status == "rejected":
+        return None
+    result = _SavedResult(source)
+    if not fixed_segment and result.ai_segment not in prompt.segments_json:
+        return None
+    if not result.ai_price_type or (result.ai_price_type == "明确无标价" and (
+            not result.ai_reason or (result.ai_confidence_bps or 0) < 9000)):
+        return None
+    cache = MarketImageCache.objects.filter(content_sha256=source.image_content_sha256, status="ready").order_by("source_url").first()
+    return (source, cache, result) if cache else None
 
 
 def _bounded_context(rows, prompt):

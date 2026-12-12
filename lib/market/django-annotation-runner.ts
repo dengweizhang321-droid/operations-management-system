@@ -11,6 +11,7 @@ import type { AnnotationImageCacheReference } from "./annotation-cached-image";
 import {
   runVisionAnnotation,
   visionAnnotationTiming,
+  type VisionAnnotationTiming,
 } from "@/lib/market/annotation-model";
 
 type JsonRecord = Record<string, unknown>;
@@ -31,7 +32,18 @@ type ClaimedTask = {
   leaseExpiresAt: string;
   imageContentSha256: string;
   imageCache: AnnotationImageCacheReference | null;
+  previousImage: { itemId: string; sourceImageUrl: string; imageCache: AnnotationImageCacheReference } | null;
 };
+
+function previousImage(value: unknown): ClaimedTask["previousImage"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as JsonRecord;
+  const cache = row.imageCache;
+  const itemId = text(row.itemId);
+  const sourceImageUrl = text(row.sourceImageUrl);
+  return itemId && sourceImageUrl && cache && typeof cache === "object" && !Array.isArray(cache)
+    ? { itemId, sourceImageUrl, imageCache: cache as AnnotationImageCacheReference } : null;
+}
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -62,6 +74,7 @@ function claimedTask(value: unknown): ClaimedTask | null {
     leaseExpiresAt: text(task.leaseExpiresAt),
     imageContentSha256: text(task.imageContentSha256),
     imageCache: task.imageCache && typeof task.imageCache === "object" && !Array.isArray(task.imageCache) ? task.imageCache as AnnotationImageCacheReference : null,
+    previousImage: previousImage(task.previousImage),
   };
   if (!normalized.itemId || !normalized.jobId || !normalized.skuCode
     || !normalized.promptBody || !normalized.segments.length
@@ -156,7 +169,18 @@ export async function runClaimedDjangoMarketVisionTask(input: {
     }
   };
   return executeAnnotationAttempt({
-    infer: async () => {
+    infer: async (): Promise<{ reusedItemId: string; timing: VisionAnnotationTiming } | Awaited<ReturnType<typeof runVisionAnnotation>>> => {
+      // A changed image URL often shows the same product, price and promotion. Compare
+      // locally first; only a visible difference is worth a paid recognition.
+      if (task.previousImage) {
+        const startedAt = performance.now();
+        const { previousImageStillMatches } = await import("./annotation-image-runtime");
+        if (await previousImageStillMatches({ imageUrl: task.sourceImageUrl, imageContentSha256: task.imageContentSha256, cache: task.imageCache,
+          previousImageUrl: task.previousImage.sourceImageUrl, previousCache: task.previousImage.imageCache, deadlineAt: inferenceDeadline })) {
+          const elapsed = Math.max(0, Math.round(performance.now() - startedAt));
+          return { reusedItemId: task.previousImage.itemId, timing: { imageLoadMs: 0, imagePrepareMs: elapsed, modelCallMs: 0, totalMs: elapsed, inputBytes: 0 } };
+        }
+      }
       const { resolveAiBackgroundPrincipal } = await import("@/lib/ai/background-principal");
       const owner = await resolveAiBackgroundPrincipal(task.ownerEmail, "null");
       if (!owner.ok || !["operator", "admin"].includes(owner.principal.role) || owner.principal.scope !== null) {
@@ -183,7 +207,7 @@ export async function runClaimedDjangoMarketVisionTask(input: {
         action: "complete_task",
         itemId: task.itemId,
         leaseToken: task.leaseToken,
-        result: {
+        ...("reusedItemId" in prediction ? { reusedItemId: prediction.reusedItemId, timing: prediction.timing } : { result: {
           segment: prediction.segment,
           imagePriceCents: prediction.imagePriceCents,
           priceType: prediction.priceType,
@@ -195,7 +219,7 @@ export async function runClaimedDjangoMarketVisionTask(input: {
           resolvedImageUrl: prediction.resolvedImageUrl,
           imageSource: prediction.imageSource,
           timing: prediction.timing,
-        },
+        } }),
       });
     // Background lanes do not re-aggregate a 10,000-row job after every image.
     const progress = input.coordinatorToken ? null : await annotationQuery<JsonRecord>(

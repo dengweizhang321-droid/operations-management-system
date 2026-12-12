@@ -17,7 +17,7 @@ from market.annotations import (
 from market.errors import MarketApiError
 from market.models import (
     MarketAnnotationCloudRun, MarketAnnotationConcurrencySetting,
-    MarketAnnotationItem, MarketAnnotationJob, MarketAnnotationPromptVersion,
+    MarketAnnotationItem, MarketAnnotationJob, MarketAnnotationPromptVersion, MarketImageCache,
 )
 from sales.auth import Principal
 
@@ -51,6 +51,57 @@ class QueueFixtures:
 
     def complete(self, task, **extra):
         return _complete_job_item({"itemId": task["itemId"], "leaseToken": task["leaseToken"], "result": RESULT, **extra}, PRINCIPAL)
+
+
+class PreviousImageReuseTests(QueueFixtures, TestCase):
+    """A changed image is compared with the SKU's previous one before any paid recognition."""
+    def setUp(self):
+        self.old = self.job("old-job", category="cat")
+        MarketAnnotationJob.objects.filter(pk=self.old.id).update(status="review_ready")
+        self.previous = self.item(self.old, "previous", sku="sku", image_hash="a" * 64, month="2026-08", status="review_pending",
+            ai_segment="测试细分", ai_price_type="券后价", ai_image_price_cents=46800, ai_confidence_bps=9500, ai_reason="券后价468")
+        self.cache = MarketImageCache.objects.create(source_url="https://img.invalid/old.jpg", status="ready",
+            object_key="market-images/v1/" + "a" * 64 + ".jpg", content_sha256="a" * 64, mime_type="image/jpeg", size_bytes=10)
+        self.new = self.job("new-job", category="cat")
+        self.item(self.new, "current", sku="sku", image_hash="b" * 64, status="queued", source_image_url="https://img.invalid/new.jpg")
+
+    def test_matching_picture_copies_the_saved_result_without_worker_values(self):
+        task = self.claim(self.new)["task"]
+        self.assertEqual(task["previousImage"]["itemId"], "previous")
+        self.assertEqual(task["previousImage"]["imageCache"]["contentSha256"], "a" * 64)
+        with self.assertRaises(MarketApiError):
+            self.complete(task, reusedItemId="previous")  # A result next to a reuse is ambiguous.
+        self.complete(task, result=None, reusedItemId="previous", timing={"imagePrepareMs": 30, "totalMs": 30})
+        item = MarketAnnotationItem.objects.get(pk="current")
+        self.assertEqual((item.status, item.reviewed_segment, item.reviewed_image_price_cents, item.reviewed_price_type, item.selected),
+            ("review_pending", "测试细分", 46800, "券后价", False))
+        self.assertEqual((item.reviewed_by, item.model_call_ms), ("model_similar_image", 0))
+        self.assertTrue(item.ai_reason.startswith("画面与上一张主图一致"))
+
+    def test_different_picture_still_takes_the_model_result(self):
+        self.complete(self.claim(self.new)["task"])
+        item = MarketAnnotationItem.objects.get(pk="current")
+        self.assertEqual((item.reviewed_image_price_cents, item.reviewed_by), (10000, ""))
+
+    def test_unusable_previous_results_are_never_offered(self):
+        cases = ({"status": "rejected"}, {"ai_segment": "已停用细分"}, {"sku_code": "other"}, {"ai_price_type": ""},
+            {"ai_price_type": "明确无标价", "ai_image_price_cents": None, "ai_confidence_bps": 5000})
+        for changes in cases:
+            before = {key: getattr(self.previous, key) for key in changes}
+            MarketAnnotationItem.objects.filter(pk="previous").update(**changes)
+            task = self.claim(self.new)["task"]
+            self.assertIsNone(task["previousImage"], changes)
+            MarketAnnotationItem.objects.filter(pk="previous").update(**before)
+            MarketAnnotationItem.objects.filter(pk="current").update(status="queued", attempt_count=0, lease_expires_at=None, lease_token_hash="", lease_agent_id="")
+        MarketImageCache.objects.all().delete()
+        self.assertIsNone(self.claim(self.new)["task"]["previousImage"])
+
+    def test_reuse_of_another_skus_item_is_refused(self):
+        self.item(self.old, "foreign", sku="foreign", image_hash="c" * 64, status="review_pending", ai_segment="测试细分", ai_price_type="券后价")
+        task = self.claim(self.new)["task"]
+        with self.assertRaises(MarketApiError):
+            self.complete(task, result=None, reusedItemId="foreign")
+        self.assertEqual(MarketAnnotationItem.objects.get(pk="current").status, "claimed")
 
 
 class AnnotationQueueTests(QueueFixtures, TestCase):
