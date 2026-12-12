@@ -473,6 +473,29 @@ class PublishTests(TreeCase):
         for rel in ("backend/x.py", "tools/mac/stack/mac_publish.py", ".github/x"):
             self.assertFalse(self.pub.is_protected(rel), rel)
 
+    def test_non_ascii_paths_are_published(self):
+        src = self.tree.outer
+        names = ["docs/规范/导入与自动化.md", "lib/中文 模块.ts", "config/with space.json"]
+        for name in names:
+            (src / name).parent.mkdir(parents=True, exist_ok=True)
+            (src / name).write_text(name, encoding="utf-8")
+        REAL_RUN(["git", "-C", str(src), "add", "-A"], check=True)
+        untracked = "docs/未跟踪.md"
+        (src / untracked).write_text("x", encoding="utf-8")
+        listed = self.pub.list_outer_source_files(include_dirty=False)
+        self.assertLessEqual(set(names), set(listed))
+        self.assertNotIn(untracked, listed)
+        dirty = self.pub.list_outer_source_files(include_dirty=True)
+        self.assertIn(untracked, dirty)
+        self.assertFalse([name for name in dirty if name.startswith("本机文件/")])
+        changed = self.pub.compute_changes(include_dirty=False)
+        self.assertLessEqual(set(names), set(changed))
+        self.assertTrue(self.pub.classify_scope(["lib/中文 模块.ts"])["frontend"])
+        self.pub.sync_files(changed)
+        for name in names:
+            self.assertEqual((self.tree.app / name).read_text(encoding="utf-8"), name)
+        self.assertEqual(self.pub.compute_changes(include_dirty=False), [])
+
     def test_autoimport_rules_keep_local_switches(self):
         src, dst = self.tree.root / "src.json", self.tree.root / "dst.json"
         src.write_text(json.dumps({"v": 2, "rules": [{"ruleKey": "a", "enabled": False, "x": 2},

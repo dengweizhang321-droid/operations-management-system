@@ -37,7 +37,7 @@ Mac 是唯一运行环境。服务栈的启停、常驻守护、本机发布、�
 
 ## 发布语义
 
-- 只同步发布来源中 `git ls-files` 列出的文件（`--include-dirty` 才包含未跟踪文件）；`.dev.vars`、`.env*`、`.runtime/`、`.wrangler/`、`node_modules/`、`本机文件/` 等受保护路径从不覆盖；`backend/workflow/autoimport_rules.json` 保留运行副本中每条规则的 `enabled`。
+- 只同步发布来源中 `git ls-files -z` 列出的文件（`--include-dirty` 才包含未跟踪文件），中文路径同样同步；`.dev.vars`、`.env*`、`.runtime/`、`.wrangler/`、`node_modules/`、`本机文件/` 等受保护路径从不覆盖；`backend/workflow/autoimport_rules.json` 保留运行副本中每条规则的 `enabled`。
 - 定时发布（`publish --scheduled`）已于 2026-12-12 停用（`schedule disable`）；重新启用须用户授权。启用时它不拉取远端，只发布外层仓库本地 `main` 的当前 HEAD，有任何未提交改动（含未跟踪文件）时整次推迟。停用后发布只由人工执行，但本地 `main` 仍是发布来源，前移须有对应上线授权。
 - 发布期间写入暂停锁 `.runtime/mac-pg-runtime/supervisor.pause`，守护进程看到后不抢占重启；锁在发布结束或失败时删除，超过 15 分钟视为陈旧并由守护清除。同一时间只允许一个发布（`mac-publish.lock`）。
 - 按差异范围重启：仅前端重启 Worker；后端重启 23 个 Django（含 AI writer 时同步重启 Pi worker）和已启用的钉钉进程；`tools/`、`lib/`、`config/`、依赖变化在 5791 空闲时重启辅助服务；`tools/mac/stack/` 的改动属于 `tools/`，同样触发 5791 重启。
