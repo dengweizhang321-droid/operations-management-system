@@ -2,6 +2,8 @@
 
 状态：已合并到 `main`；上线以 `MAC-PUBLISHED.json` 回执为准。
 
+> 更正：下文「快速进入」的原因推断不成立，实际是内嵌登录框不接受子账号，相应点击逻辑已撤掉，见 [整页登录跳转](../alimama-full-page-signin-20261212/README.md)。隐藏 iframe 不参与判断、失败信息附带登录框类型两项仍有效。
+
 ## 现象
 
 「误清登录」修复（`bd396f6`）13:33 上线后，`tmall-yijiu-daily` 在 13:37、13:38 仍停在阿里妈妈登录，错误码 `needs_human:login_form_missing`；2026-12-11 推广数据未导入。
