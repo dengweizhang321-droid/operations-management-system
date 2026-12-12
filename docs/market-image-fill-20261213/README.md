@@ -1,6 +1,6 @@
 # 市场补图改用新版榜单页（2026-12-13）
 
-状态：开发完成，未合并、未上线；未用真实京东页面验证。
+状态：已合并到 `main`；上线以 `MAC-PUBLISHED.json` 回执为准。未用真实京东页面验证。
 
 ## 原因
 
@@ -31,3 +31,7 @@
 
 - 相关测试 78 项：76 通过，1 项跳过；`JD market store key resolves only to the controlled Profile 3 identity` 失败，原因是测试仍写 Windows 店铺配置，`main` 上同样失败。
 - 改动文件没有 TypeScript 或 ESLint 错误。
+
+## 发布就绪说明
+
+相对已发布提交 121870d，只含本任务的提交；没有迁移、依赖变化，也没有删除或改名的文件。发布会重启前端 Worker 和 5791 辅助服务，Django 不重启。
