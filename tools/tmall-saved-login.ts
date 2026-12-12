@@ -100,7 +100,9 @@ async function probeLoginFrame(frame: Frame, action: "probe" | "submit" | "switc
         ].filter(Boolean).join(" ");
       },
     };
-    const bodyText = String(document.body?.innerText ?? "");
+    // A frame that is not displayed (zero-sized viewport) reports every hidden
+    // template and script as text, including all error and captcha wording.
+    const bodyText = window.innerWidth > 2 && window.innerHeight > 2 ? String(document.body?.innerText ?? "") : "";
     // Rule ids only. The three challenge sources are indistinguishable once
     // OR-ed, which made a real captcha and a business-page wording match look
     // identical in failure records. Booleans below keep their exact semantics.
@@ -240,7 +242,7 @@ export async function inspectTmallLoginPageState(page: Pick<Page, "frames">): Pr
   const states = await Promise.all(frames.map(async (frame, index) => {
     const probe = await probeLoginFrame(frame).catch(() => null);
     const textState = await frame.evaluate(() => {
-      const text = String(document.body?.innerText ?? "");
+      const text = window.innerWidth > 2 && window.innerHeight > 2 ? String(document.body?.innerText ?? "") : "";
       return {
         credentialRejected: /账密错误|账号.{0,8}(?:密码|登录).{0,8}(?:错误|不正确)|密码.{0,8}(?:错误|不正确)|用户名.{0,8}(?:错误|不存在)|登录失败/.test(text),
         temporarilyLocked: /操作频繁|次数过多|账号.{0,8}(?:锁定|冻结)/.test(text),
