@@ -1,4 +1,4 @@
-import type { Page } from "playwright-core";
+import type { Frame, Page } from "playwright-core";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { autoLoginTmallWithWindowsDpapiCredential, inspectTmallLoginPageState, TmallAlimamaLoginInspectionError, trackTmallChallenge } from "./tmall-saved-login";
@@ -76,6 +76,40 @@ export async function waitForAlimamaLoginSettled(
   return "timeout";
 }
 
+const quickEntryWaitMs = 10_000;
+
+/** Taobao shows this instead of the password form while it is still signed in,
+ * which is the normal case here: the seller backend is always entered first. */
+async function findQuickEntry(frames: Frame[]) {
+  for (const frame of frames) {
+    if (typeof frame.getByRole !== "function") continue;
+    const button = frame.getByRole("button", { name: "快速进入", exact: true });
+    if (await button.count().catch(() => 0) === 1 && await button.isVisible().catch(() => false)) {
+      return { button, otherAccount: frame.locator(".other-account-login-link a") };
+    }
+  }
+  return null;
+}
+
+/** Which login view is on screen, as one fixed word for the failure record. */
+async function describeLoginView(page: Page) {
+  const views = await Promise.all(page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true)).map((frame) => (
+    typeof frame.evaluate !== "function" ? "" : frame.evaluate(() => {
+      if (window.innerWidth < 3 || window.innerHeight < 3) return "hidden";
+      const { shown } = {
+        shown(selector: string) {
+          return Array.from(document.querySelectorAll(selector))
+            .some((element) => element.getBoundingClientRect().width > 2 && element.getBoundingClientRect().height > 2);
+        },
+      };
+      if (shown(".has-login-user")) return "quick_entry";
+      if (shown('input[type="password"]')) return "password";
+      return shown('input[placeholder*="验证码"]') ? "sms" : "other";
+    }).catch(() => "unreadable")
+  )));
+  return views.filter(Boolean).join("+").slice(0, 60);
+}
+
 /** Only the vault's own short code, e.g. needs_human:login_form_missing. Its
  * free text and any other error may quote page or field content. */
 function macVaultErrorCode(error: unknown) {
@@ -97,6 +131,7 @@ export async function ensureAlimamaLogin(
     resetWrongSession?: (page: Page) => Promise<void>;
     mismatchSettleMs?: number;
     challengeSettleMs?: number;
+    quickEntryWaitMs?: number;
     waitForLoginSettled?: typeof waitForAlimamaLoginSettled;
   } = {},
 ) {
@@ -107,6 +142,7 @@ export async function ensureAlimamaLogin(
   const pause = options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 500)));
   let submitted = false;
   let loginSettleChecked = false;
+  let quickEntryAt: number | null = null;
   let mismatchSince: number | null = null;
   const challengePersisted = trackTmallChallenge(options.challengeSettleMs);
   do {
@@ -191,6 +227,21 @@ export async function ensureAlimamaLogin(
         });
         continue;
       }
+      if (store.loginMode === "macos_workflow_vault") {
+        // No credential is sent here, and the store identity is still checked above.
+        const quickEntry = await findQuickEntry(frames);
+        if (quickEntry && quickEntryAt === null) {
+          quickEntryAt = Date.now();
+          await quickEntry.button.click({ timeout: 5_000 }).catch(() => undefined);
+        }
+        if (quickEntryAt !== null && Date.now() - quickEntryAt < (options.quickEntryWaitMs ?? quickEntryWaitMs)) {
+          if (Date.now() >= deadline) break;
+          await pause();
+          continue;
+        }
+        // Not let in: ask for the password form, which the vault can fill.
+        if (quickEntry) await quickEntry.otherAccount.click({ timeout: 5_000 }).catch(() => undefined);
+      }
       // Context-level fencing also prevents a second attempt from a different tab/store.
       attempts.set(page.context(), store.storeKey);
       try {
@@ -234,7 +285,8 @@ export async function ensureAlimamaLogin(
       } catch (error) {
         // Playwright fill errors may include their argument. Never propagate them.
         const code = store.loginMode === "macos_workflow_vault" ? macVaultErrorCode(error) : "";
-        throw new Error(`waiting_login：阿里妈妈加密凭据登录未确认成功${code ? `（${code}）` : ""}，禁止自动重试`);
+        const view = code ? await describeLoginView(page) : "";
+        throw new Error(`waiting_login：阿里妈妈加密凭据登录未确认成功${code ? `（${code}${view ? `，login_view:${view}` : ""}）` : ""}，禁止自动重试`);
       }
     }
     if (Date.now() >= deadline) break;
