@@ -1,6 +1,6 @@
 # 阿里妈妈「快速进入」登录框（2026-12-12）
 
-状态：已提交分支 `codex/alimama-quick-entry`，未合并、未上线。
+状态：已合并到 `main`；上线以 `MAC-PUBLISHED.json` 回执为准。
 
 ## 现象
 
