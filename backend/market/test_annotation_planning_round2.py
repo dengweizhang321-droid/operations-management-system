@@ -165,6 +165,32 @@ class AnnotationPlanningRulesTests(PlanningFixtures, TestCase):
         planned = build_job_items([row], self.prompt, "new", model_id="", executor="local", local_model_name="local-b", limit=100)
         self.assertEqual(planned[0].status, "queued")
 
+    def test_same_sku_and_image_reuses_latest_result_across_prompt_and_model(self):
+        row = self.candidate()
+        def result(name, *, sku="sku", image="a" * 64, segment="A", price=19900, status="review_pending", job_status="review_ready", **extra):
+            MarketAnnotationJob.objects.create(id="job-" + name, category=self.prompt.category, prompt_version_id="old-prompt",
+                executor="cloud", model_id="old-model", status=job_status, created_by=PRINCIPAL.email)
+            return MarketAnnotationItem.objects.create(id=name, job_id="job-" + name, category=row.category, scope=row.scope,
+                ranking_dimension="SKU", sku_code=sku, month="2026-08", image_content_sha256=image, status=status,
+                ai_segment=segment, ai_image_price_cents=price, ai_price_type="标准售价", **extra)
+        # Another SKU, another image, a retired segment or an archived draft is not this SKU's result.
+        result("other-sku", sku="sku-2"); result("other-image", image="b" * 64)
+        result("retired-segment", segment="C"); result("archived", job_status="deleted")
+        self.assertEqual(self.plan([row])[0].status, "queued")
+        result("older", price=10000)
+        result("latest", price=29900, segment="B")
+        item = self.plan([row])[0]
+        self.assertEqual((item.status, item.reviewed_segment, item.reviewed_image_price_cents, item.reviewed_by, item.selected),
+            ("review_pending", "B", 29900, "model_same_image", False))
+        # A human correction of the latest result wins over its raw model output.
+        MarketAnnotationItem.objects.filter(pk="latest").update(status="approved", reviewed_by=PRINCIPAL.email,
+            reviewed_segment="A", reviewed_price_type="到手价", reviewed_image_price_cents=25900)
+        item = self.plan([row])[0]
+        self.assertEqual((item.reviewed_segment, item.reviewed_image_price_cents, item.reviewed_price_type), ("A", 25900, "到手价"))
+        # A rejected latest result must be recognized again, not replaced by an older one.
+        MarketAnnotationItem.objects.filter(pk="latest").update(status="rejected", updated_at=timezone.now())
+        self.assertEqual(self.plan([row])[0].status, "queued")
+
     def test_changed_image_uses_only_classification_and_cache_hash_is_authoritative(self):
         row = self.candidate(image="b" * 64)
         item = self.history(row, human=True)
