@@ -9,6 +9,7 @@ import {
   jdMarketHelperRequestError,
   validateJdMarketDailyConfig,
   withSingleJdMarketFilterSelectionRetry,
+  jdMarketRankingPageUrl,
 } from "../tools/jd-market-ranking-daily";
 import { parseJdSilentNoWindowHeader } from "../tools/tmall-sycm-cookie-pipeline";
 
@@ -169,7 +170,7 @@ test("JD market store key resolves only to the controlled Profile 3 identity", a
 
 test("JD market runner follows the new seven UI steps and verifies native XLSX before import", async () => {
   const runner = await readFile(new URL("../tools/jd-market-ranking-daily.ts", import.meta.url), "utf8");
-  assert.match(runner, /jdMarketRankingPageUrl = "https:\/\/jdsz\.jd\.com\/szweb\/view\/industry\/industry-top\.html"/);
+  assert.equal(jdMarketRankingPageUrl, "https://jdsz.jd.com/szweb/view/industry/industry-top.html");
   assert.match(runner, /waitForRankingSurface\(frame\)/);
   assert.match(runner, /#jdsz-container/);
   assert.match(runner, /industry-top-head-filter-content/);

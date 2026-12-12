@@ -13,7 +13,14 @@ import { getJdStore } from "../lib/jd/store-registry";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import { assertJdProductDetailStoreIdentity, parseJdProductDetailStoreIdentity } from "../lib/jd/product-detail-store-identity";
 import { ensureJdStoreAuthenticatedSession } from "./jd-saved-login";
-import { fillMissingImagesOnOpenPage, JD_MARKET_IMAGE_FILL_MAX_SKUS, type JdMarketImageFillResult } from "../lib/market/jd-image-fill";
+import {
+  fillMissingImagesOnOpenPage,
+  installMarketImageCapture,
+  isJdMarketRankingPageUrl,
+  JD_MARKET_IMAGE_FILL_MAX_SKUS,
+  jdMarketRankingPageUrl,
+  type JdMarketImageFillResult,
+} from "../lib/market/jd-image-fill";
 import {
   isVerifiedJdDateRangeEcho,
   jdCalendarCellState,
@@ -32,7 +39,7 @@ import {
 } from "../lib/jd/market-ranking-import-contract";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const jdMarketRankingPageUrl = "https://jdsz.jd.com/szweb/view/industry/industry-top.html";
+export { isJdMarketRankingPageUrl, jdMarketRankingPageUrl };
 const targetUrl = jdMarketRankingPageUrl;
 const outputRoot = path.join(projectRoot, "outputs", "jd-market-ranking-daily");
 const configPath = path.join(projectRoot, "config", "jd-market-ranking-daily.json");
@@ -40,16 +47,6 @@ const lockPath = path.join(outputRoot, "run.lock");
 const coverageRequestTimeoutMs = 120_000;
 const importRequestTimeoutMs = 900_000;
 
-export function isJdMarketRankingPageUrl(value: string) {
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" && url.hostname === "jdsz.jd.com"
-      && url.pathname === "/szweb/view/industry/industry-top.html"
-      && !url.search && !url.hash;
-  } catch {
-    return false;
-  }
-}
 export type JdMarketNativeDownloadRequest = Readonly<{
   contentType: string;
   method: string;
@@ -355,6 +352,7 @@ export async function assertStoreIdentity(page: Page, expected: { shopId: string
 }
 
 export async function installRequestCapture(page: Page) {
+  installMarketImageCapture(page);
   page.on("request", (request) => {
     if (/\/api\/lowcode\/industryTop\/indProductRank\/downloadProductRank\.ajax(?:\?|$)/.test(request.url())) {
       capturedNativeDownloadRequests.set(page, Object.freeze({
