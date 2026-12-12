@@ -3,6 +3,7 @@ import type { Frame, Locator, Page } from "playwright-core";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { JdStore } from "../lib/jd/store-registry";
 import { readJdRuntimeCredential, type JdRuntimeCredential } from "./jd-secure-credential";
+import { captureJdLoginFailure, waitForJdLoginPageReady } from "./jd-login-page";
 
 export type JdAutomatedLoginResult = {
   attempted: boolean;
@@ -305,6 +306,11 @@ export async function ensureJdStoreAuthenticatedSession(
   page: Page,
   store: Pick<JdStore, "storeKey" | "shopName" | "loginMode">,
   timeoutMs = 60_000,
+  dependencies: {
+    vaultLogin?: typeof authenticateMacVaultSession;
+    loginPageReady?: typeof waitForJdLoginPageReady;
+    captureFailure?: typeof captureJdLoginFailure;
+  } = {},
 ) {
   const initialState = await inspectJdLoginPageState(page);
   if (initialState.challengePresent) {
@@ -318,8 +324,10 @@ export async function ensureJdStoreAuthenticatedSession(
     throw new JdLoginGateError(`waiting_login：${store.shopName} 登录状态在有界等待后仍无法确认，需要人工检查`, "surface_pending");
   }
   if (store.loginMode === "macos_workflow_vault") {
+    const readiness = await (dependencies.loginPageReady ?? waitForJdLoginPageReady)(page);
+    const capture = () => (dependencies.captureFailure ?? captureJdLoginFailure)(page, store.storeKey, readiness);
     try {
-      const vault = await authenticateMacVaultSession(store.storeKey, {
+      const vault = await (dependencies.vaultLogin ?? authenticateMacVaultSession)(store.storeKey, {
         launchIfNeeded: false,
         waitSeconds: 20,
         afterSubmitWaitSeconds: 35,
@@ -339,6 +347,7 @@ export async function ensureJdStoreAuthenticatedSession(
         throw new JdLoginGateError(`waiting_login：${store.shopName} 登录操作受限或过于频繁，需要稍后人工检查`, "temporarily_locked");
       }
       if (!msg.includes("needs_human:post_submit_unconfirmed")) {
+        await capture();
         throw new JdLoginGateError(`waiting_login：${store.shopName} macOS 钥匙串自动登录未完成，请人工检查`, "login_form_missing");
       }
       // If JD redirect is still settling after submit, fall through to the bounded surface verification loop below.
@@ -361,6 +370,7 @@ export async function ensureJdStoreAuthenticatedSession(
       }
       await page.waitForTimeout(250);
     }
+    await capture();
     throw new JdLoginGateError(`waiting_login：${store.shopName} 自动提交后仍未完成登录，可能需要人工安全验证`, "post_submit_unconfirmed");
   }
   if (store.loginMode !== "windows_dpapi_credentials") {

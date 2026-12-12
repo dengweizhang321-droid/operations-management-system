@@ -6,6 +6,7 @@ import type { JdLogisticsSource } from "../lib/inventory/jd-logistics-contract";
 import { autoLoginJdWithWindowsDpapiCredential, inspectJdLoginPageState, waitForJdSessionSurface } from "./jd-saved-login";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import { readJdRuntimeCredential } from "./jd-secure-credential";
+import { captureJdLoginFailure, waitForJdLoginPageReady, type JdLoginPageReadiness } from "./jd-login-page";
 
 const businessFrames: Record<JdLogisticsSource, RegExp> = {
   flow: /^https:\/\/scsw\.jdl\.com\/stockBusiness\/warehouseInventoryRunningQuery(?:New)?(?:$|[/?#])/,
@@ -48,9 +49,16 @@ export function createJdLogisticsSessionGuard(
     inspect: typeof inspectJdLoginPageState;
     load: typeof readJdRuntimeCredential;
     surface?: typeof waitForJdSessionSurface;
+    vaultLogin?: typeof authenticateMacVaultSession;
+    loginPageReady?: typeof waitForJdLoginPageReady;
+    captureFailure?: typeof captureJdLoginFailure;
   } = { login: autoLoginJdWithWindowsDpapiCredential, inspect: inspectJdLoginPageState, load: readJdRuntimeCredential },
 ) {
   let attempted = false;
+  let readiness: JdLoginPageReadiness | undefined; // Set only by a macOS vault login.
+  const capture = async (page: Page) => {
+    if (readiness) await (dependencies.captureFailure ?? captureJdLoginFailure)(page, store.storeKey, readiness);
+  };
   let merchantAuthentication: "existing_session" | "windows_dpapi_credentials" | "macos_workflow_vault" | undefined;
   return async (page: Page, kind: JdLogisticsSource): Promise<Frame> => {
     await assertOwner();
@@ -107,8 +115,11 @@ export function createJdLogisticsSessionGuard(
           };
           if (store.loginMode === "macos_workflow_vault") {
             await authorize(selected);
+            readiness = await browserStep(() => (dependencies.loginPageReady ?? waitForJdLoginPageReady)(page));
+            // The wait can span a page reload or a lost lease: authorize again.
+            await authorize(selected);
             try {
-              await authenticateMacVaultSession(store.storeKey, {
+              await (dependencies.vaultLogin ?? authenticateMacVaultSession)(store.storeKey, {
                 launchIfNeeded: false,
                 waitSeconds: 20,
                 afterSubmitWaitSeconds: 35,
@@ -119,7 +130,10 @@ export function createJdLogisticsSessionGuard(
               if (msg.includes("needs_human:credential_rejected")) fail("LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION");
               if (msg.includes("needs_human:temporarily_locked")) fail("LOGIN_LOCKED_MANUAL_ACTION");
               if (msg.includes("needs_human:credential_not_ready")) fail("LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION");
-              if (!msg.includes("needs_human:post_submit_unconfirmed")) fail("LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION");
+              if (!msg.includes("needs_human:post_submit_unconfirmed")) {
+                await capture(page);
+                fail("LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION");
+              }
             }
           } else {
             let result;
@@ -182,6 +196,7 @@ export function createJdLogisticsSessionGuard(
       }
       await browserStep(() => page.waitForTimeout(400));
     }
+    await capture(page);
     return fail(attempted ? "LOGIN_NOT_COMPLETED_MANUAL_ACTION" : merchantPhase ? "LOGIN_FORM_NOT_READY_MANUAL_ACTION" : "BUSINESS_FRAME_NOT_READY");
   };
 }
