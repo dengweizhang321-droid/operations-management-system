@@ -41,6 +41,48 @@ export async function resetDedicatedAlimamaSession(page: Page) {
   }
 }
 
+/** The page shows some text before the store name renders. Resetting clears every
+ * cookie of the store profile, so a mismatch must persist this long first. */
+const identityMismatchSettleMs = 15_000;
+const loginSettleTimeoutMs = 20_000;
+const loginSettleStableMs = 3_000;
+
+/** After a reset, Alimama shows its login page and then navigates the whole tab
+ * once more through login.taobao.com/jump. Credentials typed in between are lost,
+ * so wait until neither the page nor the login frame has reloaded for a while. */
+export async function waitForAlimamaLoginSettled(
+  page: Page,
+  options: { timeoutMs?: number; stableMs?: number; pollMs?: number } = {},
+): Promise<"settled" | "timeout" | "left_login"> {
+  const deadline = Date.now() + (options.timeoutMs ?? loginSettleTimeoutMs);
+  const stableMs = options.stableMs ?? loginSettleStableMs;
+  let stableKey = "";
+  let stableSince = 0;
+  while (Date.now() < deadline) {
+    const frames = page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true));
+    if (!frames.length && stableKey) return "left_login";
+    const documents = await Promise.all([page.mainFrame(), ...frames].map((frame) => frame.evaluate(
+      () => document.readyState === "loading" ? "" : String(performance.timeOrigin),
+    ).catch(() => "")));
+    const key = frames.length && documents.every(Boolean) ? documents.join("|") : "";
+    if (!key || key !== stableKey) {
+      stableKey = key;
+      stableSince = Date.now();
+    } else if (Date.now() - stableSince >= stableMs) {
+      return "settled";
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, options.pollMs ?? 300));
+  }
+  return "timeout";
+}
+
+/** Only the vault's own short code, e.g. needs_human:login_form_missing. Its
+ * free text and any other error may quote page or field content. */
+function macVaultErrorCode(error: unknown) {
+  const match = error instanceof Error ? /^waiting_login：[^]*（([a-z_]+(?::[a-z_]+)?)）$/u.exec(error.message) : null;
+  return match && match[1]!.length <= 60 ? match[1]! : "";
+}
+
 /** Login only: never creates a report. An uncertain submission consumes the attempt. */
 export async function ensureAlimamaLogin(
   page: Page,
@@ -53,12 +95,18 @@ export async function ensureAlimamaLogin(
     login?: typeof autoLoginTmallWithWindowsDpapiCredential;
     macVaultLogin?: typeof authenticateMacVaultSession;
     resetWrongSession?: (page: Page) => Promise<void>;
+    mismatchSettleMs?: number;
+    waitForLoginSettled?: typeof waitForAlimamaLoginSettled;
   } = {},
 ) {
   const deadline = Date.now() + (options.timeoutMs ?? 60_000);
   const inspect = options.inspect ?? inspectTmallLoginPageState;
   const login = options.login ?? autoLoginTmallWithWindowsDpapiCredential;
+  const mismatchSettleMs = options.mismatchSettleMs ?? identityMismatchSettleMs;
+  const pause = options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 500)));
   let submitted = false;
+  let loginSettleChecked = false;
+  let mismatchSince: number | null = null;
   do {
     if (!trustedAlimamaLoginUrl(page.url())) throw new Error("waiting_login：阿里妈妈登录页面来源未经许可");
     const state = await inspect(page);
@@ -84,10 +132,18 @@ export async function ensureAlimamaLogin(
       }
     } catch (error) {
       if (!(error instanceof Error) || !/^(waiting_login|shop_identity_mismatch)/.test(error.message)) throw error;
+      if (!error.message.startsWith("shop_identity_mismatch")) mismatchSince = null;
       if (error.message.startsWith("shop_identity_mismatch")) {
         const resetStoreKey = wrongSessionResets.get(page.context());
         const attemptStoreKey = attempts.get(page.context());
         const isAutomatedLogin = store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault";
+        mismatchSince ??= Date.now();
+        // A still-loading page reports the same error as a wrong store.
+        if (resetStoreKey !== store.storeKey && attemptStoreKey !== store.storeKey
+          && Date.now() - mismatchSince < mismatchSettleMs) {
+          await pause();
+          continue;
+        }
         if (!isAutomatedLogin
           || (attemptStoreKey && attemptStoreKey !== store.storeKey)
           || (resetStoreKey && resetStoreKey !== store.storeKey)) {
@@ -101,7 +157,7 @@ export async function ensureAlimamaLogin(
             throw new Error("waiting_login：阿里妈妈错店会话清理未确认成功，请人工登录");
           }
           if (Date.now() >= deadline) break;
-          await (options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 500))))();
+          await pause();
           continue;
         }
         // The cleared page can briefly retain the old SPA identity while its
@@ -118,6 +174,14 @@ export async function ensureAlimamaLogin(
       const isAutomatedLogin = store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault";
       if (!isAutomatedLogin || attempts.has(page.context())) {
         throw new Error("waiting_login：阿里妈妈自动登录不可用或本轮已尝试，请人工登录");
+      }
+      if (store.loginMode === "macos_workflow_vault" && !loginSettleChecked) {
+        // Re-inspect afterwards: a silent sign-in may have finished by itself.
+        loginSettleChecked = true;
+        await (options.waitForLoginSettled ?? waitForAlimamaLoginSettled)(page, {
+          timeoutMs: Math.min(loginSettleTimeoutMs, Math.max(0, deadline - Date.now())),
+        });
+        continue;
       }
       // Context-level fencing also prevents a second attempt from a different tab/store.
       attempts.set(page.context(), store.storeKey);
@@ -156,13 +220,14 @@ export async function ensureAlimamaLogin(
           if (!result.submitted) throw new Error("not_submitted");
           submitted = true;
         }
-      } catch {
+      } catch (error) {
         // Playwright fill errors may include their argument. Never propagate them.
-        throw new Error("waiting_login：阿里妈妈加密凭据登录未确认成功，禁止自动重试");
+        const code = store.loginMode === "macos_workflow_vault" ? macVaultErrorCode(error) : "";
+        throw new Error(`waiting_login：阿里妈妈加密凭据登录未确认成功${code ? `（${code}）` : ""}，禁止自动重试`);
       }
     }
     if (Date.now() >= deadline) break;
-    await (options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 500))))();
+    await pause();
   } while (Date.now() < deadline);
   throw new Error("waiting_login：阿里妈妈店铺身份未确认，未开始推广业务");
 }

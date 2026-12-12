@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import type { Page } from "playwright-core";
-import { ensureAlimamaLogin, resetDedicatedAlimamaSession, trustedAlimamaLoginUrl, TmallAlimamaLoginInspectionError } from "../tools/tmall-alimama-login";
+import { ensureAlimamaLogin, resetDedicatedAlimamaSession, trustedAlimamaLoginUrl, waitForAlimamaLoginSettled, TmallAlimamaLoginInspectionError } from "../tools/tmall-alimama-login";
 import { tmallSafeOriginPath } from "../tools/tmall-saved-login";
 
 const store = { storeKey: "tmall-yijiu", loginMode: "windows_dpapi_credentials" as const };
@@ -102,6 +102,7 @@ test("Wrong dedicated-profile identity is cleared once before DPAPI login", asyn
     timeoutMs: 1_000,
     inspect: async () => clean,
     wait: async () => {},
+    mismatchSettleMs: 0,
     resetWrongSession: async () => {
       resets++;
       g.state.url = "https://login.taobao.com/member/login.jhtml";
@@ -133,6 +134,7 @@ test("Wrong identity may remain briefly after reset while the trusted login fram
       waits++;
       if (waits === 2) g.state.url = "https://login.taobao.com/member/login.jhtml";
     },
+    mismatchSettleMs: 0,
     resetWrongSession: async () => { resets++; },
     login: async () => {
       g.state.attempts++;
@@ -194,6 +196,7 @@ test("Wrong identity without DPAPI remains fail closed", async () => {
     throw new Error("shop_identity_mismatch");
   }, {
     inspect: async () => clean,
+    mismatchSettleMs: 0,
     resetWrongSession: async () => { assert.fail("manual store must not clear session"); },
   }), /无法安全切换/);
 });
@@ -262,6 +265,7 @@ test("macOS workflow vault targets the active Alimama tab in submit-only mode an
   await ensureAlimamaLogin(f.page, { storeKey: "tmall-yijiu", loginMode: "macos_workflow_vault" }, f.identity, {
     inspect: async () => clean,
     wait: async () => {},
+    waitForLoginSettled: async () => "settled",
     macVaultLogin: async (key, opts) => {
       calls.push({ key, targetUrl: opts?.targetUrl, submitOnly: opts?.submitOnly });
       f.state.authenticated = true;
@@ -279,4 +283,91 @@ test("macOS workflow vault targets the active Alimama tab in submit-only mode an
     },
   });
   assert.deepEqual(calls, [{ key: "tmall-yijiu", targetUrl: "one.alimama.com", submitOnly: true }]);
+});
+
+const macStore = { storeKey: "tmall-yijiu", loginMode: "macos_workflow_vault" as const };
+
+test("A store name that renders late never clears the session or logs in", async () => {
+  for (const candidate of [macStore, store, { ...store, loginMode: "manual" as const }]) {
+    const f = fixture();
+    let checks = 0;
+    await ensureAlimamaLogin(f.page, candidate, async () => {
+      checks++;
+      if (checks < 5) throw new Error("shop_identity_mismatch：页面未显示受控店铺");
+    }, {
+      inspect: async () => clean,
+      wait: async () => {},
+      resetWrongSession: async () => { assert.fail("must not clear a valid session"); },
+      login: async () => { assert.fail("must not read credentials"); },
+      macVaultLogin: async () => { assert.fail("must not read credentials"); },
+    });
+    assert.equal(checks, 5);
+  }
+});
+
+test("A login prompt restarts the mismatch window; only a lasting mismatch clears the session", async () => {
+  const f = fixture();
+  (f.page as unknown as { frames: () => unknown[] }).frames = () => [];
+  const started = Date.now();
+  let checks = 0;
+  let mismatchFrom = 0;
+  let resetAt = 0;
+  await ensureAlimamaLogin(f.page, macStore, async () => {
+    checks++;
+    if (resetAt) return;
+    if (Date.now() - started >= 80 && !mismatchFrom) {
+      mismatchFrom = Date.now();
+      throw new Error("waiting_login");
+    }
+    throw new Error("shop_identity_mismatch");
+  }, {
+    timeoutMs: 5_000,
+    mismatchSettleMs: 100,
+    inspect: async () => clean,
+    wait: () => new Promise((resolve) => setTimeout(resolve, 5)),
+    resetWrongSession: async () => { resetAt = Date.now(); },
+  });
+  assert.ok(mismatchFrom && resetAt - mismatchFrom >= 100);
+  assert.ok(checks > 3);
+});
+
+test("Mac login waits for a settled page and skips credentials when sign-in finished by itself", async () => {
+  const f = fixture();
+  let settles = 0;
+  await ensureAlimamaLogin(f.page, macStore, f.identity, {
+    inspect: async () => clean,
+    wait: async () => {},
+    waitForLoginSettled: async () => { settles++; f.state.authenticated = true; return "left_login"; },
+    macVaultLogin: async () => { assert.fail("must not read credentials"); },
+  });
+  assert.equal(settles, 1);
+});
+
+test("A failed vault login keeps only the vault's own code", async () => {
+  for (const [message, expected] of [
+    ["waiting_login：未检测到表单。（needs_human:login_form_missing）", "waiting_login：阿里妈妈加密凭据登录未确认成功（needs_human:login_form_missing），禁止自动重试"],
+    ["waiting_login：CDP 超时（cdp_error）", "waiting_login：阿里妈妈加密凭据登录未确认成功（cdp_error），禁止自动重试"],
+    ["fill secret-value（hunter2）", "waiting_login：阿里妈妈加密凭据登录未确认成功，禁止自动重试"],
+    ["waiting_login：x（Secret 123）", "waiting_login：阿里妈妈加密凭据登录未确认成功，禁止自动重试"],
+  ] as const) {
+    const f = fixture();
+    await assert.rejects(ensureAlimamaLogin(f.page, macStore, f.identity, {
+      inspect: async () => clean,
+      wait: async () => {},
+      waitForLoginSettled: async () => "settled",
+      macVaultLogin: async () => { throw new Error(message); },
+    }), (error: Error) => error.message === expected);
+  }
+});
+
+test("Login page counts as settled only after its last reload", async () => {
+  const started = Date.now();
+  const reloadAt = 120;
+  const origin = () => Date.now() - started < reloadAt ? "1" : "2";
+  const main = { url: () => "https://one.alimama.com/index.html", evaluate: async () => origin() };
+  const login = { url: () => "https://login.taobao.com/member/login.jhtml", evaluate: async () => origin() };
+  const page = (frames: unknown[]) => ({ mainFrame: () => main, frames: () => frames }) as unknown as Page;
+  assert.equal(await waitForAlimamaLoginSettled(page([main, login]), { stableMs: 150, pollMs: 10, timeoutMs: 2_000 }), "settled");
+  assert.ok(Date.now() - started >= reloadAt + 150);
+  assert.equal(await waitForAlimamaLoginSettled(page([main]), { stableMs: 20, pollMs: 5, timeoutMs: 60 }), "timeout");
 });
