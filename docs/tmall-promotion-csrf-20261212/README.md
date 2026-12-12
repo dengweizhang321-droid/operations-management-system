@@ -16,5 +16,5 @@
 ## 检查
 
 - `tests/tmall-yijiu-direct-pm.test.ts` 新增 4 项并通过。天猫、推广相关测试与未改动的 `main`（138a399）对照，原有 13 项失败名称一致，没有新增。
-- eslint 通过；`tsc --noEmit` 对改动文件无错误。
+- eslint 通过；`tsc --noEmit` 错误数与 `main` 相同（256 处，其中改动文件原有 2 处），没有新增。
 - 未用真实店铺验证会话过期场景。
