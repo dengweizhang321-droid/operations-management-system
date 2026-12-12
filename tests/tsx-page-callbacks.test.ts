@@ -144,6 +144,7 @@ test("macOS login switches the Taobao frame to the password tab before the vault
   await ensureAlimamaLogin(page, { storeKey: "tmall-yijiu", loginMode: "macos_workflow_vault" }, async () => {
     if (!passwordVisible) throw new Error("waiting_login");
   }, {
+    openSignIn: async () => {},
     waitForLoginSettled: async () => "settled",
     macVaultLogin: (async () => { passwordVisible = await password.isVisible(); }) as never,
   });

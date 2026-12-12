@@ -29,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONFIG_ENV = "TERUISI_MAC_STACK_CONFIG"
+PROXY_ENV = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy", "node_use_env_proxy"})
 CONFIG_NAME = "mac-stack.json"
 CONFIG_KEYS = ("appRoot", "pgRoot", "sourceRepo", "supportDir")
 # Passed to mac_autoimport_helper.sh so a config override reaches the shell script too.
@@ -135,8 +136,12 @@ class Layout:
         return self.stack_dir / name
 
     def helper_env(self, base: dict[str, str] | None = None) -> dict[str, str]:
-        """Environment for mac_autoimport_helper.sh: inherit, plus the resolved roots."""
-        env = dict(os.environ if base is None else base)
+        """Environment for mac_autoimport_helper.sh: inherit, plus the resolved roots.
+
+        Proxy settings of the calling shell are dropped: with them the helper sends its
+        own http://localhost:3000 calls to that proxy and can no longer claim any task."""
+        env = {key: value for key, value in (os.environ if base is None else base).items()
+               if key.lower() not in PROXY_ENV}
         env[APP_ROOT_ENV] = str(self.app_root)
         env[SUPPORT_DIR_ENV] = str(self.support_dir)
         return env

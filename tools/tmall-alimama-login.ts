@@ -1,4 +1,4 @@
-import type { Frame, Page } from "playwright-core";
+import type { Page } from "playwright-core";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { autoLoginTmallWithWindowsDpapiCredential, inspectTmallLoginPageState, TmallAlimamaLoginInspectionError, trackTmallChallenge } from "./tmall-saved-login";
@@ -76,19 +76,36 @@ export async function waitForAlimamaLoginSettled(
   return "timeout";
 }
 
-const quickEntryWaitMs = 10_000;
+const alimamaHome = "https://one.alimama.com/index.html";
 
-/** Taobao shows this instead of the password form while it is still signed in,
- * which is the normal case here: the seller backend is always entered first. */
-async function findQuickEntry(frames: Frame[]) {
-  for (const frame of frames) {
-    if (typeof frame.getByRole !== "function") continue;
-    const button = frame.getByRole("button", { name: "快速进入", exact: true });
-    if (await button.count().catch(() => 0) === 1 && await button.isVisible().catch(() => false)) {
-      return { button, otherAccount: frame.locator(".other-account-login-link a") };
-    }
+/** Alimama embeds Taobao's login, and that embedded form refuses the seller
+ * backend's sub-account ("你已登录，该页面暂不支持子账号访问"). The same login
+ * address opened as the whole page accepts the existing sign-in and returns to
+ * Alimama without a password. Signed out, it simply shows the password form. */
+export function alimamaSignInUrl(currentUrl: string) {
+  let target = "";
+  try {
+    // Alimama keeps the page it interrupted here, e.g. #!/report/download-list.
+    target = new URLSearchParams(new URL(currentUrl).hash.split("?")[1] ?? "").get("mxredirectUrl") ?? "";
+  } catch { /* fall back to the home page */ }
+  const back = new URL("https://one.alimama.com/redirect.action");
+  back.searchParams.set("redirectURL", `${alimamaHome}${/^#!\/[A-Za-z0-9/_-]{1,80}$/.test(target) ? target : ""}`);
+  const url = new URL("https://login.taobao.com/member/login.jhtml");
+  url.searchParams.set("redirectURL", back.toString());
+  url.searchParams.set("full_redirect", "true");
+  url.searchParams.set("sub", "true");
+  return url.toString();
+}
+
+async function openAlimamaSignIn(page: Page) {
+  try {
+    await page.goto(alimamaSignInUrl(page.url()), { waitUntil: "domcontentloaded", timeout: 45_000 });
+  } catch {
+    // Never stay on an error page or a half-finished redirect. Chrome shows its
+    // error page a moment later, which would interrupt an immediate return.
+    await page.waitForURL(/^chrome-error:/, { timeout: 2_000 }).catch(() => undefined);
+    await page.goto(alimamaHome, { waitUntil: "domcontentloaded", timeout: 15_000 });
   }
-  return null;
 }
 
 /** Which login view is on screen, as one fixed word for the failure record. */
@@ -102,6 +119,7 @@ async function describeLoginView(page: Page) {
             .some((element) => element.getBoundingClientRect().width > 2 && element.getBoundingClientRect().height > 2);
         },
       };
+      if (document.body?.innerText.includes("不支持子账号")) return "sub_account_refused";
       if (shown(".has-login-user")) return "quick_entry";
       if (shown('input[type="password"]')) return "password";
       return shown('input[placeholder*="验证码"]') ? "sms" : "other";
@@ -131,7 +149,7 @@ export async function ensureAlimamaLogin(
     resetWrongSession?: (page: Page) => Promise<void>;
     mismatchSettleMs?: number;
     challengeSettleMs?: number;
-    quickEntryWaitMs?: number;
+    openSignIn?: (page: Page) => Promise<void>;
     waitForLoginSettled?: typeof waitForAlimamaLoginSettled;
   } = {},
 ) {
@@ -142,7 +160,7 @@ export async function ensureAlimamaLogin(
   const pause = options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 500)));
   let submitted = false;
   let loginSettleChecked = false;
-  let quickEntryAt: number | null = null;
+  let signInOpened = false;
   let mismatchSince: number | null = null;
   const challengePersisted = trackTmallChallenge(options.challengeSettleMs);
   do {
@@ -214,6 +232,15 @@ export async function ensureAlimamaLogin(
       }
     }
     const frames = page.frames().filter((frame) => trustedAlimamaLoginUrl(frame.url(), true));
+    // The address is checked too: a page that was already open when we connected
+    // can report its login frame without a URL.
+    if (needsLogin && !submitted && !signInOpened && !state.challengePresent && store.loginMode === "macos_workflow_vault"
+      && new URL(page.url()).hostname === "one.alimama.com" && (frames.length || /^#!\/login(?:[/?]|$)/.test(new URL(page.url()).hash))) {
+      // Sends no credential; the store identity is still checked above.
+      signInOpened = true;
+      await (options.openSignIn ?? openAlimamaSignIn)(page).catch(() => undefined);
+      continue;
+    }
     if (needsLogin && !submitted && !state.challengePresent && frames.length) {
       const isAutomatedLogin = store.loginMode === "windows_dpapi_credentials" || store.loginMode === "macos_workflow_vault";
       if (!isAutomatedLogin || attempts.has(page.context())) {
@@ -226,21 +253,6 @@ export async function ensureAlimamaLogin(
           timeoutMs: Math.min(loginSettleTimeoutMs, Math.max(0, deadline - Date.now())),
         });
         continue;
-      }
-      if (store.loginMode === "macos_workflow_vault") {
-        // No credential is sent here, and the store identity is still checked above.
-        const quickEntry = await findQuickEntry(frames);
-        if (quickEntry && quickEntryAt === null) {
-          quickEntryAt = Date.now();
-          await quickEntry.button.click({ timeout: 5_000 }).catch(() => undefined);
-        }
-        if (quickEntryAt !== null && Date.now() - quickEntryAt < (options.quickEntryWaitMs ?? quickEntryWaitMs)) {
-          if (Date.now() >= deadline) break;
-          await pause();
-          continue;
-        }
-        // Not let in: ask for the password form, which the vault can fill.
-        if (quickEntry) await quickEntry.otherAccount.click({ timeout: 5_000 }).catch(() => undefined);
       }
       // Context-level fencing also prevents a second attempt from a different tab/store.
       attempts.set(page.context(), store.storeKey);
@@ -292,5 +304,6 @@ export async function ensureAlimamaLogin(
     if (Date.now() >= deadline) break;
     await pause();
   } while (Date.now() < deadline);
-  throw new Error("waiting_login：阿里妈妈店铺身份未确认，未开始推广业务");
+  const view = await describeLoginView(page);
+  throw new Error(`waiting_login：阿里妈妈店铺身份未确认，未开始推广业务${view ? `（login_view:${view}）` : ""}`);
 }
