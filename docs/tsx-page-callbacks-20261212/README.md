@@ -1,6 +1,6 @@
 # tsx 下页面回调报 `__name is not defined`（2026-12-12）
 
-状态：已提交分支 `codex/tsx-evaluate-name-shim`，未合并、未上线。
+状态：已合并到 `main`；上线以 `MAC-PUBLISHED.json` 回执为准。
 
 ## 原因
 
@@ -54,6 +54,9 @@
 - 登录后的阿里妈妈、千牛业务页，以及真实出现验证码时的页面。千牛自动登录后等待「出售中」期间，若业务页长期存在疑似验证码的 iframe 或输入框，会转为需人工。
 - 修复后的真实店铺登录。
 
-## 上线影响
+## 发布就绪说明
 
-只改 `tools/` 下 4 个文件，无依赖、迁移或前端变化。`mac_publish.py` 遇到 `tools/` 变化会重启 5791 helper；helper 忙碌时发布自动让路。
+- 已发布提交 `bd396f6`；本次合并是其后的唯一改动，共 3 个功能与文档提交、1 个状态更新和 1 个合并提交。
+- 需生效的文件：`tools/jd-saved-login.ts`、`tools/tmall-alimama-login.ts`、`tools/tmall-product-master-export.ts`、`tools/tmall-saved-login.ts`，属于辅助工具；其余为 `tests/`、`docs/`，只同步。
+- 发布时只重启 5791 自动导入 helper，要求其空闲；不重启前端和 Django，无迁移、无依赖变化。
+- 没有删除或改名的文件，没有需要重启却只会被同步的改动。
