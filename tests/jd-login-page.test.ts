@@ -9,7 +9,7 @@ import { jdCustomerServiceWorkflow } from "../lib/jd/customer-service-workflow";
 import type { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import { captureJdLoginFailure, waitForJdLoginPageReady } from "../tools/jd-login-page";
 import { createJdLogisticsSessionGuard } from "../tools/jd-logistics-session";
-import { autoLoginJdWithWindowsDpapiCredential, ensureJdStoreAuthenticatedSession, inspectJdLoginPageState } from "../tools/jd-saved-login";
+import { autoLoginJdWithWindowsDpapiCredential, ensureJdStoreAuthenticatedSession, jdLoginGateReason, inspectJdLoginPageState } from "../tools/jd-saved-login";
 
 const chrome = process.env.CHROME_PATH ?? [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -124,6 +124,16 @@ test("shared JD vault login waits for readiness before its only submission and r
     order.push("submit"); throw new Error("waiting_login：x（needs_human:post_submit_unconfirmed）");
   }) as VaultLogin)), /自动提交后仍未完成登录/);
   assert.deepEqual(order, ["ready", "submit", "capture"]);
+
+  // The password may already be out: not a form problem that is retried hourly.
+  for (const code of ["needs_human:submit_uncertain", "auto_login_failed"]) {
+    await assert.rejects(ensureJdStoreAuthenticatedSession(page, store, 5, dependencies((async () => {
+      throw new Error(`waiting_login：x（${code}）`);
+    }) as VaultLogin)), (error: unknown) => jdLoginGateReason(error) === "post_submit_unconfirmed");
+  }
+  await assert.rejects(ensureJdStoreAuthenticatedSession(page, store, 5, dependencies((async () => {
+    throw new Error("waiting_login：x（needs_human:login_form_missing）");
+  }) as VaultLogin)), (error: unknown) => jdLoginGateReason(error) === "login_form_missing");
 
   order.length = 0;
   const result = await ensureJdStoreAuthenticatedSession(page, store, 1_000, dependencies((async () => {

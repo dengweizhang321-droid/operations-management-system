@@ -41,6 +41,13 @@ export const moduleViewCatalog = {
 export type ModuleViewKey<M extends ModuleKey = ModuleKey> =
   (typeof moduleViewCatalog)[M]["views"][number];
 
+/** View opened by clicking the module itself in the sidebar, when it differs from the URL default. */
+export function getModuleEntryView(module: ModuleKey): ModuleViewKey | undefined {
+  if (module === "ai") return "agents";
+  if (module === "import") return "chains";
+  return undefined;
+}
+
 export function getDefaultModuleView<M extends ModuleKey>(module: M): ModuleViewKey<M> {
   return moduleViewCatalog[module].defaultView as ModuleViewKey<M>;
 }
@@ -148,9 +155,9 @@ export const moduleSubNavCatalog: {
     { view: "variables", label: "变量配置" },
   ],
   import: [
+    { view: "chains", label: "链路规则" },
     { view: "files", label: "文件导入" },
     { view: "history", label: "运行记录" },
-    { view: "chains", label: "链路规则" },
   ],
   settings: [
     { view: "parameters", label: "系统参数" },

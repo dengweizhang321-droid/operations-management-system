@@ -16,6 +16,7 @@ export const WORKFLOW_NEW_PRODUCT_WEEKLY_FOLLOWUP_PATH = "/api/workflow/new-prod
 export const WORKFLOW_NEW_PRODUCT_WEEKLY_REPORT_CONFIG_PATH = "/api/workflow/new-product-weekly-report-config";
 export const WORKFLOW_TASKS_PATH = "/api/workflow/tasks";
 export const WORKFLOW_IMPORT_CHAIN_STATUS_PATH = "/api/workflow/import-chain-status";
+export const WORKFLOW_IMPORT_CHAIN_SUCCESS_PATH = "/api/workflow/import-chain-success";
 export const WORKFLOW_AUTOMATION_RUNS_PATH = "/api/workflow/automation-runs";
 export const WORKFLOW_AUTOMATION_EXCEPTIONS_PATH = "/api/workflow/automation-exceptions";
 export const WORKFLOW_AUTOIMPORT_CLAIM_PATH = "/api/workflow/autoimport/claim";
@@ -225,7 +226,7 @@ function validateRequest(input: WorkflowServiceRequest) {
     || input.path === WORKFLOW_AUTOIMPORT_REPORT_PATH || input.path === WORKFLOW_AUTOIMPORT_REQUEUE_PATH;
   const allowed = input.service === "reader"
     ? (input.method === "GET" && (collection || project || productLines || productLineImage || productLineLearning || weeklyFollowup || weeklyReportConfig
-      || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
+      || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || input.path === WORKFLOW_IMPORT_CHAIN_SUCCESS_PATH || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
       || automationRuns || automationExceptions || automationRunAttempts || automationRunModuleResults))
       || (input.method === "POST" && consumer)
     : (input.method === "GET" && (learningOperation || attachmentCleanup))

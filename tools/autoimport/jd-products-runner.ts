@@ -202,11 +202,19 @@ export function stderrIndicatesLockBusy(stderr: string | undefined) {
  * non-suffix-driven approach every other chain's runner uses: an ordinary
  * contract/timing failure whose message happens to contain "身份" (e.g. "SKU
  * 导出页签不唯一或身份不匹配", a DOM-contract failure, not an actual wrong
- * store) must not be misclassified here, so only the exact phrase is matched. */
+ * store) must not be misclassified here, so only the exact phrase is matched.
+ *
+ * A refused password, a locked or rate-limited login, and a login page that is
+ * still there after the submit also stop for a person: JD rules retry every
+ * hour without a daily limit, so each retry would submit the password again.
+ * `isJdManualVerificationFailure` leaves these out because it also decides
+ * whether to open a verification window, which would not help here. */
+const passwordRetryRisk = /^waiting_login：.*(?:凭据未被平台接受|登录操作受限|过于频繁|自动登录后仍停留在登录页面)/;
+
 export function stderrNeedsHuman(stderr: string | undefined) {
   const line = lastErrorLine(stderr);
   if (!line) return false;
-  if (/京东商智店铺身份不一致/.test(line)) return true;
+  if (/京东商智店铺身份不一致/.test(line) || passwordRetryRisk.test(line)) return true;
   return isJdManualVerificationFailure(line);
 }
 
@@ -305,7 +313,8 @@ async function runProductMaster(
     } satisfies MultiStoreOptions, [store]));
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
-    return { status: "failed", stage: "jd_product_master", errorClass: errorCodeFromStderr("jd_product_master", error instanceof Error ? error.message : undefined), rowCount: 0 };
+    return { status: "failed", stage: "jd_product_master", errorClass: errorCodeFromStderr("jd_product_master", error instanceof Error ? error.message : undefined), rowCount: 0,
+      needsHuman: stderrNeedsHuman(error instanceof Error ? error.message : undefined) };
   }
   const item = outcome.audit.items[0];
   // Lock contention is only ever an abandon-eligible condition when nothing
@@ -454,6 +463,7 @@ async function runDailySource(
         throw new LockBusyAbandon();
       }
       rangeFailureCode = errorCodeFromStderr(step, error instanceof Error ? error.message : undefined);
+      rangeNeedsHuman = stderrNeedsHuman(error instanceof Error ? error.message : undefined);
       break;
     }
     const item = outcome.audit.items[0];
@@ -506,13 +516,12 @@ async function runDailySource(
  * 3. Only sources granted by this claim (`task.sources`) are run; a source
  *    already completed by an earlier attempt today is never re-run here
  *    (the backend's own claim never re-offers it).
- * 4. Every source is independent: one source's failure never stops another
- *    from being attempted (unlike jd_market/jd_customer_service's session-
- *    level needs_human halt) -- each source is its own subprocess under its
- *    own lock acquisition, so there is no single open page/login state a
- *    failure could leave "suspect" for the others. All completed -> finished;
- *    some -> finished (partial, backend derives from per-source reports);
- *    none -> failed.
+ * 4. An ordinary failure of one source never stops another: each source is
+ *    its own subprocess under its own lock acquisition. A needs_human failure
+ *    does stop the attempt, because every further source would sign in, and
+ *    possibly submit the password, again. All completed -> finished; some ->
+ *    finished (partial, backend derives from per-source reports); none ->
+ *    failed.
  * 5. Occupying the Chromium lock with no progress anywhere this attempt is
  *    reported as `abandon reason=lock_busy`, not a failure; once any source
  *    has made progress, further lock contention is an ordinary failure for
@@ -558,6 +567,13 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
   let firstErrorClass: string | undefined;
   let needsHumanErrorClass: string | undefined;
   for (const source of task.sources) {
+    if (needsHumanErrorClass) {
+      await options.report({
+        kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
+        stage: "skipped_needs_human", errorClass: needsHumanErrorClass, rowCount: 0,
+      });
+      continue;
+    }
     let outcome: SourceOutcome;
     try {
       if (source === "product_master") {
@@ -578,13 +594,8 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
     }
     if (outcome.status === "failed") {
       firstErrorClass ??= outcome.errorClass ?? failureCode(codeChain, "TASK", undefined);
-      // 方案.md §3 item 5: each source is independent -- a needs_human cause
-      // in one source (e.g. 登录失效/验证码/安全验证/店铺身份不符) only ends
-      // that source's own attempt; the loop still moves on to the next
-      // source (its own separate subprocess/session). The attempt's overall
-      // outcome still reports needs_human once any source hit one, so the
-      // backend's retry budget treats this day as needing a human look
-      // rather than silently retrying forever.
+      // The remaining sources are skipped at the top of the loop, and the
+      // attempt reports needs_human, so nothing retries until a person acts.
       if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
       await options.report({
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
