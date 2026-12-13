@@ -11,6 +11,7 @@ import {
 } from "react";
 
 import {
+  getModuleEntryView,
   getModuleSubNavItems,
   navGroups,
   navItems,
@@ -249,7 +250,7 @@ export default function SidebarNavigation({
                       return (
                         <li key={moduleKey}>
                           <a
-                            href={hrefForModule(moduleKey, moduleKey === "ai" ? "agents" : undefined)}
+                            href={hrefForModule(moduleKey, getModuleEntryView(moduleKey))}
                             className={`sidebar-navigation-link${selected ? " active" : ""}${isFlyoutTarget ? " is-previewing" : ""}`}
                             aria-current={selected ? "page" : undefined}
                             aria-label={collapsed ? item.label : undefined}
@@ -259,7 +260,7 @@ export default function SidebarNavigation({
                             onClick={(event) => {
                               closeMenusImmediately();
                               onPrepareModule?.(moduleKey);
-                              onNavigate(event, moduleKey, moduleKey === "ai" ? "agents" : undefined);
+                              onNavigate(event, moduleKey, getModuleEntryView(moduleKey));
                             }}
                             onMouseEnter={(event) => {
                               clearCloseTimer();

@@ -11,6 +11,7 @@ from . import (
 read_patterns = [
     path("bi-status", bi_status.status, name="workflow-bi-status"),
     path("import-chain-status", import_chain_views.today_status, name="workflow-import-chain-status"),
+    path("import-chain-success", import_chain_views.success_rates, name="workflow-import-chain-success"),
     path("automation-runs", automation_run_views.logical_runs, name="workflow-automation-runs"),
     path(
         "automation-runs/<uuid:logical_run_id>/attempts",

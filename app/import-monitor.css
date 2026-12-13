@@ -112,8 +112,23 @@
 .import-slot-dots { display: inline-flex; gap: 6px; margin-left: 8px; vertical-align: middle; }
 .import-slot-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--color-border-strong); display: inline-block; }
 .import-slot-dot.is-busy { background: var(--color-info); box-shadow: 0 0 0 3px var(--color-info-soft); }
+.import-success-strip { display: grid; grid-template-columns: minmax(240px, 2fr) repeat(4, minmax(120px, 1fr)); gap: 12px; align-items: center; padding: 14px 20px; border-top: 1px solid var(--line); }
+.import-success-head { display: grid; gap: 3px; }
+.import-success-head .import-monitor-muted { font-size: 12px; line-height: 1.5; }
+.import-success-tile { display: grid; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--color-bg-subtle); }
+.import-success-tile span, .import-success-tile small { font-size: 12px; color: var(--ink-2); }
+.import-success-tile b { font-size: 20px; line-height: 1.2; font-variant-numeric: tabular-nums; color: var(--ink); }
+.import-success-tile b.is-success, .import-success-rate.is-success b { color: var(--color-success); }
+.import-success-tile b.is-warning, .import-success-rate.is-warning b { color: var(--color-warning); }
+.import-success-tile b.is-danger, .import-success-rate.is-danger b { color: var(--color-danger); }
+.import-success-rate { font-size: 12px; color: var(--ink-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.import-success-rate b { color: var(--ink); }
+.import-success-rate small { margin-left: 5px; }
+.import-rule-success { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--ink-2); }
+.import-timeline-success { display: grid; gap: 3px; }
+.import-timeline-success .import-monitor-muted { font-size: 12px; }
 .import-timeline-list { display: grid; gap: 10px; }
-.import-timeline-card { display: grid; grid-template-columns: 76px minmax(230px, 1.4fr) minmax(180px, 1fr) minmax(190px, auto); align-items: center; gap: 14px; padding: 13px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); }
+.import-timeline-card { display: grid; grid-template-columns: 76px minmax(220px, 1.4fr) minmax(170px, 1fr) 130px minmax(170px, auto); align-items: center; gap: 14px; padding: 13px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); }
 .import-timeline-card.is-alert { border-left: 4px solid var(--color-danger); background: #fff9fa; }
 .import-timeline-card.is-partial { border-left: 4px solid var(--color-warning); }
 .import-timeline-card.is-running { border-left: 4px solid var(--color-info); background: #f8fcff; }
@@ -159,6 +174,8 @@
 .import-inline-banner { padding: 10px 16px; border-radius: 8px; font-size: 13px; border: 1px solid var(--color-success-border); background: var(--color-success-soft); color: var(--color-success); }
 .import-inline-banner.is-error { border-color: var(--color-danger-border); background: var(--color-danger-soft); color: var(--color-danger); }
 @media (max-width: 960px) {
+  .import-success-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .import-success-head { grid-column: 1 / -1; }
   .import-timeline-card { grid-template-columns: 1fr; align-items: start; }
   .import-timeline-right { align-items: flex-start; text-align: left; }
 }

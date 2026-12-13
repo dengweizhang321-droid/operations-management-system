@@ -12,6 +12,14 @@ import {
   type ChainTodayResponse,
 } from "@/lib/imports/chain-status";
 import {
+  successRateLabel,
+  successRateTone,
+  sumChainSuccess,
+  validateChainSuccess,
+  type ChainSuccessCounts,
+  type ChainSuccessResponse,
+} from "@/lib/imports/chain-success";
+import {
   BUSINESS_STATE_LABELS,
   attemptProgressLabel,
   browserGroupClass,
@@ -40,6 +48,7 @@ export type QueueJumpTarget = {
 
 type Props = {
   currentUser: CurrentUser | null;
+  initialView?: ViewMode;
   onOpenQueueRecord?: (target: QueueJumpTarget) => void;
   onOpenBatches?: () => void;
 };
@@ -82,8 +91,22 @@ function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timez
   return `失败${item?.lastErrorClass ? ` · ${item.lastErrorClass}` : ""}`;
 }
 
-export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, onOpenBatches }: Props) {
-  const [viewMode, setViewMode] = useState<ViewMode>("matrix");
+function SuccessRate({ label, success, total }: { label: string; success: number; total: number }) {
+  return <span className={`import-success-rate ${successRateTone(success, total)}`}>
+    {label} <b>{successRateLabel(success, total)}</b>{total > 0 ? <small>{success}/{total}</small> : null}
+  </span>;
+}
+
+function RuleSuccess({ counts }: { counts?: ChainSuccessCounts }) {
+  if (!counts || counts.recordedDays === 0) return <span className="import-monitor-muted">暂无记录</span>;
+  return <>
+    <SuccessRate label="首次" success={counts.firstSuccess} total={counts.firstTotal} />
+    <SuccessRate label="最终" success={counts.finalSuccess} total={counts.finalTotal} />
+  </>;
+}
+
+export default function ImportChainRulesView({ currentUser, initialView = "timeline", onOpenQueueRecord, onOpenBatches }: Props) {
+  const [viewMode, setViewMode] = useState<ViewMode>(initialView);
   const [platform, setPlatform] = useState("全部");
   const [browserGroup, setBrowserGroup] = useState("全部");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
@@ -96,12 +119,16 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
   const [statusError, setStatusError] = useState("");
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
+  const [success, setSuccess] = useState<ChainSuccessResponse | null>(null);
+  const [successError, setSuccessError] = useState(false);
+  const [successRefresh, setSuccessRefresh] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const confirmDialog = useRef<HTMLDialogElement>(null);
 
   const isAdmin = currentUser?.role === "admin";
   const currentStatus = isCurrentChainDay(status) ? status : null;
   const itemByWorkflowId = new Map((currentStatus?.items ?? []).map((item) => [item.workflowId, item]));
+  const successByWorkflowId = new Map((success?.items ?? []).map((item) => [item.workflowId, item]));
   const entityByKey = new Map(catalog.entities.map((e) => [e.key, e]));
   const chainByKey = new Map<string, Chain>(catalog.chains.map((c) => [c.key, c]));
 
@@ -133,6 +160,27 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
     void load();
     return () => { disposed = true; clearTimeout(timeout); controller.abort(); };
   }, [refresh, currentUser?.email, currentUser?.role]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    requestJson<ChainSuccessResponse>("/api/imports/chain-success", { signal: controller.signal }).then((payload) => {
+      if (controller.signal.aborted) return;
+      const valid = validateChainSuccess(payload);
+      setSuccess(valid ? payload : null);
+      setSuccessError(!valid);
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      setSuccess(null);
+      setSuccessError(true);
+    });
+    return () => controller.abort();
+  }, [successRefresh, currentUser?.email, currentUser?.role]);
+
+  // A 30-day rate moves slowly; it does not need the 30-second status polling.
+  useEffect(() => {
+    const timer = setInterval(() => { if (!document.hidden) setSuccessRefresh((value) => value + 1); }, 300_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const reload = () => { if (!document.hidden) setRefresh((value) => value + 1); };
@@ -184,6 +232,12 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
   });
 
   const timelineRules = [...filteredRules].sort((a, b) => a.scheduleAt.localeCompare(b.scheduleAt));
+  const successGroups = ["全部", "ERP", "京东", "天猫"].map((name) => ({
+    name,
+    counts: sumChainSuccess(catalog.rules
+      .filter((rule) => name === "全部" || entityByKey.get(rule.entityKeys[0])?.platform === name)
+      .map((rule) => successByWorkflowId.get(rule.workflowId))),
+  }));
   const selectedChain = selection ? chainByKey.get(selection.rule.chainKey) : undefined;
   const selectedEntity = selection ? entityByKey.get(selection.entityKey) : undefined;
   const selectedStatus = selection ? itemByWorkflowId.get(selection.rule.workflowId) : undefined;
@@ -281,16 +335,35 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
             仅看异常
           </label>
           <div className="import-view-switcher" role="group" aria-label="切换链路规则展示视图">
-            <button type="button" className={viewMode === "matrix" ? "active" : ""} aria-pressed={viewMode === "matrix"} onClick={() => setViewMode("matrix")}>矩阵视图</button>
             <button type="button" className={viewMode === "timeline" ? "active" : ""} aria-pressed={viewMode === "timeline"} onClick={() => setViewMode("timeline")}>排程时间轴</button>
+            <button type="button" className={viewMode === "matrix" ? "active" : ""} aria-pressed={viewMode === "matrix"} onClick={() => setViewMode("matrix")}>矩阵视图</button>
           </div>
-          <button type="button" className="text-button" disabled={loading} onClick={() => setRefresh((v) => v + 1)}>
+          <button type="button" className="text-button" disabled={loading} onClick={() => { setRefresh((v) => v + 1); setSuccessRefresh((v) => v + 1); }}>
             {loading ? "读取中…" : "刷新状态 ↻"}
           </button>
         </div>
       </div>
 
       {statusError && <div className="import-monitor-error" role="alert">今日状态暂时无法核实：{statusError}</div>}
+
+      <div className="import-success-strip" role="group" aria-label="最近 30 天导入成功率">
+        <div className="import-success-head">
+          <strong>最近 30 天成功率</strong>
+          <span className="import-monitor-muted">
+            {successError ? "暂时无法读取"
+              : !success ? "读取中…"
+              : success.recordedFrom ? `${success.dateFrom} 至 ${success.dateTo}，任务记录从 ${success.recordedFrom} 开始` : "暂无任务记录"}
+          </span>
+          <span className="import-monitor-muted">首次：当天第一次执行就全部完成；最终：当天重试后全部完成。没有任务记录的日期不计入。</span>
+        </div>
+        {successGroups.map(({ name, counts }) => (
+          <div className="import-success-tile" key={name}>
+            <span>{name}</span>
+            <b className={successRateTone(counts.firstSuccess, counts.firstTotal)}>{successRateLabel(counts.firstSuccess, counts.firstTotal)}</b>
+            <small>首次 {counts.firstSuccess}/{counts.firstTotal} · 最终 {successRateLabel(counts.finalSuccess, counts.finalTotal)}</small>
+          </div>
+        ))}
+      </div>
 
       {viewMode === "matrix" ? (
         <div className="data-table-wrap import-matrix-scroll" tabIndex={0} role="region" aria-label="链路与主体规则矩阵，可横向滚动">
@@ -335,6 +408,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
                         <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                         <div className="import-cell-progress">{loading && !currentStatus ? `每日 ${rule.scheduleAt}` : progressSummaryText(rule, item, currentStatus?.timezone)}</div>
                         <div className="import-cell-schedule">每日 {rule.scheduleAt} · {rule.retry.intervalMinutes}m重试至 {rule.retry.until}（{retryLimitLabel(rule.retry.maxAttempts)}）</div>
+                        <div className="import-rule-success" title="最近 30 天成功率">近30天 <RuleSuccess counts={successByWorkflowId.get(rule.workflowId)} /></div>
                         <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
                         <div className="import-cell-actions">
                           <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: entity.key })}>查看规则与进度 →</button>
@@ -356,30 +430,6 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
         </div>
       ) : (
         <div className="import-timeline-wrap">
-          <div className="import-concurrency-bar">
-            <div className="import-concurrency-item">
-              <strong>
-                全局并发槽位上限：3 路
-                <span className="import-slot-dots" aria-label={`当前并发 ${runningRules.length} / 3`}>
-                  {[0, 1, 2].map((idx) => <span key={idx} className={`import-slot-dot ${idx < runningRules.length ? "is-busy" : ""}`} />)}
-                </span>
-              </strong>
-              <p>
-                {runningRules.length > 0
-                  ? `当前执行中 ${runningRules.length} / 3 路：${runningRules.map((r) => `${entityByKey.get(r.entityKeys[0])?.name || r.ruleKey}（${r.browserGroup}）`).join("、")}`
-                  : "当前执行中 0 / 3 路（不同浏览器组并行调度，天猫每槽内存上限 512MB）"}
-              </p>
-            </div>
-            <div className="import-concurrency-item">
-              <strong>legacy 共享槽位（<span className="import-mono">jd</span> + <span className="import-mono">jackyun</span>）</strong>
-              <p>全部京东规则共用 <span className="import-mono">jd</span> 登录目录严格串行；吉客云（<span className="import-mono">jackyun</span>）目录独立但在 helper 层共用 legacy 槽（00:10 错峰）。</p>
-            </div>
-            <div className="import-concurrency-item">
-              <strong>天猫 6 店独立并行组（<span className="import-mono">tmall-*</span>）</strong>
-              <p>每店独立浏览器组、独立 Profile 与调试端口；不同天猫店之间可并行，也与京东组并行。</p>
-            </div>
-          </div>
-
           <div className="import-timeline-list">
             {timelineRules.length === 0 ? (
               <div className="import-monitor-muted">当前筛选条件下没有匹配的排程规则。</div>
@@ -422,6 +472,10 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
                   </div>
                   <div className="import-monitor-muted">{progressSummaryText(rule, item, currentStatus?.timezone)}</div>
                 </div>
+                <div className="import-timeline-success">
+                  <span className="import-monitor-muted">近30天成功率</span>
+                  <RuleSuccess counts={successByWorkflowId.get(rule.workflowId)} />
+                </div>
                 <div className="import-timeline-right">
                   <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                   <div className="import-timeline-right-actions">
@@ -437,6 +491,30 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
                 </div>
               </article>;
             })}
+          </div>
+
+          <div className="import-concurrency-bar">
+            <div className="import-concurrency-item">
+              <strong>
+                全局并发槽位上限：3 路
+                <span className="import-slot-dots" aria-label={`当前并发 ${runningRules.length} / 3`}>
+                  {[0, 1, 2].map((idx) => <span key={idx} className={`import-slot-dot ${idx < runningRules.length ? "is-busy" : ""}`} />)}
+                </span>
+              </strong>
+              <p>
+                {runningRules.length > 0
+                  ? `当前执行中 ${runningRules.length} / 3 路：${runningRules.map((r) => `${entityByKey.get(r.entityKeys[0])?.name || r.ruleKey}（${r.browserGroup}）`).join("、")}`
+                  : "当前执行中 0 / 3 路（不同浏览器组并行调度，天猫每槽内存上限 512MB）"}
+              </p>
+            </div>
+            <div className="import-concurrency-item">
+              <strong>legacy 共享槽位（<span className="import-mono">jd</span> + <span className="import-mono">jackyun</span>）</strong>
+              <p>全部京东规则共用 <span className="import-mono">jd</span> 登录目录严格串行；吉客云（<span className="import-mono">jackyun</span>）目录独立但在 helper 层共用 legacy 槽（00:10 错峰）。</p>
+            </div>
+            <div className="import-concurrency-item">
+              <strong>天猫 6 店独立并行组（<span className="import-mono">tmall-*</span>）</strong>
+              <p>每店独立浏览器组、独立 Profile 与调试端口；不同天猫店之间可并行，也与京东组并行。</p>
+            </div>
           </div>
         </div>
       )}
@@ -496,6 +574,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
               <div><dt>逻辑运行 ID</dt><dd className="import-mono" title={selectedStatus?.executionId || ""}>{selectedStatus?.executionId ? shortRunId(selectedStatus.executionId) : "今日尚未创建（未到点）"}</dd></div>
               <div><dt>已尝试次数</dt><dd>{attemptProgressLabel(selectedStatus?.attemptCount ?? 0, selection.rule.retry.maxAttempts)} 次</dd></div>
               <div><dt>最近开始 / 结束</dt><dd>{selectedStatus?.startedAt ? formatChainStatusTime(selectedStatus.startedAt, currentStatus?.timezone) : "—"} / {selectedStatus?.finishedAt ? formatChainStatusTime(selectedStatus.finishedAt, currentStatus?.timezone) : (selectedStatus?.overallStatus === "running" ? "运行中" : "—")}</dd></div>
+              <div><dt>最近 30 天成功率</dt><dd className="import-rule-success"><RuleSuccess counts={successByWorkflowId.get(selection.rule.workflowId)} /></dd></div>
               <div><dt>最近心跳 / 下次重试</dt><dd>{selectedStatus?.heartbeatAt ? formatChainStatusTime(selectedStatus.heartbeatAt, currentStatus?.timezone) : "—"} / {selectedStatus?.nextRetryAt ? formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone) : "无"}</dd></div>
             </dl>
             <table className="import-mini-table">

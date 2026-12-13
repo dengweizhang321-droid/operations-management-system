@@ -352,9 +352,9 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
   return (
     <>
       <div className="subnav" role="tablist" aria-label="数据导入工作区">
+        <button type="button" role="tab" aria-selected={activeSection === "chains"} className={activeSection === "chains" ? "active" : ""} onClick={() => changeImportSection("chains")}>链路规则</button>
         <button type="button" role="tab" aria-selected={activeSection === "files"} className={activeSection === "files" ? "active" : ""} onClick={() => changeImportSection("files")}>文件导入</button>
         <button type="button" role="tab" aria-selected={activeSection === "history"} className={activeSection === "history" ? "active" : ""} onClick={() => changeImportSection("history")}>运行记录</button>
-        <button type="button" role="tab" aria-selected={activeSection === "chains"} className={activeSection === "chains" ? "active" : ""} onClick={() => changeImportSection("chains")}>链路规则</button>
       </div>
       {activeSection !== "chains" && <div className="subnav outlet-subnav" role="tablist" aria-label="数据导入来源">{activeSection === "history" && <button type="button" role="tab" aria-selected={queueHistory} className={queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectQueueHistory()}>任务队列运行记录</button>}<button type="button" role="tab" aria-selected={!logisticsImport && !tmallImport && !queueHistory} className={!logisticsImport && !tmallImport && !queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(false)}>业务报表</button><button type="button" role="tab" aria-selected={logisticsImport} className={logisticsImport ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(true)}>京东物流</button><button type="button" role="tab" aria-selected={tmallImport} className={tmallImport ? "active" : ""} disabled={uploading} onClick={selectTmall}>天猫入仓</button></div>}
       {logisticsImport && activeSection !== "chains" && <JdLogisticsView key={`${JSON.stringify(currentUser)}:${activeSection}:logistics`} currentUser={currentUser} fixedTab="batches" presentation={activeSection === "history" ? "records" : "import"} />}

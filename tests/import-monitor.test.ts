@@ -80,6 +80,8 @@ test("adopted inventory workflows use department rows while unconfigured Tmall w
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ImportChainRulesView from "../app/import-chain-rules-view";
+import { getModuleEntryView, getModuleSubNavItems } from "../app/shell/navigation-catalog";
+import { successRateLabel, sumChainSuccess, validateChainSuccess } from "../lib/imports/chain-success";
 import { completedAtLabel, formatChainStatusTime, todayStatusLabel, validateTodayStatus, type ChainTodayResponse } from "../lib/imports/chain-status";
 
 test("in-flight, failed and unknown imports never acquire a green completed status", () => {
@@ -141,7 +143,7 @@ test("display catalog matches allowlisted workflow definitions without bundling 
 });
 
 test("matrix renders task-queue chains across columns, shops down rows, and view switcher", () => {
-  const html = renderToStaticMarkup(createElement(ImportChainRulesView, { currentUser: null }));
+  const html = renderToStaticMarkup(createElement(ImportChainRulesView, { currentUser: null, initialView: "matrix" }));
   const head = html.match(/<thead>([\s\S]*?)<\/thead>/)?.[1] || "";
   const body = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] || "";
   assert.match(head, /后端任务表链路/);
@@ -157,6 +159,36 @@ test("matrix renders task-queue chains across columns, shops down rows, and view
   assert.match(html, /排程时间轴/);
   assert.match(html, /backend\/workflow\/autoimport_rules\.json/);
   assert.doesNotMatch(html, /打开 n8n 工作流/);
+});
+
+test("the schedule timeline is the default view and shows a 30-day success rate", () => {
+  const html = renderToStaticMarkup(createElement(ImportChainRulesView, { currentUser: null }));
+  assert.equal(html.split('class="import-timeline-card').length - 1, catalog.rules.length);
+  assert.doesNotMatch(html, /import-chain-matrix/);
+  assert.ok(html.indexOf("排程时间轴</button>") < html.indexOf("矩阵视图</button>"));
+  assert.ok(html.indexOf("import-timeline-list") < html.indexOf("import-concurrency-bar"));
+  assert.match(html, /最近 30 天成功率/);
+});
+
+test("clicking the import module opens the chain rules while old links keep their view", () => {
+  assert.equal(getModuleEntryView("import"), "chains");
+  assert.equal(getModuleEntryView("ai"), "agents");
+  assert.equal(getModuleEntryView("sales"), undefined);
+  assert.equal(getModuleSubNavItems("import")[0].view, "chains");
+  assert.equal(normalizeShellLocation("/?module=import&source=jd_sku_daily"), "/?module=import&source=jd_sku_daily");
+});
+
+test("success rates never round up to 100% and reject impossible counts", () => {
+  assert.equal(successRateLabel(0, 0), "—");
+  assert.equal(successRateLabel(299, 300), "99%");
+  assert.equal(successRateLabel(1, 300), "1%");
+  assert.equal(successRateLabel(3, 3), "100%");
+  const item = { workflowId: "a", recordedDays: 3, firstSuccess: 1, firstTotal: 3, finalSuccess: 2, finalTotal: 2 };
+  const response = { days: 30, dateFrom: "2026-11-14", dateTo: "2026-12-13", recordedFrom: "2026-12-03", timezone: "Asia/Shanghai" as const, checkedAt: "2026-12-13T10:00:00+08:00", items: [item] };
+  assert.equal(validateChainSuccess(response), true);
+  assert.equal(validateChainSuccess({ ...response, items: [{ ...item, firstSuccess: 4 }] }), false);
+  assert.equal(validateChainSuccess({ ...response, items: [item, item] }), false);
+  assert.deepEqual(sumChainSuccess([item, undefined, item]), { recordedDays: 6, firstSuccess: 2, firstTotal: 6, finalSuccess: 4, finalTotal: 4 });
 });
 
 test("today status rejects impossible completion and supports autoimport_task_queue source", () => {
