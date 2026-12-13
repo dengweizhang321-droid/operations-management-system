@@ -1323,12 +1323,13 @@ class HistoryBackfillTests(TestCase):
         with _rules_file(rules or self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, hour, minute)):
             return autoimport.tick_and_claim("helper-5791")
 
-    def report(self, task, hour, minute, sources, outcome="finished", error=None):
+    def report(self, task, hour, minute, sources, outcome="finished", error=None, source_error=None):
         with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, hour, minute)):
             for source, (status, gap) in sources.items():
                 autoimport.report_source(task["logicalRunId"], task["attemptId"], {
                     "kind": "source", "source": source, "status": status, "stage": "x",
                     **({"historyMissingDates": gap} if gap is not None else {}),
+                    **({"errorClass": source_error} if source_error else {}),
                 })
             autoimport.report_final(task["logicalRunId"], task["attemptId"], {
                 "kind": "final", "outcome": outcome, **({"errorClass": error} if error else {})})
@@ -1363,10 +1364,11 @@ class HistoryBackfillTests(TestCase):
         daily = self.finish_daily(self.OLD_DAYS)
         self.claim(10, 6)
         task = self.claim(11, 10)
-        self.report(task, 11, 20, {"sku_daily": ("partial", ["2026-11-28"])})
+        self.report(task, 11, 20, {"sku_daily": ("partial", ["2026-11-28"])}, source_error="JD_PRODUCTS_SKU_DAILY_PAGE_TIMEOUT")
         run = self.history()
         self.assertEqual((run.overall_status, run.plan_summary["finalOutcome"]), ("finished", "partial"))
         self.assertEqual(run.plan_summary["historyGap"], {"sku_daily": ["2026-11-28"]})
+        self.assertEqual(run.plan_summary["sourceErrors"], {"sku_daily": "JD_PRODUCTS_SKU_DAILY_PAGE_TIMEOUT"})
         self.assertIsNone(self.claim(12, 19))
         again = self.claim(12, 21)
         self.report(again, 12, 30, {"sku_daily": ("imported", [])})

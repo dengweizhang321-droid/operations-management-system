@@ -569,7 +569,7 @@ test("京东商品自动导入：锁忙但本次 attempt 已有来源进展时�
   // Once this attempt has already made progress (product_master imported),
   // lock contention on a later source is an ordinary failure, not a special
   // lock-busy label and never an abandon -- 方案.md §3 item 4.
-  assert.equal(sourceEvents[1]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+  assert.equal(sourceEvents[1]?.errorClass, "JD_PRODUCTS_SKU_DAILY_BROWSER_BUSY");
   assert.equal(h.events.some((event) => event.kind === "abandon"), false);
 });
 
@@ -608,7 +608,7 @@ test("京东商品自动导入：进度日志含登录字样但最终报错是�
   assert.equal(result.outcome, "failed"); // Not needs_human, despite the earlier progress lines mentioning login/security-check.
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents[0]?.status, "failed");
-  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_PRODUCT_MASTER_DOWNLOAD_TASK_TIMEOUT");
 });
 
 test("京东商品自动导入：只重跑未完成来源（claim 已排除已完成来源，不受影响地只执行 task.sources）", async () => {
@@ -779,7 +779,7 @@ test("京东商品自动导入：多区间下载中途覆盖回查失败不影�
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents.length, 1);
   assert.equal(sourceEvents[0]?.status, "failed");
-  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_SKU_DAILY_UNCLASSIFIED");
 });
 
 test("京东商品自动导入：sku_daily/spu_daily 的 no_gap 完成不计入 attemptHasProgress 的\"已有进展\"（反审 阻断6）", async () => {

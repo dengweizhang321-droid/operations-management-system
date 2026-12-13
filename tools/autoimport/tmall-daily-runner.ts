@@ -16,6 +16,7 @@ import {
   tmallPromotionStageTimeoutMs,
   TmallPipelineError,
 } from "../tmall-sycm-cookie-pipeline";
+import { failureCode } from "./failure-reason";
 import { autoimportTaskScopeHeader, parseAutoimportTaskScope, type AutoimportTaskScope } from "./task-scope";
 import { planTmallDailyGaps } from "../tmall-daily-gap-plan";
 import { fetchTmallPromotionCoverage } from "../tmall-promotion-export";
@@ -166,10 +167,8 @@ export class AttemptNotCurrent extends Error {
   constructor() { super("TMALL_DAILY_AUTOIMPORT_ATTEMPT_NOT_CURRENT"); }
 }
 
-/** Every attempt most-recently-seen-first fixed error-code vocabulary this
- * runner can throw on its own (not from a deeper library call whose message
- * is matched by `classifyTmallDailyFailure` instead). */
-const tmallDailyGenericFailureCode = "TMALL_DAILY_AUTOIMPORT_FAILED";
+/** Where in the attempt an ordinary failure happened; part of its errorClass. */
+type TmallDailyStep = "SESSION" | "COVERAGE" | "PLAN" | "DOWNLOAD" | "IMPORT" | "PROMOTION" | "PRODUCT_MASTER" | "TASK";
 
 /** 方案.md §4 item 3: "截止日 = shanghaiYesterday(planTime)，planTime 取任务表
  * 的计划时间（该规则当天 at 时刻），重试跨零点窗口不动". `task.planDate` (the
@@ -249,7 +248,7 @@ type ClassifiedFailure = { errorClass: string; needsHuman: boolean };
  * ordinary (see its own import-site docstring in n8n-hourly-retry-policy.mjs):
  * it is only ever consulted here *after* `tmallDailyTerminalPatterns` has
  * already confirmed this message is terminal. */
-export function classifyTmallDailyFailure(error: unknown): ClassifiedFailure {
+export function classifyTmallDailyFailure(error: unknown, step: TmallDailyStep = "TASK"): ClassifiedFailure {
   const message = error instanceof Error ? error.message : String(error);
   if ((error instanceof TmallPipelineError && error.code === "SOURCE_NOT_READY") || /^SOURCE_NOT_READY[：:]/u.test(message)) {
     return { errorClass: "TMALL_DAILY_SOURCE_NOT_READY", needsHuman: false };
@@ -285,7 +284,7 @@ export function classifyTmallDailyFailure(error: unknown): ClassifiedFailure {
   if (tmallDailyItemsetChangedPattern.test(message)) {
     return { errorClass: "TERMINAL_MANUAL_ACTION", needsHuman: true };
   }
-  return { errorClass: tmallDailyGenericFailureCode, needsHuman: false };
+  return { errorClass: failureCode("TMALL_DAILY", step, message), needsHuman: false };
 }
 
 /** Heartbeats once immediately, then once a minute while `work` runs (方案.md
@@ -368,9 +367,9 @@ function attemptDirectory(root: string, task: Pick<TmallDailyAutoimportTask, "lo
  * until the 15-minute heartbeat-stale reclaim. `AttemptNotCurrent` is the one
  * exception that must NOT be reported at all (this attempt has already been
  * superseded). Mirrors every other chain runner's `reportRunnerFailure`. */
-async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, task: TmallDailyAutoimportTask, error: unknown) {
+async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, task: TmallDailyAutoimportTask, error: unknown, step: TmallDailyStep) {
   if (error instanceof AttemptNotCurrent) return;
-  const classified = classifyTmallDailyFailure(error);
+  const classified = classifyTmallDailyFailure(error, step);
   try {
     await options.report({
       kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId,
@@ -417,7 +416,7 @@ async function runProductAndPromotionDaily(
     coverage = await readCoverage();
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
-    const classified = classifyTmallDailyFailure(error);
+    const classified = classifyTmallDailyFailure(error, "COVERAGE");
     return {
       product: { status: "failed", stage: "coverage_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: 0 },
       promotion: { status: "failed", stage: "coverage_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: 0 },
@@ -448,16 +447,19 @@ async function runProductAndPromotionDaily(
   // stage/errorClass/needsHuman to report if that source's own recheck still
   // shows a gap; it never substitutes for the recheck itself.
   const loopFailures: Partial<Record<"product_daily" | "promotion_daily", ClassifiedFailure>> = {};
-  const recordLoopFailure = (side: "product_daily" | "promotion_daily", error: unknown) => {
-    const classified = classifyTmallDailyFailure(error);
+  const recordLoopFailure = (side: "product_daily" | "promotion_daily", step: TmallDailyStep, error: unknown) => {
+    const classified = classifyTmallDailyFailure(error, step);
     if (!loopFailures[side] || classified.needsHuman) loopFailures[side] = classified;
     return classified;
   };
   for (const businessDate of selectedDates) {
+    let step: TmallDailyStep = "PLAN";
     try {
       await withStageHeartbeat(heartbeat, async () => {
         const planResult = await plan(["--store-key", store.storeKey, "--max-days", "1", "--start-date", businessDate, "--end-date", businessDate]);
+        step = "DOWNLOAD";
         const fetchResult = await doFetch(["--plan-base64", planResult.planPathBase64], store.storeKey);
+        step = "IMPORT";
         const importResult = await doImport(["--manifest-base64", fetchResult.manifestPathBase64], store.storeKey);
         for (const batch of (importResult.batches ?? []) as Array<{ batchId?: string; rowCount?: number }>) {
           if (batch.batchId) lastBatchId = batch.batchId;
@@ -466,7 +468,7 @@ async function runProductAndPromotionDaily(
       });
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      if (recordLoopFailure("product_daily", error).needsHuman) break;
+      if (recordLoopFailure("product_daily", step, error).needsHuman) break;
       continue;
     }
     try {
@@ -476,7 +478,7 @@ async function runProductAndPromotionDaily(
       ));
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      if (recordLoopFailure("promotion_daily", error).needsHuman) break;
+      if (recordLoopFailure("promotion_daily", "PROMOTION", error).needsHuman) break;
     }
   }
 
@@ -493,7 +495,7 @@ async function runProductAndPromotionDaily(
     // failed on a specific side, that side keeps its own more specific
     // errorClass/needsHuman; the other side (never reached by the loop
     // failure) falls back to the recheck's own failure classification.
-    const classified = classifyTmallDailyFailure(error);
+    const classified = classifyTmallDailyFailure(error, "COVERAGE");
     return {
       product: loopFailures.product_daily
         ? { status: "failed", stage: "product_daily", errorClass: loopFailures.product_daily.errorClass, needsHuman: loopFailures.product_daily.needsHuman, rowCount: totalRowCount, batchId: lastBatchId }
@@ -581,7 +583,7 @@ async function runProductMaster(options: RunnerDependencies, store: TmallStore, 
     // chain runner's shared contract) -- never swallowed into an ordinary
     // "failed" source outcome the way a real M-stage error is below.
     if (error instanceof AttemptNotCurrent) throw error;
-    const classified = classifyTmallDailyFailure(error);
+    const classified = classifyTmallDailyFailure(error, "PRODUCT_MASTER");
     return { status: "failed", stage: "product_master", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: 0 };
   }
 }
@@ -611,15 +613,16 @@ async function runProductMaster(options: RunnerDependencies, store: TmallStore, 
  *    `already_closed`).
  */
 export async function runTmallDailyAutoimportTask(task: TmallDailyAutoimportTask, options: RunnerDependencies) {
+  const progress: { step: TmallDailyStep } = { step: "TASK" };
   try {
-    return await runTmallDailyAutoimportTaskUnguarded(task, options);
+    return await runTmallDailyAutoimportTaskUnguarded(task, options, progress);
   } catch (error) {
-    await reportRunnerFailure(options, task, error);
+    await reportRunnerFailure(options, task, error, progress.step);
     throw error;
   }
 }
 
-async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTask, options: RunnerDependencies) {
+async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTask, options: RunnerDependencies, progress: { step: TmallDailyStep }) {
   const baseUrl = (options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000").replace(/\/$/, "");
   const store = options.store ?? await getTmallStore(task.accountKey);
   if (store.storeKey !== task.accountKey) throw new Error("天猫每日自动导入任务店铺与受控账号不一致");
@@ -631,7 +634,7 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
 
   const dailySourcesRequested = task.sources.includes("product_daily") || task.sources.includes("promotion_daily");
   let anySucceeded = false;
-  let anyFailed = false;
+  let firstErrorClass: string | undefined;
   let needsHumanErrorClass: string | undefined;
 
   try {
@@ -639,12 +642,14 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
       // 方案.md §4 item 2 "attempt 开始先做身份核验" -- the exact same
       // authenticated-session check the real n8n A stage runs before its own
       // first plan/fetch call.
+      progress.step = "SESSION";
       await withStageHeartbeat(options.heartbeat, () => ensureSession(store.storeKey));
+      progress.step = "TASK";
       const { product, promotion } = await runProductAndPromotionDaily(options, store, baseUrl, deadlineDate, task.scope ?? "daily", options.heartbeat);
       for (const [source, outcome] of [["product_daily", product], ["promotion_daily", promotion]] as const) {
         if (!task.sources.includes(source)) continue;
         if (outcome.status === "failed") {
-          anyFailed = true;
+          firstErrorClass ??= outcome.errorClass ?? failureCode("TMALL_DAILY", "TASK", undefined);
           if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
           await options.report({
             kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
@@ -672,7 +677,6 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
         // into is already suspect, so running M here would just repeat the
         // same wall while re-risking a captcha/lockout. product_master is
         // reported failed under the exact same errorClass, never attempted.
-        anyFailed = true;
         await options.report({
           kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "product_master", status: "failed",
           stage: "skipped_needs_human", errorClass: needsHumanErrorClass, rowCount: 0,
@@ -680,7 +684,7 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
       } else {
         const outcome = await runProductMaster(options, store, options.heartbeat);
         if (outcome.status === "failed") {
-          anyFailed = true;
+          firstErrorClass ??= outcome.errorClass ?? failureCode("TMALL_DAILY", "TASK", undefined);
           if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
           await options.report({
             kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "product_master", status: "failed",
@@ -712,8 +716,9 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
   // failed before product_master was ever reached).
   await closeBrowser(store).catch(() => undefined);
 
+  const anyFailed = firstErrorClass !== undefined;
   const outcome: FinalOutcome = needsHumanErrorClass ? "needs_human" : !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
-  const finalErrorClass = needsHumanErrorClass ?? (anyFailed ? tmallDailyGenericFailureCode : undefined);
+  const finalErrorClass = needsHumanErrorClass ?? firstErrorClass;
   await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
     ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
   return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };

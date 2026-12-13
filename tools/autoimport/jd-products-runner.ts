@@ -12,6 +12,7 @@ import {
   type MultiStoreOptions,
   type Step,
 } from "../jd-multi-store-runner";
+import { childFailureMessage, failureCode } from "./failure-reason";
 import { autoimportTaskScopeHeader, parseAutoimportTaskScope, type AutoimportTaskScope } from "./task-scope";
 import { contiguousJdMissingRanges, normalizeJdLocalBaseUrl, readJdDailyCoverage, verifyPublishedBatch, type JdDailyDimension } from "../jd-n8n-pipeline";
 
@@ -209,9 +210,12 @@ export function stderrNeedsHuman(stderr: string | undefined) {
   return isJdManualVerificationFailure(line);
 }
 
-function errorCodeFromStderr(stderr: string | undefined) {
+const codeChain = "JD_PRODUCTS";
+const stepCodes: Record<Step, string> = { jd_product_master: "PRODUCT_MASTER", jd_sku_daily: "SKU_DAILY", spu_daily: "SPU_DAILY" };
+
+function errorCodeFromStderr(step: Step, stderr: string | undefined, error?: string) {
   if (stderrNeedsHuman(stderr)) return "JD_PRODUCTS_LOGIN_MANUAL_ACTION";
-  return "JD_PRODUCTS_AUTOIMPORT_FAILED";
+  return failureCode(codeChain, stepCodes[step], childFailureMessage(stderr) || error);
 }
 
 type RunnerDependencies = {
@@ -249,7 +253,7 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
   try {
     await options.report({
       kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "failed",
-      errorClass: error instanceof Error ? error.message.slice(0, 120) : "JD_PRODUCTS_AUTOIMPORT_FAILED",
+      errorClass: failureCode(codeChain, "TASK", error),
     });
   } catch { /* best-effort: the backend's own heartbeat-stale reclaim covers a lost report. */ }
 }
@@ -301,7 +305,7 @@ async function runProductMaster(
     } satisfies MultiStoreOptions, [store]));
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
-    return { status: "failed", stage: "jd_product_master", errorClass: errorCodeFromStderr(error instanceof Error ? error.message : undefined), rowCount: 0 };
+    return { status: "failed", stage: "jd_product_master", errorClass: errorCodeFromStderr("jd_product_master", error instanceof Error ? error.message : undefined), rowCount: 0 };
   }
   const item = outcome.audit.items[0];
   // Lock contention is only ever an abandon-eligible condition when nothing
@@ -326,15 +330,15 @@ async function runProductMaster(
  * only had a one-day gap (e.g. only yesterday missing) would be wrongly
  * rejected as a date-range mismatch. */
 function outcomeFromAudit(item: AuditItem | undefined, step: Step, store: JdStore, requested: { startDate?: string; endDate?: string }): SourceOutcome {
-  if (!item) return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_FAILED", rowCount: 0 };
+  if (!item) return { status: "failed", stage: step, errorClass: `${codeChain}_${stepCodes[step]}_RESULT_MISSING`, rowCount: 0 };
   if (item.status !== "completed") {
     return {
-      status: "failed", stage: step, errorClass: errorCodeFromStderr(item.stderr), rowCount: 0,
+      status: "failed", stage: step, errorClass: errorCodeFromStderr(step, item.stderr, item.error), rowCount: 0,
       needsHuman: stderrNeedsHuman(item.stderr),
     };
   }
   const invalid = validateStepResult(step, { importResult: item.importResult }, store, requested);
-  if (invalid) return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_FAILED", rowCount: 0 };
+  if (invalid) return { status: "failed", stage: step, errorClass: `${codeChain}_${stepCodes[step]}_RESULT_MISMATCH`, rowCount: 0 };
   return {
     status: (item.importResult?.status === "duplicate" ? "duplicate" : "imported"),
     stage: step,
@@ -449,7 +453,7 @@ async function runDailySource(
       if (stderrIndicatesLockBusy(error instanceof Error ? error.message : undefined) && noProgressYet()) {
         throw new LockBusyAbandon();
       }
-      rangeFailureCode = errorCodeFromStderr(error instanceof Error ? error.message : undefined);
+      rangeFailureCode = errorCodeFromStderr(step, error instanceof Error ? error.message : undefined);
       break;
     }
     const item = outcome.audit.items[0];
@@ -551,7 +555,7 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
   // would wrongly turn an abandon into an ordinary failure even though the
   // shared lock was never actually used by anything this attempt did.
   let anyRealProgress = false;
-  let anyFailed = false;
+  let firstErrorClass: string | undefined;
   let needsHumanErrorClass: string | undefined;
   for (const source of task.sources) {
     let outcome: SourceOutcome;
@@ -573,7 +577,7 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
       throw error;
     }
     if (outcome.status === "failed") {
-      anyFailed = true;
+      firstErrorClass ??= outcome.errorClass ?? failureCode(codeChain, "TASK", undefined);
       // 方案.md §3 item 5: each source is independent -- a needs_human cause
       // in one source (e.g. 登录失效/验证码/安全验证/店铺身份不符) only ends
       // that source's own attempt; the loop still moves on to the next
@@ -600,8 +604,9 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
     }
   }
 
+  const anyFailed = firstErrorClass !== undefined;
   const outcome: FinalOutcome = needsHumanErrorClass ? "needs_human" : !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
-  const finalErrorClass = needsHumanErrorClass ?? (anyFailed ? "JD_PRODUCTS_AUTOIMPORT_FAILED" : undefined);
+  const finalErrorClass = needsHumanErrorClass ?? firstErrorClass;
   await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
     ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
   return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };

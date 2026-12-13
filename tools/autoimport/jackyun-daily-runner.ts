@@ -15,6 +15,7 @@ import { recoveryProtocol, type RecoveryRequest } from "../../lib/jackyun/recove
 import { collectionPublicationBaseline, importRecoveryQuery, importRecoveryScope } from "../../lib/jackyun/publication-baseline";
 import { classifyJackyunPreflightFailure } from "../../lib/jackyun/preflight-failure";
 import { isRetryableJackyunCredentialPreparationFailure } from "../../lib/jackyun/windows-dpapi";
+import { failureCode } from "./failure-reason";
 import { runApiExports, type ApiExportOptions } from "../jackyun-api-export";
 import { runJackyunDownload } from "../jackyun-download-runner";
 import { getJackyunProfileStatus, normalizeJackyunLocalBaseUrl } from "../jackyun-n8n-pipeline";
@@ -262,7 +263,9 @@ function recognizedFailurePrefix(message: string): string | null {
  * specifically (方案.md §3 item 7's "需人工"/MANUAL_ACTION_* style). A
  * needs_human failure keeps a fixed, non-message-derived code so the
  * downstream 钉钉提醒 (第 2 批) never has to parse free text. */
-function errorClassFor(error: unknown, needsHuman: boolean): string {
+type JackyunDailyStep = "PREPARE" | "EXPORT" | "IMPORT" | "VERIFY" | "TASK";
+
+function errorClassFor(error: unknown, needsHuman: boolean, step: JackyunDailyStep): string {
   const message = error instanceof Error ? error.message : String(error);
   if (needsHuman) {
     // 反审阻断1（方案乙）C: the import-stage manual-action bucket keeps its
@@ -272,7 +275,7 @@ function errorClassFor(error: unknown, needsHuman: boolean): string {
     if (jackyunDailyImportManualActionPrefixes.some((prefix) => message.startsWith(prefix))) return "MANUAL_ACTION_IMPORT_RESULT_UNKNOWN";
     return "MANUAL_ACTION_LOGIN_REQUIRED";
   }
-  return recognizedFailurePrefix(message) ?? "JACKYUN_DAILY_AUTOIMPORT_FAILED";
+  return recognizedFailurePrefix(message) ?? failureCode("JACKYUN_DAILY", step, message);
 }
 
 type RunnerDependencies = {
@@ -778,7 +781,7 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
   try {
     await options.report({
       kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId,
-      outcome: needsHuman ? "needs_human" : "failed", errorClass: errorClassFor(error, needsHuman),
+      outcome: needsHuman ? "needs_human" : "failed", errorClass: errorClassFor(error, needsHuman, "TASK"),
     });
   } catch { /* best-effort: the backend's own heartbeat-stale reclaim covers a lost report. */ }
 }
@@ -949,7 +952,8 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
       : await withTableHeartbeat(heartbeat, () => importAllSourcesBestEffort(root, plan!, policy, { ...options, assertOwned: lock.assertOwned }));
     const stepFailure = profileError ?? planError ?? exportError ?? importError;
     const stepFailureNeedsHuman = stepFailure !== null && jackyunDailyNeedsHuman(stepFailure);
-    const stepFailureErrorClass = stepFailure !== null ? errorClassFor(stepFailure, stepFailureNeedsHuman) : undefined;
+    const stepFailureErrorClass = stepFailure !== null 
+      ? errorClassFor(stepFailure, stepFailureNeedsHuman, profileError || planError ? "PREPARE" : exportError ? "EXPORT" : "IMPORT") : undefined;
 
     // 方案.md §3 item 7: a session-level needs_human cause observed anywhere
     // this attempt (export, import, or the leading profile check) stops this
@@ -972,7 +976,7 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
         verified = verifyResult !== null;
       } catch (error) {
         if (error instanceof AttemptNotCurrent) throw error;
-        verifyFailure = errorClassFor(error, jackyunDailyNeedsHuman(error));
+        verifyFailure = errorClassFor(error, jackyunDailyNeedsHuman(error), "VERIFY");
       }
     }
 
@@ -983,7 +987,7 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
     });
 
     const outcome: FinalOutcome = !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
-    const finalErrorClass = anyFailed ? (verifyFailure ?? stepFailureErrorClass ?? "JACKYUN_DAILY_AUTOIMPORT_FAILED") : undefined;
+    const finalErrorClass = anyFailed ? (verifyFailure ?? stepFailureErrorClass ?? "JACKYUN_DAILY_AUTOIMPORT_VERIFY_INCOMPLETE") : undefined;
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
       ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
     return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };
@@ -1038,13 +1042,12 @@ async function reportEverySource(
       // `entry.error` (when present) is `run-manifest.json`'s own raw
       // `error.message` text (tools/jackyun-download-runner.ts's catch
       // block) -- free Chinese text, never reported verbatim as errorClass.
-      // `recognizedFailurePrefix` reduces it to the same stable-code
-      // vocabulary this runner uses everywhere else; a message with no
-      // recognized prefix falls back to the attempt's own `stepFailure`
-      // classification (the export/import call this module's own failure
-      // happened inside), or the generic code if neither applies.
-      const errorClass = (typeof entry?.error === "string" ? recognizedFailurePrefix(entry.error) : null)
-        ?? context.fallbackErrorClass ?? "JACKYUN_DAILY_AUTOIMPORT_FAILED";
+      // `errorClassFor` reduces it to the same stable-code vocabulary this
+      // runner uses everywhere else; a module that never got that far takes
+      // the attempt's own `stepFailure` classification (the export/import
+      // call that stopped before reaching it).
+      const errorClass = typeof entry?.error === "string" && entry.error ? errorClassFor(entry.error, false, "IMPORT")
+        : context.fallbackErrorClass ?? "JACKYUN_DAILY_TASK_NOT_REACHED";
       await options.report({
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
         stage: entry ? "import_failed" : "export_or_import_incomplete", errorClass, rowCount: 0,

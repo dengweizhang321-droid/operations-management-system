@@ -208,16 +208,16 @@ test("天猫每日自动导入：classifyTmallDailyFailure 把 direct M 恢复�
 });
 
 test("天猫每日自动导入：classifyTmallDailyFailure 把超时、502/503/504、网络、下载失败归为普通失败", () => {
-  for (const message of [
-    "天猫推广阶段超过 10 分钟未完成，已失败关闭",
-    "无法读取 天猫-志高亿玖专卖店 的推广/商品日期覆盖（HTTP 503）",
-    "fetch failed",
-    "The operation was aborted due to timeout",
-    "下载文件不存在或为空",
-  ]) {
+  for (const [message, reason] of [
+    ["天猫推广阶段超过 10 分钟未完成，已失败关闭", "STAGE_TIMEOUT"],
+    ["无法读取 天猫-志高亿玖专卖店 的推广/商品日期覆盖（HTTP 503）", "HTTP_5XX"],
+    ["fetch failed", "NETWORK_FAILED"],
+    ["The operation was aborted due to timeout", "REQUEST_TIMEOUT"],
+    ["下载文件不存在或为空", "DOWNLOAD_FILE_INVALID"],
+  ] as const) {
     const classified = classifyTmallDailyFailure(new Error(message));
     assert.equal(classified.needsHuman, false, message);
-    assert.equal(classified.errorClass, "TMALL_DAILY_AUTOIMPORT_FAILED", message);
+    assert.equal(classified.errorClass, `TMALL_DAILY_TASK_${reason}`, message);
   }
 });
 
@@ -354,7 +354,7 @@ test("天猫每日自动导入：SOURCE_NOT_READY 走普通失败（不是 needs
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
   });
   assert.equal(result.outcome, "failed");
-  if (result.outcome === "failed" || result.outcome === "finished") assert.equal((result as { errorClass?: string }).errorClass, "TMALL_DAILY_AUTOIMPORT_FAILED");
+  if (result.outcome === "failed" || result.outcome === "finished") assert.equal((result as { errorClass?: string }).errorClass, "TMALL_DAILY_SOURCE_NOT_READY");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   // 反审 2026-12 第 2 轮 应修3/4: product_daily (the side the loop actually
   // failed on) keeps the specific SOURCE_NOT_READY classification;
