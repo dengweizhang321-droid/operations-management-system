@@ -530,6 +530,45 @@ test("天猫每日自动导入：昨天两项都已覆盖后仍抛需人工且�
   assert.equal(masterCalls, 0);
 });
 
+test("天猫每日自动导入：补缺时旧清单是较早选中日，续做成功后较近日普通失败，不会再对较早日跑第二次推广而误判需人工", async () => {
+  const old = ["2026-12-02", "2026-12-03"];
+  const covered = new Set(windowDates().filter(date => !old.includes(date)));
+  const pipeline = advancingPipeline(store(), covered, new Set(covered));
+  const holder = manifestHolder("2026-12-02");
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], scope: "history" }), {
+    ...pipeline.dependencies, ...holder.dependencies, report: h.report, heartbeat: h.heartbeat,
+    runPromotion: (async (options: { dates?: readonly string[] }) => {
+      const date = options.dates![0]!;
+      holder.state.promotionDates.push(date);
+      if (date === "2026-12-03") { holder.state.pendingDate = date; throw new Error("fetch failed"); } // Ordinary timeout leaves a new manifest.
+      if (holder.state.pendingDate && holder.state.pendingDate !== date) throw new Error("推广已有覆盖但仍有活动清单，需核验原任务后安全续接，禁止按无缺口跳过");
+      holder.state.pendingDate = null;
+      return { ok: true };
+    }) as never,
+  });
+  assert.notEqual(result.outcome, "needs_human");
+  assert.deepEqual(holder.state.promotionDates, ["2026-12-02", "2026-12-03"]);
+});
+
+test("天猫每日自动导入：旧清单早于 45 天窗口时仍先续做它，再完成昨天的推广，计划起点包含清单日期", async () => {
+  const covered = new Set(windowDates().filter(date => date !== "2026-12-04"));
+  const pipeline = advancingPipeline(store(), covered, new Set(covered));
+  const holder = manifestHolder("2026-09-30");
+  const ranges: Array<[string, string | undefined]> = [];
+  const inner = holder.dependencies.runPromotion as unknown as (options: { dates?: readonly string[] }) => Promise<unknown>;
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
+    ...pipeline.dependencies, ...holder.dependencies, report: h.report, heartbeat: h.heartbeat,
+    runPromotion: (async (options: { dates?: readonly string[]; planStartDate?: string }) => {
+      ranges.push([options.dates![0]!, options.planStartDate]);
+      return inner(options);
+    }) as never,
+  });
+  assert.equal(result.outcome, "finished");
+  assert.deepEqual(ranges, [["2026-09-30", "2026-09-30"], ["2026-12-04", "2026-10-21"]]);
+});
+
 test("天猫每日自动导入：复查读取 503 时，另一来源撞上登录的需人工信号带给两个来源", async () => {
   const s = store();
   let reads = 0;

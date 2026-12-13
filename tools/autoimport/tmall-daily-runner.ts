@@ -454,14 +454,17 @@ async function runProductAndPromotionDaily(
     if (!loopFailures[side] || classified.needsHuman) loopFailures[side] = classified;
     return classified;
   };
-  const runPromotionFor = (date: string) => withStageHeartbeat(heartbeat, () => runTmallPromotionStageWithTimeout(
-    (signal) => runPromotion({ ...getTmallPromotionStageOptions(store.storeKey, [date], { startDate: windowStart, endDate: deadlineDate }), signal }),
+  const runPromotionFor = (date: string, planStartDate = windowStart) => withStageHeartbeat(heartbeat, () => runTmallPromotionStageWithTimeout(
+    (signal) => runPromotion({ ...getTmallPromotionStageOptions(store.storeKey, [date], { startDate: planStartDate, endDate: deadlineDate }), signal }),
     { timeoutMs: tmallPromotionStageTimeoutMs, onTimeout: async () => { await (options.closeBrowser ?? closeTmallWorkflowBrowser)(store); } },
   ));
   // The store keeps one unfinished promotion manifest, and the promotion stage
   // refuses any other date while it exists; clear it once per attempt, after
   // the day's own B/C so an old manifest never holds back yesterday's product data.
   let pendingChecked = false;
+  // A resumed day must not get a second P in the same attempt: a fresh manifest left by a
+  // later day would make it fail as "covered but still has an active manifest".
+  let resumedPendingDate: string | null = null;
   for (const businessDate of selectedDates) {
     let step: TmallDailyStep = "PLAN";
     try {
@@ -486,9 +489,11 @@ async function runProductAndPromotionDaily(
       pendingChecked = true;
       // A read error is left for the promotion stage to report as before.
       const pendingDate = await pendingPromotionDate(store).catch(() => null);
-      if (pendingDate && pendingDate !== businessDate && pendingDate >= windowStart && pendingDate <= deadlineDate) {
+      if (pendingDate && pendingDate !== businessDate && pendingDate >= store.initialStartDate && pendingDate <= deadlineDate) {
         try {
-          await runPromotionFor(pendingDate);
+          // The old manifest may predate the 45-day window; the plan range must still contain it.
+          await runPromotionFor(pendingDate, pendingDate < windowStart ? pendingDate : windowStart);
+          resumedPendingDate = pendingDate;
         } catch (error) {
           if (error instanceof AttemptNotCurrent) throw error;
           pendingFailure = recordLoopFailure("promotion_daily", "PROMOTION", error);
@@ -499,6 +504,7 @@ async function runProductAndPromotionDaily(
       if (pendingFailure.needsHuman) break;
       continue;
     }
+    if (businessDate === resumedPendingDate) continue;
     try {
       await runPromotionFor(businessDate);
     } catch (error) {
