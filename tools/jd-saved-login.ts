@@ -362,7 +362,11 @@ export async function ensureJdStoreAuthenticatedSession(
       if (msg.includes("needs_human:temporarily_locked")) {
         throw new JdLoginGateError(`waiting_login：${store.shopName} 登录操作受限或过于频繁，需要稍后人工检查`, "temporarily_locked");
       }
-      if (!msg.includes("needs_human:post_submit_unconfirmed")) {
+      // `submit_uncertain`, or no result code at all (the tool was cut off): the
+      // password may already have been submitted, so it must not count as a
+      // plain form problem that is retried. The check below can still find a
+      // session that did come up.
+      if (!/needs_human:(?:post_submit_unconfirmed|submit_uncertain)|auto_login_failed/.test(msg)) {
         await capture();
         throw new JdLoginGateError(`waiting_login：${store.shopName} macOS 钥匙串自动登录未完成，请人工检查`, "login_form_missing");
       }

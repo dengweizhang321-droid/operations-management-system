@@ -245,6 +245,13 @@ test("京东商品自动导入：stderrNeedsHuman 识别验证码/安全验证/�
   assert.equal(stderrNeedsHuman("京东商家后台自动登录后需要人工完成验证码或安全验证。"), true);
   assert.equal(stderrNeedsHuman("京东商智需要人工完成验证码或安全验证。"), true);
   assert.equal(stderrNeedsHuman("京东商智店铺身份不一致：预期 A（1），实际 B（2）。"), true);
+  // A retry would submit the password again.
+  assert.equal(stderrNeedsHuman("Error: waiting_login：测试店 本机加密凭据未被平台接受，请重新配置并人工核验\n    at login (a.ts:1:1)"), true);
+  assert.equal(stderrNeedsHuman("waiting_login：测试店 登录操作受限或过于频繁，需要稍后人工检查"), true);
+  assert.equal(stderrNeedsHuman("waiting_login：测试店 自动登录后仍停留在登录页面，需要人工检查"), true);
+  // Nothing was submitted, so the hourly retry stays.
+  assert.equal(stderrNeedsHuman("waiting_login：测试店 macOS 钥匙串自动登录未完成，请人工检查"), false);
+  assert.equal(stderrNeedsHuman("下载接口请求过于频繁"), false);
   // Ordinary DOM-contract failures must not be misclassified just because
   // their message happens to contain "身份".
   assert.equal(stderrNeedsHuman("导出条件抽屉中的 SKU导出页签不唯一或身份不匹配。"), false);
@@ -585,6 +592,26 @@ test("京东商品自动导入：登录失效/验证码/店铺身份不符归 ne
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents[0]?.status, "failed");
   assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_LOGIN_MANUAL_ACTION");
+});
+
+test("京东商品自动导入：密码被拒后停下等人，其余来源不再登录", async () => {
+  const h = harness();
+  let calls = 0;
+  const run = (async (...args: Parameters<ReturnType<typeof fakeRunFixed>["run"]>) => {
+    calls += 1;
+    return fakeRunFixed([failedItem("jd_product_master", { stderr: "Error: waiting_login：测试店 本机加密凭据未被平台接受，请重新配置并人工核验" })]).run(...args);
+  }) as ReturnType<typeof fakeRunFixed>["run"];
+  const result = await runJdProductsAutoimportTask(task({ sources: ["product_master", "sku_daily", "spu_daily"] }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, run,
+  });
+  assert.equal(result.outcome, "needs_human");
+  assert.equal(calls, 1);
+  const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+  assert.deepEqual(sourceEvents.map((event) => [event.source, event.status, event.stage]), [
+    ["product_master", "failed", "jd_product_master"],
+    ["sku_daily", "failed", "skipped_needs_human"],
+    ["spu_daily", "failed", "skipped_needs_human"],
+  ]);
 });
 
 test("京东商品自动导入：进度日志含登录字样但最终报错是超时 -> 普通失败而非 needs_human（反审 阻断5）", async () => {
