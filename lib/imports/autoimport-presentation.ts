@@ -87,6 +87,16 @@ export function isAbnormalBucket(bucket: AutoimportVisualStatus["bucket"]): bool
   return bucket === "needs_human" || bucket === "failed" || bucket === "partial";
 }
 
+/** Today's rule status: the buckets the backend's requeue() accepts. */
+export function canRequeueBucket(bucket: AutoimportVisualStatus["bucket"]): boolean {
+  return bucket === "needs_human" || bucket === "failed" || bucket === "partial";
+}
+
+function partialStatus(attempts: number | undefined, maxAttempts: number | undefined): AutoimportVisualStatus {
+  const exhausted = maxAttempts !== undefined && attempts !== undefined && attempts >= maxAttempts;
+  return { bucket: "partial", label: exhausted ? "部分完成 · 重试已满" : "部分完成 · 待重试", tone: "warning" };
+}
+
 export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback = 6): AutoimportVisualStatus {
   if (!item) return { bucket: "not_due", label: "状态待核实", tone: "neutral" };
   if (item.active === false) return { bucket: "disabled", label: "已停用", tone: "neutral" };
@@ -99,9 +109,7 @@ export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback = 6
   if (item.state === "pending" || item.overallStatus === "pending_claim" || item.overallStatus === "queued") {
     return { bucket: "active", label: "排队待认领", tone: "pending" };
   }
-  if (item.partial) {
-    return { bucket: "partial", label: "部分完成 · 待重试", tone: "warning" };
-  }
+  if (item.partial) return partialStatus(item.attemptCount, item.maxAttempts ?? maxAttemptsFallback);
   if (item.state === "completed") {
     return { bucket: "completed", label: "今日已完成", tone: "success" };
   }
@@ -127,9 +135,7 @@ export function classifyLogicalRunStatus(
   if (overallStatus === "pending_claim" || overallStatus === "queued") {
     return { bucket: "active", label: "排队待认领", tone: "pending" };
   }
-  if (overallStatus === "finished" && finalOutcome === "partial") {
-    return { bucket: "partial", label: "部分完成 · 待重试", tone: "warning" };
-  }
+  if (overallStatus === "finished" && finalOutcome === "partial") return partialStatus(countedAttempts, maxAttempts);
   if (overallStatus === "finished") return { bucket: "completed", label: "已完成", tone: "success" };
   if (overallStatus === "failed" || overallStatus === "result_unknown") {
     const exhausted = maxAttempts !== undefined && countedAttempts !== undefined && countedAttempts >= maxAttempts;

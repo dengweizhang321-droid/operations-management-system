@@ -15,6 +15,7 @@ import {
   BUSINESS_STATE_LABELS,
   browserGroupClass,
   browserGroupLabel,
+  canRequeueBucket,
   classifyChainItem,
   isAbnormalBucket,
   matchesBrowserGroupFilter,
@@ -66,8 +67,9 @@ function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timez
     return "已进入队列 · 等待 10 秒轮询认领";
   }
   if (status.bucket === "partial") {
-    const nextRetry = item?.nextRetryAt ? formatChainStatusTime(item.nextRetryAt, timezone) : "下轮计划";
-    return `已完成 ${done}/${total} 项 · 预计 ${nextRetry} 重试`;
+    return item?.nextRetryAt
+      ? `已完成 ${done}/${total} 项 · 预计 ${formatChainStatusTime(item.nextRetryAt, timezone)} 重试`
+      : `已完成 ${done}/${total} 项 · 今日不再自动重试`;
   }
   if (status.bucket === "needs_human") {
     return `已暂停并推送钉钉${item?.lastErrorClass ? ` · ${item.lastErrorClass}` : ""}`;
@@ -326,7 +328,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
                       const visual = classifyChainItem(item, rule.retry.maxAttempts);
                       const cellClass = visual.bucket === "needs_human" || visual.bucket === "failed"
                         ? "is-alert" : visual.bucket === "partial" ? "is-partial" : visual.bucket === "active" ? "is-running" : "";
-                      const canRequeue = isAdmin && (visual.bucket === "needs_human" || visual.bucket === "failed") && Boolean(item?.executionId);
+                      const canRequeue = isAdmin && canRequeueBucket(visual.bucket) && Boolean(item?.executionId);
                       return <div className={`import-rule-cell ${cellClass}`} key={rule.workflowId}>
                         <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                         <div className="import-cell-progress">{loading && !currentStatus ? `每日 ${rule.scheduleAt}` : progressSummaryText(rule, item, currentStatus?.timezone)}</div>
@@ -387,7 +389,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
               const { total, done } = sourceProgressCounts(rule, item);
               const cardClass = visual.bucket === "needs_human" || visual.bucket === "failed"
                 ? "is-alert" : visual.bucket === "partial" ? "is-partial" : visual.bucket === "active" ? "is-running" : visual.bucket === "completed" ? "is-done" : "";
-              const canRequeue = isAdmin && (visual.bucket === "needs_human" || visual.bucket === "failed") && Boolean(item?.executionId);
+              const canRequeue = isAdmin && canRequeueBucket(visual.bucket) && Boolean(item?.executionId);
 
               return <article className={`import-timeline-card ${cardClass}`} key={rule.workflowId}>
                 <div className="import-timeline-time">{rule.scheduleAt}<small>北京时间</small></div>
@@ -466,7 +468,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
             <div className="import-rule-callout is-info">
               <strong>部分完成自动续跑：</strong>
               已完成 {sourceProgressCounts(selection.rule, selectedStatus).done}/{selection.rule.sources.length} 项；
-              {selectedStatus?.nextRetryAt ? `预计 ${formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone)} 自动重试未完成来源。` : "按当日重试策略补跑未完成来源。"}
+              {selectedStatus?.nextRetryAt ? `预计 ${formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone)} 自动重试未完成来源。` : "今日不再自动重试，可由管理员重新排队补跑未完成来源。"}
             </div>
           )}
 
@@ -556,7 +558,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
             )}
           </div>
           <div>
-            {isAdmin && (selectedVisual.bucket === "needs_human" || selectedVisual.bucket === "failed") && selectedStatus?.executionId ? (
+            {isAdmin && canRequeueBucket(selectedVisual.bucket) && selectedStatus?.executionId ? (
               <button
                 type="button"
                 className="primary-button"
@@ -568,7 +570,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
               >管理员重新排队</button>
             ) : (
               <span className="import-monitor-muted">
-                {(selectedVisual.bucket === "needs_human" || selectedVisual.bucket === "failed")
+                {canRequeueBucket(selectedVisual.bucket)
                   ? "仅管理员可执行重新排队"
                   : "任务表运行 · 运行记录见数据导入 › 运行记录"}
               </span>

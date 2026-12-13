@@ -770,6 +770,31 @@ class JdMarketRuleTests(TestCase):
         self.assertEqual(retried["sources"], [sources[-1]])
         self.assertEqual(sorted(retried["completedSources"]), sorted(sources[:-1]))
 
+    def test_partial_task_with_no_retries_left_can_be_requeued_and_then_finishes(self):
+        rules = {"rules": [{**MARKET_RULE, "retry": {**MARKET_RULE["retry"], "maxAttempts": 1}}]}
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            for index, source in enumerate(claimed["sources"]):
+                autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                    "kind": "source", "source": source, "status": "failed" if index == 0 else "imported", "stage": "x",
+                })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 12, 0)):
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))  # retries used up
+            autoimport.requeue(str(run.logical_run_id))
+            again = autoimport.tick_and_claim("helper-5791")
+            self.assertEqual(again["sources"], [claimed["sources"][0]])
+            autoimport.report_source(again["logicalRunId"], again["attemptId"], {
+                "kind": "source", "source": again["sources"][0], "status": "duplicate", "stage": "no_gap",
+            })
+            autoimport.report_final(again["logicalRunId"], again["attemptId"], {"kind": "final", "outcome": "finished"})
+        run.refresh_from_db()
+        self.assertEqual((run.overall_status, run.plan_summary["finalOutcome"]), ("finished", "finished"))
+        with self.assertRaises(WorkflowApiError):  # a complete task stays closed
+            autoimport.requeue(str(run.logical_run_id))
+
     def test_market_rule_has_no_notify_pair_and_empty_credential_risk_set(self):
         profile = autoimport._chain_profile("jd_market")
         self.assertEqual(profile["notifyPair"], ())

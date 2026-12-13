@@ -1133,8 +1133,11 @@ def report(logical_run_id: str, attempt_id: str, payload: dict[str, object]) -> 
 
 def requeue(logical_run_id: str) -> dict[str, object]:
     """POST /autoimport/requeue (方案.md §2 "重新排队" / 接口契约, admin only --
-    enforced by the caller, not here): a needs_human or failed task returns to
-    pending_claim so the next tick can claim it again."""
+    enforced by the caller, not here): a needs_human or failed task, or one that
+    finished only partially, returns to pending_claim so the next tick can claim
+    it again. Partial must be allowed: once its daily retries are used up nothing
+    else moves it on before it expires at midnight. Only its unfinished sources
+    are offered again."""
     with transaction.atomic():
         try:
             run = AutomationLogicalRun.objects.select_for_update().get(
@@ -1142,8 +1145,9 @@ def requeue(logical_run_id: str) -> dict[str, object]:
             )
         except AutomationLogicalRun.DoesNotExist as error:
             raise WorkflowApiError("自动导入任务不存在", code="not_found", status=404) from error
-        if run.overall_status not in {"needs_human", "failed"}:
-            raise WorkflowApiError("只能重新排队处于需人工或失败状态的任务", code="conflict", status=409)
+        is_partial = run.overall_status == "finished" and run.plan_summary.get("finalOutcome") == "partial"
+        if run.overall_status not in {"needs_human", "failed"} and not is_partial:
+            raise WorkflowApiError("只能重新排队处于需人工、失败或部分完成状态的任务", code="conflict", status=409)
         run.overall_status = "pending_claim"
         run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "noAutoRetry": False}
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])

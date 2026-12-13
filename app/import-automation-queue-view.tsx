@@ -250,7 +250,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
   return <div className="import-monitor">
     <div className="import-monitor-note" role="note">
       <strong>任务队列运行记录（逻辑任务 · 每次尝试 · 分来源进度）与业务导入批次分别核验</strong>
-      <p>服务端按计划日、链路、状态与浏览器组分页查询 <span className="import-mono">AutomationLogicalRun / AutomationAttempt / AutomationModuleResult</span>。下载、登录、锁忙放弃、心跳回收与需人工暂停均在此追溯；管理员完成人工验证后可对「需人工 / 失败」任务执行重新排队。</p>
+      <p>服务端按计划日、链路、状态与浏览器组分页查询 <span className="import-mono">AutomationLogicalRun / AutomationAttempt / AutomationModuleResult</span>。下载、登录、锁忙放弃、心跳回收与需人工暂停均在此追溯；管理员完成人工验证后可对「需人工 / 失败 / 部分完成」任务执行重新排队。</p>
     </div>
 
     {actionFeedback && <div className={`import-inline-banner ${actionFeedback.tone === "error" ? "is-error" : ""}`} role="status">{actionFeedback.text}</div>}
@@ -276,7 +276,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
           <option value="">全部状态</option>
           <option value="needs_human">需人工介入</option>
           <option value="failed">失败</option>
-          <option value="partial">部分完成（待重试）</option>
+          <option value="partial">部分完成</option>
           <option value="running">执行中</option>
           <option value="pending_claim">排队待认领</option>
           <option value="finished">已完成</option>
@@ -308,7 +308,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
           </span>
         </div>
         <div className="import-chain-actions">
-          <span className="import-monitor-muted">{isAdmin ? "当前为管理员：可对「需人工 / 失败」任务重新排队" : "只读视角：重新排队仅对管理员开放"}</span>
+          <span className="import-monitor-muted">{isAdmin ? "当前为管理员：可对「需人工 / 失败 / 部分完成」任务重新排队" : "只读视角：重新排队仅对管理员开放"}</span>
           <button type="button" className="text-button" disabled={loading} onClick={() => setRefresh((v) => v + 1)}>
             {loading ? "读取中…" : "刷新 ↻"}
           </button>
@@ -347,7 +347,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
               const visual = classifyLogicalRunStatus(row.overallStatus, row.finalOutcome, row.countedAttemptCount, maxAttempts);
               const open = expandedRunId === row.logicalRunId;
               const detail = detailByRunId[row.logicalRunId];
-              const canRequeue = row.overallStatus === "needs_human" || row.overallStatus === "failed";
+              const canRequeue = row.overallStatus === "needs_human" || row.overallStatus === "failed" || visual.bucket === "partial";
               return <Fragment key={row.logicalRunId}>
                 <tr className={open ? "import-run-expanded" : ""}>
                   <td>
