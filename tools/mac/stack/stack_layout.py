@@ -107,6 +107,11 @@ class Layout:
         return self.runtime_dir / "supervisor.pause"
 
     @property
+    def stack_lock_file(self) -> Path:
+        """Held around every `mac_verify_stack.py start`: desktop app, supervisor, publish."""
+        return self.runtime_dir / "desktop-launch.lock"
+
+    @property
     def dingtalk_enabled_file(self) -> Path:
         return self.runtime_dir / "dingtalk-enabled.json"
 

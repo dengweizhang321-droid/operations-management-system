@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import secrets
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -25,6 +24,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
+from stack_process import FrontendWorker, is_port_listening  # noqa: E402
 
 os.umask(0o077)
 
@@ -50,6 +50,8 @@ NODE_BIN = NODE_BIN_DIR / "node"
 DWS_SCRIPT = LAYOUT.support_dir / "tools/lib/node_modules/dingtalk-workspace-cli/bin/dws.js"
 VITE_BIN = REPO / "node_modules/vite/bin/vite.js"
 FRONTEND_PORT = 3000
+WORKER = FrontendWorker(VITE_BIN, FRONTEND_PORT)
+WORKER_READY_SECONDS = 90
 
 ROLES_SECRET_PATH = PG_ROOT / "service_roles.secret.json"
 DJANGO_SECRET_KEY_PATH = PG_ROOT / "django_secret_key.secret"
@@ -118,12 +120,6 @@ def ensure_django_secret_key() -> str:
     val = secrets.token_hex(48)
     DJANGO_SECRET_KEY_PATH.write_text(val + "\n", encoding="utf-8")
     return val
-
-
-def is_port_listening(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
-        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 def ensure_postgres_running() -> None:
@@ -203,6 +199,10 @@ def load_pids() -> dict:
 def save_pids(records: dict) -> None:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     PIDS_PATH.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+
+
+def recorded_worker_pid(records: dict) -> int:
+    return int((records.get("worker") or {}).get("pid") or 0)
 
 
 def pid_alive(pid: int) -> bool:
@@ -437,33 +437,47 @@ def start_stack() -> None:
     # A restarted AI writer means new backend code: the Pi worker must restart with it.
     ensure_ai_runtime(ctx, restart_worker=ai_writer_started)
 
-    # 启动 Vite/Worker 前端 (127.0.0.1:3000)
-    worker_rec = records.get("worker")
-    if not (worker_rec and pid_alive(worker_rec["pid"]) and is_port_listening(FRONTEND_PORT)):
-        if is_port_listening(FRONTEND_PORT):
-            raise RuntimeError(f"前端端口 {FRONTEND_PORT} 已被其他进程占用")
-        w_out = LOGS_DIR / "worker.stdout.log"
-        w_err = LOGS_DIR / "worker.stderr.log"
+    start_worker(records)
+
+
+def start_worker(records: dict) -> None:
+    """启动 Vite/Worker 前端 (127.0.0.1:3000)；只把实际监听端口的本仓库进程记入 services.pids.json。"""
+    recorded = recorded_worker_pid(records)
+    w_proc = None
+    if recorded not in WORKER.own_listeners():
+        # 记录的进程号不是监听者：先停掉本运行副本的旧网页进程（可能还在跑旧代码），身份不明的占用者直接报错。
+        stopped = WORKER.stop(recorded)
+        if stopped:
+            print(f"Stopped unrecorded or stuck Worker {stopped} (recorded PID {recorded or 'none'})", flush=True)
+        records.pop("worker", None)
+        save_pids(records)
         w_env = dict(
             os.environ,
             PATH=f"{NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin",
             WRANGLER_SEND_METRICS="false",
             WRANGLER_WRITE_LOGS="false",
         )
-        with w_out.open("ab") as out_f, w_err.open("ab") as err_f:
+        with (LOGS_DIR / "worker.stdout.log").open("ab") as out_f, (LOGS_DIR / "worker.stderr.log").open("ab") as err_f:
             w_proc = subprocess.Popen(
-                [str(NODE_BIN), str(VITE_BIN), "--host", "127.0.0.1", "--port", str(FRONTEND_PORT), "--strictPort"],
+                [str(NODE_BIN), *WORKER.arguments()],
                 cwd=str(REPO), env=w_env,
                 stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
                 start_new_session=True,
             )
-        records["worker"] = {"pid": w_proc.pid, "port": FRONTEND_PORT}
-        save_pids(records)
 
     print(f"Waiting for Worker on http://127.0.0.1:{FRONTEND_PORT} ...", flush=True)
-    w_deadline = time.monotonic() + 90
+    w_deadline = time.monotonic() + WORKER_READY_SECONDS
     while time.monotonic() < w_deadline:
-        if is_port_listening(FRONTEND_PORT):
+        if w_proc is not None and w_proc.poll() is not None:
+            # --strictPort 抢不到端口时子进程直接退出；此时 3000 上答复的是别的进程，不能算就绪。
+            if records.pop("worker", None):
+                save_pids(records)
+            raise RuntimeError(f"前端进程 {w_proc.pid} 已退出（退出码 {w_proc.returncode}），"
+                               f"端口 {FRONTEND_PORT} 可能被占用，详见 worker.stderr.log")
+        if w_proc is not None and "worker" not in records and w_proc.pid in WORKER.own_listeners():
+            records["worker"] = {"pid": w_proc.pid, "port": FRONTEND_PORT}
+            save_pids(records)
+        if "worker" in records and is_port_listening(FRONTEND_PORT):
             try:
                 ok, payload = probe_worker_ready()
                 if ok:
@@ -472,7 +486,9 @@ def start_stack() -> None:
             except Exception:
                 pass
         time.sleep(1.0)
-    raise RuntimeError("Worker 在 90 秒内未通过 /_teruisi/local/health/ready 探针")
+    if "worker" not in records:
+        WORKER.terminate(w_proc.pid)  # 始终没有监听：不留下未记录的进程
+    raise RuntimeError(f"Worker 在 {WORKER_READY_SECONDS} 秒内未通过 /_teruisi/local/health/ready 探针")
 
 
 def stop_stack(with_postgres: bool = False) -> None:
@@ -482,16 +498,11 @@ def stop_stack(with_postgres: bool = False) -> None:
     except Exception as exc:
         print(f"Pi worker 停止结果未知（保留 AI writer 与 Runner 状态）：{type(exc).__name__}: {exc}", flush=True)
     records = load_pids()
-    worker_rec = records.get("worker")
-    if worker_rec and pid_alive(worker_rec["pid"]):
-        try:
-            os.killpg(worker_rec["pid"], signal.SIGTERM)
-        except OSError:
-            try:
-                os.kill(worker_rec["pid"], signal.SIGTERM)
-            except OSError:
-                pass
-        print(f"Sent SIGTERM to Worker (PID {worker_rec['pid']})", flush=True)
+    worker_error = None
+    try:
+        print(f"Stopped Worker {WORKER.stop(recorded_worker_pid(records)) or '(not running)'}", flush=True)
+    except RuntimeError as exc:
+        worker_error = exc  # 不影响继续停止 Django，最后如实报错
 
     for name, rec in records.get("django", {}).items():
         pid = rec["pid"]
@@ -505,20 +516,20 @@ def stop_stack(with_postgres: bool = False) -> None:
         alive = [
             rec["pid"] for rec in records.get("django", {}).values() if pid_alive(rec["pid"])
         ]
-        if worker_rec and pid_alive(worker_rec["pid"]):
-            alive.append(worker_rec["pid"])
         if not alive:
             break
         time.sleep(0.3)
 
     save_pids({})
-    print("Worker and all 23 Django services stopped.", flush=True)
+    print("All 23 Django services stopped.", flush=True)
 
     if with_postgres:
         res = subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "status"], capture_output=True, text=True)
         if res.returncode == 0:
             subprocess.run([str(PG_BIN / "pg_ctl"), "-D", str(PG_DATA), "-m", "fast", "-w", "stop"], check=True)
             print("PostgreSQL 17.12 stopped.", flush=True)
+    if worker_error:
+        raise worker_error
 
 
 def status_stack() -> None:

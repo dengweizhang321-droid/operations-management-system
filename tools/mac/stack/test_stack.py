@@ -3,12 +3,15 @@
 Every script is imported against a throwaway host tree through
 TERUISI_MAC_STACK_CONFIG, so nothing touches the running copy or its services.
 """
+import fcntl
 import importlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 REAL_RUN = subprocess.run
 sys.path.insert(0, str(HERE))
 import stack_layout  # noqa: E402
+import stack_process  # noqa: E402
 
 SCRIPTS = ("mac_verify_stack", "mac_daemon_supervisor", "mac_publish",
            "mac_dingtalk_service", "mac_postgres_backup", "mac_onboard_stores")
@@ -86,6 +90,7 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(layout.runtime_dir, tree.app / ".runtime/mac-pg-runtime")
             self.assertEqual(layout.venv_python, tree.app / ".runtime/mac-pg-runtime/venv/bin/python")
             self.assertEqual(layout.pause_file, tree.app / ".runtime/mac-pg-runtime/supervisor.pause")
+            self.assertEqual(layout.stack_lock_file, tree.app / ".runtime/mac-pg-runtime/desktop-launch.lock")
             self.assertEqual(layout.script("mac_publish.py"), tree.app / "tools/mac/stack/mac_publish.py")
 
     def test_checkout_root_is_the_repository_holding_this_file(self):
@@ -351,6 +356,183 @@ class VerifyStackTests(TreeCase):
         status.assert_not_called()
 
 
+# ---------------------------------------------------------------- frontend worker process
+
+# Stands in for Vite: --strictPort exit, health answer, and a slow SIGTERM like a real shutdown.
+FAKE_VITE = """
+import http.server, os, signal, sys, time
+port = int(sys.argv[sys.argv.index("--port") + 1])
+if os.environ.get("FAKE_VITE_HANGS"):
+    time.sleep(60)
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b'{"ok": true}')
+    def log_message(self, *args): pass
+try:
+    server = http.server.HTTPServer(("127.0.0.1", port), Health)
+except OSError:
+    sys.exit("Error: Port is already in use")
+def stop(*_):
+    time.sleep(0.7); os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+server.serve_forever()
+"""
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class WorkerCase(TreeCase):
+    """Real child processes on a free loopback port; port 3000 is never touched."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = self.make_worker(self.tree.app, free_port())
+        self.stranger = self.make_worker(self.tree.root / "other-checkout", self.worker.port)
+
+    def make_worker(self, root, port):
+        script = root / "node_modules/vite/bin/vite.js"
+        script.parent.mkdir(parents=True)
+        script.write_text(FAKE_VITE, encoding="utf-8")
+        return stack_process.FrontendWorker(script, port)
+
+    def spawn(self, worker):
+        proc = subprocess.Popen([sys.executable, *worker.arguments()], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertTrue(stack_process.wait_until(lambda: stack_process.is_port_listening(worker.port), 10))
+        return proc
+
+    def dead_pid(self):
+        proc = subprocess.Popen(["/usr/bin/true"])
+        proc.wait()
+        return proc.pid
+
+
+class FrontendWorkerTests(WorkerCase):
+    def test_stale_record_still_stops_the_real_listener_and_waits_for_the_port(self):
+        proc = self.spawn(self.worker)
+        self.assertEqual(self.worker.own_listeners(), [proc.pid])
+        self.assertEqual(self.worker.stop(self.dead_pid()), [proc.pid])
+        self.assertFalse(stack_process.is_port_listening(self.worker.port))
+        self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_unidentified_listener_is_refused_and_left_alone(self):
+        proc = self.spawn(self.stranger)
+        for recorded in (0, proc.pid):  # not even when the record names it
+            with self.subTest(recorded=recorded), self.assertRaisesRegex(RuntimeError, "已被其他进程占用"):
+                self.worker.stop(recorded)
+        self.assertIsNone(proc.poll())
+
+    def test_recorded_pid_reused_by_another_program_is_not_signalled(self):
+        other = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertEqual(self.worker.stop(other.pid), [])
+        self.assertIsNone(other.poll())
+
+    def test_stop_is_bounded(self):
+        proc = self.spawn(self.worker)
+        with patch.object(stack_process.FrontendWorker, "terminate"), self.assertRaisesRegex(RuntimeError, "未释放"):
+            self.worker.stop(proc.pid, timeout=0.3)
+
+    def test_lock_wait_is_bounded_and_released_on_close(self):
+        path = self.tree.root / "x.lock"
+        held = stack_process.acquire_lock(path, 0)
+        self.assertIsNone(stack_process.acquire_lock(path, 0))
+        held.close()
+        stack_process.acquire_lock(path, 0).close()
+
+
+class StartWorkerTests(WorkerCase):
+    def setUp(self):
+        super().setUp()
+        self.vs = self.tree.load("mac_verify_stack")
+        self.vs.LOGS_DIR.mkdir(parents=True)
+        for name, value in (("WORKER", self.worker), ("FRONTEND_PORT", self.worker.port),
+                            ("NODE_BIN", Path(sys.executable)), ("WORKER_READY_SECONDS", 10)):
+            patcher = patch.object(self.vs, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self.kill_own)
+
+    def kill_own(self):
+        for pid in self.worker.own_listeners():
+            os.kill(pid, signal.SIGKILL)
+
+    def count_worker_spawns(self):
+        """Real Popen, remembering only the worker children (subprocess.run uses Popen too)."""
+        spawned, popen = [], subprocess.Popen
+
+        def record(args, *rest, **kwargs):
+            proc = popen(args, *rest, **kwargs)
+            if args[0] == sys.executable:
+                spawned.append(proc)
+            return proc
+
+        patcher = patch.object(self.vs.subprocess, "Popen", side_effect=record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return spawned
+
+    def saved_worker(self):
+        return self.vs.load_pids().get("worker")
+
+    def test_records_the_listener(self):
+        self.vs.start_worker({"django": {}})
+        self.assertEqual([self.saved_worker()["pid"]], self.worker.own_listeners())
+
+    def test_recorded_listener_is_kept(self):
+        proc = self.spawn(self.worker)
+        spawned = self.count_worker_spawns()
+        self.vs.start_worker({"worker": {"pid": proc.pid, "port": self.worker.port}})
+        self.assertEqual(spawned, [])
+        self.assertIsNone(proc.poll())
+
+    def test_unrecorded_own_listener_is_replaced(self):
+        # 2026-12-13: 16960 held the port, services.pids.json said 16968.
+        old = self.spawn(self.worker)
+        self.vs.start_worker({"worker": {"pid": self.dead_pid(), "port": self.worker.port}})
+        self.assertEqual(old.wait(timeout=5), 0)
+        self.assertEqual([self.saved_worker()["pid"]], self.worker.own_listeners())
+        self.assertNotEqual(self.saved_worker()["pid"], old.pid)
+
+    def test_child_that_lost_the_port_is_not_ready(self):
+        # The other listener answers the health probe, so only the pid tells them apart.
+        other = self.spawn(self.worker)
+        with patch.object(stack_process.FrontendWorker, "stop", return_value=[]), \
+                self.assertRaisesRegex(RuntimeError, "已退出"):
+            self.vs.start_worker({"django": {"x": 1}, "worker": {"pid": self.dead_pid()}})
+        self.assertIsNone(self.saved_worker())
+        self.assertEqual(self.vs.load_pids()["django"], {"x": 1})
+        self.assertIsNone(other.poll())
+
+    def test_child_that_never_listens_is_not_left_behind(self):
+        spawned = self.count_worker_spawns()
+        with patch.dict(os.environ, {"FAKE_VITE_HANGS": "1"}), patch.object(self.vs, "WORKER_READY_SECONDS", 1), \
+                patch.object(self.vs, "probe_worker_ready") as probe, self.assertRaises(RuntimeError):
+            self.vs.start_worker({})
+        probe.assert_not_called()
+        self.assertEqual(spawned[0].wait(timeout=5), -signal.SIGTERM)
+        self.assertIsNone(self.saved_worker())
+
+    def test_stop_reports_an_unidentified_listener_but_still_stops_django(self):
+        proc = self.spawn(self.stranger)
+        django = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(django.kill)
+        self.vs.save_pids({"django": {"x": {"pid": django.pid}}})
+        with patch.object(self.vs, "load_ai_runtime", side_effect=RuntimeError("offline")), \
+                patch.object(self.vs, "pid_alive", side_effect=lambda pid: django.poll() is None), \
+                self.assertRaisesRegex(RuntimeError, "已被其他进程占用"):
+            self.vs.stop_stack()
+        self.assertEqual(django.wait(timeout=5), -signal.SIGTERM)
+        self.assertIsNone(proc.poll())
+
+
 # ---------------------------------------------------------------- publish
 
 def git(repo, *args):
@@ -371,15 +553,30 @@ class PublishTests(TreeCase):
         git(src, "add", "-A")
         git(src, "commit", "-q", "-m", "c1")
         self.pub = self.tree.load("mac_publish")
+        self.pub.WORKER = stack_process.FrontendWorker(self.pub.WORKER.vite_bin, free_port())
         self.calls = []
+
+    def stack_lock_free(self):
+        lock = stack_process.acquire_lock(self.pub.STACK_LOCK, 0)
+        if lock:
+            lock.close()
+        return lock is not None
 
     def fake_run(self, argv, *args, **kwargs):
         self.calls.append(list(map(str, argv)))
         if str(self.pub.VERIFY_STACK_SCRIPT) in map(str, argv):
             self.assertTrue(self.pub.PAUSE_FILE.is_file(), "pause lock must be held while restarting")
+            self.assertFalse(self.stack_lock_free(), "no other start may run during a publish")
             return subprocess.CompletedProcess(argv, 0, stdout="PostgreSQL: running\nDjango services ready: 23/23\n"
                                                                 "Worker (127.0.0.1:3000): ready\n", stderr="")
         return REAL_RUN(argv, *args, **kwargs)
+
+    def fake_restart(self, *args, **kwargs):
+        self.assertTrue(self.pub.PAUSE_FILE.is_file())
+        self.assertFalse(self.stack_lock_free())
+        return self.helper_restarted
+
+    helper_restarted = True
 
     def publish(self, **kwargs):
         restarts = {}
@@ -388,8 +585,7 @@ class PublishTests(TreeCase):
                 patch.object(self.pub, "run_migrations") as migrate:
             for name in ("restart_django_and_worker", "restart_worker_only", "restart_dingtalk_if_enabled",
                          "restart_helper_if_idle"):
-                restarts[name] = patch.object(self.pub, name, side_effect=lambda *a, **k: self.assertTrue(
-                    self.pub.PAUSE_FILE.is_file())).start()
+                restarts[name] = patch.object(self.pub, name, side_effect=self.fake_restart).start()
             try:
                 self.pub.do_publish(**{"pull": False, "scheduled": True, "force": False, "include_dirty": False,
                                        **kwargs})
@@ -409,6 +605,68 @@ class PublishTests(TreeCase):
         sup = self.tree.load("mac_daemon_supervisor")
         self.assertEqual(self.pub.PAUSE_FILE, sup.PAUSE_FILE)
         self.assertEqual(self.pub.DINGTALK_ENABLED_FILE, sup.DINGTALK_ENABLED_FILE)
+        self.assertEqual(self.pub.STACK_LOCK, sup.DESKTOP_LOCK)
+
+    def test_worker_and_pid_file_match_the_stack_script(self):
+        vs = self.tree.load("mac_verify_stack")
+        self.assertEqual(self.tree.load("mac_publish").WORKER, vs.WORKER)
+        self.assertEqual(self.pub.PIDS_PATH, vs.PIDS_PATH)
+
+    def test_publish_is_deferred_while_another_start_runs(self):
+        lock = stack_process.acquire_lock(self.pub.STACK_LOCK, 0)
+        self.addCleanup(lock.close)
+        with patch.object(self.pub, "STACK_LOCK_WAIT_SECONDS", 0), patch.object(self.pub, "sync_files") as sync:
+            with self.assertRaises(SystemExit) as raised:
+                self.publish(scheduled=False)
+        self.assertEqual(raised.exception.code, 2)
+        sync.assert_not_called()
+        self.assertFalse(self.pub.PAUSE_FILE.exists())
+
+    def test_unidentified_listener_stops_the_publish_before_any_file_is_synced(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", self.pub.WORKER.port))
+            s.listen()
+            with patch.object(self.pub, "sync_files") as sync, self.assertRaisesRegex(RuntimeError, "已被其他进程占用"):
+                self.publish()
+        sync.assert_not_called()
+        self.assertTrue(self.stack_lock_free())
+
+    def test_receipt_tells_a_skipped_helper_restart(self):
+        for rel, restarted in (("tools/a.ts", True), ("tools/b.ts", False)):
+            (self.tree.outer / "tools").mkdir(exist_ok=True)
+            (self.tree.outer / rel).write_text("x", encoding="utf-8")
+            git(self.tree.outer, "add", "-A")
+            git(self.tree.outer, "commit", "-qm", rel)
+            self.helper_restarted = restarted
+            self.publish()
+            receipt = json.loads(self.pub.PUBLISHED_RECEIPT.read_text(encoding="utf-8"))
+            with self.subTest(restarted=restarted):
+                self.assertEqual("helper_5791" in receipt["restarted"], restarted)
+                self.assertEqual(receipt["restartSkipped"], [] if restarted else ["helper_5791"])
+
+    def test_helper_restart_reports_whether_it_happened(self):
+        for idle in (True, False):
+            with patch.object(self.pub, "check_helper_idle", return_value=(idle, "x")), \
+                    patch.object(self.pub.subprocess, "run") as run, patch.object(self.pub.time, "sleep"):
+                self.assertIs(self.pub.restart_helper_if_idle(), idle)
+            self.assertEqual(run.called, idle)
+
+    def test_django_restart_waits_for_the_ports_and_stops_the_worker_first(self):
+        self.pub.PIDS_PATH.write_text(json.dumps({"django": {"x": {"pid": 111, "port": 1}}, "worker": {"pid": 222}}),
+                                      encoding="utf-8")
+        events = []
+        answers = iter([True, True, False])
+        with patch.object(stack_process.FrontendWorker, "stop", side_effect=lambda pid: events.append(("worker", pid)) or []), \
+                patch.object(self.pub.os, "kill", side_effect=lambda pid, sig: events.append(("django", pid))), \
+                patch.object(self.pub, "is_port_listening", side_effect=lambda port: next(answers)), \
+                patch.object(self.pub, "start_stack", side_effect=lambda: events.append(("start", next(answers, "free")))):
+            self.pub.restart_django_and_worker()
+        self.assertEqual(events, [("worker", 222), ("django", 111), ("start", "free")])
+        with patch.object(self.pub.os, "kill"), patch.object(self.pub, "is_port_listening", return_value=True), \
+                patch.object(self.pub, "DJANGO_STOP_SECONDS", 0), patch.object(self.pub, "start_stack") as start, \
+                self.assertRaisesRegex(RuntimeError, "未释放"):
+            self.pub.restart_django_and_worker(keep_worker=True)
+        start.assert_not_called()
 
     def test_scheduled_publish_ships_local_head_only(self):
         src = self.tree.outer
@@ -442,9 +700,9 @@ class PublishTests(TreeCase):
         with patch.object(self.pub, "sync_files", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
             self.publish()
         self.assertFalse(self.pub.PAUSE_FILE.exists())
+        self.assertTrue(self.stack_lock_free())
 
     def test_second_publish_is_refused_while_one_holds_the_lock(self):
-        import fcntl
         self.pub.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         with self.pub.PUBLISH_LOCK.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -566,6 +824,27 @@ class SupervisorTests(TreeCase):
         os.utime(self.sup.PAUSE_FILE, (old, old))
         self.assertFalse(self.sup.is_paused())
         self.assertFalse(self.sup.PAUSE_FILE.exists())
+
+    def test_recovery_yields_to_a_publish_that_is_waiting_for_the_lock(self):
+        self.sup.PAUSE_FILE.write_text("now\n", encoding="utf-8")
+        with patch.object(self.sup, "core_stack_healthy", return_value=(False, "x")), \
+                patch.object(self.sup.subprocess, "run") as run:
+            self.assertFalse(self.sup.ensure_core_stack())
+            run.assert_not_called()
+            self.sup.PAUSE_FILE.unlink()
+            run.side_effect = lambda *a, **k: (self.assertIsNone(stack_process.acquire_lock(self.sup.DESKTOP_LOCK, 0)),
+                                               subprocess.CompletedProcess([], 0))[1]
+            self.assertTrue(self.sup.ensure_core_stack())
+        run.assert_called_once()
+
+    def test_loop_starts_nothing_else_once_a_publish_began(self):
+        with patch.object(self.sup, "is_paused", side_effect=[False, True, KeyboardInterrupt]), \
+                patch.object(self.sup, "ensure_core_stack", return_value=True), \
+                patch.object(self.sup, "ensure_autoimport_helper") as helper, \
+                patch.object(self.sup, "ensure_dingtalk_services") as dingtalk:
+            self.sup.main()
+        helper.assert_not_called()
+        dingtalk.assert_not_called()
 
     def test_helper_start_passes_resolved_roots(self):
         self.sup.AUTOIMPORT_HELPER_SCRIPT.parent.mkdir(parents=True, exist_ok=True)

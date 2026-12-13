@@ -40,7 +40,7 @@ VENV_PYTHON = LAYOUT.venv_python
 LOGS_DIR = LAYOUT.logs_dir
 SUPERVISOR_LOG = LOGS_DIR / "daemon-supervisor.log"
 PAUSE_FILE = LAYOUT.pause_file
-DESKTOP_LOCK = RUNTIME_DIR / "desktop-launch.lock"
+DESKTOP_LOCK = LAYOUT.stack_lock_file
 DINGTALK_ENABLED_FILE = LAYOUT.dingtalk_enabled_file
 
 VERIFY_STACK_SCRIPT = LAYOUT.script("mac_verify_stack.py")
@@ -150,6 +150,10 @@ def ensure_core_stack() -> bool:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     with DESKTOP_LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # A publish writes the pause file before it waits for this lock: it goes first.
+        if is_paused():
+            log_event("core_stack_recovery_yielded", reason="paused")
+            return False
         ok_after_lock, _ = core_stack_healthy()
         if ok_after_lock:
             return True
@@ -302,6 +306,8 @@ def main() -> None:
                 continue
 
             stack_ok = ensure_core_stack()
+            if is_paused():  # a publish began while we were probing or starting
+                continue
             helper_ok = ensure_autoimport_helper()
 
             if stack_ok:

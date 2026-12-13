@@ -38,6 +38,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
+from stack_process import FrontendWorker, acquire_lock, is_port_listening, wait_until  # noqa: E402
 
 os.umask(0o077)
 
@@ -55,6 +56,12 @@ LOGS_DIR = LAYOUT.logs_dir
 PUBLISH_LOG = LOGS_DIR / "mac-publish.log"
 PUBLISH_LOCK = RUNTIME_DIR / "mac-publish.lock"
 PAUSE_FILE = LAYOUT.pause_file
+STACK_LOCK = LAYOUT.stack_lock_file
+# The supervisor and the desktop app allow one start 420 seconds.
+STACK_LOCK_WAIT_SECONDS = 450
+PIDS_PATH = RUNTIME_DIR / "services.pids.json"
+DJANGO_STOP_SECONDS = 20
+WORKER = FrontendWorker(LAYOUT.app_root / "node_modules/vite/bin/vite.js", 3000)
 PUBLISHED_RECEIPT = RUNTIME_DIR / "MAC-PUBLISHED.json"
 DINGTALK_ENABLED_FILE = LAYOUT.dingtalk_enabled_file
 
@@ -286,48 +293,41 @@ def run_migrations() -> None:
     subprocess.run([str(VENV_PYTHON), "manage.py", "migrate", "--noinput"], cwd=str(INNER_REPO / "backend"), env=env, check=True)
 
 
-def restart_worker_only() -> None:
-    pids_path = RUNTIME_DIR / "services.pids.json"
-    if pids_path.is_file():
-        records = json.loads(pids_path.read_text(encoding="utf-8"))
-        w = records.get("worker") or {}
-        pid = int(w.get("pid", 0) or 0)
-        if pid > 0:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-            time.sleep(1.5)
+def load_pids() -> dict:
+    return json.loads(PIDS_PATH.read_text(encoding="utf-8")) if PIDS_PATH.is_file() else {}
+
+
+def stop_worker(records: dict) -> None:
+    recorded = int((records.get("worker") or {}).get("pid") or 0)
+    stopped = WORKER.stop(recorded)
+    if stopped and recorded not in stopped:
+        log_line(f"记录的网页进程号 {recorded or '（无）'} 不是实际监听者，已停止本运行副本的网页进程 {stopped}。")
+
+
+def start_stack() -> None:
     subprocess.run([str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "start"], cwd=str(MIGRATION_BASE), check=True)
+
+
+def restart_worker_only() -> None:
+    stop_worker(load_pids())
+    start_stack()
 
 
 def restart_django_and_worker(keep_worker: bool = False) -> None:
-    pids_path = RUNTIME_DIR / "services.pids.json"
-    if pids_path.is_file():
-        records = json.loads(pids_path.read_text(encoding="utf-8"))
-        for rec in (records.get("django") or {}).values():
-            pid = int(rec.get("pid", 0) or 0)
-            if pid > 0:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except OSError:
-                    pass
-        if not keep_worker:
-            w = records.get("worker") or {}
-            pid = int(w.get("pid", 0) or 0)
-            if pid > 0:
-                try:
-                    os.killpg(pid, signal.SIGTERM)
-                except OSError:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-        time.sleep(2.0)
-    subprocess.run([str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "start"], cwd=str(MIGRATION_BASE), check=True)
+    records = load_pids()
+    if not keep_worker:
+        stop_worker(records)  # first: it refuses an unidentified process before any Django is stopped
+    django = [rec for rec in (records.get("django") or {}).values() if int(rec.get("pid", 0) or 0) > 0]
+    for rec in django:
+        try:
+            os.kill(int(rec["pid"]), signal.SIGTERM)
+        except OSError:
+            pass
+    # A service still answering here would be taken as ready by start and keep running the old code.
+    if not wait_until(lambda: not any(is_port_listening(int(rec["port"])) for rec in django), DJANGO_STOP_SECONDS):
+        busy = [rec["port"] for rec in django if is_port_listening(int(rec["port"]))]
+        raise RuntimeError(f"Django 端口 {busy} 在 {DJANGO_STOP_SECONDS} 秒内未释放")
+    start_stack()
 
 
 def restart_dingtalk_if_enabled() -> None:
@@ -343,16 +343,18 @@ def restart_dingtalk_if_enabled() -> None:
     subprocess.run([str(VENV_PYTHON), str(DINGTALK_SERVICE_SCRIPT), "enable"], cwd=str(MIGRATION_BASE), check=True)
 
 
-def restart_helper_if_idle() -> None:
+def restart_helper_if_idle() -> bool:
+    """False when 5791 was busy and kept running the old code."""
     idle, reason = check_helper_idle()
     if not idle:
         log_line(f"跳过重启 5791 辅助服务：{reason}")
-        return
+        return False
     log_line("重启 5791 自动导入辅助服务以加载最新工具脚本 ...")
     env = LAYOUT.helper_env()
     subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "stop"], cwd=str(MIGRATION_BASE), env=env, check=False)
     time.sleep(1.0)
     subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "start"], cwd=str(MIGRATION_BASE), env=env, check=True)
+    return True
 
 
 def do_status() -> None:
@@ -410,17 +412,26 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             log_line(f"已是最新版本（{outer_head[:8]}：{outer_subject}），无需发布。")
             return
 
-        idle, helper_reason = check_helper_idle()
         scope = classify_scope(changed)
-        if not idle and (scope["helperTools"] or scope["backend"] or scope["frontend"]):
-            log_line(f"暂缓发布：{helper_reason}，待任务结束后再试。")
-            if scheduled:
-                return
-            sys.exit(2)
-
-        log_line(f"开始发布 {outer_head[:8]}（{outer_subject}），差异文件 {len(changed)} 个，范围：{json.dumps(scope, ensure_ascii=False)}")
+        stack_lock = None
+        # Pause first, then wait out a start the supervisor or the desktop app already began. Holding
+        # their lock until the receipt is written keeps every other start out of this publish.
         PAUSE_FILE.write_text(now_iso() + "\n", encoding="utf-8")
         try:
+            stack_lock = acquire_lock(STACK_LOCK, STACK_LOCK_WAIT_SECONDS)
+            deferred = None if stack_lock else f"守护进程或桌面应用的服务启动在 {STACK_LOCK_WAIT_SECONDS} 秒内未结束"
+            if not deferred and (scope["helperTools"] or scope["backend"] or scope["frontend"]):
+                idle, helper_reason = check_helper_idle()
+                deferred = None if idle else helper_reason
+            if deferred:
+                log_line(f"暂缓发布：{deferred}，待任务结束后再试。")
+                if scheduled:
+                    return
+                sys.exit(2)
+            if scope["frontend"] or scope["backend"]:
+                WORKER.require_no_stranger()  # refuse before any file is synced
+
+            log_line(f"开始发布 {outer_head[:8]}（{outer_subject}），差异文件 {len(changed)} 个，范围：{json.dumps(scope, ensure_ascii=False)}")
             synced = sync_files(changed)
             log_line(f"已同步 {synced} 个文件到本机运行目录（已保留 .dev.vars / R2 / 运行时数据 / 本机店铺开关）。")
 
@@ -437,6 +448,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 run_migrations()
 
             restarted = []
+            restart_skipped = []
             if scope["backend"]:
                 log_line("重启 23 个 Django 服务" + ("及 3000 前端 Worker" if scope["frontend"] else "（保留 PostgreSQL 与前端）") + " ...")
                 restart_django_and_worker(keep_worker=not scope["frontend"])
@@ -451,8 +463,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 restarted.append("worker")
 
             if scope["helperTools"]:
-                restart_helper_if_idle()
-                restarted.append("helper_5791")
+                (restarted if restart_helper_if_idle() else restart_skipped).append("helper_5791")
 
             status_res = subprocess.run(
                 [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "status"],
@@ -473,11 +484,15 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 "syncedFilesCount": synced,
                 "scope": scope,
                 "restarted": restarted,
+                "restartSkipped": restart_skipped,
             }
             PUBLISHED_RECEIPT.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            log_line(f"发布成功：{outer_head[:8]} 已上线并完成全栈就绪核验（重启组件：{restarted or ['无/纯同步']}）。")
+            log_line(f"发布成功：{outer_head[:8]} 已上线并完成全栈就绪核验（重启组件：{restarted or ['无/纯同步']}"
+                     + (f"；因忙碌未重启：{restart_skipped}" if restart_skipped else "") + "）。")
         finally:
             PAUSE_FILE.unlink(missing_ok=True)
+            if stack_lock:
+                stack_lock.close()
 
 
 def schedule_status_dict() -> dict[str, object]:
