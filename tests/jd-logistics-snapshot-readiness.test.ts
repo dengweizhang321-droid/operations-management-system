@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import test from "node:test";
 import { chromium, type Page } from "playwright-core";
-import { assertLogisticsFullScope, confirmLogisticsSourceReadiness } from "../tools/jd-logistics-export";
+import { assertLogisticsFullScope, confirmLogisticsSourceReadiness, confirmRealtimeInventoryCount, type RealtimeCountRecord } from "../tools/jd-logistics-export";
 import type { JdLogisticsExportOptions } from "../lib/jd/logistics-policy";
 
 const chrome = process.env.CHROME_PATH ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
@@ -71,5 +71,59 @@ test("snapshot exports ignore the rendered list count while retaining complete s
     } as unknown as Page;
     await confirmLogisticsSourceReadiness(delayedClock, page, options, 900, activeHash);
     assert.equal(ticks, 36);
+  });
+});
+
+test("realtime inventory queries once more on a count mismatch, then leaves the gate to the downloaded file", { skip: !existsSync(chrome), timeout: 30000 }, async t => {
+  const browser = await chromium.launch({ executablePath: chrome, headless: true, args: ["--disable-background-networking"] });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  await context.route("**/*", route => route.abort());
+  const page = await context.newPage();
+  const clock = { waitForTimeout: async () => undefined } as unknown as Page;
+  const options = { ...scope, sourceKind: "realtime_inventory" as const };
+  const scopeHash = assertLogisticsFullScope(controls, options);
+  const evidence = (total: number) => ({ requestHash: "hash", total, observedAt: "2026-12-13T01:33:00.000Z" });
+  const run = async (shown: string, onRequery: () => Promise<ReturnType<typeof evidence>>) => {
+    await page.setContent(`${form}<div id="count">${shown}</div>`);
+    const records: RealtimeCountRecord[] = []; let requeries = 0;
+    const result = confirmRealtimeInventoryCount({ page: clock, surface: page, options, scopeHash, first: evidence(435),
+      requery: async () => { requeries++; return onRequery(); }, record: async value => { records.push(structuredClone(value)); } });
+    return { result, records, requeries: () => requeries };
+  };
+  const show = (text: string) => page.locator("#count").evaluate((element, value) => { element.textContent = value; }, text);
+
+  await t.test("a matching count neither queries again nor writes a record", async () => {
+    const { result, records, requeries } = await run("共435条", async () => evidence(1));
+    assert.equal((await result).total, 435); assert.equal(requeries(), 0); assert.deepEqual(records, []);
+  });
+  await t.test("a count that settles after the second query uses the second total", async () => {
+    const { result, records, requeries } = await run("共30条", async () => { await show("共436条"); return evidence(436); });
+    assert.equal((await result).total, 436); assert.equal(requeries(), 1);
+    assert.deepEqual(records.map(value => value.outcome), ["requerying", "matched_after_requery"]);
+    assert.deepEqual(records[1].checks.map(({ apiTotal, displayed }) => ({ apiTotal, displayed })), [{ apiTotal: 435, displayed: [30] }]);
+  });
+  await t.test("a persistent mismatch proceeds after exactly one more query and records both sides", async () => {
+    const { result, records, requeries } = await run("共30条 共40条", async () => { await show(""); return evidence(436); });
+    assert.equal((await result).total, 436); assert.equal(requeries(), 1);
+    assert.equal(records[1].outcome, "download_row_count_gate");
+    assert.deepEqual(records[1].checks.map(({ apiTotal, displayed }) => ({ apiTotal, displayed })),
+      [{ apiTotal: 435, displayed: [30, 40] }, { apiTotal: 436, displayed: [] }]);
+  });
+  await t.test("a failed second query or a changed filter still stops before export", async () => {
+    const failed = await run("共30条", async () => { throw new Error("JD_LOGISTICS_JH_FRESH_QUERY_UNPROVEN"); });
+    await assert.rejects(failed.result, /JH_FRESH_QUERY_UNPROVEN/);
+    assert.deepEqual(failed.records.map(value => value.outcome), ["requerying"]);
+    const filtered = await run("共30条", async () => { await page.locator(".el-form-item:nth-child(2) input").fill("subset"); return evidence(435); });
+    await assert.rejects(filtered.result, /PARTIAL_SCOPE_FILTER/);
+    const changed = await run("共30条", async () => {
+      await page.locator("#count").evaluate(element => element.insertAdjacentHTML("beforebegin", '<div class="el-form-item"><label class="el-form-item__label">商品品类</label><input value=""></div>'));
+      return evidence(435);
+    });
+    await assert.rejects(changed.result, /SOURCE_SCOPE_CHANGED/);
+  });
+  await t.test("other sources cannot use this path", async () => {
+    await assert.rejects(confirmRealtimeInventoryCount({ page: clock, surface: page, options: { ...options, sourceKind: "flow" }, scopeHash,
+      first: evidence(435), requery: async () => evidence(435), record: async () => undefined }), /JH_SOURCE_INVALID/);
   });
 });

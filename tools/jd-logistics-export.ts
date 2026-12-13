@@ -280,8 +280,11 @@ export async function prepareJdLogisticsSourceScope(surface: Surface, options: J
   } else fail("JD_LOGISTICS_SCOPE_SOURCE_NOT_SUPPORTED");
   return fullScopeReadback(surface, options);
 }
+async function displayedRowCounts(surface: Surface) {
+  return [...new Set([...(await visibleText(surface)).matchAll(/共\s*([\d,]+)\s*条/g)].map(match => Number(match[1].replaceAll(",", ""))))];
+}
 async function sourceRowCount(surface: Surface) {
-  const counts = [...new Set([...(await visibleText(surface)).matchAll(/共\s*([\d,]+)\s*条/g)].map(match => Number(match[1].replaceAll(",", ""))))];
+  const counts = await displayedRowCounts(surface);
   if (counts.length !== 1 || !Number.isSafeInteger(counts[0]) || counts[0] < 1 || counts[0] > 20000) fail("JD_LOGISTICS_SOURCE_ROW_COUNT_UNPROVEN");
   return counts[0];
 }
@@ -302,6 +305,41 @@ export async function confirmLogisticsSourceReadiness(page: Page, surface: Surfa
     await page.waitForTimeout(250);
   }
   fail("JD_LOGISTICS_SOURCE_COUNT_UNSTABLE");
+}
+export type RealtimeQueryEvidence = NonNullable<LogisticsExportManifest["queryEvidence"]>;
+/** `displayed` lists what the page showed after the wait; empty means no readable total. */
+export type RealtimeCountRecord = {
+  version: 1; outcome: "requerying" | "matched_after_requery" | "download_row_count_gate";
+  checks: Array<{ apiTotal: number; displayed: number[]; observedAt: string }>;
+};
+/**
+ * Realtime inventory only. The rendered total can lag behind or be overwritten
+ * by the page's own default query, so a mismatch is queried once more. If it
+ * still differs, the export may proceed: the downloaded workbook must hold
+ * exactly the returned API total or nothing is imported. The scope filters are
+ * never relaxed, and a failed second query still stops before any export.
+ */
+export async function confirmRealtimeInventoryCount(input: {
+  page: Page; surface: Surface; options: JdLogisticsExportOptions; scopeHash: string; first: RealtimeQueryEvidence;
+  requery: () => Promise<RealtimeQueryEvidence>; record: (value: RealtimeCountRecord) => Promise<void>;
+}): Promise<RealtimeQueryEvidence> {
+  const { page, surface, options, scopeHash } = input;
+  if (options.sourceKind !== "realtime_inventory") fail("JD_LOGISTICS_JH_SOURCE_INVALID");
+  const checks: RealtimeCountRecord["checks"] = [];
+  const matches = async (evidence: RealtimeQueryEvidence) => {
+    try { await confirmLogisticsSourceReadiness(page, surface, options, evidence.total, scopeHash); return true; }
+    catch (error) { if (!(error instanceof Error) || error.message !== "JD_LOGISTICS_SOURCE_COUNT_UNSTABLE") throw error; }
+    if (await fullScopeReadback(surface, options) !== scopeHash) fail("JD_LOGISTICS_SOURCE_SCOPE_CHANGED");
+    const displayed = (await displayedRowCounts(surface).catch(() => [] as number[])).slice(0, 10);
+    checks.push({ apiTotal: evidence.total, displayed, observedAt: new Date().toISOString() });
+    return false;
+  };
+  if (await matches(input.first)) return input.first;
+  await input.record({ version: 1, outcome: "requerying", checks });
+  const second = await input.requery();
+  const matched = await matches(second);
+  await input.record({ version: 1, outcome: matched ? "matched_after_requery" : "download_row_count_gate", checks });
+  return second;
 }
 export function assertJhExportRequest(body: unknown, options: JdLogisticsExportOptions) {
   const expected = jhLogisticsExportRequest(options);
@@ -452,8 +490,18 @@ async function exportJhSource(page: Page, options: JdLogisticsExportOptions, man
     // The response observer was installed before navigation. Realtime may
     // legitimately satisfy it through its one fresh initial query.
     if (!fresh.ready()) { await options.assertOwner(); await (await uniqueButton(surface, "查询")).click(); }
-    queryEvidence = await fresh.promise; count = queryEvidence.total;
-    await confirmLogisticsSourceReadiness(page, surface, options, count, fullScopeHash);
+    queryEvidence = await fresh.promise;
+    if (options.sourceKind === "realtime_inventory") {
+      queryEvidence = await confirmRealtimeInventoryCount({ page, surface, options, scopeHash: fullScopeHash, first: queryEvidence,
+        requery: async () => {
+          fresh.close();
+          const again = watchJhFreshQuery(page, options);
+          try { await options.assertOwner(); await (await uniqueButton(surface, "查询")).click(); return await again.promise; }
+          finally { again.close(); }
+        },
+        record: value => writeJsonDurable(path.join(options.downloadDirectory, "count-readiness.json"), value) });
+    } else await confirmLogisticsSourceReadiness(page, surface, options, queryEvidence.total, fullScopeHash);
+    count = queryEvidence.total;
   } finally { fresh.close(); }
   const manifest: LogisticsExportManifest = { version: 2, identity: identityHash, stage: "baseline", runId: options.runId, executionId: options.executionId,
     operationId: options.operationId, baseline: baseline.records.map(task => String(task.id)), observedBusinessUnitCode, expectedRowCount: count, fullScopeHash, queryEvidence };
