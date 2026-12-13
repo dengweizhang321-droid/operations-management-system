@@ -125,7 +125,7 @@ export function collectJdPageImages(body: unknown) {
       if (!image && typeof item === "string" && /img|image|pic|photo/i.test(key)) image = normalizeJdMarketRepairImageUrl(item);
       visit(item, depth + 1);
     }
-    const skuId = String(row.skuId ?? row.skuID ?? row.sku ?? row.skuCode ?? "").trim();
+    const skuId = String(row.skuId ?? row.skuID ?? row.sku_id ?? row.sku ?? row.skuCode ?? "").trim();
     if (image && /^\d{5,20}$/.test(skuId)) images.set(skuId, image);
   };
   visit(body, 0);
@@ -222,7 +222,7 @@ type FetchJdImagesOptions = {
   tolerateEmptyBatches?: boolean;
   deadlineAt?: number;
   /** Out-parameter: set when the loop stopped before every SKU was asked about. */
-  state?: { stoppedEarly: boolean };
+  state?: { stoppedEarly: boolean; emptyReason?: string };
   /** Out-parameter: filled batch by batch, so a later failure does not lose earlier images. */
   images?: Map<string, string>;
 };
@@ -254,7 +254,11 @@ export async function fetchJdImages(frame: Pick<Frame, "evaluate" | "waitForTime
       }
       emptyInARow += 1;
       if (emptyInARow >= 3) {
-        if (options.state) options.state.stoppedEarly = true;
+        if (options.state) {
+          options.state.stoppedEarly = true;
+          const { code, status, message } = summarizeJdMarketRepairImageResponse(body);
+          options.state.emptyReason = `连续 3 批无图片 code=${code} status=${status} message=${message}`.slice(0, 200);
+        }
         break;
       }
     } else {
@@ -309,13 +313,14 @@ export async function fillMissingImagesOnOpenPage(
   const wanted = new Set(skuIds);
   const images = new Map([...capture?.images ?? []].filter(([skuId]) => wanted.has(skuId)));
   const source: JdMarketImageSourceReport = { pageResponses: images.size, imageApi: 0, imageApiError: "", endpoints: [...capture?.endpoints.values() ?? []] };
-  const state = { stoppedEarly: false };
+  const state: NonNullable<FetchJdImagesOptions["state"]> = { stoppedEarly: false };
   const remaining = skuIds.filter((skuId) => !images.has(skuId));
   if (remaining.length) {
     const fetched = new Map<string, string>();
     try {
       const headers = { accept: "application/json, text/plain, */*", "x-requested-with": "XMLHttpRequest", ...capture?.headers };
       await fetchJdImages(page.mainFrame(), remaining, headers, { delayMs: options.delayMs, tolerateEmptyBatches: true, deadlineAt, state, images: fetched });
+      source.imageApiError = state.emptyReason ?? "";
     } catch (error) {
       // Keep the images the page already showed; the failure stays visible in the report.
       state.stoppedEarly = true;

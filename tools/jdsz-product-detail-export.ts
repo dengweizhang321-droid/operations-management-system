@@ -16,6 +16,7 @@ import {
   jdCalendarCellState,
   jdCalendarDateDispatchDecision,
   jdCalendarEndSelectionDecision,
+  jdCalendarMonthStep,
   jdDateRangeSelectionPlan,
 } from "../lib/jd/calendar-range-selection";
 export {
@@ -238,7 +239,7 @@ export async function clickWithJdNpsSurveyRecovery(
   }
 }
 
-async function selectDateRange(page: Page, startDate: string, endDate: string) {
+export async function selectDateRange(page: Page, startDate: string, endDate: string) {
   await dismissJdNpsSurveyModal(page);
   // New JD sessions keep the custom-range item inside the collapsed date menu.
   // Open the menu first; this is a no-op when it is already expanded.
@@ -260,62 +261,38 @@ async function selectDateRange(page: Page, startDate: string, endDate: string) {
   );
   await page.waitForTimeout(300);
 
-  const monthKey = (date: string) => date.slice(0, 7);
   const cellSelector = (date: string) =>
     `td[data-event-content="当前时间自定义_${date}"]`;
-  const popup = page.locator(".jmt-date-picker, .jmt-date-picker-panel, [class*='date-picker']").filter({ visible: true }).first();
 
-  const getHeaderText = async () => {
-    const candidates = [
-      page.locator(".jmt-date-picker-header").filter({ visible: true }).first(),
-      page.locator(".jmt-date-picker-calendar-header").filter({ visible: true }).first(),
-      popup.getByText(/\d{4}年\d{1,2}月/).first(),
-    ];
-    for (const candidate of candidates) {
-      if (await candidate.count().catch(() => 0)) return candidate.innerText().catch(() => "");
-    }
-    return "";
-  };
-
-  const clickCalendarNav = async (direction: "prev" | "next") => {
-    const selectors = direction === "prev"
-      ? ["button[aria-label*='上一月']", "button[title*='上一月']", ".jmt-date-picker-prev-btn", ".jmt-date-picker-calendar-prev-btn"]
-      : ["button[aria-label*='下一月']", "button[title*='下一月']", ".jmt-date-picker-next-btn", ".jmt-date-picker-calendar-next-btn"];
-    for (const selector of selectors) {
-      const button = popup.locator(selector).filter({ visible: true }).first();
-      if (await button.count().catch(() => 0)) {
-        await button.click().catch(() => undefined);
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const ensureMonthVisible = async (targetMonth: string) => {
+  // The picker opens on the latest month(s), so any older gap needs the month
+  // buttons. JD can swallow a click made right after the picker opens: every
+  // step must be confirmed by the month titles, and only an unchanged title
+  // permits another click. Changing the month selects nothing.
+  const ensureMonthVisible = async (date: string) => {
+    const titles = page.locator(".jmt-date-picker-header-date-content").filter({ visible: true });
     const deadline = Date.now() + 15_000;
+    let shown = "";
     while (Date.now() < deadline) {
-      const headerText = await getHeaderText();
-      if (headerText.includes(targetMonth.replace("-", "年").replace(/-(\d{2})$/, (_, m) => `${Number(m)}月`))) return;
-      if (headerText && /\d{4}年\d{1,2}月/.test(headerText)) {
-        const current = headerText.match(/(\d{4})年\s*(\d{1,2})月/);
-        if (current) {
-          const currentMonth = `${current[1]}-${String(Number(current[2])).padStart(2, "0")}`;
-          const direction = currentMonth < targetMonth ? "next" : "prev";
-          if (!(await clickCalendarNav(direction))) break;
-          await page.waitForTimeout(200);
-          continue;
-        }
-      }
-      if (await clickCalendarNav("prev") || await clickCalendarNav("next")) {
-        await page.waitForTimeout(200);
+      const texts = await titles.allTextContents();
+      shown = texts.join(" / ");
+      const step = jdCalendarMonthStep(texts, date);
+      if (step === "visible") return;
+      if (step !== "unknown") {
+        const button = page.locator(`.jmt-date-picker-header-${step}-month-icon:not(.jmt-date-picker-header-btn-disabled)`).filter({ visible: true });
+        if (await button.count() !== 1) throw new Error(`京东商智日历翻月按钮不唯一或不可用：目标 ${date}，页面显示 ${shown}`);
+        await button.dispatchEvent("click", undefined, { timeout: 2_000 });
+        const changeDeadline = Date.now() + 2_000;
+        while (Date.now() < changeDeadline && (await titles.allTextContents()).join(" / ") === shown) await page.waitForTimeout(50);
         continue;
       }
-      break;
+      if (await page.locator(cellSelector(date)).filter({ visible: true }).count() === 1) return;
+      await page.waitForTimeout(100);
     }
+    throw new Error(`京东商智日历未能翻到 ${date} 所在月份，页面显示 ${shown || "无月份标题"}`);
   };
 
   const selectDay = async (date: string) => {
-    await ensureMonthVisible(monthKey(date));
+    await ensureMonthVisible(date);
     const cell = page.locator(cellSelector(date)).filter({ visible: true });
     await cell.waitFor({ state: "visible", timeout: 10_000 });
     if (await cell.count() !== 1) throw new Error(`日期 ${date} 的可选单元格不是唯一元素。`);
@@ -350,8 +327,10 @@ async function selectDateRange(page: Page, startDate: string, endDate: string) {
     const cell = page.locator(cellSelector(endDate)).filter({ visible: true });
     while (Date.now() < deadline) {
       try {
-        lastClassName = await cell.getAttribute("class");
+        // Echo first: once JD applies the range it can redraw the calendar
+        // without this cell, and waiting for the cell would hide the echo.
         lastEcho = await currentDateEcho(page);
+        lastClassName = await cell.getAttribute("class", { timeout: 200 }).catch(() => null);
         observed = true;
         const decision = jdCalendarEndSelectionDecision({ className: lastClassName, echoText: lastEcho, startDate, endDate });
         if (decision === "confirmed_echo" || decision === "blocked_disabled") return decision;
@@ -373,7 +352,7 @@ async function selectDateRange(page: Page, startDate: string, endDate: string) {
   // A single-day range still needs a second click: the first establishes the
   // start, while the second closes the range as its end.
   await selectDay(endSelectionDate);
-  const firstEndDecision = await waitForEndSelectionOrEcho(1_000);
+  const firstEndDecision = await waitForEndSelectionOrEcho(10_000);
   if (firstEndDecision === "blocked_disabled") throw new Error(`结束日期 ${endDate} 尚未开放，已禁止再次点击。`);
   if (firstEndDecision !== "confirmed_echo") {
     // `end+selected` can be a hover-only secondDate decoration.  Re-clicking

@@ -49,3 +49,17 @@ export function jdCalendarEndSelectionDecision(input: { className: string | null
   if (state.disabled) return "blocked_disabled";
   return isJdCalendarEndSelected(state) ? "end_selected_without_echo" : "unconfirmed";
 }
+
+export type JdCalendarMonthStep = "visible" | "prev" | "next" | "unknown";
+
+/** Which way to turn the picker, from its month titles ("2026年11月"; one or two panes). */
+export function jdCalendarMonthStep(titles: string[], date: string): JdCalendarMonthStep {
+  const months = titles.map((title) => {
+    const match = title.match(/(\d{4})年\s*(\d{1,2})月/);
+    return match ? `${match[1]}-${match[2]!.padStart(2, "0")}` : "";
+  }).filter(Boolean).sort();
+  const target = date.slice(0, 7);
+  if (!months.length) return "unknown";
+  if (months.includes(target)) return "visible";
+  return target < months[0]! ? "prev" : "next";
+}

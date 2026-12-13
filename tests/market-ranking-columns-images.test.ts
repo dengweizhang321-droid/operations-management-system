@@ -68,12 +68,13 @@ test("JD image fetch keeps the strict failure by default and tolerates empty bat
 
 test("JD image fetch stops after three consecutive empty batches and at the deadline", async () => {
   const skus = Array.from({ length: 400 }, (_, index) => String(2000 + index));
-  const empties = fakeFrame([{}, {}, {}, keyedBody(skus.slice(150, 200))]);
-  const state = { stoppedEarly: false };
+  const empties = fakeFrame([{}, {}, { message: "there is errornull", status: -402 }, keyedBody(skus.slice(150, 200))]);
+  const state: { stoppedEarly: boolean; emptyReason?: string } = { stoppedEarly: false };
   const images = await fetchJdImages(empties as never, skus, {}, { tolerateEmptyBatches: true, state });
   assert.equal(images.size, 0);
   assert.equal(empties.calls.length, 3);
   assert.equal(state.stoppedEarly, true);
+  assert.match(state.emptyReason ?? "", /status=-402 message=there is errornull/);
 
   const expired = fakeFrame([keyedBody(skus.slice(0, 50))]);
   const deadlineState = { stoppedEarly: false };
@@ -90,6 +91,12 @@ test("page images need an explicit SKU key and a JD main image; SPU rows and sho
     { skuId: "100004", link: "//img11.360buyimg.com/n1/jfs/d.jpg" },
   ] } });
   assert.deepEqual([...images], [["100001", "https://img11.360buyimg.com/n5/jfs/a.jpg"]]);
+  // Field names of the live productRank.ajax response (2026-12-13).
+  const ranking = collectJdPageImages({ body: { data: [
+    { sku_id: "10239658729745", sku_name: "商品", img_src: "//img10.360buyimg.com/n3/jfs/e.png" },
+    { spu_id: "10031390185066", spu_name: "商品", img_src: "//img10.360buyimg.com/n3/jfs/f.png" },
+  ] } });
+  assert.deepEqual([...ranking.images], [["10239658729745", "https://img10.360buyimg.com/n5/jfs/e.png"]]);
 });
 
 function fakeRankingPage(evaluate: (arg: { ids: string[]; requestHeaders: Record<string, string> }) => unknown, url = jdMarketRankingPageUrl) {

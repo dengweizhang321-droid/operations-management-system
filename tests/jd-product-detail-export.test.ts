@@ -23,6 +23,7 @@ import {
   taskManifestPath,
   waitForStableTaskBaseline,
 } from "../tools/jdsz-product-detail-export";
+import { jdCalendarMonthStep } from "../lib/jd/calendar-range-selection";
 import { assertJdProductDetailStoreIdentity, parseJdProductDetailStoreIdentity } from "../lib/jd/product-detail-store-identity";
 
 test("single-day ranges retain the second endpoint click", () => {
@@ -89,6 +90,15 @@ test("a strict range echo succeeds without a second end dispatch", () => {
   if (decision !== "confirmed_echo") secondEndDispatches += 1;
   assert.equal(decision, "confirmed_echo");
   assert.equal(secondEndDispatches, 0);
+});
+
+test("the picker turns towards an older month and stops once any pane shows it", () => {
+  assert.equal(jdCalendarMonthStep(["2026年11月", "2026年12月"], "2026-10-30"), "prev");
+  assert.equal(jdCalendarMonthStep(["2026年10月", "2026年11月"], "2026-10-30"), "visible");
+  assert.equal(jdCalendarMonthStep(["2026年12月"], "2026-11-03"), "prev");
+  assert.equal(jdCalendarMonthStep(["2025年12月", "2026年1月"], "2026-02-01"), "next");
+  assert.equal(jdCalendarMonthStep(["2026年1月", "2026年2月"], "2025-12-31"), "prev");
+  assert.equal(jdCalendarMonthStep(["加载中"], "2026-10-30"), "unknown");
 });
 
 test("realtime download-settings dialogs are rejected before task submission", () => {
