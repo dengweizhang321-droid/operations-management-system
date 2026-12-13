@@ -161,13 +161,13 @@ test("matrix renders task-queue chains across columns, shops down rows, and view
   assert.doesNotMatch(html, /打开 n8n 工作流/);
 });
 
-test("the schedule timeline is the default view and shows a 30-day success rate", () => {
+test("the schedule timeline is the default view and shows the 30-day unattended completion rate", () => {
   const html = renderToStaticMarkup(createElement(ImportChainRulesView, { currentUser: null }));
   assert.equal(html.split('class="import-timeline-card').length - 1, catalog.rules.length);
   assert.doesNotMatch(html, /import-chain-matrix/);
   assert.ok(html.indexOf("排程时间轴</button>") < html.indexOf("矩阵视图</button>"));
   assert.ok(html.indexOf("import-timeline-list") < html.indexOf("import-concurrency-bar"));
-  assert.match(html, /最近 30 天成功率/);
+  assert.match(html, /最近 30 天自动完成率/);
 });
 
 test("clicking the import module opens the chain rules while old links keep their view", () => {

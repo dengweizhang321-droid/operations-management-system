@@ -16,17 +16,19 @@ NOW = datetime(2026, 12, 13, 22, 0, tzinfo=BEIJING)
 
 
 class SuccessRateTests(TestCase):
-    def add(self, day, status, outcome, errors, *, open_last=False, rule_key="tmall-yijiu-daily"):
+    def add(self, day, status, outcome, errors, *, open_last=False, rule_key="tmall-yijiu-daily",
+            wait=61, reason=""):
         rule = next(rule for rule in load_rules() if rule["ruleKey"] == rule_key)
         run = AutomationLogicalRun.objects.create(
             chain_key=rule["chain"], subject_key=rule["accountKey"], plan_date=day, business_range={},
             trigger_source="schedule", overall_status=status,
-            plan_summary={"ruleKey": rule_key, "finalOutcome": outcome})
+            plan_summary={"ruleKey": rule_key, "finalOutcome": outcome, "retry": dict(rule["retry"]), "needsHumanReason": reason})
         for index, error in enumerate(errors):
             last_open = open_last and index == len(errors) - 1
+            at = NOW - timedelta(minutes=wait * (len(errors) - index))
             AutomationAttempt.objects.create(
                 logical_run=run, native_workflow_id="autoimport", native_execution_id=f"{run.pk}-{index}",
-                stage="claim", started_at=NOW, finished_at=None if last_open else NOW, error_class=error)
+                stage="claim", started_at=at, finished_at=None if last_open else at, error_class=error)
 
     def rates(self, rule_key="tmall-yijiu-daily"):
         item = next(i for i in read_success_rates(now=NOW)["items"] if i["workflowId"] == f"autoimport-{rule_key}")
@@ -40,6 +42,21 @@ class SuccessRateTests(TestCase):
         self.add(TODAY - timedelta(days=5), "needs_human", "needs_human", ["MANUAL"])
         self.add(TODAY - timedelta(days=6), "failed", "failed", [])
         self.assertEqual(self.rates(), (6, 2, 6, 3, 6))
+
+    def test_completion_with_a_person_is_not_a_final_success(self):
+        self.add(TODAY - timedelta(days=1), "finished", "finished", ["X_MANUAL_ACTION", ""], reason="X_MANUAL_ACTION")
+        self.add(TODAY - timedelta(days=2), "finished", "finished", ["X_FAILED", ""], wait=20)  # requeued by hand
+        self.add(TODAY - timedelta(days=3), "finished", "finished", ["X_FAILED", "X_FAILED", ""])
+        self.assertEqual(self.rates(), (3, 0, 3, 1, 3))
+
+    def test_early_repeats_by_the_scheduler_itself_are_not_a_person(self):
+        self.add(TODAY - timedelta(days=1), "finished", "finished", ["ABANDONED_HELPER_BUSY", ""], wait=5)
+        self.add(TODAY - timedelta(days=2), "finished", "finished", ["AUTOIMPORT_HEARTBEAT_STALE", ""], wait=0)
+        self.assertEqual(self.rates(), (2, 1, 2, 2, 2))
+
+    def test_today_counts_at_once_when_a_person_was_needed(self):
+        self.add(TODAY, "needs_human", "needs_human", ["X_MANUAL_ACTION"], reason="X_MANUAL_ACTION")
+        self.assertEqual(self.rates(), (1, 0, 1, 0, 1))
 
     def test_window_is_thirty_days_including_today(self):
         self.add(TODAY - timedelta(days=29), "finished", "finished", [""])

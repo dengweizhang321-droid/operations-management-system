@@ -100,8 +100,8 @@ function SuccessRate({ label, success, total }: { label: string; success: number
 function RuleSuccess({ counts }: { counts?: ChainSuccessCounts }) {
   if (!counts || counts.recordedDays === 0) return <span className="import-monitor-muted">暂无记录</span>;
   return <>
+    <SuccessRate label="自动完成" success={counts.finalSuccess} total={counts.finalTotal} />
     <SuccessRate label="首次" success={counts.firstSuccess} total={counts.firstTotal} />
-    <SuccessRate label="最终" success={counts.finalSuccess} total={counts.finalTotal} />
   </>;
 }
 
@@ -346,21 +346,21 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
 
       {statusError && <div className="import-monitor-error" role="alert">今日状态暂时无法核实：{statusError}</div>}
 
-      <div className="import-success-strip" role="group" aria-label="最近 30 天导入成功率">
+      <div className="import-success-strip" role="group" aria-label="最近 30 天自动完成率">
         <div className="import-success-head">
-          <strong>最近 30 天成功率</strong>
+          <strong>最近 30 天自动完成率</strong>
           <span className="import-monitor-muted">
             {successError ? "暂时无法读取"
               : !success ? "读取中…"
               : success.recordedFrom ? `${success.dateFrom} 至 ${success.dateTo}，任务记录从 ${success.recordedFrom} 开始` : "暂无任务记录"}
           </span>
-          <span className="import-monitor-muted">首次：当天第一次执行就全部完成；最终：当天重试后全部完成。没有任务记录的日期不计入。</span>
+          <span className="import-monitor-muted">自动完成：当天全部完成（含自动重试），全程不需要人工；停在“需人工”或手动重新排队的不算。首次：第一次执行就全部完成。没有任务记录的日期不计入。</span>
         </div>
         {successGroups.map(({ name, counts }) => (
           <div className="import-success-tile" key={name}>
             <span>{name}</span>
-            <b className={successRateTone(counts.firstSuccess, counts.firstTotal)}>{successRateLabel(counts.firstSuccess, counts.firstTotal)}</b>
-            <small>首次 {counts.firstSuccess}/{counts.firstTotal} · 最终 {successRateLabel(counts.finalSuccess, counts.finalTotal)}</small>
+            <b className={successRateTone(counts.finalSuccess, counts.finalTotal)}>{successRateLabel(counts.finalSuccess, counts.finalTotal)}</b>
+            <small>自动完成 {counts.finalSuccess}/{counts.finalTotal} · 首次 {successRateLabel(counts.firstSuccess, counts.firstTotal)}</small>
           </div>
         ))}
       </div>
@@ -408,7 +408,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                         <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                         <div className="import-cell-progress">{loading && !currentStatus ? `每日 ${rule.scheduleAt}` : progressSummaryText(rule, item, currentStatus?.timezone)}</div>
                         <div className="import-cell-schedule">每日 {rule.scheduleAt} · {rule.retry.intervalMinutes}m重试至 {rule.retry.until}（{retryLimitLabel(rule.retry.maxAttempts)}）</div>
-                        <div className="import-rule-success" title="最近 30 天成功率">近30天 <RuleSuccess counts={successByWorkflowId.get(rule.workflowId)} /></div>
+                        <div className="import-rule-success" title="最近 30 天自动完成率与首次完成率">近30天 <RuleSuccess counts={successByWorkflowId.get(rule.workflowId)} /></div>
                         <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
                         <div className="import-cell-actions">
                           <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: entity.key })}>查看规则与进度 →</button>
@@ -473,7 +473,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                   <div className="import-monitor-muted">{progressSummaryText(rule, item, currentStatus?.timezone)}</div>
                 </div>
                 <div className="import-timeline-success">
-                  <span className="import-monitor-muted">近30天成功率</span>
+                  <span className="import-monitor-muted">近30天</span>
                   <RuleSuccess counts={successByWorkflowId.get(rule.workflowId)} />
                 </div>
                 <div className="import-timeline-right">
@@ -574,7 +574,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
               <div><dt>逻辑运行 ID</dt><dd className="import-mono" title={selectedStatus?.executionId || ""}>{selectedStatus?.executionId ? shortRunId(selectedStatus.executionId) : "今日尚未创建（未到点）"}</dd></div>
               <div><dt>已尝试次数</dt><dd>{attemptProgressLabel(selectedStatus?.attemptCount ?? 0, selection.rule.retry.maxAttempts)} 次</dd></div>
               <div><dt>最近开始 / 结束</dt><dd>{selectedStatus?.startedAt ? formatChainStatusTime(selectedStatus.startedAt, currentStatus?.timezone) : "—"} / {selectedStatus?.finishedAt ? formatChainStatusTime(selectedStatus.finishedAt, currentStatus?.timezone) : (selectedStatus?.overallStatus === "running" ? "运行中" : "—")}</dd></div>
-              <div><dt>最近 30 天成功率</dt><dd className="import-rule-success"><RuleSuccess counts={successByWorkflowId.get(selection.rule.workflowId)} /></dd></div>
+              <div><dt>最近 30 天完成率</dt><dd className="import-rule-success"><RuleSuccess counts={successByWorkflowId.get(selection.rule.workflowId)} /></dd></div>
               <div><dt>最近心跳 / 下次重试</dt><dd>{selectedStatus?.heartbeatAt ? formatChainStatusTime(selectedStatus.heartbeatAt, currentStatus?.timezone) : "—"} / {selectedStatus?.nextRetryAt ? formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone) : "无"}</dd></div>
             </dl>
             <table className="import-mini-table">

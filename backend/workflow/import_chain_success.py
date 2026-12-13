@@ -2,10 +2,12 @@
 
 * First success: the day's first counted attempt finished every source.
   Attempts abandoned because a lock was busy never count, as in autoimport.py.
-* Final success: every source was finished by the end of the day.
+* Final success: every source was finished by the end of the day, automatic
+  retries included, without a person stepping in (see _needed_person).
 
 Today's unfinished task has no final result yet, so it is left out of the final
-rate; it enters the first-attempt rate as soon as its first attempt has ended.
+rate unless it already needed a person; it enters the first-attempt rate as soon
+as its first attempt has ended.
 Days without a task row (rule disabled, scheduler off) are unknown, not failed.
 """
 from __future__ import annotations
@@ -22,13 +24,35 @@ from .import_chain_status import BEIJING, CATALOG, _unavailable
 WINDOW_DAYS = 30
 
 
+def _needed_person(run, summary, attempts):
+    """Whether somebody had to act on this task inside the system.
+
+    A needs_human stop is never retried automatically, and autoimport.py keeps its
+    reason after a requeue. Any other attempt that started sooner than the retry
+    interval after a finished one was requeued by hand; abandoned and
+    heartbeat-stale attempts are the only ones the scheduler itself repeats early.
+    Signing in at the store's browser while the hourly retry goes on leaves no trace."""
+    if run.overall_status == "needs_human" or summary.get("needsHumanReason"):
+        return True
+    retry = summary.get("retry") if isinstance(summary.get("retry"), dict) else {}
+    interval = timedelta(minutes=retry.get("intervalMinutes") or 60)
+    return any(
+        previous["finished_at"] and following["started_at"]
+        and not (previous["error_class"] or "").startswith("ABANDONED_")
+        and previous["error_class"] != "AUTOIMPORT_HEARTBEAT_STALE"
+        and following["started_at"] - previous["finished_at"] < interval
+        for previous, following in zip(attempts, attempts[1:])
+    )
+
+
 def _run_outcome(run, attempts, today):
-    """(first attempt succeeded, finished in the end); None means not known yet."""
+    """(first attempt succeeded, finished in the end without a person); None means not known yet."""
     counted = [a for a in attempts if not (a["error_class"] or "").startswith("ABANDONED_")]
     summary = run.plan_summary if isinstance(run.plan_summary, dict) else {}
     complete = run.overall_status == "finished" and summary.get("finalOutcome") != "partial"
     open_today = run.plan_date >= today and not complete
-    final = None if open_today else complete
+    needed_person = _needed_person(run, summary, attempts)
+    final = None if open_today and not needed_person else complete and not needed_person
     if complete:
         first = len(counted) == 1 and not counted[0]["error_class"]
     elif open_today and (not counted or (len(counted) == 1 and counted[0]["finished_at"] is None)):
@@ -62,7 +86,7 @@ def read_success_rates(*, now=None):
         attempts_by_run = {}
         for attempt in AutomationAttempt.objects.filter(
             logical_run_id__in=[run.logical_run_id for run in runs],
-        ).order_by("created_at").values("logical_run_id", "error_class", "finished_at"):
+        ).order_by("created_at").values("logical_run_id", "error_class", "started_at", "finished_at"):
             attempts_by_run.setdefault(attempt["logical_run_id"], []).append(attempt)
     except DatabaseError:
         raise _unavailable() from None
