@@ -11,6 +11,7 @@ import {
 import { fetchJdPromotionCoverage, planJdPromotionMissingDates, parseJdPromotionStoreKeyHeader, jdPromotionStoreKeys, type JdPromotionStoreKey } from "../jd-promotion-n8n-pipeline";
 import { inspectJdPromotionCsv } from "../../lib/jd/promotion-report";
 import { getJdStore, type JdStore } from "../../lib/jd/store-registry";
+import { failureCode } from "./failure-reason";
 import { isJdChromiumRunLockBusyError } from "../../lib/jd/chromium-run-lock";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only business
@@ -237,11 +238,13 @@ function dateLevelNeedsHuman(error: unknown) {
   return downloadTaskLostNeedsHuman(error) || downloadTaskUnresolvedNeedsHuman(error);
 }
 
-function errorCode(error: unknown): string {
+type PromotionStep = "COVERAGE" | "EXPORT" | "VERIFY" | "TASK";
+
+function errorCode(error: unknown, step: PromotionStep): string {
   if (securityVerificationNeedsHuman(error)) return "JD_PROMOTION_LOGIN_MANUAL_ACTION";
   if (downloadTaskLostNeedsHuman(error)) return "JD_PROMOTION_DOWNLOAD_TASK_LOST_MANUAL_ACTION";
   if (downloadTaskUnresolvedNeedsHuman(error)) return "JD_PROMOTION_DOWNLOAD_TASK_UNRESOLVED_MANUAL_ACTION";
-  return "JD_PROMOTION_AUTOIMPORT_FAILED";
+  return failureCode("JD_PROMOTION", step, error);
 }
 
 function needsHuman(error: unknown) {
@@ -262,12 +265,12 @@ function needsHuman(error: unknown) {
  * (no fully_succeeded/any_progress row) lands this run on `failed` -- the
  * same terminal state a source report would have produced, with one fewer
  * best-effort call that could itself fail. */
-async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, task: JdPromotionAutoimportTask, error: unknown) {
+async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, task: JdPromotionAutoimportTask, error: unknown, step: PromotionStep) {
   if (error instanceof AttemptNotCurrent) return;
   try {
     await options.report({
       kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId,
-      outcome: needsHuman(error) ? "needs_human" : "failed", errorClass: errorCode(error),
+      outcome: needsHuman(error) ? "needs_human" : "failed", errorClass: errorCode(error, step),
     });
   } catch { /* best-effort: the backend's own heartbeat-stale reclaim covers a lost report. */ }
 }
@@ -299,15 +302,16 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
  * one source row) and only imports whatever is still missing.
  */
 export async function runJdPromotionAutoimportTask(task: JdPromotionAutoimportTask, options: RunnerDependencies) {
+  const progress: { step: PromotionStep } = { step: "TASK" };
   try {
-    return await runJdPromotionAutoimportTaskUnguarded(task, options);
+    return await runJdPromotionAutoimportTaskUnguarded(task, options, progress);
   } catch (error) {
-    await reportRunnerFailure(options, task, error);
+    await reportRunnerFailure(options, task, error, progress.step);
     throw error;
   }
 }
 
-async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimportTask, options: RunnerDependencies) {
+async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimportTask, options: RunnerDependencies, progress: { step: PromotionStep }) {
   const baseUrl = normalizeLocalBaseUrl(options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000");
   const store = options.store ?? await getJdStore(parseJdPromotionStoreKeyHeader(task.accountKey));
   if (store.storeKey !== task.accountKey) throw new Error("京准通自动导入任务店铺与受控账号不一致");
@@ -321,7 +325,9 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "finished" });
     return { outcome: "finished" as const, importedDates: [], failedDates: [] };
   }
+  progress.step = "COVERAGE";
   const coverage = await fetchJdPromotionCoverageChunked({ baseUrl, store, startDate: scannedStartDate, endDate: yesterday, request: options.request });
+  progress.step = "TASK";
   // 单轮缺口上限沿用现有常量 (maximumMissingDatesPerRun = 31)，不传 maximumDates 覆盖。
   const missing = planJdPromotionMissingDates({ startDate: scannedStartDate, endDate: yesterday, coveredDates: coverage });
   if (missing.dates.length === 0) {
@@ -344,15 +350,18 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
   // needs_human.
   let haltedForHuman: string | undefined;
   let dateLevelHumanCode: string | undefined;
+  let firstErrorClass: string | undefined;
   for (const date of missing.dates) {
     if (haltedForHuman) break;
     await options.heartbeat(); // throws AttemptNotCurrent on 409; propagates with no report at all.
     const runId = dailyAutoimportRunId(task.ruleKey, date);
+    let step: PromotionStep = "EXPORT";
     try {
       const result = await (options.exporter ?? runJdPromotionExport)({
         storeKey: store.storeKey, startDate: date, endDate: date, baseUrl, runId,
         visibleRecovery: false, interactiveLogin: false,
       });
+      step = "VERIFY";
       // C 复核: re-read the saved file and recompute its hash/row count/account
       // set independently of the exporter's own self-reported values, then
       // re-check the published batch -- the same two checks
@@ -377,7 +386,8 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
         await options.report({ kind: "abandon", logicalRunId: task.logicalRunId, attemptId: task.attemptId, reason: "lock_busy" });
         return { outcome: "abandoned" as const, reason: "lock_busy" as const };
       }
-      const code = errorCode(error);
+      const code = errorCode(error, step);
+      firstErrorClass ??= code;
       console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${jdPromotionAutoimportSource} stage=${date} errorClass=${code}`);
       failedDates.push(date);
       if (securityVerificationNeedsHuman(error)) haltedForHuman = code;
@@ -428,9 +438,11 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
         maximumDates: Math.max(1, missing.dates.length + missing.deferredDateCount),
       });
       finalGapRemaining = recheck.dates.length > 0 || failedDates.length > 0;
-    } catch {
+      if (finalGapRemaining) firstErrorClass ??= "JD_PROMOTION_GAP_REMAINING";
+    } catch (error) {
       // Re-check itself failing is never treated as confirmed closure.
       finalGapRemaining = true;
+      firstErrorClass ??= errorCode(error, "COVERAGE");
     }
   }
   const status: SourceReportStatus = importedDates.length === 0 ? "failed" : finalGapRemaining ? "partial" : "imported";
@@ -440,9 +452,9 @@ async function runJdPromotionAutoimportTaskUnguarded(task: JdPromotionAutoimport
     ...(lastRawFileSha256 ? { rawFileSha256: lastRawFileSha256 } : {}), rowCount: totalRowCount,
     ...(batchIds.at(-1) ? { batchId: batchIds.at(-1) } : {}),
     successDateCount: importedDates.length, failedDateCount: failedDates.length, batchIds,
-    ...(failedDates.length > 0 ? { errorClass: "JD_PROMOTION_AUTOIMPORT_FAILED" } : {}),
+    ...(firstErrorClass ? { errorClass: firstErrorClass } : {}),
   });
   const outcome: FinalOutcome = importedDates.length === 0 ? "failed" : "finished";
-  await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome });
+  await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome, ...(firstErrorClass ? { errorClass: firstErrorClass } : {}) });
   return { outcome, importedDates, failedDates };
 }

@@ -9,6 +9,7 @@ import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { TmallPipelineError } from "../tools/tmall-sycm-cookie-pipeline";
 import { verifiedReceipts, selectReceiptForDate, runTmallMultiStoreImport } from "../tools/tmall-multi-store-import-runner";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
+import { autoimportTaskScopeHeader } from "../tools/autoimport/task-scope";
 import {
   AttemptNotCurrent,
   classifyTmallDailyFailure,
@@ -111,6 +112,11 @@ test("天猫每日自动导入：header 解析只接受受控来源且 completed
   assert.equal(parseTmallDailyAutoimportTaskHeaders({ ...headers, [tmallDailyAutoimportSourcesHeader]: "product_daily", [tmallDailyAutoimportCompletedSourcesHeader]: "product_daily" }), null);
   const partial = parseTmallDailyAutoimportTaskHeaders({ ...headers, [tmallDailyAutoimportSourcesHeader]: "product_master", [tmallDailyAutoimportCompletedSourcesHeader]: "product_daily,promotion_daily" });
   assert.deepEqual(partial?.sources, ["product_master"]);
+  assert.equal(parsed?.scope, "daily"); // An older backend sends no scope.
+  const history = { ...headers, [autoimportTaskScopeHeader]: "history", [tmallDailyAutoimportSourcesHeader]: "product_daily" };
+  assert.equal(parseTmallDailyAutoimportTaskHeaders(history)?.scope, "history");
+  assert.equal(parseTmallDailyAutoimportTaskHeaders({ ...headers, [autoimportTaskScopeHeader]: "history" }), null); // product_master has no history.
+  assert.equal(parseTmallDailyAutoimportTaskHeaders({ ...history, [autoimportTaskScopeHeader]: "all" }), null);
   assert.deepEqual(partial?.completedSources, ["product_daily", "promotion_daily"]);
 });
 
@@ -202,16 +208,16 @@ test("天猫每日自动导入：classifyTmallDailyFailure 把 direct M 恢复�
 });
 
 test("天猫每日自动导入：classifyTmallDailyFailure 把超时、502/503/504、网络、下载失败归为普通失败", () => {
-  for (const message of [
-    "天猫推广阶段超过 10 分钟未完成，已失败关闭",
-    "无法读取 天猫-志高亿玖专卖店 的推广/商品日期覆盖（HTTP 503）",
-    "fetch failed",
-    "The operation was aborted due to timeout",
-    "下载文件不存在或为空",
-  ]) {
+  for (const [message, reason] of [
+    ["天猫推广阶段超过 10 分钟未完成，已失败关闭", "STAGE_TIMEOUT"],
+    ["无法读取 天猫-志高亿玖专卖店 的推广/商品日期覆盖（HTTP 503）", "HTTP_5XX"],
+    ["fetch failed", "NETWORK_FAILED"],
+    ["The operation was aborted due to timeout", "REQUEST_TIMEOUT"],
+    ["下载文件不存在或为空", "DOWNLOAD_FILE_INVALID"],
+  ] as const) {
     const classified = classifyTmallDailyFailure(new Error(message));
     assert.equal(classified.needsHuman, false, message);
-    assert.equal(classified.errorClass, "TMALL_DAILY_AUTOIMPORT_FAILED", message);
+    assert.equal(classified.errorClass, `TMALL_DAILY_TASK_${reason}`, message);
   }
 });
 
@@ -226,7 +232,7 @@ test("天猫每日自动导入：全部来源完成时 final finished，按店�
   const coveredDates = new Set(windowDates().slice(0, -1));
   const runPromotion = async () => ({ ok: true });
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily", "product_master"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [...coveredDates], promotionDates: [...coveredDates] }),
     plan: async (argv: string[]) => {
@@ -257,7 +263,7 @@ test("天猫每日自动导入：45 天窗口无缺口时 product_daily/promotio
   const s = store();
   let planCalls = 0;
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => {
       const dates = windowDates();
@@ -278,7 +284,7 @@ test("天猫每日自动导入：product_master 节奏不到期时直接完成�
   const s = store();
   let runProductMasterCalls = 0;
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_master"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     runProductMaster: async () => { runProductMasterCalls += 1; return { status: "not_due", cadence: { configured: true, due: false, forced: false, reason: "not_due" }, browserClosure: { ok: true, status: "closed" } } as never; },
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
   });
@@ -294,7 +300,7 @@ test("天猫每日自动导入：product_master 到期跑 M 成功时完成", as
   const h = harness();
   const s = store();
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_master"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     runProductMaster: async () => ({ ok: true, stage: "product_master", status: "imported", storeKey: s.storeKey, shopName: s.shopName, snapshotDate: "2026-12-04", batchId: "batch-m", rowCount: 20, warningCount: 0, browserClosure: { ok: true, status: "closed" } }) as never,
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
   });
@@ -309,7 +315,7 @@ test("天猫每日自动导入：completedSources 已完成的来源本次不再
   const s = store();
   let runProductMasterCalls = 0;
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_master"], completedSources: ["product_daily", "promotion_daily"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     runProductMaster: async () => { runProductMasterCalls += 1; return { status: "not_due", browserClosure: { ok: true, status: "closed" } } as never; },
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
   });
@@ -325,7 +331,7 @@ test("天猫每日自动导入：身份核验阶段 waiting_login 需人工且�
   const s = store();
   await assert.rejects(
     () => runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-      root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
       ensureSession: async () => { throw new Error("waiting_login：天猫店铺独立浏览器尚未登录千牛，请先在该浏览器完成登录后重试"); },
       closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
     }),
@@ -341,14 +347,14 @@ test("天猫每日自动导入：SOURCE_NOT_READY 走普通失败（不是 needs
   const h = harness();
   const s = store();
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
     plan: async () => { throw new TmallPipelineError("SOURCE_NOT_READY", "SOURCE_NOT_READY：生意参谋目标日尚未返回可导入数据 (NO_DATA_ROWS)"); },
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
   });
   assert.equal(result.outcome, "failed");
-  if (result.outcome === "failed" || result.outcome === "finished") assert.equal((result as { errorClass?: string }).errorClass, "TMALL_DAILY_AUTOIMPORT_FAILED");
+  if (result.outcome === "failed" || result.outcome === "finished") assert.equal((result as { errorClass?: string }).errorClass, "TMALL_DAILY_SOURCE_NOT_READY");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   // 反审 2026-12 第 2 轮 应修3/4: product_daily (the side the loop actually
   // failed on) keeps the specific SOURCE_NOT_READY classification;
@@ -357,7 +363,7 @@ test("天猫每日自动导入：SOURCE_NOT_READY 走普通失败（不是 needs
   // post-loop coverage recheck instead -- it never ran, so it gets the
   // generic gap-remaining classification, not SOURCE_NOT_READY.
   assert.equal(sourceEvents.find(event => event.source === "product_daily")?.errorClass, "TMALL_DAILY_SOURCE_NOT_READY");
-  assert.ok(sourceEvents.find(event => event.source === "promotion_daily")?.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING"));
+  assert.equal(sourceEvents.find(event => event.source === "promotion_daily")?.errorClass, "TMALL_DAILY_YESTERDAY_MISSING");
   assert.ok(sourceEvents.every(event => event.status === "failed"));
   const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
   assert.equal(finalEvents[0]?.outcome, "failed");
@@ -367,7 +373,7 @@ test("天猫每日自动导入：全部来源都失败时 final failed；部分�
   const h1 = harness();
   const s = store();
   const allFailed = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-    root: process.cwd(), store: s, report: h1.report, heartbeat: h1.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h1.report, heartbeat: h1.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => { throw new Error("无法读取 推广/商品日期覆盖（HTTP 503）"); },
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
@@ -376,7 +382,7 @@ test("天猫每日自动导入：全部来源都失败时 final failed；部分�
 
   const h2 = harness();
   const partial = await runTmallDailyAutoimportTask(task({ sources: ["product_master"] }), {
-    root: process.cwd(), store: s, report: h2.report, heartbeat: h2.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h2.report, heartbeat: h2.heartbeat,
     ensureSession: async () => { throw new Error("不应被调用：本次 sources 只含 product_master"); },
     runProductMaster: async () => ({ ok: true, stage: "product_master", status: "imported", storeKey: s.storeKey, shopName: s.shopName, snapshotDate: "2026-12-04", batchId: "batch-m", rowCount: 1, warningCount: 0, browserClosure: { ok: true, status: "closed" } }) as never,
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
@@ -384,12 +390,206 @@ test("天猫每日自动导入：全部来源都失败时 final failed；部分�
   assert.equal(partial.outcome, "finished");
 });
 
-test("天猫每日自动导入：2 天上限 -- 每个 attempt 最多补 2 个缺口日", async () => {
+/** Coverage that really advances: a day counts as imported once `plan` ran for it. */
+function advancingPipeline(s: TmallStore, coveredProduct: Set<string>, coveredPromotion: Set<string>, failDates: Record<string, string> = {}) {
+  const planDates: string[] = [];
+  return {
+    planDates,
+    dependencies: {
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null,
+      ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }) as never,
+      fetchCoverage: async () => ({ productDailyDates: [...coveredProduct], promotionDates: [...coveredPromotion] }),
+      plan: async (argv: string[]) => {
+        const businessDate = argv[argv.indexOf("--start-date") + 1]!;
+        planDates.push(businessDate);
+        if (failDates[businessDate]) throw new Error(failDates[businessDate]);
+        coveredProduct.add(businessDate); coveredPromotion.add(businessDate);
+        return { planPathBase64: "plan-base64" } as never;
+      },
+      fetch: async () => ({ manifestPathBase64: "manifest-base64" }) as never,
+      import: async () => ({ batches: [{ batchId: "batch-1", rowCount: 1 }] }) as never,
+      runPromotion: async () => ({ ok: true }) as never,
+      closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
+    },
+  };
+}
+const sourceEventsOf = (h: Harness) => h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+const finalEventOf = (h: Harness) => h.events.find((event): event is ReportFinalEvent => event.kind === "final");
+
+test("天猫每日自动导入：当天任务只下载昨天，昨天到位即完成，旧缺口只上报", async () => {
+  const h = harness();
+  const old = ["2026-11-20", "2026-12-02"];
+  const covered = windowDates().filter(date => !old.includes(date) && date !== "2026-12-04");
+  const pipeline = advancingPipeline(store(), new Set(covered), new Set([...covered, "2026-12-02"]));
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), { ...pipeline.dependencies, report: h.report, heartbeat: h.heartbeat });
+  assert.deepEqual(pipeline.planDates, ["2026-12-04"]);
+  assert.equal(result.outcome, "finished");
+  assert.equal(finalEventOf(h)?.errorClass, undefined);
+  assert.deepEqual(sourceEventsOf(h).map(event => [event.source, event.status, event.historyMissingDates]),
+    [["product_daily", "imported", old], ["promotion_daily", "imported", ["2026-11-20"]]]);
+});
+
+test("天猫每日自动导入：昨天已有、只缺旧日期时当天任务不下载，直接完成并上报旧缺口", async () => {
+  const h = harness();
+  const covered = new Set(windowDates().filter(date => date !== "2026-11-20"));
+  const pipeline = advancingPipeline(store(), covered, covered);
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), { ...pipeline.dependencies, report: h.report, heartbeat: h.heartbeat });
+  assert.deepEqual(pipeline.planDates, []);
+  assert.equal(result.outcome, "finished");
+  assert.ok(sourceEventsOf(h).every(event => event.status === "duplicate" && event.historyMissingDates?.join() === "2026-11-20"));
+});
+
+test("天猫每日自动导入：补缺任务从最近的补起、每次最多 2 天，补了一部分记 partial，补完记 imported", async () => {
+  const old = ["2026-11-20", "2026-12-02", "2026-12-03"];
+  const covered = new Set(windowDates().filter(date => !old.includes(date)));
+  const pipeline = advancingPipeline(store(), covered, covered);
+  const run = async () => {
+    const h = harness();
+    const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], scope: "history" }), { ...pipeline.dependencies, report: h.report, heartbeat: h.heartbeat });
+    return { outcome: result.outcome, sources: sourceEventsOf(h).map(event => [event.status, event.errorClass, event.historyMissingDates]) };
+  };
+  assert.deepEqual(await run(), { outcome: "finished", sources: Array(2).fill(["partial", "TMALL_DAILY_HISTORY_GAP_REMAINING", ["2026-11-20"]]) });
+  assert.deepEqual(pipeline.planDates, ["2026-12-03", "2026-12-02"]);
+  assert.deepEqual(await run(), { outcome: "finished", sources: Array(2).fill(["imported", undefined, []]) });
+  assert.deepEqual(pipeline.planDates.slice(2), ["2026-11-20"]);
+});
+
+test("天猫每日自动导入：补缺任务遇登录类失败仍需人工，即使已补上一天", async () => {
+  const old = ["2026-12-02", "2026-12-03"];
+  const covered = new Set(windowDates().filter(date => !old.includes(date)));
+  const pipeline = advancingPipeline(store(), covered, covered, { "2026-12-02": "waiting_login：天猫店铺独立浏览器尚未登录千牛" });
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], scope: "history" }), { ...pipeline.dependencies, report: h.report, heartbeat: h.heartbeat });
+  assert.equal(result.outcome, "needs_human");
+  assert.ok(sourceEventsOf(h).every(event => event.status === "failed" && event.errorClass === "MANUAL_ACTION_SESSION_ABSENT"));
+});
+
+test("天猫每日自动导入：只缺推广时在商品阶段撞上登录，整条任务仍需人工，不降为普通重试", async () => {
+  const pipeline = advancingPipeline(store(), new Set(windowDates()), new Set(windowDates().slice(0, -1)), { "2026-12-04": "waiting_login：天猫店铺独立浏览器尚未登录千牛" });
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), { ...pipeline.dependencies, report: h.report, heartbeat: h.heartbeat });
+  assert.equal(result.outcome, "needs_human");
+  assert.deepEqual(sourceEventsOf(h).map(event => [event.status, event.errorClass]), [["imported", undefined], ["failed", "MANUAL_ACTION_SESSION_ABSENT"]]);
+});
+
+/** Promotion stage that refuses a date while an unfinished manifest of another date exists, as the real one does. */
+function manifestHolder(pendingDate: string | null) {
+  const state = { pendingDate, promotionDates: [] as string[] };
+  const runPromotion = async (options: { dates?: readonly string[] }) => {
+    const date = options.dates![0]!;
+    state.promotionDates.push(date);
+    if (state.pendingDate && state.pendingDate !== date) throw new Error(`存在未完成的推广直连清单 ${state.pendingDate}，拒绝覆盖为 ${date}`);
+    state.pendingDate = null;
+    return { ok: true };
+  };
+  return { state, dependencies: { pendingPromotionDate: async () => state.pendingDate, runPromotion: runPromotion as never } };
+}
+const loginWall = "shop_identity_mismatch：页面店铺不符";
+
+test("天猫每日自动导入：旧日期留下的推广清单先清掉再跑昨天，昨天的商品数据不被它挡住", async () => {
+  const covered = new Set(windowDates().filter(date => date !== "2026-12-04"));
+  const pipeline = advancingPipeline(store(), covered, new Set(covered));
+  const holder = manifestHolder("2026-12-03");
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), { ...pipeline.dependencies, ...holder.dependencies, report: h.report, heartbeat: h.heartbeat });
+  assert.deepEqual(pipeline.planDates, ["2026-12-04"]);
+  assert.deepEqual(holder.state.promotionDates, ["2026-12-03", "2026-12-04"]);
+  assert.equal(result.outcome, "finished");
+  assert.deepEqual(sourceEventsOf(h).map(event => event.status), ["imported", "imported"]);
+});
+
+test("天猫每日自动导入：清旧推广清单时需人工，昨天商品已入库，本日推广与 product_master 都不再跑", async () => {
+  const covered = new Set(windowDates().filter(date => date !== "2026-12-04"));
+  const pipeline = advancingPipeline(store(), covered, new Set(windowDates().filter(date => date !== "2026-12-03" && date !== "2026-12-04")));
+  const holder = manifestHolder("2026-12-03");
+  let masterCalls = 0;
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task(), {
+    ...pipeline.dependencies, ...holder.dependencies, report: h.report, heartbeat: h.heartbeat,
+    runPromotion: (async (options: { dates?: readonly string[] }) => { holder.state.promotionDates.push(options.dates![0]!); throw new Error(loginWall); }) as never,
+    runProductMaster: async () => { masterCalls += 1; return {} as never; },
+  });
+  assert.deepEqual(holder.state.promotionDates, ["2026-12-03"]);
+  assert.equal(masterCalls, 0);
+  assert.equal(result.outcome, "needs_human");
+  assert.equal(sourceEventsOf(h).find(event => event.source === "product_daily")?.status, "imported");
+});
+
+test("天猫每日自动导入：昨天两项都已覆盖后仍抛需人工且有旧缺口时，整次 attempt 以需人工结束、不跑 product_master", async () => {
+  const covered = new Set(windowDates().filter(date => date !== "2026-12-04" && date !== "2026-11-20"));
+  const pipeline = advancingPipeline(store(), covered, new Set(covered));
+  let masterCalls = 0;
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task(), {
+    ...pipeline.dependencies, report: h.report, heartbeat: h.heartbeat,
+    runPromotion: async () => { throw new Error(loginWall); },
+    runProductMaster: async () => { masterCalls += 1; return {} as never; },
+  });
+  assert.deepEqual(sourceEventsOf(h).filter(event => event.source !== "product_master").map(event => event.status), ["imported", "imported"]);
+  assert.equal(result.outcome, "needs_human");
+  assert.equal(masterCalls, 0);
+});
+
+test("天猫每日自动导入：补缺时旧清单是较早选中日，续做成功后较近日普通失败，不会再对较早日跑第二次推广而误判需人工", async () => {
+  const old = ["2026-12-02", "2026-12-03"];
+  const covered = new Set(windowDates().filter(date => !old.includes(date)));
+  const pipeline = advancingPipeline(store(), covered, new Set(covered));
+  const holder = manifestHolder("2026-12-02");
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], scope: "history" }), {
+    ...pipeline.dependencies, ...holder.dependencies, report: h.report, heartbeat: h.heartbeat,
+    runPromotion: (async (options: { dates?: readonly string[] }) => {
+      const date = options.dates![0]!;
+      holder.state.promotionDates.push(date);
+      if (date === "2026-12-03") { holder.state.pendingDate = date; throw new Error("fetch failed"); } // Ordinary timeout leaves a new manifest.
+      if (holder.state.pendingDate && holder.state.pendingDate !== date) throw new Error("推广已有覆盖但仍有活动清单，需核验原任务后安全续接，禁止按无缺口跳过");
+      holder.state.pendingDate = null;
+      return { ok: true };
+    }) as never,
+  });
+  assert.notEqual(result.outcome, "needs_human");
+  assert.deepEqual(holder.state.promotionDates, ["2026-12-02", "2026-12-03"]);
+});
+
+test("天猫每日自动导入：旧清单早于 45 天窗口时仍先续做它，再完成昨天的推广，计划起点包含清单日期", async () => {
+  const covered = new Set(windowDates().filter(date => date !== "2026-12-04"));
+  const pipeline = advancingPipeline(store(), covered, new Set(covered));
+  const holder = manifestHolder("2026-09-30");
+  const ranges: Array<[string, string | undefined]> = [];
+  const inner = holder.dependencies.runPromotion as unknown as (options: { dates?: readonly string[] }) => Promise<unknown>;
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
+    ...pipeline.dependencies, ...holder.dependencies, report: h.report, heartbeat: h.heartbeat,
+    runPromotion: (async (options: { dates?: readonly string[]; planStartDate?: string }) => {
+      ranges.push([options.dates![0]!, options.planStartDate]);
+      return inner(options);
+    }) as never,
+  });
+  assert.equal(result.outcome, "finished");
+  assert.deepEqual(ranges, [["2026-09-30", "2026-09-30"], ["2026-12-04", "2026-10-21"]]);
+});
+
+test("天猫每日自动导入：复查读取 503 时，另一来源撞上登录的需人工信号带给两个来源", async () => {
+  const s = store();
+  let reads = 0;
+  const h = harness();
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
+    ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }) as never,
+    fetchCoverage: async () => { if (++reads > 1) throw new Error("HTTP 503"); return { productDailyDates: [], promotionDates: [] }; },
+    plan: async () => { throw new Error("waiting_login：天猫店铺独立浏览器尚未登录千牛"); },
+    closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
+  });
+  assert.equal(result.outcome, "needs_human");
+  assert.deepEqual(sourceEventsOf(h).map(event => [event.status, event.errorClass]), Array(2).fill(["failed", "MANUAL_ACTION_SESSION_ABSENT"]));
+});
+
+test("天猫每日自动导入：补缺任务每个 attempt 最多补 2 个缺口日", async () => {
   const h = harness();
   const s = store();
   const planDates: string[] = [];
-  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], scope: "history" }), {
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }), // Every day in the 45-day window is missing both times (never closes).
     plan: async (argv: string[]) => {
@@ -406,7 +606,7 @@ test("天猫每日自动导入：2 天上限 -- 每个 attempt 最多补 2 个�
   assert.deepEqual(planDates, ["2026-12-04", "2026-12-03"]);
   assert.equal(result.outcome, "failed"); // Coverage never closes -- remaining gap after the attempt's own 2 days.
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
-  assert.ok(sourceEvents.every(event => event.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING")));
+  assert.ok(sourceEvents.every(event => event.errorClass === "TMALL_DAILY_HISTORY_GAP_REMAINING"));
 });
 
 test("天猫每日自动导入：需人工的失败立即停止，不再碰第二个缺口日；普通失败继续下一个缺口日", async () => {
@@ -414,8 +614,8 @@ test("天猫每日自动导入：需人工的失败立即停止，不再碰第�
   const run = async (message: string) => {
     const planDates: string[] = [];
     const h = harness();
-    const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-      root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], scope: "history" }), {
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
       ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
       fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
       plan: async (argv: string[]) => { planDates.push(argv[argv.indexOf("--start-date") + 1]!); throw new Error(message); },
@@ -438,8 +638,8 @@ test("天猫每日自动导入：反审 2026-12 第 2 轮 应修3 -- B/C 成功�
   void now;
   const closedProductDates = new Set<string>(); // Days whose B/C actually ran and succeeded.
   let promotionCallCount = 0;
-  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], planDate: "2026-12-05" }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+  const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], planDate: "2026-12-05", scope: "history" }), {
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [...closedProductDates], promotionDates: [] }), // Promotion never closes at all.
     plan: async (argv: string[]) => {
@@ -454,12 +654,12 @@ test("天猫每日自动导入：反审 2026-12 第 2 轮 应修3 -- B/C 成功�
   });
   assert.equal(promotionCallCount, 2);
   assert.deepEqual([...closedProductDates], ["2026-12-04", "2026-12-03"]);
-  assert.equal(result.outcome, "failed");
+  assert.equal(result.outcome, "finished");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
-  // product_daily must be reported failed (gap remaining in the window), never
+  // product_daily filled two days but still misses the rest: partial, never
   // imported just because the days that did run succeeded on their B/C half.
-  assert.equal(sourceEvents.find(event => event.source === "product_daily")?.status, "failed");
-  assert.ok(sourceEvents.find(event => event.source === "product_daily")?.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING"));
+  assert.equal(sourceEvents.find(event => event.source === "product_daily")?.status, "partial");
+  assert.equal(sourceEvents.find(event => event.source === "product_daily")?.errorClass, "TMALL_DAILY_HISTORY_GAP_REMAINING");
   assert.equal(sourceEvents.find(event => event.source === "promotion_daily")?.status, "failed");
 });
 
@@ -471,7 +671,7 @@ test("天猫每日自动导入：反审 2026-12 第 2 轮 应修4 -- 商品日�
   // coverage never shows a product gap on the very first read already --
   // this isolates the "only promotion has a remaining gap" case).
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"], planDate: "2026-12-05" }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => ({
       // Product fully covered from the very first read (no product gap at
@@ -493,7 +693,7 @@ test("天猫每日自动导入：反审 2026-12 第 2 轮 应修4 -- 商品日�
   // promotion_daily still has a full-window gap.
   assert.equal(sourceEvents.find(event => event.source === "product_daily")?.status, "imported");
   assert.equal(sourceEvents.find(event => event.source === "promotion_daily")?.status, "failed");
-  assert.ok(sourceEvents.find(event => event.source === "promotion_daily")?.errorClass?.startsWith("TMALL_DAILY_GAP_REMAINING"));
+  assert.equal(sourceEvents.find(event => event.source === "promotion_daily")?.errorClass, "TMALL_DAILY_YESTERDAY_MISSING");
   // Partial: one source succeeded, the other failed -> overall "finished" (partial).
   assert.equal(result.outcome, "finished");
 });
@@ -503,7 +703,7 @@ test("天猫每日自动导入：反审 2026-12 第 2 轮 应修5 -- product_dai
   const s = store();
   let runProductMasterCalls = 0;
   const result = await runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily", "product_master"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+    root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
     ensureSession: async () => ({ ok: true, status: "authenticated", authentication: "existing_session", storeKey: s.storeKey, shopName: s.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
     plan: async () => { throw new Error('shop_identity_mismatch：页面未显示受控店铺"亿玖"，已停止导出'); },
@@ -568,7 +768,7 @@ test("天猫每日自动导入：runTmallDailyAutoimportTask 端到端 -- 一次
   let planCalls = 0;
   await assert.rejects(
     () => runTmallDailyAutoimportTask(task({ sources: ["product_daily", "promotion_daily"] }), {
-      root: process.cwd(), store: s, report: h.report,
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report,
       heartbeat: async () => {
         heartbeatCalls += 1;
         if (heartbeatCalls >= 3) throw new AttemptNotCurrent();
@@ -589,7 +789,7 @@ test("天猫每日自动导入：AttemptNotCurrent 立即停止且不再回报",
   const s = store();
   await assert.rejects(
     () => runTmallDailyAutoimportTask(task({ sources: ["product_master"] }), {
-      root: process.cwd(), store: s, report: h.report,
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report,
       heartbeat: async () => { throw new AttemptNotCurrent(); },
       closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
     }),
@@ -603,7 +803,7 @@ test("天猫每日自动导入：任务店铺与受控账号不一致时拒绝",
   const s = store();
   await assert.rejects(
     runTmallDailyAutoimportTask(task({ accountKey: "tmall-lili" }), {
-      root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat,
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report, heartbeat: h.heartbeat,
       closeBrowser: async () => ({ ok: true, status: "closed" }) as never,
     }),
     /不一致/,
@@ -616,7 +816,7 @@ test("天猫每日自动导入：调度器层 409 AttemptNotCurrent 时心跳停
   let heartbeatCalls = 0;
   await assert.rejects(
     () => runTmallDailyAutoimportTask(task({ sources: ["product_master"] }), {
-      root: process.cwd(), store: s, report: h.report,
+      root: process.cwd(), store: s, pendingPromotionDate: async () => null, report: h.report,
       heartbeat: async () => { heartbeatCalls += 1; if (heartbeatCalls >= 2) throw new AttemptNotCurrent(); },
       runProductMaster: async (input: { forced: boolean }) => {
         void input;

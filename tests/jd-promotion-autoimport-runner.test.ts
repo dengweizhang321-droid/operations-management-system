@@ -275,9 +275,10 @@ test("京准通推广任务队列：部分日期失败（普通错误）时回�
     assert.equal(sourceEvents[0]?.status, "partial");
     assert.equal(sourceEvents[0]?.successDateCount, 2);
     assert.equal(sourceEvents[0]?.failedDateCount, 1);
-    assert.equal(sourceEvents[0]?.errorClass, "JD_PROMOTION_AUTOIMPORT_FAILED");
+    assert.equal(sourceEvents[0]?.errorClass, "JD_PROMOTION_EXPORT_TIMED_OUT");
     const finalEvents = h.events.filter((event): event is ReportFinalEvent => event.kind === "final");
     assert.equal(finalEvents[0]?.outcome, "finished");
+    assert.equal(finalEvents[0]?.errorClass, "JD_PROMOTION_EXPORT_TIMED_OUT"); // The attempt row keeps the reason too.
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -372,6 +373,7 @@ test("京准通推广任务队列：最终 coverage 回查失败不当作补齐�
     assert.equal(sourceEvents[0]?.status, "partial");
     assert.equal(sourceEvents[0]?.successDateCount, 1);
     assert.equal(sourceEvents[0]?.failedDateCount, 0);
+    assert.equal(sourceEvents[0]?.errorClass, "JD_PROMOTION_COVERAGE_UNCLASSIFIED");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

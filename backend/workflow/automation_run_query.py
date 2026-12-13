@@ -204,6 +204,14 @@ def _result_filters(options: RunListOptions) -> Q:
     return query
 
 
+def _history_missing_days(summary: dict[str, object]) -> int:
+    """Distinct older days still missing in any source of this run (autoimport.py's historyGap)."""
+    gap = summary.get("historyGap")
+    if not isinstance(gap, dict):
+        return 0
+    return len({day for dates in gap.values() if isinstance(dates, list) for day in dates if isinstance(day, str)})
+
+
 def _safe_rules_by_key() -> dict[str, dict[str, object]]:
     try:
         return {str(rule["ruleKey"]): rule for rule in load_rules()}
@@ -363,6 +371,7 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
                     "lastErrorClass": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
                     "heartbeatAt": summary.get("heartbeatAt") if isinstance(summary.get("heartbeatAt"), str) else None,
                     "noAutoRetry": bool(summary.get("noAutoRetry")),
+                    "historyMissingDays": _history_missing_days(summary),
                     "moduleResultCount": rc.get("moduleResultCount", 0),
                     "verifiedModuleCount": rc.get("verifiedModuleCount", 0),
                     "attemptCount": ac.get("attemptCount", 0),

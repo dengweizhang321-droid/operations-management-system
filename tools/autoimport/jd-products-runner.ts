@@ -12,6 +12,8 @@ import {
   type MultiStoreOptions,
   type Step,
 } from "../jd-multi-store-runner";
+import { childFailureMessage, failureCode } from "./failure-reason";
+import { autoimportTaskScopeHeader, parseAutoimportTaskScope, type AutoimportTaskScope } from "./task-scope";
 import { contiguousJdMissingRanges, normalizeJdLocalBaseUrl, readJdDailyCoverage, verifyPublishedBatch, type JdDailyDimension } from "../jd-n8n-pipeline";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only
@@ -65,6 +67,8 @@ export type JdProductsAutoimportTask = {
   logicalRunId: string; attemptId: string; ruleKey: string; chain: string; accountKey: string; planDate: string;
   sources: JdProductsSource[];
   completedSources: JdProductsSource[];
+  /** Omitted means `daily` (see task-scope.ts). */
+  scope?: AutoimportTaskScope;
 };
 
 /** Parses and fully validates the claimed task's identity from request headers.
@@ -88,17 +92,24 @@ export function parseJdProductsAutoimportTaskHeaders(headers: Record<string, str
   if (completedSources === null || completedSources.length > jdProductsSources.length || new Set(completedSources).size !== completedSources.length
     || completedSources.some((source) => !jdProductsSources.includes(source as JdProductsSource))
     || completedSources.some((source) => sources.includes(source))) return null;
+  const scope = parseAutoimportTaskScope(headers[autoimportTaskScopeHeader]);
+  // product_master is the current catalogue; it has no older days to fill.
+  if (!scope || (scope === "history" && sources.includes("product_master"))) return null;
   return {
     logicalRunId, attemptId, ruleKey, chain, accountKey, planDate,
     sources: sources as JdProductsSource[], completedSources: completedSources as JdProductsSource[],
+    scope,
   };
 }
 
-export type SourceReportStatus = "imported" | "duplicate" | "failed";
+/** `partial` only comes from a history task that filled some but not all older days. */
+export type SourceReportStatus = "imported" | "duplicate" | "partial" | "failed";
 export type FinalOutcome = "finished" | "failed" | "needs_human";
 export type ReportSourceEvent = {
   kind: "source"; logicalRunId: string; attemptId: string; source: JdProductsSource; status: SourceReportStatus;
   stage: string; errorClass?: string; rowCount?: number; batchId?: string;
+  /** Older days still missing; the backend turns them into a separate history task. */
+  historyMissingDates?: string[];
 };
 export type ReportFinalEvent = {
   kind: "final"; logicalRunId: string; attemptId: string; outcome: FinalOutcome; errorClass?: string;
@@ -199,9 +210,12 @@ export function stderrNeedsHuman(stderr: string | undefined) {
   return isJdManualVerificationFailure(line);
 }
 
-function errorCodeFromStderr(stderr: string | undefined) {
+const codeChain = "JD_PRODUCTS";
+const stepCodes: Record<Step, string> = { jd_product_master: "PRODUCT_MASTER", jd_sku_daily: "SKU_DAILY", spu_daily: "SPU_DAILY" };
+
+function errorCodeFromStderr(step: Step, stderr: string | undefined, error?: string) {
   if (stderrNeedsHuman(stderr)) return "JD_PRODUCTS_LOGIN_MANUAL_ACTION";
-  return "JD_PRODUCTS_AUTOIMPORT_FAILED";
+  return failureCode(codeChain, stepCodes[step], childFailureMessage(stderr) || error);
 }
 
 type RunnerDependencies = {
@@ -239,14 +253,14 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
   try {
     await options.report({
       kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "failed",
-      errorClass: error instanceof Error ? error.message.slice(0, 120) : "JD_PRODUCTS_AUTOIMPORT_FAILED",
+      errorClass: failureCode(codeChain, "TASK", error),
     });
   } catch { /* best-effort: the backend's own heartbeat-stale reclaim covers a lost report. */ }
 }
 
 type SourceOutcome = {
   status: SourceReportStatus; stage: string; errorClass?: string; rowCount: number; batchId?: string;
-  needsHuman?: boolean;
+  needsHuman?: boolean; historyMissingDates?: string[];
 };
 
 /** Heartbeats once immediately, then once a minute while `work` runs (方案.md
@@ -291,7 +305,7 @@ async function runProductMaster(
     } satisfies MultiStoreOptions, [store]));
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
-    return { status: "failed", stage: "jd_product_master", errorClass: errorCodeFromStderr(error instanceof Error ? error.message : undefined), rowCount: 0 };
+    return { status: "failed", stage: "jd_product_master", errorClass: errorCodeFromStderr("jd_product_master", error instanceof Error ? error.message : undefined), rowCount: 0 };
   }
   const item = outcome.audit.items[0];
   // Lock contention is only ever an abandon-eligible condition when nothing
@@ -316,15 +330,15 @@ async function runProductMaster(
  * only had a one-day gap (e.g. only yesterday missing) would be wrongly
  * rejected as a date-range mismatch. */
 function outcomeFromAudit(item: AuditItem | undefined, step: Step, store: JdStore, requested: { startDate?: string; endDate?: string }): SourceOutcome {
-  if (!item) return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_FAILED", rowCount: 0 };
+  if (!item) return { status: "failed", stage: step, errorClass: `${codeChain}_${stepCodes[step]}_RESULT_MISSING`, rowCount: 0 };
   if (item.status !== "completed") {
     return {
-      status: "failed", stage: step, errorClass: errorCodeFromStderr(item.stderr), rowCount: 0,
+      status: "failed", stage: step, errorClass: errorCodeFromStderr(step, item.stderr, item.error), rowCount: 0,
       needsHuman: stderrNeedsHuman(item.stderr),
     };
   }
   const invalid = validateStepResult(step, { importResult: item.importResult }, store, requested);
-  if (invalid) return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_FAILED", rowCount: 0 };
+  if (invalid) return { status: "failed", stage: step, errorClass: `${codeChain}_${stepCodes[step]}_RESULT_MISMATCH`, rowCount: 0 };
   return {
     status: (item.importResult?.status === "duplicate" ? "duplicate" : "imported"),
     stage: step,
@@ -377,40 +391,45 @@ export function splitJdRangesByMonth(ranges: ReadonlyArray<{ startDate: string; 
   });
 }
 
-/** Runs one daily source (`sku_daily`/`spu_daily`) for one store end to end
- * (方案.md §3 item 2):
- * 1. Reads coverage now (always fresh at the start of this attempt, never
- *    reused across attempts).
- * 2. No gap at all -> `duplicate`/`no_gap`, no subprocess started.
- * 3. Otherwise downloads+imports each contiguous missing range (one
- *    `runMultiStore` subprocess call per range, mirroring the old n8n plan's
- *    one-operation-per-range model, reusing `jdChildArgs`/
- *    `validateStepResult` unchanged) and records each range's own result.
- * 4. Re-reads coverage once more after every range has been attempted; only
- *    a clean recheck with zero remaining gap counts as complete.
- */
+/** Runs one daily source (`sku_daily`/`spu_daily`) for one store end to end:
+ * 1. Reads the 45-day coverage fresh, every attempt.
+ * 2. Picks what this task is responsible for: a `daily` task only yesterday, a
+ *    `history` task every missing day, newest month first. Nothing to do ->
+ *    `duplicate`/`no_gap`, no subprocess started.
+ * 3. Downloads+imports each contiguous range (one `runMultiStore` subprocess
+ *    call per range) and re-checks each range's own published batch.
+ * 4. Re-reads coverage; only that decides completeness. A `daily` source is
+ *    complete once yesterday is covered, and reports the older missing days;
+ *    a `history` source is complete once nothing is missing, `partial` when it
+ *    filled some days. */
 async function runDailySource(
-  options: RunnerDependencies, store: JdStore, dimension: JdDailyDimension, source: JdProductsSource,
+  options: RunnerDependencies, store: JdStore, dimension: JdDailyDimension, source: JdProductsSource, scope: AutoimportTaskScope,
   baseUrl: string, attemptDir: string, heartbeat: Heartbeat, now: Date, attemptHasProgress: () => boolean,
 ): Promise<SourceOutcome> {
-  const defaults = jdDailyGapWindow(now);
+  const window = jdDailyGapWindow(now);
+  const yesterday = window.endDate;
   const step: Step = dimension === "sku" ? "jd_sku_daily" : "spu_daily";
+  const readMissingDates = async () => (await readJdDailyCoverage({
+    baseUrl, store, dimension, startDate: window.startDate, endDate: window.endDate, request: options.request ?? fetch,
+  })).missingDates;
+  const olderThanYesterday = (dates: readonly string[]) => dates.filter((date) => date !== yesterday);
   // 反审 阻断3: the opening coverage read must not be allowed to escape this
   // source and abort the whole attempt (reportRunnerFailure would then never
   // run any later source at all) -- a read failure here only fails this one
   // source; the loop in runJdProductsAutoimportTaskUnguarded still moves on.
-  let coverage: Awaited<ReturnType<typeof readJdDailyCoverage>>;
+  let missingDates: string[];
   try {
-    coverage = await readJdDailyCoverage({ baseUrl, store, dimension, startDate: defaults.startDate, endDate: defaults.endDate, request: options.request ?? fetch });
+    missingDates = await readMissingDates();
   } catch {
     return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
   }
-  if (coverage.missingDates.length === 0) {
-    return { status: "duplicate", stage: "no_gap", rowCount: 0 };
+  const wantedDates = scope === "history" ? missingDates : missingDates.filter((date) => date === yesterday);
+  if (wantedDates.length === 0) {
+    return { status: "duplicate", stage: "no_gap", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
   }
   // Newest range first: an old range the platform no longer serves must not
-  // block yesterday's data.
-  const ranges = splitJdRangesByMonth(contiguousJdMissingRanges(coverage.missingDates)).reverse();
+  // block the more recent ones.
+  const ranges = splitJdRangesByMonth(contiguousJdMissingRanges(wantedDates)).reverse();
   let lastBatchId: string | undefined;
   let totalRowCount = 0;
   let rangeFailureCode: string | undefined;
@@ -434,7 +453,7 @@ async function runDailySource(
       if (stderrIndicatesLockBusy(error instanceof Error ? error.message : undefined) && noProgressYet()) {
         throw new LockBusyAbandon();
       }
-      rangeFailureCode = errorCodeFromStderr(error instanceof Error ? error.message : undefined);
+      rangeFailureCode = errorCodeFromStderr(step, error instanceof Error ? error.message : undefined);
       break;
     }
     const item = outcome.audit.items[0];
@@ -457,26 +476,24 @@ async function runDailySource(
     lastBatchId = rangeOutcome.batchId ?? lastBatchId;
     totalRowCount += rangeOutcome.rowCount;
   }
-  if (rangeFailureCode) {
-    return {
-      status: "failed", stage: step, errorClass: rangeFailureCode, needsHuman: rangeNeedsHuman,
-      rowCount: totalRowCount, batchId: lastBatchId,
-    };
+  // Completeness always comes from a fresh read; a failed read never counts as
+  // closed and leaves the older days as last known.
+  let remainingDates: string[] | null = missingDates;
+  if (anyRangeImported) {
+    try { remainingDates = await readMissingDates(); } catch { remainingDates = null; }
   }
-  // Re-check coverage once every range has been attempted (方案.md §3 item 2
-  // "结束后重读覆盖无缺口才算完成"). A re-check failure is never treated as
-  // confirmed closure.
-  let gapRemaining: boolean;
-  try {
-    const recheck = await readJdDailyCoverage({ baseUrl, store, dimension, startDate: defaults.startDate, endDate: defaults.endDate, request: options.request ?? fetch });
-    gapRemaining = recheck.missingDates.length > 0;
-  } catch {
-    gapRemaining = true;
+  const result = {
+    stage: step, rowCount: totalRowCount, batchId: lastBatchId,
+    ...(remainingDates ? { historyMissingDates: olderThanYesterday(remainingDates) } : {}),
+  };
+  if (!rangeFailureCode && !remainingDates) rangeFailureCode = "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE";
+  if (!rangeFailureCode) {
+    if (scope === "daily" ? !remainingDates!.includes(yesterday) : remainingDates!.length === 0) return { ...result, status: "imported" };
+    rangeFailureCode = scope === "daily" ? "JD_PRODUCTS_AUTOIMPORT_YESTERDAY_MISSING" : "JD_PRODUCTS_AUTOIMPORT_HISTORY_GAP_REMAINING";
   }
-  if (gapRemaining) {
-    return { status: "failed", stage: step, errorClass: "JD_PRODUCTS_AUTOIMPORT_GAP_REMAINING", rowCount: totalRowCount, batchId: lastBatchId };
-  }
-  return { status: "imported", stage: step, rowCount: totalRowCount, batchId: lastBatchId };
+  const filledSome = remainingDates !== null && remainingDates.length < missingDates.length;
+  if (scope === "history" && filledSome && !rangeNeedsHuman) return { ...result, status: "partial", errorClass: rangeFailureCode };
+  return { ...result, status: "failed", errorClass: rangeFailureCode, needsHuman: rangeNeedsHuman };
 }
 
 /**
@@ -484,8 +501,8 @@ async function runDailySource(
  *
  * 1. For `product_master`: one subprocess invocation, validated, done.
  * 2. For `sku_daily`/`spu_daily`: fresh coverage read -> per-range
- *    download+import -> fresh coverage recheck; no gap at all completes
- *    immediately with no subprocess at all.
+ *    download+import -> fresh coverage recheck (see runDailySource). The
+ *    day's own task only needs yesterday; a `history` task fills older days.
  * 3. Only sources granted by this claim (`task.sources`) are run; a source
  *    already completed by an earlier attempt today is never re-run here
  *    (the backend's own claim never re-offers it).
@@ -519,6 +536,7 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
   const store = options.store ?? await getJdStore(task.accountKey);
   if (store.storeKey !== task.accountKey) throw new Error("京东商品自动导入任务店铺与受控账号不一致");
   const now = options.now ?? new Date();
+  const scope = task.scope ?? "daily";
   const attemptDir = attemptDirectory(options.root, task);
 
   // Heartbeat before the first source's own work starts (and thus before the
@@ -537,7 +555,7 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
   // would wrongly turn an abandon into an ordinary failure even though the
   // shared lock was never actually used by anything this attempt did.
   let anyRealProgress = false;
-  let anyFailed = false;
+  let firstErrorClass: string | undefined;
   let needsHumanErrorClass: string | undefined;
   for (const source of task.sources) {
     let outcome: SourceOutcome;
@@ -545,7 +563,7 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
       if (source === "product_master") {
         outcome = await runProductMaster(options, store, baseUrl, attemptDir, options.heartbeat, () => anyRealProgress);
       } else {
-        outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, baseUrl, attemptDir, options.heartbeat, now, () => anyRealProgress);
+        outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, scope, baseUrl, attemptDir, options.heartbeat, now, () => anyRealProgress);
       }
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
@@ -559,7 +577,7 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
       throw error;
     }
     if (outcome.status === "failed") {
-      anyFailed = true;
+      firstErrorClass ??= outcome.errorClass ?? failureCode(codeChain, "TASK", undefined);
       // 方案.md §3 item 5: each source is independent -- a needs_human cause
       // in one source (e.g. 登录失效/验证码/安全验证/店铺身份不符) only ends
       // that source's own attempt; the loop still moves on to the next
@@ -572,20 +590,23 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
         stage: outcome.stage, errorClass: outcome.errorClass, rowCount: outcome.rowCount,
         ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
+        ...(outcome.historyMissingDates ? { historyMissingDates: outcome.historyMissingDates } : {}),
       });
     } else {
       anySucceeded = true;
       if (outcome.stage !== "no_gap") anyRealProgress = true;
       await options.report({
         kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: outcome.status,
-        stage: outcome.stage, rowCount: outcome.rowCount,
+        stage: outcome.stage, rowCount: outcome.rowCount, ...(outcome.errorClass ? { errorClass: outcome.errorClass } : {}),
         ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
+        ...(outcome.historyMissingDates ? { historyMissingDates: outcome.historyMissingDates } : {}),
       });
     }
   }
 
+  const anyFailed = firstErrorClass !== undefined;
   const outcome: FinalOutcome = needsHumanErrorClass ? "needs_human" : !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
-  const finalErrorClass = needsHumanErrorClass ?? (anyFailed ? "JD_PRODUCTS_AUTOIMPORT_FAILED" : undefined);
+  const finalErrorClass = needsHumanErrorClass ?? firstErrorClass;
   await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
     ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
   return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };

@@ -7,6 +7,7 @@ import { importJdProductDetailFile } from "../tools/jdsz-product-detail-export";
 import type { JdStore } from "../lib/jd/store-registry";
 import { validateStepResult, type AuditItem, type MultiStoreOptions, type RunnerAudit } from "../tools/jd-multi-store-runner";
 import { shanghaiDefaultRange } from "../tools/jd-multi-store-runner";
+import { autoimportTaskScopeHeader } from "../tools/autoimport/task-scope";
 import {
   AttemptNotCurrent,
   jdProductsAutoimportAccountKeyHeader,
@@ -215,6 +216,10 @@ test("京东商品自动导入：header 解析只接受受控来源且 completed
   const partial = parseJdProductsAutoimportTaskHeaders({ ...headers, [jdProductsAutoimportSourcesHeader]: "sku_daily", [jdProductsAutoimportCompletedSourcesHeader]: "product_master,spu_daily" });
   assert.deepEqual(partial?.sources, ["sku_daily"]);
   assert.deepEqual(partial?.completedSources, ["product_master", "spu_daily"]);
+  assert.equal(parsed?.scope, "daily"); // An older backend sends no scope.
+  const history = { ...headers, [autoimportTaskScopeHeader]: "history", [jdProductsAutoimportSourcesHeader]: "sku_daily" };
+  assert.equal(parseJdProductsAutoimportTaskHeaders(history)?.scope, "history");
+  assert.equal(parseJdProductsAutoimportTaskHeaders({ ...headers, [autoimportTaskScopeHeader]: "history" }), null); // product_master has no history.
 });
 
 test("京东商品自动导入：jdProductsHelperRequestError 只在已领取、空闲且 ready 阶段放行唯一路由", () => {
@@ -337,7 +342,7 @@ test("京东商品自动导入：sku_daily 有缺口、下载导入并回查无�
     batches.set("batch-sku", { rowCount: 5, dataset: "sku_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
     return item;
   }]);
-  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
+  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"], scope: "history" }), {
     root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
     now: new Date("2026-12-05T03:00:00+08:00"),
     request: withVerify(gapThenClosedCoverageRequest(missingFrom, defaults.endDate), s, batches),
@@ -425,12 +430,59 @@ test("京东商品自动导入：缺口窗口为截至昨天 45 天，跨月缺�
       coverage: { actualDates: dates.filter((date) => !missing.has(date)), missingDates: dates.filter((date) => missing.has(date)), truncated: false },
     });
   }) as typeof fetch;
-  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
-    root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run, now, request: withVerify(coverage, s, batches),
-  });
-  assert.deepEqual(calls.map(({ startDate, endDate }) => [startDate, endDate]),
-    [["2026-12-13", "2026-12-13"], ["2026-11-01", "2026-11-01"], ["2026-10-30", "2026-10-31"]]);
-  assert.equal(result.outcome, "finished");
+  const dependencies = { root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run, now, request: withVerify(coverage, s, batches) };
+  const ranges = () => calls.map(({ startDate, endDate }) => [startDate, endDate]);
+  // The day's own task: yesterday only, complete, older days reported.
+  const daily = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), dependencies);
+  assert.deepEqual(ranges(), [["2026-12-13", "2026-12-13"]]);
+  assert.equal(daily.outcome, "finished");
+  const reported = () => h.events.filter((event): event is ReportSourceEvent => event.kind === "source").at(-1);
+  assert.equal(reported()?.status, "imported");
+  assert.deepEqual(reported()?.historyMissingDates, ["2026-10-30", "2026-10-31", "2026-11-01"]);
+  // Asked again with yesterday covered: nothing to download, still complete.
+  await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), dependencies);
+  assert.equal(reported()?.stage, "no_gap");
+  assert.deepEqual(reported()?.historyMissingDates, ["2026-10-30", "2026-10-31", "2026-11-01"]);
+  // The history task: older days, newest first.
+  const history = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"], scope: "history" }), dependencies);
+  assert.deepEqual(ranges().slice(1), [["2026-11-01", "2026-11-01"], ["2026-10-30", "2026-10-31"]]);
+  assert.equal(history.outcome, "finished");
+  assert.deepEqual([reported()?.status, reported()?.historyMissingDates], ["imported", []]);
+});
+
+test("京东商品自动导入：补缺任务中途失败时，已补的算 partial；安全验证仍需人工", async () => {
+  const run = async (failure: string) => {
+    const h = harness();
+    const s = store();
+    const missing = new Set(["2026-10-30", "2026-12-12"]);
+    const batches = new Map<string, { rowCount: number; dataset: string; source: string; dateMin?: string; dateMax?: string }>();
+    const { run: fake } = fakeRun([
+      (options) => {
+        missing.delete("2026-12-12");
+        batches.set("batch-1", { rowCount: 3, dataset: "sku_daily", source: "jd_sku_daily", dateMin: options.startDate, dateMax: options.endDate });
+        return completedItem("jd_sku_daily", options, { batchId: "batch-1" });
+      },
+      () => failedItem("jd_sku_daily", { stderr: failure }),
+    ]);
+    const coverage = (async (input) => {
+      const url = new URL(String(input));
+      const startDate = url.searchParams.get("startDate")!;
+      const endDate = url.searchParams.get("endDate")!;
+      const dates = allDates(startDate, endDate);
+      return Response.json({
+        dimension: "sku", dataset: "sku_daily", requestedPeriod: { startDate, endDate },
+        coverage: { actualDates: dates.filter((date) => !missing.has(date)), missingDates: dates.filter((date) => missing.has(date)), truncated: false },
+      });
+    }) as typeof fetch;
+    const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"], scope: "history" }), {
+      root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run: fake,
+      now: new Date("2026-12-14T10:00:00+08:00"), request: withVerify(coverage, s, batches),
+    });
+    const event = h.events.find((item): item is ReportSourceEvent => item.kind === "source");
+    return { outcome: result.outcome, status: event?.status, historyMissingDates: event?.historyMissingDates };
+  };
+  assert.deepEqual(await run("Error: 京东下载中心任务在 10 分钟内未生成完成。"), { outcome: "finished", status: "partial", historyMissingDates: ["2026-10-30"] });
+  assert.deepEqual(await run("Error: 京东商智需要人工完成验证码或安全验证。"), { outcome: "needs_human", status: "failed", historyMissingDates: ["2026-10-30"] });
 });
 
 test("京东商品自动导入：导入后重读覆盖仍有缺口时算失败，不算完成", async () => {
@@ -465,7 +517,7 @@ test("京东商品自动导入：导入后重读覆盖仍有缺口时算失败�
   assert.equal(result.outcome, "failed");
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents[0]?.status, "failed");
-  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_GAP_REMAINING");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_YESTERDAY_MISSING");
 });
 
 test("京东商品自动导入：锁忙且本次 attempt 尚无任何来源进展时 abandon lock_busy", async () => {
@@ -517,7 +569,7 @@ test("京东商品自动导入：锁忙但本次 attempt 已有来源进展时�
   // Once this attempt has already made progress (product_master imported),
   // lock contention on a later source is an ordinary failure, not a special
   // lock-busy label and never an abandon -- 方案.md §3 item 4.
-  assert.equal(sourceEvents[1]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+  assert.equal(sourceEvents[1]?.errorClass, "JD_PRODUCTS_SKU_DAILY_BROWSER_BUSY");
   assert.equal(h.events.some((event) => event.kind === "abandon"), false);
 });
 
@@ -556,7 +608,7 @@ test("京东商品自动导入：进度日志含登录字样但最终报错是�
   assert.equal(result.outcome, "failed"); // Not needs_human, despite the earlier progress lines mentioning login/security-check.
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents[0]?.status, "failed");
-  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_PRODUCT_MASTER_DOWNLOAD_TASK_TIMEOUT");
 });
 
 test("京东商品自动导入：只重跑未完成来源（claim 已排除已完成来源，不受影响地只执行 task.sources）", async () => {
@@ -718,7 +770,7 @@ test("京东商品自动导入：多区间下载中途覆盖回查失败不影�
       requestedPeriod: { startDate, endDate }, coverage: { actualDates: actual, missingDates: missing, truncated: false },
     });
   }) as typeof fetch;
-  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"] }), {
+  const result = await runJdProductsAutoimportTask(task({ sources: ["sku_daily"], scope: "history" }), {
     root: process.cwd(), store: s, report: h.report, heartbeat: h.heartbeat, run,
     now, request: withVerify(coverage, s, batches),
   });
@@ -727,7 +779,7 @@ test("京东商品自动导入：多区间下载中途覆盖回查失败不影�
   const sourceEvents = h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
   assert.equal(sourceEvents.length, 1);
   assert.equal(sourceEvents[0]?.status, "failed");
-  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_AUTOIMPORT_FAILED");
+  assert.equal(sourceEvents[0]?.errorClass, "JD_PRODUCTS_SKU_DAILY_UNCLASSIFIED");
 });
 
 test("京东商品自动导入：sku_daily/spu_daily 的 no_gap 完成不计入 attemptHasProgress 的\"已有进展\"（反审 阻断6）", async () => {

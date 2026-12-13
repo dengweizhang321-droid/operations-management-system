@@ -1,5 +1,7 @@
 import { readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
+import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
+import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
   jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
@@ -105,6 +107,8 @@ const legacySlotBrowserGroups = [legacySlotBrowserGroup, "jackyun"] as const;
 type ClaimedTask = {
   logicalRunId: string; attemptId: string; ruleKey: string; chain: string; accountKey: string; planDate: string;
   sources: string[]; completedSources: string[]; browserGroup: string;
+  /** Only tmall_daily and jd_products are ever handed a `history` task. */
+  scope?: string;
 };
 
 /** Everything that differs per chain: which helper workflow slot it runs
@@ -206,6 +210,7 @@ export const CHAIN_ROUTES: Record<string, {
         [jdProductsAutoimportAccountKeyHeader]: productsTask.accountKey, [jdProductsAutoimportPlanDateHeader]: productsTask.planDate,
         [jdProductsAutoimportSourcesHeader]: productsTask.sources.join(","),
         [jdProductsAutoimportCompletedSourcesHeader]: productsTask.completedSources.join(","),
+        ...(task.scope ? { [autoimportTaskScopeHeader]: task.scope } : {}),
       };
     },
   },
@@ -227,6 +232,7 @@ export const CHAIN_ROUTES: Record<string, {
         [tmallDailyAutoimportAccountKeyHeader]: tmallTask.accountKey, [tmallDailyAutoimportPlanDateHeader]: tmallTask.planDate,
         [tmallDailyAutoimportSourcesHeader]: tmallTask.sources.join(","),
         [tmallDailyAutoimportCompletedSourcesHeader]: tmallTask.completedSources.join(","),
+        ...(task.scope ? { [autoimportTaskScopeHeader]: task.scope } : {}),
         // Required for the worker's own per-request isolatedRequestIdentity
         // re-check (see tmallDailyAutoimportStoreKeyHeader's own docstring).
         [tmallDailyAutoimportStoreKeyHeader]: tmallTask.accountKey,
@@ -515,12 +521,14 @@ export type InFlightAttempts = Set<string>;
  * helper hiccup never crashes the helper process. Exported (alongside
  * newClaimBackoffState) so a test can drive exactly one claim loop without
  * waiting out the real 10-second `setInterval` in startAutoimportScheduler. */
-export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState, inFlight: InFlightAttempts) {
+export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState, inFlight: InFlightAttempts, mayClaim: () => boolean = () => true) {
   const log = deps.log ?? (() => undefined);
   try {
     while (inFlight.size < maxConcurrentTasks) {
       const health = await helperHealth(deps);
       if (health.drain) return; // Maintenance drain: never claim during drain, matching the existing n8n protocol.
+      // The machine may have slept during the health read; re-check so a wake never skips the settling wait.
+      if (!mayClaim()) return;
       // 阻断1 (任务指令): while backing off from a prior claim failure, skip the
       // claim call entirely this tick rather than making (and likely failing)
       // another request every 10 seconds.
@@ -587,6 +595,26 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
 
 export type AutoimportScheduler = { stop: () => void };
 
+/** One timer tick. The wake guard sees every tick, including those skipped while
+ * a claim loop is still running, so only real sleep looks like a silence. */
+export function createSchedulerTick(options: {
+  poll: () => Promise<void>; inFlight: InFlightAttempts; wakeGuard: WakeGuard; keepAwake: KeepAwake;
+}) {
+  let running = false;
+  return async () => {
+    const mayClaim = options.wakeGuard.mayClaim();
+    options.keepAwake.set(options.inFlight.size > 0);
+    if (running || !mayClaim) return; // One tick's claim loop at a time (the tasks it started keep running independently).
+    running = true;
+    try {
+      await options.poll();
+    } finally {
+      running = false;
+      options.keepAwake.set(options.inFlight.size > 0);
+    }
+  };
+}
+
 /** Starts the 10-second poller. No-op (returns a stop() that does nothing) when
  * `TERUISI_AUTOIMPORT_POLLER=off`. Must be called from the helper's main thread,
  * after `serveIsolatedHelper` is already listening on `deps.helperPort`. Polls
@@ -594,7 +622,7 @@ export type AutoimportScheduler = { stop: () => void };
  * there is exactly one poller, not one per chain. 并行调度 (方案.md tmall-daily-
  * task-queue-20261205 §3 items 1-3): a tick's claim loop may start several
  * tasks across different browserGroups (up to maxConcurrentTasks at once);
- * `running` here only guards the *claim loop* itself against re-entrancy
+ * createSchedulerTick's `running` only guards the *claim loop* itself against re-entrancy
  * (one tick's claiming must finish, or hit the in-flight cap, before the
  * next tick's `setInterval` fire starts another), never the tasks it
  * started running in the background -- those are tracked by `inFlight`
@@ -606,12 +634,12 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   const backendBaseUrl = deps.backendBaseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
   const backoff = newClaimBackoffState();
   const inFlight: InFlightAttempts = new Set();
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) return; // One tick's claim loop at a time (the tasks it started keep running independently).
-    running = true;
-    void pollOnce(deps, backendBaseUrl, backoff, inFlight).finally(() => { running = false; });
-  }, pollIntervalMs);
+  const keepAwake = createKeepAwake({ log: deps.log });
+  const wakeGuard = createWakeGuard({ log: deps.log });
+  const tick = createSchedulerTick({
+    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim()), inFlight, wakeGuard, keepAwake,
+  });
+  const timer = setInterval(() => { void tick(); }, pollIntervalMs);
   timer.unref?.();
-  return { stop: () => clearInterval(timer) };
+  return { stop: () => { clearInterval(timer); keepAwake.set(false); } };
 }

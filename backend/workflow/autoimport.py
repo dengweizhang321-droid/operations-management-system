@@ -57,8 +57,8 @@ from datetime import date, datetime, time as day_time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from django.db import connection, transaction
-from django.db.models import Q
+from django.db import IntegrityError, connection, transaction
+from django.db.models import Case, Q, When
 from django.utils import timezone as django_timezone
 
 from .automation_models import (
@@ -89,6 +89,13 @@ DEFAULT_RETRY_MAX_ATTEMPTS = 6
 # a busy-loop once the shared Chromium lock is held for a while. Abandoned
 # tasks now wait at least this long before they become claimable again.
 ABANDON_RETRY_DELAY = timedelta(minutes=5)
+# The day's own task only has to bring in yesterday. Older days still missing in
+# the rolling window are reported by the runner (report_source's
+# historyMissingDates), kept in plan_summary.historyGap, and filled by a second
+# logical run of the same rule and day with this trigger_source.
+HISTORY_TRIGGER = "backfill"
+TASK_TRIGGERS = ("schedule", HISTORY_TRIGGER)
+HISTORY_MAX_DATES = 45
 
 # 并行调度 反审 可选3 (方案.md tmall-daily-task-queue-20261205 §3): first signed
 # int64 from sha256("teruisi:autoimport-tick-and-claim:v1"), the same stable-
@@ -480,6 +487,66 @@ def _create_due_tasks(now: datetime, today: date, rules: list[dict[str, object]]
             continue
 
 
+def _history_gap(run: AutomationLogicalRun) -> dict[str, list[str]]:
+    """Sources of this run that still miss older days, with those dates."""
+    raw = run.plan_summary.get("historyGap") if isinstance(run.plan_summary, dict) else None
+    return {source: dates for source, dates in raw.items() if dates} if isinstance(raw, dict) else {}
+
+
+def _create_history_tasks(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
+    """Creates today's backfill run for every rule whose own task finished all its
+    sources but left older days missing. Waiting for a fully finished task keeps
+    the two from ever alternating: a task that stopped for a person (captcha,
+    rejected password) never gets a second run that would sign in again. The
+    first attempt waits one retry interval, the same spacing the gap retries had
+    when they were part of the day's own task."""
+    by_key = {rule["ruleKey"]: rule for rule in rules if rule["enabled"]}
+    chains = {rule["chain"] for rule in by_key.values()}
+    finished = AutomationLogicalRun.objects.filter(
+        chain_key__in=chains, plan_date=today, trigger_source="schedule",
+        overall_status="finished", plan_summary__finalOutcome="finished",
+    )
+    with_gap = [(run, _history_gap(run)) for run in finished]
+    with_gap = [(run, gap) for run, gap in with_gap if gap]
+    if not with_gap:
+        return
+    existing = set(
+        AutomationLogicalRun.objects.filter(chain_key__in=chains, plan_date=today, trigger_source=HISTORY_TRIGGER)
+        .values_list("chain_key", "subject_key")
+    )
+    for run, gap in with_gap:
+        rule = by_key.get(run.plan_summary.get("ruleKey"))
+        sources = [source for source in rule["sources"] if source in gap] if rule is not None else []
+        if not sources or (run.chain_key, run.subject_key) in existing:
+            continue
+        not_before = now + timedelta(minutes=rule["retry"]["intervalMinutes"])
+        local_not_before = not_before.astimezone(BEIJING)
+        # A first attempt that could never start today is left to tomorrow's own task.
+        if local_not_before.date() > today or local_not_before.time() >= _parse_hhmm(rule["retry"]["until"]):
+            continue
+        try:
+            with transaction.atomic():
+                history = AutomationLogicalRun.objects.create(
+                    chain_key=run.chain_key, subject_key=run.subject_key, plan_date=today,
+                    business_range={}, trigger_source=HISTORY_TRIGGER,
+                    plan_summary={
+                        "ruleKey": rule["ruleKey"], "sources": sources,
+                        "retry": dict(rule["retry"]), "counts": {}, "finalOutcome": None,
+                        "lastErrorClass": "", "needsHumanReason": "", "heartbeatAt": None,
+                        "notBeforeAt": not_before.isoformat(),
+                        "historyGap": {source: gap[source] for source in sources},
+                    },
+                    overall_status="pending_claim",
+                )
+                for source in sources:
+                    AutomationModuleResult.objects.create(
+                        logical_run_id=history.logical_run_id, module_key=_module_key(run.chain_key, source),
+                        subject_key=run.subject_key, dataset=source, date_range=today.isoformat(),
+                    )
+        except IntegrityError:
+            continue  # Another claim call created it first.
+
+
 def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
     """失败重试 (方案.md §5.3 / 阻断2 / 建议修1): a `failed` task, or a
     `finished` task whose plan_summary.finalOutcome is `partial` (建议修1:
@@ -499,7 +566,7 @@ def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, objec
     current_time = now.astimezone(BEIJING).time()
     chains = {rule["chain"] for rule in rules}
     candidates = AutomationLogicalRun.objects.select_for_update().filter(
-        chain_key__in=chains, plan_date=today, trigger_source="schedule",
+        chain_key__in=chains, plan_date=today, trigger_source__in=TASK_TRIGGERS,
     ).filter(Q(overall_status="failed") | Q(overall_status="finished", plan_summary__finalOutcome="partial"))
     for run in candidates:
         rule_key = run.plan_summary.get("ruleKey") if isinstance(run.plan_summary, dict) else None
@@ -690,6 +757,7 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
         _lock_tick_and_claim()
         _reclaim_stale_running(now, rules_by_key)
         _create_due_tasks(now, today, rules)
+        _create_history_tasks(now, today, rules)
         _requeue_due_retries(now, today, rules)
         _expire_stale_pending_tasks(now, today, rules)
         chains = {rule["chain"] for rule in rules}
@@ -716,7 +784,8 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
             AutomationLogicalRun.objects.select_for_update(skip_locked=True)
             .filter(chain_key__in=chains, overall_status="pending_claim", plan_date=today)
             .exclude(subject_key__in=running_subjects)
-            .order_by("created_at")
+            # The day's own tasks go first; history backfill only fills idle time.
+            .order_by(Case(When(trigger_source=HISTORY_TRIGGER, then=1), default=0), "created_at")
         ):
             not_before = _not_before_at(row)
             if not_before is not None and not_before > now:
@@ -730,6 +799,11 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
             row_rule_key = row.plan_summary.get("ruleKey") if isinstance(row.plan_summary, dict) else None
             row_rule = rules_by_key.get(row_rule_key)
             if row_rule is not None and row_rule["browserGroup"] in running_groups:
+                continue
+            # A backfill created late in the evening may only become due after
+            # the rule's cutoff; it then waits for tomorrow's own task.
+            if (row.trigger_source == HISTORY_TRIGGER and row_rule is not None
+                    and now.astimezone(BEIJING).time() >= _parse_hhmm(row_rule["retry"]["until"])):
                 continue
             # 阻断 (反审 2026-12 第二轮): running_subjects above was read
             # without a lock, before this candidate's own row was locked by
@@ -850,6 +924,7 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
             # track its own per-group in-flight count without re-deriving the
             # group from ruleKey/rules_by_key itself.
             "browserGroup": rule["browserGroup"],
+            "scope": "history" if candidate.trigger_source == HISTORY_TRIGGER else "daily",
         }
 
 
@@ -897,6 +972,15 @@ def heartbeat(logical_run_id: str, attempt_id: str) -> dict[str, object]:
         return {"heartbeatAt": now.isoformat()}
 
 
+def _valid_history_dates(value: object) -> bool:
+    if not isinstance(value, list) or len(value) > HISTORY_MAX_DATES or any(not isinstance(item, str) for item in value):
+        return False
+    try:
+        return len(set(value)) == len(value) and all(date.fromisoformat(item).isoformat() == item for item in value)
+    except ValueError:
+        return False
+
+
 def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, object]) -> dict[str, object]:
     """kind=source (方案.md §5.2 item 4 / §2 接口契约): updates exactly one
     AutomationModuleResult row for this logical run + source. ``batchId`` is
@@ -934,7 +1018,12 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
     only meaningful alongside an aggregate multi-date report (jd_promotion,
     jd_customer_service); they are stored into plan_summary.dailyGap (no new
     column) for operator/evidence reading, mirroring the existing
-    sourceErrors pattern below."""
+    sourceErrors pattern below.
+
+    ``historyMissingDates`` (tmall_daily and jd_products daily sources): the older
+    days this source still misses after the attempt, newest window only. Stored in
+    plan_summary.historyGap; an empty list clears the source. It never changes
+    this source's own status -- see _create_history_tasks."""
     source = payload.get("source")
     status = payload.get("status")
     stage = payload.get("stage")
@@ -967,6 +1056,9 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         and all(isinstance(item, str) and item for item in batch_ids)
     ):
         raise WorkflowApiError("batchIds 必须是字符串数组", code="invalid_request", status=400)
+    history_missing_dates = payload.get("historyMissingDates")
+    if history_missing_dates is not None and not _valid_history_dates(history_missing_dates):
+        raise WorkflowApiError("historyMissingDates 必须是不重复的 YYYY-MM-DD 日期数组", code="invalid_request", status=400)
     with transaction.atomic():
         run, _attempt = _current_attempt(logical_run_id, attempt_id)
         try:
@@ -976,6 +1068,10 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
             )
         except AutomationModuleResult.DoesNotExist as error:
             raise WorkflowApiError("来源结果行不存在；claim 授予的来源范围已变化", code="conflict", status=409) from error
+        # During a rolling release an older scheduler may omit the scope header, so a
+        # backfill runs as a daily task and reports yesterday-only completeness.
+        if run.trigger_source == HISTORY_TRIGGER and status in {"imported", "duplicate"} and history_missing_dates:
+            status = "partial"
         succeeded_status = status in {"imported", "duplicate"}
         result.download_status = "succeeded" if succeeded_status else result.download_status
         result.validate_status = "succeeded" if succeeded_status else result.validate_status
@@ -1001,7 +1097,7 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         result.evidence_observed_at = django_timezone.now()
         result.save()
         plan_summary_updates: dict[str, object] = {}
-        if status == "failed" and error_class:
+        if status in {"failed", "partial"} and error_class:
             # Keep the latest error code per source so a failed day can be
             # diagnosed from the task row itself (no new column needed).
             source_errors = {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}
@@ -1009,6 +1105,10 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         if success_date_count is not None or failed_date_count is not None or batch_ids is not None:
             plan_summary_updates = {**plan_summary_updates, "dailyGap": {
                 "successDateCount": success_date_count, "failedDateCount": failed_date_count, "batchIds": batch_ids,
+            }}
+        if history_missing_dates is not None:
+            plan_summary_updates = {**plan_summary_updates, "historyGap": {
+                **(run.plan_summary.get("historyGap") or {}), source: sorted(history_missing_dates),
             }}
         if plan_summary_updates:
             run.plan_summary = {**run.plan_summary, **plan_summary_updates}
@@ -1153,6 +1253,12 @@ def requeue(logical_run_id: str) -> dict[str, object]:
         is_partial = run.overall_status == "finished" and run.plan_summary.get("finalOutcome") == "partial"
         if run.overall_status not in {"needs_human", "failed"} and not is_partial:
             raise WorkflowApiError("只能重新排队处于需人工、失败或部分完成状态的任务", code="conflict", status=409)
+        if run.trigger_source == HISTORY_TRIGGER:
+            rule = next((item for item in load_rules() if item["ruleKey"] == run.plan_summary.get("ruleKey")), None)
+            if rule is None or django_timezone.now().astimezone(BEIJING).time() >= _parse_hhmm(rule["retry"]["until"]):
+                raise WorkflowApiError(
+                    "今天已过该补缺任务的截止时间，剩余日期由明天的任务重新登记", code="conflict", status=409,
+                )
         run.overall_status = "pending_claim"
         run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "noAutoRetry": False}
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])

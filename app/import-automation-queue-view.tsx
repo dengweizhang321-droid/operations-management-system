@@ -38,6 +38,8 @@ type LogicalRunRow = {
   lastErrorClass: string;
   heartbeatAt: string | null;
   noAutoRetry: boolean;
+  /** Older days still missing; filled by the 历史补采 task, never part of the day's own result. */
+  historyMissingDays?: number;
   moduleResultCount: number;
   verifiedModuleCount: number;
   attemptCount: number;
@@ -373,7 +375,9 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                   <td>
                     <span className={`import-run-badge is-${visual.tone}`}>{visual.label}</span>
                   </td>
-                  <td className="import-mono"><strong>{row.verifiedModuleCount} / {row.moduleResultCount}</strong> 项验真</td>
+                  <td className="import-mono"><strong>{row.verifiedModuleCount} / {row.moduleResultCount}</strong> 项验真
+                    {row.historyMissingDays ? <small className="import-monitor-muted">旧缺口 {row.historyMissingDays} 天{row.triggerSource === "backfill" ? "待补" : ""}</small> : null}
+                  </td>
                   <td className="import-mono" title={`含锁忙放弃共 ${row.attemptCount} 条尝试记录`}>
                     {row.countedAttemptCount}{maxAttempts ? ` / ${maxAttempts}` : ""}
                   </td>

@@ -30,6 +30,7 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone as django_timezone
 
 from workflow import autoimport
+from workflow.automation_run_query import list_logical_runs, parse_run_list_options
 from workflow.automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
 from workflow.errors import WorkflowApiError
 
@@ -1310,6 +1311,141 @@ class SameAccountMutualExclusionRaceTests(TestCase):
         self.assertIsNone(second_claim)
         second_run.refresh_from_db()
         self.assertEqual(second_run.overall_status, "pending_claim")
+
+
+class HistoryBackfillTests(TestCase):
+    """Yesterday's data decides the day's own task; older missing days get a run of their own."""
+
+    RULES = {"rules": [PRODUCTS_EQUIPMENT_RULE]}
+    OLD_DAYS = ["2026-11-28", "2026-12-01"]
+
+    def claim(self, hour, minute, rules=None):
+        with _rules_file(rules or self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, hour, minute)):
+            return autoimport.tick_and_claim("helper-5791")
+
+    def report(self, task, hour, minute, sources, outcome="finished", error=None, source_error=None):
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, hour, minute)):
+            for source, (status, gap) in sources.items():
+                autoimport.report_source(task["logicalRunId"], task["attemptId"], {
+                    "kind": "source", "source": source, "status": status, "stage": "x",
+                    **({"historyMissingDates": gap} if gap is not None else {}),
+                    **({"errorClass": source_error} if source_error else {}),
+                })
+            autoimport.report_final(task["logicalRunId"], task["attemptId"], {
+                "kind": "final", "outcome": outcome, **({"errorClass": error} if error else {})})
+
+    def finish_daily(self, sku_gap, spu_gap=()):
+        task = self.claim(10, 0)
+        self.assertEqual(task["scope"], "daily")
+        self.report(task, 10, 5, {"product_master": ("imported", None), "sku_daily": ("imported", list(sku_gap)),
+                                  "spu_daily": ("duplicate", list(spu_gap))})
+        return AutomationLogicalRun.objects.get(logical_run_id=task["logicalRunId"])
+
+    def history(self):
+        return AutomationLogicalRun.objects.filter(trigger_source="backfill").first()
+
+    def test_old_gap_leaves_the_day_finished_and_creates_one_backfill_run(self):
+        daily = self.finish_daily(self.OLD_DAYS)
+        self.assertEqual((daily.overall_status, daily.plan_summary["finalOutcome"]), ("finished", "finished"))
+        self.assertIsNone(self.claim(10, 6))  # created, but waits one retry interval
+        self.assertEqual(self.history().plan_summary["historyGap"], {"sku_daily": self.OLD_DAYS})
+        self.assertIsNone(self.claim(11, 5))
+        task = self.claim(11, 7)
+        self.assertEqual((task["scope"], task["sources"], task["completedSources"]), ("history", ["sku_daily"], []))
+        rows = list_logical_runs(parse_run_list_options({}, page=1, page_size=10))["items"]
+        self.assertEqual(sorted((row["triggerSource"], row["historyMissingDays"]) for row in rows), [("backfill", 2), ("schedule", 2)])
+
+    def test_no_gap_creates_nothing(self):
+        self.finish_daily([])
+        self.claim(11, 30)
+        self.assertIsNone(self.history())
+
+    def test_partial_backfill_retries_hourly_and_never_touches_the_day(self):
+        daily = self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        task = self.claim(11, 10)
+        self.report(task, 11, 20, {"sku_daily": ("partial", ["2026-11-28"])}, source_error="JD_PRODUCTS_SKU_DAILY_PAGE_TIMEOUT")
+        run = self.history()
+        self.assertEqual((run.overall_status, run.plan_summary["finalOutcome"]), ("finished", "partial"))
+        self.assertEqual(run.plan_summary["historyGap"], {"sku_daily": ["2026-11-28"]})
+        self.assertEqual(run.plan_summary["sourceErrors"], {"sku_daily": "JD_PRODUCTS_SKU_DAILY_PAGE_TIMEOUT"})
+        self.assertIsNone(self.claim(12, 19))
+        again = self.claim(12, 21)
+        self.report(again, 12, 30, {"sku_daily": ("imported", [])})
+        run.refresh_from_db()
+        self.assertEqual((run.overall_status, run.plan_summary["finalOutcome"]), ("finished", "finished"))
+        self.assertIsNone(self.claim(14, 0))
+        daily.refresh_from_db()
+        self.assertEqual(daily.plan_summary["finalOutcome"], "finished")
+        self.assertEqual(AutomationAttempt.objects.filter(logical_run_id=daily.logical_run_id).count(), 1)
+
+    def test_backfill_needing_a_person_is_not_retried(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        task = self.claim(11, 10)
+        self.report(task, 11, 20, {"sku_daily": ("failed", None)}, outcome="needs_human", error="JD_PRODUCTS_LOGIN_MANUAL_ACTION")
+        self.assertIsNone(self.claim(15, 0))
+        self.assertEqual(self.history().overall_status, "needs_human")
+
+    def test_unfinished_day_gets_no_backfill(self):
+        for outcome, error in (("finished", None), ("needs_human", "JD_PRODUCTS_LOGIN_MANUAL_ACTION")):
+            with self.subTest(outcome=outcome):
+                AutomationLogicalRun.objects.all().delete()
+                task = self.claim(10, 0)
+                self.report(task, 10, 5, {"product_master": ("failed", None), "sku_daily": ("imported", self.OLD_DAYS),
+                                          "spu_daily": ("imported", [])}, outcome=outcome, error=error)
+                self.claim(10, 30)
+                self.assertIsNone(self.history())
+
+    def test_due_daily_tasks_go_before_backfill(self):
+        rules = {"rules": [PRODUCTS_EQUIPMENT_RULE, {**PRODUCTS_CHUDIAN_RULE, "schedule": {"kind": "daily", "at": "11:30"}}]}
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        first = self.claim(11, 30, rules)
+        self.assertEqual((first["accountKey"], first["scope"]), (PRODUCTS_CHUDIAN_RULE["accountKey"], "daily"))
+
+    def test_backfill_is_not_started_after_the_cutoff_and_expires_with_the_day(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(21, 50)  # created here, so first due at 22:50
+        self.assertIsNone(self.claim(23, 31))
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 9, 0)):
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+        self.assertEqual((self.history().overall_status, self.history().plan_summary["lastErrorClass"]), ("failed", "expired"))
+
+    def test_backfill_that_could_not_start_before_the_cutoff_is_not_created(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(22, 30)  # first due at 23:30, after the cutoff
+        self.assertIsNone(self.history())
+
+    def test_backfill_reported_as_complete_with_old_gaps_left_counts_as_partial(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        task = self.claim(11, 10)
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 20)):
+            reported = autoimport.report_source(task["logicalRunId"], task["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "imported", "stage": "x", "historyMissingDates": ["2026-11-28"]})
+        self.assertEqual(reported["status"], "partial")
+        self.assertEqual(AutomationModuleResult.objects.get(logical_run_id=task["logicalRunId"], dataset="sku_daily").business_state, "partial")
+
+    def test_backfill_cannot_be_requeued_after_the_cutoff(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        task = self.claim(11, 10)
+        self.report(task, 11, 20, {"sku_daily": ("failed", None)}, outcome="failed", error="x")
+        run_id = task["logicalRunId"]
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 23, 31)):
+            with self.assertRaises(WorkflowApiError) as context:
+                autoimport.requeue(run_id)
+        self.assertEqual((context.exception.code, context.exception.status), ("conflict", 409))
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 0)):
+            self.assertEqual(autoimport.requeue(run_id), {"status": "pending_claim"})
+
+    def test_rejects_malformed_history_dates(self):
+        task = self.claim(10, 0)
+        for value in ("2026-12-01", ["2026-12-1"], ["2026-02-30"], ["2026-12-01", "2026-12-01"], [1], ["2026-12-01"] * 46):
+            with self.subTest(value=value), self.assertRaises(WorkflowApiError):
+                autoimport.report_source(task["logicalRunId"], task["attemptId"], {
+                    "kind": "source", "source": "sku_daily", "status": "imported", "stage": "x", "historyMissingDates": value})
 
 
 class EmptyPendingSourcesFinalizationTests(TestCase):
