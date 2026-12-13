@@ -1,5 +1,6 @@
 import { readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
+import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
   jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
@@ -105,6 +106,8 @@ const legacySlotBrowserGroups = [legacySlotBrowserGroup, "jackyun"] as const;
 type ClaimedTask = {
   logicalRunId: string; attemptId: string; ruleKey: string; chain: string; accountKey: string; planDate: string;
   sources: string[]; completedSources: string[]; browserGroup: string;
+  /** Only tmall_daily and jd_products are ever handed a `history` task. */
+  scope?: string;
 };
 
 /** Everything that differs per chain: which helper workflow slot it runs
@@ -206,6 +209,7 @@ export const CHAIN_ROUTES: Record<string, {
         [jdProductsAutoimportAccountKeyHeader]: productsTask.accountKey, [jdProductsAutoimportPlanDateHeader]: productsTask.planDate,
         [jdProductsAutoimportSourcesHeader]: productsTask.sources.join(","),
         [jdProductsAutoimportCompletedSourcesHeader]: productsTask.completedSources.join(","),
+        ...(task.scope ? { [autoimportTaskScopeHeader]: task.scope } : {}),
       };
     },
   },
@@ -227,6 +231,7 @@ export const CHAIN_ROUTES: Record<string, {
         [tmallDailyAutoimportAccountKeyHeader]: tmallTask.accountKey, [tmallDailyAutoimportPlanDateHeader]: tmallTask.planDate,
         [tmallDailyAutoimportSourcesHeader]: tmallTask.sources.join(","),
         [tmallDailyAutoimportCompletedSourcesHeader]: tmallTask.completedSources.join(","),
+        ...(task.scope ? { [autoimportTaskScopeHeader]: task.scope } : {}),
         // Required for the worker's own per-request isolatedRequestIdentity
         // re-check (see tmallDailyAutoimportStoreKeyHeader's own docstring).
         [tmallDailyAutoimportStoreKeyHeader]: tmallTask.accountKey,

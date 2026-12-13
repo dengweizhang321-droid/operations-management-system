@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CHAIN_ROUTES } from "../tools/autoimport/scheduler";
-import { jdProductsAutoimportRoute } from "../tools/autoimport/jd-products-runner";
+import { jdProductsAutoimportRoute, parseJdProductsAutoimportTaskHeaders } from "../tools/autoimport/jd-products-runner";
+import { parseTmallDailyAutoimportTaskHeaders } from "../tools/autoimport/tmall-daily-runner";
 
 test("CHAIN_ROUTES: jd_products dispatches to its own autoimport-run route under its own jd-products helper workflow slot", () => {
   const route = CHAIN_ROUTES.jd_products;
@@ -66,4 +67,17 @@ test("CHAIN_ROUTES: jd_logistics, jd_promotion, jd_market and jd_customer_servic
   assert.equal(CHAIN_ROUTES.jd_market?.route, "/jd-market/autoimport-run");
   assert.equal(CHAIN_ROUTES.jd_customer_service?.workflowKey, "jd");
   assert.equal(CHAIN_ROUTES.jd_customer_service?.route, "/jd/customer-service/autoimport-run");
+});
+
+test("CHAIN_ROUTES: only jd_products and tmall_daily forward the task scope, and the runner's parser accepts it", () => {
+  const base = {
+    logicalRunId: "11111111-1111-1111-1111-111111111111", attemptId: "22222222-2222-2222-2222-222222222222",
+    ruleKey: "jd-products-equipment-daily", chain: "jd_products", accountKey: "jd-yiyong-director", planDate: "2026-12-05",
+    sources: ["sku_daily"], completedSources: [], browserGroup: "jd",
+  };
+  const headers = CHAIN_ROUTES.jd_products!.buildHeaders({ ...base, scope: "history" });
+  assert.equal(parseJdProductsAutoimportTaskHeaders(headers!)?.scope, "history");
+  assert.equal(parseJdProductsAutoimportTaskHeaders(CHAIN_ROUTES.jd_products!.buildHeaders(base)!)?.scope, "daily");
+  const tmall = CHAIN_ROUTES.tmall_daily!.buildHeaders({ ...base, chain: "tmall_daily", accountKey: "tmall-yijiu", sources: ["product_daily"], scope: "history" });
+  assert.equal(parseTmallDailyAutoimportTaskHeaders(tmall!)?.scope, "history");
 });
