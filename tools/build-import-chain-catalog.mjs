@@ -108,7 +108,8 @@ export async function buildImportChainCatalog() {
         retry: {
           intervalMinutes: rule.retry.intervalMinutes,
           until: rule.retry.until,
-          maxAttempts: rule.retry.maxAttempts ?? 6,
+          // null = no daily limit; only a missing value takes the backend default.
+          maxAttempts: rule.retry.maxAttempts === undefined ? 6 : rule.retry.maxAttempts,
         },
         sources: [...rule.sources],
         definitionFile: "backend/workflow/autoimport_rules.json",

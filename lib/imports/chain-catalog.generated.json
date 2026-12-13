@@ -269,7 +269,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "flow",
@@ -299,7 +299,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "rolling_window"
@@ -326,7 +326,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "rolling_window"
@@ -353,7 +353,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "rolling_window"
@@ -380,7 +380,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "rolling_window"
@@ -407,7 +407,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "product_master",
@@ -436,7 +436,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "product_master",
@@ -465,7 +465,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "product_master",
@@ -494,7 +494,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "product_master",
@@ -523,7 +523,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "commercial_water_purifier",
@@ -556,7 +556,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "daily_gap"
@@ -583,7 +583,7 @@
       "retry": {
         "intervalMinutes": 60,
         "until": "23:00",
-        "maxAttempts": 6
+        "maxAttempts": null
       },
       "sources": [
         "daily_gap"

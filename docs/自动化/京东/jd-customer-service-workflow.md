@@ -11,7 +11,7 @@
 | 志高商用洗碗机旗舰店 | `jd-cuizhiwang-dengweizhang` | `jd-cs-dishwasher-daily` | 09:45 |
 | 志高切肉机旗舰店 | `jd-maidehao-operator1` | `jd-cs-cutmeat-daily` | 10:05 |
 
-规则定义在 `backend/workflow/autoimport_rules.json`（`chain: "jd_customer_service"`），链路为 `jd_customer_service`，每条规则单一来源 `rolling_window`：固定截至昨天的滚动 30 天导出并按日拆分导入。重试每 60 分钟一次，到 23:00 为止，最多 6 次；`needs_human` 结果不自动重试。
+规则定义在 `backend/workflow/autoimport_rules.json`（`chain: "jd_customer_service"`），链路为 `jd_customer_service`，每条规则单一来源 `rolling_window`：固定截至昨天的滚动 30 天导出并按日拆分导入。重试每 60 分钟一次，到 23:00 为止，不限次数；`needs_human` 结果不自动重试，其中包括已提交密码但未确认登录（`post_submit_unconfirmed`）。
 
 ## 执行路径
 

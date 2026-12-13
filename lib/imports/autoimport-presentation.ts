@@ -92,13 +92,30 @@ export function canRequeueBucket(bucket: AutoimportVisualStatus["bucket"]): bool
   return bucket === "needs_human" || bucket === "failed" || bucket === "partial";
 }
 
-function partialStatus(attempts: number | undefined, maxAttempts: number | undefined): AutoimportVisualStatus {
-  const exhausted = maxAttempts !== undefined && attempts !== undefined && attempts >= maxAttempts;
+/** maxAttempts null = no daily limit. */
+type RetryLimit = number | null | undefined;
+
+function retriesExhausted(attempts: number | undefined, maxAttempts: RetryLimit): boolean {
+  return typeof maxAttempts === "number" && attempts !== undefined && attempts >= maxAttempts;
+}
+
+export function retryLimitLabel(maxAttempts: RetryLimit): string {
+  return typeof maxAttempts === "number" ? `≤${maxAttempts}次` : "不限次数";
+}
+
+/** "3/6", or just "3" when there is no daily limit. */
+export function attemptProgressLabel(attempts: number, maxAttempts: RetryLimit): string {
+  return typeof maxAttempts === "number" ? `${attempts}/${maxAttempts}` : String(attempts);
+}
+
+function partialStatus(attempts: number | undefined, maxAttempts: RetryLimit): AutoimportVisualStatus {
+  const exhausted = retriesExhausted(attempts, maxAttempts);
   return { bucket: "partial", label: exhausted ? "部分完成 · 重试已满" : "部分完成 · 待重试", tone: "warning" };
 }
 
-export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback = 6): AutoimportVisualStatus {
+export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback: RetryLimit = 6): AutoimportVisualStatus {
   if (!item) return { bucket: "not_due", label: "状态待核实", tone: "neutral" };
+  const maxAttempts = item.maxAttempts === undefined ? maxAttemptsFallback : item.maxAttempts;
   if (item.active === false) return { bucket: "disabled", label: "已停用", tone: "neutral" };
   if (item.needsHuman || item.overallStatus === "needs_human") {
     return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
@@ -109,13 +126,12 @@ export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback = 6
   if (item.state === "pending" || item.overallStatus === "pending_claim" || item.overallStatus === "queued") {
     return { bucket: "active", label: "排队待认领", tone: "pending" };
   }
-  if (item.partial) return partialStatus(item.attemptCount, item.maxAttempts ?? maxAttemptsFallback);
+  if (item.partial) return partialStatus(item.attemptCount, maxAttempts);
   if (item.state === "completed") {
     return { bucket: "completed", label: "今日已完成", tone: "success" };
   }
   if (item.state === "failed" || item.overallStatus === "failed" || item.overallStatus === "result_unknown") {
-    const maxAttempts = item.maxAttempts ?? maxAttemptsFallback;
-    const exhausted = (item.attemptCount ?? 0) >= maxAttempts;
+    const exhausted = retriesExhausted(item.attemptCount ?? 0, maxAttempts);
     return { bucket: "failed", label: exhausted ? "失败 · 重试已满" : "失败 · 待重试", tone: "danger" };
   }
   if (item.state === "no_record") {
@@ -128,7 +144,7 @@ export function classifyLogicalRunStatus(
   overallStatus: string,
   finalOutcome?: string | null,
   countedAttempts?: number,
-  maxAttempts?: number,
+  maxAttempts?: RetryLimit,
 ): AutoimportVisualStatus {
   if (overallStatus === "needs_human") return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
   if (overallStatus === "running") return { bucket: "active", label: "执行中", tone: "pending" };
@@ -138,7 +154,7 @@ export function classifyLogicalRunStatus(
   if (overallStatus === "finished" && finalOutcome === "partial") return partialStatus(countedAttempts, maxAttempts);
   if (overallStatus === "finished") return { bucket: "completed", label: "已完成", tone: "success" };
   if (overallStatus === "failed" || overallStatus === "result_unknown") {
-    const exhausted = maxAttempts !== undefined && countedAttempts !== undefined && countedAttempts >= maxAttempts;
+    const exhausted = retriesExhausted(countedAttempts, maxAttempts);
     return { bucket: "failed", label: exhausted ? "失败 · 重试已满" : "失败", tone: "danger" };
   }
   return { bucket: "not_due", label: overallStatus || "未知", tone: "neutral" };

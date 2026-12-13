@@ -104,12 +104,13 @@ test("京东客服自动导入：header 解析只接受 rolling_window 单一来
   assert.equal(parseJdCustomerServiceAutoimportTaskHeaders({ ...headers, [jdCustomerServiceAutoimportLogicalRunIdHeader]: undefined }), null);
 });
 
-test("京东客服自动导入：sessionNeedsHuman 识别 JdLoginGateError 的三个会话级 reason，排除可重试 reason", () => {
+test("京东客服自动导入：sessionNeedsHuman 识别 JdLoginGateError 的四个会话级 reason，排除可重试 reason", () => {
   assert.equal(sessionNeedsHuman(new JdLoginGateError("waiting_login：x 出现验证码或安全验证，需要人工处理", "challenge_present")), true);
   assert.equal(sessionNeedsHuman(new JdLoginGateError("waiting_login：x 本机加密凭据未被平台接受", "credential_rejected")), true);
   assert.equal(sessionNeedsHuman(new JdLoginGateError("waiting_login：x 登录操作受限或过于频繁", "temporarily_locked")), true);
+  assert.equal(sessionNeedsHuman(new JdLoginGateError("waiting_login：x 自动提交后仍未完成登录", "post_submit_unconfirmed")), true);
   // Retryable login-gate reasons must NOT be session-level needs_human.
-  for (const reason of ["surface_pending", "session_absent", "login_form_missing", "login_control_unusable", "post_submit_unconfirmed"] as const) {
+  for (const reason of ["surface_pending", "session_absent", "login_form_missing", "login_control_unusable"] as const) {
     assert.equal(sessionNeedsHuman(new JdLoginGateError(`waiting_login：x ${reason}`, reason)), false, reason);
   }
 });

@@ -207,7 +207,7 @@ def _compute_next_retry_at(run, rule, attempt_count, last_finished_at, today):
         return None
     retry_cfg = rule.get("retry") or {}
     max_attempts = retry_cfg.get("maxAttempts", 6)
-    if attempt_count >= max_attempts or last_finished_at is None:
+    if max_attempts is not None and attempt_count >= max_attempts or last_finished_at is None:
         return None
     interval_minutes = retry_cfg.get("intervalMinutes", 60)
     until_str = retry_cfg.get("until", "23:00")

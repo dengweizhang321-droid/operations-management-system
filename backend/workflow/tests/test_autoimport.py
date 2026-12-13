@@ -770,6 +770,19 @@ class JdMarketRuleTests(TestCase):
         self.assertEqual(retried["sources"], [sources[-1]])
         self.assertEqual(sorted(retried["completedSources"]), sorted(sources[:-1]))
 
+    def test_null_max_attempts_keeps_retrying_until_the_daily_cutoff(self):
+        rules = {"rules": [{**MARKET_RULE, "retry": {**MARKET_RULE["retry"], "maxAttempts": None}}]}
+        attempts = 0
+        for hour in range(11, 23):
+            with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, hour, 0)):
+                claimed = autoimport.tick_and_claim("helper-5791")
+                self.assertIsNotNone(claimed, hour)
+                attempts += 1
+                autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "failed"})
+        self.assertEqual(attempts, 12)
+        with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 23, 0)):
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+
     def test_partial_task_with_no_retries_left_can_be_requeued_and_then_finishes(self):
         rules = {"rules": [{**MARKET_RULE, "retry": {**MARKET_RULE["retry"], "maxAttempts": 1}}]}
         with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):

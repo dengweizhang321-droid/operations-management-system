@@ -17,7 +17,7 @@ export type ChainTodayItem = {
   executionId: string | null; executionMode?: ChainExecutionMode | null; startedAt: string | null; finishedAt: string | null;
   origin?: "autoimport"; partial?: boolean; needsHuman?: boolean;
   ruleKey?: string; chainKey?: string; browserGroup?: string;
-  overallStatus?: string | null; attemptCount?: number; maxAttempts?: number;
+  overallStatus?: string | null; attemptCount?: number; maxAttempts?: number | null;
   heartbeatAt?: string | null; nextRetryAt?: string | null; lastErrorClass?: string; noAutoRetry?: boolean;
   sourceResults?: ChainSourceResult[];
 };
@@ -86,7 +86,7 @@ export function validateTodayStatus(value: ChainTodayResponse): boolean {
       && (i.partial === undefined || typeof i.partial === "boolean")
       && (i.needsHuman === undefined || typeof i.needsHuman === "boolean")
       && (i.attemptCount === undefined || (typeof i.attemptCount === "number" && Number.isInteger(i.attemptCount) && i.attemptCount >= 0))
-      && (i.maxAttempts === undefined || (typeof i.maxAttempts === "number" && Number.isInteger(i.maxAttempts) && i.maxAttempts >= 1))
+      && (i.maxAttempts === undefined || i.maxAttempts === null || (typeof i.maxAttempts === "number" && Number.isInteger(i.maxAttempts) && i.maxAttempts >= 1))
       && (i.noAutoRetry === undefined || typeof i.noAutoRetry === "boolean")
       && (i.sourceResults === undefined || Array.isArray(i.sourceResults))));
 }

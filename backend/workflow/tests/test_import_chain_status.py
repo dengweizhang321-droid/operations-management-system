@@ -529,7 +529,7 @@ class AutoimportTodayStatusTests(TestCase):
         self.assertTrue(item["active"])
         self.assertEqual(item["browserGroup"], "jd")
         self.assertEqual(item["attemptCount"], 0)
-        self.assertEqual(item["maxAttempts"], 6)
+        self.assertIsNone(item["maxAttempts"])  # JD rules have no daily retry limit
         self.assertNotIn("partial", item)
         self.assertNotIn("needsHuman", item)
 

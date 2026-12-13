@@ -13,6 +13,7 @@ import {
 } from "@/lib/imports/chain-status";
 import {
   BUSINESS_STATE_LABELS,
+  attemptProgressLabel,
   browserGroupClass,
   browserGroupLabel,
   canRequeueBucket,
@@ -20,6 +21,7 @@ import {
   isAbnormalBucket,
   matchesBrowserGroupFilter,
   phaseTone,
+  retryLimitLabel,
   shortRunId,
   sourceLabel,
   type AutoimportSummaryBucket,
@@ -62,7 +64,7 @@ function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timez
   if (status.bucket === "active") {
     if (item?.overallStatus === "running" || item?.state === "running") {
       const start = formatChainStatusTime(item?.startedAt, timezone);
-      return `第 ${item?.attemptCount ?? 1}/${item?.maxAttempts ?? rule.retry.maxAttempts} 次 · ${start} 开始（${done}/${total} 项）`;
+      return `第 ${attemptProgressLabel(item?.attemptCount ?? 1, rule.retry.maxAttempts)} 次 · ${start} 开始（${done}/${total} 项）`;
     }
     return "已进入队列 · 等待 10 秒轮询认领";
   }
@@ -75,7 +77,7 @@ function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timez
     return `已暂停并推送钉钉${item?.lastErrorClass ? ` · ${item.lastErrorClass}` : ""}`;
   }
   if (item?.nextRetryAt) {
-    return `第 ${item.attemptCount ?? 0}/${item.maxAttempts ?? rule.retry.maxAttempts} 次失败 · 预计 ${formatChainStatusTime(item.nextRetryAt, timezone)} 重试`;
+    return `第 ${attemptProgressLabel(item.attemptCount ?? 0, rule.retry.maxAttempts)} 次失败 · 预计 ${formatChainStatusTime(item.nextRetryAt, timezone)} 重试`;
   }
   return `失败${item?.lastErrorClass ? ` · ${item.lastErrorClass}` : ""}`;
 }
@@ -332,7 +334,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
                       return <div className={`import-rule-cell ${cellClass}`} key={rule.workflowId}>
                         <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                         <div className="import-cell-progress">{loading && !currentStatus ? `每日 ${rule.scheduleAt}` : progressSummaryText(rule, item, currentStatus?.timezone)}</div>
-                        <div className="import-cell-schedule">每日 {rule.scheduleAt} · {rule.retry.intervalMinutes}m重试至 {rule.retry.until}（≤{rule.retry.maxAttempts}次）</div>
+                        <div className="import-cell-schedule">每日 {rule.scheduleAt} · {rule.retry.intervalMinutes}m重试至 {rule.retry.until}（{retryLimitLabel(rule.retry.maxAttempts)}）</div>
                         <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
                         <div className="import-cell-actions">
                           <button type="button" className="text-button" onClick={() => setSelection({ rule, entityKey: entity.key })}>查看规则与进度 →</button>
@@ -398,7 +400,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
                   <div className="import-timeline-meta">
                     <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
                     <span className="import-mono">{rule.ruleKey}</span>
-                    <span>重试：每{rule.retry.intervalMinutes}m 至 {rule.retry.until}（≤{rule.retry.maxAttempts}次）</span>
+                    <span>重试：每{rule.retry.intervalMinutes}m 至 {rule.retry.until}（{retryLimitLabel(rule.retry.maxAttempts)}）</span>
                   </div>
                 </div>
                 <div className="import-source-bar-wrap">
@@ -480,7 +482,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
             <dl className="import-run-facts">
               <div><dt>规则名称 / 键</dt><dd>{selection.rule.name}<div className="import-mono">{selection.rule.ruleKey}</div></dd></div>
               <div><dt>调度时间（北京时间）</dt><dd>{selection.rule.schedules.map(describeSchedule).join("、")}（每日 {selection.rule.scheduleAt} 自动入队）</dd></div>
-              <div><dt>自动重试策略</dt><dd>间隔 {selection.rule.retry.intervalMinutes} 分钟 · 截止 {selection.rule.retry.until} · 当日最多 {selection.rule.retry.maxAttempts} 次<div className="import-monitor-muted">抢锁放弃冷却 5m 不计次数；超 15m 无心跳自动回收计次数</div></dd></div>
+              <div><dt>自动重试策略</dt><dd>间隔 {selection.rule.retry.intervalMinutes} 分钟 · 截止 {selection.rule.retry.until} · 当日 {retryLimitLabel(selection.rule.retry.maxAttempts)}<div className="import-monitor-muted">抢锁放弃冷却 5m 不计次数；超 15m 无心跳自动回收计次数</div></dd></div>
               <div><dt>并发与单次超时</dt><dd>单次上限 {selectedChain.timeoutMinutes} 分钟<div className="import-monitor-muted">{selectedChain.slotNote}</div></dd></div>
             </dl>
           </section>
@@ -492,7 +494,7 @@ export default function ImportChainRulesView({ currentUser, onOpenQueueRecord, o
             </div>
             <dl className="import-run-facts">
               <div><dt>逻辑运行 ID</dt><dd className="import-mono" title={selectedStatus?.executionId || ""}>{selectedStatus?.executionId ? shortRunId(selectedStatus.executionId) : "今日尚未创建（未到点）"}</dd></div>
-              <div><dt>已尝试次数</dt><dd>{selectedStatus?.attemptCount ?? 0} / {selectedStatus?.maxAttempts ?? selection.rule.retry.maxAttempts} 次</dd></div>
+              <div><dt>已尝试次数</dt><dd>{attemptProgressLabel(selectedStatus?.attemptCount ?? 0, selection.rule.retry.maxAttempts)} 次</dd></div>
               <div><dt>最近开始 / 结束</dt><dd>{selectedStatus?.startedAt ? formatChainStatusTime(selectedStatus.startedAt, currentStatus?.timezone) : "—"} / {selectedStatus?.finishedAt ? formatChainStatusTime(selectedStatus.finishedAt, currentStatus?.timezone) : (selectedStatus?.overallStatus === "running" ? "运行中" : "—")}</dd></div>
               <div><dt>最近心跳 / 下次重试</dt><dd>{selectedStatus?.heartbeatAt ? formatChainStatusTime(selectedStatus.heartbeatAt, currentStatus?.timezone) : "—"} / {selectedStatus?.nextRetryAt ? formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone) : "无"}</dd></div>
             </dl>

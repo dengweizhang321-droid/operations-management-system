@@ -117,7 +117,7 @@ class LockBusyAbandon extends Error {
  * state the shared Chromium profile is in is suspect, so a retry within the
  * same attempt would almost certainly hit the exact same wall (方案.md §3
  * item 5: 验证码/安全验证、店铺身份不一致、`JD_IDENTITY_RATE_LIMIT_MANUAL_ACTION`、
- * 登录闸 challenge/credential/locked 三类). The whole attempt stops
+ * 登录闸 challenge/credential/locked/post-submit 四类). The whole attempt stops
  * immediately -- there is only one source (`rolling_window`) and no "other
  * days" that could meaningfully continue once the session itself is
  * suspect; every remaining day's export/import would just repeat the
@@ -142,10 +142,12 @@ class LockBusyAbandon extends Error {
  *   - `JD_IDENTITY_RATE_LIMIT_MANUAL_ACTION` (tools/jd-customer-service-
  *     export.ts's page-gate: JD's own 601 identity rate limit).
  *   - A login-gate failure (`jdLoginGateReason`) whose reason is
- *     `challenge_present`, `credential_rejected` or `temporarily_locked` --
- *     `surface_pending`/`session_absent`/`login_form_missing`/
- *     `login_control_unusable`/`post_submit_unconfirmed` are all ordinary,
- *     retryable timing/contract issues, not a human-clearable gate.
+ *     `challenge_present`, `credential_rejected`, `temporarily_locked` or
+ *     `post_submit_unconfirmed`. The last one means the password was already
+ *     submitted: JD rules have no daily retry limit, so retrying would submit
+ *     it again every hour. `surface_pending`/`session_absent`/
+ *     `login_form_missing`/`login_control_unusable` submit nothing and stay
+ *     ordinary, retryable timing/contract issues.
  * Everything else -- timeouts, page-not-ready, login-pending, submit-result-
  * unknown, file-content/hash/count mismatches, import/readback errors --
  * falls through to an ordinary (retryable) failure. */
@@ -154,7 +156,8 @@ export function sessionNeedsHuman(error: unknown) {
   if (["PAGE_STORE_IDENTITY_MISMATCH_MANUAL_ACTION", "STORE_REGISTRY_MISMATCH_MANUAL_ACTION",
     "PLAN_STORE_IDENTITY_MISMATCH_MANUAL_ACTION", "JD_IDENTITY_RATE_LIMIT_MANUAL_ACTION"].includes(code)) return true;
   const reason = jdLoginGateReason(error);
-  return reason === "challenge_present" || reason === "credential_rejected" || reason === "temporarily_locked";
+  return reason === "challenge_present" || reason === "credential_rejected" || reason === "temporarily_locked"
+    || reason === "post_submit_unconfirmed";
 }
 
 /** `isJdManualVerifyWindowOpenError` (方案.md §3 item 5's "占不到... Chromium

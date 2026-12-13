@@ -78,7 +78,9 @@ HEARTBEAT_STALE_AFTER = timedelta(minutes=15)
 # ordinary failures all create one) *except* an abandoned one (阻断2 第二轮反审:
 # report_abandon's attempt, error_class="ABANDONED_*", never counts -- see
 # _counted_attempts), so a task that keeps failing or keeps losing its
-# heartbeat cannot retry forever within a single day.
+# heartbeat cannot retry forever within a single day. An explicit
+# "maxAttempts": null means no daily limit: such a rule is bounded only by
+# retry.intervalMinutes and retry.until, and needs_human still stops it.
 DEFAULT_RETRY_MAX_ATTEMPTS = 6
 # 阻断2 第二轮反审: report_abandon (lock-busy, not a failure) used to return the
 # task straight to pending_claim with no delay, so a worker whose poll
@@ -294,7 +296,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
         or not isinstance(retry, dict)
         or not isinstance(retry.get("intervalMinutes"), int) or retry["intervalMinutes"] <= 0
         or not isinstance(retry.get("until"), str) or not re.fullmatch(r"^([01]\d|2[0-3]):[0-5]\d$", retry["until"])
-        or "maxAttempts" in retry and (
+        or retry.get("maxAttempts") is not None and (
             not isinstance(retry.get("maxAttempts"), int) or isinstance(retry.get("maxAttempts"), bool)
             or not 1 <= retry["maxAttempts"] <= 1000
         )
@@ -369,6 +371,11 @@ def _counted_attempts(logical_run_id):
     )
 
 
+def _attempt_limit_reached(rule: dict[str, object], attempt_count: int) -> bool:
+    limit = rule["retry"]["maxAttempts"]
+    return limit is not None and attempt_count >= limit
+
+
 def _retry_budget_exhausted(run: AutomationLogicalRun, rules_by_key: dict[str, dict[str, object]], now: datetime) -> bool:
     """阻断2 (方案.md §5.3): a heartbeat-stale reclaim or an ordinary failure
     both consume this logical run's daily retry budget the same way. Returns
@@ -382,8 +389,7 @@ def _retry_budget_exhausted(run: AutomationLogicalRun, rules_by_key: dict[str, d
         return True
     if now.astimezone(BEIJING).time() >= _parse_hhmm(rule["retry"]["until"]):
         return True
-    attempt_count = _counted_attempts(run.logical_run_id).count()
-    return attempt_count >= rule["retry"]["maxAttempts"]
+    return _attempt_limit_reached(rule, _counted_attempts(run.logical_run_id).count())
 
 
 def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, object]]) -> None:
@@ -502,8 +508,7 @@ def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, objec
             continue
         if current_time >= _parse_hhmm(rule["retry"]["until"]):
             continue
-        attempt_count = _counted_attempts(run.logical_run_id).count()
-        if attempt_count >= rule["retry"]["maxAttempts"]:
+        if _attempt_limit_reached(rule, _counted_attempts(run.logical_run_id).count()):
             if run.overall_status == "failed" and run.plan_summary.get("finalOutcome") != "failed":
                 run.plan_summary = {**run.plan_summary, "finalOutcome": "failed"}
                 run.save(update_fields=["plan_summary", "updated_at"])

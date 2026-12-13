@@ -7,7 +7,7 @@
       "browserGroup": "jd",
       "sources": ["flow", "shop_products", "realtime_inventory", "inventory_snapshot"],
       "schedule": { "kind": "daily", "at": "08:50" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -17,7 +17,7 @@
       "browserGroup": "jd",
       "sources": ["daily_gap"],
       "schedule": { "kind": "daily", "at": "10:40" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -27,7 +27,7 @@
       "browserGroup": "jd",
       "sources": ["daily_gap"],
       "schedule": { "kind": "daily", "at": "10:50" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -45,7 +45,7 @@
         "commercial_grinder_pulverizer"
       ],
       "schedule": { "kind": "daily", "at": "10:30" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -55,7 +55,7 @@
       "browserGroup": "jd",
       "sources": ["rolling_window"],
       "schedule": { "kind": "daily", "at": "09:05" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -65,7 +65,7 @@
       "browserGroup": "jd",
       "sources": ["rolling_window"],
       "schedule": { "kind": "daily", "at": "09:25" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -75,7 +75,7 @@
       "browserGroup": "jd",
       "sources": ["rolling_window"],
       "schedule": { "kind": "daily", "at": "09:45" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -85,7 +85,7 @@
       "browserGroup": "jd",
       "sources": ["rolling_window"],
       "schedule": { "kind": "daily", "at": "10:05" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -95,7 +95,7 @@
       "browserGroup": "jd",
       "sources": ["product_master", "sku_daily", "spu_daily"],
       "schedule": { "kind": "daily", "at": "10:00" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -105,7 +105,7 @@
       "browserGroup": "jd",
       "sources": ["product_master", "sku_daily", "spu_daily"],
       "schedule": { "kind": "daily", "at": "10:06" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -115,7 +115,7 @@
       "browserGroup": "jd",
       "sources": ["product_master", "sku_daily", "spu_daily"],
       "schedule": { "kind": "daily", "at": "10:12" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
@@ -125,7 +125,7 @@
       "browserGroup": "jd",
       "sources": ["product_master", "sku_daily", "spu_daily"],
       "schedule": { "kind": "daily", "at": "10:18" },
-      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 6 },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
     },
     {
