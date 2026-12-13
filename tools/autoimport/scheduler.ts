@@ -1,5 +1,6 @@
 import { readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
+import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
 import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
@@ -592,6 +593,26 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
 
 export type AutoimportScheduler = { stop: () => void };
 
+/** One timer tick. The wake guard sees every tick, including those skipped while
+ * a claim loop is still running, so only real sleep looks like a silence. */
+export function createSchedulerTick(options: {
+  poll: () => Promise<void>; inFlight: InFlightAttempts; wakeGuard: WakeGuard; keepAwake: KeepAwake;
+}) {
+  let running = false;
+  return async () => {
+    const mayClaim = options.wakeGuard.mayClaim();
+    options.keepAwake.set(options.inFlight.size > 0);
+    if (running || !mayClaim) return; // One tick's claim loop at a time (the tasks it started keep running independently).
+    running = true;
+    try {
+      await options.poll();
+    } finally {
+      running = false;
+      options.keepAwake.set(options.inFlight.size > 0);
+    }
+  };
+}
+
 /** Starts the 10-second poller. No-op (returns a stop() that does nothing) when
  * `TERUISI_AUTOIMPORT_POLLER=off`. Must be called from the helper's main thread,
  * after `serveIsolatedHelper` is already listening on `deps.helperPort`. Polls
@@ -599,7 +620,7 @@ export type AutoimportScheduler = { stop: () => void };
  * there is exactly one poller, not one per chain. 并行调度 (方案.md tmall-daily-
  * task-queue-20261205 §3 items 1-3): a tick's claim loop may start several
  * tasks across different browserGroups (up to maxConcurrentTasks at once);
- * `running` here only guards the *claim loop* itself against re-entrancy
+ * createSchedulerTick's `running` only guards the *claim loop* itself against re-entrancy
  * (one tick's claiming must finish, or hit the in-flight cap, before the
  * next tick's `setInterval` fire starts another), never the tasks it
  * started running in the background -- those are tracked by `inFlight`
@@ -611,12 +632,11 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   const backendBaseUrl = deps.backendBaseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000";
   const backoff = newClaimBackoffState();
   const inFlight: InFlightAttempts = new Set();
-  let running = false;
-  const timer = setInterval(() => {
-    if (running) return; // One tick's claim loop at a time (the tasks it started keep running independently).
-    running = true;
-    void pollOnce(deps, backendBaseUrl, backoff, inFlight).finally(() => { running = false; });
-  }, pollIntervalMs);
+  const keepAwake = createKeepAwake({ log: deps.log });
+  const tick = createSchedulerTick({
+    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight), inFlight, wakeGuard: createWakeGuard({ log: deps.log }), keepAwake,
+  });
+  const timer = setInterval(() => { void tick(); }, pollIntervalMs);
   timer.unref?.();
-  return { stop: () => clearInterval(timer) };
+  return { stop: () => { clearInterval(timer); keepAwake.set(false); } };
 }
