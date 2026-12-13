@@ -20,7 +20,7 @@ import {
   type PromotionAdminOptions,
   type PromotionPlatformProbe,
 } from "../tools/tmall-direct-promotion-admin-core";
-import { activeAuditPath } from "../tools/tmall-direct-promotion-export";
+import { activeAuditPath, readPendingTmallDirectPromotionDate } from "../tools/tmall-direct-promotion-export";
 
 const sha = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const RUN = "0f3c2d1e-aaaa-4bbb-8ccc-123456789abc";
@@ -160,6 +160,19 @@ test("inspect：无清单返回 active:null；有清单给出 sha、zip 证据�
     assert.equal(z.active.localZip.sha256, sha("PKzip"));
     await rm(env.activePath);
     assert.deepEqual(await inspectPromotionAudit(common(env)), { ok: true, action: "inspect", storeKey: env.store.storeKey, active: null });
+  } finally { await cleanup(env); }
+});
+
+test("readPendingTmallDirectPromotionDate：有清单给出其日期，没有为 null，坏清单照原样抛错，且不写任何文件", async () => {
+  const env = await setup();
+  try {
+    const before = await snapshot(env.root);
+    assert.equal(await readPendingTmallDirectPromotionDate(env.store, env.audits), "2026-11-16");
+    await writeFile(env.activePath, "{}", "utf8");
+    await assert.rejects(readPendingTmallDirectPromotionDate(env.store, env.audits), /结构或店铺身份无效/);
+    await rm(env.activePath);
+    assert.equal(await readPendingTmallDirectPromotionDate(env.store, env.audits), null);
+    assert.deepEqual(Object.keys(await snapshot(env.root)), Object.keys(before).filter(file => file !== env.activePath));
   } finally { await cleanup(env); }
 });
 

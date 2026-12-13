@@ -122,6 +122,14 @@ test("并行调度: pollOnce claims and runs different browserGroups concurrentl
   assert.equal(inFlight.size, 0);
 });
 
+test("唤醒等待: mayClaim 在 health 读取之后为 false 时，pollOnce 不发 claim 请求", async () => {
+  const { request, calls } = fakeRequest({ healthQueue: [healthBody()], claimQueue: [task({ logicalRunId: "run-jd", browserGroup: "jd" })] });
+  const { deps: schedulerDeps } = deps(request, async () => ({ status: "granted", response: { status: 200, body: {} } }));
+  await pollOnce(schedulerDeps, "http://localhost:3000", newClaimBackoffState(), new Set(), () => false);
+  assert.equal(calls.some(call => call.url.endsWith("/health")), true);
+  assert.equal(calls.some(call => call.url.endsWith("/claim")), false);
+});
+
 test("并行调度 反审 可选2: a new attempt for the same browserGroup is tracked independently of an earlier still-running attempt for that group", async () => {
   // Simulates the backend's own 15-minute heartbeat-stale reclaim returning
   // a logical run to pending_claim while this process's original

@@ -1406,11 +1406,39 @@ class HistoryBackfillTests(TestCase):
 
     def test_backfill_is_not_started_after_the_cutoff_and_expires_with_the_day(self):
         self.finish_daily(self.OLD_DAYS)
-        self.claim(22, 30)  # created here, so first due at 23:30
+        self.claim(21, 50)  # created here, so first due at 22:50
         self.assertIsNone(self.claim(23, 31))
         with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 6, 9, 0)):
             self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
         self.assertEqual((self.history().overall_status, self.history().plan_summary["lastErrorClass"]), ("failed", "expired"))
+
+    def test_backfill_that_could_not_start_before_the_cutoff_is_not_created(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(22, 30)  # first due at 23:30, after the cutoff
+        self.assertIsNone(self.history())
+
+    def test_backfill_reported_as_complete_with_old_gaps_left_counts_as_partial(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        task = self.claim(11, 10)
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 20)):
+            reported = autoimport.report_source(task["logicalRunId"], task["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "imported", "stage": "x", "historyMissingDates": ["2026-11-28"]})
+        self.assertEqual(reported["status"], "partial")
+        self.assertEqual(AutomationModuleResult.objects.get(logical_run_id=task["logicalRunId"], dataset="sku_daily").business_state, "partial")
+
+    def test_backfill_cannot_be_requeued_after_the_cutoff(self):
+        self.finish_daily(self.OLD_DAYS)
+        self.claim(10, 6)
+        task = self.claim(11, 10)
+        self.report(task, 11, 20, {"sku_daily": ("failed", None)}, outcome="failed", error="x")
+        run_id = task["logicalRunId"]
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 23, 31)):
+            with self.assertRaises(WorkflowApiError) as context:
+                autoimport.requeue(run_id)
+        self.assertEqual((context.exception.code, context.exception.status), ("conflict", 409))
+        with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 0)):
+            self.assertEqual(autoimport.requeue(run_id), {"status": "pending_claim"})
 
     def test_rejects_malformed_history_dates(self):
         task = self.claim(10, 0)

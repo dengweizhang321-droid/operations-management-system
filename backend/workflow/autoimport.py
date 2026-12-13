@@ -520,6 +520,10 @@ def _create_history_tasks(now: datetime, today: date, rules: list[dict[str, obje
         if not sources or (run.chain_key, run.subject_key) in existing:
             continue
         not_before = now + timedelta(minutes=rule["retry"]["intervalMinutes"])
+        local_not_before = not_before.astimezone(BEIJING)
+        # A first attempt that could never start today is left to tomorrow's own task.
+        if local_not_before.date() > today or local_not_before.time() >= _parse_hhmm(rule["retry"]["until"]):
+            continue
         try:
             with transaction.atomic():
                 history = AutomationLogicalRun.objects.create(
@@ -1064,6 +1068,10 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
             )
         except AutomationModuleResult.DoesNotExist as error:
             raise WorkflowApiError("来源结果行不存在；claim 授予的来源范围已变化", code="conflict", status=409) from error
+        # During a rolling release an older scheduler may omit the scope header, so a
+        # backfill runs as a daily task and reports yesterday-only completeness.
+        if run.trigger_source == HISTORY_TRIGGER and status in {"imported", "duplicate"} and history_missing_dates:
+            status = "partial"
         succeeded_status = status in {"imported", "duplicate"}
         result.download_status = "succeeded" if succeeded_status else result.download_status
         result.validate_status = "succeeded" if succeeded_status else result.validate_status
@@ -1245,6 +1253,12 @@ def requeue(logical_run_id: str) -> dict[str, object]:
         is_partial = run.overall_status == "finished" and run.plan_summary.get("finalOutcome") == "partial"
         if run.overall_status not in {"needs_human", "failed"} and not is_partial:
             raise WorkflowApiError("只能重新排队处于需人工、失败或部分完成状态的任务", code="conflict", status=409)
+        if run.trigger_source == HISTORY_TRIGGER:
+            rule = next((item for item in load_rules() if item["ruleKey"] == run.plan_summary.get("ruleKey")), None)
+            if rule is None or django_timezone.now().astimezone(BEIJING).time() >= _parse_hhmm(rule["retry"]["until"]):
+                raise WorkflowApiError(
+                    "今天已过该补缺任务的截止时间，剩余日期由明天的任务重新登记", code="conflict", status=409,
+                )
         run.overall_status = "pending_claim"
         run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "noAutoRetry": False}
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])

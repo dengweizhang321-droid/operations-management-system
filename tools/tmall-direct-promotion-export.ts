@@ -455,6 +455,11 @@ async function readAudit(store: TmallStore, directory: string) {
   }
 }
 
+/** Start date of this store's unfinished activity manifest, or null. Read-only. */
+export async function readPendingTmallDirectPromotionDate(store: TmallStore, directory = defaultAuditDirectory) {
+  return (await readAudit(store, path.resolve(directory)))?.audit.startDate ?? null;
+}
+
 async function persistAudit(audit: DirectPromotionAudit, directory: string) {
   audit.updatedAt = new Date().toISOString();
   await mkdir(directory, { recursive: true });

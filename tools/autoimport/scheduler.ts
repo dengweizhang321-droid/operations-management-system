@@ -521,12 +521,14 @@ export type InFlightAttempts = Set<string>;
  * helper hiccup never crashes the helper process. Exported (alongside
  * newClaimBackoffState) so a test can drive exactly one claim loop without
  * waiting out the real 10-second `setInterval` in startAutoimportScheduler. */
-export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState, inFlight: InFlightAttempts) {
+export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: string, backoff: ClaimBackoffState, inFlight: InFlightAttempts, mayClaim: () => boolean = () => true) {
   const log = deps.log ?? (() => undefined);
   try {
     while (inFlight.size < maxConcurrentTasks) {
       const health = await helperHealth(deps);
       if (health.drain) return; // Maintenance drain: never claim during drain, matching the existing n8n protocol.
+      // The machine may have slept during the health read; re-check so a wake never skips the settling wait.
+      if (!mayClaim()) return;
       // 阻断1 (任务指令): while backing off from a prior claim failure, skip the
       // claim call entirely this tick rather than making (and likely failing)
       // another request every 10 seconds.
@@ -633,8 +635,9 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   const backoff = newClaimBackoffState();
   const inFlight: InFlightAttempts = new Set();
   const keepAwake = createKeepAwake({ log: deps.log });
+  const wakeGuard = createWakeGuard({ log: deps.log });
   const tick = createSchedulerTick({
-    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight), inFlight, wakeGuard: createWakeGuard({ log: deps.log }), keepAwake,
+    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim()), inFlight, wakeGuard, keepAwake,
   });
   const timer = setInterval(() => { void tick(); }, pollIntervalMs);
   timer.unref?.();

@@ -376,7 +376,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                     <span className={`import-run-badge is-${visual.tone}`}>{visual.label}</span>
                   </td>
                   <td className="import-mono"><strong>{row.verifiedModuleCount} / {row.moduleResultCount}</strong> 项验真
-                    {row.historyMissingDays ? <small className="import-monitor-muted">旧缺口 {row.historyMissingDays} 天{row.triggerSource === "backfill" ? "待补" : "，另行补采"}</small> : null}
+                    {row.historyMissingDays ? <small className="import-monitor-muted">旧缺口 {row.historyMissingDays} 天{row.triggerSource === "backfill" ? "待补" : ""}</small> : null}
                   </td>
                   <td className="import-mono" title={`含锁忙放弃共 ${row.attemptCount} 条尝试记录`}>
                     {row.countedAttemptCount}{maxAttempts ? ` / ${maxAttempts}` : ""}

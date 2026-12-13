@@ -135,7 +135,7 @@ test("real Tmall runner retains final when spawn fails; SOURCE_NOT_READY does no
   const events: (ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent)[] = [];
   const report = withNeedsHumanAlert<ReportSourceEvent | ReportFinalEvent | ReportAbandonEvent>(runnerTask,
     async event => { events.push(event); }, { spawn: () => { spawns += 1; throw new Error("fake failure"); }, log: () => {} });
-  const deps = { root: process.cwd(), store, report, heartbeat: async () => {},
+  const deps = { root: process.cwd(), store, report, heartbeat: async () => {}, pendingPromotionDate: async () => null,
     ensureSession: async () => ({ ok: true as const, status: "authenticated" as const, authentication: "existing_session" as const, storeKey: store.storeKey, shopName: store.shopName }),
     fetchCoverage: async () => ({ productDailyDates: [], promotionDates: [] }),
     closeBrowser: async () => ({ ok: true, status: "closed" }) as never };
