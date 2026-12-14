@@ -1,7 +1,9 @@
 "use client";
 
 import { useRef, useState, type ReactNode } from "react";
-import Markdown from "react-markdown";
+import { renderAnalysis } from "./ai-codex-analysis";
+import type { PiFile } from "./ai-pi-agent-view";
+import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
@@ -42,7 +44,8 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   );
 }
 
-function TableBlock({ children }: { children?: ReactNode }) {
+function TableBlock({ children, expand }: { children?: ReactNode; expand?: boolean }) {
+  const dialog = useRef<HTMLDialogElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
   const [copied, setCopied] = useState(false);
   const copyTsv = async () => {
@@ -62,6 +65,11 @@ function TableBlock({ children }: { children?: ReactNode }) {
   return (
     <div className="ai-workbench-table-wrap">
       <div className="ai-workbench-table-tools">
+        {expand && <button type="button" className="ai-table-copy-btn" onClick={() => dialog.current?.showModal()}>放大表格</button>}
+        {expand && <dialog ref={dialog} className="cx-table-dialog">
+          <button type="button" className="ai-table-copy-btn" onClick={() => dialog.current?.close()}>关闭</button>
+          <TableBlock>{children}</TableBlock>
+        </dialog>}
         <button type="button" className="ai-table-copy-btn" onClick={() => void copyTsv()}>
           {copied ? "已复制表格（可粘贴 Excel）" : "复制表格"}
         </button>
@@ -73,24 +81,46 @@ function TableBlock({ children }: { children?: ReactNode }) {
   );
 }
 
-export default function AiMarkdown({ content, partial = false }: { content: string; partial?: boolean }) {
+export type CodexMarkup = { files: PiFile[]; open: (file: PiFile) => void };
+
+function localLink(href: string | undefined, children: ReactNode, codex: CodexMarkup) {
+  const raw = (href ?? "").replace(/^sandbox:/, "");
+  if (/^https?:\/\//i.test(raw)) return <a href={raw} target="_blank" rel="noopener noreferrer">{children}</a>;
+  let path: string;
+  try { path = decodeURIComponent(raw); } catch { return <span>{children}</span>; }
+  const name = path.replace(/^(?:\/workspace\/outputs\/|\/mnt\/data\/|outputs\/|\.\/)/, "");
+  if (!name || /(^|\/)\.\.?(\/|$)|[\\?#:]|^\//.test(name)) return <span>{children}</span>;
+  const matches = codex.files.filter(f => {
+    const source = (f.manifest as {sourcePath?:unknown} | null)?.sourcePath;
+    return f.fileName === name || source === name || source === path;
+  });
+  return matches.length === 1 ? <button type="button" className="cx-inline-file" onClick={() => codex.open(matches[0]!)}>{children}</button> : <span>{children}</span>;
+}
+
+export default function AiMarkdown({ content, partial = false, codex }: { content: string; partial?: boolean; codex?: CodexMarkup }) {
   return (
     <div className="ai-workbench-markdown">
       <Markdown
         remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough]}
         skipHtml
+        urlTransform={url => codex && url.startsWith("sandbox:/") ? url : defaultUrlTransform(url)}
         components={{
-          table: ({ children }) => <TableBlock>{children}</TableBlock>,
+          table: ({ children }) => <TableBlock expand={!!codex && !partial}>{children}</TableBlock>,
           pre: ({ children }) => {
             const first = Array.isArray(children) ? children[0] : children;
             if (first && typeof first === "object" && "props" in first) {
               const codeProps = (first as { props?: { className?: string; children?: ReactNode } }).props;
+              if (codex && codeProps?.className === "language-analysis") {
+                if (partial) return <span className="ai-workbench-stage">正在整理图表…</span>;
+                const analysis = renderAnalysis(extractText(codeProps.children));
+                if (analysis) return analysis;
+              }
               return <CodeBlock className={codeProps?.className}>{codeProps?.children}</CodeBlock>;
             }
             return <pre>{children}</pre>;
           },
-          a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
-          img: ({ alt }) => <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
+          a: ({ href, children }) => codex ? localLink(href, children, codex) : <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+          img: ({ alt, src }) => codex ? localLink(typeof src === "string" ? src : "", alt || "查看图片", codex) : <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
         }}
       >
         {visibleAiMarkdown(content, partial)}

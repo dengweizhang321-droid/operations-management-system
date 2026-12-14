@@ -68,8 +68,8 @@ function Symbol({ name }: { name: "spark" | "plus" | "chat" | "arrow" | "stop" |
   return <svg width="16" height="16" viewBox="0 0 24 24" fill={name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
-export function AiMarkdown({ content, partial = false }: { content: string; partial?: boolean }) {
-  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} /></Suspense>;
+export function AiMarkdown({ content, partial = false, codex }: { content: string; partial?: boolean; codex?: import("./ai-markdown").CodexMarkup }) {
+  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} codex={codex} /></Suspense>;
 }
 
 function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; live?: boolean }) {
