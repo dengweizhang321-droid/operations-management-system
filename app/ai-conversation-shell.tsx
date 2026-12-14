@@ -240,7 +240,8 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                     if (entry.mode === "agent" && !owner) {
                       try { localStorage.setItem(`ai-pi-v1:${email}:session`, entry.id); } catch { /* ignore */ }
                     } else {
-                      owner?.onOpen(entry.id);
+                      // The composer can change without republishing the sidebar (e.g. staged files).
+                      registered[entry.mode]?.read().onOpen(entry.id);
                     }
                     onMode(entry.mode);
                     setHistoryOpen(false);

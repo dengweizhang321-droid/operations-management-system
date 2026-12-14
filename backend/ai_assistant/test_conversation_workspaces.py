@@ -95,7 +95,8 @@ class WorkspaceTests(TestCase):
         a = self.ask("recover")
         with patch("ai_assistant.provider.turn", side_effect=AssertionError("must not call model")):
             result = chat.messages({"clientRequestId": "recover", "workspaceModule": "sales"}, self.owner)
-        self.assertEqual(result["request"], {"status": "succeeded", "conversationId": a["conversationId"], "assistantMessageId": a["assistantMessageId"]})
+        self.assertEqual(result["request"], {"dispatchState": "not_sent", "cancelRequested": False,
+            "status": "succeeded", "conversationId": a["conversationId"], "assistantMessageId": a["assistantMessageId"]})
         with self.assertRaises(AiError):
             chat.messages({"clientRequestId": "recover", "workspaceModule": "sales"}, self.other)
 

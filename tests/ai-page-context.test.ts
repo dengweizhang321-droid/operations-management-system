@@ -104,6 +104,6 @@ test("chat route validates page context and workflow injects it outside the user
   const workflow = readFileSync("backend/ai_assistant/chat.py", "utf8");
   assert.match(route, /normalizeAiPageContext\(payload\.pageContext\)/);
   assert.match(workflow, /<page_context>/);
-  assert.match(workflow, /prompt = text\(body\["message"\]/);
+  assert.match(workflow, /prompt = text\(raw_message, "消息", 12000\)/);
   assert.match(workflow, /shortcut/);
 });

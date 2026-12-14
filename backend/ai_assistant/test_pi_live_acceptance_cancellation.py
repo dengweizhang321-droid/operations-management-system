@@ -44,7 +44,10 @@ class CancellationTransportTests(SimpleTestCase):
             with self.assertRaises(transport.CancellationCheckError) as caught:
                 transport.bounded_json(URL, {}, timeout=1)
         self.assertEqual(caught.exception.code, "ai_cancellation_check_unavailable")
-        self.assertEqual(caught.exception.diagnostics, {"adapterVersion":transport.PROVIDER_ADAPTER_VERSION,
+        diagnostics = dict(caught.exception.diagnostics)
+        timings = diagnostics.pop("timingsMs")
+        self.assertTrue(timings and all(value >= 0 for value in timings.values()))
+        self.assertEqual(diagnostics, {"appStatus": 503, "adapterVersion":transport.PROVIDER_ADAPTER_VERSION,
             "stage":"cancel_preflight", "reason":"database_capacity", "requestStarted":False,"sqlState":"53300"})
         self.assertNotIn("PRIVATE", str(caught.exception))
         client.request.assert_not_called();sock.connect.assert_not_called();sock.close.assert_called()

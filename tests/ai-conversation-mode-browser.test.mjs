@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { browserPath } from "./ai-browser-path.mjs";
 import { chromium } from "playwright-core";
 
 function bootstrapFixture() {
@@ -37,21 +38,22 @@ test("Chat/Agent preserves running controllers and restores completed results an
     const css = (await Promise.all(["app/ai-chat-workbench.css", "app/ai-pi-agent.css"].map(p => readFile(p, "utf8")))).join("\n");
     const html = `<!doctype html><meta charset="utf-8"><title>AI 对话 Chat / Agent · 合成验证</title><style>:root{--color-brand:#2c5b43;--color-border-default:#dce5df;--color-text-secondary:#52655a;--color-text-primary:#354c3d;--color-text-muted:#829087;--color-bg-surface:#fff;--color-text-inverse:#fff}body{margin:0;font:14px system-ui,"Microsoft YaHei",sans-serif}#root{height:800px;display:flex}${css}</style><div id="root"></div><script>(${bootstrapFixture.toString()})();${bundle.outputFiles[0].text}</script>`;
     await writeFile(path.join(directory, "index.html"), html);
-    browser = await chromium.launch({ executablePath: process.env.PI_TEST_BROWSER || "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+    browser = await chromium.launch({ executablePath: browserPath, headless: true });
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
+    page.setDefaultTimeout(5000);
     const errors = []; page.on("pageerror", error => errors.push(error.message));
     await page.goto(pathToFileURL(path.join(directory, "index.html")).href);
     await page.getByLabel("输入 AI 问题").fill("保留的普通对话草稿");
-    await page.getByRole("button", { name: "Agent", exact: true }).click();
-    await page.getByRole("button", { name: "＋ 新对话" }).click();
+    await page.getByRole("button", { name: "智能体", exact: true }).click();
+    await page.getByRole("button", { name: "新建对话" }).click();
     await page.locator(".ai-unified-header").getByText("合成报告", { exact: true }).waitFor();
-    await page.getByLabel("Agent 任务", { exact: true }).fill("生成合成报告");
+    await page.getByLabel("智能体任务", { exact: true }).fill("生成合成报告");
     await page.getByRole("button", { name: "发送任务", exact: true }).click();
     await page.waitForFunction(() => window.fixture.posts === 1);
-    await page.getByRole("button", { name: "Chat", exact: true }).click();
+    await page.getByRole("button", { name: "对话", exact: true }).click();
     assert.equal(await page.getByLabel("输入 AI 问题").inputValue(), "保留的普通对话草稿");
-    await page.getByRole("button", { name: "Agent", exact: true }).click();
+    await page.getByRole("button", { name: "智能体", exact: true }).click();
     await page.evaluate(() => {
       const f = window.fixture; f.operations[0].status = "succeeded"; f.holdEvents = true;
       f.files = [{ id: "new-file", operationId: "op1", fileName: "本轮报告.xlsx", direction: "output", sizeBytes: 8000, sha256: "a".repeat(64) }, { id: "old-file", operationId: "old-op", fileName: "旧轮报告.xlsx", direction: "output", sizeBytes: 6000, sha256: "b".repeat(64) }];
@@ -64,12 +66,12 @@ test("Chat/Agent preserves running controllers and restores completed results an
     assert.equal(await page.locator(".ai-pi-completed").getByRole("link", {name:"本轮报告.xlsx"}).count(), 1);
     assert.equal(await page.locator(".ai-pi-completed").getByRole("link", {name:"旧轮报告.xlsx"}).count(), 0);
     await page.evaluate(() => { window.fixture.holdEvents = false; for (const release of window.eventResolvers ?? []) release(); window.eventResolvers = []; });
-    try { await page.getByRole("button", {name:"查看分析结果",exact:true}).waitFor({timeout:5000}); }
+    try { await page.getByRole("button", {name:"跳至结论",exact:true}).waitFor({timeout:5000}); }
     catch (error) { console.log(await page.evaluate(() => ({body:document.body.innerText.slice(-1800),events:window.fixture.events.length,hold:window.fixture.holdEvents,resolvers:window.eventResolvers?.length,errors:document.querySelector('[role=alert]')?.textContent}))); throw error; }
     try { await page.waitForFunction(() => { const e=document.querySelector('.ai-pi .ai-workbench-scroll');return e.scrollHeight-e.scrollTop-e.clientHeight<10; }, {timeout:5000}); }
     catch (error) { console.log(await page.locator('.ai-pi .ai-workbench-scroll').evaluate(e => ({top:e.scrollTop,height:e.scrollHeight,client:e.clientHeight,css:getComputedStyle(e).overflowY}))); throw error; }
-    await page.getByRole("button", {name:"Chat",exact:true}).click();
-    await page.getByRole("button", {name:"Agent",exact:true}).click();
+    await page.getByRole("button", {name:"对话",exact:true}).click();
+    await page.getByRole("button", {name:"智能体",exact:true}).click();
     assert.equal(await page.evaluate(() => window.fixture.posts), 1);
     assert.equal(await page.evaluate(() => window.chatMounts), 1);
     assert.deepEqual(errors, []);
@@ -83,12 +85,12 @@ test("Chat/Agent preserves running controllers and restores completed results an
       const review = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
       await review.goto(pathToFileURL(process.env.PI_KEEP_MODE_HTML).href);
       await review.locator(".ai-unified-header").getByText(demoSession.title, { exact: true }).waitFor();
-      const composer = review.getByLabel("Agent 任务", { exact: true });
+      const composer = review.getByLabel("智能体任务", { exact: true });
       const originalBox = await composer.boundingBox();
       assert.ok(originalBox && originalBox.y + originalBox.height < 1000);
-      await review.getByText("技能与上下文", { exact: false }).click();
+      await review.getByRole("button", {name:"/技能"}).click();
       assert.ok(Math.abs((await composer.boundingBox()).y - originalBox.y) < 2, "Opening tools must not push the composer out of view");
-      await review.getByText("技能与上下文", { exact: false }).click();
+      await review.getByRole("button", {name:"/技能"}).click();
       await review.screenshot({ path: `${process.env.PI_KEEP_MODE_HTML}.png`, fullPage: true });
       await review.setViewportSize({ width: 390, height: 844 });
       const narrowBox = await composer.boundingBox();

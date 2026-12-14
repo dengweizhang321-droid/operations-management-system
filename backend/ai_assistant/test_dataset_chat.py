@@ -81,6 +81,8 @@ class DatasetChatTests(TestCase):
                     self.assertIn("describe_system_datasets", canonical(last_body["tools"]))
                     first_body = http.call_args_list[0].args[1]
                     system = first_body.get("system") or first_body["messages"][0]["content"]
+                    if isinstance(system, list):
+                        system = "".join(part["text"] for part in system)
                     self.assertIn("querySchema", system)
                     self.assertIn("不将单页求和作为总计", system)
                     self.assertEqual(result["outcome"], "answered")

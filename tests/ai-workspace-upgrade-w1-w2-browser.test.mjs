@@ -4,9 +4,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { browserPath } from "./ai-browser-path.mjs";
 import { chromium } from "playwright-core";
 
 function createUpgradeFixtureServer() {
+  // The in-memory demo has no sessions after a page reload.
+  localStorage.removeItem("ai-pi-v1:qa@example.invalid:session");
+  localStorage.removeItem("ai-pi-v1:qa@example.invalid:pending");
+  localStorage.removeItem("ai-conversation-mode:qa@example.invalid");
   const models = [
     { id: "m-vision", name: "OpenCode Go", protocol: "anthropic", modelType: "vision", modelName: "claude-sonnet", isDefault: true, supportedThinkingLevels: ["off", "low", "medium", "high"] },
     { id: "m-text", name: "特能志 · 文本分析", protocol: "openai_compatible", modelType: "text", modelName: "text-only", isDefault: false, supportedThinkingLevels: ["off"] },
@@ -103,6 +108,7 @@ function createUpgradeFixtureServer() {
       "c-demo-2": [],
     },
     piSessions: [],
+    operations: {},
     piFilesBySession: {},
     piEventsBySession: {},
   });
@@ -132,7 +138,7 @@ function createUpgradeFixtureServer() {
       const items = q
         ? f.conversations.filter((c) => c.title.includes(q) || (f.messagesByConv[c.id] || []).some((m) => m.content.includes(q)))
         : f.conversations;
-      return json({ items, models, pagination: { page: 1, pageSize: 30, total: items.length, returned: items.length, truncated: false, hasMore: false } });
+      return json({ items, models, skills: [{ id: "sales", name: "销售复盘" }], pagination: { page: 1, pageSize: 30, total: items.length, returned: items.length, truncated: false, hasMore: false } });
     }
     if (p === "/api/ai/conversations" && method === "PATCH") {
       const target = f.conversations.find((c) => c.id === body.conversationId) || f.conversations[0];
@@ -205,7 +211,7 @@ function createUpgradeFixtureServer() {
     if (piSessionMatch && method === "GET") {
       const sid = piSessionMatch[1];
       const session = f.piSessions.find((s) => s.id === sid) || f.piSessions[0];
-      return json({ session, operations: [], files: f.piFilesBySession[sid] || [] });
+      return json({ session, operations: f.operations[sid] || [], files: f.piFilesBySession[sid] || [] });
     }
     if (piSessionMatch && method === "PATCH") {
       const sid = piSessionMatch[1];
@@ -219,19 +225,26 @@ function createUpgradeFixtureServer() {
       const file = { id: `pf-${++seq}`, clientRequestId: body.clientRequestId, fileName: body.fileName, mimeType: body.mimeType, sizeBytes: Math.round(body.base64.length * 0.75), sha256: "c".repeat(64), direction: "input" };
       (f.piFilesBySession[sid] ||= []).push(file);
       f.piFiles.push(body);
+      if (f.loseNextUpload) {
+        f.loseNextUpload = false;
+        throw Error("模拟上传已接收，响应丢失");
+      }
       return json({ file }, 201);
     }
     const piMsgMatch = /^\/api\/ai\/pi\/sessions\/([^/]+)\/messages$/.exec(p);
     if (piMsgMatch && method === "POST") {
       const sid = piMsgMatch[1];
       f.piMessages.push({ sid, ...body });
+      const operation = { id: "op-" + (++seq), kind: "prompt", status: "succeeded", clientRequestId: body.clientRequestId };
+      (f.operations[sid] ||= []).unshift(operation);
+      const first = f.piEventsBySession[sid]?.length || 0;
       (f.piEventsBySession[sid] ||= []).push(
-        { eventSeq: 1, operationId: "op-1", type: "user_message", data: { text: body.message }, createdAt: now },
-        { eventSeq: 2, operationId: "op-1", type: "assistant_message", data: { text: "已自动创建 Agent 环境并接收附带文件（合成演示）。" }, createdAt: now },
+        { eventSeq: first + 1, operationId: operation.id, type: "user_message", data: { text: body.message }, createdAt: now },
+        { eventSeq: first + 2, operationId: operation.id, type: "assistant_message", data: { text: "已自动创建 Agent 环境并接收附带文件（合成演示）。" }, createdAt: now },
       );
       const session = f.piSessions.find((s) => s.id === sid);
       if (session) session.latestOperationStatus = "succeeded";
-      return json({ session, operation: { id: "op-1", kind: "prompt", status: "succeeded", clientRequestId: body.clientRequestId } }, 202);
+      return json({ session, operation }, 202);
     }
     if (/^\/api\/ai\/pi\/sessions\/[^/]+\/events$/.test(p)) {
       const sid = p.split("/")[5];
@@ -267,6 +280,7 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
     const bundle = await build({
       stdin: { contents: entry, resolveDir: process.cwd(), loader: "tsx" },
       bundle: true,
+      minify: true,
       write: false,
       platform: "browser",
       format: "iife",
@@ -279,16 +293,17 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
       "app/ai-pi-agent.css",
     ].map((p) => readFile(p, "utf8")))).join("\n");
     const banner = process.env.AI_UPGRADE_PREVIEW_HTML
-      ? `<div style="padding:6px 16px;font:12px system-ui,'Microsoft YaHei',sans-serif;color:#274a37;background:#ebf4ee;border-bottom:1px solid #d3e2d8;display:flex;justify-content:space-between;align-items:center"><span><strong>AI 对话工作台升级方案预览（Wave 1 + Wave 2）</strong> · 合成演示数据 · 不连接正式数据库或付费模型</span><span>支持 file:/// 双击离线体验全部交互</span></div>`
+      ? `<div style="padding:6px 16px;font:12px system-ui,'Microsoft YaHei',sans-serif;color:#274a37;background:#ebf4ee;border-bottom:1px solid #d3e2d8;display:flex;justify-content:space-between;align-items:center"><span><strong>AI 对话与智能体 · 会话、附件、技能和提示词</strong> · 合成演示数据 · 不连接正式数据库或付费模型</span><span>离线演示 · 刷新后重置模拟数据</span></div>`
       : "";
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 对话工作台升级预览（Wave 1 + Wave 2）</title><style>html,body{height:100%;margin:0;background:#f5f8f6;font:14px system-ui,"Microsoft YaHei",sans-serif}body{display:flex;flex-direction:column}#root{flex:1;min-height:0;display:flex}${css}</style></head><body>${banner}<div id="root"></div><script>(${createUpgradeFixtureServer.toString()})();${bundle.outputFiles[0].text}</script></body></html>`;
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 助理交互验证</title><style>html,body{height:100%;margin:0;background:#f5f8f6;font:14px system-ui,"Microsoft YaHei",sans-serif}body{display:flex;flex-direction:column}#root{flex:1;min-height:0;display:flex}${css}</style></head><body>${banner}<div id="root"></div><script>(${createUpgradeFixtureServer.toString()})();${bundle.outputFiles[0].text}</script></body></html>`;
 
     const targetHtml = process.env.AI_UPGRADE_PREVIEW_HTML || path.join(dir, "index.html");
     await mkdir(path.dirname(targetHtml), { recursive: true });
     await writeFile(targetHtml, html, "utf8");
 
-    browser = await chromium.launch({ executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+    browser = await chromium.launch({ executablePath: browserPath, headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 920 } });
+    page.setDefaultTimeout(5000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
 
@@ -296,10 +311,12 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
     await page.locator(".ai-unified-header").getByText("11月品类毛利复盘", { exact: true }).waitFor();
 
     // 1. 工具时间线与缓存命中详情展示
-    await page.locator(".ai-tool-timeline").getByText(/本次查询依据 · 2 项工具/).click();
+    await page.locator(".ai-tool-timeline").getByText(/已查阅 2 项数据/).click();
     await page.locator(".ai-tool-steps-list").getByText("2026-11-01~2026-11-30 · 平台:京东,天猫").waitFor();
-    await page.locator(".ai-workbench-execution summary").click();
-    await page.locator(".ai-workbench-execution").getByText(/14,200/).waitFor();
+    await page.locator("[data-exec-toggle]").click();
+    await page.locator(".ai-exec-pop").getByText(/14,200/).waitFor();
+
+    await page.keyboard.press("Escape");
 
     // 2. 右侧 Artifacts / Canvas 图表画布与报告画布
     await page.getByRole("button", { name: "图表/画布" }).click();
@@ -308,7 +325,7 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
     await page.locator(".ai-artifact-canvas .ai-canvas-legend").getByText("切肉机").waitFor();
     await page.getByRole("button", { name: "关闭画布" }).click();
 
-    await page.getByRole("button", { name: "画布阅读" }).click();
+    await page.getByRole("button", { name: "右侧展开" }).click();
     await page.locator(".ai-artifact-canvas").getByRole("button", { name: "导出 HTML" }).waitFor();
     await page.getByRole("button", { name: "关闭画布" }).click();
 
@@ -322,9 +339,9 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
 
     // 4. 斜杠命令 /review 与 @ 业务引用
     const chatBox = page.getByLabel("输入 AI 问题");
-    await chatBox.fill("/review");
-    await page.locator(".ai-composer-mentions").getByText("/review 经营复盘模式").waitFor();
-    await chatBox.press("Enter");
+    await page.getByRole("button", { name: /提示词：通用助理/ }).click();
+    await page.getByRole("radio", { name: /经营复盘/ }).click();
+    await page.getByRole("button", { name: "应用", exact: true }).click();
     await page.getByRole("button", { name: /提示词：经营复盘/ }).waitFor();
 
     await chatBox.fill("请对比 @库存");
@@ -333,8 +350,8 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
     assert.match(await chatBox.inputValue(), /【库存健康与补货范围】/);
 
     // 5. 纯文本模型识图防呆条 + 一键切换视觉模型
-    await page.locator(".ai-composer-bar .ai-workbench-model .searchable-select-trigger").click();
-    await page.getByRole("option", { name: "特能志 · 文本分析" }).click();
+    await page.locator(".ai-composer-model-thinking-trigger:visible").click();
+    await page.getByRole("radio", { name: /特能志 · 文本分析/ }).click();
     await page.evaluate(() => {
       const c = document.createElement("canvas"); c.width = 40; c.height = 40;
       const bin = atob(c.toDataURL("image/png").split(",")[1]);
@@ -346,19 +363,25 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
     });
     await page.locator(".ai-vision-guard-bar").waitFor();
     await page.getByRole("button", { name: /切换至「OpenCode Go · 视觉」/ }).click();
-    assert.equal(await page.locator(".ai-vision-guard-bar").count(), 0);
+    await page.locator(".ai-vision-guard-bar").waitFor({ state: "detached" });
 
     // 6. 对话内「记入记忆」快捷写入
-    await page.getByRole("button", { name: "记入记忆" }).first().click();
-    await page.getByRole("dialog", { name: "保存为全局记忆" }).getByRole("button", { name: "确认写入记忆" }).click();
+    await page.getByRole("button", { name: "记住这条" }).first().click();
+    await page.getByRole("dialog", { name: "保存为个人记忆" }).getByRole("button", { name: "确认保存" }).click();
     await page.waitForFunction(() => window.upgradeFixture.memories.length === 1);
 
     // 7. 切至 Agent 空态：无需先建环境，直接拖拽图片 + 发消息自动串联建环境/上传/发送，且菜单支持 Esc
-    await page.getByRole("button", { name: "Agent", exact: true }).click();
-    await page.locator(".ai-pi").getByRole("button", { name: /技能与上下文/ }).click();
-    await page.getByRole("dialog", { name: "技能与上下文" }).waitFor();
+    await page.getByRole("button", { name: "智能体", exact: true }).click();
+    const task = page.getByLabel("智能体任务", { exact: true });
+    await task.fill("请分析附件里的销量");
+    await page.locator(".ai-pi").getByRole("button", { name: "/技能" }).click();
+    await page.getByRole("listbox", { name: "技能与快捷指令" }).waitFor();
     await page.keyboard.press("Escape");
-    assert.equal(await page.getByRole("dialog", { name: "技能与上下文" }).count(), 0);
+    assert.equal(await page.getByRole("listbox", { name: "技能与快捷指令" }).count(), 0);
+    assert.equal(await task.inputValue(), "请分析附件里的销量");
+    await page.locator(".ai-pi [data-slash-trigger]").click();
+    await page.getByRole("option", {name:/Excel 报告生成/}).click();
+    assert.equal(await task.inputValue(), "/skill:excel-report 请分析附件里的销量");
 
     await page.evaluate(() => {
       const c = document.createElement("canvas"); c.width = 40; c.height = 40;
@@ -370,10 +393,40 @@ test("Wave 1 + Wave 2 AI workspace upgrades work end-to-end under file:///", { t
       document.querySelector(".ai-pi .ai-workbench-conversation").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
     });
     await page.locator(".ai-pi .ai-composer-image-item").getByText("零门槛附件.png").waitFor();
-    await page.getByLabel("Agent 任务", { exact: true }).fill("自动建环境并分析附件");
+    await page.getByLabel("智能体任务", { exact: true }).fill("自动建环境并分析附件");
     await page.getByRole("button", { name: "发送任务", exact: true }).click();
     await page.waitForFunction(() => window.upgradeFixture.piCreated.length === 1 && window.upgradeFixture.piFiles.length === 1 && window.upgradeFixture.piMessages.length === 1);
 
+    const sent = await page.evaluate(() => {
+      const f = window.upgradeFixture;
+      const message = f.piMessages[0];
+      return { files: message.fileIds, uploaded: f.piFilesBySession[message.sid].map(file => file.id) };
+    });
+    assert.equal(sent.uploaded.length, 1);
+    assert.deepEqual(sent.files, sent.uploaded);
+
+    // A lost upload response must be reconciled by id, without resending either request.
+    await page.reload();
+    await page.getByRole("button", { name: "智能体", exact: true }).click();
+    await page.waitForFunction(() => window.upgradeFixture.piCreated.length === 0);
+    await page.evaluate(() => { window.upgradeFixture.loseNextUpload = true; });
+    await page.locator('.ai-pi input[type="file"]:not([accept])').setInputFiles({
+      name: "retry.csv", mimeType: "text/csv", buffer: Buffer.from("sku,units\nA,2"),
+    });
+    await page.locator(".ai-pi .ai-composer-chip-btn").filter({hasText:"待上传"}).waitFor();
+    await task.fill("核对数量");
+    const send = page.getByRole("button", { name: "发送任务", exact: true });
+    await send.click();
+    await page.waitForFunction(() => window.upgradeFixture.piFiles.length === 1);
+    await page.locator(".ai-pi .ai-composer-chip-btn").filter({hasText:"待上传"}).waitFor({state:"detached"});
+    assert.equal(await page.evaluate(() => window.upgradeFixture.piMessages.length), 0);
+    await send.click();
+    await page.waitForFunction(() => window.upgradeFixture.piMessages.length === 1);
+    assert.equal(await page.evaluate(() => window.upgradeFixture.piFiles.length), 1);
+    assert.deepEqual(await page.evaluate(() => {
+      const f = window.upgradeFixture, m = f.piMessages[0];
+      return m.fileIds.length === 1 && m.fileIds[0] === f.piFilesBySession[m.sid][0].id;
+    }), true);
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

@@ -127,7 +127,7 @@ test("Pi event transport preserves complete large UTF-8 replies within its indep
 });
 
 test("Pi route files expose only the intended passive GET and explicit POST", async () => {
-  const routes = { "skills": ["GET"], "sessions": ["GET", "POST"], "sessions/[id]": ["GET"], "sessions/[id]/messages": ["POST"], "sessions/[id]/events": ["GET"], "sessions/[id]/abort": ["POST"], "sessions/[id]/files": ["POST"], "sessions/[id]/workspace": ["GET", "POST"], "files/[id]": ["GET"], "files/[id]/content": ["GET"], "operations/[id]/evidence": ["GET"], "operations/[id]/stages": ["GET"], "operations/[id]/feedback": ["GET", "POST"], "operations/[id]/feedback/[fid]/withdraw": ["POST"] };
+  const routes = { "skills": ["GET"], "sessions": ["GET", "POST"], "sessions/[id]": ["GET", "PATCH"], "sessions/[id]/messages": ["POST"], "sessions/[id]/events": ["GET"], "sessions/[id]/abort": ["POST"], "sessions/[id]/files": ["POST"], "sessions/[id]/workspace": ["GET", "POST"], "files/[id]": ["GET"], "files/[id]/content": ["GET"], "operations/[id]/evidence": ["GET"], "operations/[id]/stages": ["GET"], "operations/[id]/feedback": ["GET", "POST"], "operations/[id]/feedback/[fid]/withdraw": ["POST"] };
   for (const [path, methods] of Object.entries(routes)) {
     const source = await readFile(`app/api/ai/pi/${path}/route.ts`, "utf8");
     assert.deepEqual([...source.matchAll(/export const (\w+) = forwardAiRequest/g)].map(match => match[1]), methods);

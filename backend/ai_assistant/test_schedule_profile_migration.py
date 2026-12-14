@@ -31,6 +31,15 @@ class ScheduleProfileMigrationTests(SimpleTestCase):
             connections.databases[alias] = {**copy.deepcopy(cfg), "NAME": alias}
             type(self).databases = set(original_databases) | {alias}
             db = connections[alias]
+            # Historical seed migrations use unqualified ORM managers. Keep
+            # their reads and writes on the disposable upgrade database too.
+            class UpgradeRouter:
+                def db_for_read(self, model, **hints):
+                    return alias
+
+                db_for_write = db_for_read
+
+            self.enterContext(self.settings(DATABASE_ROUTERS=[UpgradeRouter()]))
             executor = MigrationExecutor(db)
             targets = [node for node in executor.loader.graph.leaf_nodes() if node[0] != "ai_assistant"] + [("ai_assistant", "0082_no_new_keys_profile")]
             executor.migrate(targets)
@@ -53,6 +62,10 @@ class ScheduleProfileMigrationTests(SimpleTestCase):
                 self.assertEqual(cursor.fetchone(), ("unknown", "delivery_unknown", "{}", ""))
                 cursor.execute("SELECT conname FROM pg_constraint WHERE conrelid='ai_dingtalk_schedule_runs'::regclass")
                 self.assertTrue({"ai_schedule_data_status", "ai_schedule_analysis_status", "ai_schedule_delivery_status", "ai_schedule_artifacts_bound"} <= {row[0] for row in cursor.fetchall()})
+            # Current role provisioning also covers tables introduced after
+            # 0083. Verify the legacy rows above before applying later changes.
+            executor = MigrationExecutor(db)
+            executor.migrate(executor.loader.graph.leaf_nodes())
             from .database_contract import provision
             db.ensure_connection()
             provision(db.connection, secrets.token_hex(32), secrets.token_hex(32))

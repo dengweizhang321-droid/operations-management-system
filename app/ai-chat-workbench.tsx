@@ -8,6 +8,7 @@ import { AiConversationComposer, useConversationNav, useConversationSurface } fr
 import {
   DEFAULT_CHAT_SETTINGS,
   ChatPermissionControl,
+  ChatPromptControl,
   ComposerAttachControls,
   Icon,
   ModelThinkingControl,
@@ -104,7 +105,7 @@ function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; 
   );
 }
 
-function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: boolean }) {
+export function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: boolean }) {
   if (!open || (!value?.durationMs && !value?.providerCalls)) return null;
   const guidance = executionSelection(value.guidance, "rules");
   const skills = executionSelection(value.skills, "skills");
@@ -183,6 +184,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [dragActive, setDragActive] = useState(false);
   const [previewImage, setPreviewImage] = useState<{ name: string; url: string } | null>(null);
   const [canvasPayload, setCanvasPayload] = useState<CanvasPayload | null>(null);
+  const [skillMenuOpen, setSkillMenuOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [openExecId, setOpenExecId] = useState("");
@@ -207,7 +209,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   useEffect(() => {
     pinned.current = true;
     setOpenExecId("");
-    setMentionDismissed(true);
+    setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -312,21 +314,22 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     : null;
   const shownCtxPercent = isBlank ? 0 : (ctxPercent ?? 0);
   const composerEditable = props.canChat && !props.sending && !props.busy && !props.recoveryBlocked;
-  const activeTrigger = !mentionDismissed && composerEditable ? detectComposerTrigger(props.draft) : null;
+  const activeTrigger = !mentionDismissed && composerEditable ? detectComposerTrigger(skillMenuOpen ? "/技能" : props.draft) : null;
   const dismissMention = () => {
-    setMentionDismissed(true);
+    setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   };
   const openCanvas = (payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); };
   const applySuggestion = (item: ComposerSuggestion, startIndex: number) => {
+    setSkillMenuOpen(false);
     setMentionIndex(0);
     setMentionDismissed(false);
     if (item.apply.kind === "preset") {
       onSettings({ promptPreset: item.apply.preset });
       props.onDraft("");
     } else if (item.apply.kind === "replace") {
-      props.onDraft(item.apply.text);
+      props.onDraft(skillMenuOpen ? item.apply.text + props.draft : item.apply.text);
     } else {
       const prefix = props.draft.slice(0, startIndex);
       props.onDraft(`${prefix}${item.apply.text} `);
@@ -338,7 +341,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       dismissMention();
       return;
     }
-    props.onDraft("/技能");
+    setSkillMenuOpen(true);
     setMentionDismissed(false);
     setMentionIndex(0);
     input.current?.focus();
@@ -377,9 +380,16 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     </div>
   );
 
-  const contextStrip = (props.context || images.length > 0) ? (
+  const hasExtra = shared && !!settings.extraInstructions.trim();
+  const contextStrip = (props.context || hasExtra || images.length > 0) ? (
     <div className="ai-composer-tray">
       {imageTray}
+      {hasExtra && <div className="ai-composer-selection">
+        <span className="ai-composer-chip">
+          <span>已附加要求 · 在提示词中查看</span>
+          <button type="button" aria-label="移除本对话附加要求" disabled={!composerEditable} onClick={() => onSettings({ extraInstructions: "" })}><Symbol name="close" /></button>
+        </span>
+      </div>}
       {showVisionGuard && (
         <div className="ai-vision-guard-bar" role="status">
           <span>当前模型「{selectedModel.name}」为纯文本配置，直接发图可能报错。</span>
@@ -410,7 +420,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       rows={1}
       placeholder={props.canChat ? (shared ? "给小特发消息…  输入 /技能 调用技能，@ 引用数据" : "向小特提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
       disabled={!props.canChat || props.sending}
-      onChange={e => { props.onDraft(e.target.value); setMentionDismissed(false); setMentionIndex(0); }}
+      onChange={e => { props.onDraft(e.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }}
       onPaste={handlePaste}
       onKeyDown={e => {
         if (activeTrigger) {
@@ -418,7 +428,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex(i => i + 1); return; }
           if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex(i => i - 1); return; }
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-            const option = document.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+            const option = e.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
             if (option) { e.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
           }
         }
@@ -603,7 +613,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         {shared ? (
           <AiConversationComposer
             dragActive={dragActive}
-            options={activeTrigger ? <ComposerSuggestionMenu draft={props.draft} extraSkills={props.skills} activeIndex={mentionIndex} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
+            options={activeTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : props.draft} extraSkills={props.skills} activeIndex={mentionIndex} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
             context={contextStrip}
             input={textareaElement}
             tools={<>
@@ -621,6 +631,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               <button type="button" className={`ai-composer-trigger${activeTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activeTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!props.canChat || props.sending || props.busy || props.recoveryBlocked} onClick={triggerSlashSkill}>
                 <span>/技能</span>
               </button>
+              <ChatPromptControl key={props.activeConversationId} settings={settings} onSettings={onSettings} disabled={!composerEditable} />
               <ChatPermissionControl />
             </>}
             actions={<>

@@ -341,7 +341,7 @@ class RecoveryTests(TestCase):
                 try: Broker.create(broker,request)
                 except Exception as error:
                     failures.append(type(error).__name__+":"+str(error)); raise
-                return {"skills":native.skills,"state":{"commands":[{"name":"skill:excel-report","source":"skill"}]}}
+                return {"skills":native.skills,"state":{"skillVersion":native.skill_version,"commands":[{"name":"skill:excel-report","source":"skill"}]}}
             return {"control":{"controlId":control.id,"controlSeq":control.control_seq,"status":"failed","errorCode":"compact_background_writers",
                 "result":{"compactPreBindRejection":{"operationId":current.id,"seq":current.seq,"modelBound":False,"code":"compact_background_writers"}}}}
         with patch.object(worker,"heartbeat"), patch.object(workspace.pi_transport,"command",side_effect=transport): worker.perform(current)

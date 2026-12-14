@@ -286,8 +286,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [filePreviews, setFilePreviews] = useState<Record<string, string>>({});
   const [previewImage, setPreviewImage] = useState<{ name: string; url: string } | null>(null);
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
+  const pendingStaged = useRef(new Map<string, string>());
   const [stagedFiles, setStagedFiles] = useState<{ id: string; fileName: string; mimeType: string; sizeBytes: number; base64: string; previewUrl?: string }[]>([]);
   const [serverSearch, setServerSearch] = useState("");
+  const [skillMenuOpen, setSkillMenuOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [agentPermPref, setAgentPermPref] = useState<AgentPermissionChoice>("plan");
@@ -340,8 +342,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     generation.current++;
     parametersRestoredRef.current = "";
     selectedRef.current = id;
+    pendingStaged.current.clear();
+    setFilePreviews({}); setPreviewImage(null);
     setSessionId(id); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
-    setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
+    setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
     setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
     try { localStorage.setItem(`${storageKey}:session`, id); } catch { /* Reads remain available. */ }
   }, [storageKey]);
@@ -424,6 +428,16 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             delete submittedMessages.current[discardedClientRequestId];
           }
         }
+        // A lost upload response can still be confirmed by its exact request id.
+        // Reattach the confirmed file, never repeat the upload on the next send.
+        for (const file of snapshot.files) {
+          if (!file.clientRequestId || file.direction !== "input") continue;
+          const stagedId = pendingStaged.current.get(file.clientRequestId);
+          if (!stagedId) continue;
+          pendingStaged.current.delete(file.clientRequestId);
+          setStagedFiles(items => items.filter(item => item.id !== stagedId));
+          setFileIds(ids => ids.includes(file.id) ? ids : [...ids, file.id]);
+        }
         const remaining = reconcilePiPending(pendingRef.current, snapshot, page.items);
         if (remaining.length !== pendingRef.current.length) persistPending(remaining);
         setEvents(items => mergePiEvents(environmentChanged ? [] : items, page.items));
@@ -458,10 +472,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
 
   const staleSkillSelection = skillRefs.some(ref => !skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)));
 
+  const restoringSession = !!sessionId && detail?.session.id !== sessionId;
   const currentPending = pending.some(item => item.sessionId === sessionId && item.kind !== "create");
   const frozen = forbidden || ["frozen", "revoked", "unknown"].includes(detail?.session.status ?? "") || !!detail?.operations.some(op => op.status === "unknown");
   const active = !!detail?.session.activeOperationId || !!detail?.operations.some(op => piOperationBlocksSend(op.status));
-  const writable = canWrite && storageReady && !busy && !currentPending && !frozen;
+  const writable = canWrite && storageReady && !busy && !currentPending && !frozen && !restoringSession;
+  const openHistory = (id: string) => {
+    if (id === selectedRef.current || busyRef.current) return;
+    if (stagedFiles.length && !window.confirm("切换到历史会话会移除待上传附件。继续切换吗？")) return;
+    setStagedFiles([]);
+    selectSession(id);
+  };
   const currentScope = detail?.session.scope ?? allowedScope;
   const desiredScope = piScopeFromDraft(scope, currentScope);
   const scopeChanged = desiredScope !== undefined && (["warehouses", "channels", "platforms"] as const).some(key => JSON.stringify(desiredScope[key]) !== JSON.stringify(currentScope?.[key] ?? []));
@@ -469,7 +490,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const shopChanged = shopSelection !== undefined && (shopSelection.platform !== detail?.session.shopSelection?.platform || shopSelection.shop !== detail?.session.shopSelection?.shop);
   const attachmentEnvironmentChanged = scopeChanged || shopChanged;
 
-  const mutate = async <T,>(kind: PiPending["kind"], path: string, payload: Record<string, unknown>): Promise<T | null> => {
+  const mutate = async <T,>(kind: PiPending["kind"], path: string, payload: Record<string, unknown>, stagedId?: string): Promise<T | null> => {
     if (busyRef.current || !storageReady || !canWrite) return null;
     busyRef.current = true; setBusy(true); setError("");
     const intent: PiPending = { clientRequestId: crypto.randomUUID(), sessionId: kind === "create" ? "" : selectedRef.current, kind };
@@ -477,8 +498,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     try {
       // Persist before POST. Reload and reconnect only perform GET; an unknown POST is never replayed.
       persistPending([...pendingRef.current, intent]); persisted = true;
+      if (kind === "file" && stagedId) pendingStaged.current.set(intent.clientRequestId, stagedId);
       if (kind === "message" && typeof payload.message === "string") submittedMessages.current[intent.clientRequestId] = payload.message;
       const result = await piJson<T>(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...payload, clientRequestId: intent.clientRequestId }) });
+      pendingStaged.current.delete(intent.clientRequestId);
       // S1 (reviewer finding, 2026-12-07): a queued Codex follow-up POST
       // (pi_service._queue_codex_follow_up, batch 2 item 6) returns
       // {queued:true} instead of a new operation -- it is never matched by
@@ -505,6 +528,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     } catch (cause) {
       if (!persisted) { setStorageReady(false); setError("无法持久化请求凭据，未发送。请恢复本机存储后再操作。"); }
       else if (cause instanceof PiRequestError && cause.status >= 400 && cause.status < 500) {
+        pendingStaged.current.delete(intent.clientRequestId);
         delete submittedMessages.current[intent.clientRequestId];
         persistPending(pendingRef.current.filter(item => item.clientRequestId !== intent.clientRequestId));
         setError(cause.message);
@@ -543,32 +567,42 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     event.preventDefault();
     if (stopAndEditInFlight.current) return;
     const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
-    if (!writable || !submitted || !modelId) return;
+    if (!writable || !submitted || !modelId || selectedRef.current !== sessionId) return;
+    if (!sessionId && pendingRef.current.some(item => item.kind === "create")) {
+      setError("新建环境的结果尚未核实，请先刷新环境列表。");
+      return;
+    }
     if (imageGenEnabled && !imageProfileId) { setError("已开启“本轮生图”但未选择图片模型，请先在生图弹层中选择模型，或关闭该开关后再发送。"); return; }
     const sendEngine: PiEngine = detail?.session.engine ?? newSessionEngine;
     const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off" && (sendEngine !== "codex" || CODEX_THINKING_LEVELS.includes(l)));
     let id = sessionId;
-    let uploadedIds = [...fileIds];
-    if (!detail) {
+    const uploadedIds = [...fileIds];
+    if (!sessionId) {
       if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
       const title = Array.from(submitted).slice(0, 40).join("") || "新对话";
       const created = await mutate<{ session: PiSession }>("create", "sessions", { title, scope: piScopeFromDraft(scope, allowedScope), shopSelection, ...(newSessionEngine === "codex" ? { engine: newSessionEngine } : {}) });
       if (!created) return;
       id = created.session.id;
       selectSession(id);
-      if (stagedFiles.length) {
-        const nextIds: string[] = [];
-        const previews: Record<string, string> = {};
-        for (const item of stagedFiles) {
-          const uploaded = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName: item.fileName, mimeType: item.mimeType, base64: item.base64 });
-          if (!uploaded) return;
-          nextIds.push(uploaded.file.id);
-          if (item.previewUrl) previews[uploaded.file.id] = item.previewUrl;
-        }
-        uploadedIds = nextIds;
-        setStagedFiles([]);
-        setFilePreviews(cur => ({ ...cur, ...previews }));
+    }
+    if (stagedFiles.length) {
+      if (detail && (active || attachmentEnvironmentChanged || commandFromDraft(submitted) || workspaceRef.current?.targetAgentId)) {
+        setError("有待上传附件，请在原环境空闲时向主智能体发送普通任务，或先移除附件。");
+        return;
       }
+      for (const item of stagedFiles) {
+        if (selectedRef.current !== id) return;
+        const uploaded = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName: item.fileName, mimeType: item.mimeType, base64: item.base64 }, item.id);
+        if (!uploaded || selectedRef.current !== id) return;
+        uploadedIds.push(uploaded.file.id);
+        setFileIds([...uploadedIds]);
+        setStagedFiles(items => items.filter(file => file.id !== item.id));
+        const preview = item.previewUrl;
+        if (preview) setFilePreviews(cur => ({ ...cur, [uploaded.file.id]: preview }));
+      }
+      setNotice("");
+    }
+    if (!detail) {
       const chosenThinking = draftThinking && curSupported.includes(draftThinking) ? draftThinking : "";
       const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
       if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); }
@@ -766,13 +800,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       const bytes = new Uint8Array(await file.arrayBuffer());
       base64 = bytesToBase64(bytes);
     }
+    if (selectedRef.current !== id || busyRef.current) return;
     if (!detail) {
       const staged = { id: `staged-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, fileName, mimeType, sizeBytes: Math.round((base64.length * 3) / 4), base64, previewUrl: previewUrl || undefined };
-      setStagedFiles(items => [...items.slice(0, 7), staged]);
+      setStagedFiles(items => items.length < 8 ? [...items, staged] : items);
       setNotice(`已暂存“${fileName}”，发送任务时将自动创建环境并上传。`);
       return;
     }
-    if (selectedRef.current !== id || busyRef.current) return;
     const result = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName, mimeType, base64 });
     if (result && selectedRef.current === id) {
       setFileIds(items => items.includes(result.file.id) ? items : [...items, result.file.id]);
@@ -782,7 +816,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   };
 
   const uploadFiles = async (files: File[]) => {
+    if (!detail && stagedFiles.length + files.length > 8) {
+      setError("一次最多暂存 8 个附件，请减少选择后重试。");
+      return;
+    }
     for (const file of files) {
+      if (selectedRef.current !== sessionId || busyRef.current) return;
       await uploadSingleFile(file);
     }
   };
@@ -991,23 +1030,24 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     // picker only ever affects a session that does not exist yet.
     newMenuKey: newSessionEngine,
     newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
-    onNew: () => { void createSession(newSessionEngine); }, onOpen: selectSession,
+    onNew: () => { void createSession(newSessionEngine); }, onOpen: openHistory,
     onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
     onDetails: () => setDetailsOpen(value => !value) });
   const visibleProcess = shared ? process.filter(item => item.type !== "session_created") : process;
-  const piComposerEditable = canWrite && !frozen && !busy && !currentPending;
+  const piComposerEditable = writable;
   // Codex sessions never offer /skill triggers (contract 5.2: Codex has no
   // skill selection at all); @-mentions are plain text templates, unrelated
   // to skills, and stay available.
-  const rawPiTrigger = !mentionDismissed && piComposerEditable ? detectComposerTrigger(draft) : null;
+  const rawPiTrigger = !mentionDismissed && piComposerEditable ? detectComposerTrigger(skillMenuOpen ? "/技能" : draft) : null;
   const activePiTrigger = isCodexSession && rawPiTrigger?.trigger === "/" ? null : rawPiTrigger;
   const dismissPiMention = () => {
-    setMentionDismissed(true);
+    setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
     setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
   };
   const applyPiSuggestion = (item: ComposerSuggestion, startIndex: number) => {
+    setSkillMenuOpen(false);
     setMentionIndex(0);
     setMentionDismissed(false);
     if (item.id.startsWith("skill-")) {
@@ -1020,7 +1060,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         });
       }
     }
-    if (item.apply.kind === "replace") setDraft(item.apply.text);
+    if (item.apply.kind === "replace") setDraft(skillMenuOpen ? item.apply.text + draft : item.apply.text);
     else if (item.apply.kind === "insert") setDraft(`${draft.slice(0, startIndex)}${item.apply.text} `);
     draftInputRef.current?.focus();
   };
@@ -1029,7 +1069,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       dismissPiMention();
       return;
     }
-    setDraft("/技能");
+    setSkillMenuOpen(true);
     setMentionDismissed(false);
     setMentionIndex(0);
     draftInputRef.current?.focus();
@@ -1069,7 +1109,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         </div>
         <div className="ai-workbench-history-title">任务记录 <small>{sessions.length}</small></div>
         <label className="ai-workbench-search"><input aria-label="搜索已加载任务标题" placeholder="搜索任务标题" value={sessionQuery} onChange={event => setSessionQuery(event.target.value)} /></label>
-        <div className="ai-workbench-history-list">{sessions.filter(item => item.title.toLowerCase().includes(sessionQuery.toLowerCase())).map(item => <div key={item.id} className={`ai-workbench-history-row ${item.id === sessionId ? "is-selected" : ""}`}><button type="button" disabled={busy} onClick={() => selectSession(item.id)}><span><strong>{item.engine === "codex" && <span className="ai-pi-engine-badge">Codex</span>}{item.title || "未命名任务"}</strong><small>{piSessionStateLabel(item)}</small></span></button></div>)}{!sessions.length && <p>{loading ? "正在加载…" : "暂无记录，发送任务后自动创建。"}</p>}</div>
+        <div className="ai-workbench-history-list">{sessions.filter(item => item.title.toLowerCase().includes(sessionQuery.toLowerCase())).map(item => <div key={item.id} className={`ai-workbench-history-row ${item.id === sessionId ? "is-selected" : ""}`}><button type="button" disabled={busy} onClick={() => openHistory(item.id)}><span><strong>{item.engine === "codex" && <span className="ai-pi-engine-badge">Codex</span>}{item.title || "未命名任务"}</strong><small>{piSessionStateLabel(item)}</small></span></button></div>)}{!sessions.length && <p>{loading ? "正在加载…" : "暂无记录，发送任务后自动创建。"}</p>}</div>
         {hasMoreSessions && (listLimit < 100 ? <button type="button" className="ai-workbench-text" onClick={() => setListLimit(value => Math.min(100, value + 30))}>加载更多记录</button> : <p>仅展示最近 100 条记录，列表已截断。</p>)}
         <p className="ai-workbench-history-foot">刷新与断线只恢复已存记录。结果待核实时保留原请求，不自动重新执行。</p>
       </aside>
@@ -1121,7 +1161,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>
           )
         )}
-        {currentPending && <div className="ai-workbench-feedback" role="status">原请求正在核实中。请使用刷新记录查看；当前任务暂不接收新消息。</div>}
+        {restoringSession && !error && !forbidden && <div className="ai-workbench-feedback" role="status">正在恢复会话，加载完成后可发送任务和附件。</div>}
+        {currentPending && <div className="ai-workbench-feedback" role="status">原请求正在核实中。请点击刷新查看；当前任务暂不接收新消息。</div>}
         {detail && !frozen && !isCodexSession && (!shared || latest?.status === "succeeded") && <AiPiSkillDistillation key={`${storageKey}:${sessionId}`} operations={detail.operations} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} models={models} />}
         {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} panel={shared ? "chat" : panel} onPanel={next => setPanel(shared ? "chat" : next)} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} hideTopBar={shared} hideDiagnostics={shared || isCodexSession} />}
         {detail && !isCodexSession && <AiPiBusinessActions sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status)} />}
@@ -1147,7 +1188,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />
           <AiConversationComposer
             dragActive={dragActive}
-            options={activePiTrigger ? <ComposerSuggestionMenu draft={draft} extraSkills={skills} activeIndex={mentionIndex} onSelect={applyPiSuggestion} onDismiss={dismissPiMention} /> : undefined}
+            options={activePiTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : draft} extraSkills={skills.filter(selectableSkill)} activeIndex={mentionIndex} onSelect={applyPiSuggestion} onDismiss={dismissPiMention} /> : undefined}
             context={!!(skillRefs.length || fileIds.length || stagedFiles.length) && <div className="ai-composer-tray">
               {(fileIds.some(id => !!filePreviews[id]) || stagedFiles.some(f => !!f.previewUrl)) && (
                 <div className="ai-composer-images" aria-label="本轮已附带图片">
@@ -1160,7 +1201,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                         <strong>{item.fileName}</strong>
                         <small>{formatAttachmentSize(item.sizeBytes)} · 发送时上传</small>
                       </span>
-                      <button type="button" className="ai-composer-image-remove" aria-label={`移除暂存附件 ${item.fileName}`} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>×</button>
+                      <button type="button" className="ai-composer-image-remove" disabled={!writable} aria-label={`移除暂存附件 ${item.fileName}`} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>×</button>
                     </div>
                   ))}
                   {fileIds.filter(id => !!filePreviews[id]).map(id => {
@@ -1183,18 +1224,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               {(skillRefs.length > 0 || fileIds.some(id => !filePreviews[id]) || stagedFiles.some(f => !f.previewUrl)) && (
                 <div className="ai-composer-selection" aria-label="本轮已选内容">
                   {skillRefs.map(ref => <button type="button" key={ref.id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}
-                  {stagedFiles.filter(f => !f.previewUrl).map(item => <button type="button" key={item.id} className="ai-composer-chip-btn" onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>{item.fileName}（待上传） ×</button>)}
+                  {stagedFiles.filter(f => !f.previewUrl).map(item => <button type="button" key={item.id} className="ai-composer-chip-btn" disabled={!writable} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>{item.fileName}（待上传） ×</button>)}
                   {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{detail?.files.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
                 </div>
               )}
             </div>}
-            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!canWrite || frozen || busy || currentPending} onKeyDown={event => {
+            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!piComposerEditable} onKeyDown={event => {
               if (activePiTrigger) {
                 if (event.key === "Escape") { event.preventDefault(); dismissPiMention(); return; }
                 if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
                 if (event.key === "ArrowUp") { event.preventDefault(); setMentionIndex(i => i - 1); return; }
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  const option = document.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+                  const option = event.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
                   if (option) { event.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
                 }
               }
@@ -1210,7 +1251,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 onPickFile={() => fileInput.current?.click()}
               />
               {composerModeControl}
-              {!isCodexSession && <button type="button" className={`ai-composer-trigger${activePiTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activePiTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!canWrite || frozen || busy || currentPending} onClick={triggerSlashSkill}>
+              {!isCodexSession && <button type="button" className={`ai-composer-trigger${activePiTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activePiTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!piComposerEditable} onClick={triggerSlashSkill}>
                 <span>/技能</span>
               </button>}
               {permissionControl}

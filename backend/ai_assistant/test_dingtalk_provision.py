@@ -6,6 +6,9 @@ from .test_dingtalk_enterprise import CONFIG
 
 
 class ProvisionIdentityTests(SimpleTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(provision._PROFILE_CACHE, clear=True))
+
     def response(self, args, profile):
         if args[:3] == ["contact", "user", "get-self"]: return {"success": True}
         if args[:2] == ["profile", "list"]:
@@ -23,7 +26,7 @@ class ProvisionIdentityTests(SimpleTestCase):
         raise AssertionError("Unexpected operator command")
 
     def test_operator_checks_live_identity_before_adopting_credentials(self):
-        with patch.object(provision, "dws", side_effect=self.response) as calls:
+        with patch.object(provision, "_run", side_effect=self.response) as calls:
             self.assertEqual(provision.credentials(CONFIG), ("bot", "fixture-secret"))
         self.assertEqual(calls.call_args_list[0].args[0], ["contact", "user", "get-self"])
         self.assertEqual(calls.call_args_list[-1].args[0][:3], ["dev", "app", "credentials"])
@@ -37,5 +40,5 @@ class ProvisionIdentityTests(SimpleTestCase):
         ):
             def response(args, profile):
                 return replacement if args[:len(stage)] == stage else self.response(args, profile)
-            with patch.object(provision, "dws", side_effect=response), self.assertRaises(AiError):
+            with patch.object(provision, "_run", side_effect=response), self.assertRaises(AiError):
                 provision.credentials(CONFIG)

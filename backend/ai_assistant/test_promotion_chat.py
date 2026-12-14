@@ -295,7 +295,8 @@ class PromotionChatFlowTests(TestCase):
             with self.assertRaises(AiError) as caught:
                 chat.answer({"clientRequestId": "wrong-scope", "message": "分析志高商用设备旗舰店2026年9月20日至25日推广"},
                             self.owner, "wrong-scope")
-        self.assertEqual(caught.exception.code, "access_denied")
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, "ai_chat_not_dispatched"))
+        self.assertEqual(caught.exception.__cause__.code, "access_denied")
         self.assertEqual(queried.call_count, 2)
         self.assertFalse(m.AiConversationMessages.objects.filter(role="assistant").exists())
 

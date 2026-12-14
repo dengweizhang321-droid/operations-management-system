@@ -22,7 +22,7 @@ test("scheduled and protected local ticks run one isolated workflow and one form
   const netshopProjectionAt = maintenance.indexOf("const netshopProjection = await runScheduledMarketTask");
   const imageCacheAt = maintenance.indexOf("const imageCache = await runScheduledMarketTask");
   const aiSpaceAt = maintenance.indexOf("const aiSpace = await runScheduledMarketTask");
-  const annotationsAt = maintenance.indexOf("const annotations = await runScheduledMarketTask");
+  const annotationsAt = maintenance.indexOf("const annotations = await annotationsPending");
   assert.ok(workflowAt >= 0 && workflowAt < agentAt && agentAt < netshopProjectionAt,
     "workflow and Agent queues must not starve behind market projection work");
   assert.ok(netshopProjectionAt < imageCacheAt, "the PostgreSQL market projection refresh must precede derived image work");
@@ -47,7 +47,8 @@ test("each scheduled runner remains failure-isolated", async () => {
     source.indexOf("function allowsLoopbackDevelopmentRequest"),
   );
 
-  for (const binding of ["aiEvidence", "aiWorkflow", "aiAgent", "netshopProjection", "imageCache", "aiSpace", "annotations"]) {
+  assert.match(maintenance, /const annotationsPending = runScheduledMarketTask\(/);
+  for (const binding of ["aiEvidence", "aiWorkflow", "aiAgent", "netshopProjection", "imageCache", "aiSpace"]) {
     assert.match(
       maintenance,
       new RegExp(`const ${binding} = await runScheduledMarketTask\\(`),

@@ -1325,7 +1325,7 @@ test("AI model runtime schema adds version 1 to legacy databases", async () => {
 
 test("AI model credentials never follow a protocol or origin change", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "assistant-origin-boundary-test";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   const { sqlite, database } = await createReadyDatabase();
   try {
     const created = await upsertAiModel({

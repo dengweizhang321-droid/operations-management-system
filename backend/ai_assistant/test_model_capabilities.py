@@ -58,6 +58,11 @@ class CapabilityValidationTests(SimpleTestCase):
                         except OSError:
                             pass  # Windows reports the closed handle, Unix returns EOF.
                     self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertTrue(stop.finished.wait(1))
+                    self.assertGreaterEqual(waiting.fileno(), 0)
+                    with self.assertRaises(AiError) as caught:
+                        stop.raise_if_failed(request_started=True)
+                    self.assertEqual(caught.exception.code, "ai_request_cancelled")
                 finally:
                     stop()
         finally:

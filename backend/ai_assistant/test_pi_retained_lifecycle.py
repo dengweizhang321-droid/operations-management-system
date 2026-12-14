@@ -17,7 +17,7 @@ from pi_runner.protocol import encode, signature, workspace_key
 from . import pi_native, pi_transport, pi_worker, pi_workspace
 from .pi_models import PiControl, PiDispatch, PiEvent, PiOperation, PiSession, PiWorkspace
 from .policy import AiError, mutation
-from .test_pi_runtime import PiRuntimeTests
+from . import test_pi_runtime as runtime_fixture
 
 
 @contextmanager
@@ -68,10 +68,10 @@ def signed_broker(broker):
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class PiRetainedLifecycleTests(TestCase):
-    setUp = PiRuntimeTests.setUp
-    user = PiRuntimeTests.user
-    session = PiRuntimeTests.session
-    prompt = PiRuntimeTests.prompt
+    setUp = runtime_fixture.PiRuntimeTests.setUp
+    user = runtime_fixture.PiRuntimeTests.user
+    session = runtime_fixture.PiRuntimeTests.session
+    prompt = runtime_fixture.PiRuntimeTests.prompt
 
     def test_signed_capacity_closes_worker_and_never_dispatches_prompt(self):
         self.prompt()
@@ -323,10 +323,10 @@ class PiRetainedLifecycleTests(TestCase):
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class PiReclaimRaceTests(TransactionTestCase):
-    setUp = PiRuntimeTests.setUp
-    user = PiRuntimeTests.user
-    session = PiRuntimeTests.session
-    prompt = PiRuntimeTests.prompt
+    setUp = runtime_fixture.PiRuntimeTests.setUp
+    user = runtime_fixture.PiRuntimeTests.user
+    session = runtime_fixture.PiRuntimeTests.session
+    prompt = runtime_fixture.PiRuntimeTests.prompt
 
     def test_reclaim_pending_fences_new_prompt_and_second_maintenance_request(self):
         if connection.vendor != "postgresql":
@@ -393,10 +393,10 @@ class PiAutoReclaimTests(TestCase):
     """Periodic sweep (pi_workspace.auto_reclaim_idle) and the on-demand
     reclaim-then-retry-once path in pi_worker._create_with_reclaim_retry.
     """
-    setUp = PiRuntimeTests.setUp
-    user = PiRuntimeTests.user
-    session = PiRuntimeTests.session
-    prompt = PiRuntimeTests.prompt
+    setUp = runtime_fixture.PiRuntimeTests.setUp
+    user = runtime_fixture.PiRuntimeTests.user
+    session = runtime_fixture.PiRuntimeTests.session
+    prompt = runtime_fixture.PiRuntimeTests.prompt
 
     def stopped_shell(self, *, idle_hours=48, require_local_restore=False):
         """One idle session whose current-generation workspace holds a stopped,

@@ -92,7 +92,7 @@ export function ComposerSuggestionMenu({
       .slice(0, 8);
   }, [trigger, extraSkills]);
 
-  const visible = Boolean(trigger && items.length);
+  const visible = Boolean(trigger && (items.length || draft === "/技能"));
   useEffect(() => {
     if (!visible || !onDismiss) return;
     const handleOutside = (event: PointerEvent) => {
@@ -116,8 +116,8 @@ export function ComposerSuggestionMenu({
     };
   }, [visible, onDismiss]);
 
-  if (!trigger || !items.length) return null;
-  const safeIndex = ((activeIndex % items.length) + items.length) % items.length;
+  if (!trigger || !visible) return null;
+  const safeIndex = items.length ? ((activeIndex % items.length) + items.length) % items.length : -1;
 
   return (
     <div ref={rootRef} className="ai-composer-mentions" role="listbox" aria-label={trigger.trigger === "/" ? "技能与快捷指令" : "引用业务上下文"}>
@@ -136,6 +136,7 @@ export function ComposerSuggestionMenu({
           Esc 关闭 ×
         </button>
       </div>
+      {!items.length && <p className="ai-composer-note" role="status">当前没有可用技能，可关闭菜单继续编辑。</p>}
       {items.map((item, idx) => (
         <button
           key={item.id}

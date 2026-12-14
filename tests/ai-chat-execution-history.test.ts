@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import AiChatWorkbench, { type AiWorkbenchProps } from "../app/ai-chat-workbench";
+import AiChatWorkbench, { ExecutionPopover, type AiWorkbenchProps } from "../app/ai-chat-workbench";
 import type { AiExecutionInfo } from "../lib/ai/model-generation";
 
 function renderHistory(selection: Record<string, unknown>, compact = false) {
@@ -20,7 +20,9 @@ function renderHistory(selection: Record<string, unknown>, compact = false) {
     onDraft: noop, onSend: noop, onStop: noop, onNew: noop, onOpen: noop, onDelete: noop, onModel: noop,
     onExpand: noop, onMore: noop, onOlder: noop, onRefresh: noop, onRemoveContext: noop, renderArtifacts: () => null,
   };
-  return renderToStaticMarkup(createElement(AiChatWorkbench, props));
+  const layout = renderToStaticMarkup(createElement(AiChatWorkbench, props));
+  assert.match(layout, /data-exec-toggle="message-1"/);
+  return layout + renderToStaticMarkup(createElement(ExecutionPopover, { value: props.messages[0].execution, open: true }));
 }
 
 test("restoring scheduled or older execution metadata keeps both chat layouts usable", () => {
@@ -34,9 +36,9 @@ test("restoring scheduled or older execution metadata keeps both chat layouts us
       const html = renderHistory(selection, compact);
       assert.match(html, /AI 对话工作台/);
       assert.match(html, /输入 AI 问题/);
-      assert.match(html, /1\.2 秒/);
+      assert.match(html, /1\.2s/);
       assert.match(html, /配置版本<\/dt><dd>未记录/);
-      assert.match(html, /本次技能<\/dt><dd>未记录/);
+      assert.doesNotMatch(html, /命中技能/);
       assert.doesNotMatch(html, /vundefined|通用口径|未匹配技能/);
     }
   }
@@ -70,9 +72,8 @@ test("dropping only the unread source is not reported as a missing rule", () => 
     guidance: { version: 4, digest: "synthetic", ruleSourcesOmitted: true,
       rules: [{ id: "kept-1", name: "净销售额口径" }, { id: "kept-2", name: "库存口径" }] },
   });
-  // No rule was lost, so the row must read as a complete list. ("本次技能 ·
-  // 未记录" is a separate, unconditional row, so match the guidance one only.)
-  assert.match(html, /本次业务口径<\/dt><dd>净销售额口径、库存口径<\/dd>/);
+  // Only the source was omitted. No rule name was lost.
+  assert.match(html, /业务口径<\/dt><dd>净销售额口径、库存口径<\/dd>/);
   assert.doesNotMatch(html, /口径未记录/);
 });
 
@@ -89,7 +90,7 @@ test("a malformed omission count still warns instead of claiming a full list", (
     const html = renderHistory({
       guidance: { version: 4, digest: "synthetic", rulesOmitted, rules: [{ id: "kept", name: "库存口径" }] },
     });
-    assert.match(html, /本次业务口径<\/dt><dd>库存口径<\/dd>/, `rulesOmitted=${String(rulesOmitted)}`);
+    assert.match(html, /业务口径<\/dt><dd>库存口径<\/dd>/, `rulesOmitted=${String(rulesOmitted)}`);
     assert.doesNotMatch(html, /口径未记录/, `rulesOmitted=${String(rulesOmitted)}`);
   }
 });

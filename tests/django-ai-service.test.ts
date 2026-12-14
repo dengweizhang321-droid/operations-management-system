@@ -106,7 +106,8 @@ test("AI thin transport selects independent reader/writer and preserves revision
 
 test("admin model settings GET is an exact signed writer read", async () => {
   const route = await readFile("lib/ai/django-route.ts", "utf8");
-  assert.match(route, /url\.pathname === "\/api\/ai\/models" && request\.method === "GET"/);
+  assert.match(route, /const read = request\.method === "GET"/);
+  assert.match(route, /\(\(url\.pathname === "\/api\/ai\/models".*?\) && read\)/);
   assert.match(route, /\? \{ service: "writer" as const \}/);
   const calls: Request[] = [];
   const fetchImpl: typeof fetch = async (input, init) => {

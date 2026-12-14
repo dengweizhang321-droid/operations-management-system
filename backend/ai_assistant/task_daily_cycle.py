@@ -238,7 +238,7 @@ def approve(task_id, expected_version, owner, session, config):
             raise AiError("原日报时点不在本次批准窗口内", "task_not_ready", 409)
         cycle = DailyCycle(task.id, revision.id, task.version, slot, session.id, digest(config))
         grant, _ = TaskGrant.objects.get_or_create(pk=cycle.grant_id, defaults={"revision": revision, "owner_email": owner.email.lower(),
-            "authorization_ref": cycle.authorization(task, revision), "expires_at": deadline})
+            "authorization_ref": cycle.authorization(task, revision), "created_at": now, "expires_at": deadline})
         if grant != cycle.active_grant(task, revision, now):
             raise AiError("原日报定义已使用单周期授权", "access_denied", 403)
         return cycle

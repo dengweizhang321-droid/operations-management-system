@@ -2,6 +2,8 @@
 import secrets
 from unittest.mock import patch
 
+from unittest import skipUnless
+
 from django import test as djtest
 from django.db import DatabaseError, connection
 
@@ -12,6 +14,7 @@ from .database_contract import provision
 from .test_business_market_v2_material_role_bridge import session_role
 
 
+@skipUnless(connection.vendor == "postgresql", "Requires isolated PostgreSQL roles and column grants")
 @djtest.override_settings(DJANGO_PROCESS_ROLE="development",
     DJANGO_ENVIRONMENT="test")
 class ModelReaderReportContentTests(djtest.TransactionTestCase):

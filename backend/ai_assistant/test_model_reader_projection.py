@@ -1,4 +1,6 @@
 """Reader-facing model lists use only columns their response needs."""
+from unittest import skipUnless
+
 from django import test as djtest
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -8,6 +10,7 @@ from . import test_business_market_v2_model_transport_owner as fixture
 from .test_business_market_v2_material_role_bridge import session_role
 
 
+@skipUnless(connection.vendor == "postgresql", "Requires isolated PostgreSQL roles and column grants")
 @djtest.override_settings(DJANGO_PROCESS_ROLE="ai_reader",
     DJANGO_ENVIRONMENT="test")
 class ModelReaderProjectionTests(djtest.TransactionTestCase):

@@ -226,10 +226,12 @@ class _SocketCancellationWatch:
             try:
                 owned_socket.shutdown(socket.SHUT_RDWR)
             except OSError:
-                pass
-            handle = owned_socket.detach()
-            if handle != -1:
-                socket.close(handle)
+                # A socket still connecting may not support shutdown.
+                handle = owned_socket.detach()
+                if handle != -1:
+                    socket.close(handle)
+            # On macOS closing the descriptor here can strand a polling reader
+            # until its timeout. After shutdown the request owner closes it.
 
     def _watch(self):
         try:

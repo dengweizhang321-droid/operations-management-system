@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { browserPath } from "./ai-browser-path.mjs";
 import { chromium } from "playwright-core";
 
 function createFixtureServer() {
@@ -58,7 +59,7 @@ function createFixtureServer() {
     const body = init.body ? JSON.parse(String(init.body)) : null;
 
     if (p === "/api/ai/conversations" && method === "GET") {
-      return json({ items: f.conversations, models, pagination: { page: 1, pageSize: 30, total: f.conversations.length, returned: f.conversations.length, truncated: false, hasMore: false } });
+      return json({ items: f.conversations, models, skills: [{id:"sales",name:"销售复盘"}], pagination: { page: 1, pageSize: 30, total: f.conversations.length, returned: f.conversations.length, truncated: false, hasMore: false } });
     }
     if (p === "/api/ai/conversations" && method === "PATCH") {
       f.convPatches.push(body);
@@ -104,6 +105,10 @@ function createFixtureServer() {
       });
     }
     if (p === "/api/ai/pi/sessions" && method === "GET") return json({ items: [f.piSession], hasMore: false });
+    if (p === "/api/ai/pi/sessions" && method === "POST") f.unexpectedCreate = true;
+    if (p === "/api/ai/pi/sessions/pi-1" && method === "GET" && f.delayDetail) {
+      await new Promise(resolve => { f.release = resolve; });
+    }
     if (p === "/api/ai/pi/sessions/pi-1" && method === "GET") return json({ session: f.piSession, operations: [{ id: "op-1", kind: "prompt", status: "succeeded", modelId: "m-sonnet" }], files: f.piUploadedFiles });
     if (p === "/api/ai/pi/sessions/pi-1/events") return json({ items: f.piEvents, after: 2, hasMore: false, session: f.piSession });
     if (p === "/api/ai/pi/sessions/pi-1/business-actions") return json({ items: [] });
@@ -143,10 +148,10 @@ function createFixtureServer() {
     }
     return json({ ok: true });
   };
-  localStorage.setItem("ai-pi-v1:qa@example.invalid:session", "pi-1");
+  if (location.hash !== "#blank") localStorage.setItem("ai-pi-v1:qa@example.invalid:session", "pi-1");
 }
 
-test("every Chat & Agent workspace control button works end-to-end (context, prompt, model, thinking, permission, image drop, sidebar, Agent tabs)", { timeout: 60000 }, async () => {
+test("every Chat & Agent workspace control button works end-to-end (context, prompt, model, thinking, permission, image drop, sidebar, Agent controls)", { timeout: 60000 }, async () => {
   const dir = await mkdtemp(path.join(process.cwd(), ".codex-tmp-controls-qa-"));
   let browser;
   try {
@@ -177,17 +182,33 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     const indexPath = path.join(dir, "index.html");
     await writeFile(indexPath, html, "utf8");
 
-    browser = await chromium.launch({ executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+    browser = await chromium.launch({ executablePath: browserPath, headless: true });
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    page.setDefaultTimeout(5000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
 
     await page.goto(pathToFileURL(indexPath).href);
     await page.locator(".ai-unified-header").getByText("直饮机数据分析", { exact: true }).waitFor();
 
+    const chat = page.getByLabel("输入 AI 问题");
+    await chat.fill("请按周汇总销售");
+    const slash = page.locator("[data-slash-trigger]:visible");
+    await slash.click();
+    await chat.press("Escape");
+    assert.equal(await chat.inputValue(), "请按周汇总销售");
+    await slash.click();
+    await slash.click();
+    assert.equal(await chat.inputValue(), "请按周汇总销售");
+
+    await slash.click();
+    await page.getByRole("option", {name:/销售复盘/}).click();
+    assert.equal(await chat.inputValue(), "/skill:sales 请按周汇总销售");
+    await chat.fill("");
+
     // 1. Context button & page context chip
     await page.getByText("网店分析 · 2026-11-01 至 2026-11-30").waitFor();
-    await page.getByRole("button", { name: "上下文", exact: true }).click();
+    await page.getByRole("button", { name: "对话详情", exact: true }).click();
     await page.locator(".ai-workbench-details").getByText("页面上下文").waitFor();
     await page.locator(".ai-workbench-details").getByText("网店分析").waitFor();
     await page.getByRole("button", { name: "关闭对话详情" }).click();
@@ -207,15 +228,22 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     await page.getByRole("button", { name: /提示词：数据核对/ }).waitFor();
     await page.getByRole("button", { name: "移除本对话附加要求" }).waitFor();
 
+    // Reload the exact conversation. Hidden instructions must remain inspectable and removable.
+    await page.reload();
+    await page.getByRole("button", { name: /提示词：数据核对/ }).click();
+    assert.equal(await promptDialog.locator("textarea").inputValue(), "金额统一用万元并列出口径");
+    await promptDialog.locator("textarea").fill("取消的编辑不能生效");
+    await promptDialog.getByRole("button", { name: "取消" }).click();
+
     // 3. Thinking level popover -> select "高" -> verify button & payload
-    await page.getByRole("button", { name: /思考：默认/ }).click();
-    const thinkDialog = page.getByRole("dialog", { name: "思考" });
-    await thinkDialog.getByRole("radio", { name: "高", exact: true }).click();
-    await page.getByRole("button", { name: /思考：高/ }).waitFor();
+    await page.getByRole("button", { name: /模型：.*Auto/ }).click();
+    const thinkDialog = page.getByRole("dialog", { name: "模型" });
+    await thinkDialog.getByRole("radio", { name: /^High/ }).click();
+    await page.getByRole("button", { name: /模型：.*High/ }).waitFor();
 
     // 4. Permission popover content check
-    await page.getByRole("button", { name: /权限：只读查询/ }).click();
-    await page.getByRole("dialog", { name: "权限" }).getByText(/Chat 只读取权限内数据回答/).waitFor();
+    await page.getByRole("button", { name: /权限：仅查数/ }).click();
+    await page.getByRole("dialog", { name: "权限" }).getByText(/仅读取账号授权范围内的业务数据/).waitFor();
     await page.keyboard.press("Escape");
 
     // 5. Drag PNG image into Chat + verify thumbnail + lightbox + send payload
@@ -252,12 +280,12 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     // 6. Remove context & extra instructions, switch to a model WITHOUT thinking levels
     await page.getByRole("button", { name: "移除当前页面上下文" }).click();
     await page.getByRole("button", { name: "移除本对话附加要求" }).click();
-    await page.locator(".ai-composer-bar .ai-workbench-model .searchable-select-trigger").click();
-    await page.getByRole("option", { name: "Plain Text" }).click();
+    await page.locator(".ai-composer-model-thinking-trigger:visible").click();
+    await page.getByRole("radio", { name: /Plain Text/ }).click();
     await page.waitForFunction(() => window.testFixture.convPatches.some((p) => p.modelId === "m-plain"));
     // Thinking button falls back to 默认 because Plain Text has no supportedThinkingLevels
-    await page.getByRole("button", { name: /思考：默认/ }).click();
-    await page.getByRole("dialog", { name: "思考" }).getByText(/当前模型不支持调节思考强度/).waitFor();
+    await page.getByRole("button", { name: /模型：.*Auto/ }).click();
+    await page.getByRole("dialog", { name: "模型" }).getByText(/暂未开放档位切换/).waitFor();
     await page.keyboard.press("Escape");
 
     // 7. Send image-only (empty text) message -> allowed
@@ -281,9 +309,9 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     assert.equal(secondPost.extraInstructions, undefined);
 
     // 8. Sidebar controls: search, pin, collapse/expand, workspace shortcut, config gear, delete
-    await page.getByLabel("搜索已加载会话标题").fill("毛利率");
+    await page.locator(".ai-claude-sidebar").getByLabel("搜索历史对话").fill("毛利率");
     assert.equal(await page.locator(".ai-claude-sidebar .ai-workbench-history-row").count(), 1);
-    await page.getByLabel("搜索已加载会话标题").fill("");
+    await page.locator(".ai-claude-sidebar").getByLabel("搜索历史对话").fill("");
     await page.getByRole("button", { name: "置顶对话 毛利率复盘" }).click({ force: true });
     await page.locator(".ai-workbench-history-group", { hasText: "置顶" }).waitFor();
     await page.getByRole("button", { name: "AI 空间" }).click();
@@ -292,21 +320,34 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     await page.getByRole("button", { name: "删除对话 毛利率复盘" }).click({ force: true });
     await page.waitForFunction(() => window.testFixture.convDeletes.includes("c2"));
 
-    // 9. Switch to Agent mode & test all Agent controls
-    await page.getByRole("button", { name: "Agent", exact: true }).click();
-    await page.getByLabel("Agent 任务").waitFor();
+    // 9. Hold a restored session open before its first GET completes.
+    await page.evaluate(() => { window.testFixture.delayDetail = true; });
+    await page.getByRole("button", { name: "智能体", exact: true }).click();
+    const task = page.getByLabel("智能体任务", {exact:true});
+    await page.waitForFunction(() => !!window.testFixture.release);
+    assert.equal(await task.isDisabled(), true);
+    assert.equal(await page.getByRole("button", {name:"发送任务"}).isDisabled(), true);
+    await page.locator(".ai-pi form.ai-pi-composer").evaluate(form => form.requestSubmit());
+    await page.evaluate(() => {
+      const f = window.testFixture;
+      f.delayDetail = false;
+      f.release();
+    });
+    await page.locator(".ai-unified-header").getByText("Agent 综合测试会话").waitFor();
+    assert.equal(await task.isEnabled(), true);
+    assert.equal(await page.evaluate(() => !!window.testFixture.unexpectedCreate), false);
     // Verify redundant top banners are hidden in default Agent view (content-first layout!)
     assert.equal(await page.locator(".ai-pi-workspace-bar").count(), 0);
     assert.equal(await page.locator(".ai-pi-distillation").isVisible(), false);
     assert.equal(await page.locator(".ai-pi-shop-current").isVisible(), false);
 
-    // Agent top header tabs (对话 / 文件 / 终端) & 重新连接
+    // Reconnect and inspect the selected session.
     const beforeGets = await page.evaluate(() => window.testFixture.workspaceGets);
-    await page.locator(".ai-unified-header").getByRole("button", { name: "重新连接", exact: true }).click();
+    await page.locator(".ai-unified-header .ai-pi-conn-pill").click();
     await page.waitForFunction((n) => window.testFixture.workspaceGets > n, beforeGets);
-    await page.locator(".ai-unified-header").getByRole("button", { name: "文件", exact: true }).click();
-    await page.getByLabel("工作文件").waitFor();
-    await page.locator(".ai-unified-header").getByRole("button", { name: "对话", exact: true }).click();
+    await page.getByRole("button", {name:"对话详情", exact:true}).click();
+    await page.getByText("执行权限与状态").waitFor();
+    await page.keyboard.press("Escape");
 
     // Agent drag image -> uploads via sessions/pi-1/files & renders thumbnail in composer
     await page.evaluate(() => {
@@ -322,22 +363,47 @@ test("every Chat & Agent workspace control button works end-to-end (context, pro
     await page.locator(".ai-pi .ai-composer-image-item").getByText("agent-图.png").waitFor();
 
     // Agent Thinking control -> dispatches thinking_set
-    await page.locator(".ai-pi").getByRole("button", { name: /思考：中/ }).click();
-    await page.getByRole("dialog", { name: "思考" }).getByRole("radio", { name: "高", exact: true }).click();
+    await page.locator(".ai-pi").getByRole("button", { name: /模型：.*Medium/ }).click();
+    await page.getByRole("dialog", { name: "模型" }).getByRole("radio", { name: /^High/ }).click();
     await page.waitForFunction(() => window.testFixture.piControls.some((c) => c.command === "thinking_set" && c.payload.level === "high"));
 
     // Agent Permission control -> switch to 计划后确认 dispatches mode_set(plan)
-    await page.locator(".ai-pi").getByRole("button", { name: /权限：授权内执行/ }).click();
-    await page.getByRole("dialog", { name: "权限" }).getByRole("radio", { name: /计划后确认/ }).click();
+    await page.locator(".ai-pi").getByRole("button", { name: /权限：/ }).click();
+    await page.getByRole("dialog", { name: "权限" }).getByRole("radio", { name: /先计划后执行/ }).click();
     await page.waitForFunction(() => window.testFixture.piControls.some((c) => c.command === "mode_set" && c.payload.mode === "plan"));
 
-    // Agent 技能与上下文 & 本轮动作 & 会话与运行
-    await page.locator(".ai-pi").getByText("技能与上下文", { exact: false }).click();
-    await page.locator(".ai-pi").getByLabel(/推广诊断技能/).check();
-    await page.locator(".ai-pi").getByText("技能与上下文", { exact: false }).click();
-    await page.locator(".ai-pi").getByRole("button", { name: "会话与运行", exact: true }).click();
-    await page.locator(".ai-pi .ai-pi-distillation").waitFor({ state: "visible" });
+    await page.locator(".ai-pi [data-slash-trigger]").click();
+    await page.getByRole("option", {name:/推广诊断技能/}).click();
+    await page.locator(".ai-pi .ai-composer-chip-btn").filter({ hasText:"推广诊断技能" }).waitFor();
+    await task.fill("继续分析这张图片");
+    await page.getByRole("button", { name: "发送任务" }).click();
+    await page.waitForFunction(() => window.testFixture.piMessages.length === 1);
+    assert.equal(await page.evaluate(() => !!window.testFixture.unexpectedCreate), false);
 
+    // In a fresh composer, canceling a history switch keeps the file. Confirming discards it.
+    await page.evaluate(() => {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith("ai-pi-v1:qa@example.invalid:") || key === "ai-conversation-mode:qa@example.invalid") localStorage.removeItem(key);
+      }
+    });
+    await page.evaluate(() => { location.hash = "blank"; });
+    await page.reload();
+    await page.getByRole("button", {name:"智能体",exact:true}).click();
+    await task.waitFor();
+    await page.locator('.ai-pi input[type="file"]:not([accept])').setInputFiles({
+      name:"sales.csv", mimeType:"text/csv", buffer:Buffer.from("sku,units\nA,1"),
+    });
+    const chip = page.locator(".ai-pi .ai-composer-chip-btn").filter({hasText:"sales.csv"});
+    await chip.waitFor();
+    const history = page.locator(".ai-claude-sidebar").getByText("Agent 综合测试会话");
+    await page.evaluate(() => { window.confirm = () => false; });
+    await history.click();
+    assert.equal(await chip.isVisible(), true);
+    await page.evaluate(() => { window.confirm = () => true; });
+    await history.click();
+    await page.locator(".ai-unified-header").getByText("Agent 综合测试会话").waitFor();
+    assert.equal(await chip.count(), 0);
+    assert.equal(await page.evaluate(() => window.testFixture.piFiles.length), 0);
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

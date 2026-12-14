@@ -234,6 +234,10 @@ def check_operation_binding(run, op):
     # may start without a native branch; an existing branch is not authorized.
     if "nativeBranchBinding" in payload:
         required["nativeBranchBinding"] = None
+    # Older task operations predate the engine field. Scheduled runs only
+    # authorize the original Pi engine, never a switch to another executor.
+    if "engine" in payload:
+        required["engine"] = "pi"
     if payload != required:
         raise AiError("Pi 指令、参数、店铺或动作授权与原版本不符", "access_denied", 403)
     skills = json.loads(op.skills_json)

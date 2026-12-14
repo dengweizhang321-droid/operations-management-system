@@ -197,7 +197,7 @@ test("AI Space deeply decodes PNG pixels and rejects CRC corruption", async () =
 
 test("AI Space creates idempotent scoped jobs, executes once, and serves private assets", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
   const db = sqliteAdapter(sqlite);
@@ -299,7 +299,7 @@ test("AI Space creates idempotent scoped jobs, executes once, and serves private
 
 test("AI Space cancellation is bounded and expired paid dispatch is never retried", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   const sqlite = new DatabaseSync(":memory:");
   const db = sqliteAdapter(sqlite);
   let providerCalls = 0;
@@ -357,7 +357,7 @@ test("AI Space cancellation is bounded and expired paid dispatch is never retrie
 
 test("AI Space retries only a lease that expired before dispatch", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
   const db = sqliteAdapter(sqlite);
@@ -409,7 +409,7 @@ test("AI Space retries only a lease that expired before dispatch", async () => {
 
 test("AI Space rechecks disabled, downgraded, and narrowed owners before paid dispatch", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   try {
     for (const scenario of ["disabled", "viewer", "narrowed"] as const) {
       const sqlite = new DatabaseSync(":memory:");
@@ -470,7 +470,7 @@ test("AI Space rechecks disabled, downgraded, and narrowed owners before paid di
 
 test("AI Space fences changed profiles and actual-dispatch quotas before provider calls", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   try {
     for (const scenario of ["profile-changed", "quota"] as const) {
       const sqlite = new DatabaseSync(":memory:");
@@ -526,7 +526,7 @@ test("AI Space fences changed profiles and actual-dispatch quotas before provide
 
 test("AI Space rejects unsafe requests, stale admin writes, seed deletion, and wrong-sized provider images", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
   const db = sqliteAdapter(sqlite);
@@ -612,7 +612,7 @@ test("AI Space rejects unsafe requests, stale admin writes, seed deletion, and w
 
 test("AI Space scope snapshots fail closed after an owner's data scope narrows", async () => {
   const previousKey = process.env.AI_SECRET_ENCRYPTION_KEY;
-  process.env.AI_SECRET_ENCRYPTION_KEY = "ai-space-unit-test-secret";
+  process.env.AI_SECRET_ENCRYPTION_KEY = crypto.randomUUID();
   const sqlite = new DatabaseSync(":memory:");
   const db = sqliteAdapter(sqlite);
   try {
@@ -684,7 +684,7 @@ test("AI Space routes and UI preserve role, private-object, and six-workspace co
   assert.match(moduleView, /\["reports", "skills", "pipelines", "agents", "memory", "space", "management", "scheduled", "configuration"\]/);
   assert.match(catalog, /ai: \{ defaultView: "assistant", views: \["assistant", "agents", "memory", "space", "management", "scheduled", "configuration", "reports", "skills", "pipelines"\] \}/);
   assert.match(worker, /wakeAiQueue\("space"\)/);
-  assert.match(worker, /return \{ aiFiles: await aiFilesPending, aiEvidence, aiWorkflow, aiAgent, netshopProjection, imageCache, annotations, aiSpace \}/);
+  assert.match(worker, /return \{ aiFiles: await aiFilesPending, aiEvidence, aiWorkflow, aiAgent, netshopProjection, imageCache, annotations, aiSpace, customerServiceAnalysis: await customerServiceAnalysisPending \}/);
 });
 
 function applyDrizzleMigration(sqlite: DatabaseSync, migration: string) {

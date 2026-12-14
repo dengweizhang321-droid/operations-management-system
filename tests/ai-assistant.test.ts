@@ -106,7 +106,7 @@ test("text and vision dispatch validate the runtime origin before touching model
       base_url: "https://blocked.example/v1",
       api_key_encrypted: "",
       status: "enabled",
-    }), /白名单/);
+    }), /视觉模型配置的接口地址未通过安全校验/);
   } finally {
     if (previousNodeEnvironment === undefined) delete mutableEnvironment.NODE_ENV;
     else mutableEnvironment.NODE_ENV = previousNodeEnvironment;
@@ -262,8 +262,8 @@ test("AI assistant routes, callbacks, knowledge, artifacts, UI, and migrations a
   assert.match(page, /测试图片识别/);
   assert.doesNotMatch(page, /\{ value: "image"/);
   assert.match(page, /新增聊天渠道/);
-  assert.match(page, /停止生成/);
   const workbench = await readFile(new URL("../app/ai-chat-workbench.tsx", import.meta.url), "utf8");
+  assert.match(workbench, /停止生成/);
   assert.match(workbench, /本对话模型/);
   assert.match(workbench, /model\.modelType === "vision"/);
   assert.match(page, /onModel=\{id => void changeConversationModel\(id\)\}/);
@@ -309,8 +309,9 @@ test("AI assistant routes, callbacks, knowledge, artifacts, UI, and migrations a
   assert.match(gateway, /loadAiEndpointSecurityContext\(\)/);
   assert.ok(gateway.indexOf("resolveRuntimeModelEndpoint(input.model)") < gateway.indexOf("requireModelApiKey(input.model)"));
   assert.match(service, /normalizeAiModelInput\(input, endpointSecurityContext\)/);
-  assert.match(visionModel, /resolveAiModelEndpointUrl\(model\.base_url, "openai_compatible", endpointSecurityContext\)/);
-  assert.match(visionModel, /resolveAiModelEndpointUrl\(model\.base_url, "anthropic", endpointSecurityContext\)/);
+  assert.match(visionModel, /resolveAiModelEndpointUrl\(model\.base_url, protocol, context\)/);
+  assert.match(visionModel, /visionEndpoint\(model, "openai_compatible", endpointSecurityContext\)/);
+  assert.match(visionModel, /visionEndpoint\(model, "anthropic", endpointSecurityContext\)/);
   assert.match(gateway, /max_tokens: model\.maxTokens/);
   assert.match(gateway, /thinking: \{ type: "disabled" \}/);
   assert.match(gateway, /signal/);

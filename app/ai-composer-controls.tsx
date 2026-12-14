@@ -450,6 +450,37 @@ export function ModelThinkingControl({
   </ComposerPopover>;
 }
 
+type PromptFields = Pick<ChatComposerSettings, "promptPreset" | "extraInstructions">;
+
+function PromptEditor({ settings, apply, close }: {
+  settings: PromptFields; apply: (fields: PromptFields) => void; close: () => void;
+}) {
+  const [preset, setPreset] = useState(settings.promptPreset);
+  const [extra, setExtra] = useState(settings.extraInstructions);
+  return <>
+    <h4>本对话提示词</h4>
+    <ComposerOptions label="回答方式" value={preset} options={PROMPT_PRESETS} onSelect={value => setPreset(value as PromptPreset)} />
+    <label className="ai-composer-field">附加要求
+      <textarea value={extra} maxLength={EXTRA_INSTRUCTIONS_LIMIT} onChange={event => setExtra(event.target.value)} />
+      <small>保存在此浏览器，随本对话后续消息发送 · {extra.length}/{EXTRA_INSTRUCTIONS_LIMIT}</small>
+    </label>
+    <div className="ai-composer-pop-actions">
+      <button type="button" onClick={() => { setPreset("general"); setExtra(""); }}>恢复默认</button>
+      <button type="button" onClick={close}>取消</button>
+      <button type="button" className="is-primary" onClick={() => { apply({ promptPreset: preset, extraInstructions: extra.trim() }); close(); }}>应用</button>
+    </div>
+  </>;
+}
+
+export function ChatPromptControl({ settings, onSettings, disabled }: {
+  settings: PromptFields; onSettings: (fields: PromptFields) => void; disabled: boolean;
+}) {
+  return <ComposerPopover label="提示词" value={presetLabel(settings.promptPreset)} icon={<Icon name="prompt" />}
+    active={settings.promptPreset !== "general" || !!settings.extraInstructions.trim()} compactLabel wide disabled={disabled}>
+    {close => <PromptEditor settings={settings} apply={onSettings} close={close} />}
+  </ComposerPopover>;
+}
+
 export function ChatPermissionControl() {
   return <ComposerPopover label="权限" value="仅查数" icon={<Icon name="shield" />} title="对话执行权限：仅查数" align="left" compactLabel wide>
     {() => <>

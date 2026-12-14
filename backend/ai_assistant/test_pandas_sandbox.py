@@ -100,7 +100,7 @@ class PandasExportTests(SimpleTestCase):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                with self.subTest(fault=fault), patch.object(sandbox, "PORT", server.server_port):
+                with self.subTest(fault=fault), patch("pandas_runner.native_isolation.native_port", return_value=server.server_port) as port:
                     trace = partial(stage, app_events.append, sandbox.diagnostic_code, requestRef=reference("request"),
                                     invocationRef=reference("invocation"))
                     job = {"code": "# fixture-sensitive-content", "frames": {"sample": [{"secret": "fixture-sensitive-content"}]}}
@@ -110,6 +110,7 @@ class PandasExportTests(SimpleTestCase):
                         self.assertEqual(caught.exception.status, 503)
                     else:
                         self.assertIn("rows", sandbox.call_runner(job, (broker.key, IMAGE), trace))
+                    port.assert_called_once_with(8121)
             finally:
                 server.shutdown()
                 server.server_close()

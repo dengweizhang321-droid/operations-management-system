@@ -177,7 +177,7 @@ class UnifiedTaskTests(TestCase):
         spec = {"skill": {"kind": "bundled", "id": "fixture", "version": "1.0.0", "digest": "a"*64},
             "prompt": "精确日报", "parameters": {"day": "original"}, "modelId": "model", "modelVersion": 9,
             "shopSelection": {"platform": "京东", "shop": "志高商用设备旗舰店"}}
-        run = Obj(id="run-fixed", task_id="task-fixed", revision_id="revision-fixed", grant_id="grant-fixed",
+        run = Obj(evidence_json="{}", id="run-fixed", task_id="task-fixed", revision_id="revision-fixed", grant_id="grant-fixed",
             scheduled_at=timezone.now(), occurrence_key="original", revision=Obj(spec_json=canonical(spec), spec_digest=digest(spec)),
             task=Obj(owner_email="owner", actor_role="admin", scope_json="null"))
         request = dispatch.operation_payload(run)
@@ -187,7 +187,12 @@ class UnifiedTaskTests(TestCase):
             epoch=1, generation=1, client_request_id=run.id, kind="prompt", model_id="model", model_version=9,
             payload_json=canonical(payload), skills_json=canonical([{"id": "fixture", "version": "1.0.0", "sha256": "a"*64}]))
         dispatch.check_operation_binding(run, op)
-        mutations = [lambda o: setattr(o.session, "client_request_id", "foreign-session"),
+        payload.update(engine="pi", nativeBranchBinding=None)
+        op.payload_json = canonical(payload)
+        dispatch.check_operation_binding(run, op)
+        mutations = [lambda o: setattr(o, "payload_json", canonical({**payload, "engine": "codex"})),
+            lambda o: setattr(o, "payload_json", canonical({**payload, "network": {"enabled": True}})),
+            lambda o: setattr(o.session, "client_request_id", "foreign-session"),
             lambda o: setattr(o, "model_version", 10), lambda o: setattr(o, "skills_json", "[]"),
             lambda o: setattr(o, "payload_json", canonical({**payload, "message": "different"})),
             lambda o: setattr(o.session, "selection_json", canonical({"platform": "京东", "shop": "别店"}))]
