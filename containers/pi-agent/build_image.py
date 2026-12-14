@@ -224,6 +224,7 @@ def main():
     expected_labels={**REQUIRED_LABELS,'teruisi.pi.codex':codex['version']}
     if (not re.fullmatch(r'sha256:[a-f0-9]{64}',inspected.get('Id','')) or inspected.get('Os')!='linux'
             or inspected.get('Architecture')!=docker_arch
+            or labels.get('teruisi.pi.artifacts') != '2'
             or any(labels.get(key)!=value for key,value in expected_labels.items())):
         raise ValueError('pi_image_contract_unverified')
     result={'version':'teruisi-pi-image-build-v1','sourceCommit':args.source_commit,'sourceTree':args.source_tree,

@@ -63,19 +63,14 @@ process.stdin.on('end', () => {
     process.exit(0);
   }
   if (prompt.includes('LAST_MOMENT')) {
-    // Write several MiB in many chunks, then call process.exit() in the
-    // same tick with no await/flush in between -- stresses the race
-    // between the 'exit' event (fires as soon as the process itself is
-    // gone; Node explicitly documents stdio may still be open then) and
-    // the stdout pipe actually delivering this data to the parent's
-    // 'data' listener. A host that reacts to 'exit' instead of 'close'
-    // can emit turn_exit before these lines (including the final
-    // turn.completed) are ever read.
+    // Queue several MiB in one tick. Natural exit flushes all queued
+    // stdout data. process.exit() would discard part of the fixture
+    // before the real reader ever has a chance to receive it.
     for (let i = 0; i < 40; i++) {
       process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'x'.repeat(100000) } }) + '\\n');
     }
     process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n');
-    process.exit(0);
+    return;
   }
   process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'fake-reply:' + prompt.trim() } }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n');
