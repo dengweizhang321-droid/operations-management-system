@@ -340,6 +340,27 @@ export const aiToolRegistry = [
     handler: getPiDatasetExport,
   },
   {
+    name: "request_codex_dataset", title: "申请 Codex 只读数据集",
+    description: "仅限已启用数据集交接的 Codex 任务，在当前操作内按当前权限异步连续分页导出系统数据集，返回 exportId。先 describe_system_datasets 发现真实 ID、字段及 querySchema；不接收 SQL、URL、路径或身份。查询必须从第一页开始，结果保留来源、水位、单位、完整性与缺口。使用 check_codex_dataset 查询状态及获准文件。",
+    inputSchema: { type: "object", properties: {
+      dataset: { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$" },
+      queryJson: { type: "string", minLength: 2, maxLength: 16000 },
+      collection: { type: "string", maxLength: 100 },
+      columns: { type: "array", minItems: 1, maxItems: 100, uniqueItems: true, items: { type: "string", maxLength: 160 } },
+    }, required: ["dataset", "queryJson"], additionalProperties: false },
+    annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: chatDataRoles, scopePolicy: "principal_scope",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
+    handler: (args, ctx) => startPiDatasetExport({ ...args, codexReference: true }, ctx),
+  },
+  {
+    name: "check_codex_dataset", title: "读取本轮 Codex 数据集凭证",
+    description: "仅返回本轮导出的状态、完整性凭证和文件编号，不传文件内容。成功后下轮由用户引用该文件。",
+    inputSchema: { type: "object", properties: { exportId: { type: "string", maxLength: 160 } }, required: ["exportId"], additionalProperties: false },
+    annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: chatDataRoles, scopePolicy: "principal_scope",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
+    handler: (args, ctx) => getPiDatasetExport({ ...args, operationId: ctx.requestId, codexReference: true }, ctx),
+  },
+  {
     name: "get_bi_cockpit", title: "查询综合经营驾驶舱",
     shortDescription: "读经营驾驶舱有界摘要（目标进度、同比、库存、流量）；缺源不补零，查询截至上海昨天的完整日期。",
     description: "读取ERP净销售年度/月度目标进度、经营指标、店铺同比下滑、吉客云类目同比环比、运营待处理、库存/广东仓和平台流量的有界摘要。ERP目标明确独立于财报目标；缺源不补零、不将缺记录或非正基期称正常同比。只支持未受限数据范围，查询截至上海昨天的完整日期。返回逐来源修订，不宣称跨域单一原子快照。",

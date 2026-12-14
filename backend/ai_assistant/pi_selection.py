@@ -10,6 +10,7 @@ DATASETS = {"pi_netshop_product_daily", "pi_netshop_promotion"}
 TOOLS = {"get_pi_netshop_performance_page", "get_data_freshness", "describe_system_datasets",
          "query_system_dataset", "start_pi_dataset_export", "get_pi_dataset_export",
          "search_system_knowledge", "search_personal_memory"}
+CODEX_DATASET_TOOLS = {"request_codex_dataset", "check_codex_dataset"}
 
 
 def normalize(value, principal):
@@ -35,7 +36,7 @@ def for_operation(operation):
 
 def filter_catalog(entries, selection):
     from .pi_native import TOOLS as NATIVE_TOOLS
-    return [entry for entry in entries if not selection or entry["name"] in TOOLS | NATIVE_TOOLS]
+    return [entry for entry in entries if not selection or entry["name"] in TOOLS | NATIVE_TOOLS | CODEX_DATASET_TOOLS]
 
 
 def _query(query, selection):
@@ -62,11 +63,11 @@ def bind_arguments(name, args, selection, session_id=None):
         raise AiError("导出不能关联其他 Pi 会话", "access_denied", 403)
     if selection is None:
         return args
-    if name not in TOOLS:
+    if name not in TOOLS | CODEX_DATASET_TOOLS:
         raise AiError("该工具不能证明单店归属，当前环境不可使用", "access_denied", 403)
     if name == "get_pi_netshop_performance_page":
         return _query(args, selection)
-    if name in {"query_system_dataset", "start_pi_dataset_export"}:
+    if name in {"query_system_dataset", "start_pi_dataset_export", "request_codex_dataset"}:
         try:
             query = json.loads(args["queryJson"])
         except (KeyError, TypeError, ValueError) as error:

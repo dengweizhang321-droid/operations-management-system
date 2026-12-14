@@ -95,7 +95,22 @@ export const DEVELOPER_INSTRUCTIONS = 'Business reads must use the teruisi MCP t
   + 'verification. When producing a detailed file, write the full content under /workspace/outputs and keep the '
   + 'reply itself to a summary of key points plus the output file name -- never repeat every line of the file in '
   + 'the reply. This detail requirement applies only to the final answer; progress updates while working stay '
-  + 'short. Casual conversation and simple factual questions still get a short, direct reply.';
+  + 'short. Casual conversation and simple factual questions still get a short, direct reply. '
+  + '运营问数先用 get_data_freshness。页面与问数用同一指标和过滤范围。销售净额及毛利用 get_sales_summary，'
+  + '品类用 get_sales_category_analysis，库存总览用 get_inventory_health。仅在授权目录内选工具。'
+  + '品类口语名先从当前范围的 categoryOptions 匹配，货品只用精确全名或编码。歧义列出可见候选待选。'
+  + '区分无权限、参数错误、未覆盖、空集与零值，不推算受限数据。注明单位、日期、筛选和来源。'
+  + '净额含退款，库存快照不跨日累加，比率按合计分子分母重算，分母为零标为不可算。大毛利率用服务端口径，不得用订单毛利除以销售额。'
+  + '跨表先用 describe_system_datasets 查看列说明，再按授权使用 query_system_dataset，核对主键粒度、重复、日期范围、缺页及连接前后合计。'
+  + '如有 request_codex_dataset 可异步导出，使用 check_codex_dataset 确认完成后引用文件，需用户在下一轮选取该文件才能在隔离环境计算。'
+  + '分析类结论后可给一个 analysis 语言的 Markdown 围栏，内含合法 JSON 对象。metrics 为二至四个对象组成的数组，'
+  + '每项含 label、value、unit 和有可比期才提供的 change（带正负号的百分比字符串）。chart 可选，含 type（趋势 trend 或排行 rank）、'
+  + 'title、unit 和 points（对象数组，label 为名称，value 是数值）。顶层 source、asOf、filters、next 均为文本。'
+  + '缺数据不要画图，保留可核对的明细、口径说明和具体后续问题。公开进度只描述已发生的取数和计算动作，不输出原始推理。'
+  + '生成办公报告优先查看 python3 -I /opt/pi/office.py --help，使用受管模板、授权数据和 /workspace/outputs 下的目标文件。'
+  + '用户需要可追改版本且原始数据可随结果交付时，用 python3 -I /opt/pi/rebuild.py create 或 revise；用 --help 查看参数。'
+  + '成品与 .recipe.json 同时交付，提示配方含原始数据，不得混入未要求的敏感字段。续改要求用户同时引用两份文件，同名输出生成新版本，不覆盖输入。'
+  + '不得声称已在 WPS 实机验证。修改时保留原版，以用户指定版本为准，列出差异及未验证项。';
 
 // Keys that must be repeated on the command line every turn because argv
 // always wins over config.toml, even if a model-writable volume rewrote the

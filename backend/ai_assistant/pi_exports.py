@@ -10,7 +10,7 @@ import re
 
 from django.utils import timezone
 from . import datasets, pandas_sandbox, pi_service as service
-from .pi_models import PiSession, PiOperation, PiExport, PiExportPage, PiDispatch
+from .pi_models import PiSession, PiOperation, PiExport, PiExportPage, PiDispatch, PiFile
 from .policy import AiError, canonical, digest, fields, identifier, mutation, passive, scope_covers, uid
 
 PI_PAGED = {"pi_netshop_product_daily", "pi_netshop_promotion"}
@@ -46,17 +46,32 @@ def export_record(row):
     result = {"id": row.id, "exportId": row.id, "status": row.status, "progress": json.loads(row.progress_json),
         "manifest": json.loads(row.manifest_json), "errorCode": row.error_code}
     if row.file_id:
-        result["file"] = service.file_record(row.file)
+        result["file"] = service.file_record(PiFile.objects.defer("payload").get(pk=row.file_id))
     return result
 
 
 def consumer(payload, principal, request_id):
     if payload.get("surface", "pi_agent") != "pi_agent":
         raise AiError("Pi 导出入口无效", "access_denied", 403)
+    reference = payload.get("codexReference") is True
+    if reference:
+        if os.getenv("AI_CODEX_DATASET_ENABLED") != "true":
+            raise AiError("数据集交接未启用", "access_denied", 403)
+        payload = {k: v for k, v in payload.items() if k != "codexReference"}
+        operation = PiOperation.objects.filter(id=identifier(payload.get("operationId"))).first()
+        if (not operation or operation.status != "running" or
+                json.loads(operation.payload_json).get("engine") != "codex"):
+            raise AiError("数据集交接不属于本轮", "access_denied", 403)
+        service.principal_for_work(operation)
     if payload.get("operation") == "pi-export-status":
+        if reference:
+            payload.pop("operationId")
         fields(payload, {"operation", "exportId", "surface"}, {"operation", "exportId"})
-        row = PiExport.objects.filter(id=identifier(payload["exportId"])).first()
-        if not row:
+        rows = PiExport.objects.filter(id=identifier(payload["exportId"]))
+        if reference:
+            rows = rows.filter(operation=operation)
+        row = rows.select_related("operation").first()
+        if not row or reference and json.loads(row.query_json).get("codexReference") is not True:
             raise AiError("Pi 导出不存在", "not_found", 404)
         session = service.get_session(row.operation.session_id, principal)
         if session.status == "frozen" or row.operation.generation != session.generation or not scope_covers(principal.scope, row.operation.scope_json):
@@ -106,6 +121,8 @@ def consumer(payload, principal, request_id):
         from . import pi_selection
         query = pi_selection.validate_dataset(dataset, query, pi_selection.for_operation(op))
         request = {"dataset": dataset, "query": query, "collection": path, "columns": columns}
+        if reference:
+            request["codexReference"] = True
         binding = digest(request)
         row, _ = PiExport.objects.get_or_create(operation=op, request_digest=binding,
             defaults={"id": uid("pi-export"), "query_json": canonical(request)})
@@ -226,9 +243,15 @@ def perform(row):
             "dataCutoffDate": last.get("dataCutoffDate"), "rows": count, "pages": pages, "complete": True,
             "sha256": hashlib.sha256(raw).hexdigest(), "consistency": "live_per_page", "pageProvenanceSha256": digest(sources),
             "revisionCoverage": "observed" if all(item["domainRevision"] is not None for item in sources) else "unknown"}
+        if request.get("codexReference"):
+            validate_reference(manifest, rows, sources)
         with mutation():
             service.principal_for_work(op)
             session = PiSession.objects.select_for_update().get(pk=op.session_id)
+            if request.get("codexReference"):
+                if (os.getenv("AI_CODEX_DATASET_ENABLED") != "true" or
+                        session.active_operation_id != op.id or session.generation != op.generation):
+                    raise AiError("数据集范围或完整性未确认，不能交接", "conflict", 409)
             f = service.save_file(session, op, row.id, f"{dataset}.json", "application/json", raw, direction="export", manifest=manifest)
             row.file, row.status, row.manifest_json, row.updated_at = f, "succeeded", canonical(manifest), timezone.now()
             row.save()
@@ -240,3 +263,24 @@ def perform(row):
                 status="failed", error_code=getattr(error, "code", "pi_export_failed"), updated_at=timezone.now())
         if not isinstance(error, AiError):
             raise
+
+
+
+def validate_reference(manifest, rows, sources):
+    """A Codex handoff is a scoped snapshot reference, never an inline tool payload."""
+    columns = manifest["fields"]
+    units = manifest["units"]
+    first = sources[0] if sources else {}
+    if (not columns or not isinstance(units, dict) or not units or not all(units.values())
+            or not manifest["dataCutoffDate"] or manifest["warnings"]
+            or manifest["rows"] != len(rows) or not sources or manifest["pages"] != len(sources)
+            or any(s["dataCutoffDate"] != manifest["dataCutoffDate"] or s["fields"] != first["fields"]
+                   or s["units"] != first["units"] for s in sources)
+            or any(set(r) != set(columns) for r in rows)):
+        raise AiError("来源截止日、字段、单位或修订号不一致，不能交接", "conflict", 409)
+    # Netshop readers use domain-wide units. Record tables supply per-column units.
+    if manifest["dataset"] in PI_PAGED:
+        if units.get("monetary") != "CNY_cents":
+            raise AiError("网店金额单位不明确，不能交接", "conflict", 409)
+    elif not all(units.get(column) for column in columns):
+        raise AiError("交接列缺少单位，不能交接", "conflict", 409)

@@ -19,6 +19,7 @@ namespace-catalog argument to that same real catalog instead of 4a's
 _placeholder_mcp_catalog (removed); plus engine_for() (contract 4.5).
 """
 import json
+import os
 
 from . import configuration, pi_gateway, transport
 from . import pi_selection
@@ -280,6 +281,8 @@ def mcp_catalog(principal, op):
     _, readonly = pi_gateway.catalog(principal)
     _, admitted_network = pi_gateway.network_admission(principal, op)
     selected = pi_selection.filter_catalog([*readonly, *admitted_network], pi_selection.for_operation(op))
+    if os.getenv("AI_CODEX_DATASET_ENABLED") != "true":
+        selected = [entry for entry in selected if entry["name"] not in pi_selection.CODEX_DATASET_TOOLS]
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
 
 

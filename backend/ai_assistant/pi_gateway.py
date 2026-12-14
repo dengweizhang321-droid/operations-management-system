@@ -151,7 +151,8 @@ def catalog(principal, operation=None):
         and principal.role in item.get("allowedRoles", [])
         and (principal.scope is None or item.get("scopePolicy") != "unscoped_only")]
     if operation:
-        from . import pi_native
+        from . import pi_native, pi_selection
+        readonly = [entry for entry in readonly if entry["name"] not in pi_selection.CODEX_DATASET_TOOLS]
         native_catalog = transport.catalog(principal, "pi_business")
         native = [item for item in native_catalog if item.get("name") in pi_native.TOOLS
             and principal.role in item.get("allowedRoles", [])

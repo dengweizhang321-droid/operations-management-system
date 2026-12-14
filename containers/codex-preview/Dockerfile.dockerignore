@@ -1,0 +1,6 @@
+**
+!containers/
+!containers/pi-agent/
+!containers/pi-agent/fetch_cjk.py
+!containers/codex-preview/
+!containers/codex-preview/validate.py

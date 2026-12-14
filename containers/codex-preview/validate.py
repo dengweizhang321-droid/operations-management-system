@@ -1,0 +1,203 @@
+"""Single-use, offline container entry point. Never import into the API process."""
+import csv
+import hashlib
+import io
+import json
+import re
+import stat
+import subprocess
+import sys
+import unicodedata
+import zipfile
+from pathlib import Path
+
+from defusedxml import ElementTree as xml
+from PIL import Image
+import pikepdf
+
+MIB = 1024 * 1024
+OFFICE = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml", "pptx": "ppt/presentation.xml"}
+BLOCKED = {"bin", "exe", "dll", "com", "cmd", "bat", "ps1", "scr", "js", "vbs", "docm", "xlsm", "pptm"}
+MAX_PREVIEW = 10 * MIB
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid_document")
+
+
+class Budget:
+    def __init__(self):
+        self.entries = self.total = self.pixels = 0
+
+    def image(self, raw, extension):
+        with Image.open(io.BytesIO(raw)) as image:
+            require(image.format == {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "webp": "WEBP"}[extension])
+            require(getattr(image, "n_frames", 1) == 1)
+            self.pixels += image.width * image.height
+            require(self.pixels <= 40_000_000)
+            image.load()
+
+    def archive(self, raw, extension):
+        office = extension in OFFICE
+        require(raw.startswith(b"PK\x03\x04"))
+        seen, members, listing = set(), {}, []
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            self.entries += len(archive.infolist())
+            require(0 < self.entries <= 2000)
+            for item in archive.infolist():
+                name = unicodedata.normalize("NFKC", item.filename).rstrip("/")
+                key = name.casefold()
+                require(key not in seen and name and not re.search(r"[\\:\x00-\x1f]", name)
+                        and all(t not in {"", ".", ".."} for t in name.split("/")))
+                seen.add(key)
+                require(not item.flag_bits & 1 and not stat.S_ISLNK(item.external_attr >> 16))
+                if item.is_dir():
+                    continue
+                require(item.file_size <= max(item.compress_size, 1) * 100)
+                self.total += item.file_size
+                require(self.total <= 100 * MIB)
+                payload = archive.read(item)
+                require(len(payload) == item.file_size)
+                ext = key.rsplit(".", 1)[-1]
+                if extension == "pptx" and re.fullmatch(r"ppt/embeddings/microsoft_excel_sheet[0-9]+\.xlsx", key):
+                    # Native PowerPoint charts contain a single-level workbook.
+                    self.archive(payload, "xlsx")
+                    continue
+                require(ext not in BLOCKED and "vbaproject" not in key and "embeddings/" not in key)
+                if not office:
+                    require(len(name) <= 512)
+                    listing.append([name, len(payload), ext, hashlib.sha256(payload).hexdigest()])
+                    require(ext != "zip")
+                    inspect_file(payload, ext, self, embedded=True)
+                    continue
+                require(not zipfile.is_zipfile(io.BytesIO(payload)))
+                if ext in {"png", "jpg", "jpeg", "webp"}:
+                    self.image(payload, ext)
+                elif ext in {"xml", "rels"}:
+                    node = xml.fromstring(payload, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+                    for child in node.iter():
+                        tag = child.tag.rsplit("}", 1)[-1]
+                        require(tag not in {"include", "oleObject", "externalLink", "externalReferences", "altChunk"})
+                        if tag == "Relationship":
+                            target = child.get("Target", "")
+                            require(child.get("TargetMode", "Internal").lower() == "internal"
+                                    and not re.search(r"^[a-zA-Z]+:|^//|\\", target))
+                            require(not re.search("vba|oleobject|externallink|attachedtemplate", child.get("Type", ""), re.I))
+                        if tag == "Override":
+                            content = child.get("ContentType", "").lower()
+                            require("macroenabled" not in content and "vba" not in content)
+                            members[child.get("PartName", "")] = content
+                        if tag == "f":
+                            require(not re.search(r"(?i)WEBSERVICE|HYPERLINK|DDE|RTD\s*\(|\|", child.text or ""))
+                else:
+                    raise ValueError("unsupported_office_part")
+        if not office:
+            require(listing)
+            return listing
+        if office:
+            main = OFFICE[extension]
+            family = {"docx": "wordprocessingml", "xlsx": "spreadsheetml", "pptx": "presentationml"}[extension]
+            require({main, "_rels/.rels", "[content_types].xml"} <= seen)
+            require(members.get("/" + main, "").startswith("application/vnd.openxmlformats-officedocument." + family + "."))
+
+
+def check_pdf(raw):
+    require(raw.startswith(b"%PDF-"))
+    with pikepdf.open(io.BytesIO(raw), attempt_recovery=False) as pdf:
+        require(not pdf.is_encrypted and 0 < len(pdf.pages) <= 1000)
+        forbidden = {"/JavaScript", "/JS", "/Launch", "/OpenAction", "/AA", "/EmbeddedFiles",
+                     "/EmbeddedFile", "/RichMedia", "/XFA", "/URI", "/GoToR", "/SubmitForm", "/ImportData"}
+        for obj in pdf.objects:
+            if isinstance(obj, (pikepdf.Dictionary, pikepdf.Stream)):
+                require(not forbidden.intersection(obj.keys()) and str(obj.get("/S")) not in forbidden
+                        and str(obj.get("/Type")) not in forbidden)
+
+
+def sheet_view(raw):
+    import openpyxl
+    # Parse only after the bounded package and relationship checks above.
+    workbook = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
+    formulas = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False)
+    try:
+        require(0 < len(workbook.worksheets) <= 128)
+        sheets = []
+        for sheet in workbook.worksheets:
+            rows = []
+            for record in sheet.iter_rows(max_row=min(sheet.max_row or 201, 201),
+                                          max_col=min(sheet.max_column or 41, 41), values_only=True):
+                row = []
+                for value in record[:40]:
+                    if value is None or isinstance(value, (float, int)) and not isinstance(value, bool):
+                        row.append(value)
+                    else:
+                        row.append(str(value)[:1024])
+                rows.append(row)
+            expressions = {}
+            for cells in formulas[sheet.title].iter_rows(max_row=200, max_col=40):
+                for cell in cells:
+                    if cell.data_type == "f" and isinstance(cell.value, str):
+                        expressions[cell.coordinate] = cell.value[:1024]
+            sheets.append({"name": sheet.title, "rows": rows[:200], "formulas": expressions,
+                           "truncated": len(rows) > 200 or (sheet.max_column or 41) > 40})
+        return json.dumps({"sheets": sheets}, ensure_ascii=False, allow_nan=False).encode()
+    finally:
+        formulas.close()
+        workbook.close()
+
+
+def inspect_file(raw, ext, budget, embedded=False):
+    require(0 < len(raw) <= 20 * MIB)
+    if ext in OFFICE or ext == "zip":
+        listing = budget.archive(raw, ext)
+        if ext == "zip":
+            rows = [["文件名", "大小（字节）", "格式", "SHA-256"], *listing]
+            return "application/json", json.dumps({"sheets": [{"name": "压缩包清单", "rows": rows,
+                    "truncated": False}]}, ensure_ascii=False).encode()
+        if ext == "xlsx" and not embedded:
+            return "application/json", sheet_view(raw)
+        if ext in {"pptx", "docx"} and not embedded:
+            path = Path("/tmp") / ("source." + ext)
+            path.write_bytes(raw)
+            subprocess.run(["/usr/bin/libreoffice", "-env:UserInstallation=file:///tmp/lo", "--headless",
+                            "--norestore", "--nodefault", "--convert-to", "pdf", "--outdir", "/tmp", str(path)],
+                           check=True, timeout=72, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            preview = path.with_suffix(".pdf")
+            require(preview.is_file() and preview.stat().st_size <= MAX_PREVIEW)
+            pdf = preview.read_bytes()
+            check_pdf(pdf)
+            return "application/pdf", pdf
+    elif ext in {"png", "jpg", "jpeg", "webp"}:
+        budget.image(raw, ext)
+    elif ext == "pdf":
+        check_pdf(raw)
+    elif ext in {"html", "htm", "txt", "md", "csv", "tsv", "json"}:
+        text = raw.decode("utf-8-sig")
+        require("\0" not in text)
+        if ext == "json":
+            json.loads(text, parse_constant=lambda _: require(False))
+        elif ext in {"csv", "tsv"}:
+            reader = csv.reader(io.StringIO(text, newline=""), delimiter="," if ext == "csv" else "\t", strict=True)
+            width = len(next(reader))
+            require(0 < width <= 4096 and all(len(row) == width for row in reader if row))
+        elif ext in {"html", "htm"}:
+            # Static source only. Never mark a model-supplied script as a trusted template.
+            require(re.search(r"(?i)<html(?:\s|>)", text) and re.search(r"(?i)</html\s*>", text))
+            require(not re.search(r"(?i)<(?:iframe|object|embed|base|form)\b|(?:src|href)\s*=\s*['\"]?(?:https?:|//|file:)", text))
+    else:
+        raise ValueError("unsupported_type")
+    return "", b""
+
+
+def main():
+    try:
+        extension = sys.stdin.buffer.readline(12).strip().decode("ascii")
+        mime, data = inspect_file(sys.stdin.buffer.read(20 * MIB + 1), extension, Budget())
+        require(len(data) <= MAX_PREVIEW)
+        sys.stdout.buffer.write(b"OK " + mime.encode("ascii") + b"\n" + data)
+    except Exception:
+        sys.stdout.buffer.write(b"REJECT\n")
+
+
+if __name__ == "__main__":
+    main()
