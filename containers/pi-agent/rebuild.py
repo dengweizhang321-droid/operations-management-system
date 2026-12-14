@@ -1,0 +1,240 @@
+"""Reproducible report generation with an explicit, user-visible data snapshot.
+
+python3 -I /opt/pi/rebuild.py create data.json out.xlsx
+python3 -I /opt/pi/rebuild.py revise source.xlsx source.xlsx.recipe.json changes.json out.xlsx
+
+Formats: xlsx, pptx, docx, html, csv. The output and its .recipe.json must
+travel together. The latter contains all source values, including hidden
+or filtered rows. Only deliver it if those data are approved for sharing.
+
+Use office.py --help for the source schema. A change file contains only
+the requested fields. Example changes (indices start at zero):
+{"title":"新的标题","cells":[{"row":0,"column":1,"value":120}]}
+{"chartKind":"line"}
+{"summaryTable":{"groupColumn":0,"sumColumns":[1]}}
+
+Regeneration checks fixed generator identity, original SHA, allowed changes,
+formulas and package parts. No source file is executed or imported. Visual
+layout and WPS round-trip still require independent review.
+"""
+import argparse
+from copy import deepcopy
+from decimal import Decimal
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+# -I deliberately excludes cwd and PYTHONPATH. This path is the immutable
+# image directory of this script, never a path selected by recipe metadata.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import office
+
+TYPES = ('docx', 'xlsx', 'pptx', 'html', 'csv')
+DESCRIPTORS = {'title', 'summary', 'scope', 'source', 'asOf', 'notes'}
+PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind'}
+require = office.require
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+
+
+def generator():
+    return digest(Path(office.__file__).read_bytes() + Path(__file__).read_bytes())
+
+
+def read(path, limit=office.MAX_INPUT):
+    with path.open('rb') as f:
+        raw = f.read(limit + 1)
+    require(0 < len(raw) <= limit, 'invalid_size')
+    return raw
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'duplicate_key')
+    return result
+
+
+def decode(raw):
+    return json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique, parse_constant=lambda _: require(False, 'invalid_number'))
+
+
+def normalize(data):
+    """Normalize timestamps only on newly produced, local OOXML bytes."""
+    result = io.BytesIO()
+    hashes = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(result, 'w') as dst:
+        for name in sorted(src.namelist()):
+            raw = src.read(name)
+            if name == 'docProps/core.xml':
+                raw = re.sub(rb'(<dcterms:(?:created|modified)\b[^>]*>)[^<]+', rb'\g<1>2000-01-01T00:00:00Z', raw)
+            elif name.startswith('ppt/embeddings/') and name.endswith('.xlsx'):
+                raw, _ = normalize(raw)
+            hashes[name] = digest(raw)
+            info = zipfile.ZipInfo(name, date_time=(2000, 1, 1, 0, 0, 0))
+            dst.writestr(info, raw, compress_type=zipfile.ZIP_DEFLATED)
+    return result.getvalue(), hashes
+
+
+def generate(d, fmt):
+    office.validate(d, fmt)
+    output = io.BytesIO()
+    office.GENERATORS[fmt](d, output)
+    raw = output.getvalue()
+    require(0 < len(raw) <= office.MAX_INPUT, 'output_limit')
+    if fmt in ('docx', 'pptx', 'xlsx'):
+        return normalize(raw)
+    return raw, {fmt: digest(raw)}
+
+
+def edit(old, change, fmt):
+    require(isinstance(change, dict) and change and set(change) <= PATCH_KEYS, 'unknown_change')
+    d = deepcopy(old)
+    differences = []
+    for key in sorted(DESCRIPTORS.intersection(change)):
+        require(fmt != 'csv', 'csv_has_no_description')
+        d[key] = change[key]
+    if 'chartKind' in change:
+        require(fmt in ('xlsx', 'pptx', 'html') and old.get('chart'), 'chart_required')
+        d['chart']['kind'] = change['chartKind']
+    if 'summaryTable' in change:
+        require(fmt == 'xlsx', 'xlsx_required')
+        d['summaryTable'] = change['summaryTable']
+    if 'cells' in change:
+        cells = change['cells']
+        require(isinstance(cells, list) and 1 <= len(cells) <= 500, 'invalid_cells')
+        seen = set()
+        for cell in cells:
+            require(isinstance(cell, dict) and set(cell) == {'row', 'column', 'value'}, 'invalid_cell')
+            row, col, value = cell['row'], cell['column'], cell['value']
+            require(type(row) is int and 0 <= row < len(old['rows']) and type(col) is int and
+                    0 <= col < len(old['columns']) and (row, col) not in seen, 'invalid_location')
+            seen.add((row, col))
+            prior = d['rows'][row][col]
+            d['rows'][row][col] = value
+            if encoded(prior) != encoded(value):
+                item = {'row': row, 'column': col}
+                # Avoid storing old text or entire deleted values in a new snapshot.
+                if office.number(prior) and office.number(value):
+                    item['delta'] = str(Decimal(str(value)) - Decimal(str(prior)))
+                differences.append(item)
+    require(encoded(old) != encoded(d), 'unchanged')
+    return d, differences
+
+
+def check_parts(fmt, before, after, patch):
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    require(changed, 'unchanged_output')
+    allowed = set()
+    if fmt == 'xlsx':
+        if DESCRIPTORS.intersection(patch):
+            allowed.add('xl/worksheets/sheet1.xml')
+        if 'cells' in patch:
+            allowed.update(('xl/worksheets/sheet2.xml', 'xl/worksheets/sheet3.xml', 'xl/charts/chart1.xml'))
+        if 'chartKind' in patch:
+            allowed.add('xl/charts/chart1.xml')
+        if 'summaryTable' in patch:
+            allowed.update(('xl/worksheets/sheet3.xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels',
+                            'docProps/app.xml', '[Content_Types].xml'))
+    elif fmt == 'docx':
+        allowed.add('word/document.xml')
+        if 'title' in patch:
+            allowed.add('word/header1.xml')
+    elif fmt == 'pptx':
+        if {'title', 'summary'}.intersection(patch):
+            allowed.add('ppt/slides/slide1.xml')
+        if {'scope', 'asOf', 'source', 'notes', 'cells'}.intersection(patch):
+            allowed.update(p for p in changed if re.fullmatch('ppt/slides/slide[0-9]+[.]xml', p) and p != 'ppt/slides/slide1.xml')
+        if 'chartKind' in patch or 'cells' in patch:
+            allowed.add('ppt/charts/chart1.xml')
+        if 'cells' in patch:
+            allowed.add('ppt/embeddings/Microsoft_Excel_Sheet1.xlsx')
+    else:
+        allowed.add(fmt)
+    require(set(changed) <= allowed, 'unrequested_document_change')
+    return changed
+
+
+def metrics(d, fmt):
+    info = {}
+    if fmt == 'xlsx':
+        from xlsxwriter.utility import xl_col_to_name
+        n = len(d['rows'])
+        for j in d['sumColumns']:
+            letter = xl_col_to_name(j)
+            value = sum(Decimal(str(row[j])) for row in d['rows'])
+            info[f'{letter}{n + 2}'] = {'formula': f'=SUM({letter}2:{letter}{n + 1})', 'expected': str(value)}
+    return info
+
+
+def build(args):
+    fmt = args.output.suffix.lower()[1:]
+    sidecar = args.output.with_name(args.output.name + '.recipe.json')
+    require(fmt in TYPES and not args.output.exists() and not sidecar.exists(), 'choose_fresh_supported_output')
+    snapshot = decode(read(args.recipe))
+    version = 1
+    changes = {}
+    if args.command == 'create':
+        d = snapshot
+        raw, _ = generate(d, fmt)
+    else:
+        original = digest(read(args.original))
+        require(args.original.suffix.lower() == '.' + fmt and snapshot['format'] == fmt and
+                snapshot['schema'] == 'codex-report-v1' and snapshot['generatorSha256'] == generator() and
+                snapshot['sha256'] == original, 'original_or_generator_changed')
+        old = snapshot['data']
+        require(snapshot['dataSha256'] == digest(encoded(old)), 'snapshot_changed')
+        require(type(snapshot['version']) is int and 1 <= snapshot['version'] <= 1000000, 'invalid_version')
+        version = snapshot['version'] + 1
+        # Do not parse a supplied Office file. Regenerate the old version
+        # from passive data and compare *all bytes* before applying edits.
+        baseline, before = generate(old, fmt)
+        require(digest(baseline) == original, 'original_not_reproducible')
+        patch = decode(read(args.changes, 1024 * 1024))
+        d, differences = edit(old, patch, fmt)
+        raw, after = generate(d, fmt)
+        changes = {'parentSha256': original, 'fields': sorted(patch), 'cells': differences,
+                   'parts': check_parts(fmt, before, after, patch)}
+    manifest = {'schema': 'codex-report-v1', 'format': fmt, 'version': version,
+                'generatorSha256': generator(), 'sha256': digest(raw), 'data': d,
+                'dataSha256': digest(encoded(d)), 'formulas': metrics(d, fmt), 'changes': changes,
+                'visualReview': 'required'}
+    payload = encoded(manifest)
+    require(len(payload) <= 10 * 1024 * 1024 and len(raw) <= office.MAX_INPUT, 'output_limit')
+    with args.output.open('xb') as out:
+        out.write(raw)
+    with sidecar.open('xb') as out:
+        out.write(payload)
+    # No data values in process logs.
+    print(json.dumps({'version': version, 'sha256': digest(raw), 'visualReview': 'required'}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('create', 'revise'):
+        cmd = commands.add_parser(name)
+        if name == 'revise':
+            cmd.add_argument('original', type=Path)
+        cmd.add_argument('recipe', type=Path)
+        if name == 'revise':
+            cmd.add_argument('changes', type=Path)
+        cmd.add_argument('output', type=Path)
+    build(parser.parse_args())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        code = str(exc)
+        sys.exit(code if re.fullmatch('[a-z_]{1,64}', code) else 'rebuild_failed')

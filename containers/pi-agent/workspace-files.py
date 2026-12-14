@@ -73,6 +73,10 @@ def main():
         raise ValueError('workspace_request_limit')
     request = json.loads(raw)
     action = request['action']
+    if action == 'artifact_ack':
+        sys.path.insert(0, '/opt/pi')
+        from artifact_files import run
+        return run(request)
     path = request.get('path', 'work')
     fd, name = parent(path)
     try:

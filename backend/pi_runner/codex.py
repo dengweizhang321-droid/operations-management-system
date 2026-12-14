@@ -238,7 +238,13 @@ def map_event(event):
             return [{'type': 'tool_execution_end', 'toolName': 'file_change',
                      'changes': changes[:50] if isinstance(changes, list) else []}]
         if item_type == 'agent_message' and kind == 'item.completed':
-            return [{'type': 'assistant_message', 'text': item.get('text') if isinstance(item.get('text'), str) else ''}]
+            message = {'type': 'assistant_message', 'text': item.get('text') if isinstance(item.get('text'), str) else ''}
+            # Only recognized public phase labels are meaningful. Older CLI
+            # builds omit them entirely. Never infer a final answer from order.
+            phase = item.get('phase')
+            if phase in ('commentary', 'partial_answer', 'final_answer'):
+                message['phase'] = phase
+            return [message]
         if item_type == 'error' and kind == 'item.completed':
             # Batch 1 item 2: a config/deprecation/model-rerouted item-level
             # error is a notice, never a turn failure -- the message itself
@@ -286,6 +292,7 @@ class CodexSession(Session):
             labels = self.image_labels()
         if labels.get('teruisi.pi.codex') is None:
             raise ValueError('workspace_codex_image_required')
+        self.artifact_protocol = 2 if labels.get('teruisi.pi.artifacts') == '2' else None
         self.native_capabilities = True
         self.local_restore_protocol = False
         self.local_bound = False
@@ -379,7 +386,8 @@ class CodexSession(Session):
         with self.lock:
             self.turn_waiters[turn_id] = waiter
         self.write({'t': 'turn_start', 'turnId': turn_id, 'threadId': value_get(self, 'codexThreadId'),
-                    'prompt': message, 'model': getattr(self, 'model', {})})
+                    'prompt': message, 'model': getattr(self, 'model', {}),
+                    **({'artifactFolder': self.artifacts.folder} if getattr(self, 'artifacts', None) else {})})
         try:
             waiter.get(timeout=TURN_ACCEPTED_TIMEOUT_S)
             accepted = True
@@ -563,6 +571,13 @@ class CodexSession(Session):
                 continue
             if mapped_type == 'codex_unmapped':
                 continue  # contract 4.7: never falls to disk
+            source = record['event'].get('item')
+            item_id = source.get('id') if isinstance(source, dict) else None
+            if isinstance(item_id, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', item_id):
+                if mapped_type == 'assistant_message':
+                    mapped['messageId'] = item_id
+                elif mapped_type in ('tool_execution_start', 'tool_execution_end', 'codex_subagent'):
+                    mapped['toolCallId'] = item_id
             item = self.broker.ledger.event(self, mapped)
             if self.phase in {'disposed', 'frozen', 'freezing', 'unknown'}:
                 continue

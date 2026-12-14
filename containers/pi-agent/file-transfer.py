@@ -35,6 +35,11 @@ def main():
         raise ValueError("file_request_limit")
     request = json.loads(raw)
     action = request.get("action")
+    if action in {'output_manifest','artifact_begin','artifact_commit','artifact_read','artifact_write'} or (action == 'export' and 'before' in request):
+        sys.path.insert(0, '/opt/pi')
+        from artifact_files import run
+        print(json.dumps(run(request), ensure_ascii=False))
+        return
     if action == 'quota':
         total=count=0
         for current,dirs,files in os.walk('/workspace',followlinks=False):

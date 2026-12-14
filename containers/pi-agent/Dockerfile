@@ -10,6 +10,11 @@ COPY --chmod=0755 .pi-build/node/bin/node /usr/local/bin/node
 COPY --chmod=0755 .pi-build/uv /usr/local/bin/uv
 COPY .pi-build/npm /opt/npm
 WORKDIR /opt/pi
+COPY containers/pi-agent/office-requirements.txt containers/pi-agent/fetch_cjk.py /opt/pi/
+RUN python3 -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /opt/pi/office-requirements.txt \
+ && python3 -I -m pip check \
+ && python3 -I /opt/pi/fetch_cjk.py /usr/local/share/fonts/teruisi
+COPY containers/pi-agent/artifact_files.py containers/pi-agent/office.py containers/pi-agent/rebuild.py containers/pi-agent/office-sample.json /opt/pi/
 COPY containers/pi-agent/package.json containers/pi-agent/package-lock.json ./
 RUN node /opt/npm/bin/npm-cli.js ci --registry=https://registry.npmmirror.com --omit=dev --ignore-scripts --no-audit --no-fund && rm -rf /root/.npm && ln -s /opt/npm/bin/npm-cli.js /usr/local/bin/npm && chmod -R a-w /opt/npm
 COPY containers/pi-agent/entrypoint.mjs containers/pi-agent/gateway-extension.mjs containers/pi-agent/native-capabilities.mjs containers/pi-agent/plan-analysis.py containers/pi-agent/file-transfer.py containers/pi-agent/terminal.py containers/pi-agent/workspace-files.py containers/pi-agent/dependency-install.py /opt/pi/
@@ -18,10 +23,14 @@ COPY backend/pi_runner/bundled_skills /opt/pi/skill-bundles
 COPY --chmod=0755 .pi-build/codex/codex .pi-build/codex/codex-code-mode-host .pi-build/codex/rg /opt/codex/bin/
 RUN node --check /opt/pi/entrypoint.mjs && node --check /opt/pi/gateway-extension.mjs && node --check /opt/pi/native-capabilities.mjs && node --input-type=module -e "await import('/opt/pi/native-capabilities.mjs')" && python3 -c "import ast,pathlib; ast.parse(pathlib.Path('/opt/pi/plan-analysis.py').read_text())"
 RUN node --check /opt/pi/codex-host.mjs && node --check /opt/pi/codex-forwarder.mjs && python3 -I -B -m py_compile /opt/pi/codex-reaper.py
+RUN python3 -I -B -m py_compile /opt/pi/office.py /opt/pi/file-transfer.py /opt/pi/artifact_files.py /opt/pi/workspace-files.py \
+ && python3 -I -B -c "import docx, pptx, xlsxwriter, openpyxl, reportlab, pandas, defusedxml" \
+ && python3 -I -B /opt/pi/office.py --help && python3 -I -B /opt/pi/rebuild.py --help
 RUN test -n "$CODEX_VERSION" && [ "$(/opt/codex/bin/codex --version)" = "codex-cli $CODEX_VERSION" ]
 RUN chmod -R a-w /opt/pi /opt/codex && mkdir -p /workspace && chown 65532:65532 /workspace
 USER 65532:65532
 WORKDIR /workspace
+LABEL teruisi.pi.artifacts="2"
 LABEL teruisi.pi.workspace="2"
 LABEL teruisi.pi.native-capabilities="1"
 LABEL teruisi.pi.local-restore="1"
