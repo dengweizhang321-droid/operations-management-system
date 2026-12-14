@@ -19,6 +19,11 @@ MIB = 1024 * 1024
 OFFICE = {"docx": "word/document.xml", "xlsx": "xl/workbook.xml", "pptx": "ppt/presentation.xml"}
 BLOCKED = {"bin", "exe", "dll", "com", "cmd", "bat", "ps1", "scr", "js", "vbs", "docm", "xlsm", "pptm"}
 MAX_PREVIEW = 10 * MIB
+ROOTS = {"docx": "document", "xlsx": "workbook", "pptx": "presentation"}
+
+
+class PreviewTooLarge(Exception):
+    """Only raised after a successful format check."""
 
 
 def require(condition):
@@ -42,6 +47,7 @@ class Budget:
         office = extension in OFFICE
         require(raw.startswith(b"PK\x03\x04"))
         seen, members, listing = set(), {}, []
+        linked = main_parsed = False
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             self.entries += len(archive.infolist())
             require(0 < self.entries <= 2000)
@@ -76,11 +82,17 @@ class Budget:
                     self.image(payload, ext)
                 elif ext in {"xml", "rels"}:
                     node = xml.fromstring(payload, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+                    if name == OFFICE[extension]:
+                        require(node.tag.rsplit("}", 1)[-1] == ROOTS[extension])
+                        main_parsed = True
                     for child in node.iter():
                         tag = child.tag.rsplit("}", 1)[-1]
                         require(tag not in {"include", "oleObject", "externalLink", "externalReferences", "altChunk"})
                         if tag == "Relationship":
                             target = child.get("Target", "")
+                            if name == "_rels/.rels" and child.get("Type", "").endswith("/officeDocument"):
+                                require(not linked and target.lstrip("/") == OFFICE[extension])
+                                linked = True
                             require(child.get("TargetMode", "Internal").lower() == "internal"
                                     and not re.search(r"^[a-zA-Z]+:|^//|\\", target))
                             require(not re.search("vba|oleobject|externallink|attachedtemplate", child.get("Type", ""), re.I))
@@ -98,7 +110,7 @@ class Budget:
         if office:
             main = OFFICE[extension]
             family = {"docx": "wordprocessingml", "xlsx": "spreadsheetml", "pptx": "presentationml"}[extension]
-            require({main, "_rels/.rels", "[content_types].xml"} <= seen)
+            require(linked and main_parsed and {main, "_rels/.rels", "[content_types].xml"} <= seen)
             require(members.get("/" + main, "").startswith("application/vnd.openxmlformats-officedocument." + family + "."))
 
 
@@ -138,6 +150,9 @@ def sheet_view(raw):
                 for cell in cells:
                     if cell.data_type == "f" and isinstance(cell.value, str):
                         expressions[cell.coordinate] = cell.value[:1024]
+                        if cell.row <= len(rows) and cell.column <= len(rows[cell.row - 1]):
+                            if rows[cell.row - 1][cell.column - 1] is None:
+                                rows[cell.row - 1][cell.column - 1] = "无缓存值，需重算"
             sheets.append({"name": sheet.title, "rows": rows[:200], "formulas": expressions,
                            "truncated": len(rows) > 200 or (sheet.max_column or 41) > 40})
         return json.dumps({"sheets": sheets}, ensure_ascii=False, allow_nan=False).encode()
@@ -163,7 +178,7 @@ def inspect_file(raw, ext, budget, embedded=False):
                             "--norestore", "--nodefault", "--convert-to", "pdf", "--outdir", "/tmp", str(path)],
                            check=True, timeout=72, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             preview = path.with_suffix(".pdf")
-            require(preview.is_file() and preview.stat().st_size <= MAX_PREVIEW)
+            require(preview.is_file() and preview.stat().st_size <= 32 * MIB)
             pdf = preview.read_bytes()
             check_pdf(pdf)
             return "application/pdf", pdf
@@ -193,8 +208,11 @@ def main():
     try:
         extension = sys.stdin.buffer.readline(12).strip().decode("ascii")
         mime, data = inspect_file(sys.stdin.buffer.read(20 * MIB + 1), extension, Budget())
-        require(len(data) <= MAX_PREVIEW)
+        if len(data) > MAX_PREVIEW:
+            raise PreviewTooLarge
         sys.stdout.buffer.write(b"OK " + mime.encode("ascii") + b"\n" + data)
+    except PreviewTooLarge:
+        sys.stdout.buffer.write(b"PREVIEW_LIMIT\n")
     except Exception:
         sys.stdout.buffer.write(b"REJECT\n")
 

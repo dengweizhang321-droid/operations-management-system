@@ -125,7 +125,18 @@ def xlsx(d, out):
         heading = book.add_format({'font_name': FONT, 'bold': True, 'font_color': 'white', 'bg_color': '#' + TEAL})
         body = book.add_format({'font_name': FONT, 'font_color': '#' + INK})
         total = book.add_format({'font_name': FONT, 'bold': True, 'bg_color': '#' + MINT})
+        def print_layout(sheet, width, *, header=False):
+            sheet.set_paper(9)  # A4
+            sheet.set_landscape()
+            sheet.set_margins(.3, .3, .45, .45)
+            # Do not shrink a 128-column export down to illegible microprint.
+            sheet.fit_to_pages(max(1, (width + 7) // 8), 0)
+            if header:
+                sheet.repeat_rows(0)
+            sheet.set_footer('&C&P / &N')
+
         info = book.add_worksheet('概览')
+        print_layout(info, 2)
         info.set_column(0, 0, 18)
         info.set_column(1, 1, 72)
         wrap = book.add_format({'font_name': FONT, 'text_wrap': True, 'valign': 'vcenter'})
@@ -136,6 +147,7 @@ def xlsx(d, out):
             info.write(i, 0, label, heading)
             info.write(i, 1, value, wrap)
         data = book.add_worksheet('明细')
+        print_layout(data, w, header=True)
         data.freeze_panes(1, 0)
         data.autofilter(0, 0, n, w - 1)
         for j, label in enumerate(columns):
@@ -156,6 +168,7 @@ def xlsx(d, out):
             table = d['summaryTable']
             key, measures = table['groupColumn'], table['sumColumns']
             rollup = book.add_worksheet('分组汇总')
+            print_layout(rollup, 1 + len(measures), header=True)
             rollup.freeze_panes(1, 1)
             rollup.set_column(0, len(measures), 26)
             rollup.write_row(0, 0, [columns[j] for j in [key, *measures]], heading)
@@ -174,7 +187,8 @@ def xlsx(d, out):
             chart.add_series({'name': ['明细', 0, y], 'categories': ['明细', 1, x, n, x], 'values': ['明细', 1, y, n, y]})
             chart.set_title({'name': columns[y]})
             chart.set_legend({'none': True})
-            info.insert_chart('D2', chart)
+            # Keep the source notes and the chart in the same printable columns.
+            info.insert_chart(6 + len(d['notes']), 0, chart, {'x_offset': 4})
     out.seek(0)
     check = openpyxl.load_workbook(out, read_only=True, data_only=True)
     try:
@@ -202,7 +216,9 @@ def docx(d, out):
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import RGBColor, Pt
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Mm, RGBColor, Pt
+    from unicodedata import east_asian_width
     doc = Document()
     for name in ('Normal', 'Heading 1', 'Title'):
         style = doc.styles[name]
@@ -211,6 +227,10 @@ def docx(d, out):
         style.font.color.rgb = RGBColor.from_string(INK if name == 'Normal' else TEAL)
     doc.styles['Normal'].font.size = Pt(10)
     section = doc.sections[0]
+    wide = len(d['columns']) >= 6
+    section.orientation = WD_ORIENT.LANDSCAPE if wide else WD_ORIENT.PORTRAIT
+    section.page_width, section.page_height = (Mm(297), Mm(210)) if wide else (Mm(210), Mm(297))
+    section.left_margin = section.right_margin = Mm(20)
     section.header.paragraphs[0].text = d['title']
     footer = section.footer.paragraphs[0]
     footer.add_run('第 ')
@@ -242,6 +262,16 @@ def docx(d, out):
     heading(2, '02  数据明细')
     table = doc.add_table(rows=0, cols=len(d['columns']))
     table.style = 'Light Shading Accent 1'
+    # Reserve extra width for IDs. CJK glyphs occupy roughly two Latin cells.
+    table.autofit = False
+    def cell_width(value):
+        return sum(2 if east_asian_width(c) in ('W', 'F') else 1 for c in display(value))
+
+    weights = [min(30, max(10, cell_width(label), *(cell_width(r[j]) for r in d['rows'])))
+               for j, label in enumerate(d['columns'])]
+    available = section.page_width - section.left_margin - section.right_margin
+    for col, weight in zip(table.columns, weights):
+        col.width = int(available * weight / sum(weights))
     for i, row in enumerate([d['columns'], *d['rows']]):
         tr = table.add_row()
         if not i:

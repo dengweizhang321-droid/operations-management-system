@@ -71,13 +71,15 @@ class Converter:
             if state["Running"] or state["OOMKilled"] or state["ExitCode"] != 0:
                 raise ValueError("converter_failed")
             head, sep, body = out.partition(b"\n")
+            if out == b"PREVIEW_LIMIT\n" and ext in {"docx", "pptx", "xlsx", "zip"}:
+                return "", None, "预览超过 10 MiB，原件已通过格式检查"
             if head == b"REJECT":
                 return None
             expected = {"docx": b"application/pdf", "pptx": b"application/pdf", "xlsx": b"application/json",
                         "zip": b"application/json"}.get(ext, b"")
             if not sep or head != b"OK " + expected or bool(body) != bool(expected):
                 raise ValueError("invalid_preview_response")
-            return expected.decode(), body or None
+            return expected.decode(), body or None, ""
         finally:
             try:
                 self.command(["rm", "--force", name])
@@ -114,10 +116,10 @@ class Command(BaseCommand):
                     started = time.monotonic()
                     try:
                         result = converter.run(name, raw)
-                        reason = "" if result else "格式、内容或资源限制校验未通过"
+                        reason = result[2] if result else "格式、内容或资源限制校验未通过"
                     except (OSError, ValueError, KeyError):
                         result, reason = None, "转换超时或运行失败"
-                    mime, preview = result or ("", None)
+                    mime, preview = result[:2] if result else ("", None)
                     saved = codex_artifacts.finish_validation(file_id, token, valid=result is not None,
                         preview=preview, mime=mime, reason=reason)
                     self.stdout.write(json.dumps({"saved": saved, "validated": result is not None,

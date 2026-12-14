@@ -9,7 +9,8 @@ or filtered rows. Only deliver it if those data are approved for sharing.
 
 Use office.py --help for the source schema. A change file contains only
 the requested fields. Example changes (indices start at zero):
-{"title":"新的标题","cells":[{"row":0,"column":1,"value":120}]}
+Numeric edits require a freshly verified summary for reports.
+{"title":"新的标题","summary":"已核对更改后的金额为 120 元。","cells":[{"row":0,"column":1,"value":120}]}
 {"chartKind":"line"}
 {"summaryTable":{"groupColumn":0,"sumColumns":[1]}}
 
@@ -127,6 +128,11 @@ def edit(old, change, fmt):
                 if office.number(prior) and office.number(value):
                     item['delta'] = str(Decimal(str(value)) - Decimal(str(prior)))
                 differences.append(item)
+    # A prose conclusion cannot be recalculated like a formula. Require the
+    # caller to explicitly supply the reviewed summary, even if still correct.
+    if fmt != 'csv' and any(office.number(old['rows'][item['row']][item['column']]) or
+                            office.number(d['rows'][item['row']][item['column']]) for item in differences):
+        require('summary' in change, 'review_summary_after_numeric_change')
     require(encoded(old) != encoded(d), 'unchanged')
     return d, differences
 
