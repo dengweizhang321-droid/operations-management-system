@@ -54,7 +54,7 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
       <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} onHandoffToAgent={handoffToAgent} /></Suspense></ModeBoundary>
     </div>
     {agentVisited && <div className="ai-conversation-surface" hidden={mode !== "agent"}>
-      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask} onHandoffApplied={handoffApplied} embedded composerModeControl={control} /></Suspense></ModeBoundary>
+      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent foreground={mode === "agent"} currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask} onHandoffApplied={handoffApplied} embedded composerModeControl={control} /></Suspense></ModeBoundary>
     </div>}
   </AiConversationShell></div>;
 }

@@ -1,5 +1,9 @@
 "use client";
 
+import { CodexTurns } from "./ai-codex-turns";
+import { CodexFilesPanel, canRead, type FileActions } from "./ai-codex-files";
+import { transferInput } from "./ai-codex-transfer";
+import { readCodexStream, StreamAccessError, StreamGenerationError, type EventPage } from "./ai-codex-stream";
 import { piLiveText } from "@/lib/ai/pi-live-text";
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
@@ -16,9 +20,9 @@ import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
-type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
-type PiOperation = { id: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
-type PiFile = { id: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
+export type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
+export type PiOperation = { createdAt?: string; updatedAt?: string; id: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
+export type PiFile = { version?: number; parentId?: string | null; chunked?: boolean; validationStatus?: string; validationReason?: string; previewStatus?: string; previewMime?: string; previewSize?: number; previewSha256?: string; id: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
 type PiSkillRef = { id: string; packageVersion: string; sha256: string };
 type PiSkill = PiSkillRef & { name: string; description: string; status: string; reason?: string; version: string };
@@ -26,7 +30,8 @@ const skillRef = ({ id, packageVersion, sha256 }: PiSkillRef): PiSkillRef => ({ 
 const sameSkill = (a: PiSkillRef, b: PiSkillRef) => a.id === b.id && a.packageVersion === b.packageVersion && a.sha256 === b.sha256;
 const selectableSkill = (skill: PiSkill) => ["enabled", "ready", "available"].includes(skill.status);
 type PiModel = { id: string; name: string; modelName: string; isDefault?: boolean; supportedThinkingLevels?: string[]; codexEligible?: boolean };
-type PiDetail = { session: PiSession; operations: PiOperation[]; files: PiFile[]; controlRequests?: { clientRequestId: string; operationId: string; status: string }[] };
+type CodexFollowUp = { operationId: string; clientRequestId: string; version: string; message: string; fileIds: string[]; queuedAt: string };
+type PiDetail = { queuedFollowUp?: CodexFollowUp | null; artifactWrite?: boolean; artifactRead?: boolean; session: PiSession; operations: PiOperation[]; files: PiFile[]; controlRequests?: { clientRequestId: string; operationId: string; status: string }[] };
 type PiScope = Record<"warehouses" | "channels" | "platforms", string[]> | null;
 export type PiPending = { clientRequestId: string; sessionId: string; kind: "create" | "message" | "abort" | "file" };
 const labels: Record<string, string> = { ready: "可用", available: "可用", idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", completed: "已完成", succeeded: "已完成", failed: "失败", cancelled: "已停止", canceled: "已停止", aborted: "已停止", aborting: "正在停止", canceling: "正在停止", unknown: "结果待核实", frozen: "环境已冻结", revoked: "权限已变更", disabled: "未启用", enabled: "可用", unavailable: "不可用" };
@@ -81,6 +86,7 @@ export function reconcilePiPending(pending: PiPending[], detail: PiDetail, event
     .map(event => event.data.discardedClientRequestId as string));
   return pending.filter(item => !(
     item.kind === "create" && detail.session.createClientRequestId === item.clientRequestId
+    || item.sessionId === detail.session.id && detail.queuedFollowUp?.clientRequestId === item.clientRequestId
     || item.sessionId === detail.session.id && detail.operations.some(op => op.clientRequestId === item.clientRequestId)
     || item.sessionId === detail.session.id && detail.files.some(file => file.clientRequestId === item.clientRequestId)
     || item.sessionId === detail.session.id && detail.controlRequests?.some(control => control.clientRequestId === item.clientRequestId && control.status === "completed")
@@ -218,7 +224,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   full_access: "完全访问权限",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, onHandoffApplied, embedded = false, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; onHandoffApplied?: () => void; embedded?: boolean; composerModeControl?: ReactNode }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -272,6 +278,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const abortInFlight = useRef(false);
   const stopAndEditInFlight = useRef(false);
   const [loading, setLoading] = useState(true);
+  const [fileIssue, setFileIssue] = useState("");
+  const [transferProgress, setTransferProgress] = useState("");
+  const [filePanel, setFilePanel] = useState<PiFile | null | undefined>(undefined);
+  const fileOpener = useRef<HTMLElement | null>(null);
+  const [selectedRecords, setSelectedRecords] = useState<Record<string, PiFile>>({});
+  const [queueEdit, setQueueEdit] = useState<{version: string; text: string} | null>(null);
+  const [syncError, setSyncError] = useState("");
+  const [showReturn, setShowReturn] = useState(false);
+  const [unseen, setUnseen] = useState(false);
+  const streamKey = useRef("");
+  const eventCursor = useRef(0);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
@@ -343,6 +360,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     parametersRestoredRef.current = "";
     selectedRef.current = id;
     pendingStaged.current.clear();
+    eventCursor.current = 0;
+    environmentRef.current = "";
+    setFilePanel(undefined); setSelectedRecords({}); setFileIssue(""); setQueueEdit(null);
+    setShowReturn(false); setUnseen(false); setSyncError("");
     setFilePreviews({}); setPreviewImage(null);
     setSessionId(id); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
@@ -383,50 +404,51 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setEventsCaughtUp(false);
     const controller = new AbortController();
     const currentGeneration = generation.current;
-    let cursor = 0;
+    let cursor = eventCursor.current;
+    let retryStreamAt = 0;
+    const current = () => !controller.signal.aborted && generation.current === currentGeneration;
+    const reset = () => {
+      setDetail(null); setEvents([]); setEventsCaughtUp(false); setFileIds([]); setFilePreviews({}); setPreviewImage(null);
+      pendingStaged.current.clear(); environmentRef.current = "";
+      setFilePanel(undefined); setSelectedRecords({}); setQueueEdit(null); setFileIssue(""); setStagedFiles([]);
+      cursor = eventCursor.current = 0;
+    };
     let timer: ReturnType<typeof setTimeout>;
     const refresh = async () => {
       try {
         const snapshot = await piJson<PiDetail>(`sessions/${encodeURIComponent(sessionId)}`, { signal: controller.signal });
-        const page = await piJson<{ items: PiEvent[]; after: number; hasMore: boolean; session?: PiSession }>(`sessions/${encodeURIComponent(sessionId)}/events?after=${cursor}&limit=100`, { signal: controller.signal });
+        if (!current()) return;
+        const snapshotKey = `${sessionId}:${snapshot.session.epoch}:${snapshot.session.generation}`;
+        if (environmentRef.current && environmentRef.current !== snapshotKey) reset();
+        const page = await piJson<EventPage>(`sessions/${encodeURIComponent(sessionId)}/events?after=${cursor}&limit=100`, { signal: controller.signal });
         if (controller.signal.aborted || generation.current !== currentGeneration) return;
         const effective = page.session ?? snapshot.session;
         const environment = `${sessionId}:${effective.epoch}:${effective.generation}`;
         if (["frozen", "revoked"].includes(effective.status) && !effective.retired) {
+          reset();
           setDetail({ session: effective, operations: [], files: [] }); setEvents([]); setFileIds([]); setSkillRefs([]); setDraft("");
           setScope({ warehouses: "", channels: "", platforms: "" }); setShopName("");
-          environmentRef.current = environment; cursor = 0;
+          cursor = 0;
           timer = setTimeout(() => { void refresh(); }, 2500);
           return;
         }
         if (effective.epoch !== snapshot.session.epoch || effective.generation !== snapshot.session.generation) {
-          setDetail(null); setEvents([]); setFileIds([]); cursor = 0;
+          reset();
           timer = setTimeout(() => { void refresh(); }, 100);
           return;
         }
         const environmentChanged = !!environmentRef.current && environmentRef.current !== environment;
         if (environmentChanged) setFileIds([]);
         environmentRef.current = environment;
-        setDetail(snapshot);
+        setDetail(snapshot); setForbidden(false);
+        const queuedId = snapshot.queuedFollowUp?.clientRequestId;
+        if (queuedId && submittedMessages.current[queuedId] !== undefined) {
+          clearSubmittedDraft(submittedMessages.current[queuedId]);
+          delete submittedMessages.current[queuedId];
+        }
         setSessions(items => items.map(item => item.id === sessionId ? { ...snapshot.session, latestOperationStatus: snapshot.operations[0]?.status } : item));
         for (const operation of snapshot.operations) {
           if (operation.clientRequestId && submittedMessages.current[operation.clientRequestId] !== undefined) { clearSubmittedDraft(submittedMessages.current[operation.clientRequestId]); delete submittedMessages.current[operation.clientRequestId]; }
-        }
-        // S1 (reviewer finding, 2026-12-07): a queued Codex follow-up that
-        // gets discarded (stop/fail/freeze, never resumed) carries its own
-        // clientRequestId on the resulting "notice" event
-        // (data.discardedClientRequestId) -- the only signal for it, since
-        // a discarded entry never becomes a PiOperation. Cleared here the
-        // same way a settled operation's own submittedMessages entry is
-        // cleared just above, so a draft re-submitted after this exact
-        // discard is never silently swallowed by clearSubmittedDraft's own
-        // "still matches what was submitted" check against stale text.
-        for (const event of page.items) {
-          const discardedClientRequestId = event.type === "notice" && typeof event.data.discardedClientRequestId === "string" ? event.data.discardedClientRequestId : null;
-          if (discardedClientRequestId && submittedMessages.current[discardedClientRequestId] !== undefined) {
-            clearSubmittedDraft(submittedMessages.current[discardedClientRequestId]);
-            delete submittedMessages.current[discardedClientRequestId];
-          }
         }
         // A lost upload response can still be confirmed by its exact request id.
         // Reattach the confirmed file, never repeat the upload on the next send.
@@ -438,23 +460,79 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           setStagedFiles(items => items.filter(item => item.id !== stagedId));
           setFileIds(ids => ids.includes(file.id) ? ids : [...ids, file.id]);
         }
-        const remaining = reconcilePiPending(pendingRef.current, snapshot, page.items);
-        if (remaining.length !== pendingRef.current.length) persistPending(remaining);
-        setEvents(items => mergePiEvents(environmentChanged ? [] : items, page.items));
-        setEventsCaughtUp(!page.hasMore);
-        cursor = Math.max(cursor, ...page.items.map(item => item.eventSeq));
-        setError("");
-        timer = setTimeout(() => { void refresh(); }, page.hasMore ? 100 : 2500);
+        const append = (batch: PiEvent[], more: boolean, clear = false) => {
+          // Discards can arrive in either a snapshot or a stream frame. They
+          // never become operations, so reconcile before advancing the cursor.
+          for (const event of batch) {
+            const id = event.type === "notice" ? event.data.discardedClientRequestId : null;
+            if (typeof id === "string" && submittedMessages.current[id] !== undefined) {
+              clearSubmittedDraft(submittedMessages.current[id]);
+              delete submittedMessages.current[id];
+            }
+          }
+          const remaining = reconcilePiPending(pendingRef.current, snapshot, batch);
+          if (remaining.length !== pendingRef.current.length) {
+            try { persistPending(remaining); }
+            catch { setStorageReady(false); setError("无法保存请求凭据，请恢复本机存储。"); }
+          }
+          if (batch.length || clear) setEvents(items => mergePiEvents(clear ? [] : items, batch));
+          if (batch.length && !pinned.current) setUnseen(true);
+          setEventsCaughtUp(!more);
+          eventCursor.current = cursor = Math.max(cursor, ...batch.map(item => item.eventSeq));
+        };
+        append(page.items, page.hasMore, environmentChanged);
+        setSyncError("");
+        const codex = effective.engine === "codex";
+        let delay = page.hasMore || (codex && effective.activeOperationId !== snapshot.session.activeOperationId) ? 100 : 2500;
+        if (codex && foreground && !page.hasMore && effective.activeOperationId && !document.hidden && Date.now() >= retryStreamAt) {
+          let batch: PiEvent[] = [], more = false, frame = 0, invalid = false;
+          const flush = () => {
+            frame = 0;
+            if (current() && !invalid && batch.length) append(batch, more);
+            batch = [];
+          };
+          try {
+            streamKey.current ||= crypto.randomUUID();
+            const streamed = await readCodexStream(`sessions/${encodeURIComponent(sessionId)}/events?after=${cursor}&limit=100`, streamKey.current, controller.signal, incoming => {
+              if (!current()) return false;
+              const session = incoming.session!;
+              if (session.id !== sessionId || session.epoch !== effective.epoch || session.generation !== effective.generation || ["frozen", "revoked"].includes(session.status)) {
+                invalid = true;
+                reset(); setDraft(""); setStagedFiles([]);
+                return false;
+              }
+              const tail = batch.at(-1)?.eventSeq ?? cursor;
+              const next = incoming.items.filter(item => item.eventSeq > tail);
+              if (next.some((item, index) => item.eventSeq !== tail + index + 1)) return false;
+              batch.push(...next);
+              more = incoming.hasMore;
+              if (!frame && batch.length) frame = requestAnimationFrame(flush);
+              return session.activeOperationId === effective.activeOperationId;
+            });
+            if (streamed && !document.hidden) delay = 75;
+            else retryStreamAt = Date.now() + 30_000;
+          } catch (cause) {
+            if (cause instanceof StreamAccessError) { invalid = true; throw cause; }
+            if (cause instanceof StreamGenerationError && current()) {
+              invalid = true; reset(); setDraft(""); delay = 100;
+            } else retryStreamAt = Date.now() + 30_000;
+          } finally {
+            if (frame) cancelAnimationFrame(frame);
+            flush();
+          }
+        }
+        if (current()) timer = setTimeout(() => { void refresh(); }, delay);
       } catch (cause) {
         if (controller.signal.aborted || generation.current !== currentGeneration) return;
-        setError(cause instanceof Error ? cause.message : "读取环境失败。");
-        if (cause instanceof PiRequestError && cause.status === 403) { setForbidden(true); setDetail(null); setEvents([]); setFileIds([]); setDraft(""); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); return; }
+        setSyncError(cause instanceof Error ? cause.message : "读取环境失败。");
+        setEventsCaughtUp(false);
+        if (cause instanceof StreamAccessError || (cause instanceof PiRequestError && [401, 403, 404].includes(cause.status))) { reset(); setForbidden(true); setStagedFiles([]); setDraft(""); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); return; }
         timer = setTimeout(() => { void refresh(); }, 5000);
       }
     };
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sessionId, revision, persistPending, clearSubmittedDraft]);
+  }, [sessionId, revision, persistPending, clearSubmittedDraft, foreground]);
 
   useEffect(() => {
     if (!detail || !models.length || ["frozen", "revoked"].includes(detail.session.status)) return;
@@ -563,16 +641,43 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       setError(cause instanceof Error ? cause.message : "重命名失败。");
     }
   };
+  const followUp = detail?.queuedFollowUp;
+  const updateFollowUp = async (action: "replace" | "cancel") => {
+    if (!writable || busyRef.current || !followUp) return;
+    if (action === "replace" && (!queueEdit?.text.trim() || followUp.version !== queueEdit.version)) return;
+    busyRef.current = true; setBusy(true);
+    try {
+      const result = await piJson<{queuedFollowUp: CodexFollowUp | null}>(`sessions/${encodeURIComponent(sessionId)}/follow-up`, {
+        method: "PATCH", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ version: followUp.version, action, ...(action === "replace" ? { message: queueEdit?.text.trim() } : {}) }),
+      });
+      if (selectedRef.current !== sessionId) return;
+      setDetail(cur => cur?.session.id === sessionId ? { ...cur, queuedFollowUp: result.queuedFollowUp } : cur);
+      setQueueEdit(null);
+      setNotice(action === "cancel" ? "已取消排队。" : "已更新排队消息。");
+    } catch (cause) {
+      setError(cause instanceof PiRequestError ? cause.message : "排队消息状态待核实，正在重新读取。");
+    } finally {
+      busyRef.current = false; setBusy(false); setRevision(v => v + 1);
+    }
+  };
+  const lookupFile = (id: string) => detail?.files.find(file => file.id === id) ?? selectedRecords[id];
+  const attachmentBlocked = fileIds.some(id => {
+    const file = lookupFile(id);
+    return file?.chunked && file.validationStatus !== "passed";
+  });
   const send = async (event: FormEvent) => {
     event.preventDefault();
     if (stopAndEditInFlight.current) return;
-    const submitted = draft.trim() || (stagedFiles.length ? "请查看并分析附带的文件" : "");
+    const submitted = draft.trim() || (stagedFiles.length || (detail?.session.engine === "codex" && fileIds.length) ? "请查看并分析附带的文件" : "");
     if (!writable || !submitted || !modelId || selectedRef.current !== sessionId) return;
     if (!sessionId && pendingRef.current.some(item => item.kind === "create")) {
       setError("新建环境的结果尚未核实，请先刷新环境列表。");
       return;
     }
     if (imageGenEnabled && !imageProfileId) { setError("已开启“本轮生图”但未选择图片模型，请先在生图弹层中选择模型，或关闭该开关后再发送。"); return; }
+    if (attachmentBlocked) { setFileIssue("请等待文件校验通过，或移除未通过校验的附件。"); return; }
+    if (followUp && !window.confirm(`本轮仅保留一条排队消息。确定替换吗？\n\n原消息：${followUp.message}\n\n新消息：${submitted}`)) return;
     const sendEngine: PiEngine = detail?.session.engine ?? newSessionEngine;
     const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off" && (sendEngine !== "codex" || CODEX_THINKING_LEVELS.includes(l)));
     let id = sessionId;
@@ -608,6 +713,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); }
       return;
     }
+    const queueGuard = isCodexSession && detail.queuedFollowUp !== undefined ? { queueVersion: followUp?.version ?? null } : {};
     const rawCommand = commandFromDraft(submitted);
     const targetAgentId = workspaceRef.current?.targetAgentId;
     if (isCodexSession && rawCommand) {
@@ -639,11 +745,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       const nextThinking = thinkingOverride !== null
         ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
         : undefined;
-      const result = await mutate<{ queued?: boolean; replaced?: boolean }>("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
+      const result = await mutate<{ queued?: boolean; replaced?: boolean; queuedFollowUp?: CodexFollowUp }>("message", `sessions/${encodeURIComponent(id)}/messages`, { ...queueGuard, message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
       if (result && selectedRef.current === id) {
         setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setThinkingOverride(null);
         // Suggestion item (2026-12-07 review): distinguishes a fresh queue
         // from one that overwrote an already-pending message.
+        if (result.queuedFollowUp) setDetail(cur => cur && cur.session.id === id ? { ...cur, queuedFollowUp: result.queuedFollowUp } : cur);
         if (result.queued) setNotice(result.replaced ? "已替换上一条排队消息。" : "已排队，本轮结束后处理。");
       }
       return;
@@ -679,7 +786,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           : undefined;
         // mutate() owns busyRef for the send itself; release the poll lock first.
         busyRef.current = false;
-        const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
+        const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { ...queueGuard, message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
         if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setThinkingOverride(null); }
       } finally { stopAndEditInFlight.current = false; busyRef.current = false; setBusy(false); }
       return;
@@ -697,12 +804,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const nextThinking = thinkingOverride !== null
       ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
       : undefined;
-    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
+    const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { ...queueGuard, message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
     if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setThinkingOverride(null); }
   };
   const performAbort = async () => {
     abortInFlight.current = true; setBusy(true);
-    try { await workspaceRef.current?.submit("clear_queue"); await mutate("abort", `sessions/${encodeURIComponent(sessionId)}/abort`, {}); }
+    try { if (detail?.session.engine !== "codex") await workspaceRef.current?.submit("clear_queue"); await mutate("abort", `sessions/${encodeURIComponent(sessionId)}/abort`, {}); }
     finally { abortInFlight.current = false; setBusy(false); }
   };
   const abort = async () => {
@@ -772,12 +879,30 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
 
   const canAttachFile = Boolean(writable && !active && (!detail || !attachmentEnvironmentChanged));
 
+  const allowChunks = detail?.session.engine === "codex" && detail.artifactWrite;
+  const sizeHint = allowChunks ? "单文件 ≤ 20 MiB，本轮输入和新增输出合计 ≤ 50 MiB" : "单文件 ≤ 512 KiB";
   const uploadSingleFile = async (file: File) => {
     if (!writable || active || (detail && attachmentEnvironmentChanged)) {
       if (detail && attachmentEnvironmentChanged) setError("更换范围或店铺后需先新建环境再上传附件。");
       return;
     }
     const id = sessionId;
+    if (allowChunks) {
+      if (!file.size || file.size > 20 * 1024 * 1024) throw Error("请上传非空文件，单文件不超过 20 MiB。");
+      const key = environmentRef.current;
+      const current = () => selectedRef.current === id && mountedRef.current && environmentRef.current === key;
+      busyRef.current = true; setBusy(true);
+      try {
+        const uploaded = await transferInput(piJson, file, storageKey + ":" + key, id, current, setTransferProgress);
+        if (!current()) return;
+        if (uploaded.validationStatus === "failed") throw Error(uploaded.validationReason || "文件未通过校验。");
+        setSelectedRecords(records => ({ ...records, [uploaded.id]: uploaded }));
+        setFileIds(items => items.includes(uploaded.id) ? items : [...items, uploaded.id]);
+      } finally {
+        busyRef.current = false; setBusy(false); setTransferProgress(""); setRevision(v => v + 1);
+      }
+      return;
+    }
     let fileName = file.name || "attachment";
     let mimeType = file.type || "application/octet-stream";
     let base64 = "";
@@ -796,7 +921,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         return;
       }
     } else {
-      if (file.size > 512 * 1024) { setError("单个附件不能超过 512 KiB。"); return; }
+      if (file.size > 512 * 1024) { setFileIssue("单个附件不能超过 512 KiB。大文件请先创建已开通扩容的 Codex 会话。"); return; }
       const bytes = new Uint8Array(await file.arrayBuffer());
       base64 = bytesToBase64(bytes);
     }
@@ -816,13 +941,20 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   };
 
   const uploadFiles = async (files: File[]) => {
+    if (allowChunks && (fileIds.length + files.length > 16 || [...files.map(f => f.size), ...fileIds.map(id => lookupFile(id)?.sizeBytes ?? 0)].reduce((total, size) => total + size, 0) > 50 * 1024 * 1024)) {
+      setFileIssue("本轮输入最多 16 个文件，输入与新增输出共 50 MiB。"); return;
+    }
     if (!detail && stagedFiles.length + files.length > 8) {
       setError("一次最多暂存 8 个附件，请减少选择后重试。");
       return;
     }
     for (const file of files) {
       if (selectedRef.current !== sessionId || busyRef.current) return;
-      await uploadSingleFile(file);
+      try { await uploadSingleFile(file); }
+      catch (cause) {
+        if (selectedRef.current === sessionId) setFileIssue(`${file.name} · ${cause instanceof Error ? cause.message : "上传中断"}${allowChunks ? " 可重新选择原文件恢复传输。" : ""}`);
+        return;
+      }
     }
   };
 
@@ -972,7 +1104,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const frozenErrorCode = detail?.operations.find(operation => operation.status === "unknown")?.errorCode;
   const budgetExceeded = frozen && frozenErrorCode === "ai_context_budget_exceeded";
   const shownPiCtxPercent = budgetExceeded ? 100 : isBlank ? 0 : (status?.contextPercent ?? piStatus?.contextPercent ?? 0);
-  const connLabel = displayStatus === "running"
+  const connLabel = isCodexSession ? `${syncError ? "重连中" : "已连接"} · ${stateLabel(displayStatus)}` : displayStatus === "running"
     ? "执行中"
     : displayStatus === "queued"
       ? "排队中"
@@ -1007,12 +1139,37 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     </>}
   </ComposerPopover>;
 
+  const openFile = useCallback((file: PiFile | null) => {
+    if (document.activeElement instanceof HTMLElement && !document.activeElement.closest(".cx-panel")) fileOpener.current = document.activeElement;
+    setDetailsOpen(false);
+    setFilePanel(file);
+  }, []);
+  const closeFiles = () => {
+    setFilePanel(undefined);
+    fileOpener.current?.focus({preventScroll:true});
+  };
+  const canShowFiles = isCodexSession && detail && (!frozen || detail.session.retired);
+  const fileActions: FileActions = {
+    open: openFile, selected: fileIds, writable: canAttachFile, allowOutputs: !!detail?.artifactRead,
+    writableChunks: !!allowChunks,
+    select: file => {
+      if (!canRead(file) || !canAttachFile) return;
+      if (fileIds.includes(file.id)) { setFileIds(ids => ids.filter(id => id !== file.id)); return; }
+      if (fileIds.length >= 16 || file.sizeBytes + fileIds.reduce((total,id) => total + (lookupFile(id)?.sizeBytes ?? 0), 0) > (allowChunks ? 50 : 8) * 1024 * 1024) {
+        setFileIssue("本轮附件数量或总量超限，请先移除其他附件。"); return;
+      }
+      setSelectedRecords(items => ({...items,[file.id]:file}));
+      setFileIds(ids => [...ids,file.id]); setFilePanel(undefined);
+      draftInputRef.current?.focus();
+    },
+  };
   const headerSlot = detail && !frozen ? (
     <div className="ai-pi-header-inline">
       {status?.targetAgentLabel && <span className="ai-pi-header-target">目标：{status.targetAgentLabel}</span>}
       {status?.hasRunningBash && <button type="button" className="ai-workbench-text" disabled={!writable || busy} onClick={() => { void workspaceRef.current?.submit("abort_bash"); }}>停止 bash</button>}
+      {isCodexSession && <button type="button" className="ai-workbench-text" onClick={() => openFile(null)}>文件</button>}
       {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
-      <button type="button" className="ai-pi-conn-pill" title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => workspaceRef.current?.reconnect()}>
+      <button type="button" className="ai-pi-conn-pill" title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => { workspaceRef.current?.reconnect(); if (isCodexSession) setRevision(n => n+1); }}>
         <i aria-hidden="true" />
         <span>{connLabel}</span>
       </button>
@@ -1033,7 +1190,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     onNew: () => { void createSession(newSessionEngine); }, onOpen: openHistory,
     onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
-    onDetails: () => setDetailsOpen(value => !value) });
+    onDetails: () => { setFilePanel(undefined); setDetailsOpen(value => !value); } });
   const visibleProcess = shared ? process.filter(item => item.type !== "session_created") : process;
   const piComposerEditable = writable;
   // Codex sessions never offer /skill triggers (contract 5.2: Codex has no
@@ -1125,14 +1282,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             <div className="ai-drop-overlay-card">
               <Icon name="image" />
               <strong>{canAttachFile ? "松开鼠标即可上传图片或文件" : "当前环境暂不可上传附件"}</strong>
-              <span>{canAttachFile ? "支持图片（大图自动压缩）与常见表格/文档，单文件 ≤ 512 KiB" : "请先等待当前任务结束或新建对话后再拖入"}</span>
+              <span>{canAttachFile ? `支持图片与常见表格/文档，${sizeHint}` : "请先等待当前任务结束或新建对话后再拖入"}</span>
             </div>
           </div>
         )}
         {!shared && <div className="ai-workbench-conversation-title ai-pi-conversation-meta"><h2>{isCodexSession && <span className="ai-pi-engine-badge">Codex</span>}{detail?.session.title || "新建智能体任务"}</h2>{detail && <span>{detail.session.retired ? PI_RETIRED_LABEL : stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>}
         {detail && (!shared || detail.session.shopSelection) && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle ai-pi-loaded-skills" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
-        {error && <div className="ai-workbench-feedback is-error" role="alert">{error}</div>}
+        {transferProgress && <div className="ai-workbench-feedback" role="status">{transferProgress}</div>}
+        {fileIssue && <div role="alert" className="ai-workbench-feedback is-error">{fileIssue} <button type="button" className="ai-workbench-text" onClick={() => setFileIssue("")}>关闭</button></div>}
+        {syncError && <div className="ai-workbench-feedback is-error" role="alert">{syncError} <button type="button" className="ai-workbench-text" onClick={() => setRevision(v => v + 1)}>重新连接</button></div>}
+        {error && <div className="ai-workbench-feedback is-error" role="alert">{error} <button type="button" className="ai-workbench-text" onClick={() => setError("")}>关闭</button></div>}
         {notice && <div className="ai-workbench-feedback" role="status">{notice}</div>}
         {frozen && (
           detail?.session.retired ? (
@@ -1171,9 +1331,16 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           onTouchMove={() => { pinned.current = false; }}
           onPointerDown={() => { pointerScrolling.current = true; }} onPointerUp={() => { pointerScrolling.current = false; }} onPointerCancel={() => { pointerScrolling.current = false; }} onPointerLeave={() => { pointerScrolling.current = false; }}
           onKeyDown={event => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) pinned.current = false; if (event.key === "End") pinned.current = true; }}
-          onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) pinned.current = true; else if (pointerScrolling.current) pinned.current = false; } }}><div className="ai-workbench-messages" ref={messageBody}>
+          onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
+              pinned.current = true; setShowReturn(false); setUnseen(false);
+            } else if (pointerScrolling.current || isCodexSession) { pinned.current = false; setShowReturn(isCodexSession); } } }}><div className="ai-workbench-messages" ref={messageBody}>
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
+          {isCodexSession && detail ? <>
+            {(!shared || frozen) && !!detail.files.length && <button type="button" className="ai-workbench-text" onClick={() => openFile(null)}>会话文件</button>}
+            <CodexTurns events={events} operations={detail.operations} files={detail.files} actions={fileActions}
+              Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} caughtUp={eventsCaughtUp}/>
+          </> : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
             <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
@@ -1182,7 +1349,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           {!!detail?.files.length && <section className="ai-pi-files" aria-label="附件与产物"><h3>附件与产物</h3>{detail.files.map(file => <div key={file.id}><a href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a><small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>{file.direction === "input" && <label><input type="checkbox" checked={fileIds.includes(file.id)} disabled={!writable || active || attachmentEnvironmentChanged} onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />本轮使用</label>}<details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details></div>)}</section>}
+          </>}
         </div></div>
+        {isCodexSession && showReturn && <button type="button" className="cx-return" onClick={() => {
+          pinned.current = true; setShowReturn(false); setUnseen(false);
+          if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+        }}>{unseen ? "有新内容 · " : ""}回到底部 ↓</button>}
+        {isCodexSession && attachmentBlocked && <div className="ai-workbench-feedback" role="status">
+          {fileIds.map(lookupFile).find(file => file?.validationStatus === "failed")?.validationReason || "附件尚未通过校验，请等待校验完成或移除对应附件。"}
+        </div>}
+        {isCodexSession && followUp && !frozen && <div className="cx-queue">
+          <strong>排队续问 {followUp.fileIds?.length ? ` · 附件 ${followUp.fileIds.length} 个` : ""}</strong>
+          {queueEdit?.version === followUp.version ? <>
+            <textarea aria-label="编辑排队消息" maxLength={200000} value={queueEdit.text} onChange={e => setQueueEdit({version: followUp.version, text: e.target.value})}/>
+            <button type="button" className="ai-workbench-text" disabled={!writable || !queueEdit.text.trim()} onClick={() => void updateFollowUp("replace")}>保存修改</button>
+            <button type="button" className="ai-workbench-text" onClick={() => setQueueEdit(null)}>返回</button>
+          </> : <>
+            <p>{followUp.message}</p>
+            <button type="button" className="ai-workbench-text" disabled={!writable} onClick={() => setQueueEdit({version: followUp.version, text: followUp.message})}>编辑</button>
+            <button type="button" className="ai-workbench-text" disabled={!writable} onClick={() => void updateFollowUp("cancel")}>取消排队</button>
+          </>}
+        </div>}
         <form className="ai-pi-composer" hidden={!shared && panel !== "chat"} onSubmit={event => { void send(event); }}>
           <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { void upload(event); }} />
           <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />
@@ -1225,11 +1412,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 <div className="ai-composer-selection" aria-label="本轮已选内容">
                   {skillRefs.map(ref => <button type="button" key={ref.id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}
                   {stagedFiles.filter(f => !f.previewUrl).map(item => <button type="button" key={item.id} className="ai-composer-chip-btn" disabled={!writable} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>{item.fileName}（待上传） ×</button>)}
-                  {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{detail?.files.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
+                  {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{lookupFile(id)?.fileName || "附件"}{["pending","processing"].includes(lookupFile(id)?.validationStatus ?? "") ? " · 校验中" : lookupFile(id)?.validationStatus === "failed" ? " · 未通过" : ""} ×</button>)}
                 </div>
               )}
             </div>}
-            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!piComposerEditable} onKeyDown={event => {
+            input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession && (fileIds.length || stagedFiles.length) ? "只发送附件时将请求：请查看并分析附带的文件" : isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!piComposerEditable} onKeyDown={event => {
               if (activePiTrigger) {
                 if (event.key === "Escape") { event.preventDefault(); dismissPiMention(); return; }
                 if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
@@ -1245,8 +1432,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               <ComposerAttachControls
                 canAttachImage={canAttachFile}
                 canAttachFile={canAttachFile}
-                imageTitle="添加图片（支持拖拽或粘贴，大图自动压缩）"
-                fileTitle="添加文件（支持 Excel / CSV / 文档，单文件 ≤ 512 KiB）"
+                imageTitle={allowChunks ? "添加原图" : "添加图片（支持拖拽或粘贴，大图自动压缩）"}
+                fileTitle={`添加文件（支持 Excel / CSV / 文档，${sizeHint}）`}
                 onPickImage={() => imageInput.current?.click()}
                 onPickFile={() => fileInput.current?.click()}
               />
@@ -1336,7 +1523,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 )}
                 {/* Batch 2 item 6: a Codex session running stays sendable (queued
                     follow-up A) -- no more Codex-specific disable/title here. */}
-                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || (!draft.trim() && !stagedFiles.length) || !modelId || (!active && staleSkillSelection)}>
+                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || !!attachmentBlocked || (!draft.trim() && !stagedFiles.length && !(isCodexSession && fileIds.length)) || !modelId || (!active && staleSkillSelection)}>
                   <Icon name="send" />
                 </button>
               </div>
@@ -1345,6 +1532,17 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           />
         </form>
       </div>
+      {canShowFiles && filePanel !== undefined && !detailsOpen &&
+        <CodexFilesPanel key={sessionId} sessionId={sessionId} actions={fileActions} history={!!detail.artifactRead}
+          files={detail.files} file={filePanel ? lookupFile(filePanel.id) ?? filePanel : null}
+          back={() => setFilePanel(null)} close={closeFiles}
+          locate={id => {
+            const node = Array.from(messageBody.current?.querySelectorAll<HTMLElement>("[data-cx-turn]") ?? []).find(el => el.dataset.cxTurn === id);
+            closeFiles();
+            if (!node) { setError("该轮对话暂未加载完成，请稍后再定位。"); return; }
+            pinned.current = false;
+            requestAnimationFrame(() => node.scrollIntoView({block:"start"}));
+          }}/>}
       {shared && detailsOpen && (
         <aside className="ai-workbench-details" aria-label="智能体对话详情">
           <header>
@@ -1357,6 +1555,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <h4>思考强度（Thinking）</h4>
           <p>{thinkingLabel(requestedThinking)}</p>
           <small>{thinkingLevels.length ? "设置自动应用于后续智能体轮次，不展示私有推理正文。" : "当前模型采用供应商默认思考参数。"}</small>
+          {isCodexSession && detail && !frozen && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
           <h4>执行权限与状态</h4>
           <p>{modeValue} · {detail ? connLabel : "待发消息自动创建"}</p>
           <small>{detail?.session.shopSelection ? `限定店铺：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "按当前账号授权的数据范围执行只读查询与文件分析。"}</small>
