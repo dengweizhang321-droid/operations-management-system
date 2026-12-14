@@ -1,5 +1,7 @@
 # 天猫入仓实时库存自动化
 
+本文保留 2026 年 10 月 n8n 方案及现场记录。Mac 现行操作见[天猫入仓监控](../使用手册/商品库存/inventory-management.md#天猫入仓监控)，不要按下文的 Windows 路径或 n8n 步骤启用任务。
+
 ## 本次范围与实地观察
 
 2026-10-17 经当前 Chrome 已登录的 `https://scp.tmall.com/` 页面核验：库存 → 实仓良品实时库存报表(商家端)，来源路由 `/pages/sdigit/fulfillment_realtime_inventory_good_s_ptdjd`。登录身份来自页头账号面板，独立于报表的供应商字段。
