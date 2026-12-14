@@ -1,5 +1,7 @@
 # 任务记录目录
 
+[Mac 智能体发送链路功能测试](../mac-ai-send-20261214/README.md)
+
 [Mac 智能体执行网关与启动检查](../mac-pi-gateway-20261214/README.md)
 
 [Mac 钉钉周报登录续期与账号核对](../mac-dws-renewal-20261214/README.md)
