@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import html
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -14,12 +15,32 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 16_384
 MAX_IMAGE_ROWS = 200
 
+# The page screenshot sent every day takes its colours from this stylesheet, so
+# the weekly image reads the same tokens. The values here are only used when a
+# token is missing or unreadable: a colour must never stop a delivery.
+THEME_STYLESHEET = Path(__file__).resolve().parents[2] / "app" / "styles" / "tokens.css"
+THEME_FALLBACK = {
+    "brand": "#396149",
+    "brand-border": "#abc4b4",
+    "border-default": "#e4eae6",
+    "text-muted": "#6e7e74",
+}
+
 
 def _number(value: object) -> int:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
-def _sparkline(values: list[int]) -> str:
+def _theme_colors() -> dict[str, str]:
+    try:
+        stylesheet = THEME_STYLESHEET.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return dict(THEME_FALLBACK)
+    declared = dict(re.findall(r"--color-([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;", stylesheet))
+    return {name: declared.get(name, fallback) for name, fallback in THEME_FALLBACK.items()}
+
+
+def _sparkline(values: list[int], color: str) -> str:
     width, height, padding = 150, 42, 4
     if not values:
         values = [0]
@@ -33,7 +54,7 @@ def _sparkline(values: list[int]) -> str:
         points.append(f"{x:.1f},{y:.1f}")
     return (
         f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="周销量趋势">'
-        f'<polyline points="{" ".join(points)}" fill="none" stroke="#4777b5" '
+        f'<polyline points="{" ".join(points)}" fill="none" stroke="{color}" '
         'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
     )
 
@@ -50,6 +71,8 @@ def render_weekly_report_html(report: dict[str, object]) -> tuple[str, int, int]
     if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
         raise CommandError("新品周报图片尺寸超出安全上限")
 
+    colors = _theme_colors()
+    brand_color = colors["brand"]
     header_cells = []
     for week in weeks:
         if not isinstance(week, dict):
@@ -78,7 +101,7 @@ def render_weekly_report_html(report: dict[str, object]) -> tuple[str, int, int]
             f'<td class="brand">{html.escape(str(item.get("brand", "—")))}</td>'
             f'<td class="image">{product_image}</td>'
             f'<td class="name">{html.escape(str(item.get("name", "—")))}</td>'
-            f'<td class="trend">{_sparkline(values)}</td>{metric_cells}</tr>'
+            f'<td class="trend">{_sparkline(values, brand_color)}</td>{metric_cells}</tr>'
         )
     if not body_rows:
         body_rows.append(f'<tr><td class="empty" colspan="{4 + len(weeks)}">尚未建立新品产品线</td></tr>')
@@ -87,14 +110,14 @@ def render_weekly_report_html(report: dict[str, object]) -> tuple[str, int, int]
     timeline = html.escape(str(report.get("timelineStart") or ""))
     document = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data:; style-src 'unsafe-inline'"><style>
-*{{box-sizing:border-box}}html,body{{margin:0;background:#fff;color:#17233c;font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif}}
+*{{box-sizing:border-box}}html,body{{margin:0;background:#fff;color:{brand_color};font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif}}
 .report{{width:{width}px;padding:0 1px 14px}}table{{width:100%;border-collapse:collapse;table-layout:fixed}}
-th,td{{height:76px;border:1px solid #b7c9e7;text-align:center;font-size:15px}}thead th{{height:76px;background:#4477c8;color:#fff;font-weight:700}}
+th,td{{height:76px;border:1px solid {colors['brand-border']};text-align:center;font-size:15px}}thead th{{height:76px;background:{brand_color};color:#fff;font-weight:700}}
 th strong,th span{{display:block}}th span{{margin-top:4px;font-size:12px}}th .partial{{color:#ffe5a3;font-size:10px}}
 th:nth-child(1),td:nth-child(1){{width:90px}}th:nth-child(2),td:nth-child(2){{width:96px}}th:nth-child(3),td:nth-child(3){{width:180px}}th:nth-child(4),td:nth-child(4){{width:150px}}
-td.brand{{font-weight:700}}td.image{{padding:6px}}td.image img{{display:block;width:58px;height:58px;margin:auto;padding:3px;object-fit:contain;object-position:center;background:#fff;border-radius:6px}}td.image .no-image{{color:#8793a6;font-size:12px}}td.name{{padding:0 10px;text-align:left;font-weight:700}}td.trend{{padding:5px 8px}}td.trend svg{{display:block;width:100%;height:44px}}
-tbody tr.alternate td{{background:#dbe5f5}}tbody td{{background:#fff}}.empty{{height:82px;color:#6c7890}}
-.footnote{{display:flex;justify-content:space-between;gap:24px;padding:12px 6px 0;color:#68748a;font-size:12px}}
+td.brand{{font-weight:700}}td.image{{padding:6px}}td.image img{{display:block;width:58px;height:58px;margin:auto;padding:3px;object-fit:contain;object-position:center;background:#fff;border-radius:6px}}td.image .no-image{{color:{colors['text-muted']};font-size:12px}}td.name{{padding:0 10px;text-align:left;font-weight:700}}td.trend{{padding:5px 8px}}td.trend svg{{display:block;width:100%;height:44px}}
+tbody tr.alternate td{{background:{colors['border-default']}}}tbody td{{background:#fff}}.empty{{height:82px;color:{colors['text-muted']}}}
+.footnote{{display:flex;justify-content:space-between;gap:24px;padding:12px 6px 0;color:{colors['text-muted']};font-size:12px}}
 </style></head><body><main class="report"><table><thead><tr><th>品牌</th><th>产品图</th><th>产品名称</th><th>趋势</th>{''.join(header_cells)}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>
 <div class="footnote"><span>周维度自 {timeline} 起持续累积 · 数值口径：吉客云货品代码净销量</span><span>销售数据截至：{cutoff}</span></div></main></body></html>"""
     return document, width, height
