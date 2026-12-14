@@ -38,6 +38,8 @@ export async function runScheduledDjangoMarketAnnotation(signal?: AbortSignal) {
   const dispatched = await dispatchAnnotationJobs<{ principal: AppPrincipal; coordinatorToken: string }>({
     jobs: response.data.jobs,
     signal,
+    // Mac market.reader and market.writer each have four threads. Keep room for completions and controls.
+    maxPendingClaims: 3,
     prepare: async (job) => {
       // The scheduler identity may coordinate the market queue, but may not
       // impersonate a user when requesting a paid model runtime from AI.
@@ -57,8 +59,8 @@ export async function runScheduledDjangoMarketAnnotation(signal?: AbortSignal) {
       if (!coordinatorToken) return null;
       return { principal: owner.principal, coordinatorToken };
     },
-    run: async (job, handle) => {
-      const result = await runClaimedDjangoMarketVisionTask({ ...handle, jobId: job.jobId });
+    run: async (job, handle, onClaimed) => {
+      const result = await runClaimedDjangoMarketVisionTask({ ...handle, jobId: job.jobId, onClaimed });
       return result.data.result;
     },
     release: async (job, handle) => {

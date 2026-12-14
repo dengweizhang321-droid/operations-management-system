@@ -129,6 +129,7 @@ export async function runClaimedDjangoMarketVisionTask(input: {
   jobId?: string;
   signal?: AbortSignal;
   coordinatorToken?: string;
+  onClaimed?: () => void;
 }) {
   const claimed = await annotationCommand<{ task: unknown; waiting?: boolean; stopped?: boolean }>(
     input.principal,
@@ -157,6 +158,7 @@ export async function runClaimedDjangoMarketVisionTask(input: {
       },
     };
   }
+  input.onClaimed?.();
   // One idempotent completion envelope per lease. Retrying storage never reruns inference.
   const completionRequestId = crypto.randomUUID();
   const inferenceDeadline = Math.min(Date.now() + 140_000, Date.parse(task.leaseExpiresAt) - 15_000);
