@@ -254,7 +254,7 @@ def _capture_download(row, receipt, operation, principal):
         return receipt
     from .pi_models import PiFile
     key = row.id+"-download"
-    attachment = PiFile.objects.filter(session_id=row.session_id, client_request_id=key).first()
+    attachment = PiFile.objects.defer('payload').filter(session_id=row.session_id, client_request_id=key).first()
     if not attachment:
         from .pi_worker import identity
         observed = pi_transport.command({**identity(operation), "command": "workspace", "payload": {"action": "download", "downloadId": result["downloadId"]}}).get("download", {})
@@ -1281,7 +1281,7 @@ def quarantine_observation(session_id, principal):
     whose get_or_create would materialize a PiWorkspace/PiNativeState/PiAgent
     row purely from being observed.
     """
-    from .pi_models import PiAgent, PiBusinessAction, PiControl, PiDispatch, PiExport, PiFile, PiUiRequest
+    from .pi_models import CodexArtifact, PiAgent, PiBusinessAction, PiControl, PiDispatch, PiExport, PiFile, PiUiRequest
     current_principal(principal)
     session = service.get_session(session_id, principal)
     operations = PiOperation.objects.filter(session=session, generation=session.generation)
@@ -1310,8 +1310,10 @@ def quarantine_observation(session_id, principal):
         "isAgentTreeMember": agent is not None,
         "isChildAgent": bool(agent and agent.parent_session_id is not None),
         "agentTreeMemberCount": tree_member_count,
-        "inputFileCount": PiFile.objects.filter(session=session, generation=session.generation, direction="input").count(),
-        "outputFileCount": PiFile.objects.filter(session=session, generation=session.generation, direction="output").count(),
+        "inputFileCount": sum(model.objects.filter(session=session, generation=session.generation, direction="input").count()
+            for model in (PiFile, CodexArtifact)),
+        "outputFileCount": sum(model.objects.filter(session=session, generation=session.generation, direction="output").count()
+            for model in (PiFile, CodexArtifact)),
         "freezeDispatch": {"id": freeze_dispatch.id, "status": freeze_dispatch.status} if freeze_dispatch else None,
         "alreadyFrozen": session.status == "frozen",
         "eligible": blocker is None,

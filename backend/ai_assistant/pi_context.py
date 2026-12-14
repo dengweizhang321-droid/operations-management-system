@@ -107,6 +107,13 @@ def recovery(session, workspace, *, before_control_seq=None):
     user_messages = window(PiEvent.objects.filter(session=session, generation=session.generation, event_type="user_message")
         .order_by("-event_seq"), lambda row: {"eventSeq": row.event_seq, "operationId": row.operation_id,
             **excerpt(json.loads(row.data_json).get("text", ""))})
+    files = list(PiFile.objects.filter(session=session, generation=session.generation).defer("payload")
+                 .order_by("-created_at", "id")[:LIMIT+1])
+    if latest and json.loads(latest.payload_json).get("engine") == "codex":
+        from .pi_models import CodexArtifact
+        files.extend(CodexArtifact.objects.filter(session=session, generation=session.generation, validation_status="passed")
+                     .order_by("-created_at", "id")[:LIMIT+1])
+        files.sort(key=lambda row: (-row.created_at.timestamp(), row.pk))
     result = {"schemaVersion": "pi-recovery-v1", "available": True,
         "binding": {"sessionId": session.id, "epoch": session.epoch, "generation": session.generation,
             "throughOperationSeq": session.operation_seq, "throughControlSeq": workspace.control_seq,
@@ -130,8 +137,7 @@ def recovery(session, workspace, *, before_control_seq=None):
                 "operationId": row.parent_operation_id, "status": row.status, "version": row.version,
                 "confirmationSha256": row.confirmation_digest or None, "previewSha256": row.preview_digest or None,
                 "targetVersion": row.target_version}),
-        "files": window(PiFile.objects.filter(session=session, generation=session.generation).defer("payload")
-            .order_by("-created_at", "id"), lambda row: {"fileId": row.id, "operationId": row.operation_id,
+        "files": window(files, lambda row: {"fileId": row.id, "operationId": row.operation_id,
                 "fileName": row.file_name, "sha256": row.sha256, "sizeBytes": row.size_bytes, "direction": row.direction}),
         "operations": window(operations.defer("payload_json", "skills_json").order_by("-seq"), lambda row: {"operationId": row.id, "seq": row.seq,
             "kind": row.kind, "status": row.status, "cancelRequested": row.cancel_requested, "errorCode": row.error_code}),
