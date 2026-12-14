@@ -41,6 +41,9 @@ export const PI_RETIRED_LABEL = "已退役·只读";
 export const piSessionStateLabel = (item: Pick<PiSession, "status" | "latestOperationStatus" | "retired">) =>
   item.retired ? PI_RETIRED_LABEL : stateLabel(item.latestOperationStatus ?? item.status);
 export const piFailureLabel = (code?: string) => ({
+  workspace_capacity: "执行环境剩余空间不足，请新建会话后再次引用所需文件。",
+  codex_artifacts_unavailable: "当前执行环境未启用分片文件，请联系管理员核对运行器配置。",
+  payload_too_large: "文件或请求超过允许大小，请缩小范围或分批处理。",
   invalid_provider_response: "模型响应校验失败，执行已暂停。",
   provider_output_limit: "模型输出达到配置上限，执行已暂停。",
   provider_empty_response: "模型未返回正文或工具调用，执行已暂停。",
@@ -304,7 +307,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [previewImage, setPreviewImage] = useState<{ name: string; url: string } | null>(null);
   const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
   const pendingStaged = useRef(new Map<string, string>());
-  const [stagedFiles, setStagedFiles] = useState<{ id: string; fileName: string; mimeType: string; sizeBytes: number; base64: string; previewUrl?: string }[]>([]);
+  const [catalogWrite, setCatalogWrite] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState<{ id: string; fileName: string; mimeType: string; sizeBytes: number; base64?: string; raw?: File; previewUrl?: string }[]>([]);
   const [serverSearch, setServerSearch] = useState("");
   const [skillMenuOpen, setSkillMenuOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -386,11 +390,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setLoading(true);
     void Promise.all([
       piJson<{ items: PiSession[]; hasMore?: boolean }>(`sessions?limit=${listLimit}${serverSearch ? `&q=${encodeURIComponent(serverSearch)}` : ""}`, { signal: controller.signal }),
-      piJson<{ items: PiSkill[]; models: PiModel[]; scope?: PiScope }>("skills", { signal: controller.signal }),
+      piJson<{ items: PiSkill[]; models: PiModel[]; scope?: PiScope; artifactWrite?: boolean }>("skills", { signal: controller.signal }),
     ]).then(([list, catalog]) => {
       if (controller.signal.aborted) return;
       setSessions(list.items); setHasMoreSessions(!!list.hasMore); setSkills(catalog.items); setModels(catalog.models);
-      setAllowedScope(catalog.scope ?? null);
+      setAllowedScope(catalog.scope ?? null); setCatalogWrite(catalog.artifactWrite === true);
       setModelId(current => catalog.models.some(item => item.id === current) ? current : parametersRestoredRef.current ? "" : catalog.models.find(item => item.isDefault)?.id ?? catalog.models[0]?.id ?? "");
       const createPending = pendingRef.current.find(item => item.kind === "create");
       const recovered = createPending && list.items.find(item => item.createClientRequestId === createPending.clientRequestId);
@@ -666,6 +670,24 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const file = lookupFile(id);
     return file?.chunked && file.validationStatus !== "passed";
   });
+  const allowChunks = detail ? detail.session.engine === "codex" && detail.artifactWrite
+    : !sessionId && newSessionEngine === "codex" && catalogWrite;
+  const stagedChunks = stagedFiles.some(item => item.raw);
+  const uploadChunked = async (id: string, file: File) => {
+    const key = environmentRef.current;
+    const current = () => selectedRef.current === id && mountedRef.current && environmentRef.current === key;
+    busyRef.current = true; setBusy(true);
+    try {
+      const uploaded = await transferInput(piJson, file, storageKey + ":" + key, id, current, setTransferProgress);
+      if (!current()) return false;
+      if (uploaded.validationStatus === "failed") throw Error(uploaded.validationReason || "文件未通过校验。");
+      setSelectedRecords(records => ({ ...records, [uploaded.id]: uploaded }));
+      setFileIds(items => items.includes(uploaded.id) ? items : [...items, uploaded.id]);
+      return true;
+    } finally {
+      busyRef.current = false; setBusy(false); setTransferProgress(""); setRevision(v => v + 1);
+    }
+  };
   const send = async (event: FormEvent) => {
     event.preventDefault();
     if (stopAndEditInFlight.current) return;
@@ -678,6 +700,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (imageGenEnabled && !imageProfileId) { setError("已开启“本轮生图”但未选择图片模型，请先在生图弹层中选择模型，或关闭该开关后再发送。"); return; }
     if (attachmentBlocked) { setFileIssue("请等待文件校验通过，或移除未通过校验的附件。"); return; }
     if (followUp && !window.confirm(`本轮仅保留一条排队消息。确定替换吗？\n\n原消息：${followUp.message}\n\n新消息：${submitted}`)) return;
+    if (stagedChunks && !allowChunks) {
+      setFileIssue("待上传的原件需要已开通分片上传的 Codex 会话，请切换引擎或移除附件。");
+      return;
+    }
     const sendEngine: PiEngine = detail?.session.engine ?? newSessionEngine;
     const curSupported = (models.find(m => m.id === modelId)?.supportedThinkingLevels ?? []).filter(l => l !== "off" && (sendEngine !== "codex" || CODEX_THINKING_LEVELS.includes(l)));
     let id = sessionId;
@@ -689,6 +715,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (!created) return;
       id = created.session.id;
       selectSession(id);
+      if (stagedChunks) {
+        if (created.session.engine !== "codex") { setFileIssue("该会话不支持分片上传，未发送任务。"); return; }
+        environmentRef.current = `${id}:${created.session.epoch}:${created.session.generation}`;
+      }
     }
     if (stagedFiles.length) {
       if (detail && (active || attachmentEnvironmentChanged || commandFromDraft(submitted) || workspaceRef.current?.targetAgentId)) {
@@ -697,13 +727,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       }
       for (const item of stagedFiles) {
         if (selectedRef.current !== id) return;
+        if (item.raw) {
+          try {
+            if (!await uploadChunked(id, item.raw)) return;
+          } catch (cause) {
+            if (selectedRef.current === id) setFileIssue(`${item.fileName} · ${cause instanceof Error ? cause.message : "上传中断"}。任务未发送，草稿已保留。`);
+            return;
+          }
+          setStagedFiles(items => items.filter(file => file.id !== item.id));
+          continue;
+        }
         const uploaded = await mutate<{ file: PiFile }>("file", `sessions/${encodeURIComponent(id)}/files`, { fileName: item.fileName, mimeType: item.mimeType, base64: item.base64 }, item.id);
         if (!uploaded || selectedRef.current !== id) return;
         uploadedIds.push(uploaded.file.id);
-        setFileIds([...uploadedIds]);
+        setFileIds(ids => ids.includes(uploaded.file.id) ? ids : [...ids, uploaded.file.id]);
         setStagedFiles(items => items.filter(file => file.id !== item.id));
         const preview = item.previewUrl;
         if (preview) setFilePreviews(cur => ({ ...cur, [uploaded.file.id]: preview }));
+      }
+      if (stagedChunks) {
+        setNotice("已上传原件。任务尚未发送，校验通过后请确认草稿并点击发送。");
+        return;
       }
       setNotice("");
     }
@@ -714,6 +758,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       return;
     }
     const queueGuard = isCodexSession && detail.queuedFollowUp !== undefined ? { queueVersion: followUp?.version ?? null } : {};
+    if (isCodexSession) setNotice("");
     const rawCommand = commandFromDraft(submitted);
     const targetAgentId = workspaceRef.current?.targetAgentId;
     if (isCodexSession && rawCommand) {
@@ -879,7 +924,6 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
 
   const canAttachFile = Boolean(writable && !active && (!detail || !attachmentEnvironmentChanged));
 
-  const allowChunks = detail?.session.engine === "codex" && detail.artifactWrite;
   const sizeHint = allowChunks ? "单文件 ≤ 20 MiB，本轮输入和新增输出合计 ≤ 50 MiB" : "单文件 ≤ 512 KiB";
   const uploadSingleFile = async (file: File) => {
     if (!writable || active || (detail && attachmentEnvironmentChanged)) {
@@ -889,18 +933,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const id = sessionId;
     if (allowChunks) {
       if (!file.size || file.size > 20 * 1024 * 1024) throw Error("请上传非空文件，单文件不超过 20 MiB。");
-      const key = environmentRef.current;
-      const current = () => selectedRef.current === id && mountedRef.current && environmentRef.current === key;
-      busyRef.current = true; setBusy(true);
-      try {
-        const uploaded = await transferInput(piJson, file, storageKey + ":" + key, id, current, setTransferProgress);
-        if (!current()) return;
-        if (uploaded.validationStatus === "failed") throw Error(uploaded.validationReason || "文件未通过校验。");
-        setSelectedRecords(records => ({ ...records, [uploaded.id]: uploaded }));
-        setFileIds(items => items.includes(uploaded.id) ? items : [...items, uploaded.id]);
-      } finally {
-        busyRef.current = false; setBusy(false); setTransferProgress(""); setRevision(v => v + 1);
-      }
+      if (!id) {
+        setStagedFiles(items => [...items, {id: crypto.randomUUID(), fileName: file.name, mimeType: file.type, sizeBytes: file.size, raw: file}]);
+        setNotice("");
+      } else await uploadChunked(id, file);
       return;
     }
     let fileName = file.name || "attachment";
@@ -941,10 +977,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   };
 
   const uploadFiles = async (files: File[]) => {
-    if (allowChunks && (fileIds.length + files.length > 16 || [...files.map(f => f.size), ...fileIds.map(id => lookupFile(id)?.sizeBytes ?? 0)].reduce((total, size) => total + size, 0) > 50 * 1024 * 1024)) {
+    if (allowChunks && (fileIds.length + stagedFiles.length + files.length > 16 || [...stagedFiles.map(f => f.sizeBytes), ...files.map(f => f.size), ...fileIds.map(id => lookupFile(id)?.sizeBytes ?? 0)].reduce((total, size) => total + size, 0) > 50 * 1024 * 1024)) {
       setFileIssue("本轮输入最多 16 个文件，输入与新增输出共 50 MiB。"); return;
     }
-    if (!detail && stagedFiles.length + files.length > 8) {
+    if (!detail && !allowChunks && stagedFiles.length + files.length > 8) {
       setError("一次最多暂存 8 个附件，请减少选择后重试。");
       return;
     }
@@ -1355,6 +1391,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           pinned.current = true; setShowReturn(false); setUnseen(false);
           if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
         }}>{unseen ? "有新内容 · " : ""}回到底部 ↓</button>}
+        {stagedChunks && <div className="ai-workbench-feedback" role="status">点击发送将先上传暂存原件，校验通过后请再次确认发送任务。</div>}
         {isCodexSession && attachmentBlocked && <div className="ai-workbench-feedback" role="status">
           {fileIds.map(lookupFile).find(file => file?.validationStatus === "failed")?.validationReason || "附件尚未通过校验，请等待校验完成或移除对应附件。"}
         </div>}
@@ -1523,7 +1560,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 )}
                 {/* Batch 2 item 6: a Codex session running stays sendable (queued
                     follow-up A) -- no more Codex-specific disable/title here. */}
-                <button type="submit" className="ai-workbench-send" aria-label="发送任务" title="发送任务（Enter）" disabled={!writable || !!attachmentBlocked || (!draft.trim() && !stagedFiles.length && !(isCodexSession && fileIds.length)) || !modelId || (!active && staleSkillSelection)}>
+                <button type="submit" className="ai-workbench-send" aria-label={stagedChunks ? "上传并等待校验" : "发送任务"} title={stagedChunks ? "上传附件，校验通过后再确认发送" : "发送任务（Enter）"} disabled={!writable || !!attachmentBlocked || (!draft.trim() && !stagedFiles.length && !(isCodexSession && fileIds.length)) || !modelId || (!active && staleSkillSelection)}>
                   <Icon name="send" />
                 </button>
               </div>

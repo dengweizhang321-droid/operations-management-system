@@ -18,8 +18,11 @@ export async function transferInput(
   };
   const hash = await sha256(await file.arrayBuffer());
   const key = sessionKey + ":upload:" + await sha256(new TextEncoder().encode(JSON.stringify([file.name, file.type, hash])).buffer);
-  const clientRequestId = localStorage.getItem(key) || crypto.randomUUID();
-  localStorage.setItem(key, clientRequestId);
+  let clientRequestId: string;
+  try {
+    clientRequestId = localStorage.getItem(key) || crypto.randomUUID();
+    localStorage.setItem(key, clientRequestId);
+  } catch { throw Error("无法保存分片上传凭据，未发起上传。请先恢复浏览器本地存储。"); }
   const { transferId, received } = await post<{ transferId: string; received: number[] }>(`sessions/${encodeURIComponent(sessionId)}/transfers`, {
     clientRequestId, fileName: file.name, mimeType: file.type || "application/octet-stream", sizeBytes: file.size, sha256: hash,
   });
@@ -34,6 +37,6 @@ export async function transferInput(
   }
   const result = await post<{ file: PiFile }>(`${base}/complete`, {});
   if (result.file.sha256 !== hash) throw Error("文件摘要不匹配，请重新核对原件。");
-  localStorage.removeItem(key);
+  try { localStorage.removeItem(key); } catch { /* The original receipt remains idempotent. */ }
   return result.file;
 }
