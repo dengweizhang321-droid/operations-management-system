@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertCustomerServiceShop, customerServiceHomeSessionEvidence, customerServiceDownloadKind, customerServiceExportCount, openCustomerServicePage } from "../tools/jd-customer-service-export";
+import { assertCustomerServiceShop, customerServiceHomeSessionEvidence, customerServiceDownloadKind, customerServiceExportCount, customerServiceListTotal, openCustomerServicePage } from "../tools/jd-customer-service-export";
 import type { Page } from "playwright-core";
 import { jdCustomerServiceWorkflow as contract } from "../lib/jd/customer-service-workflow";
 
@@ -75,6 +75,11 @@ test("导出确认要求唯一正整数行数", () => {
   assert.equal(customerServiceExportCount("导出数据共计6998条，是否确认导出？"), 6998);
   for (const value of ["导出数据共计0条，是否确认导出？", "导出数据共计100001条，是否确认导出？", "确认导出全部？"])
     assert.throws(() => customerServiceExportCount(value), /EXPORT_COUNT_INVALID/);
+});
+test("列表总数只取唯一的“共N条”，不误读导出确认框", () => {
+  assert.equal(customerServiceListTotal("查询 导出\n共5179条\n1 2 3"), 5179);
+  assert.equal(customerServiceListTotal("导出数据共计5180条，是否确认导出？\n共 5,179 条"), 5179);
+  for (const value of ["", "导出数据共计5180条，是否确认导出？", "共0条", "共55条 共144条"]) assert.equal(customerServiceListTotal(value), undefined);
 });
 test("下载链接精确限定京东源、路径和视图文件类型", () => {
   assert.equal(customerServiceDownloadKind("https://storage.jd.com/im-data-web.common/fixture.xlsx?Expires=1", "list"), ".xlsx");

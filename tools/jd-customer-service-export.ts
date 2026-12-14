@@ -10,6 +10,8 @@ export type CustomerServiceExportCheckpoint = {
   view: "list" | "messages";
   phase: "querying" | "confirming" | "submitting" | "submitted" | "downloaded";
   sourceCount?: number;
+  /** List view only: the total the page shows under its own table. */
+  listTotal?: number;
   observedAt?: string;
   savedPath?: string; sha256?: string; sizeBytes?: number;
 };
@@ -137,6 +139,12 @@ export function customerServiceExportCount(text: string) {
   if (!match || !Number.isSafeInteger(Number(match[1])) || Number(match[1]) > 100_000) reject("EXPORT_COUNT_INVALID");
   return Number(match[1]);
 }
+// The table total comes from the list query itself, a different JD counter than
+// the one behind the export prompt. Unreadable or ambiguous means no evidence.
+export function customerServiceListTotal(text: string) {
+  const totals = [...new Set([...text.matchAll(/共\s*([\d,]+)\s*条/g)].map(match => Number(match[1].replaceAll(",", ""))))];
+  return totals.length === 1 && Number.isSafeInteger(totals[0]) && totals[0] >= 1 && totals[0] <= 100_000 ? totals[0] : undefined;
+}
 export function customerServiceDownloadKind(href: string, view: "list" | "messages") {
   let url: URL;
   try { url = new URL(href, contract.entryUrl); } catch { return reject("DOWNLOAD_LINK_INVALID"); }
@@ -219,7 +227,10 @@ export async function exportCustomerServiceView(input: {
   const sizeBytes = (await stat(savedPath)).size;
   if (!sizeBytes || sizeBytes > 25 * 1024 * 1024) reject("INVALID_FILE_SIZE");
   const sha256 = createHash("sha256").update(await readFile(savedPath)).digest("hex");
-  const result: CustomerServiceExportCheckpoint = { view, phase: "downloaded", sourceCount, savedPath, sha256, sizeBytes };
+  // Read after the download, when the queried table has long settled.
+  const listTotal = view === "list" ? customerServiceListTotal(await page.locator("body").innerText().catch(() => "")) : undefined;
+  const result: CustomerServiceExportCheckpoint = { view, phase: "downloaded", sourceCount, savedPath, sha256, sizeBytes,
+    ...(listTotal === undefined ? {} : { listTotal }) };
   await checkpoint(result);
   return result;
 }

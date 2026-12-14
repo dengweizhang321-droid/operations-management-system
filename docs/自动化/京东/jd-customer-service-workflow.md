@@ -15,7 +15,7 @@
 
 ## 执行路径
 
-后端任务队列（`backend/workflow/autoimport.py`）按规则到点创建 `AutomationLogicalRun`，由 helper 认领后调用 `tools/autoimport/jd-customer-service-runner.ts` 执行：打开对应门店的专用 Chromium 会话，导出会话 Excel 与聊天记录 LOG（`exportCustomerServicePair`，来自 `tools/jd-customer-service-n8n-pipeline.ts`），按日拆分并逐日导入（`importCustomerServiceDailyPair`），每日导入后立即回查批次。失败归类、登录态识别沿用 `customerServiceFailureCode`/`customerServiceFailureReason`。
+后端任务队列（`backend/workflow/autoimport.py`）按规则到点创建 `AutomationLogicalRun`，由 helper 认领后调用 `tools/autoimport/jd-customer-service-runner.ts` 执行：打开对应门店的专用 Chromium 会话，导出会话 Excel 与聊天记录 LOG（`exportCustomerServicePair`，来自 `tools/jd-customer-service-n8n-pipeline.ts`），按日拆分并逐日导入（`importCustomerServiceDailyPair`），每日导入后立即回查批次。京东确认框条数可能与列表总数不同，核对规则见 [条数核对](../../jd-cs-count-evidence-20261214/README.md)。失败归类、登录态识别沿用 `customerServiceFailureCode`/`customerServiceFailureReason`。
 
 helper 入口固定为 `/jd/customer-service/autoimport-run`，走 `tools/tmall-sycm-cookie-pipeline.ts` 的 autoimport-run 准入；门店身份通过 `x-teruisi-jd-customer-service-store-key` 头传递并与认领的任务绑定，不接受跨店头。
 

@@ -123,6 +123,18 @@ export async function exportCustomerServicePair(input: {
   return { browserClosed, step };
 }
 
+export type CustomerServiceCountEvidence = {
+  version: 1; outcome: "accepted_by_list_total" | "rejected";
+  listPromptCount?: number; messagesPromptCount?: number; listTotal?: number; fileSessionCount?: number;
+  observedAt: string;
+};
+/** Counts only, no customer content. Written only when the counts disagree. */
+async function recordCountEvidence(downloadDirectory: string, value: Omit<CustomerServiceCountEvidence, "version" | "observedAt">) {
+  const evidence: CustomerServiceCountEvidence = { version: 1, ...value, observedAt: new Date().toISOString() };
+  await mkdir(downloadDirectory, { recursive: true });
+  await writeFile(path.join(downloadDirectory, "count-evidence.json"), JSON.stringify(evidence, null, 2));
+}
+
 /**
  * Splits an already-exported, already-paired session+chat file into daily
  * files (`buildCustomerServiceDailyFiles`), writes each day's pair under
@@ -147,12 +159,26 @@ export async function importCustomerServiceDailyPair(input: {
   onDayVerified?: (date: string) => Promise<void>;
 }) {
   const { storeKey, period, downloadDirectory, baseUrl, sessionCheckpoint: sessions, chatCheckpoint: chats, request = fetch } = input;
-  if (!sessions?.savedPath || !chats?.savedPath || sessions.phase !== "downloaded" || chats.phase !== "downloaded"
-    || sessions.sourceCount !== chats.sourceCount) reject("PAIRED_EXPORT_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  if (!sessions?.savedPath || !chats?.savedPath || sessions.phase !== "downloaded" || chats.phase !== "downloaded")
+    reject("PAIRED_EXPORT_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  const counts = { listPromptCount: sessions.sourceCount, messagesPromptCount: chats.sourceCount, listTotal: sessions.listTotal };
+  if (sessions.sourceCount !== chats.sourceCount) {
+    await recordCountEvidence(downloadDirectory, { outcome: "rejected", ...counts });
+    reject("PAIRED_EXPORT_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  }
   const sourceSessionBytes = await readFile(sessions.savedPath); const sourceChatBytes = await readFile(chats.savedPath);
   const daily = buildCustomerServiceDailyFiles(sourceSessionBytes, sourceChatBytes, period, storeKey, { negativeDurationToMissing: true });
-  if (daily.sourceSessionSha256 !== sessions.sha256 || daily.sourceChatSha256 !== chats.sha256
-    || daily.summary.sessionCount !== sessions.sourceCount) reject("SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  if (daily.sourceSessionSha256 !== sessions.sha256 || daily.sourceChatSha256 !== chats.sha256)
+    reject("SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  // JD's export prompt can disagree with its own list for the same filters
+  // (2026-12-14 cutmeat store: prompt 5180, list total and file both 5179).
+  // The file must then equal the list total exactly; there is no tolerance.
+  const fileSessionCount = daily.summary.sessionCount;
+  if (fileSessionCount !== sessions.sourceCount) {
+    const accepted = fileSessionCount === sessions.listTotal;
+    await recordCountEvidence(downloadDirectory, { outcome: accepted ? "accepted_by_list_total" : "rejected", ...counts, fileSessionCount });
+    if (!accepted) reject("SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION");
+  }
   await mkdir(downloadDirectory, { recursive: true });
   await input.onDaily?.(daily);
   const proofs: CustomerServiceBatchProof[] = [];

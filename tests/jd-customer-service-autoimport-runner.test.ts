@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -340,6 +340,54 @@ function sessionWorkbook(rows: Array<[string, string, string, number | string]>)
   return new Uint8Array(XLSX.write(book, { type: "array", bookType: "xlsx" }));
 }
 
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+// A minimal but real-shaped fake of the two endpoints
+// importCustomerServiceDay/verifyCustomerServiceBatch actually call --
+// echoes back a batch whose counts are independently re-derived from the
+// posted multipart form's own file bytes (not a fixed fixture), so
+// importCustomerServiceDay's own count-matching assertions
+// (lib/jd/customer-service-import.ts's assertBatch) are genuinely
+// exercised rather than trivially satisfied.
+function fakeImportApi() {
+  const importedBatches = new Map<string, { conversationCount: number; shopName: string }>();
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/customer-service/import") {
+      const form = init!.body as FormData;
+      const shopName = form.get("shopName") as string;
+      const sessionFile = form.get("sessionFile") as File;
+      const chatFile = form.get("chatFile") as File;
+      const sessionFileBytes = new Uint8Array(await sessionFile.arrayBuffer());
+      const chatFileBytes = new Uint8Array(await chatFile.arrayBuffer());
+      const combined = new Uint8Array(sessionFileBytes.length + chatFileBytes.length);
+      combined.set(sessionFileBytes); combined.set(chatFileBytes, sessionFileBytes.length);
+      const fileHash = sha256(combined);
+      const batchId = `cs_${fileHash}`;
+      const chatText = new TextDecoder().decode(chatFileBytes);
+      const conversationCount = (chatText.match(/以下为一通会话/g) ?? []).length;
+      importedBatches.set(batchId, { conversationCount, shopName });
+      return Response.json({
+        ok: true, status: "imported",
+        batch: {
+          id: batchId, fileHash, shopName, status: "completed", completedAt: new Date().toISOString(),
+          conversationCount, matchedCount: conversationCount, sessionOnlyCount: 0, chatOnlyCount: 0, ambiguousCount: 0,
+          warningTotalCount: 0,
+        },
+      }, { status: 201 });
+    }
+    if (url.pathname === "/api/customer-service/import-history") {
+      const items = [...importedBatches.entries()].map(([id, value]) => ({
+        id, fileHash: id.slice(3), shopName: value.shopName, status: "completed",
+        completedAt: new Date().toISOString(), conversationCount: value.conversationCount, matchedCount: value.conversationCount,
+        sessionOnlyCount: 0, chatOnlyCount: 0, ambiguousCount: 0, warningTotalCount: 0,
+      }));
+      return Response.json({ items, pagination: { page: 1, pageSize: 100, total: items.length, returned: items.length, truncated: false } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  }) as typeof fetch;
+}
+
 test("京东客服自动导入：真实格式的会话+聊天记录对经拆天、导入、回查全部成功", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "jd-cs-autoimport-runner-"));
   try {
@@ -354,52 +402,8 @@ test("京东客服自动导入：真实格式的会话+聊天记录对经拆天�
     );
     await writeFile(path.join(root, "list.xlsx"), sourceBytes);
     await writeFile(path.join(root, "messages.log"), chatBytes);
-    const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-    // A minimal but real-shaped fake of the two endpoints
-    // importCustomerServiceDay/verifyCustomerServiceBatch actually call --
-    // echoes back a batch whose counts are independently re-derived from the
-    // posted multipart form's own file bytes (not a fixed fixture), so
-    // importCustomerServiceDay's own count-matching assertions
-    // (lib/jd/customer-service-import.ts's assertBatch) are genuinely
-    // exercised rather than trivially satisfied.
-    const importedBatches = new Map<string, { conversationCount: number; shopName: string }>();
-    const request = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(String(input));
-      if (url.pathname === "/api/customer-service/import") {
-        const form = init!.body as FormData;
-        const shopName = form.get("shopName") as string;
-        const sessionFile = form.get("sessionFile") as File;
-        const chatFile = form.get("chatFile") as File;
-        const sessionFileBytes = new Uint8Array(await sessionFile.arrayBuffer());
-        const chatFileBytes = new Uint8Array(await chatFile.arrayBuffer());
-        const combined = new Uint8Array(sessionFileBytes.length + chatFileBytes.length);
-        combined.set(sessionFileBytes); combined.set(chatFileBytes, sessionFileBytes.length);
-        const fileHash = sha256(combined);
-        const batchId = `cs_${fileHash}`;
-        const chatText = new TextDecoder().decode(chatFileBytes);
-        const conversationCount = (chatText.match(/以下为一通会话/g) ?? []).length;
-        importedBatches.set(batchId, { conversationCount, shopName });
-        return Response.json({
-          ok: true, status: "imported",
-          batch: {
-            id: batchId, fileHash, shopName, status: "completed", completedAt: new Date().toISOString(),
-            conversationCount, matchedCount: conversationCount, sessionOnlyCount: 0, chatOnlyCount: 0, ambiguousCount: 0,
-            warningTotalCount: 0,
-          },
-        }, { status: 201 });
-      }
-      if (url.pathname === "/api/customer-service/import-history") {
-        const items = [...importedBatches.entries()].map(([id, value]) => ({
-          id, fileHash: id.slice(3), shopName: value.shopName, status: "completed",
-          completedAt: new Date().toISOString(), conversationCount: value.conversationCount, matchedCount: value.conversationCount,
-          sessionOnlyCount: 0, chatOnlyCount: 0, ambiguousCount: 0, warningTotalCount: 0,
-        }));
-        return Response.json({ items, pagination: { page: 1, pageSize: 100, total: items.length, returned: items.length, truncated: false } });
-      }
-      throw new Error(`unexpected fetch ${url}`);
-    }) as typeof fetch;
-
+    const request = fakeImportApi();
     const importedDays: Array<{ date: string; status: string; conversationCount: number }> = [];
     const result = await importCustomerServiceDailyPair({
       storeKey: "jd-yiyong-director", period, downloadDirectory: root, baseUrl: "http://localhost:3000", request,
@@ -417,6 +421,48 @@ test("京东客服自动导入：真实格式的会话+聊天记录对经拆天�
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("京东客服自动导入：确认框条数与文件不符时，只有列表总数与文件完全一致才导入，并记录各方条数", async () => {
+  const period = { scheduledDate: "2026-10-06", startDate: "2026-09-06", endDate: "2026-10-05" };
+  const sourceBytes = sessionWorkbook([
+    ["2026-09-06 10:00:00", "synthetic01", "first", "-"],
+    ["2026-10-05 23:00:00", "synthetic02", "last", 0],
+  ]);
+  const chatBytes = new TextEncoder().encode(
+    separator + "synthetic01 2026-09-06 10:00:00\n测试消息1\n"
+    + separator + "synthetic02 2026-10-05 23:00:00\n测试消息2\n",
+  );
+  const run = async (counts: { list: number; messages: number; listTotal?: number }) => {
+    const root = await mkdtemp(path.join(tmpdir(), "jd-cs-count-evidence-"));
+    try {
+      await writeFile(path.join(root, "list.xlsx"), sourceBytes);
+      await writeFile(path.join(root, "messages.log"), chatBytes);
+      const days: string[] = [];
+      const failure = await importCustomerServiceDailyPair({
+        storeKey: "jd-yiyong-director", period, downloadDirectory: root, baseUrl: "http://localhost:3000", request: fakeImportApi(),
+        sessionCheckpoint: { view: "list", phase: "downloaded", sourceCount: counts.list, listTotal: counts.listTotal,
+          savedPath: path.join(root, "list.xlsx"), sha256: sha256(sourceBytes), sizeBytes: sourceBytes.byteLength },
+        chatCheckpoint: { view: "messages", phase: "downloaded", sourceCount: counts.messages,
+          savedPath: path.join(root, "messages.log"), sha256: sha256(chatBytes), sizeBytes: chatBytes.byteLength },
+        onDayImported: async (proof) => { days.push(proof.date); },
+      }).then(() => undefined, (error: unknown) => (error as JdCustomerServiceWorkflowError).code);
+      const evidence = await readFile(path.join(root, "count-evidence.json"), "utf8").then(JSON.parse, () => undefined);
+      if (evidence) delete evidence.observedAt;
+      return { failure, days: days.length, evidence };
+    } finally { await rm(root, { recursive: true, force: true }); }
+  };
+
+  // Counts agree: unchanged, nothing recorded, even if the list total is off.
+  assert.deepEqual(await run({ list: 2, messages: 2, listTotal: 3 }), { failure: undefined, days: 2, evidence: undefined });
+  assert.deepEqual(await run({ list: 3, messages: 3, listTotal: 2 }), { failure: undefined, days: 2, evidence: {
+    version: 1, outcome: "accepted_by_list_total", listPromptCount: 3, messagesPromptCount: 3, listTotal: 2, fileSessionCount: 2 } });
+  assert.deepEqual(await run({ list: 3, messages: 3, listTotal: 3 }), { failure: "SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION", days: 0, evidence: {
+    version: 1, outcome: "rejected", listPromptCount: 3, messagesPromptCount: 3, listTotal: 3, fileSessionCount: 2 } });
+  assert.deepEqual(await run({ list: 3, messages: 3 }), { failure: "SOURCE_FILE_EVIDENCE_MISMATCH_MANUAL_ACTION", days: 0, evidence: {
+    version: 1, outcome: "rejected", listPromptCount: 3, messagesPromptCount: 3, fileSessionCount: 2 } });
+  assert.deepEqual(await run({ list: 2, messages: 3, listTotal: 2 }), { failure: "PAIRED_EXPORT_EVIDENCE_MISMATCH_MANUAL_ACTION", days: 0, evidence: {
+    version: 1, outcome: "rejected", listPromptCount: 2, messagesPromptCount: 3, listTotal: 2 } });
 });
 
 test("京东客服自动导入：窗口内有零会话日（少于30个日文件）且无失败时仍回报 imported", async () => {
