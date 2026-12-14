@@ -82,13 +82,31 @@ def dispatch(request, path, principal):
                 return response(service.prompt(parts[2], payload, principal), 202)
             if name == "abort" and request.method == "POST":
                 return response(service.abort(parts[2], payload, principal), 202)
+            if name == "follow-up" and request.method == "PATCH":
+                return response(service.edit_follow_up(parts[2], payload, principal))
+            if name == "artifacts" and request.method == "GET":
+                from . import codex_artifacts
+                return response(codex_artifacts.listing(parts[2], params, principal))
+            if name == "transfers" and request.method == "POST":
+                from . import codex_artifacts
+                return response(codex_artifacts.reserve(parts[2], payload, principal), 201)
             if name == "events" and request.method == "GET":
-                return response(service.events(parts[2], params, principal))
+                from . import codex_stream
+                return response(codex_stream.events(parts[2], params, principal))
             if name == "files" and request.method == "POST":
                 return response(service.upload(parts[2], payload, principal), 201)
+    if len(parts) >= 3 and parts[:2] == ["pi", "transfers"]:
+        from . import codex_artifacts
+        if len(parts) == 3 and request.method == "GET":
+            fields(params, set())
+            return response(codex_artifacts.status(parts[2], principal))
+        if len(parts) == 5 and parts[3] == "parts" and request.method == "POST":
+            return response(codex_artifacts.add_part(parts[2], parts[4], payload, principal))
+        if parts[3:] == ["complete"] and request.method == "POST":
+            fields(payload, set())
+            return response(codex_artifacts.seal(parts[2], principal))
     if len(parts) in {3, 4} and parts[:2] == ["pi", "files"] and request.method == "GET" and (len(parts)==3 or parts[3]=="content"):
-        fields(params, set())
-        return response(service.download(parts[2], principal, content=len(parts)==4))
+        return response(service.download(parts[2], principal, content=len(parts)==4, params=params))
     if len(parts) >= 4 and parts[:2] == ["pi", "operations"]:
         name = parts[3]
         if name == "evidence" and request.method == "GET" and len(parts) == 4:

@@ -186,6 +186,7 @@ WRITER_PRIVILEGES = {
 for table in ("ai_task_definitions", "ai_task_revisions", "ai_task_grants", "ai_task_runs", "ai_task_incidents"):
     WRITER_PRIVILEGES[table] = ("SELECT", "INSERT", "UPDATE")
 WRITER_PRIVILEGES["ai_task_revisions"] = ("SELECT", "INSERT")
+WRITER_PRIVILEGES["ai_codex_parts"] = ("SELECT", "INSERT", "DELETE")
 for table in APPEND_ONLY:
     WRITER_PRIVILEGES[table] = ("SELECT", "INSERT")
 for table in {

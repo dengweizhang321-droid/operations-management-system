@@ -401,5 +401,67 @@ class PiBusinessDelegation(models.Model):
         constraints = [models.CheckConstraint(condition=models.Q(status__in=["active", "revoked"]), name="ai_pi_delegation_status")]
 
 
-PI_MODELS = (PiSession, PiOperation, PiDispatch, PiEvent, PiFile, PiExport, PiExportPage, PiGatewayNonce, PiWorkspace, PiControl, PiUiRequest,
+class CodexArtifact(models.Model):
+    """An in-flight reservation becomes a version when the manifest is sealed."""
+    id = models.TextField(primary_key=True)
+    session = models.ForeignKey(PiSession, on_delete=models.PROTECT)
+    operation = models.ForeignKey(PiOperation, on_delete=models.PROTECT, null=True)
+    owner_email = models.TextField(db_index=True)
+    client_request_id = models.TextField()
+    request_digest = models.TextField()
+    generation = models.PositiveBigIntegerField()
+    scope_json = models.TextField()
+    file_name = models.TextField()
+    mime_type = models.TextField()
+    size_bytes = models.PositiveIntegerField()
+    sha256 = models.TextField()
+    direction = models.TextField()
+    manifest_json = models.TextField(default="{}")
+    parent_id = models.TextField(null=True)
+    version = models.PositiveIntegerField(default=1)
+    validation_status = models.TextField(default="uploading")
+    validation_reason = models.TextField(default="")
+    preview_status = models.TextField(default="none")
+    preview_mime = models.TextField(default="")
+    preview_size = models.PositiveIntegerField(default=0)
+    preview_sha256 = models.TextField(default="")
+    preview_lease_until = models.DateTimeField(null=True)
+    preview_token = models.TextField(default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(null=True)
+
+    class Meta:
+        db_table = "ai_codex_artifacts"
+        indexes = [
+            models.Index(fields=["session", "generation", "-created_at", "-id"], name="ai_codex_history_idx"),
+            models.Index(fields=["validation_status", "created_at"], name="ai_codex_validate_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=["session", "client_request_id"], name="ai_codex_request_uq"),
+            models.CheckConstraint(condition=models.Q(direction__in=["input", "output"]), name="ai_codex_direction"),
+            models.CheckConstraint(condition=models.Q(size_bytes__range=(1, 20971520), generation__gte=1,
+                version__gte=1, preview_size__lte=10485760), name="ai_codex_bounds"),
+            models.CheckConstraint(condition=models.Q(validation_status__in=["uploading", "pending", "processing", "passed", "failed"],
+                preview_status__in=["none", "pending", "ready", "failed"]), name="ai_codex_status"),
+        ]
+
+
+class CodexPart(models.Model):
+    id = models.TextField(primary_key=True)
+    artifact = models.ForeignKey(CodexArtifact, on_delete=models.CASCADE)
+    purpose = models.TextField()
+    ordinal = models.PositiveIntegerField()
+    sha256 = models.TextField()
+    payload = models.BinaryField()
+
+    class Meta:
+        db_table = "ai_codex_parts"
+        constraints = [
+            models.UniqueConstraint(fields=["artifact", "purpose", "ordinal"], name="ai_codex_part_uq"),
+            models.CheckConstraint(condition=models.Q(purpose__in=["original", "preview"], ordinal__lt=40),
+                                   name="ai_codex_part_bounds"),
+        ]
+
+
+PI_MODELS = (CodexArtifact, CodexPart, PiSession, PiOperation, PiDispatch, PiEvent, PiFile, PiExport, PiExportPage, PiGatewayNonce, PiWorkspace, PiControl, PiUiRequest,
     PiBusinessIntent, PiBusinessAction, PiBusinessAudit, PiNativeState, PiAgent, PiPlanRevision, PiAgentMessage, PiAgentWait, PiFileHandoff, PiBusinessDelegation)

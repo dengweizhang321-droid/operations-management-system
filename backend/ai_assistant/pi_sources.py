@@ -12,7 +12,7 @@ own bounds.
 """
 import json
 
-from .pi_models import PiEvent, PiExport, PiFile, PiOperation
+from .pi_models import CodexArtifact, PiEvent, PiExport, PiFile, PiOperation
 from .policy import AiError, digest, fields, identifier
 
 #: Stage events worth citing as "what happened". Message deltas and payload
@@ -49,6 +49,13 @@ def _owned(operation_id, principal):
            .filter(id=identifier(operation_id)).first())
     if row is None or row.session.owner_email.lower() != principal.email.lower():
         raise AiError("任务不存在或不属于当前账号", "not_found", 404)
+    if json.loads(row.payload_json).get("engine") == "codex":
+        from . import pi_service, pi_retirement
+        from .policy import scope_covers
+        session = pi_service.get_session(row.session_id, principal)
+        if (session.generation != row.generation or not scope_covers(principal.scope, row.scope_json)
+                or session.status == "frozen" and not pi_retirement.viewable(session, principal)):
+            raise AiError("任务来源不在当前权限范围", "not_found", 404)
     return row
 
 
@@ -85,8 +92,10 @@ def _stages(operation):
 
 
 def _artifacts(operation):
-    rows = (PiFile.objects.filter(operation=operation)
-            .order_by("created_at")[:MAX_FILES])
+    rows = list(PiFile.objects.defer("payload").filter(operation=operation).order_by("created_at")[:MAX_FILES])
+    if len(rows) < MAX_FILES:
+        rows.extend(CodexArtifact.objects.filter(operation=operation, validation_status="passed")
+                    .order_by("created_at")[:MAX_FILES-len(rows)])
     return [{"fileId": row.id, "fileName": row.file_name, "mimeType": row.mime_type,
              "sizeBytes": row.size_bytes, "sha256": row.sha256,
              "direction": row.direction} for row in rows]
@@ -166,7 +175,8 @@ def evidence(operation_id, params, principal):
             "anySnapshotComplete": any(item["snapshotComplete"] for item in sources),
             "truncated": {
                 "sources": PiExport.objects.filter(operation=operation).count() > MAX_SOURCES,
-                "artifacts": PiFile.objects.filter(operation=operation).count() > MAX_FILES,
+                "artifacts": (PiFile.objects.filter(operation=operation).count() +
+                              CodexArtifact.objects.filter(operation=operation, validation_status="passed").count()) > MAX_FILES,
                 "confirmedFeedbackIds": confirmed_total > MAX_CONFIRMED_FEEDBACK_IDS,
             },
         },

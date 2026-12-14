@@ -597,7 +597,7 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
     done").
     """
     from django.utils import timezone
-    from .pi_models import PiSession, PiOperation, PiFile, PiControl, PiWorkspace
+    from .pi_models import PiSession, PiOperation, PiFile, PiControl, PiWorkspace, CodexArtifact
     from .policy import mutation
     cutoff = timezone.now() - timedelta(seconds=idle_seconds)
     cleaned = 0
@@ -628,6 +628,7 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
             # that activity is gone or a real prompt supersedes it)
             # whenever any such row exists for the current generation.
             if (PiFile.objects.filter(session=session, generation=session.generation).exists()
+                    or CodexArtifact.objects.filter(session=session, generation=session.generation).exists()
                     or PiControl.objects.filter(session=session, generation=session.generation).exists()
                     or PiWorkspace.objects.filter(session=session, generation=session.generation).exclude(status="uninitialized").exists()):
                 continue
@@ -860,6 +861,8 @@ def ingest(op, result):
             data = value.get("data", value.get("event", value))
             if not isinstance(data, dict):
                 data = {}
+            tool_id = data.get("toolCallId")
+            tool_ref = {"toolCallId": tool_id} if codex_session and isinstance(tool_id, str) and 0 < len(tool_id) <= 160 else {}
             if kind == "agent_settled":
                 settled = True
                 service.event(session, "agent_settled", {"status": data.get("status", "settled")}, current)
@@ -867,7 +870,14 @@ def ingest(op, result):
                 from .pi_public_text import record_runner_answer
                 txt = data.get("text", "")
                 if isinstance(txt, str):
-                    record_runner_answer(session, current, txt)
+                    if codex_session:
+                        phase = data.get("phase")
+                        message_id = data.get("messageId")
+                        record_runner_answer(session, current, txt,
+                            phase=phase if phase in ("commentary", "partial_answer", "final_answer") else None,
+                            message_id=message_id if isinstance(message_id, str) and len(message_id) <= 160 else None)
+                    else:
+                        record_runner_answer(session, current, txt)
             elif kind in {"text_delta", "user_message"}:
                 txt = data.get("text", data.get("delta", ""))
                 if isinstance(txt, str):
@@ -886,7 +896,7 @@ def ingest(op, result):
                         record_runner_answer(session, current, txt)
             elif kind in {"tool_execution_start", "tool_execution_end"}:
                 from .policy import passive as _passive_tool_event
-                event_data = {"name": str(data.get("toolName", ""))[:160],
+                event_data = {"name": str(data.get("toolName", ""))[:160], **tool_ref,
                               **(_codex_tool_event_extra(data) if codex_session else {})}
                 _passive_tool_event(event_data, 64 * 1024)
                 service.event(session, "tool_start" if kind.endswith("start") else "tool_end", event_data, current)
@@ -953,7 +963,7 @@ def ingest(op, result):
                 # just above: map_event (backend/pi_runner/codex.py) already
                 # truncates to 500, but Django never trusts the runner's own
                 # string handling as the only bound.
-                service.event(session, "subagent", {
+                service.event(session, "subagent", {**tool_ref,
                     "tool": tool if isinstance(tool, str) else None,
                     "status": status if isinstance(status, str) else None,
                     "receiverCount": data.get("receiverCount") if isinstance(data.get("receiverCount"), int) else 0,
@@ -982,10 +992,11 @@ def ingest(op, result):
 
 
 def complete(op, result):
-    from django.utils import timezone
-    from .pi_models import PiOperation, PiSession, PiExport
+    import tempfile
+    from . import codex_artifacts
+    from .pi_models import PiExport
     from . import pi_service as service
-    from .policy import AiError, mutation
+    from .policy import AiError
     status = result.get("status")
     if status not in {"settled", "handled", "failed", "aborted"} or result.get("hasMore") is True:
         return False
@@ -994,10 +1005,35 @@ def complete(op, result):
             or receipt.get("status") != status or type(receipt.get("eventSeq")) is not int):
         return False
     files = result.get("files", [])
-    if not isinstance(files, list) or len(files)>30:
+    if not isinstance(files, list) or len(files)>30 or not all(isinstance(item, dict) for item in files):
         raise AiError("PiRunner 文件响应无效", "pi_runner_unknown", 503)
     if receipt.get("files") != [item.get("sha256") for item in files if isinstance(item, dict)]:
         raise AiError("PiRunner 终态与文件清单不匹配", "pi_runner_unknown", 503)
+    payload = json.loads(op.payload_json)
+    if payload.get("engine") == "codex" and payload.get("artifactProtocol") == 2:
+        if PiExport.objects.filter(operation=op, status__in=["queued", "running"]).exists():
+            return False
+        with tempfile.TemporaryFile() as staging:
+            rows, rejected = [], False
+            if status != "aborted":
+                try:
+                    rows = codex_artifacts.stage_outputs(op, files, staging)
+                except service.PiWorkCanceled:
+                    # The locked state below is authoritative.
+                    rejected = True
+                except AiError as error:
+                    if error.code != "payload_too_large":
+                        raise
+                    rejected = True
+            return _commit_complete(op, receipt, status, files, staging, rows, rejected)
+    return _commit_complete(op, receipt, status, files)
+
+
+def _commit_complete(op, receipt, status, files, staging=None, rows=None, rejected=False):
+    from django.utils import timezone
+    from .pi_models import PiOperation, PiSession, PiExport
+    from . import pi_service as service, codex_artifacts
+    from .policy import AiError, mutation
     with mutation():
         current = PiOperation.objects.select_for_update().get(pk=op.pk)
         service.principal_for(current)
@@ -1011,7 +1047,19 @@ def complete(op, result):
             return False
         # Cancellation preserves previously published files and the workspace,
         # but the late terminal snapshot must not publish new output files.
-        for index, item in enumerate([] if canceled else files):
+        if staging is not None and not canceled:
+            if not rejected:
+                try:
+                    codex_artifacts.publish_outputs(rows, session, staging)
+                except AiError as error:
+                    if error.code != "payload_too_large":
+                        raise
+                    rejected = True
+            if rejected:
+                status = "failed"
+                current.error_code = "payload_too_large"
+                service.event(session, "error", {"code": current.error_code}, current)
+        for index, item in enumerate([] if canceled or staging is not None else files):
             if not isinstance(item, dict) or not isinstance(item.get("base64"), str) or len(item["base64"])>12*1024*1024:
                 raise AiError("PiRunner 文件内容无效", "pi_runner_unknown", 503)
             raw = base64.b64decode(item["base64"], validate=True)
@@ -1141,7 +1189,7 @@ def _settle_codex_follow_up(op, *, succeeded):
         # is what protects against ever double-executing this exact
         # resume if this worker pass were retried.
         payload["clientRequestId"] = queued["clientRequestId"]
-        service.prompt(session.id, payload, principal)
+        service.prompt(session.id, payload, principal, resume_after=op)
         return
     except AiError as error:
         reason = str(error)
@@ -1687,8 +1735,11 @@ def fail_before_prompt(operation, error):
             # along with it rather than be discarded, or a message the user
             # sent while this op was still merely `queued` (never actually
             # run) would be silently lost on a retry they never even see.
-            PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND,
-                request_id=service.CODEX_FOLLOW_UP_REQUEST_ID).update(operation=requeued)
+            # Dispatch identity is immutable. Close the original slot and
+            # create a new binding atomically instead of changing operation_id.
+            pending = service.take_codex_follow_up(op)
+            if pending:
+                service._queue_codex_follow_up(session, pending["clientRequestId"], pending["payload"])
         else:
             service.discard_codex_follow_up(op, "本轮失败：" + error.code, session=session)
         return True
@@ -1879,11 +1930,20 @@ def perform(op, stopped=None):
             PiDispatch.objects.create(id=uid("pi-skills-loaded"), operation=op, kind="control:skills_loaded", request_id="skills",
                 request_digest=digest(selected), response_json=canonical({"skills": loaded}), status="completed", completed_at=timezone.now())
             service.event(session, "skills_loaded", {"skills": loaded}, op)
+        from . import codex_artifacts
+        v2 = engine == "codex" and payload.get("artifactProtocol") == 2
         files = []
-        for file_id in payload["fileIds"]:
-            f = PiFile.objects.get(pk=file_id)
-            data = service.download(f.id, principal, content=True)
-            files.append({"id": f.id, "sizeBytes": f.size_bytes, **data})
+        if v2:
+            if created.get("artifactProtocol") != 2 or not codex_artifacts.enabled():
+                raise AiError("运行器尚未开启分片文件支持", "codex_artifacts_unavailable", 409)
+            try:
+                files = codex_artifacts.send_inputs(op, payload["fileIds"])
+            except service.PiWorkCanceled as error:
+                raise AiError("已在派发前取消", "pi_canceled_before_prompt", 409) from error
+        else:
+            for file_id in payload["fileIds"]:
+                data = service.download(file_id, principal, content=True)
+                files.append({"id": file_id, "sizeBytes": PiFile.objects.values_list("size_bytes", flat=True).get(pk=file_id), **data})
         from .pi_native import handoff_file
         for handoff_id in payload.get("handoffIds", []):
             files.append(handoff_file(handoff_id, op, principal))
@@ -1908,7 +1968,7 @@ def perform(op, stopped=None):
             with mutation(): pi_workspace._known_result(control, receipt)
         else:
             accepted = runner_dispatch(op, "prompt", {"admission": native_admission(op), "message": payload["message"], "skillIds": payload["skillIds"], "gateway": gateway, "files": files,
-                "model": model_binding, "timeoutMs": remaining_ms})
+                "model": model_binding, "timeoutMs": remaining_ms, **({"artifactProtocol": 2} if v2 else {})})
         settled = ingest(op, accepted) or handled(accepted)
         if finish_unstarted_compact(op): return
         result = accepted
@@ -2012,6 +2072,13 @@ def perform(op, stopped=None):
             if settled and complete(op, result):
                 # ACK is cleanup after durable terminal evidence. A failed ACK
                 # never replays prompt or changes the terminal business result.
+                if v2:
+                    terminal = PiOperation.objects.only("status", "error_code").get(pk=op.pk)
+                    if terminal.status != "canceled" and terminal.error_code != "payload_too_large":
+                        try:
+                            codex_artifacts.acknowledge(op, result["terminalReceipt"]["files"])
+                        except AiError:
+                            logging.getLogger(__name__).warning("Codex artifact cleanup not confirmed for %s", op.pk)
                 try:
                     pi_transport.command({**identity(op), "command": "ack", "payload": {}})
                 except AiError:
@@ -2075,7 +2142,8 @@ def perform(op, stopped=None):
                     service.event(session, "status", {"status": current.status, "code": error.code, "nativeCompactStarted": False}, current)
                 else:
                     freeze(op, "pi_compact_create_rejection_unmatched")
-        elif isinstance(error, (pi_transport.NativeImageUpgradeRequired, pi_transport.SessionLimitRejected, pi_transport.SessionCreatingRejected)):
+        elif (isinstance(error, (pi_transport.NativeImageUpgradeRequired, pi_transport.SessionLimitRejected, pi_transport.SessionCreatingRejected))
+                or getattr(error, "code", "") in {"codex_artifacts_unavailable", "workspace_capacity"}):
             if not fail_before_prompt(op, error):
                 freeze(op, "pi_create_rejection_unmatched")
         elif getattr(error, "code", "") == "pi_canceled_before_prompt":
