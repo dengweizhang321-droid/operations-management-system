@@ -140,6 +140,7 @@ class SettingsAndEnvTests(RuntimeTestCase):
         writer = self.rt.django_env("ai_writer")
         self.assertEqual(writer["PI_RUNNER_HMAC_KEY_FILE"], "")
         self.assertEqual(writer["PI_RUNNER_HMAC_SECRET"], "")
+        self.assertEqual(writer["PI_GATEWAY_URL"], "")
         self.assertEqual(writer["TERUISI_PANDAS_RUNNER_IMAGE"], "")
         with self.assertRaisesRegex(ValueError, "ai_role_required"):
             self.rt.django_env("sales_writer")
@@ -157,6 +158,7 @@ class SettingsAndEnvTests(RuntimeTestCase):
         self.rt.publish_json(self.rt.PANDAS_CONFIG, {"version": 1, "image": "sha256:" + "c" * 64,
                                                      "keySha256": hashlib.sha256(pkey).hexdigest()})
         env = self.rt.django_env("ai_writer")
+        self.assertEqual(env["PI_GATEWAY_URL"], "http://127.0.0.1:8112/api/ai/pi/gateway")
         self.assertEqual(env["PI_RUNNER_HMAC_KEY_FILE"], str(self.rt.PI_KEY))
         self.assertEqual(env["PI_SKILL_VERSION"], "1.0.0")
         self.assertEqual(env["TERUISI_PANDAS_RUNNER_KEY_FILE"], str(self.rt.PANDAS_KEY))

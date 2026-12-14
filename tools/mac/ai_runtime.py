@@ -146,7 +146,7 @@ def django_env(role):
             "PI_RUNNER_HMAC_KEY_FILE": str(PI_KEY) if pi else "",
             "PI_RUNNER_HMAC_SECRET": "",
             "PI_SKILL_VERSION": pi["skillVersion"] if pi else "",
-            "PI_GATEWAY_URL": "",
+            "PI_GATEWAY_URL": f"http://127.0.0.1:{GATEWAY_PORT}/api/ai/pi/gateway" if pi else "",
             "TERUISI_PANDAS_RUNNER_KEY_FILE": str(PANDAS_KEY) if pandas else "",
             "TERUISI_PANDAS_RUNNER_IMAGE": pandas["image"] if pandas else "",
         })

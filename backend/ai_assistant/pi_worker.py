@@ -15,7 +15,6 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "teruisi_backend.settings")
 
@@ -718,18 +717,21 @@ def _prewarm_cleanup_loop(stopped, interval, idle_seconds, limit):
             logging.getLogger(__name__).exception("pi prewarm idle cleanup sweep failed")
 
 
+def gateway_url() -> str:
+    """Match the runner's exact callback before taking any queue work."""
+    from pandas_runner.native_isolation import native_port
+    expected = f"http://127.0.0.1:{native_port(8112)}/api/ai/pi/gateway"
+    if os.getenv("PI_GATEWAY_URL", expected) != expected:
+        from .policy import AiError
+        raise AiError("Pi 网关必须使用独立精确回环路径", "service_unavailable", 503)
+    return expected
+
+
 def gateway_capability(op):
     from django.utils import timezone
     from .pi_models import PiOperation
-    from .policy import AiError, mutation
-    from .model_capabilities import options
-    from .configuration import resolve_model
-    from pandas_runner.native_isolation import native_port
-    url = os.getenv("PI_GATEWAY_URL", f"http://127.0.0.1:{native_port(8112)}/api/ai/pi/gateway")
-    parsed = urlsplit(url)
-    if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != native_port(8112)
-            or parsed.path != "/api/ai/pi/gateway" or parsed.query or parsed.fragment or parsed.username):
-        raise AiError("Pi 网关必须使用独立精确回环路径", "service_unavailable", 503)
+    from .policy import mutation
+    url = gateway_url()
     token = secrets.token_urlsafe(48)
     seconds = 300  # Renewable operation-bound capability; not a run timeout.
     with mutation():
@@ -2252,6 +2254,7 @@ def main():
     from django.db import close_old_connections
     if settings.DJANGO_PROCESS_ROLE != "ai_writer":
         raise SystemExit("Pi worker requires the independent AI writer runtime configuration")
+    gateway_url()
     reclaim_interval, reclaim_idle_seconds, reclaim_limit = reclaim_settings()
     prewarm_cleanup_interval, prewarm_cleanup_idle_seconds, prewarm_cleanup_limit = prewarm_cleanup_settings()
     if args.check:
