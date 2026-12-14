@@ -10,11 +10,10 @@ import { assertWarehouseBrowserDirectory, tmallWarehouseSource, warehouseLoginCo
 import { workerProtectedSourceRoot } from "./worker-local-release.mjs";
 
 export function warehouseLoginCliPaths(args: string[] = [], moduleUrl = import.meta.url) {
-  // CLI never derives mutable state from the worktree/frozen source location.
-  // The helper builder uses this same controlled root for mutable resources.
+  // Mac helper and CLI share the same running checkout.
   if (args.length) throw new Error("TMALL_WAREHOUSE_LOGIN_ARGUMENTS_REJECTED");
   const sourceRoot = path.resolve(path.dirname(fileURLToPath(moduleUrl)), "..");
-  return { root: workerProtectedSourceRoot, templatePath: path.join(sourceRoot, "automation", "n8n", "tmall-warehouse.config.example.json") };
+  return { root: process.platform === "darwin" ? sourceRoot : workerProtectedSourceRoot, templatePath: path.join(sourceRoot, "automation", "n8n", "tmall-warehouse.config.example.json") };
 }
 
 export async function assertWarehouseLoginIdentity(page: Pick<Page, "url" | "locator">, owner: string) {
@@ -34,6 +33,9 @@ export async function loginTmallWarehouse(root: string, options: { templatePath?
     if (!raw) {
       const templatePath = options.templatePath ?? warehouseLoginCliPaths().templatePath;
       raw = JSON.parse(await readFile(templatePath, "utf8"));
+      if (process.platform === "darwin") {
+        (raw as { executablePath: string }).executablePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+      }
       (raw as { userDataDir: string }).userDataDir = path.join(root, ".runtime", "tmall-warehouse-browser");
       warehouseLoginConfig(raw, root);
       await writeJsonDurable(configPath, raw, true);
@@ -49,9 +51,9 @@ export async function loginTmallWarehouse(root: string, options: { templatePath?
       console.log(`请在专用浏览器人工登录，并确认企业为：${config.owner}。此入口不会导出、导入或启动工作流。`);
       await terminal.question("完成登录后回到此窗口按 Enter 核验身份；未完成请关闭此窗口。 ");
       await assertWarehouseLoginIdentity(page, config.owner);
-      console.log("专用会话身份核验通过，登录状态由该专用 Profile 保存。n8n 工作流仍保持原启停状态。");
+      console.log("专用会话身份核验通过，登录状态由该专用 Profile 保存。任务队列的定时开关保持不变。");
       if (!config.enabled) {
-        const answer = await terminal.question("是否启用本地天猫入仓采集配置？这不会激活 n8n 定时。[y/N] ");
+        const answer = await terminal.question("是否启用本地天猫入仓采集配置？这不会修改队列开关，若定时任务已开启则下次可能自动采集。[y/N] ");
         if (answer.trim().toLowerCase() === "y") {
           await assertWarehouseLoginIdentity(page, config.owner);
           if (JSON.stringify(await readJsonDurableOr(configPath, null)) !== JSON.stringify(raw)) throw new Error("TMALL_WAREHOUSE_POLICY_CHANGED_MANUAL_ACTION");

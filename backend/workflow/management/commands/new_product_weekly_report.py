@@ -15,8 +15,11 @@ from urllib.parse import urlparse
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
+from teruisi_backend.automation_drain import protected_activity
 from sales.auth import Principal
 from workflow.followup import (
+    APPROVED_DINGTALK_ROBOT,
+    _is_approved_dingtalk_group,
     claim_weekly_delivery,
     finish_weekly_delivery,
     learn_product_line_codes,
@@ -223,6 +226,10 @@ class Command(BaseCommand):
         parser.add_argument("--force", action="store_true", help="Bypass the configured local weekday/time gate; still requires enabled=true.")
 
     def handle(self, *args, **options) -> None:
+        with protected_activity(background=True):
+            self._run_weekly(**options)
+
+    def _run_weekly(self, **options) -> None:
         if settings.DJANGO_PROCESS_ROLE not in {"workflow_writer", "development"}:
             raise CommandError("新品周报命令只能由 workflow_writer 执行")
         dry_run = bool(options["dry_run"])
@@ -232,10 +239,16 @@ class Command(BaseCommand):
             raise CommandError("--force 只能与 --send 一起使用")
 
         principal = Principal(AUTOMATION_ACTOR, "新品周报自动任务", "admin", None)
-        learned = learn_product_line_codes(principal)
-        report = weekly_followup(embed_uploaded_images=True)
         config = NewProductWeeklyReportConfig.objects.get(id=1)
         local_now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        if send and (not config.enabled or (not force and not _due_now(config, local_now))):
+            self.stdout.write(json.dumps({"status": "disabled" if not config.enabled else "not_due"}))
+            return
+        if (send or dry_run) and (config.robot_name != APPROVED_DINGTALK_ROBOT
+                                  or not _is_approved_dingtalk_group(config.target_group_name)):
+            raise CommandError("周报机器人或群不在当前允许范围")
+        learned = learn_product_line_codes(principal) if send else {"skipped": True}
+        report = weekly_followup(embed_uploaded_images=True)
         base = {
             "status": "ready",
             "localNow": local_now.isoformat(),
@@ -252,13 +265,7 @@ class Command(BaseCommand):
             self.stdout.write(json.dumps({**base, "messageText": report["messageText"]}, ensure_ascii=False, separators=(",", ":")))
             return
         if not config.enabled:
-            if send:
-                self.stdout.write(json.dumps({**base, "status": "disabled"}, ensure_ascii=False, separators=(",", ":")))
-                return
             raise CommandError("新品钉钉周报尚未启用")
-        if send and not force and not _due_now(config, local_now):
-            self.stdout.write(json.dumps({**base, "status": "not_due"}, ensure_ascii=False, separators=(",", ":")))
-            return
 
         group_id, _group = _search_group(config.target_group_name)
         robot_code, _robot = _search_robot(config.robot_name)
@@ -266,6 +273,11 @@ class Command(BaseCommand):
         title = "新品销售周报"
         _image_html, image_width, image_height = render_weekly_report_html(report)
         if dry_run:
+            with tempfile.TemporaryDirectory(prefix="teruisi-weekly-check-") as tmp:
+                image_path = Path(tmp) / "weekly.png"
+                render_weekly_report_png(report, image_path)
+                if not image_path.is_file() or not image_path.stat().st_size:
+                    raise CommandError("周报图片未生成")
             _run_dws([
                 "chat", "+messages-send", "--as", "bot", "--robot-code", robot_code,
                 "--group", group_id, "--title", title,

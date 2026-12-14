@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import catalog from "@/lib/imports/chain-catalog.generated.json";
+import fullCatalog from "@/lib/imports/chain-catalog.generated.json";
 import { describeSchedule } from "@/lib/imports/run-presentation";
 import { requestJson } from "@/lib/http/api-client";
 import {
@@ -36,8 +36,8 @@ import {
 } from "@/lib/imports/autoimport-presentation";
 import { type CurrentUser } from "./module-view-shared";
 
-type Rule = typeof catalog.rules[number];
-type Chain = typeof catalog.chains[number];
+type Rule = typeof fullCatalog.rules[number];
+type Chain = typeof fullCatalog.chains[number];
 type ViewMode = "matrix" | "timeline";
 
 export type QueueJumpTarget = {
@@ -49,6 +49,8 @@ export type QueueJumpTarget = {
 type Props = {
   currentUser: CurrentUser | null;
   initialView?: ViewMode;
+  chainKey?: string;
+  ruleKey?: string;
   onOpenQueueRecord?: (target: QueueJumpTarget) => void;
   onOpenBatches?: () => void;
 };
@@ -105,7 +107,13 @@ function RuleSuccess({ counts }: { counts?: ChainSuccessCounts }) {
   </>;
 }
 
-export default function ImportChainRulesView({ currentUser, initialView = "timeline", onOpenQueueRecord, onOpenBatches }: Props) {
+export default function ImportChainRulesView({ currentUser, initialView = "timeline", onOpenQueueRecord, onOpenBatches, chainKey, ruleKey }: Props) {
+  const rules = fullCatalog.rules.filter(r => (!chainKey || r.chainKey === chainKey) && (!ruleKey || r.ruleKey === ruleKey));
+  const catalog = chainKey ? {
+    rules,
+    chains: fullCatalog.chains.filter(c => c.key === chainKey),
+    entities: fullCatalog.entities.filter(e => rules.some(r => r.entityKeys.includes(e.key))),
+  } : fullCatalog;
   const [viewMode, setViewMode] = useState<ViewMode>(initialView);
   const [platform, setPlatform] = useState("全部");
   const [browserGroup, setBrowserGroup] = useState("全部");
@@ -199,7 +207,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
     else confirmDialog.current?.close();
   }, [requeueTarget]);
 
-  const counts = { all: catalog.rules.length, completed: 0, active: 0, partial: 0, needs_human: 0, failed: 0, not_due: 0 };
+  const counts = { all: catalog.rules.length, completed: 0, active: 0, partial: 0, needs_human: 0, failed: 0, disabled: 0, not_due: 0 };
   for (const rule of catalog.rules) {
     const item = itemByWorkflowId.get(rule.workflowId);
     const bucket = classifyChainItem(item, rule.retry.maxAttempts).bucket;
@@ -232,7 +240,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
   });
 
   const timelineRules = [...filteredRules].sort((a, b) => a.scheduleAt.localeCompare(b.scheduleAt));
-  const successGroups = ["全部", "ERP", "京东", "天猫"].map((name) => ({
+  const successGroups = (chainKey ? ["全部"] : ["全部", "ERP", "京东", "天猫"]).map((name) => ({
     name,
     counts: sumChainSuccess(catalog.rules
       .filter((rule) => name === "全部" || entityByKey.get(rule.entityKeys[0])?.platform === name)
@@ -266,18 +274,19 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
   }
 
   const summaryItems: Array<{ key: AutoimportSummaryBucket; label: string; value: number; toneClass: string }> = [
-    { key: "all", label: "全部启用规则", value: counts.all, toneClass: "" },
+    { key: "all", label: "全部规则", value: counts.all, toneClass: "" },
     { key: "completed", label: "今日已完成", value: counts.completed, toneClass: "is-success" },
     { key: "active", label: "执行中 / 排队", value: counts.active, toneClass: "is-pending" },
     { key: "partial", label: "部分完成 · 待重试", value: counts.partial, toneClass: "is-warning" },
     { key: "needs_human", label: "需人工介入", value: counts.needs_human, toneClass: "is-danger" },
     { key: "failed", label: "失败", value: counts.failed, toneClass: "is-danger" },
+    { key: "disabled", label: "已停用", value: counts.disabled, toneClass: "" },
     { key: "not_due", label: "未到点", value: counts.not_due, toneClass: "" },
   ];
 
   return <div className="import-monitor">
     <div className="import-monitor-note" role="note">
-      <strong>后端任务表统一调度模式（北京时间）· 全部 {catalog.chains.length} 条生产链路已切换</strong>
+      <strong>后端任务表统一调度模式（北京时间）· {catalog.chains.length} 条链路</strong>
       <p>调度器每 10 秒轮询认领到期任务；同浏览器组严格串行、跨组可并行（全局上限 3 路）；普通失败与部分完成按规则自动重试至 23:00，仅重跑未成功来源；登录/验证码/凭据风险等需人工介入项立即暂停并推送钉钉提醒，人工处理后在「运行记录 › 任务队列运行记录」重新排队。</p>
     </div>
 
@@ -310,9 +319,9 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
           </span>
         </div>
         <div className="import-chain-actions">
-          <label>平台
+          {!chainKey && <><label>平台
             <select aria-label="链路平台" value={platform} onChange={(e) => setPlatform(e.target.value)}>
-              {["全部", "ERP", "京东", "天猫"].map((p) => <option key={p}>{p}</option>)}
+              {(chainKey ? ["全部"] : ["全部", "ERP", "京东", "天猫"]).map((p) => <option key={p}>{p}</option>)}
             </select>
           </label>
           <label>浏览器组
@@ -321,8 +330,9 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
               <option value="jd">jd（京东串行）</option>
               <option value="jackyun">jackyun（吉客云）</option>
               <option value="tmall">tmall-*（天猫独立组）</option>
+              <option value="warehouse">天猫入仓</option>
             </select>
-          </label>
+          </label></>}
           <label className={`import-checkbox-pill ${onlyAbnormal ? "is-checked" : ""}`}>
             <input
               type="checkbox"

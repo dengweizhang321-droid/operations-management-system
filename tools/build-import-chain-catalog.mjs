@@ -12,8 +12,8 @@ export async function buildImportChainCatalog() {
   const tmall = applyTmallDirectDailyPolicy((await read("config/tmall-store-accounts.json")).stores).filter((s) => s.enabled);
   const market = await read("config/jd-market-ranking-daily.json");
   const autoimportRules = (await read("backend/workflow/autoimport_rules.json")).rules;
-  // Tmall warehouse (tmall_warehouse) is hidden until it migrates to the backend task queue.
   const entities = [
+    { key: "tmall-warehouse", name: "天猫入仓", platform: "天猫" },
     { key: "jackyun", name: "吉客云 ERP", platform: "ERP" },
     { key: "jd_logistics", name: "京东入仓监控（事业部）", platform: "京东" },
     ...jd.map((s) => ({ key: s.storeKey, name: s.shopName, platform: "京东" })),
@@ -21,13 +21,22 @@ export async function buildImportChainCatalog() {
   ];
   const chains = [
     {
+      key: "tmall_warehouse", backendChain: "tmall_warehouse", label: "天猫 · 入仓库存", platform: "天猫", timeoutMinutes: 30,
+      modules: ["实仓良品实时库存"],
+      steps: ["确认当日计划与货主", "独立浏览器导出并核对行数", "校验库存快照并导入", "精确批次回查"],
+      slotNote: "独立登录目录，与京东、吉客云共用执行槽",
+      scopeRule: "仅采集当天快照。任务规则与本机采集配置均须单独启用。",
+      resumeRule: "异常停止，先核对当日批次与在途导出，禁止自动重放。",
+      humanRule: "用专用浏览器处理登录，核对货主与快照日期。",
+    },
+    {
       key: "jackyun", backendChain: "jackyun_daily", label: "吉客云 ERP · 五表", platform: "ERP", timeoutMinutes: 50,
       modules: ["货品主数据", "分仓库存", "库龄", "销售明细", "组合装"],
       steps: ["到点创建任务并认领", "五表接口导出与完整校验", "按依赖顺序统一导入", "独立批次回查与释放槽位"],
       slotNote: "独立吉客云登录目录，在 helper 侧与 jd 共用 legacy 槽（00:10 错峰运行）",
       scopeRule: "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
       resumeRule: "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
-      humanRule: "会话/DPAPI 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。",
+      humanRule: "会话或 Mac 钥匙串 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。",
     },
     {
       key: "jd_logistics", backendChain: "jd_logistics", label: "京东 · 入仓库存", platform: "京东", timeoutMinutes: 40,
@@ -85,8 +94,7 @@ export async function buildImportChainCatalog() {
     },
   ];
   const rules = [];
-  // All 7 production chains now run on the backend task queue defined in
-  // backend/workflow/autoimport_rules.json (19 rules total).
+  // Runtime enablement comes from the backend status response.
   const addAutoimportRules = (chainKey, backendChain, entries) => {
     const chainRules = autoimportRules.filter((r) => r.chain === backendChain);
     for (const entry of entries) {
@@ -118,6 +126,10 @@ export async function buildImportChainCatalog() {
       });
     }
   };
+  addAutoimportRules("tmall_warehouse", "tmall_warehouse", [{
+    entityKey: "tmall-warehouse", accountKey: "tmall-warehouse",
+    nameFor: rule => "天猫入仓实时库存（任务表，" + rule.schedule.at + "）",
+  }]);
   addAutoimportRules("jackyun", "jackyun_daily", [{
     entityKey: "jackyun", accountKey: "jackyun-main",
     nameFor: (rule) => `吉客云五表接口导出导入（任务表，${rule.schedule.at}）`,

@@ -1,6 +1,17 @@
 {
   "rules": [
     {
+      "ruleKey": "tmall-warehouse-daily",
+      "chain": "tmall_warehouse",
+      "accountKey": "tmall-warehouse",
+      "browserGroup": "warehouse",
+      "sources": ["warehouse_inventory"],
+      "schedule": { "kind": "daily", "at": "08:20" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 1 },
+      "enabled": false,
+      "manualEnableOnly": true
+    },
+    {
       "ruleKey": "jd-logistics-daily",
       "chain": "jd_logistics",
       "accountKey": "jd-yiyong-director",

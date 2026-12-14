@@ -28,6 +28,13 @@ def operator_environment(source=None):
 
 
 def production_store():
+    if sys.platform == "darwin":
+        from django.conf import settings
+        from .mac import MacBackupStore
+        if (not settings.MAC_DEPLOYED or settings.DJANGO_ENVIRONMENT != "production"
+                or settings.DJANGO_PROCESS_ROLE not in {"access_control_reader", "access_control_writer"}):
+            raise BackupError("仅 Mac 受管服务可管理备份", "not_deployed", 503)
+        return MacBackupStore(settings.MAC_RUNTIME)
     expected = RUNTIME / "app" / "backend" / "system_backups" / "runner.py"
     if os.name != "nt" or Path(__file__).absolute() != expected:
         raise BackupError("备份管理只能由已部署的运维入口执行", "not_deployed", 503)
@@ -38,6 +45,12 @@ def production_store():
 def launch(job_id):
     store = production_store()
     identifier(job_id)
+    if sys.platform == "darwin":
+        subprocess.Popen([sys.executable, "-B", "-m", "system_backups.runner", job_id],
+                         cwd=Path(__file__).resolve().parent.parent, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, start_new_session=True)
+        return
     # The existing Django process supplies its own environment, never browser arguments.
     subprocess.Popen([sys.executable, "-m", "system_backups.runner", job_id],
                      cwd=store.runtime / "app" / "backend", stdin=subprocess.DEVNULL,
@@ -156,7 +169,12 @@ def run(job_id):
             authorize_actor(job["actor"])
             store.update_job(job_id, status="running")
             store.cleanup_expired_exports()
-            result = execute(store, job)
+            if sys.platform == "darwin":
+                from teruisi_backend.automation_drain import protected_activity
+                with protected_activity(background=True), store.operator_lock():
+                    result = execute(store, job, operator=store.invoke)
+            else:
+                result = execute(store, job)
             with store.lock():
                 store.audit(job["actor"], "completed-" + job["action"], job_id)
             store.update_job(job_id, status="completed", result=result)

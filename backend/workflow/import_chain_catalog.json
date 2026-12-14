@@ -1,6 +1,7 @@
 {
   "workflowIds": [],
   "autoimportRuleKeys": [
+    "tmall-warehouse-daily",
     "jackyun-daily",
     "jd-logistics-daily",
     "jd-cs-equipment-daily",

@@ -9,6 +9,7 @@ export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
   flow: "库存流水",
   shop_products: "店铺商品",
   realtime_inventory: "C仓实时库存",
+  warehouse_inventory: "天猫实仓良品库存",
   inventory_snapshot: "T-1库存快照",
   rolling_window: "滚动30天会话+LOG",
   product_master: "商品主数据",
@@ -71,6 +72,7 @@ export function browserGroupClass(group?: string | null): string {
 
 export function browserGroupLabel(group?: string | null): string {
   if (!group) return "未分组";
+  if (group === "warehouse") return "组: 天猫入仓 · 共用执行槽";
   if (group === "jd") return "组: jd · 串行(legacy)";
   if (group === "jackyun") return "组: jackyun · legacy槽";
   return `组: ${group} · 独立并行`;

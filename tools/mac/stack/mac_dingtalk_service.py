@@ -121,7 +121,9 @@ def build_django_env(process_role: str) -> dict[str, str]:
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUTF8": "1",
         "DJANGO_SETTINGS_MODULE": "teruisi_backend.settings",
-        "TERUISI_DJANGO_ENVIRONMENT": "development",
+        "TERUISI_MAC_RUNTIME": str(RUNTIME_DIR),
+        "TERUISI_DJANGO_ENVIRONMENT": "production",
+        "TERUISI_DINGTALK_ALLOWED_GROUPS": LAYOUT.approved_groups(process_role),
         "DJANGO_DEBUG": "false",
         "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
         "DJANGO_SECRET_KEY": django_secret,
@@ -399,13 +401,17 @@ def run_weekly_check(dry_run: bool = False) -> dict[str, object]:
         check=False,
     )
     if res.returncode != 0:
-        err = (res.stderr or res.stdout or "").strip()
-        return {"ok": False, "status": "error", "detail": err[-240:]}
+        return {"ok": False, "status": "weekly_command_failed", "returncode": res.returncode}
     try:
         payload = json.loads(res.stdout.strip().splitlines()[-1])
-        return {"ok": True, "status": payload.get("status", "ok"), "weekStart": payload.get("weekStart"), "weekEnd": payload.get("weekEnd")}
+        status = payload.get("status")
+        valid = (status == "dry_run_ok" and payload.get("imageVerified") is True
+                 and payload.get("groupVerified") is True and payload.get("robotVerified") is True
+                 if dry_run else status in {"disabled", "not_due", "delivered", "already_delivered"})
+        return {"ok": valid, "status": status or "invalid_weekly_receipt",
+                "weekStart": payload.get("weekStart"), "weekEnd": payload.get("weekEnd")}
     except Exception:
-        return {"ok": True, "status": "completed"}
+        return {"ok": False, "status": "invalid_weekly_receipt"}
 
 
 def stop_processes(disable: bool = False) -> None:
@@ -490,9 +496,14 @@ def main() -> None:
     elif args.action == "ensure-and-weekly":
         res = ensure_processes()
         weekly = run_weekly_check(dry_run=False)
-        print(json.dumps({"ok": True, **res, "weekly": weekly}, ensure_ascii=False))
+        print(json.dumps({**res, "ok": weekly["ok"], "weekly": weekly}, ensure_ascii=False))
+        if not weekly["ok"]:
+            raise SystemExit(1)
     elif args.action == "weekly-dry-run":
-        print(json.dumps(run_weekly_check(dry_run=True), ensure_ascii=False, indent=2))
+        result = run_weekly_check(dry_run=True)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result["ok"]:
+            raise SystemExit(1)
     elif args.action == "stop":
         stop_processes(disable=False)
         print(json.dumps({"ok": True, "stopped": True}, ensure_ascii=False))

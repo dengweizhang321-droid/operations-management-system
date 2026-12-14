@@ -14,7 +14,7 @@ export const runtime = "nodejs";
 const runtimeProcess = typeof process === "undefined" ? undefined : process;
 const runtimeCwd = typeof runtimeProcess?.cwd === "function" ? runtimeProcess.cwd() : undefined;
 const runtimeEnv = (runtimeProcess?.env ?? {}) as Record<string, string | undefined>;
-const chromePath = runtimeEnv.JACKYUN_CHROME_PATH ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+const chromePath = runtimeEnv.JACKYUN_CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const profileDirectory = resolveJackyunChromeProfileDirectory({
   cwd: runtimeCwd,
   configuredProfileDirectory: runtimeEnv.JACKYUN_PROFILE_DIR,

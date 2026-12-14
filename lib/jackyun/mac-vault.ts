@@ -1,3 +1,4 @@
+import { readChromeBrowserProcessId } from "./cdp-client";
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -200,4 +201,14 @@ export async function authenticateMacVaultSession(
 export async function stopMacVaultChrome(accountKey: string): Promise<boolean> {
   const res = await execWorkflowVault(["chrome", "stop", accountKey], 15_000);
   return res.ok && res.payload.stopped === true;
+}
+
+/** Verify vault ownership and the live CDP listener before using an existing session. */
+export async function assertMacChromeOwner(key: string, port: number, directory: string) {
+  const state = await getMacVaultChromeStatus(key);
+  if (!state.running || state.portOccupiedByOther || state.port !== port
+      || state.userDataDir !== directory || !state.pid || state.pid !== await readChromeBrowserProcessId(port)) {
+    throw new Error("waiting_login：钥匙串浏览器与账号、目录或端口绑定不一致。");
+  }
+  return state.pid;
 }

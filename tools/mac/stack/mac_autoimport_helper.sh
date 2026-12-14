@@ -34,13 +34,13 @@ case "${1:-status}" in
     echo "started autoimport helper pid=$! log=$LOG"
     ;;
   stop)
-    if [[ -f "$PIDFILE" ]]; then
-      kill "$(cat "$PIDFILE")" 2>/dev/null || true
-      rm -f "$PIDFILE"
-    fi
-    for pid in $(lsof -nP -t -iTCP:5791 -sTCP:LISTEN 2>/dev/null || true); do
-      kill "$pid" 2>/dev/null || true
-    done
+    if ! lsof -nP -iTCP:5791 -sTCP:LISTEN >/dev/null 2>&1; then exit 0; fi
+    pid="$(cat "$PIDFILE")"
+    [[ "$pid" =~ ^[1-9][0-9]+$ && "$pid" == "$(lsof -nP -t -iTCP:5791 -sTCP:LISTEN)" ]] || exit 2
+    [[ "$(ps -ww -p "$pid" -o command=)" == "$NODE --import tsx tools/tmall-sycm-cookie-pipeline.ts serve --port 5791" ]] || exit 2
+    lsof -a -p "$pid" -d cwd -Fn | grep -Fqx "n$REPO" || exit 2
+    kill "$pid"
+    rm -f "$PIDFILE"
     echo "stopped autoimport helper"
     ;;
   status)

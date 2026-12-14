@@ -53,7 +53,7 @@ description: 对京东多店铺商品主数据、商智 SKU/SPU 分天下载与�
 
 ## 验证命令
 
-```powershell
+```sh
 node --import tsx --test tests/*.test.ts
 node --test tests/rendered-html.test.mjs
 npm run build

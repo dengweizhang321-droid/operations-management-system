@@ -73,13 +73,13 @@ async function signedBytes(o: Dependencies, p: WarehousePlan) {
   if (warehouseHash(bytes) !== d.rawFileHash) throw new Error("TMALL_WAREHOUSE_DOWNLOAD_CHANGED");
   return bytes;
 }
-export async function runTmallWarehouse(ref: Pick<WarehousePlan, "runId">, o: Dependencies & { exporter?: typeof exportTmallWarehouse }) {
+export async function runTmallWarehouse(ref: Pick<WarehousePlan, "runId">, o: Dependencies & { exporter?: typeof exportTmallWarehouse; assertCurrent?: () => Promise<void> }) {
   return withJackyunRunLock({ runId: ref.runId, purpose: "tmall-warehouse-run", lockDirectory: files(o.root).lock }, async lock => {
     const p = await owned(o, ref.runId), config = await configFor(o);
     if (p.stage !== "planned") throw new Error("TMALL_WAREHOUSE_REPLAY_REQUIRES_MANUAL_ACTION");
     if (collectionDay(new Date(), p) !== p.snapshotDate) throw new Error("TMALL_WAREHOUSE_SNAPSHOT_DAY_CHANGED_MANUAL_ACTION");
     const assertOwner = async () => { await lock.assertOwned(); await owned(o, p.runId); };
-    p.download = await (o.exporter ?? exportTmallWarehouse)({ ...collectionDateContext(p), root: o.root, runId: p.runId, config, assertOwner, beforeClick: async count => { await assertOwner(); p.expectedRowCount = count; p.stage = "export_intent"; await save(o, p); } });
+    p.download = await (o.exporter ?? exportTmallWarehouse)({ ...collectionDateContext(p), root: o.root, runId: p.runId, config, assertOwner, beforeClick: async count => { await o.assertCurrent?.(); await assertOwner(); p.expectedRowCount = count; p.stage = "export_intent"; await save(o, p); } });
     p.stage = "downloaded"; await save(o, p);
     const bytes = await signedBytes(o, p), parsed = parseTmallWarehouseWorkbook(bytes);
     if (parsed.sheetName !== "导出数据" || parsed.rows.length !== p.expectedRowCount || parsed.rows.length !== p.download.expectedRowCount || parsed.sourceDate && parsed.sourceDate !== p.snapshotDate || parsed.rows.some(row => [row.availableQuantity, row.onHandQuantity, row.goodAvailableQuantity, row.goodOccupiedQuantity, row.salesOccupiedQuantity, row.defectiveQuantity, row.purchaseInTransitQuantity, row.transferInTransitQuantity].some(n => n === null || n === undefined))) throw new Error("TMALL_WAREHOUSE_COMPLETE_ROW_COUNT_OR_DATE_REJECTED");
@@ -89,7 +89,10 @@ export async function runTmallWarehouse(ref: Pick<WarehousePlan, "runId">, o: De
       collectedAt: p.download.collectedAt, sourceAsOf: "", sourceUrl: tmallWarehouseSource,
       collectorEvidence: { ...collectionDateContext(p), protocol: p.protocol, runId: p.runId, executionId: p.executionId, identity: "authenticated-account-panel", expectedRowCount: String(p.expectedRowCount), sheetName: parsed.sheetName } };
     if (Buffer.byteLength(JSON.stringify(body)) > 24 * 1024 * 1024) throw new Error("TMALL_WAREHOUSE_IMPORT_TOO_LARGE");
-    await assertOwner(); p.stage = "import_intent"; await save(o, p);
+    await o.assertCurrent?.();
+    await assertOwner();
+    if (collectionDay(new Date(), p) !== p.snapshotDate) throw new Error("TMALL_WAREHOUSE_SNAPSHOT_DAY_CHANGED_MANUAL_ACTION");
+    p.stage = "import_intent"; await save(o, p);
     const result = await api(o, config, new URLSearchParams(), body);
     const batchId = result.batchId ?? result.id;
     if (typeof batchId !== "string" || !batchId || result.owner !== p.owner || result.snapshotDate !== p.snapshotDate || result.rowCount !== parsed.rows.length || result.rawFileHash !== p.download.rawFileHash || typeof result.contentHash !== "string" || !/^[a-f0-9]{64}$/.test(result.contentHash) || !["imported", "duplicate", "completed"].includes(String(result.status))) throw new Error("TMALL_WAREHOUSE_IMPORT_RECEIPT_UNKNOWN_MANUAL_ACTION");

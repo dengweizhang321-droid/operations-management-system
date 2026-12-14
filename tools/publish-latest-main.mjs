@@ -938,4 +938,7 @@ export async function writeMainPreparationPointer(config,prepared,status,{retire
  await fs.writeFile(temporary,JSON.stringify({...prepared,status,nativePreparationVerified:status==='prepared'},null,2)+'\n',{flag:'wx'});
  await fs.rename(temporary,file);
 }
-if(process.argv[1]&&path.resolve(process.argv[1])===path.resolve(fileURLToPath(import.meta.url)))runLatestMainCli().catch(error=>{console.error(error.message);process.exitCode=1;});
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+ console.error("Windows 发布入口已停用。请按仓库规范从 Mac 运行副本执行已授权的发布。");
+ process.exitCode = 2;
+}

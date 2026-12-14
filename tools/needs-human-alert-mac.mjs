@@ -38,9 +38,11 @@ export const taskRules = {
   "tmall-masitu-daily": "天猫每日导入 / 天猫-志高马思图专卖店",
   "tmall-yiyong-daily": "天猫每日导入 / 天猫-志高亿用专卖店",
   "jackyun-daily": "吉客云五表",
+  "tmall-warehouse-daily": "天猫入仓实时库存",
 };
 
 export const taskHints = {
+  warehouse: ["入仓采集或回查未确认", "核对独立浏览器登录、货主、当日快照和导入批次，确认原操作结果后再处理"],
   generic: ["本轮任务已暂停，需要人工核查", "到运行记录查看该任务，核查店铺登录、验证或活动清单，按原恢复入口处理"],
   challenge: ["出现验证码或安全验证，需要人工在页面上通过", "打开该店铺的浏览器，人工完成验证码或安全验证"],
   credential: ["本机加密凭据缺失、损坏或被平台拒绝", "核对并重新录入该店铺的本机凭据，确认平台接受后再恢复"],
@@ -59,6 +61,7 @@ export const taskHints = {
 };
 
 export const taskReasons = {
+  TMALL_WAREHOUSE_MANUAL_ACTION: "warehouse",
   TERMINAL_MANUAL_ACTION: "generic",
   MANUAL_ACTION_CHALLENGE: "challenge",
   MANUAL_ACTION_CREDENTIAL: "credential",

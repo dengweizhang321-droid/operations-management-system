@@ -2,6 +2,11 @@
   "source": "repository_definitions",
   "entities": [
     {
+      "key": "tmall-warehouse",
+      "name": "天猫入仓",
+      "platform": "天猫"
+    },
+    {
       "key": "jackyun",
       "name": "吉客云 ERP",
       "platform": "ERP"
@@ -64,6 +69,26 @@
   ],
   "chains": [
     {
+      "key": "tmall_warehouse",
+      "backendChain": "tmall_warehouse",
+      "label": "天猫 · 入仓库存",
+      "platform": "天猫",
+      "timeoutMinutes": 30,
+      "modules": [
+        "实仓良品实时库存"
+      ],
+      "steps": [
+        "确认当日计划与货主",
+        "独立浏览器导出并核对行数",
+        "校验库存快照并导入",
+        "精确批次回查"
+      ],
+      "slotNote": "独立登录目录，与京东、吉客云共用执行槽",
+      "scopeRule": "仅采集当天快照。任务规则与本机采集配置均须单独启用。",
+      "resumeRule": "异常停止，先核对当日批次与在途导出，禁止自动重放。",
+      "humanRule": "用专用浏览器处理登录，核对货主与快照日期。"
+    },
+    {
       "key": "jackyun",
       "backendChain": "jackyun_daily",
       "label": "吉客云 ERP · 五表",
@@ -85,7 +110,7 @@
       "slotNote": "独立吉客云登录目录，在 helper 侧与 jd 共用 legacy 槽（00:10 错峰运行）",
       "scopeRule": "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
       "resumeRule": "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
-      "humanRule": "会话/DPAPI 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。"
+      "humanRule": "会话或 Mac 钥匙串 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。"
     },
     {
       "key": "jd_logistics",
@@ -219,6 +244,33 @@
     }
   ],
   "rules": [
+    {
+      "chainKey": "tmall_warehouse",
+      "backendChain": "tmall_warehouse",
+      "ruleKey": "tmall-warehouse-daily",
+      "accountKey": "tmall-warehouse",
+      "browserGroup": "warehouse",
+      "entityKeys": [
+        "tmall-warehouse"
+      ],
+      "workflowId": "autoimport-tmall-warehouse-daily",
+      "name": "天猫入仓实时库存（任务表，08:20）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "08:20",
+      "schedules": [
+        "20 8 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": 1
+      },
+      "sources": [
+        "warehouse_inventory"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
     {
       "chainKey": "jackyun",
       "backendChain": "jackyun_daily",

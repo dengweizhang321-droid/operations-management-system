@@ -3,12 +3,15 @@ import { workflowLocalDate } from "../lib/imports/local-time";
  * Standalone sales-only export script.
  * Connects to the dedicated Chrome, navigates to 销售单明细账,
  * sets the monthly date range, queries, exports all pages, and
- * waits for the .xlsx download to land in D:\谷歌浏览器.
+ * waits for the .xlsx download to land in the scoped export directory.
  *
  * Usage:  npx tsx tools/jackyun-sales-export-only.ts
  */
 import { createHash } from "node:crypto";
-import { readdir, stat } from "node:fs/promises";
+import { assertMacChromeOwner } from "../lib/jackyun/mac-vault";
+import { readJackyunLoginConfig } from "../lib/jackyun/windows-dpapi";
+import { fileURLToPath } from "node:url";
+import { mkdir, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   CdpClient,
@@ -20,8 +23,8 @@ import {
 import { downloadSignedOssExport } from "../lib/jackyun/oss-download";
 
 // ─── Config (mirrors jackyun-daily-policy.json) ───────────────────────────
-const PORT = 9223;
-const DOWNLOAD_DIR = "D:\\谷歌浏览器";
+const root = fileURLToPath(new URL("../", import.meta.url));
+const DOWNLOAD_DIR = path.join(root, "outputs", "jackyun-sales-export-only");
 const PAGE_TIMEOUT_MS = 60_000;
 const POLL_INTERVAL_MS = 500;
 const STABLE_SAMPLES = 2;
@@ -392,6 +395,10 @@ async function fileSha256(filePath: string) {
 
 // ─── Main ──────────────────────────────────────────────────────────────────
 async function main() {
+  const login = await readJackyunLoginConfig(root);
+  const PORT = login.debuggingPort;
+  await assertMacChromeOwner(login.vaultAccountKey ?? "jackyun", PORT, login.profileDirectory);
+  await mkdir(DOWNLOAD_DIR, { recursive: true });
   const asOfDate = localYesterday();
   const startDate = salesStartDate(asOfDate);
   const expectedDates = [`${startDate} 00:00:00`, `${asOfDate} 23:59:59`];

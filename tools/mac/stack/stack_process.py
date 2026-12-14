@@ -41,6 +41,26 @@ def command_line(pid: int) -> str:
     return res.stdout.decode("utf-8", errors="replace").strip()
 
 
+def django_owned(record: dict, backend: Path) -> bool:
+    """A stale services.pids.json must not signal a different process."""
+    pid, port = int(record["pid"]), int(record["port"])
+    if pid <= 1 or not 1024 <= port <= 65535:
+        raise RuntimeError("Django 进程记录无效")
+    owners = set(listener_pids(port))
+    command = command_line(pid)
+    if not owners and not command and not is_port_listening(port):
+        return False
+    cwd = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+                         capture_output=True, timeout=5, check=False)
+    paths = unicodedata.normalize("NFC", cwd.stdout.decode("utf-8", "replace")).splitlines()
+    if (owners != {pid} or "n" + unicodedata.normalize("NFC", str(backend.resolve())) not in paths
+            or f" -m waitress --listen=127.0.0.1:{port} " not in command
+            or f" --ident=teruisi-mac-{record.get('processRole')} " not in command
+            or not command.endswith(" teruisi_backend.wsgi:application")):
+        raise RuntimeError(f"Django 端口 {port} 进程身份不明，拒绝停止")
+    return True
+
+
 def wait_until(done: Callable[[], bool], timeout: float, interval: float = 0.2) -> bool:
     deadline = time.monotonic() + timeout
     while not done():

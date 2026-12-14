@@ -41,12 +41,8 @@ jobs:
         id: install
         run: npm ci
 
-      - name: Apply xlsx CVE-2023-30533 patch
-        # Since e49d21d4 (2026-10-28) this patch is no longer wired to
-        # postinstall: package.json is a guard-pinned Worker entrypoint, so it
-        # is run by hand after every npm install. CI must do the same, or the
-        # curated unit tests check an unpatched node_modules. The patcher is
-        # hash-locked to xlsx 0.18.5 and refuses any other bytes.
+      - name: Verify xlsx CVE-2023-30533 patch
+        # npm ci runs postinstall. Recheck the hash-locked patch independently in CI.
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node tools/install-xlsx-prototype-patch.mjs
 

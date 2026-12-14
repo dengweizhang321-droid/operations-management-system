@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>运营管理系统 · Mac 离线演示</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7fa;color:#192e46;font:14px/1.6 system-ui,"PingFang SC",sans-serif}
+header{background:#102942;color:#fff;padding:18px 5%;display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap}
+header b{letter-spacing:2px}header span{color:#bde7e3}
+main{max-width:1170px;margin:auto;padding:32px 4%}
+nav,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+section{background:white;border:1px solid #dbe3ec;border-radius:16px;margin-top:18px;padding:24px}
+button,select{font:inherit;padding:8px 14px;color:inherit;border-radius:9px;background:white;border:1px solid #cdd9e2;cursor:pointer}
+button[aria-pressed=true]{background:#126459;color:white;border-color:#126459}
+button:hover{border-color:#126459}button:disabled{opacity:.55;cursor:default}
+h1{font-size:26px;margin:25px 0 5px}h2{font-size:17px;margin:0 0 12px}p,small{color:#5f7082}
+summary{display:grid;grid-template-columns:72px 1fr 110px;align-items:center;gap:12px;cursor:pointer;padding:16px 0}
+details{border-top:1px solid #e7edf1}details p{padding:4px 0 10px 84px}
+em{font-style:normal;border-radius:6px;background:#e5f5ef;color:#146958;text-align:center;padding:4px 6px}
+em[data-s="需人工介入"]{background:#fff1dd;color:#974d06}em[data-s="已停用"]{background:#edf1f6;color:#52657a}
+select{max-width:100%}.row{margin-bottom:18px}#count{margin-left:auto}code{overflow-wrap:anywhere}
+@media(max-width:630px){summary{grid-template-columns:44px 1fr 74px;gap:8px;font-size:13px}section{padding:14px}details p{padding:5px}main{padding-top:18px}button,select{padding:7px 10px}}
+</style>
+<header><b>TERUISI　运营管理系统</b><span>Mac 离线演示　·　状态均为合成数据</span></header>
+<main><nav aria-label="模块"><button aria-pressed="true">自动化中心</button><button>数据库备份</button><button>新品周报</button></nav>
+<h1 id="title">自动化中心</h1>
+<p>仅供查看交互和规则说明。此文件不联网，不会修改配置、采集、备份或发送消息。</p>
+<section><h2>后端任务队列　·　北京时间</h2>
+<div class="row"><select id="chain" aria-label="链路"><option value="">全部链路</option></select>
+<select id="state" aria-label="状态"><option value="">全部状态</option><option>今日已完成</option><option>未到点</option><option>需人工介入</option><option>已停用</option></select>
+<small id="count" aria-live="polite"></small></div><div id="list"></div></section>
+<section hidden><h2>数据库恢复点</h2><p>最多保留 3 份完整归档，受保护备份占用名额。新备份验证成功后才轮换。</p>
+<details><summary>12/13 <b>演示备份 A</b><em>已保护</em></summary><p>新清单记录最近一次成功发布的提交。缺少发布回执时显示未知。</p></details>
+<details><summary>12/12 <b>演示备份 B</b><em>未保护</em></summary><p>可核验清单及数据库归档后导出。导入 ZIP 仅校验，不执行恢复。</p></details>
+<button disabled>立即备份</button>　<button disabled>导入校验</button></section>
+<section hidden><h2>连接与投递配置</h2><p>机器人　志高助手　·　目标群按本机批准清单展示</p>
+<div class="row"><label>目标群　<select id="group"><option value="" selected disabled>迁移前的群（未获准）</option><option>测试群聊</option></select></label>
+<label><input id="enable" type="checkbox" checked> 启用周报</label></div><p id="notice" role="status"></p><button disabled>保存配置</button></section>
+</main><script>
+const by=id=>document.getElementById(id);
+const rows=[["tmall_warehouse", "天猫入仓实时库存（任务表，08:20）", "08:20", "warehouse", "tmall-warehouse-daily", "仅采集当天快照。任务规则与本机采集配置均须单独启用。"], ["jackyun", "吉客云五表接口导出导入（任务表，00:10）", "00:10", "jackyun", "jackyun-daily", "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。"], ["jd_logistics", "京东物流四类数据下载导入（任务表，08:50）", "08:50", "jd", "jd-logistics-daily", "按事业部范围采集库存流水、店铺商品、C 仓实时库存和 T-1 库存快照；实时库存与 T-1 快照均验真后触发缺货提醒。"], ["jd_customer_service", "京东志高商用设备旗舰店客服聊天记录下载导入（任务表，09:05，30天）", "09:05", "jd", "jd-cs-equipment-daily", "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。"], ["jd_customer_service", "京东志高切肉机旗舰店客服聊天记录下载导入（任务表，10:05，30天）", "10:05", "jd", "jd-cs-cutmeat-daily", "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。"], ["jd_customer_service", "京东志高商用厨电旗舰店客服聊天记录下载导入（任务表，09:25，30天）", "09:25", "jd", "jd-cs-chudian-daily", "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。"], ["jd_customer_service", "京东志高商用洗碗机旗舰店客服聊天记录下载导入（任务表，09:45，30天）", "09:45", "jd", "jd-cs-dishwasher-daily", "固定采集截至昨天滚动 30 天的客服会话 Excel 与聊天记录 LOG，双文件校验后按日拆分并逐日导入回查。"], ["jd", "京东志高商用设备旗舰店商品数据下载导入（任务表，10:00）", "10:00", "jd", "jd-products-equipment-daily", "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。"], ["jd", "京东志高商用厨电旗舰店商品数据下载导入（任务表，10:06）", "10:06", "jd", "jd-products-chudian-daily", "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。"], ["jd", "京东志高切肉机旗舰店商品数据下载导入（任务表，10:12）", "10:12", "jd", "jd-products-cutmeat-daily", "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。"], ["jd", "京东志高商用洗碗机旗舰店商品数据下载导入（任务表，10:18）", "10:18", "jd", "jd-products-dishwasher-daily", "每店独立采集商品 SKU 主数据、商智 SKU 分天与 SPU 分天三类数据，逐项校验落库并复核日期覆盖。"], ["jd_market", "京东商智市场榜单下载导入（任务表，10:30，7大类目）", "10:30", "jd", "jd-market-ranking-daily", "覆盖商用净水、开水器、炒菜机、绞肉切片机、切菜机、洗碗机、磨粉粉碎机共 7 个行业类目，按缺失日分块下载并回查覆盖。"], ["jd_promotion", "京准通志高商用设备旗舰店 AI 推广下载导入（任务表，10:40）", "10:40", "jd", "jd-promotion-equipment-daily", "按缺失日期逐日（每轮最多 31 天）从自定义报表「AI推广数据自动下载」导出 UTF-8 CSV，校验导入并回查精确批次；无缺口时零下载正常完成。"], ["jd_promotion", "京准通志高切肉机旗舰店 AI 推广下载导入（任务表，10:50）", "10:50", "jd", "jd-promotion-cutmeat-daily", "按缺失日期逐日（每轮最多 31 天）从自定义报表「AI推广数据自动下载」导出 UTF-8 CSV，校验导入并回查精确批次；无缺口时零下载正常完成。"], ["tmall", "天猫志高亿玖专卖店商品推广与货品（任务表，11:00）", "11:00", "tmall-yijiu", "tmall-yijiu-daily", "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。"], ["tmall", "天猫志高丽力专卖店商品推广与货品（任务表，11:10）", "11:10", "tmall-lili", "tmall-lili-daily", "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。"], ["tmall", "天猫志高拓丰专卖店商品推广与货品（任务表，11:20）", "11:20", "tmall-tuofeng", "tmall-tuofeng-daily", "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。"], ["tmall", "天猫志高亿用专卖店商品推广与货品（任务表，11:50）", "11:50", "tmall-yiyong", "tmall-yiyong-daily", "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。"], ["tmall", "天猫志高炊之王专卖店商品推广与货品（任务表，11:30）", "11:30", "tmall-cuizhiwang", "tmall-cuizhiwang-daily", "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。"], ["tmall", "天猫志高马思图专卖店商品推广与货品（任务表，11:40）", "11:40", "tmall-masitu", "tmall-masitu-daily", "核查截至本地昨天的近 7 个完整日，逐日循环补齐生意参谋商品日与阿里妈妈四场景直连推广日；无缺口后执行每日货品主数据 MTOP 分批直连导出与合并导入。"]].map(([chain,name,time,group,id,note],i)=>({chain,name,time,group,id,note,state:chain==="tmall_warehouse"?"已停用":i%6===0?"需人工介入":i%4===0?"未到点":"今日已完成"})).sort((a,b)=>a.time.localeCompare(b.time));
+for(const [key,name] of [["tmall_warehouse", "天猫 · 入仓库存"], ["jackyun", "吉客云 ERP · 五表"], ["jd_logistics", "京东 · 入仓库存"], ["jd_customer_service", "京东 · 客服聊天记录"], ["jd", "京东 · 商品数据"], ["jd_market", "京东商智 · 市场榜单"], ["jd_promotion", "京准通 · AI 推广"], ["tmall", "天猫 · 商品、推广与主数据"]])by("chain").add(new Option(name,key));
+function draw(){
+ const items=rows.filter(x=>(!by("chain").value||x.chain===by("chain").value)&&(!by("state").value||x.state===by("state").value));
+ by("count").textContent=items.length+" 条规则　·　点击展开";
+ by("list").replaceChildren();
+ for(const x of items){
+ const item=document.createElement("details"),line=document.createElement("summary");
+ for(const [tag,text] of [["time",x.time],["b",x.name],["em",x.state]]){
+ const t=document.createElement(tag);t.textContent=text;t.dataset.s=x.state;line.append(t)}
+ const detail=document.createElement("p");detail.textContent=x.id+"　·　浏览器组 "+x.group+"　"+x.note;
+ item.append(line,detail);by("list").append(item)}
+ if(!items.length)by("list").textContent="没有符合条件的规则。"
+}
+by("chain").onchange=by("state").onchange=draw;draw();
+const tabs=[...document.querySelectorAll("nav button")];
+tabs.forEach((btn,i)=>btn.onclick=()=>{tabs.forEach(b=>b.setAttribute("aria-pressed",String(b===btn)));document.querySelectorAll("section").forEach((s,j)=>s.hidden=i!==j);by("title").textContent=btn.textContent});
+function notice(){by("notice").textContent=!by("enable").checked?"周报已停用。":by("group").value?"目标群在清单内。实际发送前还须核实群和机器人身份。":"原群未获准，投递暂停。可取消启用或选择允许的群。"}
+by("group").onchange=by("enable").onchange=notice;notice();
+</script></html>

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { automationDrainProtocol, readAutomationDrain } from "./automation-drain";
+import { automationDrainProtocol, pendingClaims, readAutomationDrain } from "./automation-drain";
 import { readN8nRetryContext, readN8nFailureStreak } from "../lib/jackyun/n8n-preflight-evidence";
 import { reserveRetryDispatch } from "../lib/jackyun/retry-dispatch-reservation";
 import { admitPiBusinessN8nNode } from "./pi-business-n8n-gate";
@@ -385,8 +385,10 @@ export async function serveIsolatedHelper(options: {
         response.writeHead(204, cors); response.end(); return;
       }
       if (request.method === "GET" && route === "/health") {
+        const profile = await options.health();
         const slots = pool.summary();
-        reply(response, 200, { ...(await options.health()), ok: true, stage: slots.length ? "running" : "ready", busy: slots.length > 0,
+        const busy = slots.length > 0 || pendingClaims() > 0;
+        reply(response, 200, { ...profile, ok: true, stage: busy ? "running" : "ready", busy, helperPid: process.pid,
           activeWorkflow: slots.some(slot => slot.workflow === "tmall") ? "tmall" : slots[0]?.workflow ?? null,
           isolationProtocol: isolatedHelperProtocol, storeExecutions: slots,
           drainProtocol: automationDrainProtocol, drain: readAutomationDrain() }, cors);

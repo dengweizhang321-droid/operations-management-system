@@ -6,7 +6,7 @@ import "./database-backups.css";
 type Backup = { backupId: string; completedAt: string; sizeBytes: number; manifestSha256: string; protected: boolean };
 type Result = { backupId?: string; uploadId?: string; downloadId?: string; sizeBytes?: number; isolatedRestoreVerified?: boolean; retention?: { status?: string }; releaseRetention?: { status: string } };
 type Job = { id: string; action: string; status: string; createdAt: number; result?: Result; error?: string };
-type Snapshot = { enabled: boolean; items: Backup[]; jobs: Job[]; uploads: Array<{ id: string; sizeBytes: number; status: string }>; invalidBackupIds: string[]; uploadChunkBytes: number; maximumArchiveBytes: number };
+type Snapshot = { supportsRehearsal?: boolean; enabled: boolean; items: Backup[]; jobs: Job[]; uploads: Array<{ id: string; sizeBytes: number; status: string }>; invalidBackupIds: string[]; uploadChunkBytes: number; maximumArchiveBytes: number };
 type Writable = { write(data: Uint8Array): Promise<void>; close(): Promise<void>; abort(): Promise<void> };
 type SavePicker = (options: { suggestedName: string }) => Promise<{ createWritable(): Promise<Writable> }>;
 const endpoint = "/api/access-control/backups";
@@ -132,13 +132,13 @@ export default function DatabaseBackups({ canManage }: { canManage: boolean }) {
   const disabled = busy || !!active || !snapshot?.enabled || hasPending;
   return <div className="settings-backups">
     <section className="panel" style={{ padding: 24 }}>
-      <div className="section-header"><div><h2>数据库备份</h2><p>E 盘最多保留 3 个完整恢复点，受保护备份占用名额。新备份验证成功后再清理旧份。</p></div>
+      <div className="section-header"><div><h2>数据库备份</h2><p>本机最多保留 3 个完整恢复点，受保护备份占用名额。新备份验证成功后再清理旧份。</p></div>
         <button className="primary-button" disabled={disabled} onClick={() => void job("backup")}>立即备份</button></div>
       {snapshot && !snapshot.enabled && <p role="status">备份管理尚待受控上线启用，当前生产备份规则保持原状态。</p>}
       {error && <p className="inventory-feedback-error" role="alert">{error}</p>}
       {progress && <p role="status">{progress}</p>}
       {hasPending && <button className="secondary-button" disabled={busy} onClick={() => void job("")}>核对原请求</button>}
-      {snapshot?.invalidBackupIds.length ? <p role="alert">有 {snapshot.invalidBackupIds.length} 份备份校验异常，暂停清理并核查。</p> : null}
+      {snapshot?.invalidBackupIds.length ? <p role="alert">有 {snapshot.invalidBackupIds.length} 份备份校验异常，请核查本机归档。</p> : null}
       <div className="backup-table-scroll"><table><thead><tr><th>备份时间</th><th>大小</th><th>恢复点</th><th>操作</th></tr></thead><tbody>
         {snapshot?.items.map((item) => <tr key={item.backupId}><td>{dateText(item.completedAt)}</td><td>{sizeText(item.sizeBytes)}</td><td><span>{item.protected ? "已保护" : "自动轮换"}</span><br /><small>{item.backupId}</small></td>
           <td><button className="secondary-button" disabled={disabled} onClick={() => void job("export", item.backupId, item.manifestSha256)}>导出</button>{" "}
@@ -150,7 +150,7 @@ export default function DatabaseBackups({ canManage }: { canManage: boolean }) {
       {snapshot && !snapshot.items.length && <p>还没有归档恢复点。</p>}
     </section>
     <section className="panel" style={{ padding: 24, marginTop: 16 }}>
-      <h2>导入备份包</h2><p>选择系统导出的 ZIP 备份包。上传后先校验，再按需进行隔离恢复验证；生产数据库恢复须另外确认维护窗口。</p>
+      <h2>导入备份包</h2><p>选择系统导出的 ZIP 备份包。上传后只校验归档，Mac 隔离恢复需另行安排。恢复生产数据库须另外确认。</p>
       <input aria-label="选择数据库备份包" type="file" accept=".zip" disabled={busy || !!uploadId} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setTrusted(false); }} />
       <label style={{ display: "block", margin: "12px 0" }}><input type="checkbox" checked={trusted} disabled={busy} onChange={(event) => setTrusted(event.target.checked)} /> 我确认这是本人可信来源的系统备份</label>
       <button className="primary-button" disabled={disabled || !file || !trusted} onClick={() => void upload()}>{uploadId ? "继续上传并校验" : "上传并校验"}</button>{" "}
@@ -169,9 +169,9 @@ export default function DatabaseBackups({ canManage }: { canManage: boolean }) {
         <strong>{names[item.action] || item.action} · {statuses[item.status] || item.status}</strong>{" "}<small>{dateText(item.createdAt)}</small>
         {item.error && <p role="alert">{item.error}</p>}
         {item.status === "completed" && item.result?.downloadId && <button className="secondary-button" disabled={busy} onClick={() => void download(item)}>保存备份包</button>}
-        {item.status === "completed" && item.action === "verify-import" && <button className="secondary-button" disabled={disabled} onClick={() => void job("rehearse", item.result?.uploadId)}>隔离恢复验证</button>}
+        {item.status === "completed" && item.action === "verify-import" && snapshot.supportsRehearsal !== false && <button className="secondary-button" disabled={disabled} onClick={() => void job("rehearse", item.result?.uploadId)}>隔离恢复验证</button>}
         {item.result?.isolatedRestoreVerified && <p>隔离恢复验证通过。生产数据尚未恢复，等待确认具体恢复点和维护窗口。</p>}
-        {item.result?.retention?.status === "blocked" && <p role="alert">数据库备份已生成并保留，E 盘归档或轮换未完成，请查看运维回执；不要重复生成或手动删除旧备份。</p>}
+        {item.result?.retention?.status === "blocked" && <p role="alert">数据库备份已生成并保留，本机归档或轮换未完成，请查看运维回执；不要重复生成或手动删除旧备份。</p>}
         {item.result?.releaseRetention?.status === "blocked" && <p role="alert">数据库备份已完成，发布包清理未完成，需核查版本保护或当前发布任务。</p>}
       </div>)}
     </section>

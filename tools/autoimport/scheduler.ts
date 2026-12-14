@@ -1,4 +1,4 @@
-import { readAutomationDrain } from "../automation-drain";
+import { beginClaim } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
 import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
 import { autoimportTaskScopeHeader } from "./task-scope";
@@ -95,7 +95,7 @@ const legacySlotBrowserGroup = "jd";
 // slot above -- both values must be excluded together whenever that slot is
 // unavailable, or the backend could still grant a jackyun_daily claim while
 // `jdGroupClaimWouldBeRefused` only ever named "jd".
-const legacySlotBrowserGroups = [legacySlotBrowserGroup, "jackyun"] as const;
+const legacySlotBrowserGroups = [legacySlotBrowserGroup, "jackyun", "warehouse"] as const;
 
 /** Raw claim response shape (backend/workflow/autoimport.py's tick_and_claim
  * return dict, as it crosses the wire through app/api/workflow/autoimport/
@@ -132,6 +132,12 @@ export const CHAIN_ROUTES: Record<string, {
    * default 40 minutes with this chain's own longer single-attempt budget. */
   runOptions?: (task: ClaimedTask) => { slot?: { workflow: "tmall"; storeKey: string }; timeoutMs?: number };
 }> = {
+  tmall_warehouse: {
+    workflowKey: "tmall-warehouse", route: "/tmall-warehouse/autoimport-run",
+    buildHeaders: (task) => ({
+      "x-teruisi-warehouse-task": Buffer.from(JSON.stringify(task)).toString("base64url"),
+    }),
+  },
   jd_logistics: {
     workflowKey: "jd-logistics", route: jdLogisticsAutoimportRoute,
     buildHeaders: (task): Record<string, string> | null => {
@@ -561,10 +567,13 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
         ...(jdGroupClaimWouldBeRefused(health) ? legacySlotBrowserGroups : []),
         ...(deps.tmallStoreKeys ?? []).filter(storeKey => tmallGroupClaimWouldBeRefused(health, storeKey)),
       ];
+      const finishClaim = beginClaim();
+      if (!finishClaim) return;
       let task: ClaimedTask | null;
       try {
         task = await claimBackendTask(deps, backendBaseUrl, excludeBrowserGroups);
       } catch (error) {
+        finishClaim();
         const code = claimFailureCode(error);
         backoff.currentDelayMs = backoff.currentDelayMs === 0 ? claimBackoffInitialMs : Math.min(backoff.currentDelayMs * 2, claimBackoffMaxMs);
         backoff.nextAllowedClaimAt = Date.now() + backoff.currentDelayMs;
@@ -579,14 +588,14 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
         log(`[autoimport] claim recovered after previously failing with code=${backoff.lastLoggedCode}`);
       }
       backoff.currentDelayMs = 0; backoff.nextAllowedClaimAt = 0; backoff.lastLoggedCode = null;
-      if (!task) return; // Nothing else due (or every due group was excluded) this tick.
+      if (!task) { finishClaim(); return; } // Nothing else due (or every due group was excluded) this tick.
       // 并行调度 反审 可选2: keyed by attemptId (see InFlightAttempts), not
       // browserGroup, so a later tick's new attempt for the same group (the
       // backend's own 15-minute heartbeat-stale reclaim already returned the
       // prior one to pending_claim) is tracked independently of whether this
       // process's own call for the earlier attempt has actually finished yet.
       inFlight.add(task.attemptId);
-      void runClaimedTask(deps, backendBaseUrl, log, task).finally(() => { inFlight.delete(task.attemptId); });
+      void runClaimedTask(deps, backendBaseUrl, log, task).finally(() => { finishClaim(); inFlight.delete(task.attemptId); });
     }
   } catch (error) {
     log(`[autoimport] poll cycle error: ${error instanceof Error ? error.message : String(error)}`);

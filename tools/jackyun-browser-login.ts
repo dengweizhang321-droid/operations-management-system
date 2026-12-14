@@ -1,3 +1,4 @@
+import { assertMacChromeOwner } from "../lib/jackyun/mac-vault";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,7 +35,7 @@ async function assertHelperIsIdle() {
 
 async function openLoginBrowser() {
   const policy = await readJsonFile<LoginPolicy>(policyPath);
-  const chromePath = policy.browser.controller?.chromePath ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  const chromePath = policy.browser.controller?.chromePath ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   const profileDirectory = path.resolve(
     policy.browser.controller?.profileDirectory ?? path.join(projectRoot, ".runtime", "jackyun-chrome-profile"),
   );
@@ -45,6 +46,11 @@ async function openLoginBrowser() {
   const targets = await listChromeTargets(port).catch(() => []);
   if (targets.length && !targets.some((target) => /(?:^|\.)jackyun\.com/i.test(new URL(target.url).hostname))) {
     throw new Error(`调试端口 ${port} 已被非吉客云浏览器占用，已拒绝关闭。`);
+  }
+  if (targets.length && process.platform === "darwin") {
+    await assertMacChromeOwner("jackyun", port, profileDirectory);
+    console.log("吉客云专用浏览器已打开，保留当前会话。");
+    return;
   }
   if (targets.length) await closeChromeBrowser(port);
   await launchDedicatedChrome({

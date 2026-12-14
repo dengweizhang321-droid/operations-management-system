@@ -1,3 +1,5 @@
+@echo Windows launcher retired. See README.md for Mac commands.
+@exit /b 2
 @echo off
 setlocal
 chcp 65001 >nul
