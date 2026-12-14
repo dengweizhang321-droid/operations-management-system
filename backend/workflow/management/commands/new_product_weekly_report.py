@@ -104,9 +104,13 @@ def _dws_command() -> list[str]:
 
 
 def _run_dws(args: list[str], *, timeout: int = 30) -> object:
+    # Pin every request in a Mac weekly run, including upload and send, to the
+    # account verified by the launcher even if the CLI default changes mid-run.
+    profile = os.environ.get("TERUISI_WEEKLY_DWS_PROFILE")
+    selector = ["--profile", profile] if profile else []
     try:
         completed = subprocess.run(
-            [*_dws_command(), *args, "--format", "json"],
+            [*_dws_command(), *args, *selector, "--format", "json"],
             capture_output=True,
             check=False,
             timeout=timeout,

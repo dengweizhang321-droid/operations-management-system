@@ -151,37 +151,77 @@ def build_django_env(process_role: str) -> dict[str, str]:
     return env
 
 
-def dws_status() -> dict[str, object]:
-    dws_bin = shutil.which("dws") or str(LOCAL_BIN_DIR / "dws")
-    if not Path(dws_bin).is_file():
-        return {"installed": False, "activeProfiles": 0, "targetProfileReady": False}
+def _dws_json(dws_bin: str, *args: str, timeout: int) -> dict:
+    # Profile data and authentication diagnostics stay inside this process.
     res = subprocess.run(
-        [dws_bin, "profile", "list", "--format", "json"],
-        capture_output=True, text=True, timeout=15, check=False,
+        [dws_bin, *args, "--format", "json"],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False,
     )
-    if res.returncode != 0:
-        return {"installed": True, "activeProfiles": 0, "targetProfileReady": False}
+    if res.returncode or len(res.stdout) > 1_048_576 or len(res.stderr) > 1_048_576:
+        return {}
+    data = json.loads(res.stdout)
+    return data if isinstance(data, dict) and data.get("success") is True else {}
+
+
+def _dws_identity(*, renew: bool) -> tuple[dict[str, object], str | None]:
+    dws_bin = shutil.which("dws") or str(LOCAL_BIN_DIR / "dws")
+    state: dict[str, object] = {
+        "installed": Path(dws_bin).is_file(), "activeProfiles": 0,
+        "corpMatched": False, "targetProfileReady": False,
+    }
+    if not state["installed"]:
+        return state, None
     try:
-        data = json.loads(res.stdout)
-        profiles = data.get("profiles") or []
-        cfg = json.loads(ensure_dingtalk_config().read_text(encoding="utf-8"))
-        active = [p for p in profiles if p.get("status") == "active"]
-        matched = any(
-            p.get("corpId") == cfg.get("corpId") and p.get("status") == "active"
-            for p in profiles
-        )
-        exact_profile = any(
-            p.get("profile") == cfg.get("profile") and p.get("status") == "active"
-            for p in profiles
-        )
-        return {
-            "installed": True,
-            "activeProfiles": len(active),
-            "corpMatched": matched,
-            "targetProfileReady": exact_profile,
-        }
-    except Exception:
-        return {"installed": True, "activeProfiles": 0, "targetProfileReady": False}
+        cfg = json.loads(DINGTALK_CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            return state, None
+        corp, profile = cfg.get("corpId"), cfg.get("profile")
+        if (not isinstance(corp, str) or not corp or not isinstance(profile, str)
+                or not profile.startswith(corp + ":") or profile.count(":") != 1
+                or profile.startswith("-") or any(ch.isspace() for ch in profile)):
+            return state, None
+        user = profile.split(":", 1)[1]
+        if not user:
+            return state, None
+
+        def current_status() -> str | None:
+            data = _dws_json(dws_bin, "profile", "list", timeout=2 if renew else 15)
+            profiles = data.get("profiles")
+            if not isinstance(profiles, list) or not all(isinstance(p, dict) for p in profiles):
+                return None
+            active = [p for p in profiles if p.get("status") == "active"]
+            state["activeProfiles"] = len(active)
+            state["corpMatched"] = any(p.get("corpId") == corp for p in active)
+            matches = [p for p in profiles if p.get("profile") == profile]
+            if (data.get("currentProfile") != profile or len(matches) != 1
+                    or sum(p.get("isCurrent") is True for p in profiles) != 1
+                    or sum(p.get("corpId") == corp and p.get("isOrgCurrent") is True for p in profiles) != 1):
+                return None
+            selected = matches[0]
+            if (selected.get("corpId") != corp or selected.get("userId") != user
+                    or selected.get("isCurrent") is not True or selected.get("isOrgCurrent") is not True):
+                return None
+            return selected.get("status")
+
+        status = current_status()
+        if status == "expired" and renew:
+            # profile list never refreshes. Stay within the supervisor's 90s budget
+            # including the weekly command (75s). No login prompt, switch or retry.
+            auth = _dws_json(dws_bin, "auth", "status", "--profile", profile, timeout=7)
+            if (auth.get("authenticated") is not True or auth.get("token_valid") is not True
+                    or auth.get("corp_id") != corp or auth.get("user_id") != user):
+                return state, None
+            status = current_status()
+        if status == "active":
+            state["targetProfileReady"] = True
+            return state, profile
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return state, None
+
+
+def dws_status() -> dict[str, object]:
+    return _dws_identity(renew=False)[0]
 
 
 def pid_alive(pid: int, expected_substring: str) -> bool:
@@ -386,10 +426,11 @@ def ensure_processes() -> dict[str, object]:
 
 
 def run_weekly_check(dry_run: bool = False) -> dict[str, object]:
-    dws_info = dws_status()
-    if not dws_info.get("corpMatched"):
+    _, profile = _dws_identity(renew=not dry_run)
+    if not profile:
         return {"ok": False, "status": "dws_not_logged_in"}
     env = build_django_env("workflow_writer")
+    env["TERUISI_WEEKLY_DWS_PROFILE"] = profile
     flag = "--dry-run" if dry_run else "--send"
     res = subprocess.run(
         [str(VENV_PYTHON), "manage.py", "new_product_weekly_report", flag],
