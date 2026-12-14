@@ -2,7 +2,21 @@ import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 export const automationDrainProtocol = "teruisi-automation-drain-v1";
-export const automationRuntime = "D:\\teruisi-runtime\\django-sales";
+// The Mac launcher runs from the active checkout. Do not look up a Windows
+// drive relative to cwd, or inherit a maintenance path from another checkout.
+export const automationRuntime = process.platform === "darwin"
+  ? path.resolve(".runtime/mac-pg-runtime")
+  : "D:\\teruisi-runtime\\django-sales";
+
+// Includes the gap between starting a backend claim and reserving a slot,
+// as well as final/abandon reports after the slot is released.
+let pending = 0;
+export function beginClaim() {
+  if (readAutomationDrain()) return null;
+  pending++;
+  return () => { pending--; };
+}
+export const pendingClaims = () => pending;
 
 export function readAutomationDrain(runtime = automationRuntime): { id: string; phase: string } | null {
   const file = path.join(runtime, "run", "automation-drain.json");

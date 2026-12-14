@@ -112,6 +112,7 @@ import { jackyunDailyAutoimportRoute, jackyunDailyHelperRequestError, parseJacky
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { withNeedsHumanAlert } from "./autoimport/needs-human-alert";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
+import { runWarehouseTask } from "./autoimport/warehouse-runner";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
 import { tmallWarehouseProfileStatus } from "./tmall-warehouse-export";
 import type { JdLogisticsManifest } from "../lib/jd/logistics-manifest";
@@ -1563,7 +1564,7 @@ async function serveCommand(argv: string[]) {
     const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
     const jdLogisticsRoutes = ["/jd-logistics/plan", "/jd-logistics/run", "/jd-logistics/verify", "/jd-logistics/notify", "/jd-logistics/release", jdLogisticsAutoimportRoute];
     const jdProductsRoutes = [jdProductsAutoimportRoute];
-    const tmallWarehouseRoutes = ["/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
+    const tmallWarehouseRoutes = ["/tmall-warehouse/autoimport-run", "/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
     // 并行调度 (方案.md tmall-daily-task-queue-20261205 §4 item 2): the
     // task-queue autoimport route for this store's own Tmall slot. Listed
     // separately from `tmallRoutes` above (not a `HelperRoute`, and -- like
@@ -1718,6 +1719,16 @@ async function serveCommand(argv: string[]) {
             if (error instanceof JackyunDailyAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jackyun", outcome: "abandoned_attempt_not_current" }); }
             else throw error;
           }
+        }
+        inactivityReaper?.arm();
+      } else if (request.url === "/tmall-warehouse/autoimport-run") {
+        if (slotIdentity.taskQueue !== true) {
+          reply(403, { ok: false, error: "queue_origin_required" });
+        } else {
+          stage = "running";
+          const result = await runWarehouseTask(request.headers["x-teruisi-warehouse-task"], projectRoot, requestExecutionId!);
+          stage = "completed";
+          reply(200, { ok: true, workflow: "tmall-warehouse", ...result });
         }
         inactivityReaper?.arm();
       } else if (request.url === "/tmall-warehouse/plan") {

@@ -43,6 +43,10 @@ class AdmissionClosed(Exception):
 
 def deployed_runtime():
     # Development/test imports must never touch the production runtime.
+    root = Path(__file__).resolve().parents[2]
+    runtime = root / ".runtime/mac-pg-runtime"
+    if os.getenv("TERUISI_MAC_RUNTIME") == str(runtime) and (runtime / "venv/bin/python").is_file():
+        return runtime
     return RUNTIME if Path(__file__).absolute() == RUNTIME / "app/backend/teruisi_backend/automation_drain.py" else None
 
 

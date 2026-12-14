@@ -122,16 +122,21 @@ export default function DingTalkRobotSettings({ canWrite }: { canWrite: boolean 
         <label><span>机器人名称</span><input readOnly value={draft.robotName} /><small>安全边界固定为唯一企业机器人“志高助手”。</small></label>
         <label>
           <span>目标群名称</span>
-          <input
-            disabled={!canWrite || draft.allowCustomGroup === false}
-            value={draft.targetGroupName}
-            maxLength={200}
-            placeholder="请输入精确的钉钉目标群名称"
-            onChange={(event) => setDraft({ ...draft, targetGroupName: event.target.value })}
-          />
+          {draft.allowedGroups != null ? (
+            <select disabled={!canWrite} value={draft.targetGroupName}
+              onChange={(event) => setDraft({ ...draft, targetGroupName: event.target.value })}>
+              {!draft.allowedGroups?.includes(draft.targetGroupName) &&
+                <option value={draft.targetGroupName} disabled>{draft.targetGroupName || "请选择目标群"}（未获准）</option>}
+              {draft.allowedGroups?.map(group => <option key={group} value={group}>{group}</option>)}
+            </select>
+          ) : (
+            <input disabled={!canWrite} value={draft.targetGroupName} maxLength={200}
+              placeholder="请输入精确的钉钉目标群名称"
+              onChange={(event) => setDraft({ ...draft, targetGroupName: event.target.value })} />
+          )}
           <small>
-            {draft.allowCustomGroup === false
-              ? `当前非生产环境锁定为测试群（${(draft.allowedGroups ?? ["测试群聊"]).join("、")}），防止开发调试误发正式群。`
+            {draft.allowedGroups?.length === 0 ? "未读取到有效的允许群清单，投递已暂停。" : draft.allowCustomGroup === false
+              ? `当前仅允许（${(draft.allowedGroups ?? ["测试群聊"]).join("、")}）。未获准的原群将停止投递，可先取消启用并保存。`
               : draft.allowedGroups?.length
                 ? `允许配置的白名单群聊：${draft.allowedGroups.join("、")}；发送前仍动态唯一核验群与机器人入群关系。`
                 : "生产环境支持管理员配置精确目标群名称；发送前将动态唯一核验目标群及机器人入群关系。"}

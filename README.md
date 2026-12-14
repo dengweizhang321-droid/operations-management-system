@@ -45,7 +45,11 @@ Pi三期在Agent输入区增加“本轮业务动作”：创建正式工作计�
 
 ## 启动方式
 
-2026-12 起 Mac 是唯一运行环境，运行副本与启停入口见[运行与启动](docs/规范/运行与启动.md#mac-运行环境)。本节以下的 Windows 命令为历史记录。
+Mac 是唯一运行环境，日常打开 `~/Applications/运营管理系统（本地版）.app`。生产启停仅在运行副本、有对应授权时使用 `npm run system:start`、`system:stop`、`system:restart`（仅 Worker）或 `system:restart:full`（应用与 Django）。`system:status` 查看状态，`system:logs` 列出日志文件。守护仍会在停机后拉起服务。开发分支使用 `npm run dev` 进入隔离预览。发布只按[Mac 发布规范](docs/规范/验证与发布.md#mac-现行发布)执行。
+
+### 已停用的 Windows 入口
+
+以下旧命令只用于追溯，根目录批处理已禁止执行。
 
 当前 Windows 本机环境可双击桌面或开始菜单的“运营管理系统”，也可按 `Ctrl+Alt+O`。就绪后使用 Google Chrome 打开 [本机页面](http://localhost:3000)；关闭启动窗口不会停止服务器。
 
@@ -72,7 +76,7 @@ npm run system:logs
 
 页面方案和前端调整默认交付可直接打开的 HTML 文件，不主动展示在线预览；仅在明确要求浏览器预览时使用下述入口。详细约定见[前端与性能](docs/规范/前端与性能.md)。
 
-**独立 `codex/*` Git worktree 是硬前置，主检出不能启动此入口。** 在该 worktree 中运行 `npm run dev:hmr`，默认不打开浏览器；需要主动打开时双击 `预览系统.bat` 或运行 `npm run preview:isolated`（保留 `--open`）。原有 `dev`、`start`、`build` 语义不变。
+**独立 `codex/*` Git worktree 是硬前置，主检出不能启动此入口。** 在该 worktree 中运行 `npm run dev:hmr`，默认不打开浏览器；需要主动打开时运行 `npm run preview:isolated`（保留 `--open`）。原有 `dev`、`start`、`build` 语义不变。
 
 正式使用 `http://localhost:3000`，开发使用 `http://127.0.0.1:3100`；并行建议 3100、3110 等间隔，并核查前端、两个 Django 和控制端口的完整端口组。开发横幅显示“开发环境 · 合成数据 · 禁止业务提交”及实际端口、当前分支，正式构建不显示。
 
@@ -95,31 +99,26 @@ npm run backend:dev:stop
 
 ## 自动化与导入
 
-“数据导入”包含文件导入、运行记录和链路规则。运行记录查看导入批次；链路规则显示 n8n 整条工作流的定时、重试及完整手动执行结果。状态来源不可用时显示无法核实，工作流成功与批次、日期覆盖验收分别判断，详见 [导入监控](docs/使用手册/数据导入/import-monitor.md)。
+“自动化中心”与“数据导入 › 链路规则”共用后端任务队列。按北京时间查看启停、执行中、部分完成及人工介入状态。来源不可用时保留未知状态。按[导入规范](docs/规范/导入与自动化.md)分别判断任务、导入批次与日期覆盖。下表保留各专项资料，旧 n8n、DPAPI、七日窗口及 Windows 命令仅供追溯。
 
 | 来源 | 使用与维护入口 |
 | --- | --- |
-| 吉客云五表 | [下载导入与任务表调度](docs/自动化/吉客云/jackyun-session-api-export.md)、[专用登录配置](docs/自动化/吉客云/吉客云DPAPI登录配置.md)、[45 天销售窗口](docs/自动化/吉客云/jackyun-sales-rolling-window.md) |
+| 吉客云五表 | [接口导出导入](docs/自动化/吉客云/jackyun-session-api-export.md)，凭据使用 Mac 钥匙串 |
 | 京东商品与商智 | [多店铺执行手册](docs/自动化/京东/京东多店铺账号切换与串行执行手册.md)、[下载与导入核验](docs/自动化/京东/京东多店铺统一下载与导入-审查修复与稳定性手册.md) |
 | 京准通推广 | [设备店工作流](docs/自动化/京准通/京准通AI推广数据n8n工作流.md)、[切肉机店工作流](docs/自动化/京准通/京准通志高切肉机AI推广数据n8n工作流.md) |
 | 京东市场榜单 | [SKU 日数据工作流](docs/自动化/京东/京东市场商品榜单SKU日数据n8n工作流.md) |
-| 天猫 | [监控与安全恢复](docs/自动化/天猫/天猫n8n每日导入监控与安全恢复手册.md)、[缺失日规划与采用边界](docs/自动化/天猫/天猫商品与推广缺失日规划.md)、[近七天全部缺口逐日补齐·当前采用](docs/tmall-seven-day-gap-loop-20261008/PRODUCTION.md)、[开发验证](docs/tmall-seven-day-gap-loop-20261008/REPORT.md) |
+| 天猫 | [日任务与历史补缺](docs/规范/导入与自动化.md)，入仓实时库存默认停用，人工登录入口 `npm run tmall:warehouse:login` |
 | 京东客服 | [下载、配对与任务表导入](docs/自动化/京东/jd-customer-service-workflow.md) |
 
 吉客云五表每天 00:10 由后端任务表调度执行，使用专用浏览器登录和会话接口下载，销售覆盖截至昨天的最近 45 天，库存及库龄标为实际采集日。手动导入应按页面要求提供店铺、快照日或预期日期范围；SKU 快递费率使用 `SKU累计` 工作表，具体校验规则见 [导入规范](docs/规范/导入与自动化.md)。
 
-凭据配置使用本机交互入口 `npm run jackyun:credential:setup`、`npm run jd:credential:setup -- -StoreKey <店铺键>` 或 `npm run tmall:credential:setup -- -StoreKey <店铺键>`。配置与恢复按对应操作手册执行。整链通知、人工协助和防重复提醒规则见 [工作流通知说明](docs/自动化/通用/workflow-dingtalk-notifications.md)。
+使用 `npm run jackyun:credential:setup`、`npm run jd:credential:setup -- --key <店铺键>` 或 `npm run tmall:credential:setup -- --key <店铺键>` 交互录入钥匙串，保留任务开关。另一个桌面入口“录入剩余店铺密码并开启定时导入”会启用本次成功录入账号的常规定时规则。外部通知须遵守[通知说明](docs/自动化/通用/workflow-dingtalk-notifications.md)。
 
 ### 钉钉自定义机器人消息工具
 
 独立文本消息工具从环境变量读取 Webhook 和加签密钥。`--dry-run` 只验证参数与加签，输出隐藏 Token；去掉该参数会真实发送，应先确认本次发送对象与内容。
 
-```powershell
-$env:DINGTALK_ROBOT_WEBHOOK = "https://oapi.dingtalk.com/robot/send?access_token=<token>"
-$env:DINGTALK_ROBOT_SECRET = "<secret>"
-npm run dingtalk:robot:send -- --text "hello" --dry-run
-npm run dingtalk:robot:send -- --text "hello"
-```
+在本机已安全配置凭据的环境中使用 `npm run dingtalk:robot:send -- --text "hello" --dry-run` 检查参数。
 
 ## 已确认限制
 

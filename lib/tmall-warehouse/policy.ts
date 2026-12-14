@@ -41,6 +41,6 @@ export function warehouseHelperError(stage: string, busy: boolean, route: string
   if (owner !== executionId) return { error: "execution_mismatch" };
   if (busy) return { error: "pipeline_busy" };
   if (route === "/tmall-warehouse/release") return null;
-  if (route === "/tmall-warehouse/plan" && stage === "ready" || route === "/tmall-warehouse/run" && stage === "planned" || route === "/tmall-warehouse/verify" && ["executed", "completed"].includes(stage)) return null;
+  if ((route === "/tmall-warehouse/plan" || route === "/tmall-warehouse/autoimport-run") && stage === "ready" || route === "/tmall-warehouse/run" && stage === "planned" || route === "/tmall-warehouse/verify" && ["executed", "completed"].includes(stage)) return null;
   return { error: "tmall_warehouse_stage_mismatch" };
 }

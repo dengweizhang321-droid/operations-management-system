@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -30,6 +31,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import uuid
 import subprocess
 import sys
 import time
@@ -38,7 +40,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, acquire_lock, is_port_listening, wait_until  # noqa: E402
+from stack_process import FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until, listener_pids  # noqa: E402
 
 os.umask(0o077)
 
@@ -153,16 +155,51 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def check_helper_idle() -> tuple[bool, str]:
+DRAIN = RUNTIME_DIR / "run/automation-drain.json"
+
+
+def set_drain(token: str, phase: str) -> None:
+    DRAIN.parent.mkdir(mode=0o700, exist_ok=True)
+    record = {"version": "teruisi-automation-drain-v1", "phase": phase,
+              "id": token, "runtimeRoot": str(RUNTIME_DIR)}
+    temporary = DRAIN.with_name(f".drain-{token}")
+    temporary.write_text(json.dumps(record), encoding="utf-8")
+    temporary.replace(DRAIN)
+
+
+def check_helper_idle(token: str = "") -> tuple[bool, str]:
+    if not is_port_listening(5791):
+        if listener_pids(5791):
+            return False, "5791 监听进程无响应"
+        pid_file = RUNTIME_DIR / "autoimport-helper.pid"
+        if pid_file.exists():
+            try:
+                pid = int(pid_file.read_text().strip())
+                if pid <= 1:
+                    return False, "5791 进程记录无效"
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            except (ValueError, OSError):
+                return False, "5791 进程状态无法确认"
+            else:
+                return False, "5791 正在启动或无法应答"
+        return True, "not_running"
     req = Request("http://127.0.0.1:5791/health", headers={"Accept": "application/json"})
     try:
         with OPENER.open(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if data.get("busy") is True or data.get("activeWorkflow"):
-            return False, f"5791 正在执行自动导入任务（{data.get('activeWorkflow')}）"
+            data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
+        pid = int((RUNTIME_DIR / "autoimport-helper.pid").read_text().strip())
+        if (data.get("ok") is not True or data.get("helperPid") != pid
+                or set(listener_pids(5791)) != {pid}):
+            return False, "5791 进程身份不明"
+        if token and (data.get("drain") or {}).get("id") != token:
+            return False, "5791 未确认暂停领取"
+        if data.get("busy") is not False or data.get("activeWorkflow") or data.get("storeExecutions") != []:
+            return False, "5791 仍有任务，稍后再发布"
         return True, "idle"
     except Exception:
-        return True, "not_running"
+        return False, "5791 状态无法核实"
 
 
 def list_outer_source_files(include_dirty: bool) -> list[str]:
@@ -187,7 +224,7 @@ def merge_autoimport_rules(src_path: Path, dst_path: Path) -> bytes:
         return (json.dumps(src_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     dst_data = json.loads(dst_path.read_text(encoding="utf-8"))
     local_enabled = {
-        rule.get("ruleKey"): bool(rule.get("enabled", False))
+        rule.get("ruleKey"): rule.get("enabled") is True
         for rule in (dst_data.get("rules") or [])
         if isinstance(rule, dict) and rule.get("ruleKey")
     }
@@ -280,13 +317,14 @@ def run_migrations() -> None:
         "PYTHONUNBUFFERED": "1",
         "PYTHONUTF8": "1",
         "DJANGO_SETTINGS_MODULE": "teruisi_backend.settings",
-        "TERUISI_DJANGO_ENVIRONMENT": "development",
+        "TERUISI_DJANGO_ENVIRONMENT": "production",
+        "TERUISI_MAC_RUNTIME": str(RUNTIME_DIR),
         "DJANGO_DEBUG": "false",
         "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
         "DJANGO_SECRET_KEY": django_secret,
-        "TERUISI_DJANGO_INTERNAL_SECRET": "migration-internal-secret-placeholder-000000000000",
+        "TERUISI_DJANGO_INTERNAL_SECRET": uuid.uuid4().hex + uuid.uuid4().hex,
         "TERUISI_DJANGO_DATABASE_URL": db_url,
-        "TERUISI_DJANGO_PROCESS_ROLE": "development",
+        "TERUISI_DJANGO_PROCESS_ROLE": "migration_writer",
         "TERUISI_DJANGO_EXPECT_READ_ONLY": "false",
     }
     log_line("检测到数据库结构迁移文件变动，执行 manage.py migrate ...")
@@ -319,6 +357,8 @@ def restart_django_and_worker(keep_worker: bool = False) -> None:
         stop_worker(records)  # first: it refuses an unidentified process before any Django is stopped
     django = [rec for rec in (records.get("django") or {}).values() if int(rec.get("pid", 0) or 0) > 0]
     for rec in django:
+        if not django_owned(rec, LAYOUT.backend):
+            continue
         try:
             os.kill(int(rec["pid"]), signal.SIGTERM)
         except OSError:
@@ -343,17 +383,19 @@ def restart_dingtalk_if_enabled() -> None:
     subprocess.run([str(VENV_PYTHON), str(DINGTALK_SERVICE_SCRIPT), "enable"], cwd=str(MIGRATION_BASE), check=True)
 
 
-def restart_helper_if_idle() -> bool:
-    """False when 5791 was busy and kept running the old code."""
-    idle, reason = check_helper_idle()
+def restart_helper_if_idle(token: str) -> bool:
+    """Never issue a successful receipt if the helper did not reload."""
+    idle, reason = check_helper_idle(token)
     if not idle:
-        log_line(f"跳过重启 5791 辅助服务：{reason}")
-        return False
+        raise RuntimeError(f"5791 未重启，须核查运行版本：{reason}")
     log_line("重启 5791 自动导入辅助服务以加载最新工具脚本 ...")
     env = LAYOUT.helper_env()
-    subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "stop"], cwd=str(MIGRATION_BASE), env=env, check=False)
-    time.sleep(1.0)
+    subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "stop"], cwd=str(MIGRATION_BASE), env=env, check=True)
+    if not wait_until(lambda: not is_port_listening(5791), 20):
+        raise RuntimeError("5791 未释放")
     subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "start"], cwd=str(MIGRATION_BASE), env=env, check=True)
+    if not wait_until(lambda: check_helper_idle(token) == (True, "idle"), 45):
+        raise RuntimeError("5791 重启后未确认暂停和就绪")
     return True
 
 
@@ -379,6 +421,48 @@ def do_status() -> None:
         "autoPublishSchedule": schedule_status_dict(),
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+@contextmanager
+def maintenance_window(required: bool):
+    """Caller owns mac-publish.lock. Keep the gate closed until readiness."""
+    stack_lock = None
+    activity_locks = []
+    token = uuid.uuid4().hex
+    draining = False
+    if PAUSE_FILE.exists() or PAUSE_FILE.is_symlink() or DRAIN.exists() or DRAIN.is_symlink():
+        raise RuntimeError("已有维护标记，须先核对上一次维护现场")
+    # Pause first, then wait out a start the supervisor or the desktop app already began. Holding
+    # their lock until the receipt is written keeps every other start out of this publish.
+    PAUSE_FILE.write_text(now_iso() + "\n", encoding="utf-8")
+    try:
+        stack_lock = acquire_lock(STACK_LOCK, STACK_LOCK_WAIT_SECONDS)
+        deferred = None if stack_lock else f"守护进程或桌面应用的服务启动在 {STACK_LOCK_WAIT_SECONDS} 秒内未结束"
+        if not deferred and required:
+            set_drain(token, "helpers")
+            draining = True
+            idle, helper_reason = check_helper_idle(token)
+            if not idle:
+                deferred = helper_reason
+            else:
+                # Keep report HTTP calls open until admitted background work finishes.
+                for kind in ("background", "activity"):
+                    if kind == "activity":
+                        set_drain(token, "requests")
+                    lease = acquire_lock(DRAIN.parent / f"automation-{kind}.lock", 5)
+                    if not lease:
+                        deferred = "等待在途请求或后台任务结束"
+                        break
+                    activity_locks.append(lease)
+        yield token, deferred
+    finally:
+        for lease in activity_locks:
+            lease.close()
+        if draining and DRAIN.exists() and json.loads(DRAIN.read_text()).get("id") == token:
+            DRAIN.unlink()
+        PAUSE_FILE.unlink(missing_ok=True)
+        if stack_lock:
+            stack_lock.close()
 
 
 def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) -> None:
@@ -413,16 +497,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             return
 
         scope = classify_scope(changed)
-        stack_lock = None
-        # Pause first, then wait out a start the supervisor or the desktop app already began. Holding
-        # their lock until the receipt is written keeps every other start out of this publish.
-        PAUSE_FILE.write_text(now_iso() + "\n", encoding="utf-8")
-        try:
-            stack_lock = acquire_lock(STACK_LOCK, STACK_LOCK_WAIT_SECONDS)
-            deferred = None if stack_lock else f"守护进程或桌面应用的服务启动在 {STACK_LOCK_WAIT_SECONDS} 秒内未结束"
-            if not deferred and (scope["helperTools"] or scope["backend"] or scope["frontend"]):
-                idle, helper_reason = check_helper_idle()
-                deferred = None if idle else helper_reason
+        with maintenance_window(scope["helperTools"] or scope["backend"] or scope["frontend"]) as (token, deferred):
             if deferred:
                 log_line(f"暂缓发布：{deferred}，待任务结束后再试。")
                 if scheduled:
@@ -463,7 +538,9 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 restarted.append("worker")
 
             if scope["helperTools"]:
-                (restarted if restart_helper_if_idle() else restart_skipped).append("helper_5791")
+                if not restart_helper_if_idle(token):
+                    raise RuntimeError("5791 未确认重新加载，保留原发布回执")
+                restarted.append("helper_5791")
 
             status_res = subprocess.run(
                 [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "status"],
@@ -486,13 +563,11 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 "restarted": restarted,
                 "restartSkipped": restart_skipped,
             }
-            PUBLISHED_RECEIPT.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            receipt_tmp = PUBLISHED_RECEIPT.with_name(f".publish-{token}.tmp")
+            receipt_tmp.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            receipt_tmp.replace(PUBLISHED_RECEIPT)
             log_line(f"发布成功：{outer_head[:8]} 已上线并完成全栈就绪核验（重启组件：{restarted or ['无/纯同步']}"
                      + (f"；因忙碌未重启：{restart_skipped}" if restart_skipped else "") + "）。")
-        finally:
-            PAUSE_FILE.unlink(missing_ok=True)
-            if stack_lock:
-                stack_lock.close()
 
 
 def schedule_status_dict() -> dict[str, object]:

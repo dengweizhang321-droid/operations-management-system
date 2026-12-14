@@ -193,6 +193,10 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
         # needs_human itself already never auto-retries.
         "credentialRiskErrorClasses": frozenset(),
     },
+    "tmall_warehouse": {
+        "notifyPair": (),
+        "credentialRiskErrorClasses": frozenset(),
+    },
     "tmall_daily": {
         # Three independent sources per store (product_daily/promotion_daily/
         # product_master); no shared daily-notice pairing is defined for this

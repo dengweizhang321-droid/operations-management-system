@@ -1,5 +1,7 @@
 # 任务记录目录
 
+[纯 Mac 切换与逐环节反审](../mac-cutover-20261214/README.md) · [离线页面](../mac-cutover-20261214/preview.html)
+
 [Mac 运行栈脚本迁入仓库](../mac-stack-in-repo-20261212/README.md)（`tools/mac/stack`；已合并 `ec8a1c5`，2026-12-12 已切换上线，旧脚本待退役）
 
 [macOS 工作流浏览器弹窗排查](../mac-workflow-browser-20261211/README.md)

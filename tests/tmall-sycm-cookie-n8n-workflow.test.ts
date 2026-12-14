@@ -385,7 +385,7 @@ test("亿玖 P/M 直连现行模板保持同一工作流 ID、仓库默认停用
   assert.equal(JSON.stringify(rebuilt), JSON.stringify(candidate));
 });
 
-test("运营系统在左侧自动化中心受控嵌入天猫 n8n 画布", async () => {
+test("自动化中心保留旧路由并使用后端链路视图", async () => {
   const [page, navigationCatalog, view] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/shell/navigation-catalog.ts", import.meta.url), "utf8"),
@@ -396,74 +396,23 @@ test("运营系统在左侧自动化中心受控嵌入天猫 n8n 画布", async 
   const dashboardNavigation = navigationCatalog.indexOf('{ key: "dashboard", label: "BI 看板"');
   assert.ok(dashboardNavigation >= 0 && workflowNavigation >= 0);
   assert.match(page, /n8n_workflows: \(\{ currentUser, moduleView, onModuleViewChange \}\) => <N8nWorkflowView currentUser=\{currentUser\} moduleView=/);
-  assert.match(view, /tmall-yijiu-direct-pm-candidate\.workflow\.json/);
-  assert.doesNotMatch(view, /jackyun-five-dataset-api\.workflow\.json/);
-  assert.doesNotMatch(view, /A → B → C → D → E/);
-  assert.doesNotMatch(view, /五表全部下载并通过校验后才开始导入/);
-  assert.match(view, /jd-multi-store-daily\.workflow\.json/);
-  assert.match(view, /http:\/\/localhost:5678\/workflow\//);
-  assert.match(view, /canManageN8nWorkflow\(currentUser\?\.role\)/);
-  assert.match(view, /workflowEditorReady \? <div className="n8n-frame-shell">/);
-  assert.match(view, /iframeTitle: "天猫店铺数据导入 n8n 工作流"/);
-  assert.doesNotMatch(view, /iframeTitle: "吉客云导入系统 n8n 工作流"/);
-  assert.match(view, /iframeTitle: "京东多店铺商品数据统一下载与导入 n8n 工作流"/);
-  assert.match(view, /sandbox="allow-downloads[^"]+allow-scripts"/);
-  assert.match(view, /账号、密码、Cookie、Token 和 Session 均不进入运营系统/);
-  assert.match(view, /http:\/\/127\.0\.0\.1:5791\/health/);
-  assert.match(view, /data-helper-status=\{helperStatus\.kind\}/);
-  assert.match(view, /业务范围与规范化后的完整业务内容都一致时返回 duplicate/);
-  assert.match(view, /A → B → C → P → M/);
-  assert.match(view, /商品推广报表/);
-  assert.match(view, /scheduleMetric: "11:00"/);
-  assert.doesNotMatch(view, /jackyun:[\s\S]*?scheduleMetric: "00:10"/);
-  assert.match(view, /scheduleTriggerLabel: "每天"/);
-  assert.match(view, /scheduleMetric: "10:00"/);
-  assert.match(view, /\{config\.scheduleMetric\} \{config\.scheduleTriggerLabel\}/);
-  assert.match(view, /辅助服务已就绪/);
-  assert.match(view, /payload\.tmallProfile !== "ready"/);
-  assert.doesNotMatch(view, /key === "tmall" && payload\.cookieSource !== "ready"/);
-  assert.match(view, /实际发布状态以 n8n 画布为准/);
-  assert.match(view, /document\.visibilityState === "hidden"/);
-  assert.match(view, /document\.addEventListener\("visibilitychange", onVisibilityChange\)/);
-  assert.match(view, /stableChecks >= 2 \? 15_000 : 5_000/);
-  assert.doesNotMatch(view, /setInterval\(\(\) => void check\(\), 5_000\)/);
+  assert.match(view, /<ImportChainRulesView/);
+  assert.match(view, /jd-promotion-cutmeat-daily/);
+  assert.match(view, /jd-promotion-equipment-daily/);
+  assert.doesNotMatch(view, /localhost:5678|<iframe|\.workflow\.json/);
 });
 
-test("n8n 工作流视图只在操作角色且 helper ready 时挂载可执行入口", async () => {
-  const [{ createElement }, { renderToStaticMarkup }, workflowView] = await Promise.all([
-    import("react"),
-    import("react-dom/server"),
-    import("../app/n8n-workflow-view"),
+test("所有角色的自动化中心均不挂载旧版执行入口", async () => {
+  const [{ createElement }, { renderToStaticMarkup }, { default: WorkflowView }] = await Promise.all([
+    import("react"), import("react-dom/server"), import("../app/n8n-workflow-view"),
   ]);
-  const {
-    default: N8nWorkflowView,
-    canManageN8nWorkflow,
-    shouldMountN8nWorkflowEditor,
-  } = workflowView;
-
-  const viewerHtml = renderToStaticMarkup(createElement(N8nWorkflowView, { currentUser: { role: "viewer" }, moduleView: "tmall", onModuleViewChange: () => undefined }));
-  const operatorHtml = renderToStaticMarkup(createElement(N8nWorkflowView, { currentUser: { role: "operator" }, moduleView: "tmall", onModuleViewChange: () => undefined }));
-
-  assert.doesNotMatch(viewerHtml, /吉客云导入系统/);
-  assert.match(viewerHtml, /天猫店铺数据导入/);
-  assert.match(viewerHtml, /京东多店铺商品数据统一下载与导入/);
-  assert.match(viewerHtml, /需要操作员或管理员权限/);
-  assert.doesNotMatch(viewerHtml, /<iframe/);
-  assert.equal(canManageN8nWorkflow("viewer"), false);
-  assert.equal(canManageN8nWorkflow("analyst"), false);
-  assert.equal(canManageN8nWorkflow("operator"), true);
-  assert.equal(canManageN8nWorkflow("admin"), true);
-  for (const helperKind of ["checking", "running", "cookie-missing", "offline"] as const) {
-    assert.equal(shouldMountN8nWorkflowEditor("operator", helperKind), false);
-    assert.equal(shouldMountN8nWorkflowEditor("admin", helperKind), false);
+  for (const role of ["viewer", "analyst", "operator", "admin"] as const) {
+    const html = renderToStaticMarkup(createElement(WorkflowView, {
+      currentUser: { role, roleLabel: role, email: "test@example.invalid", displayName: "测试" },
+      moduleView: "tmall", onModuleViewChange: () => undefined,
+    }));
+    assert.match(html, /天猫店铺数据导入/);
+    assert.match(html, /后端任务表/);
+    assert.doesNotMatch(html, /<iframe|localhost:5678|jd-promotion-equipment-daily/);
   }
-  assert.equal(shouldMountN8nWorkflowEditor("viewer", "ready"), false);
-  assert.equal(shouldMountN8nWorkflowEditor("analyst", "ready"), false);
-  assert.equal(shouldMountN8nWorkflowEditor("operator", "ready"), true);
-  assert.equal(shouldMountN8nWorkflowEditor("admin", "ready"), true);
-  assert.doesNotMatch(operatorHtml, /<iframe/);
-  assert.doesNotMatch(operatorHtml, /href="http:\/\/localhost:5678\/workflow\//);
-  assert.doesNotMatch(operatorHtml, /刷新画布|在 n8n 中打开/);
-  assert.match(operatorHtml, /data-helper-status="checking"/);
-  assert.match(operatorHtml, /执行门禁/);
 });

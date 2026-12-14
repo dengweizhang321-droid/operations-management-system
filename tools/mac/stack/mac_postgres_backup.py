@@ -200,6 +200,7 @@ def consistent_dump(output: Path) -> dict:
 
 def pg_restore_list(dump: Path) -> int:
     completed = subprocess.run([str(PG_BIN / "pg_restore"), "--list", str(dump)],
+                               env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800, check=False)
     if completed.returncode != 0:
         raise OperatorError("archive_list", "pg_restore --list 失败")
@@ -264,10 +265,12 @@ def preflight() -> dict:
 
 # ---------------------------------------------------------------- archive verification
 
-def read_archive(directory: Path, approved_sha: str | None = None, full: bool = True) -> dict:
+def read_archive(directory: Path, approved_sha: str | None = None, full: bool = True,
+                 *, imported: bool = False) -> dict:
     """完整复验一个恢复点；失败抛 OperatorError。"""
     directory = Path(directory)
-    if directory.parent != ARCHIVE_ROOT:
+    root = LAYOUT.runtime_dir / "backups/postgres-imports" if imported else ARCHIVE_ROOT
+    if directory.parent != root:
         raise OperatorError("verify", "备份目录不是固定根目录的直接子目录")
     assert_no_links(directory)
     if not directory.is_dir() or not BACKUP_ID_RE.match(directory.name):
@@ -392,6 +395,16 @@ def retention(new_dir: Path) -> dict:
 
 
 def action_backup(execute: bool) -> dict:
+    # A backup must not straddle a release. Never read the migration checkout's Git HEAD.
+    with (LAYOUT.runtime_dir / "mac-publish.lock").open("a") as publish:
+        try:
+            fcntl.flock(publish, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise OperatorError("lock", "正在发布，请稍后备份") from None
+        return _backup_locked(execute)
+
+
+def _backup_locked(execute: bool) -> dict:
     if not execute:
         raise OperatorError("request", "backup 需要 --execute")
     identity = preflight()
@@ -419,8 +432,15 @@ def action_backup(execute: bool) -> dict:
         entries = pg_restore_list(dump_path)
         if entries < 10:
             raise OperatorError("archive_list", "归档条目过少")
-        repo_head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, text=True, check=False).stdout.strip()
+        receipt = LAYOUT.runtime_dir / "MAC-PUBLISHED.json"
+        repo_head = None
+        try:
+            deployment = json.loads(receipt.read_text(encoding="utf-8"))
+            if (isinstance(deployment, dict) and deployment.get("status") == "deployed_and_ready"
+                    and re.fullmatch("[0-9a-f]{40}", str(deployment.get("commit", "")))):
+                repo_head = deployment["commit"]
+        except (OSError, ValueError):
+            pass  # Missing release evidence must never prevent a database backup.
         manifest = {
             "version": BACKUP_VERSION,
             "status": "completed",
@@ -434,6 +454,7 @@ def action_backup(execute: bool) -> dict:
                      "snapshotIdSha256": payload["snapshotIdSha256"]},
             "evidence": payload["evidence"],
             "software": {"platform": MAC_SOFTWARE_PLATFORM, "sourceRepoCommit": repo_head,
+                         "versionSource": "lastSuccessfulPublish" if repo_head else "unknown",
                          "operatorScriptSha256": sha256_file(Path(__file__).resolve()),
                          "evidenceToolSha256": sha256_file(EVIDENCE_TOOL),
                          "noKeyModuleSha256": sha256_file(NO_KEY_MODULE),

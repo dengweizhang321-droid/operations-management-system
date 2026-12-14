@@ -7,18 +7,18 @@ description: 自动执行京东商家后台商品 SKU 导出、下载和运营�
 
 ## 核心流程
 
-1. 确认店铺独立 profile 已登录京东商家后台，运营管理系统已启动；商品主数据日常使用普通有头 Chrome 后台隐藏并最小化运行，不使用 `HeadlessChrome`。
+1. 确认店铺独立 profile 已登录京东商家后台，运营管理系统已启动；Mac 使用注册表绑定的独立浏览器和端口，人工验证时才打开可见窗口。
    - 自动运行从 `about:blank` 启动，在唯一受控页导航前监听首屏 `queryValidProductList`；首屏成功并与页面总数一致才继续，禁止重复商品页和首屏后的额外“查询”。
-2. 在项目根目录 `D:\运营管理系统` 执行 `npm run jackyun:ware-export`。
+2. 在项目根目录执行 `npm run jackyun:ware-export`。
 3. 让脚本先执行商品查询，确认结果数大于 0；新版页面经“批量操作 → 导出查询商品 → SKU 导出”进入导出抽屉。
 4. 等待导出任务状态变为“已完成”，核对“成功：N”条。
-5. 只下载当前任务对应的文件，保存到 `outputs/jd-ware-export/downloads/`。
+5. 只下载当前任务对应的文件，保存到当前店铺注册表指定的 downloadDir。
 6. 下载验证成功后，将文件通过 `/api/netshop/import` 自动导入运营管理系统。
 7. 在运行审计 JSON 中记录任务 ID、下载路径、导入批次、行数和状态。
 
 ## 运行命令
 
-```powershell
+```sh
 # 创建新导出任务并自动下载、导入
 npm run jackyun:ware-export
 

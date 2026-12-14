@@ -119,9 +119,9 @@ export function validateSnapshot(name, manifest, digest) {
     }
 }
 function openPreview(port) {
-    if (!process.argv.includes("--open") || process.platform !== "win32")
+    if (!process.argv.includes("--open") || !["win32", "darwin"].includes(process.platform))
         return;
-    const chrome = [path.join(process.env.PROGRAMFILES ?? "C:/Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env.LOCALAPPDATA ?? "", "Google/Chrome/Application/chrome.exe")].find(existsSync);
+    const chrome = process.platform === "darwin" ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync) : [path.join(process.env.PROGRAMFILES ?? "C:/Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env.LOCALAPPDATA ?? "", "Google/Chrome/Application/chrome.exe")].find(existsSync);
     if (chrome)
         spawn(chrome, [`--user-data-dir=${path.join(runtime, "chrome-profile")}`, "--no-first-run", "--no-default-browser-check", `http://127.0.0.1:${port}/?module=inventory`], { detached: true, stdio: "ignore", windowsHide: true }).unref();
 }

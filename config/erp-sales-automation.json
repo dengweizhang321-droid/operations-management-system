@@ -8,7 +8,7 @@
     "pageName": "销售单明细账",
     "searchPlaceholder": "功能码/菜单名...",
     "salesFrameUrlContains": "/oms/order/order_detail_list.html",
-    "chromePath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "chromePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "profileDirectory": ".runtime/erp-sales-chrome-profile"
   },
   "outputDirectory": "outputs/erp-sales-automation",

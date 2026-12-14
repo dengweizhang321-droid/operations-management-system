@@ -110,7 +110,7 @@ def secret():
         except (OSError, ValueError, TypeError) as error:
             raise AiError("PiRunner 独立密钥文件无效", "service_unavailable", 503) from error
     if settings.DJANGO_ENVIRONMENT == "production":
-        raise AiError("生产 PiRunner 必须使用独立 DPAPI 密钥文件", "service_unavailable", 503)
+        raise AiError("生产 PiRunner 必须使用独立密钥文件", "service_unavailable", 503)
     value = os.getenv("PI_RUNNER_HMAC_SECRET", "")
     if not 32 <= len(value.encode()) <= 512:
         raise AiError("PiRunner 独立签名未配置", "service_unavailable", 503)

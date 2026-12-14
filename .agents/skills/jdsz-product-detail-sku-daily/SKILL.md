@@ -1,6 +1,6 @@
 ---
 name: jdsz-product-detail-sku-daily
-description: Download and verify JD Business Intelligence product-detail SKU daily data from jdsz.jd.com. Use when asked to fetch an operations-system missing date range, select SKU and a custom date interval, create or reuse a JD download-center task, prevent duplicate downloads, save the workbook to D:\谷歌浏览器, diagnose slow or stuck JD SKU downloads, or verify the downloaded XLSX date coverage.
+description: Download and verify JD Business Intelligence product-detail SKU daily data from jdsz.jd.com. Use when asked to fetch an operations-system missing date range, select SKU and a custom date interval, create or reuse a JD download-center task, prevent duplicate downloads, save the workbook to the selected store’s configured downloadDir, diagnose slow or stuck JD SKU downloads, or verify the downloaded XLSX date coverage.
 ---
 
 # 京东商智商品明细 SKU 日数据
@@ -9,7 +9,7 @@ description: Download and verify JD Business Intelligence product-detail SKU dai
 
 优先运行仓库内的确定性程序，不要重新手写浏览器步骤：
 
-```powershell
+```sh
 npm run jdsz:product-detail-export -- --start-date YYYY-MM-DD --end-date YYYY-MM-DD
 ```
 
@@ -62,7 +62,7 @@ npm run jdsz:product-detail-export -- --start-date YYYY-MM-DD --end-date YYYY-MM
 
 ## 文件落盘与重试
 
-以 `D:\谷歌浏览器` 的文件系统状态作为最终事实来源：
+以所选店铺注册表中指定下载目录的文件系统状态作为最终事实来源：
 
 - 匹配 `.xlsx` 出现且大小连续稳定时成功。
 - 匹配 `.crdownload` 存在时继续等待，不得再次点击。

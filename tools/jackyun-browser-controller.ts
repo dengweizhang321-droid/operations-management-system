@@ -17,6 +17,7 @@ import { readJsonFile, readJsonFileOr, writeJsonAtomic } from "../lib/jackyun/js
 import { jackyunModuleOrder, type JackyunModule } from "../lib/jackyun/post-download";
 import { assertJackyunSnapshotEvidence, jackyunCaptureDate, jackyunExportFirstPolicyVersion, jackyunExportOrder, type JackyunHistoricalSnapshotEvidence, type JackyunDateContext, jackyunDateContext, newJackyunDateContext } from "../lib/jackyun/run-contract";
 import { withJackyunRunLock } from "../lib/jackyun/run-lock";
+import { assertMacChromeOwner, authenticateMacVaultSession, getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
 import { readJackyunLoginConfig } from "../lib/jackyun/windows-dpapi";
 import { inspectJackyunLoginSurface, isJackyunLoginOrigin, submitJackyunDpapiLogin, verifyJackyunBrowserBinding, waitForJackyunDpapiSession } from "../lib/jackyun/dpapi-login";
 import { selectJackyunExportTask, type JackyunExportTaskBinding, type JackyunExportTaskRecord } from "../lib/jackyun/export-task";
@@ -1935,7 +1936,7 @@ async function runController(options: CliOptions) {
     || options.snapshotDate !== jackyunCaptureDate(new Date().toISOString(), options))) {
     throw new Error("先导出后导入协议的模块、策略或实际采集日无效。");
   }
-  const chromePath = options.chromePath ?? policy.browser.controller?.chromePath ?? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+  const chromePath = options.chromePath ?? policy.browser.controller?.chromePath ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   const profileDirectory = path.resolve(options.profileDirectory ?? policy.browser.controller?.profileDirectory ?? path.join(projectRoot, ".runtime", "jackyun-chrome-profile"));
   const port = options.debuggingPort ?? policy.browser.controller?.debuggingPort ?? 9223;
   const startUrl = policy.browser.controller?.startUrl ?? "https://web.jackyun.com/home/mainframe_web_horizontal.html";
@@ -1944,12 +1945,19 @@ async function runController(options: CliOptions) {
     || loginConfig.debuggingPort !== port || !isJackyunLoginOrigin(startUrl)) {
     throw new Error("waiting_login：登录策略与专用 Profile、端口或站点不一致。");
   }
+  const mac = loginConfig.loginMode === "macos_workflow_vault";
+  const key = loginConfig.vaultAccountKey ?? "jackyun";
+  if (mac && profileDirectory !== loginConfig.profileDirectory) throw new Error("waiting_login：Mac 目录不匹配。");
+  const before = mac ? await getMacVaultChromeStatus(key) : undefined;
+  if (before?.portOccupiedByOther) throw new Error("waiting_login：吉客云端口已被占用。");
+  if (before?.running) await assertMacChromeOwner(key, port, profileDirectory);
   const launchedBrowser = await launchDedicatedChrome({ executablePath: chromePath, profileDirectory, port, startUrl, headless: options.launchOnly ? false : options.headless });
+  const macPid = mac ? await assertMacChromeOwner(key, port, profileDirectory) : undefined;
   if (options.launchOnly) return { status: "chrome_ready", profileDirectory, port };
   const ownsBrowser = Boolean(launchedBrowser);
 
   return withOwnedControllerChromeCleanup(ownsBrowser, port, async () => {
-  await verifyJackyunBrowserBinding({ chromePath, profileDirectory, port });
+  if (!mac) await verifyJackyunBrowserBinding({ chromePath, profileDirectory, port });
   const loginBrowser = await connectPlaywrightBrowser(port);
   try {
     const candidates = loginBrowser.contexts().flatMap(context => context.pages())
@@ -1957,12 +1965,19 @@ async function runController(options: CliOptions) {
     if (candidates.length !== 1) throw new Error("waiting_login：专用浏览器的吉客云登录页面不唯一。");
     const page = candidates[0];
     if (page.url() === "about:blank") await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    const loginResult = await waitForJackyunDpapiSession({
+    const verified = await waitForJackyunDpapiSession({
       inspect: () => inspectJackyunLoginSurface(page, loginConfig.tenantId),
-      submit: () => submitJackyunDpapiLogin(page, loginConfig),
+      submit: async () => {
+        if (!mac) return submitJackyunDpapiLogin(page, loginConfig);
+        if (await assertMacChromeOwner(key, port, profileDirectory) !== macPid) throw new Error("waiting_login：浏览器已更换。");
+        const result = await authenticateMacVaultSession(key, { launchIfNeeded: false, signal: options.signal });
+        if (result.chromePort !== port) throw new Error("waiting_login：登录端口发生变化。");
+      },
       initialWaitMs: loginConfig.initialWaitMs, afterSubmitWaitMs: loginConfig.afterSubmitWaitMs,
       readOnly: options.checkLoginOnly, signal: options.signal,
     });
+    const loginResult = mac && verified.authentication === "windows_dpapi_credentials"
+      ? { ...verified, authentication: "macos_keychain_vault" } : verified;
     if (options.checkLoginOnly || options.authenticateOnly) return { ...loginResult, port, tenantVerified: loginResult.status === "authenticated" };
     console.log(JSON.stringify({ type: "jackyun_login", ...loginResult, tenantVerified: true }));
   } finally {
@@ -2740,7 +2755,10 @@ async function runController(options: CliOptions) {
       playwrightBrowser.close(),
     ]);
   }
-  });
+  }, mac ? async () => {
+    if (await assertMacChromeOwner(key, port, profileDirectory) !== macPid) return false;
+    return stopMacVaultChrome(key);
+  } : closeChromeBrowser);
 }
 
 if (path.resolve(process.argv[1] ?? "") === path.resolve(fileURLToPath(import.meta.url))) {

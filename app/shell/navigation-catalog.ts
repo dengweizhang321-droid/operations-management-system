@@ -23,7 +23,7 @@ export type ModuleKey = (typeof moduleKeys)[number];
 export const moduleViewCatalog = {
   n8n_workflows: {
     defaultView: "tmall",
-    views: ["tmall", "tmall_warehouse", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics"],
+    views: ["tmall", "tmall_warehouse", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics", "jd_customer_service", "jackyun"],
   },
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
@@ -110,6 +110,8 @@ export const moduleSubNavCatalog: {
     { view: "jd_promotion", label: "京东 AI 推广数据导入" },
     { view: "jd_promotion_cut_meat", label: "切肉机店 AI 推广导入" },
     { view: "jd_logistics", label: "京东物流导入" },
+    { view: "jd_customer_service", label: "京东客服导入" },
+    { view: "jackyun", label: "吉客云 ERP" },
   ],
   dashboard: [],
   shop: [

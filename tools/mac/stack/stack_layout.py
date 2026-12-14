@@ -151,6 +151,29 @@ class Layout:
         env[SUPPORT_DIR_ENV] = str(self.support_dir)
         return env
 
+    def approved_groups(self, role: str) -> str:
+        # A production profile alone must never widen any delivery audience.
+        path = self.support_dir / "weekly-groups.json"
+        if role not in {"workflow_reader", "workflow_writer"}:
+            return "测试群聊"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return "测试群聊"
+        except OSError:
+            return ""
+        try:
+            if path.is_symlink() or not path.is_file() or info.st_size > 65536:
+                return ""
+            groups = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        if (not isinstance(groups, list) or not 1 <= len(groups) <= 50 or
+                any(not isinstance(g, str) or not g.strip() or len(g) > 200
+                    or "," in g or not g.isprintable() for g in groups)):
+            return ""
+        return ",".join(g.strip() for g in groups)
+
     def require_running_copy(self) -> None:
         """Refuse to act on a dev checkout: only the running copy has the Mac venv."""
         if not self.venv_python.is_file():

@@ -776,6 +776,9 @@ def _allowed_dingtalk_groups() -> tuple[str, ...] | None:
         groups = tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
         if groups:
             return groups
+    if getattr(settings, "MAC_DEPLOYED", False):
+        # Missing or invalid launcher configuration must never open unrestricted delivery.
+        return ()
     if getattr(settings, "DJANGO_ENVIRONMENT", "development") == "production":
         return None
     return (APPROVED_DINGTALK_GROUP,)
@@ -799,7 +802,7 @@ def get_report_config() -> dict[str, object]:
         "deliveryMode": "png_drive_preview_by_bot",
         "targetGroupName": config.target_group_name,
         "robotName": config.robot_name,
-        "allowCustomGroup": allowed_groups is None or len(allowed_groups) > 1,
+        "allowCustomGroup": allowed_groups is None,
         "allowedGroups": list(allowed_groups) if allowed_groups is not None else None,
         "sendWeekday": int(config.send_weekday),
         "sendLocalTime": config.send_local_time.strftime("%H:%M"),
@@ -848,11 +851,17 @@ def update_report_config(payload: object, principal: Principal) -> dict[str, obj
         next_robot = str(values.get("robot_name", config.robot_name))
         if next_enabled and (not next_group or not next_robot):
             raise _error("启用周报前必须填写唯一的钉钉群名称和机器人名称")
-        if next_robot != APPROVED_DINGTALK_ROBOT:
+        # Allow a pure disable even when a migrated recipient has left the allowlist.
+        disabling = not next_enabled and all(
+            name == "enabled" or getattr(config, name) == value for name, value in values.items()
+        )
+        if not disabling and next_robot != APPROVED_DINGTALK_ROBOT:
             raise _error(f"新品周报只允许由“{APPROVED_DINGTALK_ROBOT}”发送")
-        if not _is_approved_dingtalk_group(next_group):
+        if not disabling and not _is_approved_dingtalk_group(next_group):
             allowed = _allowed_dingtalk_groups()
-            allowed_text = "、".join(f"“{name}”" for name in (allowed or (APPROVED_DINGTALK_GROUP,)))
+            if not allowed:
+                raise _error("周报目标群清单不可用，已暂停投递")
+            allowed_text = "、".join(f"“{name}”" for name in allowed)
             raise _error(f"当前环境的新品周报目标群仅允许：{allowed_text}")
         changed = False
         for key, value in values.items():
@@ -889,6 +898,11 @@ def claim_weekly_delivery(
     key = delivery_idempotency_key(report, config)
     with transaction.atomic():
         lock_active_authority()
+        active = NewProductWeeklyReportConfig.objects.select_for_update().get(id=1)
+        if (not active.enabled or active.version != config.version or active.target_group_name != config.target_group_name
+                or active.robot_name != APPROVED_DINGTALK_ROBOT or active.robot_name != config.robot_name
+                or not _is_approved_dingtalk_group(active.target_group_name)):
+            raise _error("周报已停用、配置已变化或目标群未获批准")
         existing = NewProductWeeklyDelivery.objects.select_for_update().filter(idempotency_key=key).first()
         if existing is not None:
             return existing, False

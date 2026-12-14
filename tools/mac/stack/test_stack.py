@@ -238,7 +238,7 @@ class VerifyStackTests(TreeCase):
         self.assertEqual(env["HOME"], str(self.tree.home))
         self.assertEqual(env["DJANGO_SECRET_KEY"], CTX["django_secret"])
         self.assertEqual(env["TERUISI_DJANGO_INTERNAL_SECRET"], CTX["internal_secret"])
-        self.assertEqual(env["TERUISI_DJANGO_ENVIRONMENT"], "development")
+        self.assertEqual(env["TERUISI_DJANGO_ENVIRONMENT"], "production")
         self.assertEqual(env["DJANGO_DEBUG"], "false")
         self.assertEqual(env["TERUISI_DJANGO_PROCESS_ROLE"], "reader")
         self.assertEqual(env["TERUISI_DJANGO_EXPECT_READ_ONLY"], "true")
@@ -526,6 +526,7 @@ class StartWorkerTests(WorkerCase):
         self.addCleanup(django.kill)
         self.vs.save_pids({"django": {"x": {"pid": django.pid}}})
         with patch.object(self.vs, "load_ai_runtime", side_effect=RuntimeError("offline")), \
+                patch.object(self.vs, "django_owned", return_value=True), \
                 patch.object(self.vs, "pid_alive", side_effect=lambda pid: django.poll() is None), \
                 self.assertRaisesRegex(RuntimeError, "已被其他进程占用"):
             self.vs.stop_stack()
@@ -631,24 +632,33 @@ class PublishTests(TreeCase):
         sync.assert_not_called()
         self.assertTrue(self.stack_lock_free())
 
-    def test_receipt_tells_a_skipped_helper_restart(self):
+    def test_missing_helper_restart_keeps_the_previous_receipt(self):
         for rel, restarted in (("tools/a.ts", True), ("tools/b.ts", False)):
             (self.tree.outer / "tools").mkdir(exist_ok=True)
             (self.tree.outer / rel).write_text("x", encoding="utf-8")
             git(self.tree.outer, "add", "-A")
             git(self.tree.outer, "commit", "-qm", rel)
             self.helper_restarted = restarted
+            if not restarted:
+                previous = self.pub.PUBLISHED_RECEIPT.read_bytes()
+                with self.assertRaises(RuntimeError):
+                    self.publish()
+                self.assertEqual(self.pub.PUBLISHED_RECEIPT.read_bytes(), previous)
+                continue
             self.publish()
             receipt = json.loads(self.pub.PUBLISHED_RECEIPT.read_text(encoding="utf-8"))
-            with self.subTest(restarted=restarted):
-                self.assertEqual("helper_5791" in receipt["restarted"], restarted)
-                self.assertEqual(receipt["restartSkipped"], [] if restarted else ["helper_5791"])
+            self.assertIn("helper_5791", receipt["restarted"])
+            self.assertEqual(receipt["restartSkipped"], [])
 
     def test_helper_restart_reports_whether_it_happened(self):
         for idle in (True, False):
-            with patch.object(self.pub, "check_helper_idle", return_value=(idle, "x")), \
-                    patch.object(self.pub.subprocess, "run") as run, patch.object(self.pub.time, "sleep"):
-                self.assertIs(self.pub.restart_helper_if_idle(), idle)
+            with patch.object(self.pub, "check_helper_idle", return_value=(idle, "idle")), \
+                    patch.object(self.pub.subprocess, "run") as run, patch.object(self.pub, "wait_until", return_value=True):
+                if idle:
+                    self.assertTrue(self.pub.restart_helper_if_idle("a" * 32))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        self.pub.restart_helper_if_idle("a" * 32)
             self.assertEqual(run.called, idle)
 
     def test_django_restart_waits_for_the_ports_and_stops_the_worker_first(self):
@@ -657,12 +667,14 @@ class PublishTests(TreeCase):
         events = []
         answers = iter([True, True, False])
         with patch.object(stack_process.FrontendWorker, "stop", side_effect=lambda pid: events.append(("worker", pid)) or []), \
+                patch.object(self.pub, "django_owned", return_value=True), \
                 patch.object(self.pub.os, "kill", side_effect=lambda pid, sig: events.append(("django", pid))), \
                 patch.object(self.pub, "is_port_listening", side_effect=lambda port: next(answers)), \
                 patch.object(self.pub, "start_stack", side_effect=lambda: events.append(("start", next(answers, "free")))):
             self.pub.restart_django_and_worker()
         self.assertEqual(events, [("worker", 222), ("django", 111), ("start", "free")])
-        with patch.object(self.pub.os, "kill"), patch.object(self.pub, "is_port_listening", return_value=True), \
+        with patch.object(self.pub, "django_owned", return_value=True), patch.object(self.pub.os, "kill"), \
+                patch.object(self.pub, "is_port_listening", return_value=True), \
                 patch.object(self.pub, "DJANGO_STOP_SECONDS", 0), patch.object(self.pub, "start_stack") as start, \
                 self.assertRaisesRegex(RuntimeError, "未释放"):
             self.pub.restart_django_and_worker(keep_worker=True)
@@ -795,8 +807,8 @@ class PublishTests(TreeCase):
 
     def test_helper_restart_passes_resolved_roots(self):
         with patch.object(self.pub, "check_helper_idle", return_value=(True, "idle")), \
-                patch.object(self.pub.subprocess, "run") as run, patch.object(self.pub.time, "sleep"):
-            self.pub.restart_helper_if_idle()
+                patch.object(self.pub.subprocess, "run") as run, patch.object(self.pub, "wait_until", return_value=True):
+            self.pub.restart_helper_if_idle("a" * 32)
         for call in run.call_args_list:
             self.assertEqual(call.kwargs["env"]["TERUISI_MAC_APP_ROOT"], str(self.tree.app))
             self.assertEqual(call.args[0][1], str(self.pub.AUTOIMPORT_HELPER_SCRIPT))

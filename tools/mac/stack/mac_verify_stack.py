@@ -24,7 +24,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, is_port_listening  # noqa: E402
+from stack_process import FrontendWorker, django_owned, is_port_listening  # noqa: E402
 
 os.umask(0o077)
 
@@ -254,8 +254,21 @@ def ensure_ai_runtime(ctx: dict, restart_worker: bool = False, light: bool = Fal
             return True
         lima = rt.Lima()
         if light and not restart_worker and rt.tunnel_owned() and (not rt.pi_configured() or rt.pi_worker_owned()):
-            if rt.pi_configured():
-                rt.lima_control.pi_control("probe", rt.PI_CONFIG, rt.PI_KEY, lima)
+            def probe():
+                if rt.pi_configured():
+                    rt.lima_control.pi_control("probe", rt.PI_CONFIG, rt.PI_KEY, lima)
+                if rt.pandas_configured():
+                    rt.lima_control.pandas_control("probe", rt.PANDAS_CONFIG, rt.PANDAS_KEY, lima)
+
+            try:
+                probe()
+            except ValueError as exc:
+                # Recheck read-only readiness only. Never replay a user job.
+                if (str(exc) != "invalid_runner_response"
+                        or abs(rt.clock_drift(lima)) <= rt.MAX_CLOCK_DRIFT_SECONDS):
+                    raise
+                rt.preflight(lima)
+                probe()
             return True
         state = lima.status()
         if not state:
@@ -307,7 +320,9 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUTF8": "1",
         "DJANGO_SETTINGS_MODULE": "teruisi_backend.settings",
-        "TERUISI_DJANGO_ENVIRONMENT": "development",
+        "TERUISI_MAC_RUNTIME": str(RUNTIME_DIR),
+        "TERUISI_DJANGO_ENVIRONMENT": "production",
+        "TERUISI_DINGTALK_ALLOWED_GROUPS": LAYOUT.approved_groups(process_role),
         "DJANGO_DEBUG": "false",
         "DJANGO_ALLOWED_HOSTS": "127.0.0.1,localhost",
         "DJANGO_SECRET_KEY": django_secret,
@@ -340,6 +355,10 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         op_epoch, op_cutover = authorities["WORKFLOW_OPERATIONS"]
         env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_AUTHORITY_EPOCH"] = op_epoch
         env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_CUTOVER_ID"] = op_cutover
+    if process_role in {"access_control_reader", "access_control_writer"}:
+        env["TERUISI_MAC_SUPPORT_DIR"] = str(LAYOUT.support_dir)
+        if os.getenv(stack_layout.CONFIG_ENV):
+            env[stack_layout.CONFIG_ENV] = os.environ[stack_layout.CONFIG_ENV]
     if process_role == "inventory_writer":
         # 仅库存写服务开放钉钉备货表同步与备货群消息；其他服务仍保持外部发送关闭。
         env["TERUISI_DWS_NODE_PATH"] = str(NODE_BIN)
@@ -360,6 +379,7 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
 
 
 def start_stack() -> None:
+    (RUNTIME_DIR / "run").mkdir(mode=0o700, parents=True, exist_ok=True)
     ensure_postgres_running()
     stop_conflicting_old_sqlite_dev_ports()
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -394,7 +414,7 @@ def start_stack() -> None:
         args = [
             str(VENV_PYTHON), "-m", "waitress",
             f"--listen=127.0.0.1:{port}",
-            "--threads=4",
+            "--threads=12" if name == "ai.writer" else "--threads=4",
             "--connection-limit=40",
             "--channel-timeout=35",
             f"--ident=teruisi-mac-{process_role}",
@@ -506,7 +526,7 @@ def stop_stack(with_postgres: bool = False) -> None:
 
     for name, rec in records.get("django", {}).items():
         pid = rec["pid"]
-        if pid_alive(pid):
+        if django_owned(rec, BACKEND):
             try:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
