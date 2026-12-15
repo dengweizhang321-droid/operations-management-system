@@ -235,11 +235,10 @@ const AGENT_STARTER_CHIPS: { icon: AiIconName; label: string; prompt: string }[]
   { icon: "box", label: "排查广东仓缺货 SKU", prompt: "核对广东仓近 14 天动销与可售天数，列出紧急补货清单" },
   { icon: "chart", label: "诊断旗舰店推广投入", prompt: "针对京东重点旗舰店近 7 天推广花费与投产比做分 SKU 诊断" },
 ];
-type AgentPermissionChoice = "plan" | "execute" | "full_access";
+type AgentPermissionChoice = "plan" | "execute";
 const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   plan: "先计划后执行",
   execute: "授权内自动执行",
-  full_access: "完全访问权限",
 };
 
 export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
@@ -318,6 +317,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const transferToken = useRef(0);
   const artifactWrite = useRef<boolean | undefined>(undefined);
   const [fileIssues, setFileIssues] = useState<string[]>([]);
+  const [largeFileSuggestion, setLargeFileSuggestion] = useState<{ fileName: string; sizeBytes: number } | null>(null);
   const reportFileIssue = useCallback((message: string) => {
     setFileIssues(items => [...items.filter(item => item !== message), message].slice(-16));
   }, []);
@@ -1094,9 +1094,15 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   }, [copiedSeq]);
   useEffect(() => {
     if (!previewImage) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setPreviewImage(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPreviewImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [previewImage]);
 
   const allowChunks = detail ? detail.session.engine === "codex" && detail.artifactWrite === true
@@ -1143,7 +1149,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         return;
       }
     } else {
-      if (file.size > 512 * 1024) { reportFileIssue(`“${fileName}” · 单个附件不能超过 512 KiB。`); return; }
+      if (file.size > 512 * 1024) {
+        setLargeFileSuggestion({ fileName, sizeBytes: file.size });
+        reportFileIssue(`“${fileName}” · 单个附件不能超过 512 KiB；如需上传 ≤ 20 MiB 大文件，请切换至 Codex 大文件工作区。`);
+        return;
+      }
       const bytes = new Uint8Array(await file.arrayBuffer());
       base64 = bytesToBase64(bytes);
     }
@@ -1248,10 +1258,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   useEffect(() => {
     if (!detailsOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) setDetailsOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDetailsOpen(false);
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [detailsOpen]);
   const openSection = (name: "mode" | "thinking") => {
     setDetailsOpen(true);
@@ -1319,10 +1333,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     // status arrives, fall straight to "execute" instead of briefly showing
     // agentPermPref's own default ("先计划后执行") for an option that isn't
     // in the list.
-    ? (isCodexSession ? (agentPermPref === "full_access" ? "full_access" : "execute") : agentPermPref)
+    ? (isCodexSession ? "execute" : agentPermPref)
     : status.mode === "plan"
       ? "plan"
-      : (agentPermPref === "full_access" ? "full_access" : "execute");
+      : "execute";
   const modeValue = status?.transition && status.transition !== "stable" ? "切换中" : AGENT_PERM_LABELS[effectivePerm];
   // G4/G5 (coordinator review): mirrors the two backend rejections exactly
   // -- pi_native.authorize()'s plan-mode gate (kind="business") blocks these
@@ -1385,7 +1399,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         ? "已连接"
         : status.workspaceStatus;
 
-  const permissionControl = <ComposerPopover label="权限" value={modeValue} icon={<Icon name="shield" />} disabled={!writable} title={`智能体执行权限：${modeValue}`} align="left" compactLabel active={effectivePerm === "full_access"} wide>
+  const permissionControl = <ComposerPopover label="权限" value={modeValue} icon={<Icon name="shield" />} disabled={!writable} title={`智能体执行权限：${modeValue}`} align="left" compactLabel active={effectivePerm === "execute"} wide>
     {close => <>
       <h4>智能体执行权限</h4>
       <ComposerOptions
@@ -1394,20 +1408,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         options={[
           // Codex sessions are fixed to execute (contract 5.2): no plan mode.
           ...(isCodexSession ? [] : [{ value: "plan", label: "先计划后执行", hint: "先生成可执行计划，经您确认后再执行", disabled: Boolean(status?.mode && status.transition !== "stable") }]),
-          { value: "execute", label: "授权内自动执行", hint: "在账号授权范围内执行已批准步骤" },
-          { value: "full_access", label: "完全访问权限", hint: "自动规划并连续执行文件、分析与多步工具调用，无需逐步确认" },
+          { value: "execute", label: "授权内自动执行", hint: "在当前账号授权范围内自动执行只读分析、文件与工具步骤；业务写操作仍须逐笔预览确认", disabled: Boolean(status?.mode && status.transition !== "stable") },
         ]}
         onSelect={value => {
           const next = value as AgentPermissionChoice;
           setAgentPermPref(next);
-          if (status && next === "plan" && status.mode !== "plan") {
-            void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
+          if (status && next !== status.mode && status.transition === "stable") {
+            void workspaceRef.current?.submit("mode_set", { mode: next, modeRevision: status.modeRevision, treeVersion: status.treeVersion });
           }
           close();
         }}
       />
       <div className="ai-composer-pop-foot">
-        <span>所有模式均在当前账号授权范围内执行</span>
+        <span>所有模式均受服务端权限校验，业务写操作须二次确认</span>
       </div>
     </>}
   </ComposerPopover>;
@@ -1636,6 +1649,32 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         {detail && (!shared || detail.session.shopSelection) && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle ai-pi-loaded-skills" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
         {error && <div className="ai-workbench-feedback is-error" role="alert">{error}</div>}
+        {largeFileSuggestion && (
+          <div className="ai-large-file-guide" role="status">
+            <span>
+              文件「{largeFileSuggestion.fileName}」（{formatAttachmentSize(largeFileSuggestion.sizeBytes)}）超过标准 Pi 512 KiB 单文件上限。可一键切换至 Codex 大文件工作区（支持原件分片上传，单文件 ≤ 20 MiB）。
+            </span>
+            <span className="ai-large-file-guide-actions">
+              <button
+                type="button"
+                className="ai-vision-switch-btn"
+                disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")}
+                onClick={() => {
+                  setLargeFileSuggestion(null);
+                  setNewSessionEngine("codex");
+                  if (detail) {
+                    void createSession("codex");
+                  } else {
+                    setNotice("已切换至 Codex 大文件工作区（支持 ≤ 20 MiB），请重新选择或拖入该文件。");
+                  }
+                }}
+              >
+                切换到大文件工作区（Codex，≤ 20 MiB）
+              </button>
+              <button type="button" className="ai-workbench-text" onClick={() => setLargeFileSuggestion(null)}>关闭</button>
+            </span>
+          </div>
+        )}
         {syncError && <div className="ai-workbench-feedback is-error" role="alert">{syncError} <button type="button" className="ai-workbench-text" onClick={reconnect}>重新连接</button></div>}
         {streamNotice && !syncError && isCodexSession && active && inView && !frozen && <div className="ai-workbench-feedback" role="status">
           {streamNotice}，已切换为定时刷新。<button type="button" className="ai-workbench-text" onClick={reconnect}>重试实时同步</button>

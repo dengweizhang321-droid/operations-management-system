@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { scheduleErrorLabel } from "@/lib/ai/schedule-presentation";
+import { consumeSchedulePrefillDraft, formatScheduleWeekday } from "@/lib/ai/ux-helpers";
 import { ThinkingControl } from "./ai-composer-controls";
 
 type Schedule = { id: string; name: string; prompt: string; cadence: "daily" | "weekly" | "monthly"; hour: number; minute: number; day: number;
@@ -110,6 +111,13 @@ export default function AiDingTalkSchedulesView() {
   }, []);
   useEffect(() => { void load(); return () => { controller.current?.abort(); }; }, [load]);
   useEffect(() => {
+    const prefill = consumeSchedulePrefillDraft();
+    if (!prefill) return;
+    setDraft(current => ({ ...empty(), ...current, name: prefill.name, prompt: prefill.prompt, contentType: "text", enabled: false }));
+    setEditing(true);
+    setNotice("已带入对话中的分析指令，请核对推送时间、目标与执行账号后保存。");
+  }, []);
+  useEffect(() => {
     if (!editing || draft.contentType !== "text" || !draft.thinkingLevel) return;
     const resolved = models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id));
     const supported = (resolved?.supportedThinkingLevels ?? []).filter(level => level !== "off");
@@ -141,7 +149,7 @@ export default function AiDingTalkSchedulesView() {
     <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送只读 AI 结果、指定系统页面截图或已复核的 Excel 报告。截图和文件由机器人身份发送；创建任务不会直接发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
     {(error || notice) && <p role={error ? "alert" : "status"} className={error ? "ai-ding-error" : "ai-ding-notice"}>{error || notice}</p>}
     <div className="ai-ding-table-wrap"><table><thead><tr><th>名称</th><th>周期</th><th>执行内容</th><th>推送到</th><th>状态</th><th>下次执行</th><th>最近执行</th><th>操作</th></tr></thead><tbody>
-      {items.map(item => { const latest = runs.find(run => run.scheduleId === item.id); return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每周${item.day}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : item.prompt}</td><td>{item.targetType === "group" ? groups.find(g => g.id === item.targetId)?.name || item.targetId : `本人 · ${item.targetId}`}</td><td>{item.enabled ? "启用" : "停用"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>; })}
+      {items.map(item => { const latest = runs.find(run => run.scheduleId === item.id); return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : item.prompt}</td><td>{item.targetType === "group" ? groups.find(g => g.id === item.targetId)?.name || item.targetId : `本人 · ${item.targetId}`}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>; })}
       {!items.length && <tr><td colSpan={8}>暂无定时任务；新增后默认停用，请核对目标和执行账号再启用。</td></tr>}
     </tbody></table></div>
     {editing && <div className="ai-ding-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setEditing(false); }}><div className="ai-ding-modal" role="dialog" aria-modal="true" aria-label={draft.id ? "编辑定时任务" : "新增定时任务"}>
@@ -160,11 +168,19 @@ export default function AiDingTalkSchedulesView() {
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>附带文案（可选）</span><textarea maxLength={4000} rows={4} placeholder="例如：新品周销量趋势数据" value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>每次将这段原文和最新完整截图合并为一条图文消息，标题在上、图片在下；留空只发图片。这里填写要发送的文案，不执行 AI 分析指令。编辑保存后从下一次执行生效。</small></label>}
         {draft.contentType === "report_file" && <label className="ai-form-wide"><span>报告文件</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择已复核报告</option>{draft.sourceRef && !reports.some(r => r.id === draft.sourceRef) && <option value={draft.sourceRef}>{draft.sourceRef}（不在最近 50 条列表中）</option>}{reports.map(report => <option key={report.id} value={report.id}>{report.name} · {report.id}</option>)}</select><small>每次发送从该报告已保存的证据生成 Excel；报告必须仍归任务创建人所有。</small></label>}
         <label><span>周期</span><select value={draft.cadence} onChange={e => setDraft({ ...draft, cadence: e.target.value as Draft["cadence"], day: 1 })}><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月（1–28日）</option></select></label>
-        {draft.cadence !== "daily" && <label><span>{draft.cadence === "weekly" ? "星期（1=周一）" : "日期（1–28）"}</span><input type="number" min={1} max={draft.cadence === "weekly" ? 7 : 28} value={draft.day} onChange={e => setDraft({ ...draft, day: Number(e.target.value) })} /></label>}
+        {draft.cadence === "weekly" && (
+          <label>
+            <span>星期</span>
+            <select value={draft.day} onChange={e => setDraft({ ...draft, day: Number(e.target.value) })}>
+              {[1, 2, 3, 4, 5, 6, 7].map(d => <option key={d} value={d}>{formatScheduleWeekday(d)}</option>)}
+            </select>
+          </label>
+        )}
+        {draft.cadence === "monthly" && <label><span>日期（1–28）</span><input type="number" min={1} max={28} value={draft.day} onChange={e => setDraft({ ...draft, day: Number(e.target.value) })} /></label>}
         <label><span>小时 · 上海时间</span><input type="number" min={0} max={23} value={draft.hour} onChange={e => setDraft({ ...draft, hour: Number(e.target.value) })} /></label>
         <label><span>分钟</span><input type="number" min={0} max={59} value={draft.minute} onChange={e => setDraft({ ...draft, minute: Number(e.target.value) })} /></label>
         <label><span>投递目标</span><select value={draft.targetType} onChange={e => setDraft({ ...draft, targetType: e.target.value as Draft["targetType"], targetId: e.target.value === "person" ? draft.senderId : "" })}><option value="person">执行账号本人私聊</option><option value="group">已批准的钉钉群</option></select></label>
-        {draft.targetType === "group" && <label><span>目标群</span><select required value={draft.targetId} onChange={e => setDraft({ ...draft, targetId: e.target.value })}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select></label>}
+        {draft.targetType === "group" && <label><span>目标群</span><select required value={draft.targetId} onChange={e => setDraft({ ...draft, targetId: e.target.value })}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=workflow&view=launch-followup">运营事务 → 钉钉群配置</a> 添加并启用机器人对话群。</small>}</label>}
         <label className="ai-form-wide"><span>执行账号 staffId（必须已绑定系统账号）</span><input required maxLength={160} value={draft.senderId} onChange={e => setDraft({ ...draft, senderId: e.target.value, targetId: draft.targetType === "person" ? e.target.value : draft.targetId })} /><small>文字任务按此人的现行权限查询。截图和报告要求该账号为创建任务的无范围限制管理员；个人投递仅发给该账号本人。</small></label>
         <label className="ai-check-field"><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用定时执行</span></label>
         <div className="ai-form-actions"><button type="button" className="secondary-button" onClick={() => setEditing(false)}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存任务"}</button></div>

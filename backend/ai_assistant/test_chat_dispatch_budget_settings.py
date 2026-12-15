@@ -77,12 +77,12 @@ class DispatchBudgetEnvTests(TestCase):
 
     def test_unlimited_per_owner_skips_its_count_queries(self):
         # With an explicit, positive per-owner ceiling, dispatch_budget issues
-        # three extra owner-scoped COUNT queries (chat/agent/auxiliary) beyond
+        # four extra owner-scoped COUNT queries (chat/agent/auxiliary/pi) beyond
         # the global and per-model checks. Unlimited (the default) must skip
         # computing them entirely, not just skip comparing against a ceiling.
         with clean_env(**{O: "10"}):
-            with self.assertNumQueries(9):
+            with self.assertNumQueries(12):
                 chat.dispatch_budget("owner@example.test", "model-1")
         with clean_env():
-            with self.assertNumQueries(6):
+            with self.assertNumQueries(8):
                 chat.dispatch_budget("owner@example.test", "model-1")

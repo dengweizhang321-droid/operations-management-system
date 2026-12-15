@@ -198,6 +198,9 @@ def commit_provider_send(check_budget=None):
         commit(check_budget)
 
 
+_CANCEL_WATCH_INTERVAL_SECONDS = 0.75
+
+
 class _SocketCancellationWatch:
     def __init__(self, current_socket, check, scope, timeout):
         self.current_socket, self.check, self.scope, self.timeout = current_socket, check, scope, timeout
@@ -242,7 +245,7 @@ class _SocketCancellationWatch:
                         if not self.stopped.is_set():
                             self.admitted = True
                         self.ready.set()
-                    while not self.stopped.wait(.25):
+                    while not self.stopped.wait(_CANCEL_WATCH_INTERVAL_SECONDS):
                         self.check()
                 except Exception as error:
                     self._fail(error, "cancel_check" if self.admitted else "cancel_preflight")

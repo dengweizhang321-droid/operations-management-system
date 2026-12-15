@@ -739,6 +739,15 @@ export default function Home() {
             open={aiPanelOpen} fullPage={active === "ai" && activeModuleView === "assistant"}
             onClose={closeAiPanel} prompt={aiContextPrompt} promptModule={aiPageContext?.module} promptId={aiPromptId}
             onAiViewChange={selectModuleView}
+            onOpenFullWorkspace={(targetMode) => {
+              if (targetMode === "agent" && currentUser?.email) {
+                try { localStorage.setItem(`ai-conversation-mode:${currentUser.email}`, "agent"); } catch { /* ignore */ }
+              } else if (targetMode === "chat" && currentUser?.email) {
+                try { localStorage.setItem(`ai-conversation-mode:${currentUser.email}`, "chat"); } catch { /* ignore */ }
+              }
+              closeAiPanel();
+              selectModule("ai", undefined, "assistant");
+            }}
           /> : isAiChat && (
             !authReady || !shellLocationReady ? (
               <ModuleLoadingState title="正在打开 AI 对话">正在校验登录状态与会话工作区…</ModuleLoadingState>

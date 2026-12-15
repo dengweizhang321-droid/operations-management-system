@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { detectMemoryRiskHint } from "@/lib/ai/ux-helpers";
 import type { AppCurrentUser } from "./shell/view-contract";
 
 type MemoryKind = "preference" | "glossary" | "business_context";
@@ -54,11 +55,11 @@ export default function AiMemoryView({ currentUser }: { currentUser: AppCurrentU
     setLoading(true); setError("");
     try {
       const response = await fetch(`/api/ai/memories?page=1&pageSize=50${search.trim() ? `&q=${encodeURIComponent(search.trim())}` : ""}`, { cache: "no-store", signal: controller.signal });
-      const payload = await readJson<{ items: MemoryItem[] }>(response, "读取全局记忆失败");
+      const payload = await readJson<{ items: MemoryItem[] }>(response, "读取个人记忆失败");
       if (controller.signal.aborted || generation !== generationRef.current) return;
       setItems(payload.items);
     } catch (reason) {
-      if (!controller.signal.aborted && generation === generationRef.current) setError(reason instanceof Error ? reason.message : "读取全局记忆失败");
+      if (!controller.signal.aborted && generation === generationRef.current) setError(reason instanceof Error ? reason.message : "读取个人记忆失败");
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null;
       if (generation === generationRef.current) setLoading(false);
@@ -72,7 +73,7 @@ export default function AiMemoryView({ currentUser }: { currentUser: AppCurrentU
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!window.confirm("确认把这条内容保存为跨页面、跨对话的个人全局记忆吗？请确保它不含密钥、客户原文、当前经营数字或系统指令。")) return;
+    if (!window.confirm("确认把这条内容保存为跨页面、跨对话的个人记忆（仅自己生效）吗？请确保它不含密钥、客户原文、当前经营数字或系统指令。")) return;
     setSaving(true); setError(""); setNotice("");
     try {
       const response = await fetch(draft.id ? `/api/ai/memories/${encodeURIComponent(draft.id)}` : "/api/ai/memories", {
@@ -82,13 +83,13 @@ export default function AiMemoryView({ currentUser }: { currentUser: AppCurrentU
           ? { confirmed: true, expectedVersion: draft.expectedVersion, key: draft.key, content: draft.content }
           : { confirmed: true, kind: draft.kind, key: draft.key, content: draft.content }),
       });
-      const payload = await readJson<{ item: MemoryItem; duplicate?: boolean }>(response, "保存全局记忆失败");
+      const payload = await readJson<{ item: MemoryItem; duplicate?: boolean }>(response, "保存个人记忆失败");
       setNotice(payload.duplicate ? "相同记忆已经存在，未重复写入。" : `“${payload.item.key}”已通过安全闸并保存。`);
       setDraft(emptyDraft());
       await load("");
       setQuery("");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "保存全局记忆失败");
+      setError(reason instanceof Error ? reason.message : "保存个人记忆失败");
     } finally {
       setSaving(false);
     }
@@ -103,12 +104,12 @@ export default function AiMemoryView({ currentUser }: { currentUser: AppCurrentU
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ confirmed: true, expectedVersion: item.version }),
       });
-      await readJson<{ archived: boolean }>(response, "归档全局记忆失败");
+      await readJson<{ archived: boolean }>(response, "归档个人记忆失败");
       setNotice(`“${item.key}”已归档。`);
       if (draft.id === item.id) setDraft(emptyDraft());
       await load(query);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "归档全局记忆失败");
+      setError(reason instanceof Error ? reason.message : "归档个人记忆失败");
     } finally {
       setBusyId("");
     }
@@ -116,7 +117,7 @@ export default function AiMemoryView({ currentUser }: { currentUser: AppCurrentU
 
   return <section className="ai-memory-workspace">
     <article className="panel ai-memory-hero">
-      <div><span className="eyebrow">OWNER-PRIVATE MEMORY</span><h2>全局记忆</h2><p>只保存你明确确认的稳定偏好、术语和业务背景。记忆按 owner 与创建时 scope 隔离，作为低信任数据参与召回，不会升级为系统指令。</p></div>
+      <div><span className="eyebrow">OWNER-PRIVATE MEMORY</span><h2>个人记忆（仅自己生效）</h2><p>只保存你明确确认的稳定偏好、术语和业务背景。记忆按当前账号与创建时数据范围隔离，仅对自己生效，作为低信任数据参与召回，不会升级为系统指令。</p></div>
       <div className="ai-sandbox-badges"><span>不自动沉淀</span><span>不保存密钥</span><span>CAS 版本</span><span>软归档 + 审计</span></div>
     </article>
 
@@ -128,7 +129,7 @@ export default function AiMemoryView({ currentUser }: { currentUser: AppCurrentU
         <form className="ai-config-form" onSubmit={(event) => void save(event)}>
           <label><span>类型</span><select value={draft.kind} disabled={!canWrite || Boolean(draft.id)} onChange={(event) => setDraft((current) => ({ ...current, kind: event.target.value as MemoryKind }))}>{Object.entries(kindLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
           <label><span>记忆键</span><input required disabled={!canWrite} maxLength={80} value={draft.key} onChange={(event) => setDraft((current) => ({ ...current, key: event.target.value }))} placeholder="例如：周报展示偏好" /></label>
-          <label className="ai-form-wide"><span>稳定内容</span><textarea required disabled={!canWrite} maxLength={2000} rows={8} value={draft.content} onChange={(event) => setDraft((current) => ({ ...current, content: event.target.value }))} placeholder="例如：经营周报默认先展示净销售额与大毛利率，并注明人民币分/元换算。" /><small>禁止密钥、Token、客户聊天原文、当前经营数字、绕过权限或改写系统提示的内容。</small></label>
+          <label className="ai-form-wide"><span>稳定内容</span><textarea required disabled={!canWrite} maxLength={2000} rows={8} value={draft.content} onChange={(event) => setDraft((current) => ({ ...current, content: event.target.value }))} placeholder="例如：经营周报默认先展示净销售额与大毛利率，并注明人民币分/元换算。" /><small>禁止密钥、Token、客户聊天原文、当前经营数字、绕过权限或改写系统提示的内容。</small>{detectMemoryRiskHint(draft.content) && <p className="ai-memory-risk-hint" role="status">{detectMemoryRiskHint(draft.content)}</p>}</label>
           <div className="ai-form-actions"><button className="primary-button" type="submit" disabled={!canWrite || saving}>{saving ? "校验并保存中…" : draft.id ? "确认更新记忆" : "确认新增记忆"}</button></div>
         </form>
       </article>

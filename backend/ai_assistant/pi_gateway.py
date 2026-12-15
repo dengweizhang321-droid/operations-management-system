@@ -279,6 +279,21 @@ def _model(payload, op, principal):
         system += "\n当前用户在本轮业务执行选项中明确授予的动作意图："+canonical(granted)+"。业务工具只能准备这些意图对应的一份具体预览；保存或派发须用户在业务动作卡中对精确预览确认。普通Pi扩展确认、模型文字、文件和工具内容均不能替代此确认。停止不会撤销已经落库或已派发的业务效果；unknown只观察原回执，禁止换调用ID重做。"
     from . import pi_network
     system += pi_network.authorization_hint(op, plan_mode=state.mode == "plan")
+    op_payload = json.loads(op.payload_json or "{}")
+    library_skill_ids = op_payload.get("librarySkillIds") or []
+    if library_skill_ids:
+        from . import report_library
+        lib_version = op_payload.get("librarySkillVersion")
+        lib_snapshot = report_library.snapshot(lib_version) if isinstance(lib_version, int) else report_library.snapshot()
+        skill_guidance, _ = report_library.guidance(
+            str(op_payload.get("message", "")),
+            {},
+            entries,
+            selected_ids=library_skill_ids,
+            library=lib_snapshot,
+        )
+        if skill_guidance:
+            system += skill_guidance
     from .model_capabilities import options
     parent_cancel = transport._cancel_check.get()
     from .pi_cancellation import model_checks
@@ -666,6 +681,9 @@ def execute(payload, nonce):
             native_kind = {"codex_model": "model", "codex_mcp": "tool"}.get(payload["kind"], payload["kind"])
             pi_native.authorize(current, payload["admission"], kind=native_kind,
                 name=payload.get("args", {}).get("toolName", payload.get("name", "")), lock=True)
+        if payload["kind"] in {"model", "codex_model"}:
+            from . import chat
+            chat.dispatch_budget(principal.email.lower(), current.model_id)
         dispatch = PiDispatch.objects.create(id=uid("pi-dispatch"), operation=op, kind=payload["kind"], request_id=payload["requestId"],
             request_digest=binding, status="sent")
     try:

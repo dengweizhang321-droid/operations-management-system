@@ -720,6 +720,45 @@
   height: 100%;
   overflow: hidden;
 }
+.ai-artifact-canvas.is-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  min-width: 0;
+  z-index: 12;
+  border-left: none;
+  box-shadow: -8px 0 28px rgba(17, 42, 31, 0.14);
+}
+.ai-large-file-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid #f0d7a7;
+  background: #fffaf0;
+  color: #6b4710;
+  font-size: 12.5px;
+}
+.ai-large-file-guide-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.ai-memory-risk-hint {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #f2cf96;
+  background: #fff9ee;
+  color: #7a4c09;
+  font-size: 12px;
+  line-height: 1.5;
+}
 .ai-canvas-header {
   display: flex;
   align-items: center;

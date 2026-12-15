@@ -977,10 +977,14 @@ def _rate_limit_wait(seconds, receipt_id, live, with_live):
 
 def dispatch_budget(owner, model_id):
     from . import dispatch_limits
+    from .pi_models import PiDispatch
 
     today = _day()
     chat = m.AiChatProviderDispatches.objects.filter(reserved_at__gte=today)
     agent = m.AiAgentProviderDispatches.objects.filter(reserved_at__gte=today)
+    pi = PiDispatch.objects.filter(
+        kind__in=["model", "codex_model"], created_at__gte=today
+    )
     from django.db.models import JSONField, Q
     from django.db.models.functions import Cast
 
@@ -988,15 +992,7 @@ def dispatch_budget(owner, model_id):
     # (billed, and capable of saturating a model's own rate limit) like
     # configured_analysis/model_probe/skill_distillation, so it must count
     # against the same ceilings here -- but the bocha/tavily adapters never
-    # touch a configured model at all and must never be counted. Folding this
-    # into the one `auxiliary` queryset (rather than a fourth, separate
-    # queryset with its own .count() calls) keeps the query count identical
-    # to before this addition (test_chat_dispatch_budget_settings.py's own
-    # assertNumQueries(6)/assertNumQueries(9) depend on that). The provider
-    # check is a JSON-field lookup (not a raw substring match on
-    # arguments_json) the same way auxiliary_model's own _args__modelId
-    # lookup below is, so it stays correct regardless of key order or an
-    # unrelated field value that happens to contain the same characters.
+    # touch a configured model at all and must never be counted.
     auxiliary = m.AiToolAuditLogs.objects.annotate(
         _args=Cast("arguments_json", JSONField())
     ).filter(created_at__gte=today, status="started").filter(
@@ -1006,12 +1002,13 @@ def dispatch_budget(owner, model_id):
     auxiliary_model = auxiliary.filter(_args__modelId=model_id)
     per_owner_maximum = dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_OWNER")
     counts = [
-        (chat.count() + agent.count() + auxiliary.count(), dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL")),
+        (chat.count() + agent.count() + auxiliary.count() + pi.count(), dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL")),
         *(
             [(
                 auxiliary.filter(actor_email=owner).count()
                 + chat.filter(owner_email=owner).count()
-                + agent.filter(owner_email=owner).count(),
+                + agent.filter(owner_email=owner).count()
+                + pi.filter(operation__session__owner_email=owner).count(),
                 per_owner_maximum,
             )]
             if per_owner_maximum is not None else []
@@ -1019,7 +1016,8 @@ def dispatch_budget(owner, model_id):
         (
             auxiliary_model.count()
             + chat.filter(model_id=model_id).count()
-            + agent.filter(model_id=model_id).count(),
+            + agent.filter(model_id=model_id).count()
+            + pi.filter(operation__model_id=model_id).count(),
             dispatch_limits.limit("TERUISI_AI_DISPATCH_DAILY_LIMIT_PER_MODEL"),
         ),
     ]

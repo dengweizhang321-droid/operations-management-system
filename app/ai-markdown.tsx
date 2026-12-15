@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type ReactNode } from "react";
+import { memo, useRef, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
@@ -9,6 +9,8 @@ import type { Root } from "mdast";
 import { Analysis, AnalysisQuestion, type AnalysisOptions } from "./ai-codex-analysis";
 import { fromTable, parseAnalysisBlock, type Data } from "@/lib/ai/codex-analysis";
 import { visibleAiMarkdown } from "@/lib/ai/stream-markdown";
+import { buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
+import type { CanvasPayload } from "./ai-artifact-canvas";
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -45,7 +47,27 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   );
 }
 
-function TableBlock({ children, expand }: { children?: ReactNode; expand?: boolean }) {
+function extractDomTable(table: HTMLTableElement | null): { columns: string[]; rows: string[][] } | null {
+  if (!table) return null;
+  const allRows = Array.from(table.querySelectorAll("tr")).map((tr) =>
+    Array.from(tr.querySelectorAll("th,td")).map((cell) => (cell.textContent ?? "").replace(/\s+/g, " ").trim()),
+  );
+  if (allRows.length < 2) return null;
+  const columns = allRows[0] ?? [];
+  const rows = allRows.slice(1);
+  if (!columns.length) return null;
+  return { columns, rows };
+}
+
+function TableBlock({
+  children,
+  expand,
+  onOpenCanvas,
+}: {
+  children?: ReactNode;
+  expand?: boolean;
+  onOpenCanvas?: (payload: CanvasPayload) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
@@ -64,9 +86,52 @@ function TableBlock({ children, expand }: { children?: ReactNode; expand?: boole
       window.setTimeout(() => setCopied(false), 1800);
     } catch { /* Clipboard unavailable. */ }
   };
+  const exportXlsx = () => {
+    const extracted = extractDomTable(tableRef.current);
+    if (!extracted) return;
+    const bytes = buildExcelWorkbookBytes(extracted.columns, extracted.rows, "AI表格导出");
+    const blob = new Blob([bytes.buffer as ArrayBuffer], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `AI表格_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const openInCanvas = () => {
+    if (!onOpenCanvas) return;
+    const extracted = extractDomTable(tableRef.current);
+    if (!extracted) return;
+    onOpenCanvas({
+      kind: "table",
+      artifact: {
+        id: `md-table-${Date.now()}`,
+        title: `${extracted.columns[0] || "回复"}明细表`,
+        sourceTool: "回复表格",
+        columns: extracted.columns,
+        rows: extracted.rows,
+        rowCount: extracted.rows.length,
+        truncated: false,
+        fileName: `AI表格_${new Date().toISOString().slice(0, 10)}.csv`,
+        downloadUrl: "",
+      },
+    });
+  };
   return (
     <div className="ai-workbench-table-wrap">
       <div className="ai-workbench-table-tools">
+        {onOpenCanvas && (
+          <button type="button" className="ai-table-copy-btn" onClick={openInCanvas}>
+            打开图表画布
+          </button>
+        )}
+        <button type="button" className="ai-table-copy-btn" onClick={exportXlsx}>
+          导出 XLSX
+        </button>
         {expand && <button type="button" className="ai-table-copy-btn" onClick={() => { setExpanded(true); dialog.current?.showModal(); }}>放大表格</button>}
         {expand && <dialog ref={dialog} className="cx-table-dialog" aria-label="放大表格" onClose={() => setExpanded(false)}>
           <button type="button" className="ai-table-copy-btn" onClick={() => dialog.current?.close()}>关闭</button>
@@ -94,8 +159,8 @@ function codexLink(links: CodexLinks, url: string, children: ReactNode, image = 
     : <span>{children}</span>;
 }
 
-export default function AiMarkdown({ content, partial = false, expandTables = false, codex, analysis }: {
-  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks; analysis?: AnalysisOptions;
+function AiMarkdownInner({ content, partial = false, expandTables = false, codex, analysis, onOpenTableCanvas }: {
+  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks; analysis?: AnalysisOptions; onOpenTableCanvas?: (payload: CanvasPayload) => void;
 }) {
   // Inspect real Markdown nodes so an example inside another code block
   // cannot suppress a chart. Positions still point to the unmodified reply.
@@ -147,7 +212,7 @@ export default function AiMarkdown({ content, partial = false, expandTables = fa
               ? fromTable(content.slice(start,end)) : null;
             return <>
               {data && <Analysis data={blocks.size ? {...data, metrics:[]} : data} {...analysis} originalTable/>}
-              <TableBlock expand={expandTables && !partial}>{children}</TableBlock>
+              <TableBlock expand={expandTables && !partial} onOpenCanvas={!partial ? onOpenTableCanvas : undefined}>{children}</TableBlock>
             </>;
           },
           pre: ({ children, node }) => {
@@ -181,3 +246,6 @@ export default function AiMarkdown({ content, partial = false, expandTables = fa
     </div>
   );
 }
+
+const AiMarkdown = memo(AiMarkdownInner);
+export default AiMarkdown;

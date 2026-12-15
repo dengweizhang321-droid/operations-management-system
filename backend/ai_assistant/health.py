@@ -1,4 +1,6 @@
 import re
+import threading
+import time
 from django.conf import settings
 from django.db import connection, transaction
 from django.http import JsonResponse
@@ -6,6 +8,15 @@ from .database_contract import (MODELS, READ_TABLES, WRITER_PRIVILEGES,
     MODEL_READER_COLUMNS)
 from .control_models import AiDataRevision, AiWriteAuthority, AiMigrationRun
 from .table_manifest import AI_TABLES
+
+HEALTH_STATIC_CONTRACT_TTL_SECONDS = 60
+_STATIC_CONTRACT_LOCK = threading.Lock()
+_STATIC_CONTRACT_CACHE = {}
+
+
+def clear_static_contract_cache():
+    with _STATIC_CONTRACT_LOCK:
+        _STATIC_CONTRACT_CACHE.clear()
 
 
 def _verify_promotion_trial_file_guard(cursor, *, budget_stage_enabled=False,
@@ -246,7 +257,7 @@ def _verify_model_reader_columns(cursor):
         raise ValueError("AI model reader column grants differ from closed contract")
 
 
-def check():
+def check(*, force_full=False):
     if set(AI_TABLES) != set(MODELS):
         raise ValueError("AI backup inventory drift")
     if connection.vendor != "postgresql":
@@ -273,6 +284,62 @@ def check():
         )
         if cursor.fetchone():
             raise ValueError("AI runtime role membership is not empty")
+        authority = AiWriteAuthority.objects.get(id=1)
+        revision = AiDataRevision.objects.get(domain="ai-assistant")
+        if (
+            authority.status != "postgres"
+            or str(authority.authority_epoch) != settings.AI_WRITE_AUTHORITY_EPOCH
+            or authority.cutover_id != settings.AI_WRITE_CUTOVER_ID
+            or revision.revision < 1
+            or not re.fullmatch("[a-f0-9]{64}", revision.source_digest)
+        ):
+            raise ValueError("AI authority or revision invalid")
+        adopted = AiMigrationRun.objects.get(
+            id=authority.migration_verify_run_id, mode="apply", status="verified"
+        )
+        if (
+            adopted.source_snapshot_digest != revision.source_digest
+            or adopted.target_snapshot_digest != revision.source_digest
+            or adopted.source_counts != adopted.target_counts
+        ):
+            raise ValueError("AI adoption evidence invalid")
+        cursor.execute(
+            "SELECT COALESCE(MAX(id),0),COUNT(*) FROM django_migrations WHERE app='ai_assistant'"
+        )
+        migration_fingerprint = tuple(cursor.fetchone() or (0, 0))
+        cache_enabled = not force_full and settings.DJANGO_ENVIRONMENT != "test"
+        cache_key = (
+            settings.DJANGO_PROCESS_ROLE,
+            expected,
+            migration_fingerprint,
+            str(authority.authority_epoch),
+            authority.cutover_id,
+        )
+        now_mono = time.monotonic()
+        skip_static = False
+        if cache_enabled:
+            with _STATIC_CONTRACT_LOCK:
+                expires_at = _STATIC_CONTRACT_CACHE.get(cache_key)
+                if expires_at is not None and now_mono < expires_at:
+                    skip_static = True
+        if not skip_static:
+            _verify_static_contract(cursor, writer)
+            if cache_enabled:
+                with _STATIC_CONTRACT_LOCK:
+                    _STATIC_CONTRACT_CACHE[cache_key] = time.monotonic() + HEALTH_STATIC_CONTRACT_TTL_SECONDS
+    return {
+        "status": "ready",
+        "service": "teruisi-django",
+        "database": "ready",
+        "domain": "ai-assistant",
+        "authority": "postgres",
+        "processRole": settings.DJANGO_PROCESS_ROLE,
+        "revision": str(revision.revision),
+        "cutoverId": authority.cutover_id,
+    }
+
+
+def _verify_static_contract(cursor, writer):
         allowed = (
             WRITER_PRIVILEGES
             if writer
@@ -283,32 +350,31 @@ def check():
             validate_reader_columns(cursor, settings.DJANGO_PROCESS_ROLE)
             _verify_model_reader_columns(cursor)
         cursor.execute(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
+            "SELECT t.table_name, p.privilege, "
+            "has_table_privilege(current_user, format('public.%I', t.table_name), p.privilege) "
+            "FROM information_schema.tables t "
+            "CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER']) AS p(privilege) "
+            "WHERE t.table_schema='public'"
         )
-        for (table,) in cursor.fetchall():
-            for privilege in [
-                "SELECT",
-                "INSERT",
-                "UPDATE",
-                "DELETE",
-                "TRUNCATE",
-                "REFERENCES",
-                "TRIGGER",
-            ]:
-                cursor.execute(
-                    "SELECT has_table_privilege(current_user,%s,%s)",
-                    ("public." + table, privilege),
+        for table, privilege, granted in cursor.fetchall():
+            if granted != (privilege in allowed.get(table, ())):
+                raise ValueError(
+                    "AI table privileges differ from the closed contract"
                 )
-                if cursor.fetchone()[0] != (privilege in allowed.get(table, ())):
-                    raise ValueError(
-                        "AI table privileges differ from the closed contract"
-                    )
+        model_tables = list(MODELS.keys())
+        cursor.execute(
+            "SELECT c.relname, a.attname FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid=a.attrelid "
+            "JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname='public' AND c.relname = ANY(%s) AND a.attnum>0 AND NOT a.attisdropped",
+            (model_tables,),
+        )
+        actual_columns = {table: set() for table in model_tables}
+        for table, column in cursor.fetchall():
+            if table in actual_columns:
+                actual_columns[table].add(column)
         for table, model in MODELS.items():
-            cursor.execute(
-                "SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=%s AND a.attnum>0 AND NOT a.attisdropped",
-                (table,),
-            )
-            if {r[0] for r in cursor.fetchall()} != {
+            if actual_columns[table] != {
                 f.column for f in model._meta.local_concrete_fields
             }:
                 raise ValueError("AI schema mismatch")
@@ -710,35 +776,6 @@ def check():
         cursor.execute("SELECT convalidated FROM pg_constraint WHERE conrelid='public.ai_space_asset_payloads'::regclass AND conname='ai_payload_size'")
         if cursor.fetchone() != (True,):
             raise ValueError("AI image payload size constraint missing")
-        authority = AiWriteAuthority.objects.get(id=1)
-        revision = AiDataRevision.objects.get(domain="ai-assistant")
-        if (
-            authority.status != "postgres"
-            or str(authority.authority_epoch) != settings.AI_WRITE_AUTHORITY_EPOCH
-            or authority.cutover_id != settings.AI_WRITE_CUTOVER_ID
-            or revision.revision < 1
-            or not re.fullmatch("[a-f0-9]{64}", revision.source_digest)
-        ):
-            raise ValueError("AI authority or revision invalid")
-        adopted = AiMigrationRun.objects.get(
-            id=authority.migration_verify_run_id, mode="apply", status="verified"
-        )
-        if (
-            adopted.source_snapshot_digest != revision.source_digest
-            or adopted.target_snapshot_digest != revision.source_digest
-            or adopted.source_counts != adopted.target_counts
-        ):
-            raise ValueError("AI adoption evidence invalid")
-    return {
-        "status": "ready",
-        "service": "teruisi-django",
-        "database": "ready",
-        "domain": "ai-assistant",
-        "authority": "postgres",
-        "processRole": settings.DJANGO_PROCESS_ROLE,
-        "revision": str(revision.revision),
-        "cutoverId": authority.cutover_id,
-    }
 
 
 def ready():

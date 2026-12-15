@@ -6,6 +6,8 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import threading
+import time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pandas_runner.key_file import dpapi
@@ -15,6 +17,14 @@ from .policy import AiError, canonical
 MAC_KEYCHAIN_SERVICE = "com.teruisi.dingtalk-bot-master-key"
 MAC_KEYCHAIN_ACCOUNT = "default"
 MAC_SECURITY_BIN = "/usr/bin/security"
+MAC_KEYCHAIN_CACHE_TTL_SECONDS = 600
+_MAC_KEY_CACHE_LOCK = threading.Lock()
+_MAC_KEY_CACHE = {}
+
+
+def clear_key_cache():
+    with _MAC_KEY_CACHE_LOCK:
+        _MAC_KEY_CACHE.clear()
 
 
 def checked_path(name, *, existing=True):
@@ -41,6 +51,12 @@ def unique(pairs):
 
 
 def _mac_master_key(*, create_if_missing=False):
+    cache_key = (MAC_KEYCHAIN_SERVICE, MAC_KEYCHAIN_ACCOUNT)
+    now = time.monotonic()
+    with _MAC_KEY_CACHE_LOCK:
+        cached = _MAC_KEY_CACHE.get(cache_key)
+        if cached is not None and now < cached[1]:
+            return cached[0]
     completed = subprocess.run(
         [MAC_SECURITY_BIN, "find-generic-password", "-s", MAC_KEYCHAIN_SERVICE, "-a", MAC_KEYCHAIN_ACCOUNT, "-w"],
         capture_output=True, text=True, timeout=10, check=False,
@@ -49,6 +65,8 @@ def _mac_master_key(*, create_if_missing=False):
         raw = base64.b64decode(completed.stdout.strip(), validate=True)
         if len(raw) != 32:
             raise ValueError("invalid_master_key")
+        with _MAC_KEY_CACHE_LOCK:
+            _MAC_KEY_CACHE[cache_key] = (raw, time.monotonic() + MAC_KEYCHAIN_CACHE_TTL_SECONDS)
         return raw
     if not create_if_missing:
         raise ValueError("master_key_missing")
@@ -69,7 +87,11 @@ def _mac_master_key(*, create_if_missing=False):
         raw = base64.b64decode(retry.stdout.strip(), validate=True)
         if len(raw) != 32:
             raise ValueError("invalid_master_key")
+        with _MAC_KEY_CACHE_LOCK:
+            _MAC_KEY_CACHE[cache_key] = (raw, time.monotonic() + MAC_KEYCHAIN_CACHE_TTL_SECONDS)
         return raw
+    with _MAC_KEY_CACHE_LOCK:
+        _MAC_KEY_CACHE[cache_key] = (generated, time.monotonic() + MAC_KEYCHAIN_CACHE_TTL_SECONDS)
     return generated
 
 

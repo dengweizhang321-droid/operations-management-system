@@ -175,7 +175,7 @@ export const moduleSubNavCatalog: {
     { view: "skills", label: "Skill 管理", requiresAiAdmin: true },
     { view: "pipelines", label: "AI 流水线", requiresAiAdmin: true },
     { view: "agents", label: "Agent 工作流" },
-    { view: "memory", label: "全局记忆" },
+    { view: "memory", label: "个人记忆" },
     { view: "space", label: "AI 空间" },
     { view: "management", label: "AI 管理", requiresAiAdmin: true },
     { view: "scheduled", label: "AI定时任务", requiresAiAdmin: true },

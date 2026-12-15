@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { requestJson } from "@/lib/http/api-client";
 
 type Group = { id: string; name: string; enabled: boolean };
@@ -12,15 +12,36 @@ export default function DingTalkAiSettings() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const controllerRef = useRef<AbortController | null>(null);
+  const generationRef = useRef(0);
   const load = useCallback(async () => {
+    const generation = ++generationRef.current;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
     setBusy(true);
     setError("");
     setNotice("");
-    try { setDraft((await requestJson<{ config: Config }>(endpoint)).config); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "AI 对话设置读取失败"); }
-    finally { setBusy(false); }
+    try {
+      const result = await requestJson<{ config: Config }>(endpoint, { signal: controller.signal });
+      if (controller.signal.aborted || generation !== generationRef.current) return;
+      setDraft(result.config);
+    } catch (reason) {
+      if (!controller.signal.aborted && generation === generationRef.current) {
+        setError(reason instanceof Error ? reason.message : "AI 对话设置读取失败");
+      }
+    } finally {
+      if (controllerRef.current === controller) controllerRef.current = null;
+      if (generation === generationRef.current) setBusy(false);
+    }
   }, []);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => {
+      controllerRef.current?.abort();
+      generationRef.current += 1;
+    };
+  }, [load]);
   const save = async () => {
     if (!draft || !draft.configured || busy) return;
     setBusy(true);

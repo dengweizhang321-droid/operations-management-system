@@ -1,9 +1,11 @@
 """Enterprise application delivery; no personal DWS authorization at runtime."""
+import hashlib
 import json
 import html
 import ipaddress
 import secrets
 import re
+import threading
 from contextlib import contextmanager
 from time import monotonic
 from urllib.parse import urlsplit
@@ -240,13 +242,45 @@ def _request_json(endpoint, body, *, send_fence=None, **kwargs):
             resolver=resolve, rejection_summary=_rejection_summary, **kwargs)
 
 
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE = {}
+_TOKEN_CACHE_SAFETY_BUFFER_SECONDS = 300
+_TOKEN_CACHE_MAX_TTL_SECONDS = 6900
+
+
+def clear_token_cache():
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE.clear()
+
+
+def _token_cache_key(key, secret):
+    return (key, hashlib.sha256(secret.encode("utf-8")).hexdigest())
+
+
+def invalidate_token(key, secret):
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE.pop(_token_cache_key(key, secret), None)
+
+
 def _fetch_token(key, secret, attempt=None):
+    cache_key = _token_cache_key(key, secret)
+    now = monotonic()
+    with _TOKEN_CACHE_LOCK:
+        cached = _TOKEN_CACHE.get(cache_key)
+        if cached is not None and now < cached[1]:
+            return cached[0]
     reply = _request_json(TOKEN_API, {"appKey": key, "appSecret": secret}, timeout=15, maximum=4096)
     token = reply.get("accessToken")
     if not isinstance(token, str) or not 0 < len(token) <= 4096 or not re.fullmatch(r"[A-Za-z0-9._~-]+", token):
         if attempt is not None:
             attempt.platform = _platform_summary(reply)
         raise AiError("企业机器人应用认证失败", "channel_unavailable", 503)
+    expire_in = reply.get("expireIn")
+    if (isinstance(expire_in, int) and not isinstance(expire_in, bool)
+            and expire_in > _TOKEN_CACHE_SAFETY_BUFFER_SECONDS):
+        ttl = min(expire_in - _TOKEN_CACHE_SAFETY_BUFFER_SECONDS, _TOKEN_CACHE_MAX_TTL_SECONDS)
+        with _TOKEN_CACHE_LOCK:
+            _TOKEN_CACHE[cache_key] = (token, monotonic() + ttl)
     return token
 
 
@@ -319,7 +353,12 @@ def _send_message(config_reader, config, session, token, message_key, params, be
         attempt.request_started = True
 
     with attempt.phase("send_request"):
-        reply = _request_json(endpoint, body, headers={"x-acs-dingtalk-access-token": token}, timeout=30, maximum=8192, send_fence=fence)
+        try:
+            reply = _request_json(endpoint, body, headers={"x-acs-dingtalk-access-token": token}, timeout=30, maximum=8192, send_fence=fence)
+        except Exception as error:
+            if getattr(error, "diagnostics", {}).get("httpStatus") == 401:
+                clear_token_cache()
+            raise
     with attempt.phase("receipt"):
         attempt.platform = _platform_summary(reply)
         receipt = validate_receipt(reply, staff_id=session.sender_id if endpoint == PERSON_MEDIA_API else None)

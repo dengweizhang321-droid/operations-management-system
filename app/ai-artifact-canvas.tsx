@@ -5,6 +5,7 @@ import { AnimatedBarTrendChart, type BarTrendItem } from "./ui/charts/AnimatedBa
 import { InteractiveDonutChart, type DonutSlice } from "./ui/charts/InteractiveDonutChart";
 import { chartColorAt } from "./ui/charts/chart-utils";
 import AiMarkdown from "./ai-markdown";
+import { buildCsvContent, buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
 
 export type CanvasArtifactCell = string | number | boolean | null;
 export type CanvasTableArtifact = {
@@ -143,7 +144,7 @@ export function renderMarkdownReportBodyHtml(markdown: string): string {
   return out.join("\n");
 }
 
-function downloadBlob(content: string, fileName: string, mimeType: string) {
+function downloadBlob(content: BlobPart, fileName: string, mimeType: string) {
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -158,9 +159,11 @@ function downloadBlob(content: string, fileName: string, mimeType: string) {
 export default function AiArtifactCanvas({
   payload,
   onClose,
+  overlay = false,
 }: {
   payload: CanvasPayload;
   onClose: () => void;
+  overlay?: boolean;
 }) {
   const [viewMode, setViewMode] = useState<"table" | "bar" | "donut">("bar");
   const [selectedMetricIndex, setSelectedMetricIndex] = useState<number>(-1);
@@ -253,8 +256,28 @@ export default function AiArtifactCanvas({
     downloadBlob(html, `${title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40)}.html`, "text/html; charset=utf-8");
   };
 
+  const exportTableXlsx = () => {
+    if (payload.kind !== "table") return;
+    const { title, columns, rows } = payload.artifact;
+    const bytes = buildExcelWorkbookBytes(columns, rows, title || "数据产物");
+    const safeName = (title || "数据产物").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40);
+    downloadBlob(
+      bytes.buffer as ArrayBuffer,
+      `${safeName}.xlsx`,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    );
+  };
+
+  const exportTableCsvFallback = () => {
+    if (payload.kind !== "table") return;
+    const { title, columns, rows, fileName } = payload.artifact;
+    const csv = buildCsvContent(columns, rows);
+    const safeName = fileName || `${(title || "数据产物").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40)}.csv`;
+    downloadBlob(csv, safeName, "text/csv; charset=utf-8");
+  };
+
   return (
-    <aside className="ai-artifact-canvas" role="complementary" aria-label="AI 产物与报告画布">
+    <aside className={`ai-artifact-canvas${overlay ? " is-overlay" : ""}`} role="complementary" aria-label="AI 产物与报告画布">
       <header className="ai-canvas-header">
         <div className="ai-canvas-title-wrap">
           <span className="ai-canvas-badge">{payload.kind === "table" ? "数据产物" : "报告画布"}</span>
@@ -268,7 +291,14 @@ export default function AiArtifactCanvas({
               <button type="button" className="ai-workbench-text" onClick={exportReportHtml}>导出 HTML</button>
             </>
           ) : (
-            <a className="ai-workbench-text" href={payload.artifact.downloadUrl} download={payload.artifact.fileName}>下载 CSV</a>
+            <>
+              <button type="button" className="ai-workbench-text" onClick={exportTableXlsx}>导出 XLSX</button>
+              {payload.artifact.downloadUrl ? (
+                <a className="ai-workbench-text" href={payload.artifact.downloadUrl} download={payload.artifact.fileName}>下载 CSV</a>
+              ) : (
+                <button type="button" className="ai-workbench-text" onClick={exportTableCsvFallback}>导出 CSV</button>
+              )}
+            </>
           )}
           <button type="button" className="ai-workbench-icon" aria-label="关闭画布" title="关闭画布" onClick={onClose}>×</button>
         </div>

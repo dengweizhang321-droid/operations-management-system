@@ -22,12 +22,13 @@ class ChatBoundary extends Component<{ children: ReactNode }, { failed: boolean 
 }
 
 /** One mounted controller per visited module; hiding never cancels an admitted request. */
-export default function AiWorkspaceHost({ currentUser, module, context, contextError, open, fullPage, onClose, prompt, promptModule, promptId, onAiViewChange }: {
+export default function AiWorkspaceHost({ currentUser, module, context, contextError, open, fullPage, onClose, prompt, promptModule, promptId, onAiViewChange, onOpenFullWorkspace }: {
   currentUser: AppCurrentUser; module: AiPageModule; context: AiPageContext;
   contextError?: string;
   open: boolean; fullPage: boolean; onClose: () => void;
   prompt: string; promptModule?: string; promptId: number;
   onAiViewChange?: (view: ModuleViewKey<"ai">) => void;
+  onOpenFullWorkspace?: (mode?: "chat" | "agent") => void;
 }) {
   const [visited, setVisited] = useState<AiPageModule[]>([]);
   useEffect(() => {
@@ -49,11 +50,19 @@ export default function AiWorkspaceHost({ currentUser, module, context, contextE
     aria-label={`${AI_PAGE_CONTEXT_CATALOG[key].label} AI 对话`}>
     {!(fullPage && key === "ai") && <header className="ai-module-drawer-heading">
       <div><strong>{AI_PAGE_CONTEXT_CATALOG[key].label} · AI 对话</strong><small>本板块的会话自动保存</small></div>
-      <button type="button" aria-label="关闭 AI 对话" onClick={onClose}>×</button>
+      <div className="ai-module-drawer-actions">
+        {onOpenFullWorkspace && (
+          <>
+            <button type="button" className="ai-drawer-handoff-btn" onClick={() => onOpenFullWorkspace("chat")}>全屏工作台</button>
+            <button type="button" className="ai-drawer-handoff-btn" onClick={() => onOpenFullWorkspace("agent")}>转智能体分析</button>
+          </>
+        )}
+        <button type="button" aria-label="关闭 AI 对话" onClick={onClose}>×</button>
+      </div>
     </header>}
     <ChatBoundary><Suspense fallback={<p role="status">正在恢复本板块对话…</p>}>
       {key === "ai" ? <Conversation currentUser={currentUser} workspaceModule={key} compact={!fullPage} onModuleViewChange={fullPage ? onAiViewChange : undefined}
-        initialPageContext={key === module ? context : undefined}
+        initialPageContext={key === module && context.module !== "ai" ? context : undefined}
         contextError={key === module ? contextError : undefined}
         initialContextPrompt={promptModule === key ? prompt : ""}
         contextRequestId={promptModule === key ? promptId : 0} /> : <Chat currentUser={currentUser} workspaceModule={key} compact

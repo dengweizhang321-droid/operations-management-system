@@ -2364,6 +2364,9 @@ table th[data-column-filter-active="true"]::after { content: "●"; border-color
 .ai-module-drawer-heading strong { font-size:14px; color:var(--color-text-secondary); }
 .ai-module-drawer-heading small { display:block; margin-top:4px; font-size:12px; color:var(--color-text-secondary); }
 .ai-module-drawer-heading button { width:36px; height:36px; border:1px solid var(--color-border-default); border-radius:8px; background:#fff; color:var(--color-text-secondary); font-size:24px; cursor:pointer; }
+.ai-module-drawer-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.ai-module-drawer-heading button.ai-drawer-handoff-btn { width:auto; height:30px; padding:0 10px; font-size:12px; font-weight:500; border-radius:7px; color:#1f4b35; background:#f2f7f4; border-color:#cfe0d6; }
+.ai-module-drawer-heading button.ai-drawer-handoff-btn:hover { background:#e3f0e8; }
 .ai-chat-compact { display:flex; min-height:0; flex-direction:column; padding:10px; }
 .ai-chat-compact .ai-chat-card { padding:12px; }
 .ai-chat-compact .ai-chat-layout { display:flex; flex-direction:column; min-height:340px; margin-top:12px; }

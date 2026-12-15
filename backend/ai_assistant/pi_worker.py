@@ -2278,6 +2278,14 @@ def lifecycle_control(path, token, stopped):
             stopped.set()
 
 
+def concurrency_limit():
+    """Bounded concurrency ceiling for active Pi/Codex operation threads."""
+    raw = int(os.getenv("PI_WORKER_MAX_CONCURRENT_OPERATIONS", "4"))
+    if not 1 <= raw <= 32:
+        raise SystemExit("PI_WORKER_MAX_CONCURRENT_OPERATIONS out of bounds")
+    return raw
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser()
@@ -2294,6 +2302,7 @@ def main():
     gateway_url()
     reclaim_interval, reclaim_idle_seconds, reclaim_limit = reclaim_settings()
     prewarm_cleanup_interval, prewarm_cleanup_idle_seconds, prewarm_cleanup_limit = prewarm_cleanup_settings()
+    max_concurrent_ops = concurrency_limit()
     if args.check:
         from .pi_transport import secret
         from .pi_service import skills
@@ -2322,7 +2331,8 @@ def main():
         name="pi-prewarm-cleanup-sweep", daemon=True)
     prewarm_cleanup_thread.start()
     try:
-        running = {}
+        running_ops = {}
+        running_prewarms = {}
         def execute_operation(operation):
             from django.db import connections
             try:
@@ -2345,29 +2355,32 @@ def main():
             close_old_connections()
             if not ensure_loop_connection(stopped):
                 break
-            running = {key: value for key, value in running.items() if value.is_alive()}
+            running_ops = {key: value for key, value in running_ops.items() if value.is_alive()}
+            running_prewarms = {key: value for key, value in running_prewarms.items() if value.is_alive()}
             from .pi_native import scheduler_tick
             scheduler_tick()
-            op = claim()
-            if op:
-                worker = threading.Thread(target=execute_operation, args=(op,), name="pi-run-"+op.id, daemon=True)
-                running[op.id] = worker
-                worker.start()
-                continue
+            if len(running_ops) < max_concurrent_ops:
+                op = claim()
+                if op:
+                    worker = threading.Thread(target=execute_operation, args=(op,), name="pi-run-"+op.id, daemon=True)
+                    running_ops[op.id] = worker
+                    worker.start()
+                    continue
             # Task brief item 3: prewarm dispatches are claimed on the same
             # loop pass whenever there is no real queued operation to run
             # first -- a real prompt's own runner:create always takes
             # priority over a backend-initiated prewarm. Registered in the
-            # same `running` dict as every op thread, so main()'s own
+            # same shutdown join as every op thread, so main()'s own
             # shutdown join (below) waits for an in-flight prewarm create
             # exactly like it already waits for an in-flight operation.
-            prewarm = claim_prewarm()
-            if prewarm:
-                worker = threading.Thread(target=execute_prewarm_dispatch, args=(prewarm,), name="pi-prewarm-"+prewarm.id, daemon=True)
-                running[prewarm.id] = worker
-                worker.start()
-            else:
-                stopped.wait(.5)
+            if len(running_prewarms) < max(2, max_concurrent_ops):
+                prewarm = claim_prewarm()
+                if prewarm:
+                    worker = threading.Thread(target=execute_prewarm_dispatch, args=(prewarm,), name="pi-prewarm-"+prewarm.id, daemon=True)
+                    running_prewarms[prewarm.id] = worker
+                    worker.start()
+                    continue
+            stopped.wait(.5)
     except KeyboardInterrupt:
         stopped.set()
     finally:
@@ -2375,9 +2388,10 @@ def main():
         thread.join(timeout=5)
         reclaim_thread.join(timeout=5)
         prewarm_cleanup_thread.join(timeout=5)
-        for worker in running.values():
+        all_workers = [*running_ops.values(), *running_prewarms.values()]
+        for worker in all_workers:
             worker.join(timeout=5)
-        if any(worker.is_alive() for worker in running.values()):
+        if any(worker.is_alive() for worker in all_workers):
             raise SystemExit("Pi worker shutdown is unresolved; no stopped receipt was issued")
         if args.control_file:
             # Receipt contains no model prompt, customer data or channel secret.

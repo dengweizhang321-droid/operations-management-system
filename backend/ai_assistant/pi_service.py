@@ -761,6 +761,17 @@ def prompt(session_id, payload, principal, *, resume_after=None):
             raise AiError("计划模式不支持联网或生图授权，请先切换到执行模式", "pi_plan_read_only", 403)
     network_grant = pi_network.validate_network_grant(payload.get("network"), principal, shop_selection=selection)
     skill_ids, skill_refs = skill_selection(payload)
+    from . import report_library
+    mention_ids, _ = report_library.parse_skill_mentions(message)
+    library_skill_version = None
+    if mention_ids:
+        library_snapshot = report_library.snapshot()
+        # Pi/Codex sessions read system datasets under the caller's principal;
+        # validate skill existence & enabled state here without an external catalog HTTP call.
+        report_library.validate_skill_mentions(
+            mention_ids, [{"name": "query_system_dataset"}], library=library_snapshot
+        )
+        library_skill_version = library_snapshot["version"]
     file_ids = payload.get("fileIds", [])
     if not isinstance(file_ids, list) or len(file_ids)>16:
         raise AiError("文件标识无效")
@@ -864,7 +875,8 @@ def prompt(session_id, payload, principal, *, resume_after=None):
                 "engine": engine,
                 **({"artifactProtocol": 2} if protocol_v2 else {}),
                 **({"thinkingLevel": effective_thinking} if effective_thinking else {}),
-                **({"network": network_grant} if network_grant else {})}))
+                **({"network": network_grant} if network_grant else {}),
+                **({"librarySkillIds": mention_ids, "librarySkillVersion": library_skill_version} if mention_ids else {})}))
         pi_business.create_intents(session, op, business_grants, message, principal)
         session.active_operation_id, session.status = op.id, "queued"
         session.save()

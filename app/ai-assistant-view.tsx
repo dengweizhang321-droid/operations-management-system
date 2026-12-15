@@ -601,12 +601,16 @@ function AiAssistantView({
   const refreshControllerRef = useRef<AbortController | null>(null);
   const conversationControllerRef = useRef<AbortController | null>(null);
   const messageControllerRef = useRef<AbortController | null>(null);
+  const expandControllerRef = useRef<AbortController | null>(null);
   const configurationControllerRef = useRef<AbortController | null>(null);
+  const costSummaryControllerRef = useRef<AbortController | null>(null);
   const pendingChatRequestRef = useRef<PendingAiChatRequest | null>(null);
   const refreshGenerationRef = useRef(0);
   const conversationGenerationRef = useRef(0);
   const messageGenerationRef = useRef(0);
   const configurationGenerationRef = useRef(0);
+  const costSummaryGenerationRef = useRef(0);
+  const knownTitlesRef = useRef<Map<string, string>>(new Map());
   const appliedContextPromptRef = useRef("");
   const mountedRef = useRef(true);
   const [recoveryBlocked, setRecoveryBlockedState] = useState(false);
@@ -690,16 +694,24 @@ function AiAssistantView({
 
   const loadCostSummary = useCallback(async () => {
     if (!isAdmin) { setCostSummary(null); setCostSummaryState("idle"); setCostSummaryError(""); return; }
+    const generation = ++costSummaryGenerationRef.current;
+    costSummaryControllerRef.current?.abort();
+    const controller = new AbortController();
+    costSummaryControllerRef.current = controller;
     setCostSummaryState("loading"); setCostSummaryError("");
     try {
-      const response = await fetch("/api/ai/model-costs");
+      const response = await fetch("/api/ai/model-costs", { cache: "no-store", signal: controller.signal });
       const payload = await response.json().catch(() => null) as (AiModelCostSummary & { error?: string }) | null;
+      if (controller.signal.aborted || generation !== costSummaryGenerationRef.current) return;
       if (!response.ok || !payload) throw new Error(payload?.error || "读取费用汇总失败");
       setCostSummary(payload);
       setCostSummaryState("ready");
     } catch (reason) {
+      if (controller.signal.aborted || generation !== costSummaryGenerationRef.current) return;
       setCostSummaryError(reason instanceof Error ? reason.message : "读取费用汇总失败");
       setCostSummaryState("error");
+    } finally {
+      if (costSummaryControllerRef.current === controller) costSummaryControllerRef.current = null;
     }
   }, [isAdmin]);
 
@@ -723,6 +735,9 @@ function AiAssistantView({
       });
       if (controller.signal.aborted || generation !== conversationGenerationRef.current) return;
       const items = payload.items ?? [];
+      items.forEach((item) => {
+        if (item.id && item.title) knownTitlesRef.current.set(item.id, item.title);
+      });
       const models = payload.models ?? [];
       const firstLoad = !conversationLoadedRef.current;
       if (!options.append) { setConversationLoaded(true); conversationLoadedRef.current = true; }
@@ -772,6 +787,9 @@ function AiAssistantView({
       if ((workspaceModule && payload?.conversation?.id !== conversationId)
         || items.some(item => item.conversationId !== conversationId)) throw new Error("会话响应不匹配");
       if (!currentContextRef.current && !options.appendOlder) setPageContext(normalizeAiPageContext(payload?.conversation?.pageContext));
+      if (payload?.conversation?.id && payload.conversation.title) {
+        knownTitlesRef.current.set(payload.conversation.id, payload.conversation.title);
+      }
       setMessages((current) => {
         if (!options.appendOlder) return items;
         const merged = new Map<string, AiConversationMessage>();
@@ -802,17 +820,24 @@ function AiAssistantView({
   const expandMessage = async (id: string) => {
     const conversationId = activeConversationId;
     const generation = messageGenerationRef.current;
+    expandControllerRef.current?.abort();
+    const controller = new AbortController();
+    expandControllerRef.current = controller;
     try {
       const params = new URLSearchParams({ conversationId, messageId: id });
       if (workspaceModule) params.set("workspaceModule", workspaceModule);
-      const response = await fetch(`/api/ai/chat?${params}`, { cache: "no-store" });
+      const response = await fetch(`/api/ai/chat?${params}`, { cache: "no-store", signal: controller.signal });
       const payload = await response.json() as { items?: AiConversationMessage[]; error?: string };
+      if (controller.signal.aborted) return;
       if (!response.ok) throw new Error(payload.error || "读取完整回复失败");
       const item = payload.items?.find(message => message.id === id && message.conversationId === conversationId);
       if (!item) throw new Error("消息响应不匹配");
       if (mountedRef.current && generation === messageGenerationRef.current) setMessages(current => current.map(message => message.id === id ? item : message));
     } catch (reason) {
+      if (controller.signal.aborted) return;
       if (mountedRef.current && generation === messageGenerationRef.current) setError(reason instanceof Error ? reason.message : "读取失败");
+    } finally {
+      if (expandControllerRef.current === controller) expandControllerRef.current = null;
     }
   };
 
@@ -954,8 +979,11 @@ function AiAssistantView({
     refreshControllerRef.current?.abort();
     conversationControllerRef.current?.abort();
     messageControllerRef.current?.abort();
+    expandControllerRef.current?.abort();
     configurationControllerRef.current?.abort();
     configurationGenerationRef.current += 1;
+    costSummaryControllerRef.current?.abort();
+    costSummaryGenerationRef.current += 1;
   }; }, []);
 
   const stopMessage = async () => {
@@ -966,12 +994,13 @@ function AiAssistantView({
     stopRequestRef.current = stop;
     setStopping(true);
     setNotice("正在保存停止请求…");
+    // Abort the local SSE stream immediately for instant UI responsiveness while the server persists the stop receipt.
+    controller.abort();
     const current = () => mountedRef.current && stopRequestRef.current === stop
       && pendingChatRequestRef.current?.clientRequestId === pending.clientRequestId;
     try {
       const receipt = await requestAiChatStop(pending.clientRequestId, pending.requestPayload.workspaceModule ?? "ai");
       if (!current()) return;
-      controller.abort();
       if (receipt.status === "succeeded") {
         await recoverPending(new AbortController().signal, pending.clientRequestId);
       } else {
@@ -983,7 +1012,6 @@ function AiAssistantView({
       }
     } catch {
       if (!current()) return;
-      controller.abort();
       setRecoveryBlocked(true);
       setNotice("已停止等待，停止请求尚未确认。请刷新核对原请求，也可新建对话。");
     } finally {
@@ -1364,9 +1392,9 @@ function AiAssistantView({
       body: JSON.stringify({ confirmed: true, kind: draftMemory.kind, key: draftMemory.key, content: draftMemory.content }),
     });
     const payload = await response.json().catch(() => null) as { item?: { key: string }; duplicate?: boolean; error?: string } | null;
-    if (!response.ok) throw new Error(payload?.error || "保存全局记忆失败");
+    if (!response.ok) throw new Error(payload?.error || "保存个人记忆失败");
     if (mountedRef.current) {
-      setNotice(payload?.duplicate ? "相同全局记忆已存在，未重复写入。" : `已保存为全局记忆“${payload?.item?.key ?? draftMemory.key}”，后续提问自动生效。`);
+      setNotice(payload?.duplicate ? "相同个人记忆已存在，未重复写入。" : `已保存为个人记忆（仅自己生效）“${payload?.item?.key ?? draftMemory.key}”，后续提问自动生效。`);
     }
   };
 
@@ -1560,12 +1588,12 @@ function AiAssistantView({
     {showChat && <AiChatWorkbench
       composerModeControl={composerModeControl}
       settings={{ ...chatSettings, thinkingLevel: effectiveThinkingLevel }} onSettings={changeChatSettings}
-      compact={compact} currentTitle={conversationItems.find(item => item.id === activeConversationId)?.title || ""}
+      compact={compact} currentTitle={conversationItems.find(item => item.id === activeConversationId)?.title || (activeConversationId ? knownTitlesRef.current.get(activeConversationId) || "" : "")}
       activeConversationId={activeConversationId} conversations={conversationItems} conversationTotal={conversationPagination.total}
       hasMoreConversations={conversationPagination.hasMore} loadingMoreConversations={loadingMoreConversations}
       messages={messages} hasOlderMessages={messagePagination.hasMore} loadingOlderMessages={loadingOlderMessages}
       models={availableChatModels} skills={availableChatSkills} selectedModelId={selectedModelId} canChat={canChat} busy={conversationBusy || preparingImages}
-      sending={sending} loading={chatLoading} recoveryBlocked={recoveryBlocked} draft={messageDraft}
+      sending={sending} stopping={stopping} loading={chatLoading} recoveryBlocked={recoveryBlocked} draft={messageDraft}
       images={attachedImages} onAddImages={files => void addImages(files)} onRemoveImage={removeImage}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}
       onDraft={setMessageDraft} onSend={() => void sendMessage()} onStop={() => void stopMessage()}
@@ -1574,6 +1602,7 @@ function AiAssistantView({
       onRename={(id, title) => renameConversation(id, title)}
       onSearch={searchConversations}
       onSaveMemory={saveMemoryFromChat}
+      onSwitchToAgentLargeFile={onHandoffToAgent ? (fileName) => onHandoffToAgent({ task: `请帮我分析刚准备上传的表格/文档「${fileName}」（请在智能体工作区中切换 Codex 大文件模式后拖入上传）。`, reason: "大文件与表格分析" }) : undefined}
       onModel={id => void changeConversationModel(id)} onMore={() => void loadMoreConversations()}
       onExpand={id => void expandMessage(id)} onOlder={() => void loadOlderMessages()} onRefresh={() => { setLiveAnswer(null); void refresh(); }}
       onRemoveContext={() => setPageContext(null)}

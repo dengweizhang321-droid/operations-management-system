@@ -19,6 +19,7 @@ import {
 import { CHAT_IMAGE_MAX_COUNT, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, type PendingChatImage } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import type { CanvasPayload } from "./ai-artifact-canvas";
+import { detectMemoryRiskHint, saveSchedulePrefillDraft } from "@/lib/ai/ux-helpers";
 
 const MarkdownContent = lazy(() => import("./ai-markdown"));
 const ArtifactCanvas = lazy(() => import("./ai-artifact-canvas"));
@@ -37,7 +38,7 @@ export type AiWorkbenchProps = {
   compact: boolean; currentTitle: string; activeConversationId: string;
   conversations: Conversation[]; conversationTotal: number; hasMoreConversations: boolean; loadingMoreConversations: boolean;
   messages: Message[]; hasOlderMessages: boolean; loadingOlderMessages: boolean;
-  models: ChatModel[]; skills?: ChatSkill[]; selectedModelId: string; canChat: boolean; busy: boolean; sending: boolean; loading: boolean; recoveryBlocked: boolean;
+  models: ChatModel[]; skills?: ChatSkill[]; selectedModelId: string; canChat: boolean; busy: boolean; sending: boolean; stopping?: boolean; loading: boolean; recoveryBlocked: boolean;
   draft: string; images?: PendingChatImage[]; error: string; notice: string; context: AiPageContext | null; contextError: string; liveAnswer: LiveAiAnswer | null;
   onDraft: (value: string) => void; onAddImages?: (files: File[]) => void; onRemoveImage?: (id: string) => void;
   onSend: () => void; onStop: () => void; onNew: () => void;
@@ -45,6 +46,7 @@ export type AiWorkbenchProps = {
   onRename?: (id: string, title: string) => Promise<void> | void;
   onSearch?: (query: string) => void;
   onSaveMemory?: (draft: { kind: "preference" | "glossary" | "business_context"; key: string; content: string }) => Promise<void>;
+  onSwitchToAgentLargeFile?: (fileName: string) => void;
   onExpand: (id: string) => void; onMore: () => void; onOlder: () => void; onRefresh: () => void; onRemoveContext: () => void;
   renderArtifacts: (messageId: string, onOpenCanvas?: (payload: CanvasPayload) => void) => ReactNode;
 };
@@ -68,8 +70,8 @@ function Symbol({ name }: { name: "spark" | "plus" | "chat" | "arrow" | "stop" |
   return <svg width="16" height="16" viewBox="0 0 24 24" fill={name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
-export function AiMarkdown({ content, partial = false }: { content: string; partial?: boolean }) {
-  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} /></Suspense>;
+export function AiMarkdown({ content, partial = false, onOpenTableCanvas }: { content: string; partial?: boolean; onOpenTableCanvas?: (payload: CanvasPayload) => void }) {
+  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} onOpenTableCanvas={onOpenTableCanvas} /></Suspense>;
 }
 
 function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; live?: boolean }) {
@@ -189,6 +191,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [openExecId, setOpenExecId] = useState("");
   const [localNotice, setLocalNotice] = useState("");
+  const [largeFileGuide, setLargeFileGuide] = useState<{ fileName: string; sizeBytes: number } | null>(null);
   const [memoryDialog, setMemoryDialog] = useState<{ kind: "preference" | "glossary" | "business_context"; key: string; content: string; saving?: boolean; error?: string } | null>(null);
   const dragDepthRef = useRef(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -217,11 +220,39 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   useEffect(() => {
     if (!detailsOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) setDetailsOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDetailsOpen(false);
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [detailsOpen]);
+  useEffect(() => {
+    if (!canvasPayload) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setCanvasPayload(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [canvasPayload]);
+  useEffect(() => {
+    if (!memoryDialog) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!memoryDialog.saving) setMemoryDialog(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [memoryDialog]);
   useEffect(() => {
     if (pinned.current && scroll.current && !props.loadingOlderMessages) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [props.messages, props.liveAnswer, props.activeConversationId, props.loadingOlderMessages]);
@@ -235,9 +266,15 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   }, [props.draft, props.compact]);
   useEffect(() => {
     if (!previewImage) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setPreviewImage(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPreviewImage(null);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [previewImage]);
   useEffect(() => {
     if (!openExecId) return;
@@ -245,10 +282,16 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       const target = event.target instanceof Element ? event.target : null;
       if (!target?.closest(".ai-exec-pop, [data-exec-toggle]")) setOpenExecId("");
     };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpenExecId(""); };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpenExecId("");
+      }
+    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("pointerdown", onPointerDown); document.removeEventListener("keydown", onKey); };
+    document.addEventListener("keydown", onKey, true);
+    return () => { document.removeEventListener("pointerdown", onPointerDown); document.removeEventListener("keydown", onKey, true); };
   }, [openExecId]);
 
   const visible = props.messages.filter(m => m.conversationId === props.activeConversationId);
@@ -287,7 +330,15 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     dragDepthRef.current = 0;
     setDragActive(false);
     const files = Array.from(event.dataTransfer.files ?? []);
-    if (files.length) props.onAddImages?.(files);
+    if (!files.length) return;
+    const imageFiles = files.filter(isImageFile);
+    const otherFiles = files.filter(file => !isImageFile(file));
+    if (imageFiles.length) props.onAddImages?.(imageFiles);
+    if (otherFiles.length) {
+      const first = otherFiles[0]!;
+      setLargeFileGuide({ fileName: first.name || "未命名文件", sizeBytes: first.size });
+      setLocalNotice("当前「对话」仅支持图片分析；上传 Excel、CSV 或文档请切换至「智能体」。");
+    }
   }
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
     if (!canAttach) return;
@@ -463,7 +514,11 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           const imageFiles = picked.filter(isImageFile);
           const otherFiles = picked.filter(file => !isImageFile(file));
           if (imageFiles.length) props.onAddImages?.(imageFiles);
-          if (otherFiles.length) setLocalNotice("当前「对话」仅支持图片分析；上传 Excel、CSV 或文档请切换至「智能体」。");
+          if (otherFiles.length) {
+            const first = otherFiles[0]!;
+            setLargeFileGuide({ fileName: first.name || "未命名文件", sizeBytes: first.size });
+            setLocalNotice("当前「对话」仅支持图片分析；上传 Excel、CSV 或文档请切换至「智能体」。");
+          }
         }}
       />
     </>
@@ -486,9 +541,9 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     <button
       type="button"
       className={`ai-workbench-send${props.sending ? " is-stop" : ""}`}
-      aria-label={props.sending ? "停止生成" : "发送消息"}
-      title={props.sending ? "停止生成" : "发送消息（Enter）"}
-      disabled={!props.sending && !canSend}
+      aria-label={props.sending ? (props.stopping ? "正在停止…" : "停止生成") : "发送消息"}
+      title={props.sending ? (props.stopping ? "正在保存停止请求…" : "停止生成") : "发送消息（Enter）"}
+      disabled={props.sending ? Boolean(props.stopping) : !canSend}
       onClick={props.sending ? props.onStop : props.onSend}
     >
       <Symbol name={props.sending ? "stop" : "arrow"} />
@@ -544,6 +599,29 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           </div>
         )}
         {props.compact && <div className="ai-workbench-conversation-title"><h3>{props.currentTitle || "新对话"}</h3></div>}
+        {largeFileGuide && (
+          <div className="ai-large-file-guide" role="status">
+            <span>
+              检测到表格/文档「{largeFileGuide.fileName}」（{formatAttachmentSize(largeFileGuide.sizeBytes)}）。当前「对话」仅支持图片分析，请切换至支持 ≤ 20 MiB 文件的大文件工作区（智能体 / Codex）。
+            </span>
+            <span className="ai-large-file-guide-actions">
+              {props.onSwitchToAgentLargeFile && (
+                <button
+                  type="button"
+                  className="ai-vision-switch-btn"
+                  onClick={() => {
+                    const name = largeFileGuide.fileName;
+                    setLargeFileGuide(null);
+                    props.onSwitchToAgentLargeFile?.(name);
+                  }}
+                >
+                  切换到大文件工作区（Codex，≤ 20 MiB）
+                </button>
+              )}
+              <button type="button" className="ai-workbench-text" onClick={() => setLargeFileGuide(null)}>知道了</button>
+            </span>
+          </div>
+        )}
         {feedbackText && <div className={`ai-workbench-feedback ${feedbackIsError ? "is-error" : ""}`} role={feedbackIsError ? "alert" : "status"}>{feedbackText}</div>}
         <div className="ai-workbench-scroll" ref={scroll} onScroll={() => { const element = scroll.current; if (element) pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80; }}>
           <div className="ai-workbench-messages">
@@ -570,10 +648,13 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                 </div>
               </div>
             ))}
-            {visible.map(message => {
+            {visible.map((message, messageIdx) => {
               const attachments = message.execution?.attachments ?? [];
               const hasExec = Boolean(message.execution?.durationMs || message.execution?.providerCalls);
               const durationSec = ((message.execution?.durationMs ?? 0) / 1000).toFixed(1);
+              const pairedUserPrompt = message.role === "assistant"
+                ? visible.slice(0, messageIdx).reverse().find(item => item.role === "user")?.content ?? ""
+                : "";
               return <div key={message.id} className={`ai-workbench-message ai-workbench-${message.role} ${message.messageKind === "context_reset" ? "ai-workbench-reset" : ""}`}>
                 {message.role === "assistant" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>{message.messageKind === "context_reset" ? "上下文断点" : "小特"}</strong></div>}
                 <div className="ai-workbench-message-content">
@@ -589,13 +670,30 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                     </div>
                   )}
                   {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} />}
-                  {message.role === "assistant" ? <AiMarkdown content={message.content} /> : <p>{message.content}</p>}
+                  {message.role === "assistant" ? <AiMarkdown content={message.content} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>}
                   {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}{props.renderArtifacts(message.id, openCanvas)}
                   <div className="ai-workbench-message-actions">
                     <ExecutionPopover value={message.execution} open={openExecId === message.id} />
                     {message.role === "assistant" && <button type="button" className="ai-workbench-text" onClick={() => void copy(message)}><Icon name={copied === message.id ? "check" : "copy"} /><span>{copied === message.id ? "已复制" : "复制"}</span></button>}
                     {message.role === "assistant" && message.content.length >= 120 && <button type="button" className="ai-workbench-text" onClick={() => openCanvas({ kind: "report", title: props.currentTitle || "AI 分析报告", content: message.content, createdAt: message.createdAt })}><Icon name="panel-right" /><span>右侧展开</span></button>}
                     {props.canChat && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: message.content.replace(/\s+/g, " ").trim().slice(0, 240) })}><Icon name="bookmark" /><span>记住这条</span></button>}
+                    {message.role === "assistant" && message.messageKind === "message" && nav.canManage && nav.openView && pairedUserPrompt.trim() && (
+                      <button
+                        type="button"
+                        className="ai-workbench-text"
+                        title="将本条分析指令设为钉钉定时推送"
+                        onClick={() => {
+                          saveSchedulePrefillDraft({
+                            name: (props.currentTitle || "AI 定时分析推送").slice(0, 80),
+                            prompt: pairedUserPrompt.trim().slice(0, 4000),
+                            createdAt: new Date().toISOString(),
+                          });
+                          nav.openView?.("scheduled");
+                        }}
+                      >
+                        <span>设为定时推送</span>
+                      </button>
+                    )}
                     {message.role === "assistant" && hasExec && <button type="button" className="ai-workbench-text" data-exec-toggle={message.id} aria-expanded={openExecId === message.id} title="查看本轮执行与用量" onClick={() => setOpenExecId(cur => cur === message.id ? "" : message.id)}><Icon name="info" /><span>{durationSec}s</span></button>}
                     <time dateTime={message.createdAt}>{date(message.createdAt)}</time>
                   </div>
@@ -679,6 +777,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           <ArtifactCanvas
             key={canvasPayload.kind === "table" ? `table:${canvasPayload.artifact.id}` : `report:${canvasPayload.title}:${canvasPayload.createdAt ?? ""}`}
             payload={canvasPayload}
+            overlay={props.compact || narrow}
             onClose={() => setCanvasPayload(null)}
           />
         </Suspense>
@@ -690,10 +789,10 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label="保存为个人记忆" onClick={() => !memoryDialog.saving && setMemoryDialog(null)}>
         <div className="ai-memory-quick-modal" onClick={e => e.stopPropagation()}>
           <header>
-            <strong>保存为个人记忆</strong>
+            <strong>保存为个人记忆（仅自己生效）</strong>
             <button type="button" className="ai-workbench-icon" aria-label="关闭记忆窗口" disabled={memoryDialog.saving} onClick={() => setMemoryDialog(null)}><Symbol name="close" /></button>
           </header>
-          <p className="ai-composer-note">仅保存稳定偏好、业务术语或背景，严禁包含密钥、客户原文或短期经营数字。保存时将经过服务端四道安全闸校验。</p>
+          <p className="ai-composer-note">仅保存你个人的稳定偏好、业务术语或背景，严禁包含密钥、客户原文或短期经营数字。保存时将经过服务端四道安全闸校验。</p>
           <label className="ai-composer-field">
             <span>记忆类型</span>
             <select value={memoryDialog.kind} disabled={memoryDialog.saving} onChange={e => setMemoryDialog(cur => cur ? { ...cur, kind: e.target.value as "preference" | "glossary" | "business_context" } : null)}>
@@ -709,6 +808,9 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           <label className="ai-composer-field">
             <span>稳定内容</span>
             <textarea rows={4} value={memoryDialog.content} maxLength={2000} disabled={memoryDialog.saving} onChange={e => setMemoryDialog(cur => cur ? { ...cur, content: e.target.value } : null)} />
+            {detectMemoryRiskHint(memoryDialog.content) && (
+              <p className="ai-memory-risk-hint" role="status">{detectMemoryRiskHint(memoryDialog.content)}</p>
+            )}
           </label>
           {memoryDialog.error && <p role="alert" className="ai-workbench-feedback is-error">{memoryDialog.error}</p>}
           <div className="ai-composer-pop-actions">

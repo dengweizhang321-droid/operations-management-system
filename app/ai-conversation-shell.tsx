@@ -166,7 +166,15 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
     ...(registered.agent ? registered.agent.read().entries : previewAgentEntries).map(entry => ({ badge: undefined as string | undefined, ...entry, mode: "agent" as const })),
   ];
   entries.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
-  const filtered = entries.filter(entry => entry.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+  const trimmedQuery = query.trim();
+  // When server-side search has already returned matching conversations (including message-body matches),
+  // avoid re-filtering chat entries by title only, which would drop valid body-matched conversations.
+  const serverSearched = trimmedQuery !== "" && trimmedQuery === lastSearchRef.current;
+  const filtered = entries.filter(entry =>
+    !trimmedQuery
+    || (serverSearched && entry.mode === "chat" && Boolean(registered.chat?.read().onSearch))
+    || entry.title.toLocaleLowerCase().includes(trimmedQuery.toLocaleLowerCase()),
+  );
   const now = new Date();
   const groups = groupOrder
     .map(name => ({ name, items: filtered.filter(entry => (pins.includes(`${entry.mode}:${entry.id}`) ? "置顶" : timeGroup(entry.updatedAt, now)) === name) }))

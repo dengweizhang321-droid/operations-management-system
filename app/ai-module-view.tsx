@@ -132,7 +132,12 @@ export default function AiModuleView({
       <Suspense fallback={<AiViewLoading label={aiViewLabels.scheduled} />}>
         <AiDingTalkSchedulesView />
         <AiCustomerServiceAutoAnalysisSettingsView />
-        <AiDailyTaskDrafts key={currentUser.email} owner={currentUser.email} />
+        <details className="panel ai-admin-card">
+          <summary style={{ cursor: "pointer", fontWeight: 600 }}>每日任务草稿箱（仅本机演示草稿，未接入自动调度）</summary>
+          <div style={{ marginTop: 12 }}>
+            <AiDailyTaskDrafts key={currentUser.email} owner={currentUser.email} />
+          </div>
+        </details>
       </Suspense>
     </div>}
     {moduleView === "scheduled" && !canManage && <section className="panel ai-permission-card" role="alert">

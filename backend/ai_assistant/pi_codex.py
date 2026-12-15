@@ -459,9 +459,24 @@ def model_relay(payload, op, principal):
     native_plan = any(t.get("type") == "function" and t.get("name") == "update_plan" for t in body.get("tools", []))
     analysis_hint = instructions_for_analysis(pi_selection.codex_datasets_enabled(), native_plan=native_plan, main=not is_subagent)
     network_hint = "" if is_subagent else pi_network.authorization_hint(op)
+    library_skill_hint = ""
+    if not is_subagent:
+        op_payload = json.loads(op.payload_json or "{}")
+        library_skill_ids = op_payload.get("librarySkillIds") or []
+        if library_skill_ids:
+            from . import report_library
+            lib_version = op_payload.get("librarySkillVersion")
+            lib_snapshot = report_library.snapshot(lib_version) if isinstance(lib_version, int) else report_library.snapshot()
+            library_skill_hint, _ = report_library.guidance(
+                str(op_payload.get("message", "")),
+                {},
+                mcp_catalog(principal, op),
+                selected_ids=library_skill_ids,
+                library=lib_snapshot,
+            )
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
-                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint)
+                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint + library_skill_hint)
     if is_subagent:
         relayed["tools"] = _strip_network_tools(_strip_spawn_agent(relayed.get("tools", [])))
     if "service_tier" not in relayed or relayed["service_tier"] is None:
