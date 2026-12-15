@@ -6,10 +6,12 @@ import { Icon } from "./ai-composer-controls";
 import AiMarkdown, { type CodexLinks } from "./ai-markdown";
 import { TurnFiles, localFile, type CodexFileActions } from "./ai-codex-files";
 import { canReadPiFile } from "./ai-codex-download";
-import type { PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
+import type { AnalysisAccess } from "./ai-codex-analysis";
+import type { PiSession, PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
 
 type Entry = ComponentType<{ item: PiEvent; isCodex: boolean }>;
 type Props = {
+  session?: PiSession;
   files?: PiFile[];
   actions?: CodexFileActions;
   events: PiEvent[]; operations: PiOperation[]; caughtUp: boolean;
@@ -26,10 +28,13 @@ const recordTitles: Record<string, string> = {
   agent_settled: "执行结束", workspace_ui: "工作区", skills_loaded: "技能已加载",
 };
 const titles: Record<string, string> = {
+  request_codex_erp_dataset: "申请 ERP 销售核对", request_codex_dataset: "申请授权数据集", check_codex_dataset: "核对数据集状态",
+  get_pi_netshop_performance_page: "分页读取网店商品与推广表现",
   web_search: "搜索公开资料", web_fetch: "读取网页", image_generate: "生成图片",
   run_pandas_analysis: "计算数据", get_data_freshness: "核对数据截止日", get_sales_summary: "查询销售汇总", get_inventory_health: "查询库存健康",
   get_sales_category_analysis: "查看品类分析", query_system_dataset: "读取业务数据", describe_system_datasets: "核对可用字段",
 };
+const protectedTools = new Set(["request_codex_erp_dataset", "request_codex_dataset", "check_codex_dataset", "get_pi_netshop_performance_page"]);
 function label(event: PiEvent) {
   const data = event.data;
   if (event.type === "assistant_message") return data.phase === "commentary" ? "进度" : data.phase === "partial_answer" ? "答复片段" : data.phase === "final_answer" ? "最终答复" : "回复";
@@ -38,7 +43,10 @@ function label(event: PiEvent) {
   if (event.type === "usage") return "用量";
   if (event.type === "error") return "执行异常";
   if (event.type === "subagent") return "子任务";
-  if (data.name === "system_tool") return Object.hasOwn(titles, String(data.tool)) ? titles[String(data.tool)] : "查询系统数据";
+  if (data.name === "system_tool") {
+    const name = Object.hasOwn(titles, String(data.tool)) ? titles[String(data.tool)] : "查询系统数据";
+    return `来源 #${event.eventSeq} · ${name}`;
+  }
   if (data.name === "file_change") return "修改文件";
   if (data.name === "exec_command") {
     const command = String(data.command ?? "");
@@ -103,8 +111,8 @@ function stepState(item: PiEvent) {
   return "待确认";
 }
 
-type AnswerProps = { value: string; links: CodexLinks; identity: string };
-const Answer = memo(function Answer({ value, links }: AnswerProps) {
+type AnswerProps = { analysis?: { access?: AnalysisAccess }; value: string; links: CodexLinks; identity: string };
+const Answer = memo(function Answer({ value, links, analysis }: AnswerProps) {
   const root = useRef<HTMLDivElement>(null);
   const [headings, setHeadings] = useState<string[]>([]);
   const [folded, setFolded] = useState<Set<number>>(() => new Set());
@@ -144,11 +152,11 @@ const Answer = memo(function Answer({ value, links }: AnswerProps) {
           })}>{folded.has(i) ? "展开" : "折叠"}</button>
       </div>)}
     </details>}
-    <div ref={root}><AiMarkdown content={value} codex={links} expandTables /></div>
+    <div ref={root}><AiMarkdown content={value} codex={links} analysis={analysis} expandTables /></div>
   </div>;
 }, (a, b) => a.value === b.value && a.identity === b.identity);
 
-function TurnView({ turn, files = [], actions, caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
+function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
   const entries = timeline(events);
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
@@ -175,7 +183,7 @@ function TurnView({ turn, files = [], actions, caughtUp, Entry, stateLabel, fail
   // Reuse the Markdown tree on every streaming frame. The preview setter
   // is stable for this view. Replace links when the authorized files change.
   const linkFiles = [...outputs, ...attached];
-  const linkIdentity = actions ? JSON.stringify(linkFiles) : "";
+  const linkIdentity = JSON.stringify([actions ? linkFiles : [], target?.eventSeq, session?.id, session?.epoch, session?.generation, session?.status]);
   const links: CodexLinks = {
     open(url) {
       const match = localFile(url, linkFiles);
@@ -220,7 +228,10 @@ function TurnView({ turn, files = [], actions, caughtUp, Entry, stateLabel, fail
             if (event.data.phase === "commentary") return <div className="cx-comment" key={key}><AiMarkdown codex={links} content={text(event)}/></div>;
             return <div className="cx-reply" key={key} data-cx-answer={key}>
               {event.data.phase === "partial_answer" && <small>答复片段</small>}
-              <Answer value={text(event)} links={links} identity={linkIdentity}/>
+              <Answer value={text(event)} links={links} identity={linkIdentity}
+                analysis={event === target ? { access: session?.engine === "codex" && !session.retired &&
+                  !["revoked","frozen","unknown"].includes(session.status)
+                    ? { session, event, onDenied: actions?.onDenied } : undefined } : undefined}/>
               {event !== target && (pending || replies.length > 1) && <button className="ai-workbench-text" type="button" onClick={() => void copyReply(key, text(event))}>{copied?.key === key ? copied.message : "复制此段"}</button>}
             </div>;
           }
@@ -231,7 +242,9 @@ function TurnView({ turn, files = [], actions, caughtUp, Entry, stateLabel, fail
           const active = !end && event.type === "tool_start" && pending && entries.at(-1)?.event === event;
           const note = event.type === "subagent" ? (failed ? " · 异常" : item.data.status === "completed" ? " · 已结束" : " · 待确认") : item.type === "tool_end" ? (failed ? " · 异常" : " · 已结束") : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
           return <details key={key} className="cx-step"><summary>{label(event)}{note}{end && elapsed(event.createdAt, end.createdAt)}</summary>
-            <Entry item={item} isCodex/>
+            {event.data.name === "system_tool" && protectedTools.has(String(event.data.tool))
+              ? <span>{failed ? "本次读取异常，不能据此确认结果。" : "仅展示本次读取的公开来源与状态。"}</span>
+              : <Entry item={item} isCodex/>}
           </details>;
         })}
         {preview && <div aria-live="polite" className="cx-live">

@@ -374,11 +374,12 @@ def detail(session_id, principal):
     operations = list(PiOperation.objects.filter(session=row, generation=row.generation).exclude(
         kind="environment:prewarm").order_by("-seq")[:100])
     loaded_ids = set(PiDispatch.objects.filter(operation_id__in=[op.id for op in operations], kind="control:skills_loaded", status="completed").values_list("operation_id", flat=True))
-    from . import codex_artifacts, codex_history
+    from . import codex_artifacts, codex_history, pi_selection
     header = session_record(row, retired_view=retired_view)
     codex = header["engine"] == "codex"
     return {"session": header,
-        **({"artifactRead": True, "artifactWrite": codex_artifacts.enabled() and not retired_view,
+        **({"datasetReference": pi_selection.codex_datasets_enabled() and not retired_view,
+            "artifactRead": True, "artifactWrite": codex_artifacts.enabled() and not retired_view,
             "queuedFollowUp": queued_follow_up(row) if not retired_view else None} if codex else {}),
         "operations": [operation_record(op, skills_loaded=op.id in loaded_ids) for op in operations],
         "files": (codex_history.page(row, principal, {"limit": 100})["items"] if codex else
@@ -1006,8 +1007,11 @@ def download(file_id, principal, *, content=False, params=None, codex_input=Fals
     hidden = session.status == "frozen" and not pi_retirement.viewable(session, principal)
     if (hidden or session.owner_email != f.owner_email or session.generation != f.generation
             or not scope_covers(principal.scope, f.scope_json)
-            or codex_input and f.direction not in {"input", "output"}):
+            or codex_input and f.direction not in {"input", "output", "export"}):
         raise AiError("文件不在当前授权范围", "not_found", 404)
+    if codex_input and f.direction == "export":
+        from .codex_dataset import check_reuse
+        check_reuse(f, session)
     if not content:
         return {"file": file_record(f)}
     files = PiFile.objects.filter(pk=f.pk, session=session, session__generation=f.generation,

@@ -5,6 +5,7 @@ import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
+import { renderAnalysis, type AnalysisAccess } from "./ai-codex-analysis";
 import { visibleAiMarkdown } from "@/lib/ai/stream-markdown";
 
 function extractText(node: ReactNode): string {
@@ -91,8 +92,8 @@ function codexLink(links: CodexLinks, url: string, children: ReactNode, image = 
     : <span>{children}</span>;
 }
 
-export default function AiMarkdown({ content, partial = false, expandTables = false, codex }: {
-  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks;
+export default function AiMarkdown({ content, partial = false, expandTables = false, codex, analysis }: {
+  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks; analysis?: { access?: AnalysisAccess };
 }) {
   return (
     <div className="ai-workbench-markdown">
@@ -102,10 +103,19 @@ export default function AiMarkdown({ content, partial = false, expandTables = fa
         skipHtml
         components={{
           table: ({ children }) => <TableBlock expand={expandTables && !partial}>{children}</TableBlock>,
-          pre: ({ children }) => {
+          pre: ({ children, node }) => {
             const first = Array.isArray(children) ? children[0] : children;
             if (first && typeof first === "object" && "props" in first) {
               const codeProps = (first as { props?: { className?: string; children?: ReactNode } }).props;
+              if (codex && codeProps?.className === "language-analysis") {
+                if (partial) return <span className="ai-workbench-stage">正在整理图表…</span>;
+                const start = node?.position?.start.offset;
+                const end = node?.position?.end.offset;
+                if (analysis && start != null && end != null && end - start <= 65_000) {
+                  const card = renderAnalysis(content.slice(start, end), extractText(codeProps.children), analysis.access);
+                  if (card) return card;
+                }
+              }
               return <CodeBlock className={codeProps?.className}>{codeProps?.children}</CodeBlock>;
             }
             return <pre>{children}</pre>;

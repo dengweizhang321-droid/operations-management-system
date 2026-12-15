@@ -43,3 +43,6 @@
   .cx-history .cx-history-row { align-items:stretch; flex-direction:column; gap:4px; }
   .cx-history-row .cx-history-actions { max-width:100%; justify-content:flex-start; }
 }
+.cx-source-proof { font-size:12px; margin:4px 0; color:var(--color-text-secondary); overflow-wrap:anywhere; }
+.cx-source-proof summary { cursor:pointer; color:var(--color-text-primary); }
+.cx-source-proof small { margin-top:3px; }

@@ -7,16 +7,23 @@ python3 -I /opt/pi/office.py /workspace/work/data.json /workspace/outputs/report
  "rows":[["示例",100]], "sumColumns":[1], "notes":["口径说明"],
  "chart":{"kind":"bar","x":0,"y":1}}
 
+For a long DOCX or PDF use an optional "sections" array after the summary:
+[{"heading":"趋势与原因","paragraphs":["第一段。","第二段。"]}]
+Up to 30 sections, 40 paragraphs each, 1800 characters per paragraph and
+120000 body characters total. Oversized reports are rejected, not clipped.
 Supply display units, not implicit cents. Column indices are zero based.
 Pass identifiers as strings. Null means missing. Only explicitly additive
 columns belong in sumColumns. Use a fresh name per revision. For long tables
 use xlsx or csv. No code, URL, external template, or workbook is executed.
+Successful generation prints the data dimensions and checks performed.
+Review omitted fields and layout separately before reporting completion.
 """
 import argparse
 import csv
 from decimal import Decimal
 from html import escape
 import io
+from itertools import zip_longest
 import json
 import math
 from pathlib import Path
@@ -52,9 +59,22 @@ def display(value):
 def validate(d, fmt):
     require(isinstance(d, dict) and d.get('version', 1) == 1, 'recipe_version')
     require(set(d) <= {'version', 'title', 'summary', 'source', 'asOf', 'scope', 'notes', 'columns',
-                       'rows', 'sumColumns', 'chart', 'summaryTable'}, 'unexpected_fields')
+                       'rows', 'sumColumns', 'chart', 'summaryTable', 'sections'}, 'unexpected_fields')
     for key, length in [('title', 80), ('summary', 600), ('source', 200), ('asOf', 60), ('scope', 300)]:
         require(text(d.get(key), length) and d[key].strip(), 'invalid_' + key)
+    if 'sections' in d:
+        sections = d['sections']
+        require(fmt in ('docx', 'pdf') and isinstance(sections, list) and 1 <= len(sections) <= 30,
+                'invalid_sections')
+        total = 0
+        for section in sections:
+            require(isinstance(section, dict) and set(section) == {'heading', 'paragraphs'} and
+                    text(section['heading'], 80) and section['heading'].strip(), 'invalid_section_heading')
+            paragraphs = section['paragraphs']
+            require(isinstance(paragraphs, list) and 1 <= len(paragraphs) <= 40 and
+                    all(text(p, 1800) and p.strip() for p in paragraphs), 'invalid_section_paragraphs')
+            total += sum(map(len, paragraphs))
+        require(total <= 120000, 'report_too_long')
     headers, rows = d.get('columns'), d.get('rows')
     require(isinstance(headers, list) and 1 <= len(headers) <= 128 and
             all(text(c, 120) and c.strip() for c in headers) and len(set(headers)) == len(headers), 'invalid_columns')
@@ -110,7 +130,12 @@ def csv_rows(d):
 def csv_report(d, out):
     tmp = io.StringIO(newline='')
     writer = csv.writer(tmp)
-    writer.writerows(csv_rows(d))
+    rows = csv_rows(d)
+    writer.writerows(rows)
+    tmp.seek(0)
+    for expected, stored in zip_longest(rows, csv.reader(tmp, strict=True)):
+        require(expected is not None and stored ==
+                ['' if v is None else str(v) for v in expected], 'csv_reopen')
     out.write(tmp.getvalue().encode('utf-8-sig'))
 
 
@@ -149,9 +174,10 @@ def xlsx(d, out):
         info.set_column(0, 0, 18)
         info.set_column(1, 1, 72)
         wrap = book.add_format({'font_name': FONT, 'text_wrap': True, 'valign': 'vcenter'})
-        for i, (label, value) in enumerate([('标题', d['title']), ('结论', d['summary']), ('数据来源', d['source']),
-                                            ('截止日期', d['asOf']), ('范围与单位', d['scope']),
-                                            *(('口径说明', t) for t in d['notes'])]):
+        overview = [('标题', d['title']), ('结论', d['summary']), ('数据来源', d['source']),
+                    ('截止日期', d['asOf']), ('范围与单位', d['scope']),
+                    *(('口径说明', t) for t in d['notes'])]
+        for i, (label, value) in enumerate(overview):
             info.set_row(i, min(400, 24 * (1 + len(value) // 32 + value.count('\n'))))
             info.write(i, 0, label, heading)
             write_cell(info, i, 1, value, wrap)
@@ -201,15 +227,25 @@ def xlsx(d, out):
     out.seek(0)
     check = openpyxl.load_workbook(out, read_only=True, data_only=True)
     try:
+        require(list(check['概览'].values) == [(k, v or None) for k, v in overview], 'xlsx_overview')
         if groups:
             rollup = check['分组汇总']
-            require(rollup.max_row == len(groups) + 1, 'xlsx_group_shape')
-            for (name, totals), row in zip(groups.items(), rollup.iter_rows(min_row=2, values_only=True)):
-                require(row[0] == name and all(number(v) and math.isclose(v, float(t), rel_tol=1e-14)
-                                                for v, t in zip(row[1:], totals)), 'xlsx_group_result')
+            require(rollup.max_row == len(groups) + 1 and rollup.max_column == len(measures) + 1,
+                    'xlsx_group_shape')
+            stored = rollup.iter_rows(values_only=True)
+            require(next(stored, None) == tuple(columns[j] for j in [key, *measures]), 'xlsx_group_header')
+            for group, row in zip_longest(groups.items(), stored):
+                require(group is not None and row is not None, 'xlsx_group_shape')
+                name, totals = group
+                require(len(row) == len(totals) + 1 and row[0] == name and
+                        all(number(v) and math.isclose(v, float(t), rel_tol=1e-14)
+                            for v, t in zip(row[1:], totals)), 'xlsx_group_result')
         data = check['明细']
         require(data.max_row == n + 1 + bool(sums) and data.max_column == w, 'xlsx_shape')
+        count = 0
         for i, row in enumerate(data.iter_rows(values_only=True)):
+            count += 1
+            require(len(row) == w, 'xlsx_shape')
             if i <= n:
                 expected = columns if i == 0 else rows[i - 1]
                 require(all((a in ('', None) and b is None) or a == b or
@@ -217,6 +253,7 @@ def xlsx(d, out):
                             for a, b in zip(expected, row)), 'xlsx_reopen')
             else:
                 require(all(number(row[j]) and math.isclose(row[j], v, rel_tol=1e-14) for j, v in sums.items()), 'xlsx_cache')
+        require(count == n + 1 + bool(sums), 'xlsx_shape')
     finally:
         check.close()
     if sums:
@@ -224,7 +261,8 @@ def xlsx(d, out):
         out.seek(0)
         formulas = openpyxl.load_workbook(out, read_only=True, data_only=False, keep_links=False)
         try:
-            last = next(formulas['明细'].iter_rows(min_row=n + 2, max_row=n + 2))
+            last = next(formulas['明细'].iter_rows(min_row=n + 2, max_row=n + 2), None)
+            require(last is not None and len(last) == w, 'xlsx_formula')
             for j in sums:
                 letter = xl_col_to_name(j)
                 require(last[j].data_type == 'f' and last[j].value == f'=SUM({letter}2:{letter}{n + 1})',
@@ -280,6 +318,10 @@ def docx(d, out):
         p._p.append(end)
     heading(1, '01  主要结论')
     doc.add_paragraph(d['summary'])
+    for chapter in d.get('sections', []):
+        doc.add_heading(chapter['heading'], 2)
+        for content in chapter['paragraphs']:
+            doc.add_paragraph(content)
     heading(2, '02  数据明细')
     table = doc.add_table(rows=0, cols=len(d['columns']))
     table.style = 'Light Shading Accent 1'
@@ -304,7 +346,13 @@ def docx(d, out):
         doc.add_paragraph(note)
     doc.save(out)
     out.seek(0)
-    require(len(Document(out).tables[0].rows) == len(d['rows']) + 1, 'docx_reopen')
+    checked = Document(out)
+    require([p.text for p in checked.paragraphs] == [p.text for p in doc.paragraphs] and
+            len(checked.tables) == 1, 'docx_reopen')
+    for row, expected in zip_longest(checked.tables[0].rows, [d['columns'], *d['rows']]):
+        require(row is not None and expected is not None and
+                [c.text for c in row.cells] == [display(v).replace('\r', '\n') for v in expected],
+                'docx_detail')
 
 
 def pptx(d, out):
@@ -374,7 +422,23 @@ def pptx(d, out):
         label(page('口径说明' if i else '数据来源与范围'), line, 1.45, 5.4, 14)
     pres.save(out)
     out.seek(0)
-    require(len(Presentation(out).slides) == len(pres.slides), 'pptx_reopen')
+    checked = Presentation(out)
+    require(len(checked.slides) == len(pres.slides), 'pptx_reopen')
+    offset = charts = 0
+    for original, stored in zip(pres.slides, checked.slides):
+        require([s.text for s in stored.shapes if s.has_text_frame] ==
+                [s.text for s in original.shapes if s.has_text_frame], 'pptx_text')
+        for shape in stored.shapes:
+            if shape.has_chart:
+                charts += 1
+                require(spec and list(shape.chart.series[0].values) ==
+                        [r[spec['y']] for r in d['rows']], 'pptx_chart')
+            if shape.has_table:
+                expected = [d['columns'], *d['rows'][offset:offset + 8]]
+                require([[cell.text for cell in r.cells] for r in shape.table.rows] ==
+                        [[display(v) for v in r] for r in expected], 'pptx_detail')
+                offset += len(expected) - 1
+    require(offset == len(d['rows']) and charts == int(bool(spec)), 'pptx_content')
 
 
 def pdf(d, out):
@@ -399,7 +463,13 @@ def pdf(d, out):
     table.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#' + TEAL)),
                                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#' + MINT)]),
                                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE')]))
-    flow = [paragraph(d['title'], 20, TEAL), paragraph(d['summary'], 12), paragraph(source(d), 9), table]
+    flow = [paragraph(d['title'], 20, TEAL), paragraph(d['summary'], 12), paragraph(source(d), 9)]
+    for section in d.get('sections', []):
+        heading = paragraph(section['heading'], 14, TEAL)
+        heading.keepWithNext = True
+        flow.append(heading)
+        flow.extend(paragraph(content) for content in section['paragraphs'])
+    flow.append(table)
     flow += [paragraph(t, 10) for t in d['notes']]
 
     def footer(canvas, document):
@@ -480,6 +550,24 @@ document.getElementById('save').onclick = () => {
 GENERATORS = {'csv': csv_report, 'xlsx': xlsx, 'docx': docx, 'pptx': pptx, 'pdf': pdf, 'html': html}
 
 
+def delivery_summary(d, fmt):
+    # Expose scope without printing source values or claiming a visual review.
+    omitted = []
+    if d.get('chart') and fmt not in ('xlsx', 'pptx', 'html'):
+        omitted.append('chart')
+    if d['sumColumns'] and fmt != 'xlsx':
+        omitted.append('sumColumns')
+    if fmt == 'csv':
+        omitted.extend(('title', 'summary', 'source', 'scope', 'asOf', 'notes'))
+    checked = {'xlsx': '概览、明细' + ('、分组汇总' if d.get('summaryTable') else '') +
+                       ('、合计公式和缓存值' if d['sumColumns'] else ''),
+               'pptx': '页数、文本、表格' + ('及图表数值' if d.get('chart') else ''), 'docx': '段落及明细表',
+               'csv': '导出表头和数据行', 'pdf': '文件结束标记', 'html': '生成模板和数据输入'}
+    return {'format': fmt, 'rows': len(d['rows']), 'columns': len(d['columns']),
+            'sections': len(d.get('sections', [])), 'checked': checked[fmt], 'omitted': omitted, 'visualReview': 'required',
+            'limitations': '仅核对生成范围，未实机确认字体、分页、遮挡或 WPS 版式。'}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('recipe', type=Path)
@@ -490,7 +578,12 @@ def main():
     with args.recipe.open('rb') as handle:
         raw = handle.read(MAX_INPUT + 1)
     require(len(raw) <= MAX_INPUT, 'recipe_size')
-    d = json.loads(raw.decode('utf-8-sig'))
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), 'duplicate_field')
+        return result
+
+    d = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=unique)
     validate(d, fmt)
     out = io.BytesIO()
     GENERATORS[fmt](d, out)
@@ -500,6 +593,7 @@ def main():
             require(archive.testzip() is None, 'office_zip')
     with args.output.open('xb') as handle:
         handle.write(out.getvalue())
+    print(json.dumps(delivery_summary(d, fmt), ensure_ascii=False))
 
 
 if __name__ == '__main__':

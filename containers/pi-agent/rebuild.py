@@ -12,6 +12,9 @@ the requested fields. Example changes (indices start at zero):
 Numeric edits require a freshly verified summary for reports.
 {"title":"新的标题","summary":"已核对更改后的金额为 120 元。","cells":[{"row":0,"column":1,"value":120}]}
 {"chartKind":"line"}
+{"sectionEdits":[{"section":0,"paragraph":1,"text":"新段落。"}]}
+Use section and paragraph indices for DOCX, never page numbers. A changed
+slide count, added chapter or arbitrary Office original needs a new report.
 {"summaryTable":{"groupColumn":0,"sumColumns":[1]}}
 
 Regeneration checks fixed generator identity, original SHA, allowed changes,
@@ -36,10 +39,13 @@ import office
 
 # Retain the preceding generation only when a full deterministic rebuild
 # below also reproduces the supplied original byte for byte.
-PRIOR_GENERATOR = 'c8950278d48b8ccfc6cb9cd42193d252b16ed46f031e4b63523e3e00c26f4bfd'
+PRIOR_GENERATORS = (
+    'c8950278d48b8ccfc6cb9cd42193d252b16ed46f031e4b63523e3e00c26f4bfd',
+    '2ca0e4c88d246fb7edc0c928dd44d410340226aecb939bb6adae723376e1037b',
+)
 TYPES = ('docx', 'xlsx', 'pptx', 'html', 'csv')
 DESCRIPTORS = {'title', 'summary', 'scope', 'source', 'asOf', 'notes'}
-PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind'}
+PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind', 'sectionEdits'}
 require = office.require
 
 
@@ -107,6 +113,19 @@ def edit(old, change, fmt):
     for key in sorted(DESCRIPTORS.intersection(change)):
         require(fmt != 'csv', 'csv_has_no_description')
         d[key] = change[key]
+    if 'sectionEdits' in change:
+        edits = change['sectionEdits']
+        require(fmt == 'docx' and old.get('sections') and isinstance(edits, list)
+                and 1 <= len(edits) <= 100, 'invalid_section_edits')
+        seen = set()
+        for item in edits:
+            require(isinstance(item, dict) and set(item) == {'section', 'paragraph', 'text'}, 'invalid_section_edit')
+            i, j = item['section'], item['paragraph']
+            require(type(i) is int and 0 <= i < len(d['sections']) and type(j) is int
+                    and 0 <= j < len(d['sections'][i]['paragraphs']) and (i, j) not in seen,
+                    'invalid_section_location')
+            seen.add((i, j))
+            d['sections'][i]['paragraphs'][j] = item['text']
     if 'chartKind' in change:
         require(fmt in ('xlsx', 'pptx', 'html') and old.get('chart'), 'chart_required')
         d['chart']['kind'] = change['chartKind']
@@ -159,6 +178,9 @@ def check_parts(fmt, before, after, patch):
         if 'title' in patch:
             allowed.add('word/header1.xml')
     elif fmt == 'pptx':
+        # Changes to notes can add/remove slides. A different slide set
+        # cannot be verified by the existing per-slide whitelist.
+        require(set(before) == set(after), 'pptx_slide_structure_changed_create_new')
         if {'title', 'summary'}.intersection(patch):
             allowed.add('ppt/slides/slide1.xml')
         if {'scope', 'asOf', 'source', 'notes', 'cells'}.intersection(patch):
@@ -201,7 +223,7 @@ def build(args):
     else:
         original = digest(read(args.original))
         require(args.original.suffix.lower() == '.' + fmt and snapshot['format'] == fmt and
-                snapshot['schema'] == 'codex-report-v1' and snapshot['generatorSha256'] in (generator(), PRIOR_GENERATOR) and
+                snapshot['schema'] == 'codex-report-v1' and snapshot['generatorSha256'] in (generator(), *PRIOR_GENERATORS) and
                 snapshot['sha256'] == original, 'original_or_generator_changed')
         old = snapshot['data']
         require(snapshot['dataSha256'] == digest(encoded(old)), 'snapshot_changed')
@@ -211,11 +233,14 @@ def build(args):
         # from passive data and compare *all bytes* before applying edits.
         baseline, before = generate(old, fmt)
         require(digest(baseline) == original, 'original_not_reproducible')
+        require(snapshot.get('formulas') == metrics(old, fmt), 'snapshot_formulas_changed')
         patch = decode(read(args.changes, 1024 * 1024))
         d, differences = edit(old, patch, fmt)
         raw, after = generate(d, fmt)
         changes = {'parentSha256': original, 'fields': sorted(patch), 'cells': differences,
                    'parts': check_parts(fmt, before, after, patch)}
+        if 'sectionEdits' in patch:
+            changes['paragraphs'] = [[item['section'], item['paragraph']] for item in patch['sectionEdits']]
     manifest = {'schema': 'codex-report-v1', 'format': fmt, 'version': version,
                 'generatorSha256': generator(), 'sha256': digest(raw), 'data': d,
                 'dataSha256': digest(encoded(d)), 'formulas': metrics(d, fmt), 'changes': changes,
@@ -234,7 +259,8 @@ def build(args):
             path.unlink(missing_ok=True)
         raise
     # No data values in process logs.
-    print(json.dumps({'version': version, 'sha256': digest(raw), 'visualReview': 'required'}))
+    print(json.dumps({'version': version, 'sha256': digest(raw), **office.delivery_summary(d, fmt)},
+                     ensure_ascii=False))
 
 
 def main():

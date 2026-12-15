@@ -64,6 +64,30 @@ export function FileCommands({file, actions, siblings, compact}: {
   </>;
 }
 
+// Only present allowlisted receipt fields. Historical manifests can contain
+// identity, internal request metadata and fields unrelated to the current turn.
+function DatasetReceipt({file}: {file: PiFile}) {
+  if (file.direction !== "export" || !canReadPiFile(file)) return null;
+  const proof = file.manifest as Record<string, unknown> | null;
+  if (!proof || proof.complete !== true || proof.sha256 !== file.sha256 ||
+      typeof proof.querySha256 !== "string" || !/^[a-f0-9]{64}$/.test(proof.querySha256) ||
+      typeof proof.rows !== "number" || !Number.isSafeInteger(proof.rows) || proof.rows <= 0 ||
+      typeof proof.dataCutoffDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(proof.dataCutoffDate)) return null;
+  const source = proof.dataset === "pi_erp_sales" ? "ERP 发货销售" :
+    proof.dataset === "pi_netshop_promotion" ? "网店推广" :
+    proof.dataset === "pi_netshop_product_daily" ? "网店商品" : null;
+  if (!source) return null;
+  const version = Array.isArray(proof.domainRevisions) && proof.domainRevisions.length === 1
+    && typeof proof.domainRevisions[0] === "string" ? proof.domainRevisions[0].slice(0,64) : "未提供";
+  return <details className="cx-source-proof">
+    <summary>{source} · {proof.rows.toLocaleString("zh-CN")} 行 · 截至 {proof.dataCutoffDate}</summary>
+    {typeof proof.grain === "string" && <small>统计粒度　{proof.grain.slice(0,100)}</small>}
+    <small>来源版本　{version}</small>
+    <small>文件 SHA-256　{file.sha256}</small>
+    {proof.snapshotComplete !== true && <small>已逐页核对，跨页读取期间未锁定数据库快照。</small>}
+  </details>;
+}
+
 export function TurnFiles({files, title, actions}: {files: PiFile[]; title: string; actions?: CodexFileActions}) {
   if (!files.length) return null;
   return <div className="cx-turn-files" aria-label={title}>
@@ -84,6 +108,7 @@ export function TurnFiles({files, title, actions}: {files: PiFile[]; title: stri
             {file.previewStatus === "failed" && readable ? " · 预览不可用，可下载原件" : ""}
             {pathOf(file).endsWith(".recipe.json") ? " · 生成配方，可能含原始数据" : ""}
           </small>
+          <DatasetReceipt file={file}/>
         </div>
         {readable && <div className="cx-file-commands">
           {actions && <FileCommands file={file} actions={actions} siblings={files}/>}

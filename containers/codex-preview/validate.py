@@ -201,6 +201,15 @@ def sheet_view(raw):
         preview = bytearray(b'{"sheets":[')
         for index, sheet in enumerate(workbook.worksheets):
             rows = []
+            clipped = False
+
+            def display(value):
+                nonlocal clipped
+                text = str(value)
+                if len(text) > 1024:
+                    clipped = True
+                    return text[:1023] + "…"
+                return text
             for record in sheet.iter_rows(max_row=min(sheet.max_row or 201, 201),
                                           max_col=min(sheet.max_column or 41, 41), values_only=True):
                 row = []
@@ -208,18 +217,23 @@ def sheet_view(raw):
                     if value is None or isinstance(value, (float, int)) and not isinstance(value, bool):
                         row.append(value)
                     else:
-                        row.append(str(value)[:1024])
+                        row.append(display(value))
                 rows.append(row)
             expressions = {}
             for cells in formulas[sheet.title].iter_rows(max_row=200, max_col=40):
                 for cell in cells:
-                    if cell.data_type == "f" and isinstance(cell.value, str):
-                        expressions[cell.coordinate] = cell.value[:1024]
+                    if cell.data_type == "f":
+                        # Newer openpyxl versions wrap array formulas as
+                        # objects. Do not silently turn them into blank cells.
+                        value = cell.value if isinstance(cell.value, str) else getattr(cell.value, "text", None)
+                        expressions[cell.coordinate] = display(value or "特殊公式，请在原件中查看")
+                        if not value:
+                            clipped = True
                         if cell.row <= len(rows) and cell.column <= len(rows[cell.row - 1]):
                             if rows[cell.row - 1][cell.column - 1] is None:
                                 rows[cell.row - 1][cell.column - 1] = "无缓存值，需重算"
             view = {"name": sheet.title, "rows": rows[:200], "formulas": expressions,
-                    "truncated": len(rows) > 200 or (sheet.max_column or 41) > 40}
+                    "truncated": clipped or len(rows) > 200 or (sheet.max_column or 41) > 40}
             if index:
                 preview.extend(b",")
             preview.extend(json.dumps(view, ensure_ascii=False, allow_nan=False).encode())

@@ -34,9 +34,13 @@ const sameSkill = (a: PiSkillRef, b: PiSkillRef) => a.id === b.id && a.packageVe
 const selectableSkill = (skill: PiSkill) => ["enabled", "ready", "available"].includes(skill.status);
 type PiModel = { id: string; name: string; modelName: string; isDefault?: boolean; supportedThinkingLevels?: string[]; codexEligible?: boolean };
 type CodexFollowUp = { operationId: string; clientRequestId: string; version: string; message: string; fileIds: string[]; queuedAt: string };
-type PiDetail = { artifactWrite?: boolean; queuedFollowUp?: CodexFollowUp | null; session: PiSession; operations: PiOperation[]; files: PiFile[]; controlRequests?: { clientRequestId: string; operationId: string; status: string }[] };
-const canReferencePiFile = (file: PiFile, detail?: PiDetail | null) =>
-  canReadPiFile(file) && (!file.chunked || detail?.artifactWrite === true);
+type PiDetail = { datasetReference?: boolean; artifactWrite?: boolean; queuedFollowUp?: CodexFollowUp | null; session: PiSession; operations: PiOperation[]; files: PiFile[]; controlRequests?: { clientRequestId: string; operationId: string; status: string }[] };
+const canReferencePiFile = (file: PiFile, detail?: PiDetail | null) => {
+  if (!canReadPiFile(file) || (file.chunked && detail?.artifactWrite !== true)) return false;
+  if (file.direction !== "export") return true;
+  const proof = file.manifest as { complete?: unknown; querySha256?: unknown } | undefined;
+  return detail?.datasetReference === true && proof?.complete === true && typeof proof.querySha256 === "string";
+};
 type PiScope = Record<"warehouses" | "channels" | "platforms", string[]> | null;
 export type PiPending = { clientRequestId: string; sessionId: string; kind: "create" | "message" | "abort" | "file" };
 const labels: Record<string, string> = { ready: "可用", available: "可用", idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", completed: "已完成", succeeded: "已完成", failed: "失败", cancelled: "已停止", canceled: "已停止", aborted: "已停止", aborting: "正在停止", canceling: "正在停止", unknown: "结果待核实", frozen: "环境已冻结", revoked: "权限已变更", disabled: "未启用", enabled: "可用", unavailable: "不可用" };
@@ -1310,7 +1314,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   </ComposerPopover>;
 
   const canSelectFile = (file: PiFile) => !!detail && writable && !active && !attachmentEnvironmentChanged
-    && (file.direction === "input" || file.direction === "output") && canReferencePiFile(file, detail);
+    && ["input", "output", "export"].includes(file.direction) && canReferencePiFile(file, detail);
   const actions: CodexFileActions = {
     preview: setPreviewFile,
     compare: setCompareFile,
@@ -1346,7 +1350,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       <PiFileDownload file={file}/>
       {isCodexSession && <FileCommands compact file={file} actions={actions} siblings={detail?.files ?? []}/>}
       <small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>
-      {(file.direction === "input" || (isCodexSession && file.direction === "output")) && <label>
+      {(file.direction === "input" || (isCodexSession && (file.direction === "output" || (file.direction === "export" && canReferencePiFile(file, detail))))) && <label>
         <input type="checkbox" checked={fileIds.includes(file.id)}
           disabled={!writable || active || attachmentEnvironmentChanged || !canReferencePiFile(file, detail)}
           onChange={() => isCodexSession ? actions.select([file]) : setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />
@@ -1563,7 +1567,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
           {isCodexSession && detail ? (
-            <CodexTurns actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
+            <CodexTurns session={detail.session} actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
               Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} />
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>

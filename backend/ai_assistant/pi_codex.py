@@ -280,6 +280,8 @@ def mcp_catalog(principal, op):
     _, readonly = pi_gateway.catalog(principal)
     _, admitted_network = pi_gateway.network_admission(principal, op)
     selected = pi_selection.filter_catalog([*readonly, *admitted_network], pi_selection.for_operation(op))
+    if not pi_selection.codex_datasets_enabled():
+        selected = [item for item in selected if item["name"] not in pi_selection.CODEX_DATASET_TOOLS]
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
 
 
@@ -453,10 +455,12 @@ def model_relay(payload, op, principal):
     # second, independently-worded copy. A subagent request never does --
     # it also never sees these tool names declared at all (stripped just
     # below), so telling it it is authorized would be actively misleading.
+    from .codex_reporting import instructions_for_analysis
+    analysis_hint = instructions_for_analysis(pi_selection.codex_datasets_enabled())
     network_hint = "" if is_subagent else pi_network.authorization_hint(op)
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
-                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + network_hint)
+                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint)
     if is_subagent:
         relayed["tools"] = _strip_network_tools(_strip_spawn_agent(relayed.get("tools", [])))
     if "service_tier" not in relayed or relayed["service_tier"] is None:

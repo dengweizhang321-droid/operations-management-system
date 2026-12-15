@@ -195,7 +195,7 @@ function Sheets({ sheets }: { sheets: Sheet[] }) {
       第 {page+1} 页
       <button type="button" className="ai-workbench-text" disabled={offset+50 >= sheet.rows.length} onClick={() => {setPage(page+1);setCell("");}}>下一页</button>
     </div>
-    <pre aria-live="polite">{cell || "选择单元格查看完整内容和可用公式。"}</pre>
+    <pre aria-live="polite">{cell || "选择单元格查看预览值和可用公式，完整内容请下载原件。"}</pre>
     <div className="cx-table-wrap" key={index + ":" + page}>
       <table data-column-filter-scope="none">
         <thead><tr><th>#</th>{Array.from({length: width}, (_, i) => <th key={i}>{column(i)}</th>)}</tr></thead>

@@ -151,7 +151,10 @@ def catalog(principal, operation=None):
         and principal.role in item.get("allowedRoles", [])
         and (principal.scope is None or item.get("scopePolicy") != "unscoped_only")]
     if operation:
-        from . import pi_native
+        from . import pi_native, pi_selection
+        # Pi native dispatch must not advertise the Codex-only tools. Keep the
+        # original catalog intact for the central registry policy digest.
+        readonly = [entry for entry in readonly if entry["name"] not in pi_selection.CODEX_DATASET_TOOLS]
         native_catalog = transport.catalog(principal, "pi_business")
         native = [item for item in native_catalog if item.get("name") in pi_native.TOOLS
             and principal.role in item.get("allowedRoles", [])
@@ -491,6 +494,9 @@ def _central_readonly(name, args, op, principal, request_id, *, catalog_entries=
     if result.get("auditStatus") == "unavailable":
         raise AiError("Pi 工具审计不可用", "service_unavailable", 503)
     service.principal_for(PiOperation.objects.get(pk=op.pk))
+    if json.loads(op.payload_json).get("engine") == "codex":
+        from . import codex_dataset
+        result = codex_dataset.describe_result(name, args, result)
     if selection and name == "describe_system_datasets" and not args.get("dataset") and isinstance(result.get("data"), dict):
         data = result["data"]
         data["items"] = [item for item in data.get("items", []) if item.get("id") in pi_selection.DATASETS]

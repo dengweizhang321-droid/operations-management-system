@@ -340,6 +340,42 @@ export const aiToolRegistry = [
     handler: getPiDatasetExport,
   },
   {
+    name: "request_codex_dataset", title: "申请 Codex 只读数据集",
+    description: "仅限已启用数据集交接的 Codex 任务，在当前操作内按当前权限异步连续分页导出系统数据集，返回 exportId。先 describe_system_datasets 发现真实 ID、字段及 querySchema；不接收 SQL、URL、路径或身份。查询必须从第一页开始，仅支持 pi_netshop_product_daily 与 pi_netshop_promotion。queryJson 须提供 platform、shop、startDate、endDate。collection 选 items 或 daily，主键自动附加。商品指标 transactionAmountCents、transactionQuantity、visitors、transactionCustomers、refundAmountCents，推广仅支持 spendCents、netTransactionAmountCents。店铺日表含未分摊到商品的店铺级推广，商品表不含。用 check_codex_dataset 查状态。未完成或失败时不可据部分页推断总额。",
+    inputSchema: { type: "object", properties: {
+      dataset: { type: "string", enum: ["pi_netshop_product_daily", "pi_netshop_promotion"] },
+      queryJson: { type: "string", minLength: 2, maxLength: 16000 },
+      collection: { type: "string", enum: ["items", "daily"] },
+      columns: { type: "array", minItems: 1, maxItems: 7, uniqueItems: true, items: { type: "string", enum: ["transactionAmountCents", "transactionQuantity", "visitors", "transactionCustomers", "refundAmountCents", "spendCents", "netTransactionAmountCents"] } },
+    }, required: ["dataset", "queryJson", "collection"], additionalProperties: false },
+    annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: chatDataRoles, scopePolicy: "principal_scope",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
+    handler: (args, ctx) => startPiDatasetExport({ ...args, codexReference: true }, ctx),
+  },
+  {
+    name: "request_codex_erp_dataset", title: "申请 ERP 销售核对数据集",
+    description: "仅限无数据范围限制的管理员在未锁定店铺的 Codex 任务申请本轮 ERP 发货销售记录。固定来源 pi_erp_sales 使用 get_sales_analysis_records。queryJson 必填 platform、shop、channel、startDate、endDate，均须精确，日期含首尾，最多 93 天。collection 选 items 或 daily，默认指标 netSalesCents。金额为分。完成后用 check_codex_dataset 验证完整性，不能视为网店成交。",
+    inputSchema: { type: "object", properties: {
+      queryJson: { type: "string", minLength: 2, maxLength: 16000 },
+      collection: { type: "string", enum: ["items", "daily"] },
+      columns: { type: "array", minItems: 1, maxItems: 7, uniqueItems: true, items: {
+        type: "string", enum: ["netSalesCents", "positiveSalesCents", "refundCents", "costCents",
+          "reportedGrossProfitCents", "netQuantity", "netSalesExcludingAccessoriesCents"],
+      } },
+    }, required: ["queryJson", "collection"], additionalProperties: false },
+    annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: ["admin"], scopePolicy: "unscoped_only",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
+    handler: (args, ctx) => startPiDatasetExport({ ...args, dataset: "pi_erp_sales", codexReference: true }, ctx),
+  },
+  {
+    name: "check_codex_dataset", title: "读取本轮 Codex 数据集凭证",
+    description: "仅返回本轮导出的状态、完整性凭证和文件编号，不传文件内容。成功后下轮由用户引用该文件。可加 compareExportId 核对同轮同店同日期的两份 daily，商品需 transactionAmountCents 或 ERP 需 netSalesCents，推广需 spendCents。ERP 仅限获准管理员，分别披露两端版本及业务口径。",
+    inputSchema: { type: "object", properties: { exportId: { type: "string", maxLength: 160 }, compareExportId: { type: "string", maxLength: 160 } }, required: ["exportId"], additionalProperties: false },
+    annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: chatDataRoles, scopePolicy: "principal_scope",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
+    handler: (args, ctx) => getPiDatasetExport({ ...args, operationId: ctx.requestId, codexReference: true }, ctx),
+  },
+  {
     name: "get_bi_cockpit", title: "查询综合经营驾驶舱",
     shortDescription: "读经营驾驶舱有界摘要（目标进度、同比、库存、流量）；缺源不补零，查询截至上海昨天的完整日期。",
     description: "读取ERP净销售年度/月度目标进度、经营指标、店铺同比下滑、吉客云类目同比环比、运营待处理、库存/广东仓和平台流量的有界摘要。ERP目标明确独立于财报目标；缺源不补零、不将缺记录或非正基期称正常同比。只支持未受限数据范围，查询截至上海昨天的完整日期。返回逐来源修订，不宣称跨域单一原子快照。",

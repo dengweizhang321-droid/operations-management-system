@@ -136,8 +136,11 @@ def input_rows(session, scope, ids, *, codex, v2):
         if (not row or not scope_covers(scope, row.scope_json)
                 or (codex and not scope_covers(session_scope, row.scope_json))
                 or (isinstance(row, CodexArtifact) and row.scope_json != session.scope_json)
-                or row.direction not in (("input", "output") if codex else ("input",))):
+                or row.direction not in (("input", "output", "export") if codex else ("input",))):
             raise AiError("文件不在本轮授权范围", "access_denied", 403)
+        if codex and row.direction == "export":
+            from .codex_dataset import check_reuse
+            check_reuse(row, session)
         if getattr(row, "validation_status", "passed") in {"pending", "processing"}:
             raise AiError("附件正在校验，消息尚未发送。请稍后重发", "conflict", 409)
         if getattr(row, "validation_status", "passed") != "passed":
@@ -533,8 +536,8 @@ def _round(session, op, size, count):
 
 
 def admit_legacy(session, operation, size):
-    from . import pi_codex
-    if enabled() and pi_codex.engine_for(session) == "codex":
+    from . import pi_codex, pi_selection
+    if (enabled() or pi_selection.codex_datasets_enabled()) and pi_codex.engine_for(session) == "codex":
         if operation:
             _round(session, operation, size, 1)
         _quota(session, size)

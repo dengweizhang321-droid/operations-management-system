@@ -5,6 +5,7 @@
 @import "./ai-pi-agent.css";
 @import "./ai-codex-preview.css";
 @import "./ai-codex-files.css";
+@import "./ai-codex-analysis.css";
 @import "@xterm/xterm/css/xterm.css";
 
 /* Unified market SKU database */

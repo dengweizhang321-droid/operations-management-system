@@ -146,8 +146,6 @@ def codex_env():
             or type(cfg["version"]) is not int or cfg["version"] != 1
             or type(cfg["write"]) is not bool or type(cfg.get("datasets", False)) is not bool):
         raise ValueError("invalid_codex_settings")
-    if cfg.get("datasets", False):
-        raise ValueError("Codex 数据集交接尚未接入，请关闭 datasets")
     image = cfg["previewImage"]
     # The consumer can continue draining sealed files after writes are disabled.
     if image is not None and (not isinstance(image, str) or not re.fullmatch("sha256:[a-f0-9]{64}", image)):
@@ -155,7 +153,7 @@ def codex_env():
     if cfg["write"] and not image:
         raise ValueError("codex_preview_image_required")
     env = {"TERUISI_CODEX_ARTIFACT_WRITE": str(cfg["write"]).lower(),
-           "AI_CODEX_DATASET_ENABLED": "false"}
+           "AI_CODEX_DATASET_ENABLED": str(cfg.get("datasets", False)).lower()}
     if image:
         env.update(TERUISI_CODEX_PREVIEW_IMAGE=image, TERUISI_CODEX_PREVIEW_HEARTBEAT=str(PREVIEW_READY))
     return env
