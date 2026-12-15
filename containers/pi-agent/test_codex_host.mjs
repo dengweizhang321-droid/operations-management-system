@@ -63,19 +63,14 @@ process.stdin.on('end', () => {
     process.exit(0);
   }
   if (prompt.includes('LAST_MOMENT')) {
-    // Write several MiB in many chunks, then call process.exit() in the
-    // same tick with no await/flush in between -- stresses the race
-    // between the 'exit' event (fires as soon as the process itself is
-    // gone; Node explicitly documents stdio may still be open then) and
-    // the stdout pipe actually delivering this data to the parent's
-    // 'data' listener. A host that reacts to 'exit' instead of 'close'
-    // can emit turn_exit before these lines (including the final
-    // turn.completed) are ever read.
+    // A forced exit can discard the fake child's own pending writes.
+    // Exit as soon as the last write has reached the pipe, without waiting
+    // for the parent to process it. The parent must still wait for close.
     for (let i = 0; i < 40; i++) {
       process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'x'.repeat(100000) } }) + '\\n');
     }
-    process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n');
-    process.exit(0);
+    process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n', () => process.exit(0));
+    return;
   }
   process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'fake-reply:' + prompt.trim() } }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) + '\\n');
@@ -369,6 +364,29 @@ test('the prompt is read from stdin, never placed on argv', async () => {
     const args = buildCodexArgs({ threadId: null, port: 1234, model: {} });
     assert.ok(!args.includes(secretPrompt));
     assert.equal(args[args.length - 1], '-');
+  } finally { cleanupFixture(fixture); }
+});
+
+test('fresh and resumed file turns use distinct current paths without persisting them on argv', async () => {
+  const fixture = makeFixture();
+  const threadId = '01a2488b-bf6d-7843-9a52-d1d278db3f4e';
+  try {
+    const host = await startHost(fixture);
+    await waitFor(host.records, r => r.t === 'host_ready');
+    for (const [index, digit] of ['a', 'b', 'c'].entries()) {
+      const artifactFolder = 'codex-' + digit.repeat(32);
+      const turnId = 'op-' + index;
+      const prompt = '核对附件 ' + digit;
+      const request = {t: 'turn_start', turnId, threadId: index ? threadId : null, prompt, model: {}, artifactFolder};
+      host.write(request);
+      await waitFor(host.records, r => r.t === 'turn_exit' && r.turnId === turnId);
+      const reply = host.records.filter(r => r.t === 'codex_event' && r.event.type === 'item.completed').at(-1);
+      assert.equal(reply.event.item.text, 'fake-reply:' + prompt +
+        `\n\n[Runner workspace for this turn only]\nInputs: /workspace/inputs/${artifactFolder}/\nOutputs: /workspace/outputs/${artifactFolder}/`);
+      const args = buildCodexArgs({...request, port: 1234}).join(' ');
+      assert.ok(!args.includes(artifactFolder) && !args.includes(prompt));
+      assert.match(args, /latest user message/);
+    }
   } finally { cleanupFixture(fixture); }
 });
 
@@ -990,7 +1008,7 @@ test('turn_start with a missing/wrong-typed turnId is rejected, never spawned', 
   } finally { cleanupFixture(fixture); }
 });
 
-test('a codex_event written in the same tick as process exit is still recorded before turn_exit (close, not exit)', async () => {
+test('a codex_event flushed immediately before process exit is still recorded before turn_exit (close, not exit)', async () => {
   // Node explicitly documents that 'exit' can fire while a child's stdio
   // streams are still open, and that 'close' only fires once they have
   // ended; reacting to 'exit' let the runner see turn_exit before the

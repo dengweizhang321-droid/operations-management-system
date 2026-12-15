@@ -344,8 +344,12 @@ export function buildConfigOverrideArgs({ port, model, modelCatalogPath, artifac
   };
   const args = [];
   for (const key of CLI_OVERRIDE_KEYS) args.push('-c', `${key}=${tomlValue(values[key])}`);
+  // exec resume can retain the first turn's developer instructions. Keep
+  // them stable and send the fresh, validated paths with each turn instead.
   const instructions = artifactFolder ? DEVELOPER_INSTRUCTIONS +
-    ` This turn use only /workspace/inputs/${artifactFolder} for attachments and write final deliverables under /workspace/outputs/${artifactFolder}. Scratch files belong under /workspace/work.` : DEVELOPER_INSTRUCTIONS;
+    ' For each turn use only the two paths in the final runner workspace block of the latest user message.' +
+    ' Never reuse earlier turn paths. Inputs are nested under file ID directories; enumerate them recursively.' +
+    ' Write deliverables directly in the designated output directory. Scratch files belong under /workspace/work.' : DEVELOPER_INSTRUCTIONS;
   args.push('-c', `developer_instructions=${tomlValue(instructions)}`);
   if (modelCatalogPath) args.push('-c', `model_catalog_json=${tomlValue(modelCatalogPath)}`);
   if (model) {
@@ -942,6 +946,12 @@ export async function init(bootstrapInit, deps = {}) {
     currentTurn = { turnId, child, codexPid: spawnViaReaper ? null : child.pid, stderrBytes: 0, settled: false };
     codexPidWaiters = [];
     child.stdin.write(prompt == null ? '' : String(prompt));
+    // validateTurnStart has already restricted this to codex- plus 32 hex
+    // characters. Do not put file names, content, or the user prompt on argv.
+    if (turnStart.artifactFolder) {
+      const folder = turnStart.artifactFolder;
+      child.stdin.write(`\n\n[Runner workspace for this turn only]\nInputs: /workspace/inputs/${folder}/\nOutputs: /workspace/outputs/${folder}/`);
+    }
     child.stdin.end();
     // codex's own --json event stream starts on child.stdout from the very
     // first byte in both modes now: spawnViaReaper:true no longer shares

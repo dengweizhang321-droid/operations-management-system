@@ -1018,7 +1018,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // persist-before-POST discipline as every other durable request here.
   const closeCodexEnvironment = async () => {
     if (!canWrite || !storageReady || busy || closeEnvInFlight.current) return;
-    if (!window.confirm("关闭后此 Codex 会话不能继续，环境会被清理。")) return;
+    if (!window.confirm("关闭后此 Codex 会话将被隔离，不能继续执行或在会话内查看历史文件。请先下载需要保留的文件。确认关闭吗？")) return;
     const closeKey = `${storageKey}:close:${sessionId}`;
     closeEnvInFlight.current = true; setBusy(true); setError("");
     let clientRequestId = "";
@@ -1029,7 +1029,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       const result = await response.json().catch(() => null);
       if (!response.ok || !result) throw Error(result?.error || "关闭环境失败。");
       localStorage.removeItem(closeKey);
-      setNotice("Codex 环境已关闭。");
+      if (selectedRef.current === sessionId) setNotice("Codex 环境已关闭。");
       setRevision(value => value + 1);
     } catch (cause) {
       setError(`${cause instanceof Error ? cause.message : "关闭环境失败。"} 请求已保留，请刷新核实原结果；不要重复提交。`);
@@ -1580,7 +1580,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>
           ) : (
             <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
-              <span>{piFailureLabel(frozenErrorCode) ?? "当前环境因权限变化或未知结果被冻结，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</span>
+              <span>{piFailureLabel(frozenErrorCode) ?? "当前环境已关闭或被隔离，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</span>
               <span className="ai-pi-frozen-actions">
                 {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
                 <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>

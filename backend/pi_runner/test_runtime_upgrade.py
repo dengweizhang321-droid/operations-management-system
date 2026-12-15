@@ -18,7 +18,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from . import runtime_upgrade
+from . import runtime_upgrade, workspace
 from .client import command
 from .protocol import HEALTH_PATH,decode,encode
 from .runtime_upgrade import prepare,apply,check,reconcile,systemctl,source_digest,sha,state_manifest
@@ -61,6 +61,7 @@ class SourceUpgradeSignedProbeTests(unittest.TestCase):
             path.chmod(0o600)
         ledger = Ledger(self.old_state / 'ledger.sqlite3')
         try:
+            workspace.init_ledger(ledger)
             with ledger.db:
                 ledger.db.execute("INSERT INTO sessions (workspace,status) VALUES ('prior','stopped')")
         finally:
