@@ -277,6 +277,7 @@ def _admit_due_schedules(now):
                     "id": uid("ding-run"),
                     "schedule_version": row.version,
                     "status": "queued",
+                    "created_at": now,
                 },
             )
     return admitted_denied
