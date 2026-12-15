@@ -506,7 +506,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 return false;
               }
               const tail = batch.at(-1)?.eventSeq ?? cursor;
-              const next = incoming.items.filter(item => item.eventSeq > tail);
+              const next = mergePiEvents([], incoming.items.filter(item => item.eventSeq > tail));
               if (next.some((item, index) => item.eventSeq !== tail + index + 1)) return false;
               batch.push(...next);
               more = incoming.hasMore;
