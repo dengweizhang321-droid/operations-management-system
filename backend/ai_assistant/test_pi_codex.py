@@ -852,6 +852,38 @@ class RawResponsesStreamTests(runtime_fixture.PiRuntimeTests):
         self.assertNotIn("phase", replies[0])
         self.assertEqual([r["messageId"] for r in replies], [f"phase-test:{i}" for i in range(len(cases))])
 
+    def test_bound_runner_phase_and_unmatched_messages(self):
+        from .pi_public_text import record_runner_answer
+        op = self.op()
+        stream = RawResponsesStream(op, "runner-phase")
+        start = added(1)
+        start["item"]["phase"] = "commentary"
+        self.feed_all(stream, [added(0), delta(0, "计划"), done(0, "计划"),
+                               start, delta(1, "冲突"), done(1, "冲突"), completed()])
+        stream.finish()
+        with mutation():
+            op.session.refresh_from_db()
+            for message, phase in [("计划", "commentary"), ("冲突", "final_answer"),
+                                   ("独立进度", "commentary"), ("未匹配", "final_answer")]:
+                record_runner_answer(op.session, op, message, runner_phase=phase)
+        events = service.events(op.session_id, {}, self.owner)["items"]
+        self.assertEqual([e["data"].get("phase") for e in events if e["type"] == "assistant_message"],
+                         ["commentary", "unclassified", "commentary", "unclassified"])
+
+    def test_native_plan_only_exposes_main_task_steps(self):
+        op = self.op()
+        steps = [{"step": "核对", "status": "completed"}, {"step": "汇总", "status": "in_progress"}]
+        item = {"type": "function_call", "name": "update_plan",
+                "arguments": json.dumps({"plan": steps, "explanation": "not a public step"})}
+        for i, (main, enabled) in enumerate([(True, False), (False, True), (True, True)]):
+            stream = RawResponsesStream(op, "plan-" + str(i), echo_live_text=main, native_plan=enabled)
+            end = completed()
+            end["response"]["output"] = [item]
+            self.feed_all(stream, [{"type": "response.output_item.done", "item": item, "output_index": 0}, end])
+            stream.finish()
+        events = service.events(op.session_id, {}, self.owner)["items"]
+        self.assertEqual([e["data"] for e in events if e["type"] == "task_plan"], [{"steps": steps}])
+
     def test_assistant_message_binds_to_provider_text_end_afterwards(self):
         from .pi_public_text import record_runner_answer
         op = self.op()

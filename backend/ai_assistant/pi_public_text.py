@@ -63,7 +63,7 @@ class PublicText:
         self.last_write = monotonic()
 
 
-def record_runner_answer(session, operation, text):
+def record_runner_answer(session, operation, text, *, runner_phase=None):
     # The Runner emits its final public message only after the gateway call
     # returns. Rounds can overlap in the event feed. Bind equal finals FIFO.
     fingerprint = digest(text)
@@ -79,6 +79,13 @@ def record_runner_answer(session, operation, text):
             fields.update(messageId=message_id, finalDigest=fingerprint)
             # A mismatched or unbound phase must never manufacture a conclusion.
             if "phase" in end:
-                fields["phase"] = public_phase(end["phase"])
+                phase = public_phase(end["phase"])
+                fields["phase"] = phase if runner_phase in (None, phase) else "unclassified"
+            elif runner_phase is not None:
+                fields["phase"] = public_phase(runner_phase)
             break
+    # An unbound public progress note can be displayed. Never promote an
+    # unmatched message to a final answer from a Runner label alone.
+    if "messageId" not in fields and runner_phase is not None:
+        fields["phase"] = "commentary" if runner_phase == "commentary" else "unclassified"
     pi_service.event(session, "assistant_message", fields, operation)

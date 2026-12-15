@@ -109,7 +109,8 @@ function timeline(events: PiEvent[]) {
     if (skip.has(event.type) || (event.type === "assistant_message" && !text(event))) continue;
     const checklist = publicChecklist(event);
     if (checklist) {
-      entries.push({event: {...event, type: "task_plan", data: {steps: checklist}}});
+      if (checklist.intro) entries.push({event: {...event, data: {...event.data, text: checklist.intro}}});
+      entries.push({event: {...event, type: "task_plan", data: {steps: checklist.steps}}});
       continue;
     }
     const id = event.data.toolCallId;
@@ -151,16 +152,20 @@ const processTypes = new Set(["task_plan","tool_start","tool_end","subagent","re
 function publicChecklist(event: PiEvent) {
   if (event.type !== "assistant_message" || event.data.phase !== "commentary") return;
   const raw = text(event).trim();
-  if (!raw.startsWith("任务计划") || raw.length > 9000) return;
-  const [heading, ...lines] = raw.split(/\r?\n/).filter(line => line.trim());
-  if (!/^任务计划[：:]?\s*$/.test(heading) || !lines.length || lines.length > 32) return;
+  if (raw.length > 9000 || !raw.includes("任务计划") || /^(?:\s*`{3}|\s*~{3})/m.test(raw)) return;
+  const lines = raw.split(/\r?\n/);
+  const index = lines.findIndex(line => /^(?:#{1,4}\s+)?(?:任务计划[：:]?|\*\*任务计划[：:]?\*\*[：:]?)$/.test(line.trim()));
+  if (index < 0) return;
+  const intro = lines.slice(0,index).join("\n").trim();
+  const list = lines.slice(index+1).filter(line => line.trim());
+  if (!list.length || list.length > 32) return;
   const steps: PlanStep[] = [];
-  for (const line of lines) {
-    const match = /^- \[([ xX>])\]\s+(.{1,240})$/.exec(line.trim());
+  for (const line of list) {
+    const match = /^[-*] \[([ xX>])\]\s+(.{1,240})$/.exec(line.trim());
     if (!match || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(match[2])) return;
     steps.push({step: match[2], status: match[1] === ">" ? "in_progress" : match[1] === " " ? "pending" : "completed"});
   }
-  if (steps.filter(s => s.status === "in_progress").length <= 1) return steps;
+  if (steps.filter(s => s.status === "in_progress").length <= 1) return {intro, steps};
 }
 
 function readPlan(event?: PiEvent): PlanStep[] {
@@ -174,8 +179,9 @@ function Progress({entries, Entry, pending, stopped, settled, duration, plan, co
   duration: string; plan: PlanStep[]; complete: number; failed: number;
 }) {
   const [manual, setManual] = useState<{phase: string; open: boolean}>();
-  const phase = settled ? "done" : stopped ? "stopped" : "live";
-  const open = manual?.phase === phase ? manual.open : !settled;
+  // A later turn loading its history must not reset the user's selection.
+  const phase = pending ? "live" : stopped ? "stopped" : "done";
+  const open = manual?.phase === phase ? manual.open : phase !== "done";
   const current = plan.findIndex(s => s.status === "in_progress");
   const done = plan.filter(s => s.status === "completed").length;
   const actions = entries.filter(({event}) => event.type !== "task_plan");
@@ -205,10 +211,10 @@ function Progress({entries, Entry, pending, stopped, settled, duration, plan, co
           const key = event.eventSeq;
           const item = end ? (event.type === "subagent" ? end : {...end, data: {...event.data, ...end.data}}) : event;
           const failed = stepState(item) === "异常";
-          const active = !end && event.type === "tool_start" && pending && actions.at(-1)?.event === event;
+          const active = !end && event.type === "tool_start" && pending && !!event.data.toolCallId;
           const note = event.type === "subagent" ? " · " + (pending && item.data.status === "in_progress" ? "进行中" : stepState(item))
             : item.type === "tool_end" ? " · " + stepState(item)
-            : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
+            : active ? " · 进行中" : event.type === "tool_start" ? (pending ? " · 开始" : " · 待确认") : "";
           return <details key={key} className="cx-step"><summary>{label(event)}{note}{end && elapsed(event.createdAt, end.createdAt)}</summary>
             {event.data.name === "system_tool" && protectedTools.has(String(event.data.tool))
               ? <span>{failed ? "本次读取异常，不能据此确认结果。" : "仅展示本次读取的公开来源与状态。"}</span>
@@ -282,9 +288,12 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const user = events.filter(e => e.type === "user_message");
   const replies = entries.filter(({event}) => event.type === "assistant_message");
   const final = settled ? replies.filter(({event}) => event.data.phase === "final_answer").at(-1)?.event : undefined;
-  const oldReply = !final && settled && replies.every(({event}) => event.data.phase == null) ? replies.at(-1)?.event : undefined;
+  const answers = replies.filter(({event}) => event.data.phase !== "commentary");
+  // A labelled progress note must not disable the legacy unlabelled reply.
+  // Conflicting or unknown phases remain visible without conclusion controls.
+  const oldReply = settled && answers.every(({event}) => event.data.phase == null) ? answers.at(-1)?.event : undefined;
   const target = final ?? oldReply;
-  const copyText = target ? text(target) : [...replies.filter(e => e.event.data.phase !== "commentary").map(e => text(e.event)), preview].filter(Boolean).join("\n\n");
+  const copyText = target ? text(target) : [...answers.map(e => text(e.event)), preview].filter(Boolean).join("\n\n");
   const article = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState<{ key: number; message: string } | null>(null);
   useEffect(() => {

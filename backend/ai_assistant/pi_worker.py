@@ -894,7 +894,8 @@ def ingest(op, result):
                 from .pi_public_text import record_runner_answer
                 txt = data.get("text", "")
                 if isinstance(txt, str):
-                    record_runner_answer(session, current, txt)
+                    record_runner_answer(session, current, txt,
+                                         runner_phase=data.get("phase") if codex_session else None)
             elif kind in {"text_delta", "user_message"}:
                 txt = data.get("text", data.get("delta", ""))
                 if isinstance(txt, str):
