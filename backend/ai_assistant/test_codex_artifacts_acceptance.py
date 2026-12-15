@@ -216,6 +216,78 @@ class CodexArtifactAcceptanceTests(TestCase):
         self.assertFalse(CodexPart.objects.filter(artifact_id=key).exists())
         self.validate(sealed)
 
+    def test_delivery_waits_for_all_outputs_and_same_original_can_retry_once_per_attempt(self):
+        with mutation():
+            self.op.status = "succeeded"
+            self.op.save(update_fields=["status"])
+            self.session.status, self.session.active_operation_id = "idle", ""
+            self.session.save(update_fields=["status", "active_operation_id"])
+            for name in ("a.xlsx", "b.docx"):
+                row = CodexArtifact.objects.create(
+                    id=uid("codex-art"), session=self.session, operation=self.op, owner_email=self.owner.email,
+                    client_request_id=uid("req"), request_digest=sha(b"x"), generation=1, file_name=name,
+                    scope_json=self.session.scope_json, mime_type=files.MIME[name.split(".")[1]],
+                    size_bytes=1, sha256=sha(b"x"), direction="output", validation_status="pending",
+                    preview_status="pending", manifest_json='{"sourcePath":null}')
+                files._piece(row, 0, b"x").save(force_insert=True)
+
+        def delivery():
+            detail = pi_service.detail(self.session.pk, self.owner)
+            state = detail["operations"][0].get("deliveryStatus")
+            listed = pi_service.listing({}, self.owner)
+            label = next(s for s in listed["items"] if s["id"] == self.session.pk)["latestOperationStatus"]
+            self.assertEqual(label, state or "succeeded")
+            return state
+
+        self.assertEqual(delivery(), "file_pending")
+        key, token, _, _ = files.claim_validation()
+        with mutation():
+            CodexArtifact.objects.filter(pk=key).update(preview_lease_until=timezone.now()-timedelta(seconds=1))
+        next_id, other_token, _, _ = files.claim_validation()
+        files.finish_validation(next_id, other_token, valid=True, preview=b"%PDF-test",
+                                mime="application/pdf", count=2, reason="")
+        self.assertEqual(delivery(), "file_failed")
+        payload = {"sha256": sha(b"x"), "attempt": 0}
+        with self.assertRaises(AiError):
+            files.revalidate(key, payload, self.other)
+        with self.assertRaises(AiError):
+            files.revalidate(key, dict(payload, sha256=sha(b"wrong")), self.owner)
+        with self.assertRaises(AiError):
+            files.revalidate(next_id, payload, self.owner)
+        with self.assertRaises(AiError):
+            self.content(key)
+        with mutation():
+            self.session.status = "unknown"
+            self.session.save(update_fields=["status"])
+        with patch.object(files, "_command", side_effect=AssertionError("no Runner")):
+            for _ in range(2):
+                self.assertEqual(files.revalidate(key, payload, self.owner)["file"]["validationStatus"], "pending")
+            self.assertEqual(delivery(), "file_pending")
+            self.assertFalse(files.finish_validation(key, token, valid=True, mime="", preview=None, reason=""))
+            self.validate(key, count=3, mime="application/json", preview=b'{"sheets":[]}')
+        self.assertIsNone(delivery())
+        current = CodexArtifact.objects.get(pk=key)
+        self.assertEqual(current.manifest_json, '{"sourcePath":null}')
+        self.assertEqual(current.validation_retries, 1)
+        self.assertEqual(files.file_record(current)["manifest"]["previewCount"], 3)
+        self.assertEqual(files.revalidate(key, payload, self.owner)["file"]["validationStatus"], "passed")
+        self.assertIsNone(files.claim_validation())
+        self.verify_download(key, b"x")
+        self.assertEqual(PiSession.objects.get(pk=self.session.pk).status, "unknown")
+
+    def test_invalid_file_cannot_retry_and_template_metadata_does_not_mutate_manifest(self):
+        key = self.stage()
+        self.validate(key, valid=False, reason="格式、内容或资源限制校验未通过")
+        with self.assertRaises(AiError):
+            files.revalidate(key, {"sha256": sha(b"x"), "attempt": 0}, self.owner)
+        key = self.reserve(fileName="report.html", mimeType="text/html")
+        files.add_part(key, 0, piece(b"x"), self.owner)
+        original = files.seal(key, self.owner)["file"]["manifest"]
+        self.validate(key, count="report")
+        row = CodexArtifact.objects.get(pk=key)
+        self.assertEqual(row.manifest_json, canonical(original))
+        self.assertTrue(files.file_record(row)["manifest"]["reportTemplate"])
+
     def test_validation_queue_bound_and_timeout(self):
         keys = [self.stage() for _ in range(8)]
         with self.assertRaises(AiError) as full:

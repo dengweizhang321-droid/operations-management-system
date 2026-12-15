@@ -27,6 +27,11 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
   const current = result?.query === query ? result : undefined;
   const { name, format, cursors } = query;
   const next = current?.page?.nextCursor;
+  useEffect(() => {
+    if (!current?.page?.items.some(f => ["pending", "processing"].includes(f.validationStatus ?? ""))) return;
+    const timer = setTimeout(() => setQuery(q => ({...q})), 2500);
+    return () => clearTimeout(timer);
+  }, [current]);
 
   useEffect(() => {
     const node = dialog.current!;
@@ -115,7 +120,7 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
               if (file.operationId && onReturnToTurn(file.operationId)) onClose();
               else setMissingTurn({ query, fileId: file.id });
             }}>回到原回答</button>}
-          {actions && <FileCommands file={file} actions={actions} siblings={current.page!.items}/>}
+          {actions && <FileCommands file={file} actions={actions} siblings={current.page!.items} refreshed={() => setQuery(q => ({...q}))}/>}
           <PiFileDownload file={file} compact/>
           {missingTurn?.query === query && missingTurn.fileId === file.id &&
             <small role="status">原回答尚未加载，请等会话同步后重试。</small>}

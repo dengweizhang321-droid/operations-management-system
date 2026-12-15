@@ -25,8 +25,8 @@ import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
 export type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
-export type PiOperation = { id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
-export type PiFile = { id: string; version?: number; parentId?: string | null; previewStatus?: string; previewMime?: string; previewSize?: number; previewSha256?: string; chunked?: boolean; validationStatus?: string; validationReason?: string; createdAt?: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
+export type PiOperation = { deliveryStatus?: "file_failed" | "file_pending"; id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
+export type PiFile = { retryAttempt?: number; id: string; version?: number; parentId?: string | null; previewStatus?: string; previewMime?: string; previewSize?: number; previewSha256?: string; chunked?: boolean; validationStatus?: string; validationReason?: string; createdAt?: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
 type PiSkillRef = { id: string; packageVersion: string; sha256: string };
 type PiSkill = PiSkillRef & { name: string; description: string; status: string; reason?: string; version: string };
@@ -44,7 +44,7 @@ const canReferencePiFile = (file: PiFile, detail?: PiDetail | null) => {
 };
 type PiScope = Record<"warehouses" | "channels" | "platforms", string[]> | null;
 export type PiPending = { clientRequestId: string; sessionId: string; kind: "create" | "message" | "abort" | "file" };
-const labels: Record<string, string> = { ready: "可用", available: "可用", idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", completed: "已完成", succeeded: "已完成", failed: "失败", cancelled: "已停止", canceled: "已停止", aborted: "已停止", aborting: "正在停止", canceling: "正在停止", unknown: "结果待核实", frozen: "环境已冻结", revoked: "权限已变更", disabled: "未启用", enabled: "可用", unavailable: "不可用" };
+const labels: Record<string, string> = { file_failed: "文件校验失败", file_pending: "正在校验文件", ready: "可用", available: "可用", idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", completed: "已完成", succeeded: "已完成", failed: "失败", cancelled: "已停止", canceled: "已停止", aborted: "已停止", aborting: "正在停止", canceling: "正在停止", unknown: "结果待核实", frozen: "环境已冻结", revoked: "权限已变更", disabled: "未启用", enabled: "可用", unavailable: "不可用" };
 const stateLabel = (value: string) => labels[value] ?? value;
 /** A retired-host session is frozen server-side but its history stays readable. */
 export const PI_RETIRED_LABEL = "已退役·只读";
@@ -534,7 +534,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           clearSubmittedDraft(submittedMessages.current[queuedId]);
           delete submittedMessages.current[queuedId];
         }
-        setSessions(items => items.map(item => item.id === sessionId ? { ...snapshot.session, latestOperationStatus: snapshot.operations[0]?.status } : item));
+        setSessions(items => items.map(item => item.id === sessionId ? { ...snapshot.session, latestOperationStatus: snapshot.operations[0]?.deliveryStatus ?? snapshot.operations[0]?.status } : item));
         for (const operation of snapshot.operations) {
           if (operation.clientRequestId && submittedMessages.current[operation.clientRequestId] !== undefined) { clearSubmittedDraft(submittedMessages.current[operation.clientRequestId]); delete submittedMessages.current[operation.clientRequestId]; }
         }
@@ -1217,7 +1217,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const isBlank = !messages.length && !liveText;
   const process = events.filter(item => !["user_message", "assistant_message", "text_delta", "provider_text_delta", "provider_text_end"].includes(item.type));
   const completedFiles = latest?.status === "succeeded" ? detail?.files.filter(file => file.operationId === latest.id && file.direction === "output") ?? [] : [];
-  const displayStatus = frozen ? detail?.operations.some(op => op.status === "unknown") ? "unknown" : detail?.session.status ?? "frozen" : latest?.status ?? detail?.session.status ?? "idle";
+  const displayStatus = frozen ? detail?.operations.some(op => op.status === "unknown") ? "unknown" : detail?.session.status ?? "frozen" : latest?.deliveryStatus ?? latest?.status ?? detail?.session.status ?? "idle";
   const finalAnswerSeq = eventsCaughtUp ? messages.filter(item => item.type === "assistant_message" && item.operationId === latest?.id).at(-1)?.eventSeq : undefined;
   const nav = useConversationNav();
   const rootRef = useRef<HTMLElement>(null);
@@ -1393,6 +1393,22 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     && ["input", "output", "export"].includes(file.direction) && canReferencePiFile(file, detail);
   const actions: CodexFileActions = {
     preview: setPreviewFile,
+    revalidate: canWrite && !forbidden && detail?.artifactWrite && !detail.session.retired &&
+      ["idle", "unknown"].includes(detail.session.status) ? async file => {
+        const env = environmentRevision.current;
+        try {
+          const result = await piJson<{file:PiFile}>(`files/${encodeURIComponent(file.id)}/revalidate`, {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({sha256:file.sha256, attempt:file.retryAttempt}),
+          });
+          if (env !== environmentRevision.current || result.file.id !== file.id) return;
+          setRevision(v => v+1);
+        } catch (cause) {
+          if (env !== environmentRevision.current) return;
+          if (cause instanceof PiRequestError && [401,403,404].includes(cause.status)) denyAccess();
+          else throw cause;
+        }
+      } : undefined,
     compare: setCompareFile,
     canSelect: canSelectFile,
     selected: fileIds,
@@ -1456,7 +1472,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     });
     return true;
   };
-  const historyButton = detail && isCodexSession && (!frozen || detail.session.retired) ?
+  const historyButton = detail && isCodexSession && !forbidden && (!frozen || detail.session.retired || detail.session.status === "unknown") ?
     <button type="button" className="ai-workbench-text" aria-haspopup="dialog" onClick={() => setHistoryOpen(true)}>历史文件</button> : null;
   const headerSlot = detail && !frozen ? (
     <div className="ai-pi-header-inline">
@@ -1613,6 +1629,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>
           ) : budgetExceeded ? (
             <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
+              {shared && historyButton}
               <span>对话上下文超过模型配置预算（工具定义与查询结果超出「上下文窗口 − 最大输出预留」），执行已暂停。请新建对话缩小查询范围，或在模型配置中调大「上下文窗口」/ 调小「最大输出 Token」。</span>
               <span className="ai-pi-frozen-actions">
                 {nav.canManage && nav.openView && <button type="button" className="ai-workbench-text" onClick={() => nav.openView?.("management")}>去模型配置</button>}
@@ -1622,6 +1639,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>
           ) : (
             <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
+              {shared && historyButton}
               <span>{interruption ?? "当前环境已关闭或被隔离，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</span>
               <span className="ai-pi-frozen-actions">
                 {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}

@@ -151,3 +151,25 @@ test("interrupted category analysis retains scoped figures and safe diagnostics"
   assert.doesNotMatch(render("running"),/新建续查草稿/);
   assert.doesNotMatch(render("succeeded"),/阶段汇总|新建续查草稿/);
 });
+
+test("delivery labels stay conservative until all generated files pass", async () => {
+  const { isPublicAiPath } = await import("../lib/django/ai-service");
+  assert.ok(isPublicAiPath("/api/ai/pi/files/codex-art-demo/revalidate"));
+  assert.ok(!isPublicAiPath("/api/ai/pi/files/another/path/revalidate"));
+  const render = (state: string, outsideWindow = false) => renderToStaticMarkup(createElement(CodexTurns, {
+    operations:[{id:"op",kind:"prompt",status:"succeeded",deliveryStatus:outsideWindow?"file_failed":undefined}],
+    caughtUp:true,Entry:()=>null,stateLabel:()=>"已完成",failure:()=>undefined,
+    files:["passed",state].map((validationStatus,i)=>({id:"f"+i,operationId:"op",direction:"output",
+      fileName:i?"detail.xlsx":"board.html",sizeBytes:128,mimeType:"text/plain",sha256:"0".repeat(64),
+      chunked:true,validationStatus,retryAttempt:0})),
+    actions:{canSelect:()=>false,onDenied:()=>{},preview:()=>{},select:()=>{},selected:[],compare:()=>{},
+      revalidate:async()=>assert.fail("never revalidate on render")},
+    events:[{type:"user_message",eventSeq:1,createdAt:"",operationId:"op",data:{text:"报告"}}],
+  }));
+  assert.match(render("failed"),/重新校验/);
+  assert.doesNotMatch(render("failed"),/已完成/);
+  assert.doesNotMatch(render("pending"),/已完成|重新校验/);
+  assert.match(render("processing"),/正在校验文件/);
+  assert.match(render("passed",true),/交付未完成/);
+  assert.match(render("passed"),/已完成/);
+});

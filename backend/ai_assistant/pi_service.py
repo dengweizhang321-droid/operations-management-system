@@ -299,6 +299,25 @@ def create_session(payload, principal):
         return {"session": session_record(row, engine=engine), "replayed": False}
 
 
+def _delivery_states(op_ids, principal):
+    """One bounded lookup, including outputs outside the recent-file window."""
+    from django.db.models import F
+    from .pi_models import CodexArtifact
+    from .policy import scope_filter
+    rows = CodexArtifact.objects.filter(
+        operation_id__in=op_ids, direction="output", owner_email=principal.email.lower(),
+        session__owner_email=F("owner_email"), session__generation=F("generation"),
+        session__actor_role=principal.role, session__scope_json=F("scope_json"),
+    ).exclude(session__status="frozen").exclude(validation_status="passed")
+    states = {}
+    for key, state in scope_filter(rows, principal).values_list("operation_id", "validation_status").distinct():
+        if state == "failed":
+            states[key] = "file_failed"
+        else:
+            states.setdefault(key, "file_pending")
+    return states
+
+
 def listing(params, principal):
     fields(params, {"limit", "q"})
     limit = number(params.get("limit", "30"), "limit", 1, 100)
@@ -310,13 +329,14 @@ def listing(params, principal):
     # can never surface as e.g. "succeeded" on a session the user has not
     # actually prompted yet.
     latest = PiOperation.objects.filter(session_id=OuterRef("pk")).exclude(
-        kind="environment:prewarm").order_by("-seq").values("status")[:1]
+        kind="environment:prewarm").order_by("-seq")
     query = PiSession.objects.filter(owner_email=principal.email.lower())
     q = params.get("q")
     if isinstance(q, str) and q.strip():
         query = query.filter(title__icontains=text(q, "q", 100))
     rows = list(query.annotate(
-        latest_operation_status=Subquery(latest)).order_by("-updated_at", "id")[:limit + 1])
+        latest_operation_status=Subquery(latest.values("status")[:1]),
+        latest_id=Subquery(latest.values("id")[:1])).order_by("-updated_at", "id")[:limit + 1])
     page = rows[:limit]
     # Contract 4.5: "listing 一次批量取当页会话的 seq=1 操作和 session_created
     # 事件，避免逐行查询" -- two queries for the whole page instead of
@@ -335,9 +355,11 @@ def listing(params, principal):
         engines[session_id] = engine or "pi"
     from . import pi_retirement
     retired_ids = pi_retirement.retired_session_ids(ids)
+    deliveries = _delivery_states([r.latest_id for r in page if r.latest_operation_status == "succeeded"
+                                    and engines[r.id] == "codex"], principal)
     items = []
     for row in page:
-        last_status = row.latest_operation_status
+        last_status = deliveries.get(row.latest_id, row.latest_operation_status)
         row = get_session(row.id, principal)
         retired_view = pi_retirement.viewable(row, principal, retired=row.id in retired_ids)
         value = session_record(row, engine=engines[row.id], retired_view=retired_view)
@@ -377,13 +399,15 @@ def detail(session_id, principal):
     from . import codex_artifacts, codex_history, codex_checkpoints, pi_selection
     header = session_record(row, retired_view=retired_view)
     codex = header["engine"] == "codex"
+    deliveries = _delivery_states([op.pk for op in operations if op.status == "succeeded"], principal) if codex else {}
     return {"session": header,
         **({"canContinueSummary": True} if codex and operations and not retired_view
            and codex_checkpoints.can_continue(row, operations[0]) else {}),
         **({"datasetReference": pi_selection.codex_datasets_enabled() and not retired_view,
             "artifactRead": True, "artifactWrite": codex_artifacts.enabled() and not retired_view,
             "queuedFollowUp": queued_follow_up(row) if not retired_view else None} if codex else {}),
-        "operations": [operation_record(op, skills_loaded=op.id in loaded_ids) for op in operations],
+        "operations": [{**operation_record(op, skills_loaded=op.id in loaded_ids),
+                        **({"deliveryStatus": deliveries[op.pk]} if op.pk in deliveries else {})} for op in operations],
         "files": (codex_history.page(row, principal, {"limit": 100})["items"] if codex else
             [file_record(f) for f in PiFile.objects.filter(session=row, generation=row.generation).defer("payload").order_by("-created_at")[:100]]),
         "controlRequests": [{"clientRequestId": d.request_id, "operationId": d.operation_id, "status": d.status}

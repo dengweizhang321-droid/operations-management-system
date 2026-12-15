@@ -24,7 +24,7 @@ from sales.auth import Principal
 from . import pi_service as service
 from .pi_models import CodexArtifact, CodexPart, PiFile, PiSession
 from .policy import (AiError, canonical, current_principal, digest, fields, identifier,
-                     mutation, scope_covers, text, uid)
+                     integer, mutation, scope_covers, text, uid)
 
 MIB = 1 << 20
 PART = 512 * 1024
@@ -98,9 +98,26 @@ def _session(session_id, principal, *, write=False):
     return session
 
 
+_RECOVERABLE = {"校验进程已超时", "校验排队超过 120 秒", "文件校验队列已满", "转换超时或运行失败"}
+
+
+def _retryable(row):
+    return (row.validation_status == "failed" and row.validation_reason in _RECOVERABLE
+            and (row.validation_retries or 0) < 3 and not row.preview_token and not row.preview_size
+            and row.mime_type != "application/octet-stream")
+
+
 def file_record(row):
     data = service.file_record(row)
     if isinstance(row, CodexArtifact):
+        # Project the legacy display contract without ever updating manifest_json.
+        if row.validation_status == "passed":
+            if row.report_template:
+                data["manifest"]["reportTemplate"] = True
+            if row.preview_count:
+                data["manifest"]["previewCount"] = row.preview_count
+        if _retryable(row):
+            data["retryAttempt"] = row.validation_retries or 0
         data.update(chunked=True, version=row.version, parentId=row.parent_id,
                     validationStatus=row.validation_status, validationReason=row.validation_reason,
                     previewStatus=row.preview_status, previewMime=row.preview_mime,
@@ -386,6 +403,30 @@ def seal(file_id, principal):
         return {"file": file_record(row)}
 
 
+def revalidate(file_id, payload, principal):
+    """User-initiated retry of a sealed original. No Runner request, no access to failed bytes."""
+    _allow_write()
+    fields(payload, {"attempt", "sha256"}, {"attempt", "sha256"})
+    attempt = integer(payload["attempt"], "重试序号", 0, 2)
+    with mutation(principal):
+        row, session = _authorized(file_id, principal, lock=True)
+        if payload["sha256"] != row.sha256:
+            raise AiError("文件摘要不一致", "conflict", 409)
+        retries = row.validation_retries or 0
+        if attempt < retries:
+            return {"file": file_record(row)}
+        if (session.status not in ("idle", "unknown") or attempt != retries or not _retryable(row)
+                or CodexPart.objects.filter(artifact=row, purpose="preview").exists()):
+            raise AiError("当前状态不支持重新校验", "conflict", 409)
+        _admit_batch()
+        row.validation_retries = retries + 1
+        row.validation_reason = ""
+        row.save(update_fields=["validation_retries", "validation_reason"])
+        # claim_validation verifies all original parts and their digest again.
+        _seal(row, session)
+        return {"file": file_record(row)}
+
+
 def authorized_parts(row, session, principal, *, preview):
     """Recheck the live generation and validation state in every binary SELECT."""
     pieces = CodexPart.objects.filter(artifact=row, purpose="preview" if preview else "original",
@@ -520,14 +561,14 @@ def finish_validation(artifact_id, token, *, valid, preview, mime, reason, count
                 row.preview_size, row.preview_sha256 = len(preview), hashlib.sha256(preview).hexdigest()
                 for pos in range(0, row.preview_size, PART):
                     _piece(row, pos // PART, preview[pos:pos+PART], "preview").save(force_insert=True)
-        if passed and (count == "report" or (type(count) is int and 1 <= count <= 1000)):
-            manifest = json.loads(row.manifest_json)
-            if count == "report":
-                manifest["reportTemplate"] = True
-            else:
-                manifest["previewCount"] = count
-            row.manifest_json = canonical(manifest)
-        row.save()
+        if passed:
+            if count == "report" and row.mime_type == "text/html":
+                row.report_template = True
+            elif type(count) is int and 1 <= count <= 1000:
+                row.preview_count = count
+        row.save(update_fields=["validation_status", "validation_reason", "preview_token", "preview_lease_until",
+                                "preview_status", "preview_mime", "preview_size", "preview_sha256",
+                                "preview_count", "report_template"])
         if authorized:
             service.event(session, "file_ready" if passed else "artifact_status",
                           {"file": file_record(row)}, row.operation)

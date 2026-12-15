@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { PiFile } from "./ai-pi-agent-view";
 import { canReadPiFile } from "./ai-codex-download";
 import { sha256 } from "./ai-codex-transfer";
+import { CustomHtml } from "./ai-codex-html";
 import { readReport, CodexReport } from "./ai-codex-report";
 import { formatAttachmentSize } from "./ai-image-attachments";
 
@@ -139,6 +140,7 @@ function decode(source: Resource, bytes: Uint8Array<ArrayBuffer>): View {
   if (ext === "xlsx" || ext === "zip") return {sheets: sheetsFromJson(raw)};
   if (ext === "csv" || ext === "tsv") return {sheets: [delimited(raw, ext)]};
   const report = source.approved && type === "text/html" ? readReport(raw) : null;
+  if (!report && source.approved && type === "text/html") return {text: raw};
   return {report, text: raw.slice(0, 500_000) + (raw.length > 500_000 ? "\n…仅显示前 50 万字符" : "")};
 }
 
@@ -235,6 +237,8 @@ function Loaded({ resource, onDenied, thumbnail = false }: {
   if (view.sheets) return <Sheets sheets={view.sheets}/>;
   if (view.report) return <CodexReport report={view.report} source={view.text ?? ""}
     fileId={source.id} sha256={source.digest} onDenied={onDenied}/>;
+  if (view.text !== undefined && source.approved && source.type === "text/html")
+    return <CustomHtml source={view.text} fileId={source.id} sha256={source.digest} onDenied={onDenied}/>;
   if (view.text !== undefined) return <>
     {["html", "htm"].includes(source.ext) && <small>仅显示源码，未执行文件脚本。</small>}
     <pre>{view.text}</pre>

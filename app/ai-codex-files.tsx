@@ -1,11 +1,13 @@
 "use client";
 
+import { useState } from "react";
 import type { PiFile } from "./ai-pi-agent-view";
 import { PiFileDownload, canReadPiFile } from "./ai-codex-download";
 import { CodexThumbnail } from "./ai-codex-preview";
 import { formatAttachmentSize } from "./ai-image-attachments";
 
 export type CodexFileActions = {
+  revalidate?: (file: PiFile) => Promise<void>;
   preview: (file: PiFile) => void;
   compare: (file: PiFile) => void;
   select: (files: PiFile[]) => void;
@@ -40,10 +42,33 @@ export function localFile(href: string, files: PiFile[]) {
   if (matches.length === 1 && canReadPiFile(matches[0]!)) return matches[0];
 }
 
-export function FileCommands({file, actions, siblings, compact}: {
+function RetryValidation({file, run, refreshed}: {
+  file: PiFile; run: NonNullable<CodexFileActions["revalidate"]>; refreshed?: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function retry() {
+    if (busy) return;
+    setBusy(true); setError("");
+    try {
+      await run(file);
+      refreshed?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "请刷新核对校验状态");
+      setBusy(false);
+    }
+  }
+  return <><button type="button" className="ai-workbench-text" disabled={busy} onClick={() => void retry()}
+    title="校验已有原件，不重新生成或发送消息">{busy ? "正在核对状态…" : "重新校验"}</button>
+    {error && <small role="alert">{error}</small>}</>;
+}
+
+export function FileCommands({file, actions, siblings, compact, refreshed}: {
+  refreshed?: () => void;
   file: PiFile; actions: CodexFileActions; siblings: PiFile[]; compact?: boolean;
 }) {
-  if (!canReadPiFile(file)) return null;
+  if (!canReadPiFile(file)) return file.validationStatus === "failed" && file.retryAttempt != null && actions.revalidate
+    ? <RetryValidation key={file.retryAttempt} file={file} run={actions.revalidate} refreshed={refreshed}/> : null;
   const selected = actions.selected.includes(file.id);
   const targets = file.operationId && !pathOf(file).endsWith(".recipe.json")
     ? siblings.filter(v => v.operationId === file.operationId && outputFolder(v) === outputFolder(file) && pathOf(v) === pathOf(file) + ".recipe.json")
@@ -131,9 +156,9 @@ export function TurnFiles({files, title, actions}: {files: PiFile[]; title: stri
           </small>
           <DatasetReceipt file={file}/>
         </div>
-        {readable && <div className="cx-file-commands">
+        {(readable || (actions?.revalidate && file.retryAttempt != null)) && <div className="cx-file-commands">
           {actions && <FileCommands file={file} actions={actions} siblings={files}/>}
-          <PiFileDownload file={file} compact/>
+          {readable && <PiFileDownload file={file} compact/>}
           {file.previewStatus === "ready" &&
             <a download href={"/api/ai/pi/files/" + encodeURIComponent(file.id) + "/content?preview=1"}>下载预览件</a>}
         </div>}

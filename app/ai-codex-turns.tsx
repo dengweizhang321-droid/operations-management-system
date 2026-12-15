@@ -283,7 +283,8 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
   const pending = ["running","queued","canceling","aborting"].includes(status);
   const stopped = terminal.has(status);
-  const settled = caughtUp && ["succeeded", "completed"].includes(status);
+  const succeeded = ["succeeded", "completed"].includes(status);
+  const settled = caughtUp && succeeded;
   const duration = settled || stopped ? elapsed(operation?.createdAt ?? events[0]?.createdAt,
     operation?.updatedAt ?? events.at(-1)?.createdAt) : "";
   const live = useMemo(() => piLiveText(events, turn.id, {clearOnUnboundAnswer:true}), [events, turn.id]);
@@ -332,6 +333,10 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const stoppedSteps = states.filter(value => value === "已停止").length;
   const unconfirmed = states.filter(value => value === "待确认").length;
   const ready = outputs.filter(canReadPiFile).length;
+  const delivery = operation?.deliveryStatus ?? (outputs.some(f => f.validationStatus === "failed")
+    ? "file_failed" : ready < outputs.length ? "file_pending" : undefined);
+  const outcome = delivery === "file_failed" ? "文件校验失败，交付未完成" :
+    delivery === "file_pending" ? "正在校验文件" : "已完成";
   const latestError = entries.filter(({event}) => event.type === "error" || (event.type === "status" && event.data.code && event.data.status === status)).at(-1)?.event;
   const error = operation?.errorCode || String(latestError?.data.code ?? latestError?.data.errorCode ?? "");
   const explanation = providerFailure(error, latestError?.data.responseDiagnostics) ?? (error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : ""));
@@ -356,7 +361,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
     <TurnFiles actions={actions} files={attached} title="本轮引用"/>
     <article ref={article} className="ai-workbench-message ai-workbench-assistant">
       <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
-        {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !firstAction && !replies.length ? "思考中" : stateLabel(status)}
+        {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !firstAction && !replies.length ? "思考中" : succeeded && !caughtUp ? "正在核对交付" : settled && delivery ? outcome : stateLabel(status)}
           {!firstAction && duration}
         </span>}
       </div>
@@ -391,7 +396,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
             session?.activeOperationId === turn.id ? onContinue : undefined}/>}
         <TurnFiles actions={actions} files={outputs} title="本轮生成"/>
         {caughtUp && !pending && (firstAction || outputs.length > 0) && <div className="cx-outcome">
-          {settled && <strong>{ready < outputs.length ? "执行结束 · 文件待核对" : "已完成"}</strong>}
+          {settled && <strong>{outcome}</strong>}
           {plan.length > 0 && <span>计划完成 {plan.filter(s => s.status === "completed").length}/{plan.length} 步</span>}
           {steps.length > 0 && <span>已结束 {complete} 项操作</span>}
           {failedSteps > 0 && <span>异常 {failedSteps} 项</span>}

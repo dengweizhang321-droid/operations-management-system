@@ -42,3 +42,8 @@
   .cx-preview>header { gap:8px; }
   .cx-preview>header strong { font-size:14px; }
 }
+.cx-sales-view { overflow:auto; overscroll-behavior:contain; }
+.cx-sale-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)); gap:10px; margin:14px 0; }
+.cx-sale-cards>div { background:var(--color-bg-muted,#f4f8f7); padding:12px; border-radius:12px; }
+.cx-sale-cards strong { display:block; font-size:18px; font-variant-numeric:tabular-nums; }
+.cx-sales-view .cx-preview-toolbar button[aria-pressed=true] { background:var(--color-accent,#12655d); color:white; border-radius:7px; padding:6px 10px; }

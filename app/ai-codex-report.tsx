@@ -6,7 +6,7 @@ type Cell = number | string | null;
 type Report = {
   title: string; source: string; asOf: string; scope: string; summary: string;
   columns: string[]; rows: Cell[][]; notes?: string[];
-  chart?: { kind: "bar" | "line"; x: number; y: number };
+  chart?: { kind: "bar" | "line"; x: number; y: number; reference?: number };
 };
 
 /** This marker is not a trust boundary. Parse only the bounded JSON payload.
@@ -44,7 +44,7 @@ export function readReport(raw: string): Report | null {
       !exported.every((row, i) => Array.isArray(row) && row.length === columns.length &&
         row.every((v, j) => v === templateCell(i ? rows[i - 1][j] : columns[j])))) return null;
     return { title: d.title, source: d.source, asOf: d.asOf, summary: d.summary, scope: d.scope,
-      rows, columns, notes, chart };
+      rows, columns, notes, chart: chart && {kind:chart.kind, x:chart.x, y:chart.y} };
   } catch { return null; }
 }
 
@@ -68,18 +68,23 @@ function exportCsv(data: Cell[][]) {
 
 function ReportPlot({ chart, columns, rows }: { chart: NonNullable<Report["chart"]>; columns: string[]; rows: Cell[][] }) {
   const values = rows.map(row => Number(row[chart.y]));
-  const min = Math.min(0, ...values), max = Math.max(0, ...values);
+  const reference = chart.reference != null && rows.every(r => Number.isFinite(r[chart.reference!]))
+    ? rows.map(r => Number(r[chart.reference!])) : [];
+  const min = Math.min(0, ...values, ...reference), max = Math.max(0, ...values, ...reference);
   const step = 620 / rows.length;
   const x = (i: number) => 65 + (i + 0.5) * step;
   const y = (n: number) => 154 - (n - min) / (max - min || 1) * 136;
   const line = chart.kind === "line";
   return <figure>
-    <figcaption>{columns[chart.y]} · {line ? "折线图" : "柱状图"}</figcaption>
+    <figcaption>{columns[chart.y]} · {line ? "折线图" : "柱状图"}
+      {reference.length>0 && " · 虚线为去年同期"}</figcaption>
     <svg viewBox="0 0 720 190" role="img" aria-label={columns[chart.y] + "，数值见下方明细"}>
       <line x1={65} x2={685} y1={y(0)} y2={y(0)} stroke="currentColor" opacity=".4"/>
       {Array.from(new Set([max, 0, min])).map(n => <text key={n} x={58} y={y(n)+4} textAnchor="end">
         {String(Number(n.toPrecision(4)))}
       </text>)}
+      {reference.length>0 && <polyline stroke="#b27730" strokeDasharray="5 4" fill="none" strokeWidth={2}
+        points={reference.map((n,i) => x(i) + "," + y(n)).join(" ")}/>}
       {line && <polyline stroke="currentColor" fill="none" strokeWidth={2}
         points={values.map((n,i) => x(i) + "," + y(n)).join(" ")}/>}
       {values.map((n,i) => <g key={i}>
@@ -88,7 +93,7 @@ function ReportPlot({ chart, columns, rows }: { chart: NonNullable<Report["chart
           <rect x={x(i) - Math.min(35, step * .3)} width={Math.min(70, step * .6)}
             y={Math.min(y(n), y(0))} height={Math.abs(y(n)-y(0))} rx={2}/>}
         {i % Math.ceil(rows.length / 6) === 0 && <text x={x(i)} y={177} textAnchor="middle">
-          {Array.from(String(rows[i][chart.x])).slice(0,7).join("")}
+          {Array.from(String(rows[i][chart.x])).slice(line && /^\d{4}-\d\d-\d\d$/.test(String(rows[i][chart.x])) ? 5 : 0).slice(0,7).join("")}
         </text>}
       </g>)}
     </svg>

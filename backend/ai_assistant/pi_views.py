@@ -106,6 +106,9 @@ def dispatch(request, path, principal):
         if parts[3:] == ["complete"] and request.method == "POST":
             fields(payload, set())
             return response(codex_artifacts.seal(parts[2], principal))
+    if len(parts) == 4 and parts[:2] == ["pi", "files"] and parts[3] == "revalidate" and request.method == "POST":
+        from . import codex_artifacts
+        return response(codex_artifacts.revalidate(parts[2], payload, principal), 202)
     if len(parts) in {3, 4} and parts[:2] == ["pi", "files"] and request.method == "GET" and (len(parts)==3 or parts[3]=="content"):
         return response(service.download(parts[2], principal, content=len(parts)==4, params=params))
     if len(parts) >= 4 and parts[:2] == ["pi", "operations"]:
