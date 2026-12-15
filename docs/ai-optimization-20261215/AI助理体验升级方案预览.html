@@ -1,0 +1,766 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TERUISI AI 助理体验升级方案预览（第三批 · 合成演示数据）</title>
+<style>
+  :root {
+    --bg: #f3f6f4;
+    --surface: #ffffff;
+    --surface-soft: #f7faf8;
+    --border: #d7e2db;
+    --border-strong: #b9cdc1;
+    --brand: #1f5139;
+    --brand-mid: #2c6b4d;
+    --brand-soft: #e8f3ec;
+    --text: #1c2c23;
+    --muted: #5a6f63;
+    --warn-bg: #fffaf0;
+    --warn-border: #efc982;
+    --warn-text: #7a4b09;
+    --danger: #b42318;
+    --ok: #127045;
+    --shadow: 0 10px 28px rgba(24, 52, 38, 0.08);
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  header.hero {
+    background: linear-gradient(135deg, #173f2c 0%, #245a3f 65%, #2f7050 100%);
+    color: #fff;
+    padding: 22px 28px;
+    border-bottom: 1px solid rgba(255,255,255,0.12);
+  }
+  .hero-inner {
+    max-width: 1220px;
+    margin: 0 auto;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .hero h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: 0.2px; }
+  .hero p { margin: 0; font-size: 13px; color: rgba(255,255,255,0.84); max-width: 740px; }
+  .demo-badge {
+    background: rgba(255, 241, 204, 0.18);
+    border: 1px solid rgba(255, 224, 150, 0.55);
+    color: #fff5d6;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  main { max-width: 1220px; margin: 20px auto 40px; padding: 0 20px; }
+  .tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .tab-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 9px 15px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tab-btn:hover { border-color: var(--brand-mid); color: var(--brand); }
+  .tab-btn.active {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: #fff;
+    box-shadow: 0 4px 12px rgba(31, 81, 57, 0.2);
+  }
+  .panel {
+    display: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .panel.active { display: block; }
+  .panel-head {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-soft);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .panel-head h2 { margin: 0 0 2px; font-size: 16px; color: var(--brand); }
+  .panel-head small { color: var(--muted); font-size: 12.5px; }
+  .panel-body { padding: 20px; }
+  .btn {
+    border: 1px solid var(--border-strong);
+    background: #fff;
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn:hover { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
+  .btn.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .btn.primary:hover { background: var(--brand-mid); color: #fff; }
+  .btn.danger { background: #fff5f5; color: var(--danger); border-color: #f3b8b2; }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--brand-soft);
+    color: var(--brand);
+  }
+  .pill.warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+  /* Tab 1: Workbench + Canvas */
+  .wb-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .wb-grid.with-canvas { grid-template-columns: 1.15fr 0.85fr; }
+  @media (max-width: 900px) { .wb-grid.with-canvas { grid-template-columns: 1fr; } }
+  .chat-box {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    background: #fbfdfb;
+  }
+  .msg-user {
+    background: var(--brand-soft);
+    color: #143625;
+    padding: 10px 14px;
+    border-radius: 12px;
+    margin-bottom: 14px;
+    font-weight: 500;
+  }
+  .msg-ai {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .table-toolbar {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin: 10px 0 6px;
+    flex-wrap: wrap;
+  }
+  table.data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    background: #fff;
+  }
+  table.data-table th, table.data-table td {
+    border: 1px solid var(--border);
+    padding: 7px 10px;
+    text-align: left;
+  }
+  table.data-table th { background: #eef5f0; color: var(--brand); font-weight: 600; }
+  .msg-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+    flex-wrap: wrap;
+  }
+  .canvas-card {
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    background: #fff;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .canvas-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    background: var(--surface-soft);
+    border-bottom: 1px solid var(--border);
+    gap: 8px;
+  }
+  .canvas-body { padding: 14px; }
+  .bar-row { display: grid; grid-template-columns: 110px 1fr 76px; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 12.5px; }
+  .bar-track { height: 18px; background: #edf3ef; border-radius: 6px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #245a3f, #499770); border-radius: 6px; transition: width 0.3s ease; }
+  .notice-bar {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: var(--brand-soft);
+    color: var(--brand);
+    font-size: 12.5px;
+    display: none;
+  }
+  .notice-bar.show { display: block; }
+  /* Tab 2: Large file guide + permission */
+  .warn-banner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    margin: 12px 0;
+  }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } }
+  .card {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    background: #fff;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 14.5px; color: var(--brand); }
+  .radio-item {
+    display: block;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    margin-bottom: 8px;
+    cursor: pointer;
+  }
+  .radio-item.selected { border-color: var(--brand); background: var(--brand-soft); }
+  .radio-item small { display: block; color: var(--muted); margin-top: 2px; }
+  /* Tab 3: Narrow Drawer + Overlay + Esc stack */
+  .drawer-stage {
+    position: relative;
+    height: 360px;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    overflow: hidden;
+    background: #eef3f0;
+    display: flex;
+    justify-content: flex-end;
+  }
+  .mock-biz-bg {
+    flex: 1;
+    padding: 18px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .drawer-sim {
+    position: relative;
+    width: 460px;
+    max-width: 100%;
+    height: 100%;
+    background: #fff;
+    border-left: 1px solid var(--border-strong);
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.2s ease;
+  }
+  .drawer-sim.closed { transform: translateX(100%); }
+  .drawer-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: #fff;
+  }
+  .drawer-overlay-canvas {
+    position: absolute;
+    inset: 0;
+    background: #fff;
+    z-index: 6;
+    display: none;
+    flex-direction: column;
+    box-shadow: -8px 0 24px rgba(17,42,31,0.16);
+  }
+  .drawer-overlay-canvas.open { display: flex; }
+  .lightbox-sim {
+    position: absolute;
+    inset: 0;
+    background: rgba(15, 29, 22, 0.72);
+    z-index: 10;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    text-align: center;
+    padding: 20px;
+  }
+  .lightbox-sim.open { display: flex; }
+  /* Tab 4: Memory */
+  textarea.field, input.field, select.field {
+    width: 100%;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font: inherit;
+    background: #fff;
+  }
+  .risk-hint {
+    margin-top: 8px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    font-size: 12.5px;
+    display: none;
+  }
+  .risk-hint.show { display: block; }
+  .compare-box {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-top: 12px;
+  }
+  .compare-box > div {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    background: var(--surface-soft);
+  }
+  footer.note {
+    margin-top: 22px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="hero-inner">
+    <div>
+      <h1>TERUISI AI 助理体验升级方案预览（第三批交付）</h1>
+      <p>覆盖智能对话画布与保真 XLSX 导出、大文件（&gt;512 KiB → Codex ≤20 MiB）自动引导、业务侧边抽屉升级与 Esc 分层关闭、个人记忆前置校验、钉钉定时推送中文周期与金额元化。</p>
+    </div>
+    <span class="demo-badge">离线单文件预览 · 合成演示数据</span>
+  </div>
+</header>
+
+<main>
+  <div class="tabs" role="tablist" aria-label="体验升级预览分项">
+    <button type="button" class="tab-btn active" data-tab="t1">1. 对话工作台 / 画布与 XLSX 导出</button>
+    <button type="button" class="tab-btn" data-tab="t2">2. 大文件引导与真实权限控制</button>
+    <button type="button" class="tab-btn" data-tab="t3">3. 业务抽屉浮层画布与 Esc 分层</button>
+    <button type="button" class="tab-btn" data-tab="t4">4. 个人记忆统一与前置校验</button>
+    <button type="button" class="tab-btn" data-tab="t5">5. 钉钉定时推送与金额元化</button>
+  </div>
+
+  <!-- TAB 1 -->
+  <section id="t1" class="panel active">
+    <div class="panel-head">
+      <div>
+        <h2>智能对话工作台：CJK 粗体、表格画布联动、保真 XLSX 导出与即时停止</h2>
+        <small>对应文件：app/ai-markdown.tsx · app/ai-artifact-canvas.tsx · app/ai-chat-workbench.tsx · lib/ai/ux-helpers.ts</small>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="btn" id="btnSimStream">模拟流式生成</button>
+        <button type="button" class="btn danger" id="btnSimStop" disabled>立即停止生成</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="wb-grid with-canvas" id="wbGrid">
+        <div class="chat-box">
+          <div class="msg-user">请排查京东核心店铺近 7 天推广花费最高的 4 个 SKU，重点核对 ROI 与毛利率变化。</div>
+          <div class="msg-ai">
+            <p style="margin-top:0;">已按 <strong>2026-12-08 至 2026-12-14（合成演示数据）</strong> 核对网店推广与 ERP 毛利口径：整体<strong>大毛利率</strong>（32.4%）较上期提升<strong>+1.8 个百分点</strong>，以下 SKU 需重点关注（CJK 粗体紧邻中文标点已正常加粗渲染）：</p>
+            <div class="table-toolbar">
+              <button type="button" class="btn primary" id="btnOpenCanvas">打开图表画布</button>
+              <button type="button" class="btn" id="btnExportXlsxDemo">导出 XLSX（保真防科学计数）</button>
+              <button type="button" class="btn" id="btnCopyTsvDemo">复制表格</button>
+            </div>
+            <table class="data-table" id="demoTable">
+              <thead>
+                <tr><th>商品 SKU（长编码）</th><th>规格码</th><th>品名（合成）</th><th>近7天推广费(元)</th><th>推广ROI</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>10008945123456</td><td>001234</td><td>志高电压力锅 5L</td><td>12840</td><td>3.42</td></tr>
+                <tr><td>10008945998877</td><td>002580</td><td>空气炸锅 6L 视窗版</td><td>9650</td><td>2.15</td></tr>
+                <tr><td>2000123456789012</td><td>008899</td><td>破壁机静音款</td><td>7420</td><td>4.18</td></tr>
+                <tr><td>10007721334455</td><td>000412</td><td>恒温电热水壶</td><td>4180</td><td>5.06</td></tr>
+              </tbody>
+            </table>
+            <div class="msg-actions">
+              <button type="button" class="btn" id="btnSetSchedule">设为定时推送</button>
+              <span class="pill">React.memo 隔离历史消息重排</span>
+              <span id="streamStatus" style="font-size:12px;color:var(--muted);margin-left:auto;">状态：已完成</span>
+            </div>
+            <div id="t1Notice" class="notice-bar"></div>
+          </div>
+        </div>
+
+        <aside class="canvas-card" id="canvasPanel">
+          <div class="canvas-head">
+            <div><span class="pill">数据产物画布</span> <strong style="margin-left:6px;font-size:13px;">推广花费 Top4 对比</strong></div>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn" id="btnCanvasXlsx">导出 XLSX</button>
+              <button type="button" class="btn" id="btnCloseCanvas">×</button>
+            </div>
+          </div>
+          <div class="canvas-body">
+            <p style="margin:0 0 12px;font-size:12px;color:var(--muted);">从对话 Markdown 表格一键提取并可视化；长 SKU 编码（如 <code>10008945123456</code>、前导零 <code>001234</code>）导出时强制文本单元格类型 <code>t:"s"</code>，防止 Excel 变成 <code>1.00E+13</code>。</p>
+            <div class="bar-row"><span>电压力锅 5L</span><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><strong>¥12,840</strong></div>
+            <div class="bar-row"><span>空气炸锅 6L</span><div class="bar-track"><div class="bar-fill" style="width:75%"></div></div><strong>¥9,650</strong></div>
+            <div class="bar-row"><span>破壁机静音款</span><div class="bar-track"><div class="bar-fill" style="width:58%"></div></div><strong>¥7,420</strong></div>
+            <div class="bar-row"><span>恒温电热水壶</span><div class="bar-track"><div class="bar-fill" style="width:33%"></div></div><strong>¥4,180</strong></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2 -->
+  <section id="t2" class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>大文件自动引导（&gt;512 KiB → Codex）与真实服务端权限选择</h2>
+        <small>对应文件：app/ai-assistant-view.tsx · app/ai-chat-workbench.tsx · app/ai-pi-agent-view.tsx</small>
+      </div>
+      <span class="pill" id="engineBadge">当前工作区：标准 Pi（单文件 ≤ 512 KiB）</span>
+    </div>
+    <div class="panel-body">
+      <div class="two-col">
+        <div class="card">
+          <h3>大文件上传引导演示</h3>
+          <p style="font-size:12.5px;color:var(--muted);margin-top:0;">在「对话」或标准「Pi」工作区选择大于 512 KiB 的表格文件时，不再只给死胡同报错，而是直接弹出可一键切换的 Codex 大文件工作区横幅。</p>
+          <button type="button" class="btn primary" id="btnMockBigFile">模拟上传 6.4 MB 订单明细.xlsx</button>
+          <div id="bigFileBanner" class="warn-banner" style="display:none;">
+            <span style="font-size:12.5px;">文件「12月全渠道订单明细.xlsx」（6.40 MB）超过标准 Pi 512 KiB 单文件上限。可一键切换至 Codex 大文件工作区（原件分片上传，支持 ≤ 20 MiB）。</span>
+            <button type="button" class="btn primary" id="btnSwitchCodex">切换到大文件工作区（Codex，≤ 20 MiB）</button>
+          </div>
+          <div id="t2Notice" class="notice-bar"></div>
+        </div>
+
+        <div class="card">
+          <h3>精简后的真实权限下拉（移除虚假「完全访问权限」）</h3>
+          <p style="font-size:12.5px;color:var(--muted);margin-top:0;">原先的「完全访问权限」无对应后端能力且会误导用户；且从「先计划后执行」切回「授权内自动执行」未提交 <code>mode_set</code>。现已对齐真实服务端模式并双向提交。</p>
+          <label class="radio-item selected" data-perm="plan">
+            <input type="radio" name="perm" value="plan" checked> <strong>先计划后执行（plan）</strong>
+            <small>先生成可执行计划，经您确认后再执行，禁止写操作与外部联网。</small>
+          </label>
+          <label class="radio-item" data-perm="execute">
+            <input type="radio" name="perm" value="execute"> <strong>授权内自动执行（execute）</strong>
+            <small>在当前账号授权范围内自动执行只读分析、文件与工具步骤；业务写操作仍须逐笔预览确认。</small>
+          </label>
+          <div id="permFeedback" style="font-size:12px;color:var(--brand);margin-top:8px;">当前模式：先计划后执行（与服务端 mode_set 一致）</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3 -->
+  <section id="t3" class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>业务页 AI 侧边抽屉：快捷跳转、窄屏浮层画布与 Esc 分层关闭</h2>
+        <small>对应文件：app/ai-workspace-host.tsx · app/page.tsx · app/ai-chat-workbench.tsx · app/ai-chat-workbench.css</small>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn" id="btnReopenDrawer">打开抽屉</button>
+        <button type="button" class="btn" id="btnOpenOverlayCanvas">在抽屉内打开画布</button>
+        <button type="button" class="btn" id="btnOpenLightbox">打开图片灯箱</button>
+        <button type="button" class="btn primary" id="btnSimEsc">模拟按 Esc 键</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="drawer-stage">
+        <div class="mock-biz-bg">
+          <strong>当前页面：网店分析 · 推广诊断（合成演示背景）</strong>
+          <p>1. 抽屉顶部新增「全屏工作台」与「转智能体分析」一键接力按钮。<br>2. 在宽 ≤ 620px 抽屉内打开图表画布时，画布自动以 <code>is-overlay</code> 浮层覆盖，不再把对话区挤窄到 280px。<br>3. 按下 <strong>Esc</strong> 键严格分层关闭：<strong>图片灯箱 → 浮层画布 → 外层业务抽屉</strong>（使用 <code>stopPropagation()</code> 阻断穿透）。<br>4. 在 AI 主工作台（<code>module="ai"</code>）默认不再附加无意义的「AI 助理 · 日期以查询结果为准」上下文标签。</p>
+          <div id="escLog" class="notice-bar show" style="margin-top:14px;">分层状态：抽屉已打开 · 画布关闭 · 图片灯箱关闭（点击上方按钮或直接按键盘 Esc 体验）</div>
+        </div>
+        <div class="drawer-sim" id="drawerSim">
+          <div class="drawer-hdr">
+            <div><strong style="font-size:13px;">网店分析 · AI 对话</strong></div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button type="button" class="btn" style="padding:3px 8px;font-size:11.5px;" id="btnHandoffFull">全屏工作台</button>
+              <button type="button" class="btn" style="padding:3px 8px;font-size:11.5px;" id="btnHandoffAgent">转智能体分析</button>
+              <button type="button" class="btn" style="padding:3px 8px;" id="btnCloseDrawer">×</button>
+            </div>
+          </div>
+          <div style="padding:14px;flex:1;overflow:auto;">
+            <span class="pill">已附加：网店分析 · 2026-12-08 至 2026-12-14</span>
+            <p style="font-size:12.5px;margin-top:12px;">对话正文区在窄抽屉下保持完整可读宽度；打开右侧画布时，画布全幅浮层覆盖在抽屉内。</p>
+          </div>
+          <div class="drawer-overlay-canvas" id="drawerOverlayCanvas">
+            <div class="drawer-hdr">
+              <strong>数据产物画布（窄屏浮层模式 is-overlay）</strong>
+              <button type="button" class="btn" id="btnCloseOverlayCanvas">关闭画布 (Esc)</button>
+            </div>
+            <div style="padding:16px;font-size:12.5px;color:var(--muted);">
+              窄抽屉下浮层展示完整表格与图表，关闭后无缝回到原对话位置。
+            </div>
+          </div>
+          <div class="lightbox-sim" id="lightboxSim">
+            <div>
+              <strong style="display:block;font-size:15px;margin-bottom:8px;">商品主图预览灯箱（层级最高）</strong>
+              <p style="font-size:12.5px;opacity:0.85;margin:0 0 12px;">现在按 Esc 仅关闭灯箱，不会误关底层画布或整个业务 AI 抽屉。</p>
+              <button type="button" class="btn" id="btnCloseLightbox">关闭预览</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4 -->
+  <section id="t4" class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>个人记忆（仅自己生效）：全站命名统一与日期/数值前置校验</h2>
+        <small>对应文件：app/ai-memory-view.tsx · app/ai-chat-workbench.tsx · app/shell/navigation-catalog.ts · lib/ai/ux-helpers.ts</small>
+      </div>
+      <span class="pill">OWNER-PRIVATE MEMORY</span>
+    </div>
+    <div class="panel-body">
+      <div class="two-col">
+        <div class="card">
+          <h3>实时前置校验体验</h3>
+          <label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:6px;">记忆内容输入（尝试输入日期或金额）：</label>
+          <textarea id="memInput" class="field" rows="4">2026-12-15 京东旗舰店净销售额 ¥12.5万元，大毛利率 32%</textarea>
+          <div id="memHint" class="risk-hint show"></div>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="btnMemBad1">填入含日期反例</button>
+            <button type="button" class="btn" id="btnMemBad2">填入含金额反例</button>
+            <button type="button" class="btn primary" id="btnMemGood">填入合规偏好示例</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>全站命名统一</h3>
+          <p style="font-size:12.5px;color:var(--muted);margin-top:0;">消除导航栏与正文混用「全局记忆」「个人记忆」造成的“是否全员共享”误解：</p>
+          <ul style="padding-left:18px;font-size:13px;margin:0;">
+            <li>侧边导航与子模块统一为：<strong>个人记忆</strong></li>
+            <li>页面主标题与快捷保存弹窗统一为：<strong>个人记忆（仅自己生效）</strong></li>
+            <li>保留服务端四道安全闸（来源、内容、精确重复、近似重复），同时在前端输入阶段即时提示。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5 -->
+  <section id="t5" class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>钉钉定时推送治理（中文星期 / 对话直达带入）与预算金额元化</h2>
+        <small>对应文件：app/ai-dingtalk-schedules-view.tsx · app/ai-business-screening-detail.tsx · app/ai-module-view.tsx</small>
+      </div>
+      <span class="pill">上海时间 · 同分认领防重</span>
+    </div>
+    <div class="panel-body">
+      <table class="data-table">
+        <thead>
+          <tr><th>任务名称（合成）</th><th>周期展示（升级后）</th><th>推送目标</th><th>状态说明</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>广东仓缺货风险早报</td><td><strong>每天 09:00</strong></td><td>供应链预警群</td><td>启用</td></tr>
+          <tr><td>京东推广周度复盘</td><td><strong>每周一 09:30</strong>（原显示“每周1”）</td><td>电商运营复盘群</td><td>启用</td></tr>
+          <tr><td>周末新品转化简报</td><td><strong>每周日 20:00</strong>（原显示“每周7”）</td><td>本人 · staff_001</td><td>已停用（可随时重新启用）</td></tr>
+        </tbody>
+      </table>
+      <div class="compare-box">
+        <div>
+          <strong style="font-size:13px;color:var(--danger);">优化前：固定预算展示原始“分”</strong>
+          <p style="font-size:12.5px;margin:6px 0 0;">总额 <code>1500000 分</code>；预留 <code>300000 分</code>；已分配 <code>1200000 分</code>；假设归因成交 <code>4825000 分</code>。</p>
+        </div>
+        <div>
+          <strong style="font-size:13px;color:var(--ok);">优化后：自动换算为可读“元”</strong>
+          <p style="font-size:12.5px;margin:6px 0 0;">总额 <strong>¥15,000.00</strong>；预留 <strong>¥3,000.00</strong>；已分配 <strong>¥12,000.00</strong>；假设归因成交 <strong>¥48,250.00</strong>。</p>
+        </div>
+      </div>
+      <p style="font-size:12.5px;color:var(--muted);margin-top:12px;">另：未接入自动调度的 <code>AiDailyTaskDrafts</code> 已收折至底部 <code>&lt;details&gt;</code> 面板，避免干扰正式钉钉定时任务管理；当未配置已启用钉钉群时，表单直接提供跳转至「运营事务 → 钉钉群配置」的入口链接。</p>
+    </div>
+  </section>
+
+  <footer class="note">
+    TERUISI 运营管理系统 · AI 助理第一/二/三批优化交付预览 · 所有展示数据均为离线合成演示数据，无任何外部网络请求。
+  </footer>
+</main>
+
+<script>
+(function () {
+  // Tab switching
+  const tabBtns = document.querySelectorAll(".tab-btn");
+  const panels = document.querySelectorAll(".panel");
+  tabBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      tabBtns.forEach((b) => b.classList.remove("active"));
+      panels.forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      const target = document.getElementById(btn.dataset.tab);
+      if (target) target.classList.add("active");
+    });
+  });
+
+  // Tab 1 interactions
+  const wbGrid = document.getElementById("wbGrid");
+  const canvasPanel = document.getElementById("canvasPanel");
+  const t1Notice = document.getElementById("t1Notice");
+  const showT1 = (msg) => { t1Notice.textContent = msg; t1Notice.classList.add("show"); };
+  document.getElementById("btnOpenCanvas").addEventListener("click", () => {
+    canvasPanel.style.display = "flex";
+    wbGrid.classList.add("with-canvas");
+    showT1("已从 Markdown 表格提取 4 行明细并在右侧图表画布打开。");
+  });
+  document.getElementById("btnCloseCanvas").addEventListener("click", () => {
+    canvasPanel.style.display = "none";
+    wbGrid.classList.remove("with-canvas");
+  });
+  const demoExportCsv = () => {
+    const csv = "\uFEFF商品SKU,规格码,品名,近7天推广费(元),推广ROI\r\n=\"10008945123456\",=\"001234\",志高电压力锅 5L,12840,3.42\r\n=\"10008945998877\",=\"002580\",空气炸锅 6L 视窗版,9650,2.15\r\n=\"2000123456789012\",=\"008899\",破壁机静音款,7420,4.18";
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "AI表格保真演示.csv";
+    a.click();
+    showT1("已触发导出：实际生产环境直接通过内置 xlsx 库生成 .xlsx（长 SKU 与前导零强制文本单元格 t:'s'）。");
+  };
+  document.getElementById("btnExportXlsxDemo").addEventListener("click", demoExportCsv);
+  document.getElementById("btnCanvasXlsx").addEventListener("click", demoExportCsv);
+  document.getElementById("btnCopyTsvDemo").addEventListener("click", () => showT1("已复制为制表符分隔格式（TSV），可直接粘贴到 Excel。"));
+  document.getElementById("btnSetSchedule").addEventListener("click", () => showT1("已将对应提问指令写入 sessionStorage，并跳转至「定时任务」自动打开新增弹窗带入！"));
+
+  let streamTimer = null;
+  const btnStream = document.getElementById("btnSimStream");
+  const btnStop = document.getElementById("btnSimStop");
+  const streamStatus = document.getElementById("streamStatus");
+  btnStream.addEventListener("click", () => {
+    btnStream.disabled = true;
+    btnStop.disabled = false;
+    streamStatus.textContent = "状态：正在流式输出…";
+    let step = 0;
+    streamTimer = setInterval(() => {
+      step += 1;
+      streamStatus.textContent = "状态：流式生成中（第 " + step + " 帧，历史消息已 React.memo 跳过重绘）";
+      if (step >= 6) {
+        clearInterval(streamTimer);
+        btnStream.disabled = false;
+        btnStop.disabled = true;
+        streamStatus.textContent = "状态：已完成";
+      }
+    }, 650);
+  });
+  btnStop.addEventListener("click", () => {
+    clearInterval(streamTimer);
+    btnStop.disabled = true;
+    btnStream.disabled = false;
+    streamStatus.textContent = "状态：已立即中断本地 SSE 流，正在后台保存停止回执";
+    showT1("点击停止瞬间已 abort() 本地流，并置灰按钮防止重复提交。");
+  });
+
+  // Tab 2 interactions
+  const bigFileBanner = document.getElementById("bigFileBanner");
+  const engineBadge = document.getElementById("engineBadge");
+  const t2Notice = document.getElementById("t2Notice");
+  document.getElementById("btnMockBigFile").addEventListener("click", () => {
+    bigFileBanner.style.display = "flex";
+  });
+  document.getElementById("btnSwitchCodex").addEventListener("click", () => {
+    bigFileBanner.style.display = "none";
+    engineBadge.textContent = "当前工作区：Codex 大文件模式（原件分片 ≤ 20 MiB）";
+    t2Notice.textContent = "已一键切换至 Codex 大文件工作区，支持 6.4 MB 订单明细直接分片上传！";
+    t2Notice.classList.add("show");
+  });
+  document.querySelectorAll(".radio-item").forEach((el) => {
+    el.addEventListener("click", () => {
+      document.querySelectorAll(".radio-item").forEach((r) => r.classList.remove("selected"));
+      el.classList.add("selected");
+      const perm = el.dataset.perm;
+      document.getElementById("permFeedback").textContent =
+        perm === "plan"
+          ? "当前模式：先计划后执行（已向服务端提交 mode_set: plan）"
+          : "当前模式：授权内自动执行（已向服务端提交 mode_set: execute，业务写操作仍需逐笔预览确认）";
+    });
+  });
+
+  // Tab 3 interactions: Esc stack
+  const drawerSim = document.getElementById("drawerSim");
+  const overlayCanvas = document.getElementById("drawerOverlayCanvas");
+  const lightbox = document.getElementById("lightboxSim");
+  const escLog = document.getElementById("escLog");
+  const renderEscState = (lastAction) => {
+    const d = !drawerSim.classList.contains("closed") ? "打开" : "关闭";
+    const c = overlayCanvas.classList.contains("open") ? "打开" : "关闭";
+    const l = lightbox.classList.contains("open") ? "打开" : "关闭";
+    escLog.textContent = (lastAction ? lastAction + " → " : "") + "分层状态：抽屉" + d + " · 浮层画布" + c + " · 图片灯箱" + l;
+  };
+  const handleEsc = () => {
+    if (lightbox.classList.contains("open")) {
+      lightbox.classList.remove("open");
+      renderEscState("Esc 仅关闭最上层图片灯箱（未穿透）");
+    } else if (overlayCanvas.classList.contains("open")) {
+      overlayCanvas.classList.remove("open");
+      renderEscState("Esc 仅关闭浮层画布（抽屉保持打开）");
+    } else if (!drawerSim.classList.contains("closed")) {
+      drawerSim.classList.add("closed");
+      renderEscState("Esc 关闭外层业务抽屉");
+    }
+  };
+  document.getElementById("btnReopenDrawer").addEventListener("click", () => { drawerSim.classList.remove("closed"); renderEscState("重新打开抽屉"); });
+  document.getElementById("btnCloseDrawer").addEventListener("click", () => { drawerSim.classList.add("closed"); renderEscState("点击关闭抽屉"); });
+  document.getElementById("btnOpenOverlayCanvas").addEventListener("click", () => { drawerSim.classList.remove("closed"); overlayCanvas.classList.add("open"); renderEscState("窄屏浮层打开画布"); });
+  document.getElementById("btnCloseOverlayCanvas").addEventListener("click", () => { overlayCanvas.classList.remove("open"); renderEscState("关闭浮层画布"); });
+  document.getElementById("btnOpenLightbox").addEventListener("click", () => { drawerSim.classList.remove("closed"); lightbox.classList.add("open"); renderEscState("打开图片预览灯箱"); });
+  document.getElementById("btnCloseLightbox").addEventListener("click", () => { lightbox.classList.remove("open"); renderEscState("关闭灯箱"); });
+  document.getElementById("btnSimEsc").addEventListener("click", handleEsc);
+  document.getElementById("btnHandoffFull").addEventListener("click", () => renderEscState("点击「全屏工作台」：关闭抽屉并跳转 /?module=ai&view=assistant"));
+  document.getElementById("btnHandoffAgent").addEventListener("click", () => renderEscState("点击「转智能体分析」：切至 Agent 模式并进入全屏工作台"));
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && document.getElementById("t3").classList.contains("active")) {
+      e.preventDefault();
+      handleEsc();
+    }
+  });
+
+  // Tab 4 interactions: Memory risk check
+  const memInput = document.getElementById("memInput");
+  const memHint = document.getElementById("memHint");
+  const checkMem = () => {
+    const val = memInput.value.trim();
+    let hint = "";
+    if (/(?:20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?|今天|昨天|前天|本周|上周|本月|上月|昨日|今日)/.test(val)) {
+      hint = "检测到具体日期或短期时间词：经营数据应实时查询，建议去除日期后再保存为长期个人记忆，否则可能被服务端拦截。";
+    } else if (/(?:[¥￥]\s*\d|\d+(?:\.\d+)?\s*(?:万元|亿元|元|单|件|%|个百分点))/.test(val)) {
+      hint = "检测到具体金额、数量或百分比数值：建议只保存稳定偏好或分析口径，不固化瞬时经营数字。";
+    }
+    if (hint) {
+      memHint.textContent = hint;
+      memHint.classList.add("show");
+    } else {
+      memHint.textContent = "";
+      memHint.classList.remove("show");
+    }
+  };
+  memInput.addEventListener("input", checkMem);
+  document.getElementById("btnMemBad1").addEventListener("click", () => { memInput.value = "昨天京东自营店退货率异常上升，需要重点盯盘"; checkMem(); });
+  document.getElementById("btnMemBad2").addEventListener("click", () => { memInput.value = "电压力锅客单价 299元，毛利率 34.5%"; checkMem(); });
+  document.getElementById("btnMemGood").addEventListener("click", () => { memInput.value = "经营复盘汇报默认先给核心结论，金额统一折算为万元并列明数据截止日与统计口径。"; checkMem(); });
+  checkMem();
+})();
+</script>
+</body>
+</html>
