@@ -400,7 +400,7 @@ def spawn(session, payload, operation, principal):
     agent = PiAgent.objects.create(session=child, root_session_id=state.root_session_id, parent_session=session,
         parent_operation=operation, dependencies_json=canonical(deps), settings_json=canonical(settings))
     for file_id in files:
-        source = PiFile.objects.filter(pk=identifier(file_id), session=session, generation=session.generation).first()
+        source = PiFile.objects.defer('payload').filter(pk=identifier(file_id), session=session, generation=session.generation).first()
         if not source or not scope_covers(json.loads(child.scope_json), source.scope_json):
             raise AiError("交接文件不在父代理当前授权范围", "access_denied", 403)
         PiFileHandoff.objects.create(id=uid("pi-handoff"), source_file=source, target_session=child,
@@ -951,7 +951,7 @@ def snapshot(session):
         "handoffs": [{"id": h.id, "fileId": h.source_file_id, "fileName": h.source_file.file_name,
             "sha256": h.sha256, "targetSessionId": h.target_session_id, "sourceSessionId": h.source_file.session_id,
             "generation": h.target_generation, "scopeSha256": digest(json.loads(h.scope_json)), "status": "available" if h.expires_at > timezone.now() else "expired"}
-            for h in PiFileHandoff.objects.filter(target_session=session).select_related("source_file")[:100]],
+            for h in PiFileHandoff.objects.filter(target_session=session).select_related("source_file").defer("source_file__payload")[:100]],
         "thinking": {"requested": requested, "effective": thinking_state.get("effective", effective), "pending": pending, "supported": thinking_state.get("supported", thinking_levels(session))}}
 
 
@@ -996,7 +996,7 @@ def model_binding(model, level=""):
 
 
 def handoff_file(handoff_id, operation, principal):
-    handoff = PiFileHandoff.objects.select_related("source_file", "source_file__session").filter(
+    handoff = PiFileHandoff.objects.select_related("source_file", "source_file__session").defer("source_file__payload").filter(
         pk=identifier(handoff_id), target_session=operation.session, target_generation=operation.generation).first()
     if not handoff or handoff.expires_at <= timezone.now():
         raise AiError("文件交接已过期", "pi_handoff_expired", 403)

@@ -530,8 +530,14 @@ class Session:
     def complete(self):
         if self.phase in {'disposed','frozen','unknown'}:return
         try:
-            result=self.broker.transfer(self,{'action':'export'})
-            self.files=[f for f in result['files'] if self.before_files.get(f['fileName'])!=f['sha256']]
+            if getattr(self, 'artifacts', None):
+                self.files = self.artifacts.collect(self)
+            else:
+                export = {'action': 'export'}
+                if getattr(self, 'artifact_protocol', None) == 2:
+                    export['before'] = self.before_files
+                result = self.broker.transfer(self, export)
+                self.files = [f for f in result['files'] if self.before_files.get(f['fileName']) != f['sha256']]
             self.phase = 'unknown' if self.error=='gateway_unknown' else ('aborted' if self.revoked or self.error=='aborted' else 'failed' if self.error else 'settled')
             if self.phase!='unknown':
                 self.files_collected=True
@@ -1591,6 +1597,11 @@ print(json.dumps(result))
         validate_command(job)
         command,payload=job['command'],job['payload']
         if getattr(self,'closing',False) and command in {'create','prompt','skills'}:raise ValueError('runner_stopping')
+        if command == 'artifact':
+            # Per-chunk operations are idempotent by offset + digest. Never
+            # cache payloads under the turn-wide command ledger key.
+            from .artifacts import dispatch
+            return dispatch(self, job)
         if command=='workspace':
             from .workspace import dispatch
             session=self.sessions.get(workspace_key(job))
@@ -1612,7 +1623,9 @@ print(json.dumps(result))
                 if session is None:raise ValueError('session_unavailable')
                 if session.active and session.active['operationId']!=job['operationId'] and command not in {'skills','dispose','prompt'}:raise ValueError('operation_mismatch')
             if command=='prompt':
-                if set(payload)-{'message','gateway','files','skillIds','skillVersion','model','timeoutMs','admission'} or not isinstance(payload.get('message'),str) or not 1<=len(payload['message'].encode())<=262144:raise ValueError('invalid_prompt')
+                if 'artifactProtocol' in payload and (payload['artifactProtocol'] != 2 or getattr(session, 'artifact_protocol', None) != 2):
+                    raise ValueError('invalid_prompt')
+                if set(payload)-{'message','gateway','files','skillIds','skillVersion','model','timeoutMs','admission','artifactProtocol'} or not isinstance(payload.get('message'),str) or not 1<=len(payload['message'].encode())<=262144:raise ValueError('invalid_prompt')
                 timeout=payload.get('timeoutMs')
                 if type(timeout) is not int or not 1<=timeout<=9007199254740991:raise ValueError('operation_timeout_required')
                 if payload['message'].lstrip().startswith(('/runner-bind','/runner-restore','/reload')):raise ValueError('reserved_command')
@@ -1634,9 +1647,13 @@ print(json.dumps(result))
                         # file ingress, or any Pi command can have an effect.
                         self.save_session(session)
                 session.bind(payload['gateway'],payload.get('model'),payload.get('admission'))
-                before=self.transfer(session,{'action':'export'})
-                session.before_files={f['fileName']:f['sha256'] for f in before['files']}
-                imported=self.transfer(session,{'action':'import','files':payload.get('files',[])})
+                if getattr(session, 'artifact_protocol', None) == 2:
+                    from .artifacts import begin
+                    imported = begin(session, job)
+                else:
+                    before=self.transfer(session,{'action':'export'})
+                    session.before_files={f['fileName']:f['sha256'] for f in before['files']}
+                    imported=self.transfer(session,{'action':'import','files':payload.get('files',[])})
                 session.active=job;session.last_seq=job['seq'];self.save_session(session)
                 session.begin_prompt(job,payload['message'])
                 session.input_files=imported['files'];self.save_session(session)
@@ -1706,6 +1723,9 @@ print(json.dumps(result))
                 if session.phase not in {'settled','handled','aborted','failed'}:raise ValueError('operation_not_terminal')
                 self.ledger.event(session,{'type':'operation_handled','terminalStatus':session.phase})
             result={**{k:job[k] for k in IDENTITY},**session.snapshot(payload.get('afterEventSeq',0) if command=='state' else 0,job['operationId']),'skills':session.skills,'inputFiles':getattr(session,'input_files',[])}
+            if command == 'create' and getattr(session, 'artifact_protocol', None) == 2:
+                session.artifact_admission = {k: job[k] for k in IDENTITY}
+                result['artifactProtocol'] = 2
             if command not in {'state','gateway_response'}:self.ledger.finish(job,result)
             return result
         except Exception as error:

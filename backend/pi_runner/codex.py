@@ -160,6 +160,13 @@ def _truncate(text, limit, *, tail=False):
     return text[-limit:] if tail else text[:limit]
 
 
+def _item_id(item):
+    # CLI item IDs are unique within a turn. Do not derive a substitute from
+    # a tool name, call order, arguments, or a provider-internal identifier.
+    value = item.get('id') if isinstance(item, dict) else None
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,160}', value) else None
+
+
 def map_event(event):
     if not isinstance(event, dict) or not isinstance(event.get('type'), str):
         return [{'type': 'codex_unmapped', 'codexType': _truncate(event.get('type') if isinstance(event, dict) else None, 64)}]
@@ -174,6 +181,8 @@ def map_event(event):
         if not isinstance(item, dict):
             return [{'type': 'codex_unmapped', 'codexType': _truncate(kind, 64)}]
         item_type = item.get('type')
+        item_id = _item_id(item)
+        call = {'toolCallId': item_id} if item_id else {}
         if item_type == 'reasoning':
             if kind == 'item.completed':
                 text = item.get('text')
@@ -182,10 +191,10 @@ def map_event(event):
             return []  # never falls to disk, matching Pi's own thinking-event handling
         if item_type == 'command_execution':
             if kind == 'item.started':
-                return [{'type': 'tool_execution_start', 'toolName': 'exec_command', 'toolCallId': item.get('id'),
+                return [{'type': 'tool_execution_start', 'toolName': 'exec_command', **call,
                          'command': _truncate(item.get('command'), _COMMAND_TRUNCATE)}]
             if kind == 'item.completed':
-                return [{'type': 'tool_execution_end', 'toolName': 'exec_command', 'toolCallId': item.get('id'),
+                return [{'type': 'tool_execution_end', 'toolName': 'exec_command', **call,
                          'command': _truncate(item.get('command'), _COMMAND_TRUNCATE),
                          'output': _truncate(item.get('aggregated_output'), _OUTPUT_TAIL_TRUNCATE, tail=True),
                          'exitCode': item.get('exit_code') if isinstance(item.get('exit_code'), int) else None,
@@ -193,10 +202,10 @@ def map_event(event):
             return []
         if item_type == 'mcp_tool_call':
             if kind == 'item.started':
-                return [{'type': 'tool_execution_start', 'toolName': 'system_tool', 'name': item.get('tool'),
+                return [{'type': 'tool_execution_start', 'toolName': 'system_tool', **call, 'name': item.get('tool'),
                          'server': item.get('server'), 'arguments': item.get('arguments')}]
             if kind == 'item.completed':
-                return [{'type': 'tool_execution_end', 'toolName': 'system_tool', 'name': item.get('tool'),
+                return [{'type': 'tool_execution_end', 'toolName': 'system_tool', **call, 'name': item.get('tool'),
                          'server': item.get('server'), 'arguments': item.get('arguments'),
                          'result': item.get('result'), 'error': item.get('error'), 'status': item.get('status')}]
             return []
@@ -235,10 +244,16 @@ def map_event(event):
                      'prompt': _truncate(item.get('prompt'), _NOTICE_MESSAGE_TRUNCATE) if item.get('prompt') is not None else None}]
         if item_type == 'file_change' and kind == 'item.completed':
             changes = item.get('changes')
-            return [{'type': 'tool_execution_end', 'toolName': 'file_change',
+            return [{'type': 'tool_execution_end', 'toolName': 'file_change', **call,
                      'changes': changes[:50] if isinstance(changes, list) else []}]
         if item_type == 'agent_message' and kind == 'item.completed':
-            return [{'type': 'assistant_message', 'text': item.get('text') if isinstance(item.get('text'), str) else ''}]
+            message = {'type': 'assistant_message', 'text': item.get('text') if isinstance(item.get('text'), str) else ''}
+            # Only recognized public phase labels are meaningful. Older CLI
+            # builds omit them entirely. Never infer a final answer from order.
+            phase = item.get('phase')
+            if phase in ('commentary', 'partial_answer', 'final_answer'):
+                message['phase'] = phase
+            return [message]
         if item_type == 'error' and kind == 'item.completed':
             # Batch 1 item 2: a config/deprecation/model-rerouted item-level
             # error is a notice, never a turn failure -- the message itself
@@ -286,6 +301,11 @@ class CodexSession(Session):
             labels = self.image_labels()
         if labels.get('teruisi.pi.codex') is None:
             raise ValueError('workspace_codex_image_required')
+        # An earlier image may speak v2 but lack the private part-digest
+        # contract. Negotiate before ingress, never discover this at ACK.
+        self.artifact_protocol = 2 if (
+            labels.get('teruisi.pi.artifacts') == '2'
+            and labels.get('teruisi.pi.artifact-parts') == '1') else None
         self.native_capabilities = True
         self.local_restore_protocol = False
         self.local_bound = False
@@ -379,7 +399,8 @@ class CodexSession(Session):
         with self.lock:
             self.turn_waiters[turn_id] = waiter
         self.write({'t': 'turn_start', 'turnId': turn_id, 'threadId': value_get(self, 'codexThreadId'),
-                    'prompt': message, 'model': getattr(self, 'model', {})})
+                    'prompt': message, 'model': getattr(self, 'model', {}),
+                    **({'artifactFolder': self.artifacts.folder} if getattr(self, 'artifacts', None) else {})})
         try:
             waiter.get(timeout=TURN_ACCEPTED_TIMEOUT_S)
             accepted = True
@@ -554,7 +575,7 @@ class CodexSession(Session):
             return
 
     def _apply_codex_event(self, record):
-        if not self.active:
+        if not self.active or ('turnId' in record and record['turnId'] != self.active['operationId']):
             return
         for mapped in map_event(record.get('event')):
             mapped_type = mapped.get('type')
@@ -563,6 +584,10 @@ class CodexSession(Session):
                 continue
             if mapped_type == 'codex_unmapped':
                 continue  # contract 4.7: never falls to disk
+            if mapped_type in ('assistant_message', 'codex_subagent'):
+                item_id = _item_id(record['event'].get('item'))
+                if item_id:
+                    mapped['messageId' if mapped_type == 'assistant_message' else 'toolCallId'] = item_id
             item = self.broker.ledger.event(self, mapped)
             if self.phase in {'disposed', 'frozen', 'freezing', 'unknown'}:
                 continue

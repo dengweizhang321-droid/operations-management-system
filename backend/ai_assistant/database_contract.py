@@ -186,6 +186,7 @@ WRITER_PRIVILEGES = {
 for table in ("ai_task_definitions", "ai_task_revisions", "ai_task_grants", "ai_task_runs", "ai_task_incidents"):
     WRITER_PRIVILEGES[table] = ("SELECT", "INSERT", "UPDATE")
 WRITER_PRIVILEGES["ai_task_revisions"] = ("SELECT", "INSERT")
+WRITER_PRIVILEGES["ai_codex_parts"] = ("SELECT", "INSERT", "DELETE")
 for table in APPEND_ONLY:
     WRITER_PRIVILEGES[table] = ("SELECT", "INSERT")
 for table in {
@@ -258,7 +259,7 @@ def provision(connection, reader_password, writer_password):
         from .table_manifest import (
             PI_TABLES, PI_WORKSPACE_TABLES, PI_BUSINESS_TABLES, PI_NATIVE_TABLES,
             TASK_FEEDBACK_TABLES, SKILL_CANDIDATE_TABLES, UNIFIED_TASK_TABLES,
-            CS_AUTO_ANALYSIS_SETTINGS_TABLES, WEB_SEARCH_SETTINGS_TABLES,
+            CS_AUTO_ANALYSIS_SETTINGS_TABLES, WEB_SEARCH_SETTINGS_TABLES, CODEX_ARTIFACT_TABLES,
         )
         cursor.execute("SELECT name FROM public.django_migrations WHERE app='ai_assistant' AND name='0084_pi_agent_independent_runtime'")
         pi_receipt = cursor.fetchone() is not None
@@ -314,6 +315,13 @@ def provision(connection, reader_password, writer_password):
         web_search_settings_present = {row[0] for row in cursor.fetchall()}
         if bool(web_search_settings_present) != web_search_settings_receipt or web_search_settings_present and web_search_settings_present != set(WEB_SEARCH_SETTINGS_TABLES):
             raise ValueError("Web search settings receipt/table inventory mismatch")
+        cursor.execute("SELECT 1 FROM public.django_migrations WHERE app='ai_assistant' AND name='0094_codex_artifacts'")
+        artifact_receipt = cursor.fetchone() is not None
+        cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename=ANY(%s)",
+                       [list(CODEX_ARTIFACT_TABLES)])
+        expected = set(CODEX_ARTIFACT_TABLES) if artifact_receipt else set()
+        if {row[0] for row in cursor.fetchall()} != expected:
+            raise ValueError("Codex artifacts receipt/table inventory mismatch")
         for role, password in [
             ("teruisi_ai_reader", reader_password),
             ("teruisi_ai_writer", writer_password),
@@ -386,6 +394,8 @@ def provision(connection, reader_password, writer_password):
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in UNIFIED_TASK_TABLES}
             if not cs_auto_analysis_receipt:
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in CS_AUTO_ANALYSIS_SETTINGS_TABLES}
+            if not artifact_receipt:
+                privileges = {table: allowed for table, allowed in privileges.items() if table not in CODEX_ARTIFACT_TABLES}
             if not web_search_settings_receipt:
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in WEB_SEARCH_SETTINGS_TABLES}
             # Historical isolated upgrade rehearsals provision exact pre-0032

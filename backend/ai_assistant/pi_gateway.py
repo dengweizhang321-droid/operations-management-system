@@ -512,7 +512,7 @@ def _central_readonly(name, args, op, principal, request_id, *, catalog_entries=
 def _file(payload, op, principal):
     service.principal_for_work(op)
     from .pi_models import PiFile
-    file = PiFile.objects.filter(id=identifier(payload.get("fileId")), operation=op, generation=op.generation).first()
+    file = PiFile.objects.only("id", "size_bytes").filter(id=identifier(payload.get("fileId")), operation=op, generation=op.generation).first()
     if not file:
         raise AiError("文件不属于当前 Pi 操作", "access_denied", 403)
     service.principal_for_work(op)

@@ -374,11 +374,15 @@ def detail(session_id, principal):
     operations = list(PiOperation.objects.filter(session=row, generation=row.generation).exclude(
         kind="environment:prewarm").order_by("-seq")[:100])
     loaded_ids = set(PiDispatch.objects.filter(operation_id__in=[op.id for op in operations], kind="control:skills_loaded", status="completed").values_list("operation_id", flat=True))
+    from . import codex_artifacts, codex_history
     header = session_record(row, retired_view=retired_view)
+    codex = header["engine"] == "codex"
     return {"session": header,
-        **({"queuedFollowUp": queued_follow_up(row) if not retired_view else None} if header["engine"] == "codex" else {}),
+        **({"artifactRead": True, "artifactWrite": codex_artifacts.enabled() and not retired_view,
+            "queuedFollowUp": queued_follow_up(row) if not retired_view else None} if codex else {}),
         "operations": [operation_record(op, skills_loaded=op.id in loaded_ids) for op in operations],
-        "files": [file_record(f) for f in PiFile.objects.filter(session=row, generation=row.generation).defer("payload").order_by("-created_at")[:100]],
+        "files": (codex_history.page(row, principal, {"limit": 100})["items"] if codex else
+            [file_record(f) for f in PiFile.objects.filter(session=row, generation=row.generation).defer("payload").order_by("-created_at")[:100]]),
         "controlRequests": [{"clientRequestId": d.request_id, "operationId": d.operation_id, "status": d.status}
             for d in PiDispatch.objects.filter(operation__session=row, operation__generation=row.generation, kind="client:abort").order_by("-created_at")[:100]]}
 
@@ -491,19 +495,6 @@ CODEX_FOLLOW_UP_DISPATCH_KIND = "codex_follow_up"
 # ever fire. A second queue attempt updates this same row's response_json in
 # place (see _queue_codex_follow_up) rather than creating a second row.
 CODEX_FOLLOW_UP_REQUEST_ID = "queued"
-
-
-def _prompt_file_ids(session, scope, ids):
-    keys = [identifier(key) for key in ids]
-    if not keys:
-        return []
-    rows = PiFile.objects.filter(session=session, generation=session.generation, direction="input",
-        owner_email=session.owner_email).only("id", "scope_json", "size_bytes").in_bulk(keys)
-    if any(key not in rows or not scope_covers(scope, rows[key].scope_json) for key in keys):
-        raise AiError("文件不在本轮授权范围", "access_denied", 403)
-    if sum(rows[key].size_bytes for key in keys) > MAX_OUTPUT_FILE:
-        raise AiError("本轮附件超过 8 MiB", "payload_too_large", 413)
-    return keys
 
 
 def _follow_up_row(operation_id, *, lock=False):
@@ -777,6 +768,8 @@ def prompt(session_id, payload, principal, *, resume_after=None):
             if prior.generation != session.generation or session.status == "frozen":
                 raise AiError("旧环境已隔离", "access_denied", 403)
             return {"session": session_record(session), "operation": operation_record(prior), "replayed": True}
+        from . import codex_artifacts
+        protocol_v2 = engine == "codex" and codex_artifacts.enabled()
         active_operation = PiOperation.objects.filter(session=session, status__in=ACTIVE).first()
         if active_operation:
             if (engine == "codex" and active_operation.kind == "prompt" and not active_operation.cancel_requested
@@ -785,7 +778,7 @@ def prompt(session_id, payload, principal, *, resume_after=None):
                         (session.active_operation_id, session.generation, session.epoch)):
                 if canonical(scope) != session.scope_json or canonical(selection) != session.selection_json:
                     raise AiError("排队消息不能切换店铺或数据范围", "conflict", 409)
-                _prompt_file_ids(session, scope, file_ids)
+                codex_artifacts.check_inputs(session, scope, file_ids, codex=True, v2=protocol_v2)
                 return _queue_codex_follow_up(session, key, payload, expected=expected)
             raise AiError("会话已有执行或未知操作，请观察原操作", "pi_operation_active", 409)
         _check_queue_version(None, expected)
@@ -820,7 +813,7 @@ def prompt(session_id, payload, principal, *, resume_after=None):
         if raw_thinking is not None and current_workspace:
             current_workspace.thinking_level = effective_thinking
             current_workspace.save(update_fields=["thinking_level"])
-        files = _prompt_file_ids(session, scope, file_ids)
+        files = codex_artifacts.check_inputs(session, scope, file_ids, codex=engine == "codex", v2=protocol_v2)
         selected = freeze_skills(skill_ids, skill_refs)
         session.operation_seq += 1
         if session.title == "新对话":
@@ -833,12 +826,13 @@ def prompt(session_id, payload, principal, *, resume_after=None):
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
                 "engine": engine,
+                **({"artifactProtocol": 2} if protocol_v2 else {}),
                 **({"thinkingLevel": effective_thinking} if effective_thinking else {}),
                 **({"network": network_grant} if network_grant else {})}))
         pi_business.create_intents(session, op, business_grants, message, principal)
         session.active_operation_id, session.status = op.id, "queued"
         session.save()
-        event(session, "user_message", {"text": message}, op)
+        event(session, "user_message", {"text": message, **({"fileIds": files} if engine == "codex" else {})}, op)
         event(session, "status", {"status": "queued"}, op)
         return {"session": session_record(session), "operation": operation_record(op), "replayed": False}
 
@@ -919,10 +913,15 @@ def stop_exports(operation):
         status="failed", error_code="pi_operation_canceled", updated_at=timezone.now())
 
 
-def safe_file(file_name, mime_type, raw, maximum):
+def safe_name(file_name):
     name = text(file_name, "文件名", 160)
     if name in {".", ".."} or re.search(r'[\\/:<>"|?*\x00-\x1f]', name) or name.endswith((".", " ")):
         raise AiError("文件名无效")
+    return name
+
+
+def safe_file(file_name, mime_type, raw, maximum):
+    name = safe_name(file_name)
     if mime_type not in MIME_TYPES or not isinstance(raw, bytes) or not 0 < len(raw) <= maximum:
         raise AiError("文件类型或大小无效", "payload_too_large", 413)
     return name
@@ -943,11 +942,13 @@ def save_file(session, operation, key, file_name, mime_type, raw, *, direction="
     name = safe_file(file_name, mime_type, raw, MAX_INPUT_FILE if direction == "input" else MAX_OUTPUT_FILE)
     sha = hashlib.sha256(raw).hexdigest()
     identity = request_binding or digest({"name": name, "mime": declared_mime, "sourcePath": source_path, "sha": sha, "generation": session.generation})
-    old = PiFile.objects.filter(session=session, client_request_id=key).first()
+    old = PiFile.objects.defer("payload").filter(session=session, client_request_id=key).first()
     if old:
         if old.request_digest != identity:
             raise AiError("文件请求标识已绑定其他内容", "conflict", 409)
         return old
+    from . import codex_artifacts
+    codex_artifacts.admit_legacy(session, operation, len(raw))
     description = {"owner": session.owner_email, "conversationId": session.id, "operationId": operation.id if operation else None,
         "generation": session.generation, "sizeBytes": len(raw), "mimeType": mime_type, "declaredMimeType": declared_mime,
         "sourcePath": source_path, "sha256": sha, **(manifest or {})}
@@ -972,22 +973,46 @@ def upload(session_id, payload, principal):
         session = get_session(session_id, principal, lock=True)
         if session.status == "frozen":
             raise AiError("旧环境已隔离，请开始新会话", "access_denied", 403)
+        from . import codex_artifacts, pi_codex
+        from .pi_models import CodexArtifact
+        if pi_codex.engine_for(session) == "codex":
+            if codex_artifacts.enabled():
+                # A lost v1 response may be replayed across a feature change.
+                # New bytes always go through the independent validation gate.
+                if not PiFile.objects.filter(session=session, client_request_id=key).exists():
+                    return codex_artifacts.upload_small(session, key, payload, raw, principal)
+            elif CodexArtifact.objects.filter(session=session, client_request_id=key).exists():
+                raise AiError("该请求已由分片上传处理，请刷新会话查看", "conflict", 409)
         binding = digest({"payload": payload, "scope": principal.scope, "role": principal.role, "generation": session.generation})
         return {"file": file_record(save_file(session, None, key, payload["fileName"], payload["mimeType"], raw, request_binding=binding))}
 
 
-def download(file_id, principal, *, content=False):
-    f = PiFile.objects.filter(id=identifier(file_id)).first()
+def download(file_id, principal, *, content=False, params=None, codex_input=False):
+    params = params or {}
+    if identifier(file_id).startswith("codex-art-"):
+        from . import codex_artifacts
+        return codex_artifacts.download(file_id, principal, content, params)
+    fields(params, set())
+    f = PiFile.objects.defer("payload").filter(id=identifier(file_id)).first()
     if not f:
         raise AiError("文件不存在", "not_found", 404)
     session = get_session(f.session_id, principal)
     from . import pi_retirement
     hidden = session.status == "frozen" and not pi_retirement.viewable(session, principal)
-    if hidden or session.generation != f.generation or not scope_covers(principal.scope, f.scope_json):
+    if (hidden or session.owner_email != f.owner_email or session.generation != f.generation
+            or not scope_covers(principal.scope, f.scope_json)
+            or codex_input and f.direction not in {"input", "output"}):
         raise AiError("文件不在当前授权范围", "not_found", 404)
     if not content:
         return {"file": file_record(f)}
-    raw = bytes(f.payload)
+    files = PiFile.objects.filter(pk=f.pk, session=session, session__generation=f.generation,
+        session__actor_role=principal.role, session__scope_json=session.scope_json, session__owner_email=f.owner_email)
+    if session.status != "frozen":
+        files = files.exclude(session__status="frozen")
+    body = files.values_list("payload", flat=True).first()
+    if body is None:
+        raise AiError("文件不在当前授权范围", "not_found", 404)
+    raw = bytes(body)
     if len(raw) != f.size_bytes or hashlib.sha256(raw).hexdigest() != f.sha256:
         raise AiError("文件完整性核验失败", "service_unavailable", 503)
     return {"base64": base64.b64encode(raw).decode(), "mimeType": f.mime_type, "fileName": f.file_name, "sha256": f.sha256}

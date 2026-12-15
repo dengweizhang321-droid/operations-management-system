@@ -4,18 +4,38 @@ import { useEffect, useRef, useState } from "react";
 import type { PiFile } from "./ai-pi-agent-view";
 import { formatAttachmentSize } from "./ai-image-attachments";
 
+// Legacy files have neither marker. A new or unknown status fails closed.
+export function canReadPiFile(file: PiFile) {
+  return file.validationStatus === "passed" || (!file.chunked && file.validationStatus === undefined);
+}
+
+export function PiFileDownload({ file, compact = false }: { file: PiFile; compact?: boolean }) {
+  if (!canReadPiFile(file)) {
+    const label = file.validationStatus === "failed" ? "校验失败" :
+      ["pending", "processing"].includes(file.validationStatus ?? "") ? "校验中" : "尚未通过校验";
+    return <span className="cx-file-blocked">
+      {!compact && file.fileName + " · "}{label}{file.validationReason && " · " + file.validationReason}
+    </span>;
+  }
+  return <a download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} aria-label={`下载 ${file.fileName}`}>
+    {compact ? "下载" : file.fileName}
+  </a>;
+}
+
 type HistoryPage = { items: PiFile[]; nextCursor: string | null };
 type Query = { name: string; format: string; cursors: string[] };
 type Result = { query: Query; page?: HistoryPage; error?: string };
 
-export function CodexFileHistory({ sessionId, onClose, onDenied }: {
+export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn }: {
   sessionId: string;
   onClose: () => void;
   onDenied: () => void;
+  onReturnToTurn?: (operationId: string) => boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState<Query>({ name: "", format: "", cursors: [] });
   const [result, setResult] = useState<Result>();
+  const [missingTurn, setMissingTurn] = useState<{ query: Query; fileId: string }>();
   const current = result?.query === query ? result : undefined;
   const { name, format, cursors } = query;
   const next = current?.page?.nextCursor;
@@ -87,7 +107,16 @@ export function CodexFileHistory({ sessionId, onClose, onDenied }: {
           {file.direction === "input" ? "上传" : "产物"} · {formatAttachmentSize(file.sizeBytes)}
           {file.createdAt && ` · ${new Date(file.createdAt).toLocaleString("zh-CN")}`}
         </small></div>
-        <a download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} aria-label={`下载 ${file.fileName}`}>下载</a>
+        <div className="cx-history-actions">
+          {onReturnToTurn && file.operationId && <button type="button" className="ai-workbench-text"
+            onClick={() => {
+              if (file.operationId && onReturnToTurn(file.operationId)) onClose();
+              else setMissingTurn({ query, fileId: file.id });
+            }}>回到原回答</button>}
+          <PiFileDownload file={file} compact/>
+          {missingTurn?.query === query && missingTurn.fileId === file.id &&
+            <small role="status">原回答尚未加载，请等会话同步后重试。</small>}
+        </div>
       </div>)}
     </div>
     <footer>

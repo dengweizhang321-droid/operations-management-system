@@ -10,7 +10,7 @@ import re
 
 from django.utils import timezone
 from . import datasets, pandas_sandbox, pi_service as service
-from .pi_models import PiSession, PiOperation, PiExport, PiExportPage, PiDispatch
+from .pi_models import PiSession, PiOperation, PiExport, PiExportPage, PiDispatch, PiFile
 from .policy import AiError, canonical, digest, fields, identifier, mutation, passive, scope_covers, uid
 
 PI_PAGED = {"pi_netshop_product_daily", "pi_netshop_promotion"}
@@ -46,7 +46,7 @@ def export_record(row):
     result = {"id": row.id, "exportId": row.id, "status": row.status, "progress": json.loads(row.progress_json),
         "manifest": json.loads(row.manifest_json), "errorCode": row.error_code}
     if row.file_id:
-        result["file"] = service.file_record(row.file)
+        result["file"] = service.file_record(PiFile.objects.defer("payload").get(pk=row.file_id))
     return result
 
 

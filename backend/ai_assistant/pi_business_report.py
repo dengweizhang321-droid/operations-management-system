@@ -57,7 +57,7 @@ def recipients(principal):
 def _file(file_id, principal):
     from .pi_service import download
     download(file_id, principal)  # Original owner, generation and scope gate.
-    row = PiFile.objects.select_related("session").filter(id=file_id).first()
+    row = PiFile.objects.select_related("session").defer("payload").filter(id=file_id).first()
     if row is None or row.direction not in {"output", "export"}:
         raise AiError("只能投递当前环境已收集的报告产物", "access_denied", 403)
     if not 0 < row.size_bytes <= 2 * 1024 * 1024:

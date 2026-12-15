@@ -3,6 +3,17 @@
 Two builder transports reach the same rootless Docker account
 (teruisi-pandas, UID 1000): Windows -> WSL (`--transport wsl`, amd64) and
 macOS -> Lima VM (`--transport lima`, arm64 on Apple silicon).
+
+Prepare an Office cache on a matching connected Linux build host. Use a
+fresh directory outside the image sources for each architecture and Python
+version. From the repository root:
+
+    python3 -I -m pip download --require-hashes --only-binary=:all: -d "$CACHE" -r containers/pi-agent/office-requirements.txt
+    python3 -I containers/pi-agent/fetch_cjk.py "$CACHE"
+
+Pass --office-assets "$CACHE" to the usual build. Only allowlisted wheels,
+NotoSansSC.ttf and OFL.txt are staged. Cache misses and digest mismatches
+fail closed. Node, npm, uv and Codex sourcing are unchanged.
 """
 import argparse
 import base64
@@ -24,6 +35,9 @@ IGNORED = {"__pycache__", "node_modules"}
 # from runtime-lock.json's codex.version at verification time (see main()),
 # not hardcoded a second time alongside the Dockerfile ARG/LABEL plumbing.
 REQUIRED_LABELS = {"teruisi.pi.workspace": "2", "teruisi.pi.native-capabilities": "1", "teruisi.pi.local-restore": "1"}
+
+# Keep v1's exact label set in the receipt for existing consumers.
+ARTIFACT_LABELS = {"teruisi.pi.artifacts": "2", "teruisi.pi.artifact-parts": "1"}
 
 # Top-level node/uv/codex entries in runtime-lock.json are linux/amd64.
 # Other platforms replace exactly those three entries from lock["platforms"].
@@ -145,11 +159,55 @@ def check_image_inputs_pin(root,inputs_sha256):
         raise ValueError(f'pi_image_inputs_pin_stale: write {inputs_sha256} to {IMAGE_INPUTS_PIN}')
 
 
+def office_assets(folder, requirements):
+    """Stage only locked Office wheels and the exact two pinned font files.
+
+    Passing --office-assets forces offline Office installation. Node/npm
+    continue using the existing independent runtime asset contract.
+    """
+    if folder is None:
+        return {}
+    pins = {}
+    for entry in requirements.decode('ascii').replace(chr(92) + chr(10), '').splitlines():
+        if not entry.strip() or entry.startswith('#'):
+            continue
+        key, *hashes = entry.split()
+        if not re.fullmatch(r'[A-Za-z0-9_-]+==[0-9a-z.]+', key) or not hashes:
+            raise ValueError('invalid_office_lock')
+        pins[key.lower().replace('-', '_')] = {h.removeprefix('--hash=sha256:') for h in hashes}
+    if not pins or folder.is_symlink() or not folder.is_dir():
+        raise ValueError('invalid_office_assets')
+    assets, present = {}, set()
+    for wheel in sorted(folder.glob('*.whl')):
+        if (wheel.is_symlink() or not wheel.is_file() or wheel.stat().st_size > 100*1024*1024
+                or not re.fullmatch(r'[a-zA-Z0-9_.+-]{1,240}\.whl', wheel.name)):
+            raise ValueError('invalid_office_wheel')
+        key = '=='.join(wheel.name.lower().split('-', 2)[:2])
+        if key not in pins or key in present:
+            raise ValueError('unexpected_office_wheel')
+        raw = wheel.read_bytes()
+        if hashlib.sha256(raw).hexdigest() not in pins[key]:
+            raise ValueError('office_wheel_hash_mismatch')
+        assets[wheel.name] = raw
+        present.add(key)
+    if present != set(pins):
+        raise ValueError('missing_office_wheel')
+    # fetch_cjk.py revalidates the exact digest and length inside the build.
+    for name in ('NotoSansSC.ttf', 'OFL.txt'):
+        path = folder / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError('invalid_office_font')
+        assets[name] = path.read_bytes()
+    return assets
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--distribution',default='TERUISI-Pandas');parser.add_argument('--tag',required=True)
     parser.add_argument('--asset-directory',type=Path);parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--uv-wheel',type=Path)
+    parser.add_argument('--office-assets', type=Path,
+                        help='Fail-closed offline Office wheelhouse with NotoSansSC.ttf and OFL.txt')
     parser.add_argument('--source-commit')
     parser.add_argument('--source-tree')
     parser.add_argument('--platform',choices=sorted(PLATFORMS),default='linux/amd64')
@@ -168,6 +226,7 @@ def main():
     lock=platform_lock(json.loads(files['containers/pi-agent/runtime-lock.json']),args.platform)
     input_manifest,inputs_sha256=inputs_digest(files)
     check_image_inputs_pin(root,inputs_sha256)
+    office = office_assets(args.office_assets, files['containers/pi-agent/office-requirements.txt'])
     assets={}
     for name in ['node','npm']:
         metadata=lock[name]
@@ -190,6 +249,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='pi-image-') as temp:
         context=Path(temp)
         (context/'.pi-build').mkdir()
+        office_dir = context / '.pi-build' / 'office'
+        office_dir.mkdir()
+        for name, data in office.items():
+            (office_dir / name).write_bytes(data)
         (context/'.pi-build'/'uv').write_bytes(uv_binary)
         codex_target=context/'.pi-build'/'codex';codex_target.mkdir(parents=True)
         for name,data in codex_binaries.items():(codex_target/name).write_bytes(data)
@@ -224,10 +287,12 @@ def main():
     expected_labels={**REQUIRED_LABELS,'teruisi.pi.codex':codex['version']}
     if (not re.fullmatch(r'sha256:[a-f0-9]{64}',inspected.get('Id','')) or inspected.get('Os')!='linux'
             or inspected.get('Architecture')!=docker_arch
+            or any(labels.get(key)!=value for key,value in ARTIFACT_LABELS.items())
             or any(labels.get(key)!=value for key,value in expected_labels.items())):
         raise ValueError('pi_image_contract_unverified')
     result={'version':'teruisi-pi-image-build-v1','sourceCommit':args.source_commit,'sourceTree':args.source_tree,
         'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'platform':args.platform,'labels':expected_labels,
+        'artifactLabels':ARTIFACT_LABELS, 'officeLockSha256':input_manifest['containers/pi-agent/office-requirements.txt'],
         'piVersion':lock['piVersion'],'runtimeLockSha256':input_manifest['containers/pi-agent/runtime-lock.json'],
         'packageLockSha256':input_manifest['containers/pi-agent/package-lock.json'],'nodeVersion':lock['node']['version'],
         'npmVersion':lock['npm']['version'],'uvVersion':lock['uv']['version'],'uvBinarySha256':lock['uv']['binarySha256'],'baseImage':lock['baseImage'],

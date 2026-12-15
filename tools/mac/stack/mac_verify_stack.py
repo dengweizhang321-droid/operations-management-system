@@ -253,7 +253,11 @@ def ensure_ai_runtime(ctx: dict, restart_worker: bool = False, light: bool = Fal
         if not (rt.pi_configured() or rt.pandas_configured()):
             return True
         lima = rt.Lima()
-        if light and not restart_worker and rt.tunnel_owned() and (not rt.pi_configured() or rt.pi_worker_owned()):
+        preview = rt.preview_owned()
+        expected = rt.codex_env().get("TERUISI_CODEX_PREVIEW_IMAGE") if rt.pi_configured() else None
+        preview_ok = (not expected and not preview) or (
+            preview and preview["image"] == expected and rt.preview_ready(preview))
+        if light and preview_ok and not restart_worker and rt.tunnel_owned() and (not rt.pi_configured() or rt.pi_worker_owned()):
             def probe():
                 if rt.pi_configured():
                     rt.lima_control.pi_control("probe", rt.PI_CONFIG, rt.PI_KEY, lima)
@@ -281,6 +285,10 @@ def ensure_ai_runtime(ctx: dict, restart_worker: bool = False, light: bool = Fal
             if restart_worker:
                 rt.stop_pi_worker()
             env = build_service_env(AI_WRITER_SERVICE, ctx, application_name="teruisi_ai_pi_queue")
+            # Do not admit queued file work against a stale or absent validator.
+            if expected or preview:
+                consumer = build_service_env(AI_WRITER_SERVICE, ctx, application_name="teruisi_codex_preview")
+                rt.ensure_preview(VENV_PYTHON, consumer, LOGS_DIR, restart=restart_worker)
             rt.start_pi_worker(VENV_PYTHON, env, LOGS_DIR)
         print("AI 执行环境就绪（Lima 虚拟机、pandas、Pi Runner、网关隧道、Pi worker）", flush=True)
         return True
@@ -515,6 +523,7 @@ def stop_stack(with_postgres: bool = False) -> None:
     try:
         rt = load_ai_runtime()
         print(json.dumps(rt.stop_pi_worker()), flush=True)
+        rt.stop_preview()
     except Exception as exc:
         print(f"Pi worker 停止结果未知（保留 AI writer 与 Runner 状态）：{type(exc).__name__}: {exc}", flush=True)
     records = load_pids()

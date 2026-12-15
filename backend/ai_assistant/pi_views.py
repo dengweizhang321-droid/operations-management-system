@@ -52,8 +52,9 @@ def dispatch(request, path, principal):
         from . import models as m
         from .pi_native import thinking_levels_for_model
         from .pi_codex import codex_eligible
+        from . import codex_artifacts
         model_columns = (*configuration.MODEL_AVAILABLE_COLUMNS, "reasoning_mode", "generation_options_json", "max_tokens")
-        return response({"items": service.skills(), "scope": principal.scope, "models": [
+        return response({"artifactWrite": codex_artifacts.enabled(), "items": service.skills(), "scope": principal.scope, "models": [
             {**configuration.model_record(model, available=True), "supportedThinkingLevels": thinking_levels_for_model(model),
              "codexEligible": codex_eligible(model)}
             for model in m.AiModels.objects.only(*model_columns).filter(status="enabled", model_type__in=["text", "vision"]).order_by("-is_default_text_model", "id")[:100]]})
@@ -87,14 +88,26 @@ def dispatch(request, path, principal):
             if name == "artifacts" and request.method == "GET":
                 from . import codex_history
                 return response(codex_history.listing(parts[2], params, principal))
+            if name == "transfers" and request.method == "POST":
+                from . import codex_artifacts
+                return response(codex_artifacts.reserve(parts[2], payload, principal), 201)
             if name == "events" and request.method == "GET":
                 from . import codex_stream
                 return response(codex_stream.events(parts[2], params, principal))
             if name == "files" and request.method == "POST":
                 return response(service.upload(parts[2], payload, principal), 201)
+    if len(parts) >= 3 and parts[:2] == ["pi", "transfers"]:
+        from . import codex_artifacts
+        if len(parts) == 3 and request.method == "GET":
+            fields(params, set())
+            return response(codex_artifacts.status(parts[2], principal))
+        if len(parts) == 5 and parts[3] == "parts" and request.method == "POST":
+            return response(codex_artifacts.add_part(parts[2], parts[4], payload, principal))
+        if parts[3:] == ["complete"] and request.method == "POST":
+            fields(payload, set())
+            return response(codex_artifacts.seal(parts[2], principal))
     if len(parts) in {3, 4} and parts[:2] == ["pi", "files"] and request.method == "GET" and (len(parts)==3 or parts[3]=="content"):
-        fields(params, set())
-        return response(service.download(parts[2], principal, content=len(parts)==4))
+        return response(service.download(parts[2], principal, content=len(parts)==4, params=params))
     if len(parts) >= 4 and parts[:2] == ["pi", "operations"]:
         name = parts[3]
         if name == "evidence" and request.method == "GET" and len(parts) == 4:

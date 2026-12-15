@@ -4,10 +4,12 @@ import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from "
 import { piLiveText } from "@/lib/ai/pi-live-text";
 import { Icon } from "./ai-composer-controls";
 import AiMarkdown from "./ai-markdown";
-import type { PiEvent, PiOperation } from "./ai-pi-agent-view";
+import { canReadPiFile, PiFileDownload } from "./ai-codex-history";
+import type { PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
 
 type Entry = ComponentType<{ item: PiEvent; isCodex: boolean }>;
 type Props = {
+  files?: PiFile[];
   events: PiEvent[]; operations: PiOperation[]; caughtUp: boolean;
   Entry: Entry;
   stateLabel: (value: string) => string; failure: (code?: string) => string | undefined;
@@ -22,7 +24,8 @@ const recordTitles: Record<string, string> = {
   agent_settled: "执行结束", workspace_ui: "工作区", skills_loaded: "技能已加载",
 };
 const titles: Record<string, string> = {
-  get_data_freshness: "核对数据截止日", get_sales_summary: "查询销售汇总", get_inventory_health: "查询库存健康",
+  web_search: "搜索公开资料", web_fetch: "读取网页", image_generate: "生成图片",
+  run_pandas_analysis: "计算数据", get_data_freshness: "核对数据截止日", get_sales_summary: "查询销售汇总", get_inventory_health: "查询库存健康",
   get_sales_category_analysis: "查看品类分析", query_system_dataset: "读取业务数据", describe_system_datasets: "核对可用字段",
 };
 function label(event: PiEvent) {
@@ -66,27 +69,23 @@ function collectTurns(events: PiEvent[], operations: PiOperation[]) {
 
 function timeline(events: PiEvent[]) {
   const entries: { event: PiEvent; end?: PiEvent }[] = [];
+  // IDs are local to a turn. A command or tool name is never a correlation ID.
   const calls = new Map<string, number>();
   for (const event of events) {
     if (skip.has(event.type) || (event.type === "assistant_message" && !text(event))) continue;
-    const key = event.data.toolCallId;
-    if (key && typeof key === "string") {
-      if (event.type === "tool_start") calls.set(key, entries.length);
-      if (event.type === "tool_end" && calls.has(key)) {
-        entries[calls.get(key)!]!.end = event;
-        calls.delete(key);
+    const id = event.data.toolCallId;
+    if (typeof id === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(id)) {
+      const agent = event.type === "subagent";
+      const key = JSON.stringify([id, agent ? "subagent" : "tool", event.data.name, event.data.tool]);
+      const previous = calls.get(key);
+      if (agent && previous !== undefined) {
+        entries[previous]!.end = event;
         continue;
       }
-    }
-    // The current service omits toolCallId. Only collapse adjacent matching
-    // steps when they have the same explicit command or system tool.
-    const previous = entries.at(-1);
-    if (!key && event.type === "tool_end" && previous && !previous.end &&
-        previous.event.type === "tool_start" && !previous.event.data.toolCallId) {
-      const a = previous.event.data, b = event.data;
-      if (a.name === b.name && ((a.name === "exec_command" && a.command && a.command === b.command) ||
-          (a.name === "system_tool" && a.tool && a.tool === b.tool))) {
-        previous.end = event;
+      if (event.type === "tool_start" || agent) calls.set(key, entries.length);
+      if (event.type === "tool_end" && previous !== undefined) {
+        entries[previous]!.end = event;
+        calls.delete(key);
         continue;
       }
     }
@@ -95,9 +94,30 @@ function timeline(events: PiEvent[]) {
   return entries;
 }
 
+function stepState(item: PiEvent) {
+  const status = item.data.status;
+  if (item.data.error || status === "failed" || (typeof item.data.exitCode === "number" && item.data.exitCode !== 0)) return "异常";
+  if (item.type === "tool_end" || status === "completed") return "已结束";
+  return "待确认";
+}
+
+function TurnFiles({ files, title }: { files: PiFile[]; title: string }) {
+  if (!files.length) return null;
+  return <div className="cx-turn-files" aria-label={title}>
+    <small>{title}</small>
+    {files.map(file => <div key={file.id}><PiFileDownload file={file}/>
+      {canReadPiFile(file) && file.previewStatus === "ready" &&
+        <a className="ai-workbench-text" download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content?preview=1`}>下载预览件</a>}
+      {canReadPiFile(file) && file.previewStatus === "failed" && <small> · 预览不可用，仍可下载原件</small>}
+      {file.version && file.version > 1 ? <small> · 第 {file.version} 版</small> : null}
+    </div>)}
+  </div>;
+}
+
 const Answer = memo(function Answer({ value }: { value: string }) {
   const root = useRef<HTMLDivElement>(null);
   const [headings, setHeadings] = useState<string[]>([]);
+  const [folded, setFolded] = useState<Set<number>>(() => new Set());
   const headingSelector = ".ai-workbench-markdown > :is(h1,h2,h3,h4)";
   useEffect(() => {
     const node = root.current;
@@ -106,15 +126,39 @@ const Answer = memo(function Answer({ value }: { value: string }) {
     // here would also observe code/table controls being remounted by Markdown.
     setHeadings(Array.from(node.querySelectorAll(headingSelector)).map(h => h.textContent ?? "").slice(0, 100));
   }, [value]);
+  useEffect(() => {
+    const node = root.current;
+    if (!node || !headings.length) return;
+    // Keep the Markdown document intact, including code blocks and reference links.
+    // One outline item controls the blocks up to the next listed heading.
+    let hide = false;
+    let index = 0;
+    for (const child of node.querySelectorAll<HTMLElement>(":scope > .ai-workbench-markdown > *")) {
+      if (child.matches("h1,h2,h3,h4")) {
+        hide = !!headings.length && folded.has(index++);
+      } else {
+        child.toggleAttribute("data-cx-folded", hide);
+      }
+    }
+  }, [folded, headings]);
   return <div className="cx-answer">
     {headings.length >= 3 && <details className="cx-outline"><summary>答复目录 · {headings.length}</summary>
-      {headings.map((h,i) => <button key={i} type="button" className="ai-workbench-text" onClick={() => root.current?.querySelectorAll(headingSelector)[i]?.scrollIntoView({block:"start"})}>{h}</button>)}
+      {headings.map((h,i) => <div key={i} className="cx-section-control">
+        <button type="button" className="ai-workbench-text" onClick={() => root.current?.querySelectorAll(headingSelector)[i]?.scrollIntoView({block:"start"})}>{h}</button>
+        <button type="button" className="ai-workbench-text" aria-expanded={!folded.has(i)}
+          aria-label={`${folded.has(i) ? "展开" : "折叠"}章节 ${h}`}
+          onClick={() => setFolded(old => {
+            const next = new Set(old);
+            if (!next.delete(i)) next.add(i);
+            return next;
+          })}>{folded.has(i) ? "展开" : "折叠"}</button>
+      </div>)}
     </details>}
     <div ref={root}><AiMarkdown content={value} expandTables /></div>
   </div>;
 });
 
-function TurnView({ turn, caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
+function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
   const entries = timeline(events);
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
@@ -135,10 +179,17 @@ function TurnView({ turn, caughtUp, Entry, stateLabel, failure }: { turn: Turn }
     return () => clearTimeout(id);
   }, [copied]);
   const steps = entries.filter(({event}) => ["tool_start", "tool_end", "subagent"].includes(event.type));
+  const inputs = new Set(user.flatMap(e => Array.isArray(e.data.fileIds) ? e.data.fileIds : []));
+  const attached = files.filter(file => inputs.has(file.id));
+  const outputs = files.filter(file => file.operationId === turn.id && file.direction !== "input");
+  const states = steps.map(({event, end}) => stepState(end ?? event));
+  const complete = states.filter(value => value === "已结束").length;
+  const failedSteps = states.filter(value => value === "异常").length;
+  const ready = outputs.filter(canReadPiFile).length;
   const latestError = entries.filter(({event}) => event.type === "error").at(-1)?.event;
   const error = operation?.errorCode || String(latestError?.data.code ?? "");
   const notices = entries.filter(({event}) =>
-    !["assistant_message","notice","tool_start","tool_end","subagent","reasoning_summary"].includes(event.type));
+    !["assistant_message","notice","tool_start","tool_end","subagent","reasoning_summary","artifact_status","file_ready"].includes(event.type));
   if (!user.length && !entries.length && !preview) return null;
   if (!events[0]?.operationId && !user.length && !replies.length && !preview) {
     return <div className="cx-comment"><Entry item={events[0]!} isCodex /></div>;
@@ -155,6 +206,7 @@ function TurnView({ turn, caughtUp, Entry, stateLabel, failure }: { turn: Turn }
     {user.map(event => <article key={event.eventSeq} className="ai-workbench-message ai-workbench-user">
       <div className="ai-workbench-message-content"><p>{text(event)}</p></div>
     </article>)}
+    <TurnFiles files={attached} title="本轮引用"/>
     <article ref={article} className="ai-workbench-message ai-workbench-assistant">
       <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
         {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !steps.length && !replies.length ? "思考中" : stateLabel(status)}
@@ -175,9 +227,9 @@ function TurnView({ turn, caughtUp, Entry, stateLabel, failure }: { turn: Turn }
           if (event.type === "notice") return <div key={key} className="cx-comment"><Entry item={event} isCodex/></div>;
           if (!["tool_start","tool_end","subagent","reasoning_summary"].includes(event.type)) return null;
           const item = end ? {...end, data: {...event.data, ...end.data}} : event;
-          const failed = !!item.data.error || typeof item.data.exitCode === "number" && item.data.exitCode !== 0;
+          const failed = stepState(item) === "异常";
           const active = !end && event.type === "tool_start" && pending && entries.at(-1)?.event === event;
-          const note = item.type === "tool_end" ? (failed ? " · 异常" : " · 已结束") : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
+          const note = event.type === "subagent" ? (failed ? " · 异常" : item.data.status === "completed" ? " · 已结束" : " · 待确认") : item.type === "tool_end" ? (failed ? " · 异常" : " · 已结束") : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
           return <details key={key} className="cx-step"><summary>{label(event)}{note}{end && elapsed(event.createdAt, end.createdAt)}</summary>
             <Entry item={item} isCodex/>
           </details>;
@@ -187,12 +239,19 @@ function TurnView({ turn, caughtUp, Entry, stateLabel, failure }: { turn: Turn }
           {pending && <span className="ai-workbench-cursor"/>}
           {!pending && <small>未确认完整的输出</small>}
         </div>}
-        {stopped && <div className="cx-failed" role="status">{stateLabel(status)} · {failure(error) || error || "任务未完成"}　{status === "unknown" ? "结果待核实，请勿重复提交。" : "已保留本轮可见内容。"}</div>}
+        <TurnFiles files={outputs} title="本轮生成"/>
+        {caughtUp && !pending && (steps.length > 0 || outputs.length > 0) && <div className="cx-outcome">
+          {steps.length > 0 && <span>已结束 {complete} 步</span>}
+          {failedSteps > 0 && <span>异常 {failedSteps} 步</span>}
+          {states.length > complete + failedSteps && <span>待确认 {states.length - complete - failedSteps} 步</span>}
+          {outputs.length > 0 && <span>可下载 {ready}/{outputs.length} 个文件</span>}
+        </div>}
+        {stopped && <div className="cx-failed" role="status">{stateLabel(status)} · {failure(error) || error || "任务未完成"}　{status === "unknown" ? "结果待核实，请勿重复提交。" : "已保留本轮可见内容，请核对执行记录后再继续。"}</div>}
         <div className="cx-footer">
           {!!notices.length && <details><summary>执行记录 · {notices.length} 条</summary>
             {notices.map(({event}) => <div key={event.eventSeq}>#{event.eventSeq} {recordTitles[event.type] || event.type} · <Entry item={event} isCodex/></div>)}
           </details>}
-          {target && <button type="button" className="ai-workbench-text" onClick={() => article.current?.querySelector(`[data-cx-answer="${target.eventSeq}"]`)?.scrollIntoView({block:"start"})}>跳至结论</button>}
+          {target && <button type="button" className="ai-workbench-text" onClick={() => article.current?.querySelector(`[data-cx-answer="${target.eventSeq}"]`)?.scrollIntoView({block:"start"})}>{final ? "跳至结论" : "本轮回复"}</button>}
           {!pending && copyText && <button type="button" className="ai-workbench-text" onClick={() => void copyReply(-1, copyText)}>{copied?.key === -1 ? copied.message : "复制 Markdown"}</button>}
         </div>
       </div>
