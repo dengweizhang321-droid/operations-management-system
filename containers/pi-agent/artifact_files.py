@@ -62,16 +62,19 @@ def regular(parent, name, *, write=False, create=False):
         os.close(fd)
 
 
-def fingerprint(parent, name):
+def fingerprint(parent, name, part_digests=None):
     with regular(parent, name) as (fd, size):
         if size > 1024 ** 3:
             raise ValueError('file_too_large')
         digest = hashlib.sha256()
         remaining = size
         while remaining:
-            chunk = os.read(fd, min(remaining, PART))
-            if not chunk:
+            length = min(remaining, PART)
+            chunk = os.read(fd, length)
+            if len(chunk) != length:
                 raise ValueError('file_changed')
+            if part_digests is not None:
+                part_digests.append(hashlib.sha256(chunk).hexdigest())
             remaining -= len(chunk)
             digest.update(chunk)
         return digest.hexdigest(), size
@@ -82,7 +85,7 @@ def _check(parent, name, item):
         raise ValueError('file_changed')
 
 
-def _output_manifest():
+def _output_manifest(*, include_parts=False):
     files = []
 
     def walk(parent, prefix):
@@ -100,9 +103,12 @@ def _output_manifest():
             components(path)
             if len(files) >= 4096:
                 raise ValueError('manifest_limit')
-            digest, size = fingerprint(parent, name)
+            part_digests = [] if include_parts else None
+            digest, size = fingerprint(parent, name, part_digests)
             files.append({'fileName': path, 'sizeBytes': size, 'sha256': digest,
                           'mimeType': mimetypes.guess_type(name)[0] or 'application/octet-stream'})
+            if include_parts:
+                files[-1]['partDigests'] = part_digests
     with folder_fd(['outputs']) as fd:
         walk(fd, [])
     return {'files': files}
@@ -141,11 +147,13 @@ def _write(request, folder):
     return {'written': True}
 
 
-def _release(path, item):
+def _release(path, item, *, verify):
     try:
         with folder_fd(path[:-1]) as parent:
-            _check(parent, path[-1], item)
-            os.unlink(path[-1], dir_fd=parent)
+            if verify:
+                _check(parent, path[-1], item)
+            else:
+                os.unlink(path[-1], dir_fd=parent)
     except FileNotFoundError:
         pass
 
@@ -162,7 +170,7 @@ def _rmdir(path):
 def run(request):
     action = request['action']
     if action == 'output_manifest':
-        return _output_manifest()
+        return _output_manifest(include_parts=request.get('partDigests') is True)
     if action == 'export':
         # New image, legacy payload contract. Only changed files count
         # against the original 8 MiB / 20 file transfer envelope.
@@ -214,18 +222,25 @@ def run(request):
             result.append({'path': '/workspace/' + '/'.join(parts), 'sizeBytes': item['sizeBytes'], 'sha256': item['sha256']})
         return {'files': result}
     if action == 'artifact_ack':
-        # This branch is dispatched only by the paused-volume helper.
+        # Only the paused-volume helper may enter this branch. Validate the
+        # whole batch before changing anything. A retry can finish a previous
+        # cleanup interrupted by an I/O error without touching unknown files.
+        releases, directories = [], set()
         for item in request['inputs']:
-            parts = ['inputs', folder, item['id'], item['fileName']]
-            _release(parts, item)
-            _rmdir(parts[:-1])
-        directories = set()
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', item['id']) or len(components(item['fileName'])) != 1:
+                raise ValueError('unmanaged_input')
+            releases.append((['inputs', folder, item['id'], item['fileName']], item))
         for item in request['outputs']:
             names = components(item['fileName'])
-            if names[0] != folder:
+            if len(names) < 2 or names[0] != folder:
                 raise ValueError('unmanaged_output')
-            _release(['outputs', *names], item)
+            releases.append((['outputs', *names], item))
             directories.update(tuple(names[:i]) for i in range(2, len(names)))
+        for verify in (True, False):
+            for path, item in releases:
+                _release(path, item, verify=verify)
+        for item in request['inputs']:
+            _rmdir(['inputs', folder, item['id']])
         for path in sorted(directories, key=len, reverse=True):
             _rmdir(['outputs', *path])
         for root in ['inputs', 'outputs']:

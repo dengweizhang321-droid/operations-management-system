@@ -11,9 +11,16 @@ COPY --chmod=0755 .pi-build/uv /usr/local/bin/uv
 COPY .pi-build/npm /opt/npm
 WORKDIR /opt/pi
 COPY containers/pi-agent/office-requirements.txt containers/pi-agent/fetch_cjk.py /opt/pi/
-RUN python3 -I -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /opt/pi/office-requirements.txt \
- && python3 -I -m pip check \
- && python3 -I /opt/pi/fetch_cjk.py /usr/local/share/fonts/teruisi
+COPY .pi-build/office /tmp/office
+RUN set -eu; \
+    if [ -f /tmp/office/OFL.txt ]; then \
+      python3 -I -m pip install --disable-pip-version-check --no-index --find-links=/tmp/office --no-cache-dir --only-binary=:all: --require-hashes -r /opt/pi/office-requirements.txt; \
+      python3 -I /opt/pi/fetch_cjk.py /usr/local/share/fonts/teruisi /tmp/office; \
+    else \
+      python3 -I -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r /opt/pi/office-requirements.txt; \
+      python3 -I /opt/pi/fetch_cjk.py /usr/local/share/fonts/teruisi; \
+    fi; \
+    python3 -I -m pip check; rm -rf /tmp/office
 COPY containers/pi-agent/artifact_files.py containers/pi-agent/office.py containers/pi-agent/rebuild.py containers/pi-agent/office-sample.json /opt/pi/
 COPY containers/pi-agent/package.json containers/pi-agent/package-lock.json ./
 RUN node /opt/npm/bin/npm-cli.js ci --registry=https://registry.npmmirror.com --omit=dev --ignore-scripts --no-audit --no-fund && rm -rf /root/.npm && ln -s /opt/npm/bin/npm-cli.js /usr/local/bin/npm && chmod -R a-w /opt/npm
@@ -31,6 +38,7 @@ RUN chmod -R a-w /opt/pi /opt/codex && mkdir -p /workspace && chown 65532:65532 
 USER 65532:65532
 WORKDIR /workspace
 LABEL teruisi.pi.artifacts="2"
+LABEL teruisi.pi.artifact-parts="1"
 LABEL teruisi.pi.workspace="2"
 LABEL teruisi.pi.native-capabilities="1"
 LABEL teruisi.pi.local-restore="1"
