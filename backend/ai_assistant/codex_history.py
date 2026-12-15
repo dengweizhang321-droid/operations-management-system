@@ -21,7 +21,8 @@ def listing(session_id, params, principal):
 def page(session, principal, params):
     """Both the authorized detail view and the file search use this window."""
     from .codex_artifacts import file_record
-    fields(params, {"q", "format", "cursor", "limit"})
+    fields(params, {"q", "format", "cursor", "limit", "operationId"})
+    operation = text(params.get("operationId", ""), "轮次编号", 128, empty=True)
     limit = pi_service.number(params.get("limit", 50), "limit", 1, 100)
     search = text(params.get("q", ""), "搜索词", 160, empty=True)
     suffix = text(params.get("format", ""), "格式", 16, empty=True).lower()
@@ -32,7 +33,7 @@ def page(session, principal, params):
     # Bind the seek position to the authorized view. Reapplying scope_filter
     # below is mandatory even with a valid cursor. No raw search/identity in URLs.
     salt = "codex.file-history.v1." + digest([
-        session.pk, session.generation, session.owner_email, principal.role, principal.scope, search, suffix,
+        session.pk, session.generation, session.owner_email, principal.role, principal.scope, search, suffix, operation,
     ])
     cursor = params.get("cursor", "")
     if not isinstance(cursor, str) or len(cursor) > 512 or not cursor.isascii():
@@ -57,6 +58,8 @@ def page(session, principal, params):
         if session.status != "frozen":
             rows = rows.exclude(session__status="frozen")
         rows = scope_filter(rows, principal)
+        if operation:
+            rows = rows.filter(operation_id=operation)
         if search:
             rows = rows.filter(file_name__icontains=search)
         if suffix:

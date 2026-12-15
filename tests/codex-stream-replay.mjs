@@ -71,12 +71,19 @@ try {
   Object.assign(process.env, {TERUISI_DJANGO_INTERNAL_SECRET:secret, AI_CODEX_STREAM_ENABLED:"true",
     TERUISI_DJANGO_AI_WRITER_BASE_URL:"http://127.0.0.1:" + meta.port});
   const urls = meta.ids.map(sid => new URL("https://example.invalid/api/ai/pi/sessions/" + sid + "/events?after=0&limit=100"));
+  const coldStart = Date.now();
   const streams = await Promise.all(urls.slice(0,8).map(u => codexStream(new Request(u),principal,u)));
+  assert(streams.every(r => r.status === 200 && r.headers.get("content-type")?.startsWith("text/event-stream")));
+  console.log("cold simultaneous leases", streams.length, "ms to last response", Date.now()-coldStart);
   await assert.rejects(codexStream(new Request(urls[8]),principal,urls[8]),{status:429});
   // Exercise the same signed writer boundary for history, edits and stop.
   const base = urls[8].pathname.replace("/events","");
   const send = async (suffix,method,payload,query) => (await requestDjangoAi(principal,
     {path:base+suffix, method, payload, query})).data;
+  const poll = await send("/events","GET",undefined,new URLSearchParams({after:"0",limit:"100"}));
+  assert.equal(poll.session.id, meta.ids[8]);
+  assert(Array.isArray(poll.items));
+  console.log("ninth subscription 429, ordinary event polling available");
   const history = await send("/artifacts","GET",undefined,new URLSearchParams({format:"txt",limit:"1"}));
   assert.equal(history.items.length,1);
   assert.ok(history.nextCursor);

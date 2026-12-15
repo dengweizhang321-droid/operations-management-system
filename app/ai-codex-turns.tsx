@@ -77,6 +77,29 @@ function collectTurns(events: PiEvent[], operations: PiOperation[]) {
   return Array.from(turns.values());
 }
 
+const agentSettled = new Set(["completed", "failed", "canceled", "cancelled", "aborted"]);
+function mergeAgent(previous: PiEvent, incoming: PiEvent): PiEvent {
+  // Older runners can emit a delayed started event or omit prompt/count
+  // from the final event. Keep a terminal state and only public metadata.
+  const settled = agentSettled.has(String(previous.data.status)) && !agentSettled.has(String(incoming.data.status));
+  const latest = settled ? previous : incoming;
+  return {...latest, data: {
+    tool: latest.data.tool, status: latest.data.status, toolCallId: latest.data.toolCallId,
+    prompt: previous.data.prompt || incoming.data.prompt,
+    receiverCount: latest.data.receiverCount || previous.data.receiverCount || incoming.data.receiverCount,
+  }};
+}
+
+function recovery(status: string, code: string) {
+  if (status === "unknown" || code === "ai_cancellation_check_unavailable") return "请保留原任务，先核实执行结果，不要重复提交。";
+  if (status === "frozen") return "请核对原任务状态与权限，再新建对话。";
+  if (["canceled","cancelled","aborted"].includes(status)) return "已保留本轮可见内容。继续前请检查已完成的步骤，避免重复执行。";
+  if (code === "provider_output_limit") return "可在下一条消息中指定从哪个章节继续。";
+  if (code === "ai_context_budget_exceeded") return "请新建对话，只附上必要的摘要和文件。";
+  if (["workspace_capacity","codex_artifacts_unavailable","payload_too_large"].includes(code)) return "";
+  return "请先核对执行记录，再说明需要继续的步骤。";
+}
+
 function timeline(events: PiEvent[]) {
   const entries: { event: PiEvent; end?: PiEvent }[] = [];
   // IDs are local to a turn. A command or tool name is never a correlation ID.
@@ -86,10 +109,12 @@ function timeline(events: PiEvent[]) {
     const id = event.data.toolCallId;
     if (typeof id === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(id)) {
       const agent = event.type === "subagent";
-      const key = JSON.stringify([id, agent ? "subagent" : "tool", event.data.name, event.data.tool]);
+      const tool = agent && event.data.tool === "wait_agent" ? "wait" : event.data.tool;
+      const key = JSON.stringify([id, agent ? "subagent" : "tool", event.data.name, tool]);
       const previous = calls.get(key);
       if (agent && previous !== undefined) {
-        entries[previous]!.end = event;
+        const prior = entries[previous]!;
+        prior.end = mergeAgent(prior.end ?? prior.event, event);
         continue;
       }
       if (event.type === "tool_start" || agent) calls.set(key, entries.length);
@@ -107,6 +132,7 @@ function timeline(events: PiEvent[]) {
 function stepState(item: PiEvent) {
   const status = item.data.status;
   if (item.data.error || status === "failed" || (typeof item.data.exitCode === "number" && item.data.exitCode !== 0)) return "异常";
+  if (["canceled", "cancelled", "aborted"].includes(String(status))) return "已停止";
   if (item.type === "tool_end" || status === "completed") return "已结束";
   return "待确认";
 }
@@ -158,11 +184,11 @@ const Answer = memo(function Answer({ value, links, analysis }: AnswerProps) {
 
 function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
-  const entries = timeline(events);
+  const entries = useMemo(() => timeline(events), [events]);
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
   const pending = ["running","queued","canceling","aborting"].includes(status);
   const stopped = terminal.has(status);
-  const preview = piLiveText(events, turn.id, {clearOnUnboundAnswer:true});
+  const preview = useMemo(() => piLiveText(events, turn.id, {clearOnUnboundAnswer:true}), [events, turn.id]);
   const user = events.filter(e => e.type === "user_message");
   const replies = entries.filter(({event}) => event.type === "assistant_message");
   const final = caughtUp && ["succeeded","completed"].includes(status) ? replies.filter(({event}) => event.data.phase === "final_answer").at(-1)?.event : undefined;
@@ -193,9 +219,12 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const states = steps.map(({event, end}) => stepState(end ?? event));
   const complete = states.filter(value => value === "已结束").length;
   const failedSteps = states.filter(value => value === "异常").length;
+  const stoppedSteps = states.filter(value => value === "已停止").length;
+  const unconfirmed = states.filter(value => value === "待确认").length;
   const ready = outputs.filter(canReadPiFile).length;
-  const latestError = entries.filter(({event}) => event.type === "error").at(-1)?.event;
-  const error = operation?.errorCode || String(latestError?.data.code ?? "");
+  const latestError = entries.filter(({event}) => event.type === "error" || (event.type === "status" && event.data.code && event.data.status === status)).at(-1)?.event;
+  const error = operation?.errorCode || String(latestError?.data.code ?? latestError?.data.errorCode ?? "");
+  const explanation = error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : "");
   const notices = entries.filter(({event}) =>
     !["assistant_message","notice","tool_start","tool_end","subagent","reasoning_summary","artifact_status","file_ready"].includes(event.type));
   if (!user.length && !entries.length && !preview) return null;
@@ -237,10 +266,12 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
           }
           if (event.type === "notice") return <div key={key} className="cx-comment"><Entry item={event} isCodex/></div>;
           if (!["tool_start","tool_end","subagent","reasoning_summary"].includes(event.type)) return null;
-          const item = end ? {...end, data: {...event.data, ...end.data}} : event;
+          const item = end ? (event.type === "subagent" ? end : {...end, data: {...event.data, ...end.data}}) : event;
           const failed = stepState(item) === "异常";
           const active = !end && event.type === "tool_start" && pending && entries.at(-1)?.event === event;
-          const note = event.type === "subagent" ? (failed ? " · 异常" : item.data.status === "completed" ? " · 已结束" : " · 待确认") : item.type === "tool_end" ? (failed ? " · 异常" : " · 已结束") : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
+          const note = event.type === "subagent" ? " · " + (pending && item.data.status === "in_progress" ? "进行中" : stepState(item))
+            : item.type === "tool_end" ? " · " + stepState(item)
+            : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
           return <details key={key} className="cx-step"><summary>{label(event)}{note}{end && elapsed(event.createdAt, end.createdAt)}</summary>
             {event.data.name === "system_tool" && protectedTools.has(String(event.data.tool))
               ? <span>{failed ? "本次读取异常，不能据此确认结果。" : "仅展示本次读取的公开来源与状态。"}</span>
@@ -256,10 +287,11 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
         {caughtUp && !pending && (steps.length > 0 || outputs.length > 0) && <div className="cx-outcome">
           {steps.length > 0 && <span>已结束 {complete} 步</span>}
           {failedSteps > 0 && <span>异常 {failedSteps} 步</span>}
-          {states.length > complete + failedSteps && <span>待确认 {states.length - complete - failedSteps} 步</span>}
+          {stoppedSteps > 0 && <span>已停止 {stoppedSteps} 步</span>}
+          {unconfirmed > 0 && <span>待确认 {unconfirmed} 步</span>}
           {outputs.length > 0 && <span>可下载 {ready}/{outputs.length} 个文件</span>}
         </div>}
-        {stopped && <div className="cx-failed" role="status">{stateLabel(status)} · {failure(error) || error || "任务未完成"}　{status === "unknown" ? "结果待核实，请勿重复提交。" : "已保留本轮可见内容，请核对执行记录后再继续。"}</div>}
+        {stopped && <div className="cx-failed" role="status"><strong>{stateLabel(status)}</strong>{explanation && " · " + explanation} {recovery(status, error)}</div>}
         <div className="cx-footer">
           {!!notices.length && <details><summary>执行记录 · {notices.length} 条</summary>
             {notices.map(({event}) => <div key={event.eventSeq}>#{event.eventSeq} {recordTitles[event.type] || event.type} · <Entry item={event} isCodex/></div>)}

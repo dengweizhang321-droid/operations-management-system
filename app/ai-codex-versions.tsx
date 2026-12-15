@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { PiFile } from "./ai-pi-agent-view";
+import { ComparisonPane } from "./ai-codex-preview";
 import { formatAttachmentSize } from "./ai-image-attachments";
 import { canReadPiFile, PiFileDownload } from "./ai-codex-download";
 
@@ -14,6 +15,7 @@ type Comparison = {
   changes: {
     kind: "metadata" | "xlsx"; contentChanged: boolean; sizeDelta: number;
     changedCells: number | null; cells: Cell[]; addedSheets: string[]; removedSheets: string[];
+    packageChanges?: {label: string; before: number; after: number}[];
     truncated: boolean; limitations: string[];
   };
 };
@@ -34,6 +36,7 @@ export function CodexVersions({file, onClose, onDenied, preview}: {
   const dialog = useRef<HTMLDialogElement>(null);
   const [result, setResult] = useState<Comparison>();
   const [failure, setFailure] = useState("");
+  const [paired, setPaired] = useState(false);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     const node = dialog.current!;
@@ -68,7 +71,10 @@ export function CodexVersions({file, onClose, onDenied, preview}: {
   }, [file.id, file.sha256, file.parentId, retry, onDenied]);
 
   const changes = result?.changes;
-  return <dialog className="cx-versions" ref={dialog} aria-label="版本对比"
+  const supportsPair = result && [result.parent, result.file].every(item =>
+    item.validationStatus === "passed" && /\.(docx|pptx|pdf|xlsx|png|jpe?g|webp|csv|tsv|txt|md)$/i.test(item.fileName) &&
+    (!/\.(docx|pptx|xlsx)$/i.test(item.fileName) || item.previewStatus === "ready"));
+  return <dialog className={"cx-versions" + (supportsPair && paired ? " cx-versions-wide" : "")} ref={dialog} aria-label="版本对比"
     onCancel={onClose} onKeyDown={e => { if (e.key === "Escape") e.stopPropagation(); }}>
     <header><strong>版本对比</strong><button className="ai-workbench-text" type="button" onClick={onClose}>关闭</button></header>
     {failure ? <div role="alert">{failure} <button className="ai-workbench-text" type="button"
@@ -80,7 +86,20 @@ export function CodexVersions({file, onClose, onDenied, preview}: {
       </div>
       <p>{changes.contentChanged ? "两个版本的文件内容不同" : "两个版本的文件摘要相同"}
         {changes.sizeDelta !== 0 && " · " + (changes.sizeDelta > 0 ? "增加" : "减少") + formatAttachmentSize(Math.abs(changes.sizeDelta))}</p>
+      {supportsPair && <button type="button" className="ai-workbench-text" aria-expanded={paired}
+        onClick={() => setPaired(v => !v)}>{paired ? "收起双版预览" : "同时查看两版"}</button>}
+      {supportsPair && paired && <div className="cx-compare-panes">
+        {[result.parent, result.file].map(item => <section className="cx-preview" key={item.id}
+          aria-label={"第 " + (item.version ?? 1) + " 版预览"}>
+          <strong>第 {item.version ?? 1} 版</strong>
+          <ComparisonPane file={item} onDenied={onDenied}/>
+        </section>)}
+      </div>}
       {changes.kind === "xlsx" && <>
+        {changes.packageChanges && <p>{changes.packageChanges.length
+          ? "发生变化的部件　" + changes.packageChanges.map(c =>
+            c.label + (c.before === c.after ? "（内容或名称）" : "（" + c.before + " → " + c.after + "）")).join("、")
+          : "样式与主题、图表、绘图、媒体及工作表部件摘要一致。"}</p>}
         {changes.addedSheets.length > 0 && <p>新增工作表　{changes.addedSheets.join("、")}</p>}
         {changes.removedSheets.length > 0 && <p>移除工作表　{changes.removedSheets.join("、")}</p>}
         {changes.changedCells !== null && <p>同名工作表的预览范围内有 {changes.changedCells} 处变化</p>}
@@ -95,7 +114,7 @@ export function CodexVersions({file, onClose, onDenied, preview}: {
       </>}
       {changes.truncated && <p>只列出部分变化。完整内容请核对原件。</p>}
       {changes.limitations.map((note,i) => <small key={i}>{note}</small>)}
-      <small>图形、版式和分页需分别打开两版核对。</small>
+      <small>图形和版式请对照两版核实，预览分页可能与本机不同。</small>
     </>}
   </dialog>;
 }

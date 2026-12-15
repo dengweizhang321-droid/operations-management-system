@@ -50,6 +50,12 @@ export const PI_RETIRED_LABEL = "已退役·只读";
 export const piSessionStateLabel = (item: Pick<PiSession, "status" | "latestOperationStatus" | "retired">) =>
   item.retired ? PI_RETIRED_LABEL : stateLabel(item.latestOperationStatus ?? item.status);
 export const piFailureLabel = (code?: string) => ({
+  workspace_capacity: "工作区剩余空间不足，请新建对话并只引用必要文件。",
+  payload_too_large: "内容超过大小限制，请拆分文件或缩短提问。",
+  codex_artifacts_unavailable: "运行器尚未开启分片文件支持，请联系管理员。",
+  codex_turn_failed: "本轮执行失败。",
+  codex_turn_incomplete: "本轮结束时没有收到完整答复。",
+  codex_startup_failed: "执行环境启动失败。",
   invalid_provider_response: "模型响应校验失败，执行已暂停。",
   provider_output_limit: "模型输出达到配置上限，执行已暂停。",
   provider_empty_response: "模型未返回正文或工具调用，执行已暂停。",
@@ -218,7 +224,7 @@ const CODEX_SUBAGENT_TOOL_LABELS: Record<string, string> = {
   spawn_agent: "派出", send_input: "发消息", wait_agent: "等待", wait: "等待", close_agent: "关闭", resume_agent: "恢复",
 };
 const CODEX_SUBAGENT_STATUS_LABELS: Record<string, string> = {
-  in_progress: "进行中", completed: "已完成", failed: "失败",
+  in_progress: "进行中", completed: "已完成", failed: "失败", canceled: "已停止", cancelled: "已停止", aborted: "已停止",
 };
 
 const AGENT_STARTER_CHIPS: { icon: AiIconName; label: string; prompt: string }[] = [
@@ -298,6 +304,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [queueEdit, setQueueEdit] = useState<{ version: string; text: string } | null>(null);
   const [syncError, setSyncError] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [streamNotice, setStreamNotice] = useState("");
   const environmentRevision = useRef(0);
   const streamKey = useRef("");
   const eventCursor = useRef(0);
@@ -393,10 +400,20 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setHistorySelections(rows => rows.every(f => fileIds.includes(f.id)) ? rows : rows.filter(f => fileIds.includes(f.id)));
   }, [fileIds]);
 
+  const clearStreamDelay = useCallback(() => {
+    // Infinity marks a Worker that returned ordinary JSON for this mount.
+    if (Number.isFinite(retryStreamAt.current)) retryStreamAt.current = 0;
+    setStreamNotice("");
+    setStreaming(false);
+  }, []);
+  const reconnect = useCallback(() => {
+    clearStreamDelay();
+    setRevision(v => v + 1);
+  }, [clearStreamDelay]);
   const resetEnvironment = useCallback(() => {
     environmentRevision.current++;
     artifactWrite.current = undefined; setTransferProgress("");
-    setStreaming(false);
+    clearStreamDelay();
     pendingStaged.current.clear();
     environmentRef.current = "";
     eventCursor.current = 0;
@@ -404,7 +421,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setFilePreviews({}); setPreviewImage(null); setStagedFiles([]); setFileIssues([]);
     setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
     setHistoryOpen(false); setQueueEdit(null); setQueueNotice(null); setNotice(""); setUnseen(false); setShowReturn(false);
-  }, []);
+  }, [clearStreamDelay]);
   const denyAccess = useCallback(() => {
     generation.current++;
     resetEnvironment();
@@ -425,7 +442,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     selectedRef.current = id;
     environmentRevision.current++;
     artifactWrite.current = undefined; setTransferProgress("");
-    setStreaming(false);
+    clearStreamDelay();
     eventCursor.current = 0;
     environmentRef.current = "";
     setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
@@ -436,7 +453,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
     setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
     try { localStorage.setItem(`${storageKey}:session`, id); } catch { /* Reads remain available. */ }
-  }, [storageKey]);
+  }, [storageKey, clearStreamDelay]);
 
   useEffect(() => {
     try {
@@ -541,7 +558,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             try { persistPending(remaining); }
             catch { setStorageReady(false); setError("无法保存请求凭据，请恢复本机存储。"); }
           }
-          if (batch.length) setEvents(items => mergePiEvents(items, batch));
+          if (batch.length) setEvents(items => {
+            // Previously merged events are sorted. Only reindex old turns
+            // for actual overlap, duplicates or out-of-order pages.
+            const tail = items.at(-1)?.eventSeq ?? 0;
+            const ordered = batch.every((item, i) => item.eventSeq > (i ? batch[i-1]!.eventSeq : tail));
+            return ordered ? items.concat(batch) : mergePiEvents(items, batch);
+          });
           if (effective.engine === "codex" && batch.length && !pinned.current) setUnseen(true);
           setEventsCaughtUp(!more);
           eventCursor.current = cursor = Math.max(cursor, ...batch.map(item => item.eventSeq));
@@ -549,10 +572,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         append(page.items, page.hasMore);
         setSyncError("");
         const codex = effective.engine === "codex";
+        if (!effective.activeOperationId) clearStreamDelay();
         const catchUp = page.hasMore || (codex && effective.activeOperationId !== snapshot.session.activeOperationId);
         let delay = catchUp ? 100 : codex && !inView ? 10_000 : 2500;
         if (codex && inView && !catchUp && effective.activeOperationId && !document.hidden && Date.now() >= retryStreamAt.current) {
           let batch: PiEvent[] = [], more = false, frame = 0, invalid = false, gap = false;
+          let busy = false;
+          const fallBack = () => {
+            retryStreamAt.current = Date.now() + 30_000;
+            setStreamNotice(busy ? "实时订阅繁忙" : gap ? "正在补齐遗漏的消息" : "实时连接中断");
+            // One immediate check catches a last event or stop after a
+            // disconnect. Further checks use the usual polling cadence.
+            delay = 100;
+          };
           const flush = () => {
             frame = 0;
             if (current() && !invalid && batch.length) append(batch, more);
@@ -576,21 +608,22 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 gap = true;
                 return false;
               }
+              setStreamNotice("");
               setStreaming(true);
               batch.push(...next);
               more = incoming.hasMore;
               if (!frame && batch.length) frame = requestAnimationFrame(flush);
               return session.activeOperationId === effective.activeOperationId;
-            });
+            }, () => { busy = true; });
+            if (!current()) return;
             if (streamed === "poll") retryStreamAt.current = Infinity;
-            else if (gap) { delay = 100; retryStreamAt.current = Date.now() + 30_000; }
-            else if (streamed && !document.hidden) delay = 75;
-            else if (current()) retryStreamAt.current = Date.now() + 30_000;
+            else if (invalid || (streamed && !gap)) delay = 75;
+            else if (!document.hidden) fallBack();
           } catch (cause) {
             if (cause instanceof StreamAccessError) { invalid = true; throw cause; }
             if (cause instanceof StreamGenerationError && current()) {
               invalid = true; reset(); setDraft(""); delay = 100;
-            } else if (current() && !document.hidden) retryStreamAt.current = Date.now() + 30_000;
+            } else if (current() && !document.hidden) fallBack();
           } finally {
             if (frame) cancelAnimationFrame(frame);
             flush();
@@ -608,7 +641,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     };
     void refresh();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [sessionId, revision, persistPending, clearSubmittedDraft, inView, resetEnvironment, denyAccess, reportFileIssue]);
+  }, [sessionId, revision, persistPending, clearSubmittedDraft, inView, resetEnvironment, denyAccess, reportFileIssue, clearStreamDelay]);
 
   useEffect(() => {
     if (!detail || !models.length || ["frozen", "revoked"].includes(detail.session.status)) return;
@@ -1277,6 +1310,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const frozenErrorCode = detail?.operations.find(operation => operation.status === "unknown")?.errorCode;
   const budgetExceeded = frozen && frozenErrorCode === "ai_context_budget_exceeded";
   const shownPiCtxPercent = budgetExceeded ? 100 : isBlank ? 0 : (status?.contextPercent ?? piStatus?.contextPercent ?? 0);
+  useEffect(() => {
+    if (!isCodexSession || !sessionId || !inView) return;
+    window.addEventListener("online", reconnect);
+    return () => window.removeEventListener("online", reconnect);
+  }, [isCodexSession, sessionId, inView, reconnect]);
   const syncLabel = syncError ? "重连中" : !active ? "已连接" : streaming && inView ? "实时同步" : "定时刷新";
   const connLabel = isCodexSession ? `${syncLabel} · ${stateLabel(displayStatus)}` : displayStatus === "running"
     ? "执行中"
@@ -1388,7 +1426,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       {status?.hasRunningBash && <button type="button" className="ai-workbench-text" disabled={!writable || busy} onClick={() => { void workspaceRef.current?.submit("abort_bash"); }}>停止 bash</button>}
       {historyButton}
       {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
-      <button type="button" className="ai-pi-conn-pill" title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => isCodexSession ? setRevision(v => v + 1) : workspaceRef.current?.reconnect()}>
+      <button type="button" className="ai-pi-conn-pill" title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => isCodexSession ? reconnect() : workspaceRef.current?.reconnect()}>
         <i aria-hidden="true" />
         <span>{connLabel}</span>
       </button>
@@ -1517,7 +1555,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         {detail && (!shared || detail.session.shopSelection) && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle ai-pi-loaded-skills" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
         {error && <div className="ai-workbench-feedback is-error" role="alert">{error}</div>}
-        {syncError && <div className="ai-workbench-feedback is-error" role="alert">{syncError} <button type="button" className="ai-workbench-text" onClick={() => setRevision(v => v + 1)}>重新连接</button></div>}
+        {syncError && <div className="ai-workbench-feedback is-error" role="alert">{syncError} <button type="button" className="ai-workbench-text" onClick={reconnect}>重新连接</button></div>}
+        {streamNotice && !syncError && isCodexSession && active && inView && !frozen && <div className="ai-workbench-feedback" role="status">
+          {streamNotice}，已切换为定时刷新。<button type="button" className="ai-workbench-text" onClick={reconnect}>重试实时同步</button>
+        </div>}
         {notice && <div className="ai-workbench-feedback" role="status">{notice}</div>}
         {frozen && (
           detail?.session.retired ? (

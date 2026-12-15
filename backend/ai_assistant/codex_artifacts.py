@@ -190,9 +190,14 @@ def _hash(value):
 
 def _metadata(payload, *, output=False):
     name = payload.get("fileName")
+    # Preserve the exact name used by the reservation, Runner and version
+    # matcher. safe_name() normalizes text, so reject ambiguous names first.
+    if (not isinstance(name, str) or name != name.strip()
+            or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]", name)):
+        raise AiError("文件名包含控制字符或首尾空白")
     source_path = None
     if output:
-        if (not isinstance(name, str) or len(name) > 500 or re.search(r"[\\:\x00-\x1f\x7f-\x9f]", name)
+        if (len(name) > 500 or re.search(r"[\\:]", name)
                 or any(p in {"", ".", ".."} or p != p.strip() for p in name.split("/"))):
             raise AiError("产物来源路径无效")
         if "/" in name:

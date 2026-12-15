@@ -25,6 +25,9 @@ test("Pi failure cause is visible ahead of unknown status, including after refre
   assert.equal(piEventDetail({ errorCode: "legacy_code", status: "unknown" }), "legacy_code");
   assert.match(piEventDetail({ errorCode: "ai_cancellation_check_unavailable", status: "unknown" }), /任务状态暂时无法核验.*不要重复提交/);
   assert.equal(piEventDetail({status: "running"}), "执行中");
+  assert.match(piFailureLabel("workspace_capacity")!, /新建对话/);
+  assert.match(piFailureLabel("codex_artifacts_unavailable")!, /管理员/);
+  assert.match(piFailureLabel("payload_too_large")!, /拆分文件/);
   assert.equal(piFailureLabel("invalid_provider_response"), "模型响应校验失败，执行已暂停。");
   assert.equal(piOperationBlocksSend("unknown"), true);
 });
@@ -144,6 +147,7 @@ test("Pi thin route keeps origin, roles and bounded upload parsing, and forces p
       : args.path.includes("ai-stream") ? `export const requestDjangoAiStream = () => {throw Error('no SSE')}`
       : `export const isPublicAiPath = () => true;
       export const aiEnvironment = async () => ({});
+      export const aiSha256 = async () => {throw Error('unexpected chunked file in legacy fixture')};
       export const requestDjangoAi = async (_,input) => {globalThis.__piInput=input;return {status:200,revision:'1',data:input.path.endsWith('/content') ? {base64:'PGgxPnJldmlldzwvaDE+',mimeType:'text/html',fileName:'报告.html'} : {ok:true}}};` }));
   } }] });
   const { forwardAiRequest } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);

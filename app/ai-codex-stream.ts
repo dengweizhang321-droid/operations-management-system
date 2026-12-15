@@ -5,7 +5,7 @@ export class StreamGenerationError extends Error {}
 export class StreamAccessError extends Error {}
 
 /** One Worker lease. A reconnect is always a read, never a replay of a prompt. */
-export async function readCodexStream(path: string, streamKey: string, parent: AbortSignal, receive: (page: EventPage) => boolean) {
+export async function readCodexStream(path: string, streamKey: string, parent: AbortSignal, receive: (page: EventPage) => boolean, onBusy?: () => void) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   const hide = () => { if (document.hidden) abort(); };
@@ -18,6 +18,8 @@ export async function readCodexStream(path: string, streamKey: string, parent: A
       signal: controller.signal, headers: { Accept: "text/event-stream", "X-Codex-Stream-Key": streamKey }, cache: "no-store",
     });
     if ([401, 403, 404].includes(response.status)) throw new StreamAccessError("当前会话已不可访问。");
+    if (response.status === 409) throw new StreamGenerationError();
+    if (response.status === 429) onBusy?.();
     if (!response.ok || !response.body) return false;
     const type = response.headers.get("content-type")?.toLowerCase();
     // A valid JSON page means the Worker feature is off. Consume it and
@@ -44,6 +46,7 @@ export async function readCodexStream(path: string, streamKey: string, parent: A
           const json = lines.filter(s => s.startsWith("data:")).map(s => s.slice(5)).join("\n");
           if (!json) continue;
           const page = JSON.parse(json);
+          if (page?.status === 429) { onBusy?.(); return false; }
           if (page?.status === 409) throw new StreamGenerationError();
           if ([401, 403, 404].includes(page?.status)) throw new StreamAccessError("当前会话已不可访问。");
           if (!page?.session || !Array.isArray(page.items) || !Number.isSafeInteger(page.after)) return false;

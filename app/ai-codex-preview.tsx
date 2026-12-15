@@ -223,7 +223,7 @@ function Loaded({ resource, onDenied, thumbnail = false }: {
   if (thumbnail) return view.src ? <img src={view.src} alt=""/> : <>{source.ext.toUpperCase()}</>;
   if (view.error) return <p role="alert">{view.error}</p>;
   if (view.src && source.type === "application/pdf") return <>
-    <small>使用浏览器 PDF 阅读器翻页。若无法显示，请下载原件查看。</small>
+    <small>{source.ext === "docx" ? "预览分页可能与 WPS 不同，请按章节或表格标题定位。" : "使用浏览器 PDF 阅读器翻页。"}若无法显示，请下载原件查看。</small>
     <iframe className="cx-pdf" src={view.src + "#toolbar=1"} title="分页 PDF 预览" referrerPolicy="no-referrer"/>
   </>;
   if (view.src) return <>
@@ -240,6 +240,17 @@ function Loaded({ resource, onDenied, thumbnail = false }: {
     <pre>{view.text}</pre>
   </>;
   return <p role="status">正在读取并核对文件摘要…</p>;
+}
+
+// Use the exact same authorization, size, type and digest checks as a single preview.
+// Never mount a report or execute an HTML preview while comparing files.
+export function ComparisonPane({file, onDenied}: {file: PiFile; onDenied: () => void}) {
+  const source = resource(file);
+  if (typeof source === "string") return <p role="status">{source}</p>;
+  if (!source.approved || !["docx","pptx","pdf","xlsx","png","jpeg","jpg","webp","csv","tsv","txt","md"].includes(source.ext)) {
+    return <p>此版本不支持并排预览。</p>;
+  }
+  return <Loaded key={JSON.stringify(source)} resource={source} onDenied={onDenied}/>;
 }
 
 export function CodexThumbnail({ file, onDenied }: { file: PiFile; onDenied?: () => void }) {

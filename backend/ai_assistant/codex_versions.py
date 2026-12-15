@@ -114,12 +114,37 @@ def _cells(sheet):
     return {**dict.fromkeys(sheet["formulas"]), **cells}
 
 
+_PACKAGE = {"styles": "样式与主题", "charts": "图表", "drawings": "绘图与锚点", "media": "图片与媒体",
+            "worksheets": "工作表 XML"}
+
+
+def _package(sheets):
+    parts = next(iter(sheets.values()), {}).get("packageV1")
+    if not isinstance(parts, dict) or set(parts) != set(_PACKAGE):
+        return None
+    for item in parts.values():
+        if (not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int
+                or not 0 <= item[0] <= 2000 or not isinstance(item[1], str)
+                or not re.fullmatch("[0-9a-f]{64}", item[1])):
+            return None
+    return parts
+
+
 def _compare_sheets(result, previous, current):
     limits = result["limitations"]
     result.update(kind="xlsx", changedCells=0,
                   addedSheets=[k for k in current if k not in previous],
                   removedSheets=[k for k in previous if k not in current])
-    limits.append("仅比较同名工作表的预览值与公式，新增或移除的工作表单列。未核实样式、图表、图片和分页。")
+    left_parts, right_parts = _package(previous), _package(current)
+    if left_parts and right_parts:
+        result["packageChanges"] = [
+            {"label": label, "before": left_parts[key][0], "after": right_parts[key][0]}
+            for key, label in _PACKAGE.items() if left_parts[key] != right_parts[key]
+        ]
+        limits.append("部件按文件名及内容摘要比较，数量未变时内容也可能变化。工作表 XML 含预览范围外的数据及格式。")
+    else:
+        limits.append("至少一版缺少结构摘要，未比较样式、图表及图片。")
+    limits.append("仅比较同名工作表的预览值与公式，新增或移除的工作表单列。未核实最终渲染及分页。")
     limits.append("公式使用保存的缓存值，不重新计算。预览中的长文本与公式可能只保留前 1024 字符。")
     if any(s["truncated"] for s in (*previous.values(), *current.values())):
         result["truncated"] = True
@@ -163,7 +188,8 @@ def _summary(parent, child, session, principal):
         limits.append("旧版本只有元数据可供比较，未读取原件。")
     elif not all(r.mime_type == artifacts.MIME["xlsx"] and r.preview_status == "ready"
                  and r.preview_mime == "application/json" for r in (parent, child)):
-        limits.append("缺少两份可比较的 XLSX 预览，仅核对文件摘要和字节数。")
+        limits.append("缺少可比较的表格预览，仅核对文件摘要和字节数。" if child.mime_type == artifacts.MIME["xlsx"]
+                      else "自动比较覆盖文件摘要和字节数，内容与版式需另行核对。")
     elif not all(0 < r.preview_size <= MAX_BYTES for r in (parent, child)):
         result["truncated"] = True
         limits.append("预览超出单份 1 MiB 的比较上限，无法核实单元格。")

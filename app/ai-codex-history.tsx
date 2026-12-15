@@ -9,7 +9,7 @@ import { PiFileDownload } from "./ai-codex-download";
 export { canReadPiFile, PiFileDownload } from "./ai-codex-download";
 
 type HistoryPage = { items: PiFile[]; nextCursor: string | null };
-type Query = { name: string; format: string; cursors: string[] };
+type Query = { name: string; format: string; cursors: string[]; operationId?: string };
 type Result = { query: Query; page?: HistoryPage; error?: string };
 
 export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn, actions }: {
@@ -21,6 +21,7 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState<Query>({ name: "", format: "", cursors: [] });
+  const [previous, setPrevious] = useState<Query>();
   const [result, setResult] = useState<Result>();
   const [missingTurn, setMissingTurn] = useState<{ query: Query; fileId: string }>();
   const current = result?.query === query ? result : undefined;
@@ -37,6 +38,7 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
     const controller = new AbortController();
     const load = async () => {
       const params = new URLSearchParams({ limit: "50" });
+      if (query.operationId) params.set("operationId", query.operationId);
       if (name.trim()) params.set("q", name.trim());
       if (format.trim()) params.set("format", format.trim());
       const cursor = cursors.at(-1);
@@ -50,7 +52,8 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
         if (response.status === 409) throw Error("列表已变化，请刷新回到第一页。");
         if (!response.ok) throw Error("历史文件读取失败，请重试。");
         const page = await response.json() as HistoryPage;
-        if (!Array.isArray(page?.items)) throw Error("文件列表格式有误。");
+        if (!Array.isArray(page?.items) || page.items.length > 50 ||
+            (query.operationId && page.items.some(item => item.operationId !== query.operationId))) throw Error("文件列表格式有误。");
         if (!controller.signal.aborted) setResult({ query, page });
       } catch (cause) {
         if (!controller.signal.aborted) setResult({
@@ -79,11 +82,17 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
       <button type="button" className="ai-workbench-text" onClick={() => setQuery({ ...query, cursors: [] })}>刷新</button>
       <button type="button" className="ai-workbench-text" onClick={onClose}>关闭</button>
     </header>
+    {query.operationId && previous && <div className="cx-history-filters">
+      <span>只看本轮文件</span>
+      <button type="button" className="ai-workbench-text" onClick={() => {
+        setQuery(previous); setPrevious(undefined);
+      }}>返回原列表</button>
+    </div>}
     <div className="cx-history-filters">
       <input type="search" aria-label="按文件名搜索" placeholder="搜索文件名" maxLength={160} value={name}
-        onChange={event => setQuery({ name: event.target.value, format, cursors: [] })}/>
+        onChange={event => setQuery({ ...query, name: event.target.value, cursors: [] })}/>
       <input type="search" aria-label="按扩展名筛选" placeholder="格式，如 xlsx" maxLength={16} value={format}
-        onChange={event => setQuery({ name, format: event.target.value, cursors: [] })}/>
+        onChange={event => setQuery({ ...query, format: event.target.value, cursors: [] })}/>
     </div>
     <div className="cx-history-rows" aria-busy={!current}>
       {!current && <p role="status">正在读取文件…</p>}
@@ -96,6 +105,11 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn,
           {file.createdAt && ` · ${new Date(file.createdAt).toLocaleString("zh-CN")}`}
         </small></div>
         <div className="cx-history-actions">
+          {!query.operationId && file.operationId && <button type="button" className="ai-workbench-text"
+            onClick={() => {
+              setPrevious(query);
+              setQuery({ name: "", format: "", cursors: [], operationId: file.operationId });
+            }}>同轮文件</button>}
           {onReturnToTurn && file.operationId && <button type="button" className="ai-workbench-text"
             onClick={() => {
               if (file.operationId && onReturnToTurn(file.operationId)) onClose();

@@ -15,6 +15,7 @@ _ANALYSIS = """
 {"metrics":[{"label":"指标名","value":null,"unit":"元"}],"chart":{"type":"trend","title":"指标趋势","unit":"元","points":[{"label":"日期一","value":null},{"label":"日期二","value":null}]},"source":"工具或页面","asOf":"数据截止日","filters":"实际范围","version":"数据版本","next":"具体追问"}
 ```
 metrics 取 2 至 4 项有依据的指标，缺数用 null，只有存在同口径对比期才加 change（带方向和比较基准）。趋势 trend 按时间升序，排行 rank 按值降序，2 至 100 个点。点值只用有限数字或 null，缺测断线。图表和明细须同源同单位。缺图时省略 chart，没有可靠指标则用文字说明缺口。
+制作 XLSX 前检查 office.py --help。支持 rowFormulas 时，仅对已确认口径的逐行加减使用公式，列号从 0 开始。若第 5 列为第 3 列加第 4 列的带符号调整额，可用 "rowFormulas":[{"column":4,"left":2,"op":"+","right":3}]，可加总的列列入 sumColumns。不得推测退款正负或直接修改公式结果。概要文字只反映生成时数据，改明细后需复核文字。长文档按章节名和表格标识定位，避免依赖 WPS 与预览的页码一致。
 长报告优先用可用的办公模板，先核对模板能力。模板支持 sections 时可提供含 heading 和 paragraphs 字符串数组的章节。交付前核对行列数、合计、缺项、公式缓存和实际回读结果。生成器若返回 checked、omitted、limitations、visualReview，逐项核实，缺项要补齐或明确披露。预览、分页或 WPS 兼容性未经核验时如实说明。文件未通过校验不宣称可用。
 """
 

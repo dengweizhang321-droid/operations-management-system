@@ -9,6 +9,8 @@ or filtered rows. Only deliver it if those data are approved for sharing.
 
 Use office.py --help for the source schema. A change file contains only
 the requested fields. Example changes (indices start at zero):
+To link an older XLSX, add rowFormulas matching all original results.
+For XLSX rowFormulas edit only the source columns. Derived cells recalculate.
 Numeric edits require a freshly verified summary for reports.
 {"title":"新的标题","summary":"已核对更改后的金额为 120 元。","cells":[{"row":0,"column":1,"value":120}]}
 {"chartKind":"line"}
@@ -40,12 +42,13 @@ import office
 # Retain the preceding generation only when a full deterministic rebuild
 # below also reproduces the supplied original byte for byte.
 PRIOR_GENERATORS = (
+    'fe662d1d503b840db299452d314e4636b3140a9a199bdc6836180db54942b384',
     'c8950278d48b8ccfc6cb9cd42193d252b16ed46f031e4b63523e3e00c26f4bfd',
     '2ca0e4c88d246fb7edc0c928dd44d410340226aecb939bb6adae723376e1037b',
 )
 TYPES = ('docx', 'xlsx', 'pptx', 'html', 'csv')
 DESCRIPTORS = {'title', 'summary', 'scope', 'source', 'asOf', 'notes'}
-PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind', 'sectionEdits'}
+PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind', 'sectionEdits', 'rowFormulas'}
 require = office.require
 
 
@@ -95,10 +98,14 @@ def normalize(data):
     return result.getvalue(), hashes
 
 
-def generate(d, fmt):
+def generate(d, fmt, *, legacy=False):
     office.validate(d, fmt)
     output = io.BytesIO()
-    office.GENERATORS[fmt](d, output)
+    if legacy and fmt in ('xlsx', 'docx'):
+        require('rowFormulas' not in d, 'invalid_legacy_formula')
+        office.GENERATORS[fmt](d, output, legacy=True)
+    else:
+        office.GENERATORS[fmt](d, output)
     raw = output.getvalue()
     require(0 < len(raw) <= office.MAX_INPUT, 'output_limit')
     if fmt in ('docx', 'pptx', 'xlsx'):
@@ -132,16 +139,24 @@ def edit(old, change, fmt):
     if 'summaryTable' in change:
         require(fmt == 'xlsx', 'xlsx_required')
         d['summaryTable'] = change['summaryTable']
+    if 'rowFormulas' in change:
+        require(fmt == 'xlsx' and 'rowFormulas' not in old, 'only_add_row_formulas')
+        d['rowFormulas'] = change['rowFormulas']
+        office.validate(d, fmt)
+        require(d['rows'] == old['rows'], 'formula_must_match_original')
     if 'cells' in change:
         cells = change['cells']
         require(isinstance(cells, list) and 1 <= len(cells) <= 500, 'invalid_cells')
         seen = set()
+        rules = d.get('rowFormulas', [])
+        targets = {rule['column'] for rule in rules}
         for cell in cells:
             require(isinstance(cell, dict) and set(cell) == {'row', 'column', 'value'}, 'invalid_cell')
             row, col, value = cell['row'], cell['column'], cell['value']
             require(type(row) is int and 0 <= row < len(old['rows']) and type(col) is int and
                     0 <= col < len(old['columns']) and (row, col) not in seen, 'invalid_location')
             seen.add((row, col))
+            require(col not in targets, 'edit_formula_inputs_only')
             prior = d['rows'][row][col]
             d['rows'][row][col] = value
             if encoded(prior) != encoded(value):
@@ -150,6 +165,15 @@ def edit(old, change, fmt):
                 if office.number(prior) and office.number(value):
                     item['delta'] = str(Decimal(str(value)) - Decimal(str(prior)))
                 differences.append(item)
+        for row in sorted({i for i, _ in seen}):
+            for rule in rules:
+                j = rule['column']
+                prior = old['rows'][row][j]
+                value = office.calculate(d['rows'][row], rule)
+                d['rows'][row][j] = value
+                if prior != value:
+                    differences.append({'row': row, 'column': j, 'derived': True,
+                                        'delta': str(Decimal(str(value)) - Decimal(str(prior)))})
     # A prose conclusion cannot be recalculated like a formula. Require the
     # caller to explicitly supply the reviewed summary, even if still correct.
     if fmt != 'csv' and any(office.number(old['rows'][item['row']][item['column']]) or
@@ -166,12 +190,16 @@ def check_parts(fmt, before, after, patch):
     if fmt == 'xlsx':
         if DESCRIPTORS.intersection(patch):
             allowed.add('xl/worksheets/sheet1.xml')
+        if 'notes' in patch or 'summaryTable' in patch:
+            allowed.add('xl/drawings/drawing1.xml')
+        if 'rowFormulas' in patch:
+            allowed.add('xl/worksheets/sheet2.xml')
         if 'cells' in patch:
             allowed.update(('xl/worksheets/sheet2.xml', 'xl/worksheets/sheet3.xml', 'xl/charts/chart1.xml'))
         if 'chartKind' in patch:
             allowed.add('xl/charts/chart1.xml')
         if 'summaryTable' in patch:
-            allowed.update(('xl/worksheets/sheet3.xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels',
+            allowed.update(('xl/worksheets/sheet1.xml', 'xl/worksheets/sheet3.xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels',
                             'docProps/app.xml', '[Content_Types].xml'))
     elif fmt == 'docx':
         allowed.add('word/document.xml')
@@ -231,14 +259,24 @@ def build(args):
         version = snapshot['version'] + 1
         # Do not parse a supplied Office file. Regenerate the old version
         # from passive data and compare *all bytes* before applying edits.
-        baseline, before = generate(old, fmt)
+        legacy = snapshot['generatorSha256'] in PRIOR_GENERATORS
+        baseline, before = generate(old, fmt, legacy=legacy)
         require(digest(baseline) == original, 'original_not_reproducible')
         require(snapshot.get('formulas') == metrics(old, fmt), 'snapshot_formulas_changed')
+        # First authenticate the old bytes. Compare edits separately against
+        # the current rendition, disclosing template changes in the new recipe.
+        migrated = []
+        if legacy and fmt in ('xlsx', 'docx'):
+            _, current = generate(old, fmt)
+            migrated = sorted(k for k in set(current) | set(before) if before.get(k) != current.get(k))
+            before = current
         patch = decode(read(args.changes, 1024 * 1024))
         d, differences = edit(old, patch, fmt)
         raw, after = generate(d, fmt)
         changes = {'parentSha256': original, 'fields': sorted(patch), 'cells': differences,
                    'parts': check_parts(fmt, before, after, patch)}
+        if migrated:
+            changes['templateUpgrade'] = migrated
         if 'sectionEdits' in patch:
             changes['paragraphs'] = [[item['section'], item['paragraph']] for item in patch['sectionEdits']]
     manifest = {'schema': 'codex-report-v1', 'format': fmt, 'version': version,

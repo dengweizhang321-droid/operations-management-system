@@ -15,6 +15,11 @@ Supply display units, not implicit cents. Column indices are zero based.
 Pass identifiers as strings. Null means missing. Only explicitly additive
 columns belong in sumColumns. Use a fresh name per revision. For long tables
 use xlsx or csv. No code, URL, external template, or workbook is executed.
+XLSX: sumColumns also drives live overview totals. For a known row calculation
+use "rowFormulas":[{"column":4,"left":2,"op":"+","right":3}]. This writes
+E2=C2+D2 and the equivalent for every data row. Use + or - and numeric
+input columns only. Supply null or the matching result in the output column.
+Never infer formulas from column names. Conclusions are dated snapshots.
 Successful generation prints the data dimensions and checks performed.
 Review omitted fields and layout separately before reporting completion.
 """
@@ -56,10 +61,20 @@ def display(value):
     return '—' if value is None else str(value)
 
 
+def calculate(row, spec):
+    left, right = row[spec['left']], row[spec['right']]
+    require(number(left) and number(right), 'numeric_operands_required')
+    a, b = Decimal(str(left)), Decimal(str(right))
+    result = a + b if spec['op'] == '+' else a - b
+    value = int(result) if result == result.to_integral_value() else float(result)
+    require(number(value) and Decimal(str(value)) == result, 'unsafe_formula_precision')
+    return value
+
+
 def validate(d, fmt):
     require(isinstance(d, dict) and d.get('version', 1) == 1, 'recipe_version')
     require(set(d) <= {'version', 'title', 'summary', 'source', 'asOf', 'scope', 'notes', 'columns',
-                       'rows', 'sumColumns', 'chart', 'summaryTable', 'sections'}, 'unexpected_fields')
+                       'rows', 'sumColumns', 'rowFormulas', 'chart', 'summaryTable', 'sections'}, 'unexpected_fields')
     for key, length in [('title', 80), ('summary', 600), ('source', 200), ('asOf', 60), ('scope', 300)]:
         require(text(d.get(key), length) and d[key].strip(), 'invalid_' + key)
     if 'sections' in d:
@@ -83,6 +98,22 @@ def validate(d, fmt):
     for row in rows:
         require(isinstance(row, list) and len(row) == len(headers) and
                 all(v is None or text(v, 4096) or number(v) for v in row), 'invalid_row')
+    if 'rowFormulas' in d:
+        rules = d['rowFormulas']
+        require(fmt == 'xlsx' and isinstance(rules, list) and 1 <= len(rules) <= len(headers), 'invalid_row_formulas')
+        targets = set()
+        for spec in rules:
+            require(isinstance(spec, dict) and set(spec) == {'column', 'left', 'op', 'right'} and
+                    spec['op'] in ('+', '-') and all(type(spec[k]) is int and 0 <= spec[k] < len(headers)
+                    for k in ('column', 'left', 'right')) and spec['column'] not in targets, 'invalid_row_formula')
+            targets.add(spec['column'])
+        for spec in rules:
+            require(not targets.intersection((spec['left'], spec['right'])), 'formula_chain_not_supported')
+            j = spec['column']
+            for row in rows:
+                value = calculate(row, spec)
+                require(row[j] is None or row[j] == value, 'formula_result_mismatch')
+                row[j] = value
     notes = d.setdefault('notes', [])
     require(isinstance(notes, list) and len(notes) <= 20 and all(text(s, 400) for s in notes), 'invalid_notes')
     sums = d.setdefault('sumColumns', [])
@@ -139,12 +170,40 @@ def csv_report(d, out):
     out.write(tmp.getvalue().encode('utf-8-sig'))
 
 
-def xlsx(d, out):
+def xlsx(d, out, *, legacy=False):
     import openpyxl
     import xlsxwriter
     from xlsxwriter.utility import xl_col_to_name
     rows, columns = d['rows'], d['columns']
     n, w = len(rows), len(columns)
+    rules = {rule['column']: rule for rule in d.get('rowFormulas', [])}
+
+    def row_formula(j, line):
+        rule = rules[j]
+        return f"={xl_col_to_name(rule['left'])}{line}{rule['op']}{xl_col_to_name(rule['right'])}{line}"
+
+    sums = {j: float(sum(Decimal(str(row[j])) for row in rows)) for j in d['sumColumns']}
+    # Legacy output is only used for byte-for-byte authentication of a prior recipe.
+    live = {} if legacy else {i: j for i, j in enumerate(sums, 1)}
+    table = d.get('summaryTable')
+    # Avoid quadratic recalculation for high-cardinality groupings. Preserve
+    # the existing snapshot in that case and label it explicitly.
+    if table:
+        key, measures = table['groupColumn'], table['sumColumns']
+        group_count = len({row[key] for row in rows})
+        dynamic_groups = not legacy and n * group_count * len(measures) <= 5_000_000
+
+    def grouped_formula(j, line):
+        group, value = xl_col_to_name(key), xl_col_to_name(j)
+        keys = f"'明细'!${group}$2:${group}${n + 1}"
+        amounts = f"'明细'!${value}$2:${value}${n + 1}"
+        # SUMIF would merge case, numeric-looking IDs and wildcard criteria.
+        return (f"=SUMPRODUCT(--EXACT({keys},$A{line}),"
+                f"--(ISTEXT({keys})=ISTEXT($A{line})),{amounts})")
+
+    def reference(j):
+        return f"='明细'!{xl_col_to_name(j)}{n + 2}"
+
     with xlsxwriter.Workbook(out, {'constant_memory': True, 'strings_to_urls': False,
                                     'strings_to_formulas': False}) as book:
         heading = book.add_format({'font_name': FONT, 'bold': True, 'font_color': 'white', 'bg_color': '#' + TEAL})
@@ -177,10 +236,33 @@ def xlsx(d, out):
         overview = [('标题', d['title']), ('结论', d['summary']), ('数据来源', d['source']),
                     ('截止日期', d['asOf']), ('范围与单位', d['scope']),
                     *(('口径说明', t) for t in d['notes'])]
+        if live:
+            overview[1:2] = [*((columns[j] + ' · 合计', sums[j]) for j in live.values()),
+                             ('生成时结论', d['summary']),
+                             ('更新说明', '修改明细后请以上方实时合计为准，文字结论为生成时快照。')]
+            if table:
+                message = ('金额随明细更新，新增或更名的分组请重新生成。' if dynamic_groups else
+                           '分组计算量较大，此页为生成时快照。修改明细后请重新生成。')
+                overview.append(('分组汇总', message))
+            info.set_column(0, 0, 28)
+            live_label = book.add_format({'font_name': FONT, 'bold': True, 'font_color': 'white',
+                                          'bg_color': '#' + TEAL, 'text_wrap': True})
+        height = 0
         for i, (label, value) in enumerate(overview):
-            info.set_row(i, min(400, 24 * (1 + len(value) // 32 + value.count('\n'))))
+            lines = 1 + len(label) // 12 if i in live else 1 + len(value) // 32 + value.count('\n')
+            points = min(400, (22 if i in live else 24) * lines)
+            info.set_row(i, points)
+            height += points
+            if i in live:
+                info.write_string(i, 0, label, live_label)
+                info.write_formula(i, 1, reference(live[i]), total, value)
+                continue
             info.write(i, 0, label, heading)
             write_cell(info, i, 1, value, wrap)
+        # WPS otherwise spills a chart border onto an empty second page.
+        # Preserve readable print dimensions for very long notes.
+        if not legacy and height + (215 if d.get('chart') else 0) <= 720:
+            info.fit_to_pages(1, 1)
         data = book.add_worksheet('明细')
         print_layout(data, w, header=True)
         data.freeze_panes(1, 0)
@@ -190,18 +272,18 @@ def xlsx(d, out):
             data.set_column(j, j, max(14, min(54, width * 2 + 4)))
         write_row(data, 0, columns, heading)
         for i, row in enumerate(rows, start=1):
-            write_row(data, i, row, body)
-        sums = {}
+            for j, value in enumerate(row):
+                if j in rules:
+                    data.write_formula(i, j, row_formula(j, i + 1), body, value)
+                else:
+                    write_cell(data, i, j, value, body)
         if d['sumColumns'] and 0 not in d['sumColumns']:
             data.write(n + 1, 0, '合计', total)
         for j in d['sumColumns']:
             letter = xl_col_to_name(j)
-            sums[j] = float(sum(Decimal(str(row[j])) for row in rows))
             data.write_formula(n + 1, j, f'=SUM({letter}2:{letter}{n + 1})', total, sums[j])
         groups = {}
-        if 'summaryTable' in d:
-            table = d['summaryTable']
-            key, measures = table['groupColumn'], table['sumColumns']
+        if table:
             rollup = book.add_worksheet('分组汇总')
             print_layout(rollup, 1 + len(measures), header=True)
             rollup.freeze_panes(1, 1)
@@ -213,21 +295,33 @@ def xlsx(d, out):
                 for i, col in enumerate(measures):
                     groups[row[key]][i] += Decimal(str(row[col]))
             for i, (name, totals) in enumerate(groups.items(), start=1):
-                write_row(rollup, i, [name, *map(float, totals)], body)
+                write_cell(rollup, i, 0, name, body)
+                for col, (j, amount) in enumerate(zip(measures, totals), 1):
+                    if dynamic_groups:
+                        rollup.write_formula(i, col, grouped_formula(j, i + 1), body, float(amount))
+                    else:
+                        write_cell(rollup, i, col, float(amount), body)
             rollup.autofilter(0, 0, len(groups), len(measures))
         spec = d.get('chart')
         if spec:
             x, y = spec['x'], spec['y']
             chart = book.add_chart({'type': spec['kind']})
-            chart.add_series({'name': ['明细', 0, y], 'categories': ['明细', 1, x, n, x], 'values': ['明细', 1, y, n, y]})
+            series = {'name': ['明细', 0, y], 'categories': ['明细', 1, x, n, x], 'values': ['明细', 1, y, n, y]}
+            if not legacy:
+                # constant_memory flushes detail rows before the chart XML is written.
+                if len(rows) <= 15:
+                    chart.set_size({'width': 610, 'height': 245})
+                series.update(name_data=[columns[y]], categories_data=[r[x] for r in rows],
+                              values_data=[r[y] for r in rows])
+            chart.add_series(series)
             chart.set_title({'name': columns[y]})
             chart.set_legend({'none': True})
             # Keep the source notes and the chart in the same printable columns.
-            info.insert_chart(6 + len(d['notes']), 0, chart, {'x_offset': 4})
+            info.insert_chart(len(overview) + 1, 0, chart, {'x_offset': 4})
     out.seek(0)
     check = openpyxl.load_workbook(out, read_only=True, data_only=True)
     try:
-        require(list(check['概览'].values) == [(k, v or None) for k, v in overview], 'xlsx_overview')
+        require(list(check['概览'].values) == [(k, None if v == '' else v) for k, v in overview], 'xlsx_overview')
         if groups:
             rollup = check['分组汇总']
             require(rollup.max_row == len(groups) + 1 and rollup.max_column == len(measures) + 1,
@@ -256,22 +350,34 @@ def xlsx(d, out):
         require(count == n + 1 + bool(sums), 'xlsx_shape')
     finally:
         check.close()
-    if sums:
+    if sums or rules:
         # Cached display values alone cannot prove the formulas survived.
         out.seek(0)
         formulas = openpyxl.load_workbook(out, read_only=True, data_only=False, keep_links=False)
         try:
-            last = next(formulas['明细'].iter_rows(min_row=n + 2, max_row=n + 2), None)
-            require(last is not None and len(last) == w, 'xlsx_formula')
-            for j in sums:
-                letter = xl_col_to_name(j)
-                require(last[j].data_type == 'f' and last[j].value == f'=SUM({letter}2:{letter}{n + 1})',
-                        'xlsx_formula')
+            if live:
+                overview_rows = formulas['概览'].iter_rows(min_row=2, max_row=1 + len(live))
+                for row, j in zip_longest(overview_rows, live.values()):
+                    require(row and j is not None and row[1].value == reference(j) and row[1].data_type == 'f',
+                            'xlsx_live_formula')
+            if table and dynamic_groups:
+                for i, row in enumerate(formulas['分组汇总'].iter_rows(min_row=2), 2):
+                    for cell, j in zip(row[1:], measures):
+                        require(cell.data_type == 'f' and cell.value == grouped_formula(j, i), 'xlsx_group_formula')
+            for i, row in enumerate(formulas['明细'].iter_rows(min_row=2), 2):
+                if i <= n + 1:
+                    for j in rules:
+                        require(row[j].data_type == 'f' and row[j].value == row_formula(j, i), 'xlsx_row_formula')
+                else:
+                    for j in sums:
+                        letter = xl_col_to_name(j)
+                        require(row[j].data_type == 'f' and row[j].value == f'=SUM({letter}2:{letter}{n + 1})',
+                                'xlsx_formula')
         finally:
             formulas.close()
 
 
-def docx(d, out):
+def docx(d, out, *, legacy=False):
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
@@ -285,6 +391,12 @@ def docx(d, out):
         style.element.rPr.rFonts.set(qn('w:eastAsia'), FONT)
         style.font.color.rgb = RGBColor.from_string(INK if name == 'Normal' else TEAL)
     doc.styles['Normal'].font.size = Pt(10)
+    if not legacy:
+        doc.styles['Normal'].paragraph_format.widow_control = True
+        for name in ('Heading 2', 'Header', 'Footer'):
+            style = doc.styles[name]
+            style.font.name = FONT
+            style.element.rPr.rFonts.set(qn('w:eastAsia'), FONT)
     section = doc.sections[0]
     wide = len(d['columns']) >= 6
     section.orientation = WD_ORIENT.LANDSCAPE if wide else WD_ORIENT.PORTRAIT
@@ -299,10 +411,14 @@ def docx(d, out):
     footer.add_run(' 页')
     doc.add_heading(d['title'], 0)
     doc.add_paragraph(source(d))
+    # WPS PDF export corrupts destinations for plain section_N anchors.
+    bookmark = 'section_' if legacy else '_Toc51320110'
     toc = doc.add_paragraph('目录　　')
     for i, label in enumerate(['01 主要结论', '02 数据明细', '03 口径说明'], 1):
         link = OxmlElement('w:hyperlink')
-        link.set(qn('w:anchor'), 'section_' + str(i))
+        link.set(qn('w:anchor'), bookmark + str(i))
+        if not legacy:
+            link.set(qn('w:history'), '1')
         link.append(toc.add_run(label)._r)
         toc._p.append(link)
         if i < 3:
@@ -311,7 +427,7 @@ def docx(d, out):
         p = doc.add_heading(title, 1)
         start = OxmlElement('w:bookmarkStart')
         start.set(qn('w:id'), str(i))
-        start.set(qn('w:name'), 'section_' + str(i))
+        start.set(qn('w:name'), bookmark + str(i))
         end = OxmlElement('w:bookmarkEnd')
         end.set(qn('w:id'), str(i))
         p._p.insert(1, start)
@@ -337,6 +453,8 @@ def docx(d, out):
         col.width = int(available * weight / sum(weights))
     for i, row in enumerate([d['columns'], *d['rows']]):
         tr = table.add_row()
+        if not legacy:
+            tr._tr.get_or_add_trPr().append(OxmlElement('w:cantSplit'))
         if not i:
             tr._tr.get_or_add_trPr().append(OxmlElement('w:tblHeader'))
         for cell, value in zip(tr.cells, row):
@@ -560,7 +678,8 @@ def delivery_summary(d, fmt):
     if fmt == 'csv':
         omitted.extend(('title', 'summary', 'source', 'scope', 'asOf', 'notes'))
     checked = {'xlsx': '概览、明细' + ('、分组汇总' if d.get('summaryTable') else '') +
-                       ('、合计公式和缓存值' if d['sumColumns'] else ''),
+                       ('、合计及首页引用' if d['sumColumns'] else '') +
+                       ('、行公式及缓存' if d.get('rowFormulas') else ''),
                'pptx': '页数、文本、表格' + ('及图表数值' if d.get('chart') else ''), 'docx': '段落及明细表',
                'csv': '导出表头和数据行', 'pdf': '文件结束标记', 'html': '生成模板和数据输入'}
     return {'format': fmt, 'rows': len(d['rows']), 'columns': len(d['columns']),

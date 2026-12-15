@@ -48,7 +48,9 @@ export async function codexStream(request: Request, principal: AppPrincipal, url
     // owns its timer (never await another workerd request's pending promise).
     // The first signed read can pay Django's lazy import cost, especially
     // when eight tabs arrive together. Renewals keep the short queue budget.
-    const until = Date.now() + (count === 0 ? 350 : 125);
+    // A cold batch may require three waves (3 + 3 + 2). Queue only in
+    // the Worker and keep the same 8 s total lease and 3 reader limit.
+    const until = Math.min(started + 8000, Date.now() + (count === 0 ? 1200 : 125));
     while (occupied(reading) >= 3 && !released && Date.now() < until) {
       await new Promise(resolve => setTimeout(resolve, 12));
     }

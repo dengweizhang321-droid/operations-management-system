@@ -82,6 +82,21 @@ class OfflineHTML(HTMLParser):
         require(not re.search(r"""(?i)@import|url\s*\(\s*['"]?\s*(?:[a-z]+:|//)""", data))
 
 
+# Bind structural changes to the validated preview, never unzip in a web
+# process. Only fixed category names, counts and group hashes leave the sandbox.
+def _package_group(key):
+    if key == "xl/styles.xml" or key.startswith("xl/theme/"):
+        return "styles"
+    if key.startswith("xl/charts/"):
+        return "charts"
+    if key.startswith("xl/drawings/"):
+        return "drawings"
+    if key.startswith("xl/media/"):
+        return "media"
+    if key.startswith("xl/worksheets/") and key.endswith(".xml"):
+        return "worksheets"
+
+
 class Budget:
     def __init__(self):
         self.entries = self.total = self.pixels = 0
@@ -98,6 +113,7 @@ class Budget:
         office = extension in OFFICE
         require(raw.startswith(b"PK\x03\x04"))
         seen, members, listing = set(), {}, []
+        groups = {k: [] for k in ("styles", "charts", "drawings", "media", "worksheets")}
         linked = main_parsed = False
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             self.entries += len(archive.infolist())
@@ -116,6 +132,8 @@ class Budget:
                 require(self.total <= 100 * MIB)
                 payload = archive.read(item)
                 require(len(payload) == item.file_size)
+                if extension == "xlsx" and (group := _package_group(key)):
+                    groups[group].append((key, hashlib.sha256(payload).hexdigest()))
                 ext = key.rsplit(".", 1)[-1]
                 if extension == "pptx" and re.fullmatch(r"ppt/embeddings/microsoft_excel_sheet[0-9]+\.xlsx", key):
                     # Native PowerPoint charts contain a single-level workbook.
@@ -172,6 +190,8 @@ class Budget:
                     f"application/vnd.openxmlformats-officedocument.{family}.{suffix}.main+xml")
             if extension == "xlsx":
                 require(any(re.fullmatch(r"xl/worksheets/[^/]+[.]xml", entry) for entry in seen))
+                return {k: [len(rows), hashlib.sha256(json.dumps(sorted(rows)).encode()).hexdigest()]
+                        for k, rows in groups.items()}
             if extension == "pptx":
                 require(any(re.fullmatch(r"ppt/slides/slide[0-9]+[.]xml", entry) for entry in seen))
 
@@ -188,7 +208,7 @@ def check_pdf(raw):
                         and str(obj.get("/Type")) not in forbidden)
 
 
-def sheet_view(raw):
+def sheet_view(raw, groups=None):
     import openpyxl
     # Parse only after the bounded package and relationship checks above.
     workbook = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
@@ -236,6 +256,9 @@ def sheet_view(raw):
                     "truncated": clipped or len(rows) > 200 or (sheet.max_column or 41) > 40}
             if index:
                 preview.extend(b",")
+            elif groups:
+                # First sheet only, so old consumers still see a sheets-only root.
+                view["packageV1"] = groups
             preview.extend(json.dumps(view, ensure_ascii=False, allow_nan=False).encode())
             if len(preview) + 2 > MAX_PREVIEW:
                 raise PreviewTooLarge
@@ -246,9 +269,9 @@ def sheet_view(raw):
         workbook.close()
 
 
-def render_office(raw, ext):
+def render_office(raw, ext, groups=None):
     if ext == "xlsx":
-        return "application/json", sheet_view(raw)
+        return "application/json", sheet_view(raw, groups)
     path = Path("/tmp") / ("source." + ext)
     path.write_bytes(raw)
     subprocess.run(["/usr/bin/libreoffice", "-env:UserInstallation=file:///tmp/lo", "--headless",
@@ -273,7 +296,7 @@ def inspect_file(raw, ext, budget, embedded=False):
                     "truncated": False}]}, ensure_ascii=False).encode()
         if not embedded:
             try:
-                return render_office(raw, ext)
+                return render_office(raw, ext, listing)
             except PreviewTooLarge:
                 raise
             except Exception as error:
