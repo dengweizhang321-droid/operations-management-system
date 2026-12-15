@@ -8,7 +8,7 @@ import { getBiCockpitForAi } from "@/lib/bi/ai-tool";
 import { readBusinessMarketV2ToolCandidate, MARKET_V2_TOOL, MARKET_V2_SURFACE } from "@/lib/ai/business-market-v2-tool-candidate";
 import { readBusinessMarketV2BaseToolCandidate, MARKET_V2_BASE_NAMES } from "@/lib/ai/business-market-v2-base-tool-candidate";
 import {
-  callOperationsTool,
+  callOperationsTool, fitSalesSummary,
 } from "@/lib/ai/operations-tools";
 import { describeSystemDatasets, querySystemDataset } from "@/lib/ai/system-datasets";
 import { queryDatasetRecords } from "@/lib/ai/dataset-records";
@@ -838,7 +838,10 @@ export const aiToolRegistry = [
     allowedRoles: chatDataRoles,
     scopePolicy: "unscoped_only",
     execution: piReadOnly(dingTalkReadOnlyExecution),
-    handler: (args, context) => callOperationsTool("get_sales_summary", args, context.principal, { signal: context.signal }),
+    handler: async (args, context) => {
+      const data = await callOperationsTool("get_sales_summary", args, context.principal, { signal: context.signal });
+      return context.surface === "pi_agent" ? fitSalesSummary(data, dingTalkReadOnlyExecution.maxResultCharacters) : data;
+    },
   },
   {
     name: "get_sales_category_analysis",

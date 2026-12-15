@@ -374,10 +374,12 @@ def detail(session_id, principal):
     operations = list(PiOperation.objects.filter(session=row, generation=row.generation).exclude(
         kind="environment:prewarm").order_by("-seq")[:100])
     loaded_ids = set(PiDispatch.objects.filter(operation_id__in=[op.id for op in operations], kind="control:skills_loaded", status="completed").values_list("operation_id", flat=True))
-    from . import codex_artifacts, codex_history, pi_selection
+    from . import codex_artifacts, codex_history, codex_checkpoints, pi_selection
     header = session_record(row, retired_view=retired_view)
     codex = header["engine"] == "codex"
     return {"session": header,
+        **({"canContinueSummary": True} if codex and operations and not retired_view
+           and codex_checkpoints.can_continue(row, operations[0]) else {}),
         **({"datasetReference": pi_selection.codex_datasets_enabled() and not retired_view,
             "artifactRead": True, "artifactWrite": codex_artifacts.enabled() and not retired_view,
             "queuedFollowUp": queued_follow_up(row) if not retired_view else None} if codex else {}),
@@ -403,10 +405,19 @@ def events(session_id, params, principal):
     if session.status == "frozen" and not retired_view:
         return {"items": [], "after": after, "hasMore": False, "session": {**session_record(session), "title": "已隔离会话"}}
     rows = list(PiEvent.objects.filter(session=session, generation=session.generation, event_seq__gt=after).order_by("event_seq")[:limit+1])
+    from . import codex_checkpoints
+    header = session_record(session, retired_view=retired_view)
+    candidates = None
     items, used = [], 0
     for row in rows[:limit]:
         item = {"eventSeq": row.event_seq, "operationId": row.operation_id, "type": row.event_type,
             "data": json.loads(row.data_json), "createdAt": row.created_at.isoformat()}
+        if header["engine"] == "codex" and codex_checkpoints.eligible(session, row, item["data"]):
+            if candidates is None:
+                candidates = codex_checkpoints.receipts(session)
+            checkpoint = codex_checkpoints.matches_event(item["data"], candidates)
+            if checkpoint:
+                item["data"]["categorySnapshot"] = checkpoint
         size = len(canonical(item).encode())
         if items and used + size > 1024 * 1024:
             break
@@ -414,7 +425,7 @@ def events(session_id, params, principal):
         used += size
     return {"items": items,
         "after": items[-1]["eventSeq"] if items else after, "hasMore": len(rows)>len(items),
-        "session": session_record(session, retired_view=retired_view)}
+        "session": header}
 
 
 def skills():

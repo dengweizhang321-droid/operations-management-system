@@ -108,3 +108,46 @@ test("a valid supplied chart prevents a second automatic chart", () => {
   assert.equal(html.match(/class="cx-ranks"/g)?.length,1);
   assert.match(html,/ai-workbench-table-wrap/);
 });
+
+test("sales summary fits the model envelope without inventing empty detail or losing coverage", async () => {
+  const {fitSalesSummary} = await import("../lib/ai/operations-tools");
+  const original = {current:{netSalesCents:0}, daily:[{amount:1}], outlets:["x".repeat(41000)],
+    dataCutoffDate:"2026-10-29",groupPagination:{outlets:{hasMore:true}},periodAdjustedToDataCutoff:true};
+  const compact = fitSalesSummary(original,40000);
+  assert.deepEqual(compact.omittedFields,["outlets"]);
+  assert.equal(compact.outlets,undefined);
+  assert.deepEqual(compact.current,original.current);
+  assert.equal(compact.daily,original.daily);
+  assert.equal(compact.dataCutoffDate,original.dataCutoffDate);
+  assert.equal(compact.periodAdjustedToDataCutoff,true);
+  assert.equal(compact.groupPagination,original.groupPagination);
+  assert.equal(fitSalesSummary(original,1),original);
+  assert.equal(fitSalesSummary(original,44000),original);
+});
+
+test("interrupted category analysis retains scoped figures and safe diagnostics", async () => {
+  const {providerFailure} = await import("../app/ai-codex-checkpoints");
+  const responseDiagnostics = {stage:"provider_http",httpStatus:499,detail:"private"};
+  assert.doesNotMatch(providerFailure("provider_error",{...responseDiagnostics,httpStatus:"private"})!,/private/);
+  const render = (status:string) => renderToStaticMarkup(createElement(CodexTurns,{
+    operations:[{id:"turn",kind:"prompt",status,errorCode:status==="unknown"?"provider_error":""}],
+    caughtUp:true,Entry:()=>null,stateLabel:s=>s,failure:()=>undefined,
+    session:{id:"x",engine:"codex",status,activeOperationId:"turn",title:"样例",epoch:1,generation:1,updatedAt:""},
+    onContinue:()=>assert.fail("render must not start a new session"),
+    events:[
+      {type:"tool_end",data:{status:"completed",name:"system_tool",tool:"get_sales_category_analysis",
+        categorySnapshot:{category:"样例",start:"2026-11-01",end:"2026-11-30",asOf:"2026-11-27",
+          netSalesCents:10235,netQuantity:0,partial:true,grossMarginRate:0.25,refundRate:null}}},
+      {type:"error",data:{code:"provider_error",responseDiagnostics}},
+    ].map((event,i)=>({...event,eventSeq:i+1,createdAt:"",operationId:"turn"})),
+  }));
+  const html = render("unknown");
+  assert.match(html,/HTTP 499/);
+  assert.match(html,/102\.35/);
+  assert.match(html,/未覆盖期末/);
+  assert.match(html,/不可算/);
+  assert.match(html,/已核实，新建续查草稿/);
+  assert.doesNotMatch(html,/private/);
+  assert.doesNotMatch(render("running"),/新建续查草稿/);
+  assert.doesNotMatch(render("succeeded"),/阶段汇总|新建续查草稿/);
+});

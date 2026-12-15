@@ -533,6 +533,16 @@ def model_relay(payload, op, principal):
     return {"status": 200, "contentType": "text/event-stream", "events": result["events"]}, usage_payload, result.get("id", "")
 
 
+def _catalog_page(name, arguments):
+    # Only page one keeps its original starting offset with a smaller size.
+    # Subsequent pages must retain the caller's pagination contract.
+    if (name == "describe_system_datasets" and "dataset" not in arguments
+            and type(arguments.get("page", 1)) is int and arguments.get("page", 1) == 1
+            and type(arguments.get("pageSize")) is int and arguments["pageSize"] > 50):
+        return {**arguments, "pageSize": 50}
+    return arguments
+
+
 def mcp(payload, op, principal):
     """Contract 4.3's mcp(). Called only from pi_gateway._codex_mcp, itself
     only reached through pi_gateway.execute()'s existing capability check,
@@ -642,7 +652,13 @@ def mcp(payload, op, principal):
             return {"status": 200, "contentType": "application/json", "json": {
                 "content": [{"type": "text", "text": canonical(result)}], "isError": False}}, {}, ""
         try:
-            result, _, _ = pi_gateway._central_readonly(name, arguments, op, principal, payload["requestId"])
+            effective = _catalog_page(name, arguments)
+            result, _, _ = pi_gateway._central_readonly(name, effective, op, principal, payload["requestId"])
+            if effective is not arguments and result["details"].get("ok") is True:
+                result = {**result, "content": [{"type": "text", "text": canonical({
+                    **json.loads(result["content"][0]["text"]),
+                    "pageNotice": "目录第一页最多返回 50 条，后续请按 pageSize=50 连续翻页。"
+                })}]}
         except AiError as error:
             # pre_dispatch is set only by _central_readonly itself, only on
             # the exact exceptions it raises before transport.execute_tool

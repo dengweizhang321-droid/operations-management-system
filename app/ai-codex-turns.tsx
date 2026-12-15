@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { piLiveText } from "@/lib/ai/pi-live-text";
+import { CodexCheckpoints, providerFailure } from "./ai-codex-checkpoints";
 import { Icon } from "./ai-composer-controls";
 import AiMarkdown, { type CodexLinks } from "./ai-markdown";
 import { TurnFiles, localFile, type CodexFileActions } from "./ai-codex-files";
@@ -17,6 +18,7 @@ type Props = {
   events: PiEvent[]; operations: PiOperation[]; caughtUp: boolean;
   Entry: Entry;
   followUp?: AnalysisOptions["followUp"];
+  onContinue?: (draft: string) => void;
   stateLabel: (value: string) => string; failure: (code?: string) => string | undefined;
 };
 type Turn = { id: string; operation?: PiOperation; events: PiEvent[]; };
@@ -180,7 +182,8 @@ function Progress({entries, Entry, links, pending, stopped, settled, duration, p
 }) {
   const [manual, setManual] = useState<{phase: string; open: boolean}>();
   // A later turn loading its history must not reset the user's selection.
-  const phase = pending ? "live" : stopped ? "stopped" : "done";
+  const hasSummary = entries.some(({event,end}) => (end ?? event).data.categorySnapshot);
+  const phase = pending ? "live" : stopped && !hasSummary ? "stopped" : "done";
   const open = manual?.phase === phase ? manual.open : phase !== "done";
   const current = plan.findIndex(s => s.status === "in_progress");
   const done = plan.filter(s => s.status === "completed").length;
@@ -274,7 +277,7 @@ const Answer = memo(function Answer({ value, links, analysis }: AnswerProps) {
 }, (a, b) => a.value === b.value && a.identity === b.identity && a.analysis?.followUp === b.analysis?.followUp
   && a.analysis?.waiting === b.analysis?.waiting);
 
-function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure, followUp }: { turn: Turn } & Omit<Props, "events"|"operations">) {
+function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure, followUp, onContinue }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
   const entries = useMemo(() => timeline(events), [events]);
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
@@ -331,7 +334,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const ready = outputs.filter(canReadPiFile).length;
   const latestError = entries.filter(({event}) => event.type === "error" || (event.type === "status" && event.data.code && event.data.status === status)).at(-1)?.event;
   const error = operation?.errorCode || String(latestError?.data.code ?? latestError?.data.errorCode ?? "");
-  const explanation = error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : "");
+  const explanation = providerFailure(error, latestError?.data.responseDiagnostics) ?? (error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : ""));
   const notices = entries.filter(({event}) =>
     !processTypes.has(event.type) && !["assistant_message","notice","artifact_status","file_ready"].includes(event.type));
   if (!user.length && !entries.length && !preview) return null;
@@ -383,6 +386,9 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
           {pending && <span className="ai-workbench-cursor"/>}
           {!pending && <small>未确认完整的输出</small>}
         </div>}
+        {(pending || (stopped && !target)) && <CodexCheckpoints events={events} interrupted={stopped}
+          onContinue={caughtUp && status === "unknown" && error === "provider_error" &&
+            session?.activeOperationId === turn.id ? onContinue : undefined}/>}
         <TurnFiles actions={actions} files={outputs} title="本轮生成"/>
         {caughtUp && !pending && (firstAction || outputs.length > 0) && <div className="cx-outcome">
           {settled && <strong>{ready < outputs.length ? "执行结束 · 文件待核对" : "已完成"}</strong>}

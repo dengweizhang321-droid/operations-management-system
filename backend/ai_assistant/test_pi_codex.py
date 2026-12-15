@@ -1115,6 +1115,20 @@ class CodexMcpTests(runtime_fixture.PiRuntimeTests):
 
     # -- tools/call -------------------------------------------------------
 
+    def test_large_directory_page_only_reduces_first_page(self):
+        name = "describe_system_datasets"
+        for args in ({"page": 2, "pageSize": 100}, {"pageSize": "100"}, {"pageSize": 10}):
+            self.assertIs(pi_codex._catalog_page(name, args), args)
+        op, token = self.running()
+        payload = self.mcp_request(op, token, "tools/call", params={"name": name, "arguments": {"page":1, "pageSize":100}})
+        with patch.object(gateway.transport, "execute_tool", return_value={"ok": True, "data": {"hasMore": True}}) as call:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[1], {"page":1, "pageSize":50})
+        page = json.loads(result["json"]["content"][0]["text"])
+        self.assertIn("50", page["pageNotice"])
+        self.assertTrue(page["data"]["hasMore"])
+
     def test_tools_call_on_cataloged_tool_runs_as_the_initiating_principal(self):
         op, token = self.running()
         payload = self.mcp_request(op, token, "tools/call",
@@ -1371,6 +1385,56 @@ class EngineTests(runtime_fixture.PiRuntimeTests):
         self.model.save(update_fields=["generation_options_json"])
 
     # -- engine_for()'s three-level read order ---------------------------
+
+    def test_category_checkpoint_survives_provider_interruption_without_replay(self):
+        from . import codex_checkpoints
+        from .pi_models import PiEvent
+        from .policy import mutation
+        self.responses_model()
+        sid = self.session(engine="codex")
+        op, _ = self.running(session_id=sid, modelId=self.model.id)
+        args = {"categories": ["合成品类"], "startDate":"2026-11-01", "endDate":"2026-11-30"}
+        data = {"filtersApplied":{"categories":args["categories"]}, "totalMatched":1,
+            "range":{**args, "timezone":"Asia/Shanghai"}, "dataCutoffDate":args["endDate"],
+            "metricBasis":{"status":"observed", "currencyScale":100},
+            "summary":{"netSalesCents":125000, "netQuantity":12, "grossSalesCents":0, "lineCount":4,
+                       "costAmountCents":100000, "refundAmountCents":0}, "padding":"z"*3000}
+        name = "get_sales_category_analysis"
+        body = canonical({"ok":True, "toolName":name, "data":data})
+        content = [{"type":"text", "text":body}]
+        receipt = canonical({"json":{"content":content, "isError":False}})
+        with mutation():
+            session = PiSession.objects.select_for_update().get(pk=sid)
+            event = service.event(session, "tool_end", {"tool":name, "server":"teruisi", "name":"system_tool",
+                "arguments":args, "status":"completed", "result":worker._system_tool_field_summary(
+                    {"content":content,"structured_content":None})}, op)
+            PiDispatch.objects.create(id="summary", operation=op, kind="codex_mcp", status="completed",
+                request_id="summary", request_digest="synthetic", response_json=receipt)
+        def read():
+            return service.events(sid, {"after":event.event_seq-1,"limit":1}, self.owner)["items"][0]["data"]
+        snapshot = read()["categorySnapshot"]
+        self.assertEqual(snapshot["netSalesCents"],125000)
+        self.assertIsNone(snapshot["refundRate"])
+        self.assertAlmostEqual(snapshot["grossMarginRate"],.2)
+        self.assertNotIn("padding",snapshot)
+        self.assertNotIn("categorySnapshot",PiEvent.objects.get(id=event.id).data_json)
+        self.assertIsNone(codex_checkpoints.matches_event({**read(), "arguments":{}},[codex_checkpoints._receipt(receipt)]))
+        self.assertIsNone(codex_checkpoints._receipt(receipt[:-5]))
+        self.assertIsNone(codex_checkpoints._summary({**data, "filtersApplied":{**args, "channels":["不同范围"]}}))
+        self.assertIsNone(codex_checkpoints._summary({**data, "status":"clarify"}))
+        with mutation():
+            PiDispatch.objects.create(id="interrupted", operation=op, kind="codex_model", status="unknown",
+                request_id="model", request_digest="synthetic", error_code="provider_error")
+        gateway.freeze(op,"provider_error",{"stage":"provider_http","httpStatus":499})
+        self.assertFalse(service.detail(sid,self.owner).get("canContinueSummary"))
+        with mutation():
+            PiDispatch.objects.filter(operation=op,kind="control:freeze").update(status="completed",response_json=canonical({"status":"disposed"}))
+        before = PiDispatch.objects.count()
+        self.assertTrue(service.detail(sid,self.owner)["canContinueSummary"])
+        self.assertEqual(read()["categorySnapshot"],snapshot)
+        self.assertEqual(PiDispatch.objects.count(),before)
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status,"unknown")
+        self.assertRaises(AiError, service.events, sid, {}, self.other)
 
     def test_engine_for_defaults_to_pi_with_no_operation_or_event(self):
         session_id = self.session()

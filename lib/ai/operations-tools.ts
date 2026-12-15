@@ -79,6 +79,25 @@ function customSalesPeriod(startDate: string | undefined, endDate: string | unde
   return { startDate, endDate: end.toISOString().slice(0, 10) };
 }
 
+// Keep whole series or omit them explicitly. Never slice totals, coverage
+// metadata or individual rows to squeeze them into the registry envelope.
+export function fitSalesSummary(data: Record<string, unknown>, budget: number) {
+  const fits = (value: Record<string, unknown>) =>
+    JSON.stringify({ ok: true, toolName: "get_sales_summary", data: value }).length <= budget;
+  if (fits(data)) return data;
+  const omittedFields: string[] = [];
+  const compact: Record<string, unknown> = { ...data, omittedFields,
+    resultNotice: "保留汇总和日期口径。省略项并非零值，需明细时请缩小日期范围。" };
+  for (const key of ["filterOptions", "outlets", "shops", "previousDaily", "yearAgoDaily", "platforms", "channels", "daily"]) {
+    if (!(key in compact)) continue;
+    omittedFields.push(key);
+    delete compact[key];
+    if (fits(compact)) return compact;
+  }
+  // Unusually large remaining metadata still goes through normal rejection.
+  return data;
+}
+
 export async function callOperationsTool(
   name: string,
   rawArguments: unknown,

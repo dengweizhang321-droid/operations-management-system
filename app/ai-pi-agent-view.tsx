@@ -3,6 +3,7 @@
 import { CodexPreview } from "./ai-codex-preview";
 import { CodexVersions } from "./ai-codex-versions";
 import { FileCommands, type CodexFileActions } from "./ai-codex-files";
+import { providerFailure } from "./ai-codex-checkpoints";
 import { CodexTurns } from "./ai-codex-turns";
 import { CodexFileHistory, canReadPiFile, PiFileDownload } from "./ai-codex-history";
 import { transferInput, waitForValidation } from "./ai-codex-transfer";
@@ -34,7 +35,7 @@ const sameSkill = (a: PiSkillRef, b: PiSkillRef) => a.id === b.id && a.packageVe
 const selectableSkill = (skill: PiSkill) => ["enabled", "ready", "available"].includes(skill.status);
 type PiModel = { id: string; name: string; modelName: string; isDefault?: boolean; supportedThinkingLevels?: string[]; codexEligible?: boolean };
 type CodexFollowUp = { operationId: string; clientRequestId: string; version: string; message: string; fileIds: string[]; queuedAt: string };
-type PiDetail = { datasetReference?: boolean; artifactWrite?: boolean; queuedFollowUp?: CodexFollowUp | null; session: PiSession; operations: PiOperation[]; files: PiFile[]; controlRequests?: { clientRequestId: string; operationId: string; status: string }[] };
+type PiDetail = { canContinueSummary?: boolean; datasetReference?: boolean; artifactWrite?: boolean; queuedFollowUp?: CodexFollowUp | null; session: PiSession; operations: PiOperation[]; files: PiFile[]; controlRequests?: { clientRequestId: string; operationId: string; status: string }[] };
 const canReferencePiFile = (file: PiFile, detail?: PiDetail | null) => {
   if (!canReadPiFile(file) || (file.chunked && detail?.artifactWrite !== true)) return false;
   if (file.direction !== "export") return true;
@@ -59,6 +60,7 @@ export const piFailureLabel = (code?: string) => ({
   invalid_provider_response: "模型响应校验失败，执行已暂停。",
   provider_output_limit: "模型输出达到配置上限，执行已暂停。",
   provider_empty_response: "模型未返回正文或工具调用，执行已暂停。",
+  provider_error: "模型服务请求失败，本轮已暂停。",
   provider_timeout: "等待模型响应超时，执行已暂停。",
   ai_context_budget_exceeded: "对话上下文超过模型配置预算，执行已暂停。",
   ai_cancellation_check_unavailable: "任务状态暂时无法核验，结果待核实。请保留原任务，不要重复提交。",
@@ -67,6 +69,7 @@ export function piEventDetail(data: Record<string, unknown>) {
   const code = typeof data.code === "string" ? data.code : typeof data.errorCode === "string" ? data.errorCode : "";
   if (code) {
     const diagnostics = data.responseDiagnostics as Record<string, unknown> | undefined;
+    if (code === "provider_error") return providerFailure(code, diagnostics)!;
     return `${piFailureLabel(code) ?? code}${typeof diagnostics?.reason === "string" ? `（${diagnostics.reason}）` : ""}`;
   }
   return typeof data.status === "string" ? stateLabel(data.status) : typeof data.toolName === "string" ? data.toolName : typeof data.name === "string" ? data.name : "";
@@ -281,6 +284,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const imageCapableProfiles = spaceProfiles.filter(profile => profile.imageAdmissions?.length);
   const imageGenReady = imageGenEnabled && !!imageProfileId;
   const [draft, setDraft] = useState(initialContextPrompt);
+  const summaryDraft = useRef("");
   const [scope, setScope] = useState({ warehouses: "", channels: "", platforms: "" });
   const [allowedScope, setAllowedScope] = useState<PiScope>(null);
   const [shopPlatform] = useState<"京东" | "天猫">("京东");
@@ -451,7 +455,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setFilePreviews({}); setPreviewImage(null);
     setSessionId(id); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
-    setDraft(cur => /^\/(技能)?\s*$/.test(cur) ? "" : cur);
+    const previousSummary = summaryDraft.current;
+    summaryDraft.current = "";
+    setDraft(cur => cur === previousSummary || /^\/(技能)?\s*$/.test(cur) ? "" : cur);
     try { localStorage.setItem(`${storageKey}:session`, id); } catch { /* Reads remain available. */ }
   }, [storageKey, clearStreamDelay]);
 
@@ -1307,7 +1313,39 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     ? { network: { search: networkEnabled, fetch: networkEnabled, image: imageGenReady,
         ...(imageGenReady ? { imageProfileId, imageSize } : {}) } }
     : {};
-  const frozenErrorCode = detail?.operations.find(operation => operation.status === "unknown")?.errorCode;
+  const interrupted = detail?.operations.find(operation => operation.status === "unknown");
+  const frozenErrorCode = interrupted?.errorCode;
+  const failureEvent = interrupted && events.find(e => e.operationId === interrupted.id && e.type === "error" && e.data.code === frozenErrorCode);
+  const interruption = providerFailure(frozenErrorCode, failureEvent?.data.responseDiagnostics) ?? piFailureLabel(frozenErrorCode);
+  const continueSummary = detail?.canContinueSummary && isCodexSession && interrupted && !draft.trim() && !hasAttachments &&
+    !pending.length && !busy && canWrite && storageReady && !forbidden && !restoringSession ? async (text: string) => {
+      const env = environmentRevision.current;
+      const source = detail.session;
+      if (source.id !== selectedRef.current || source.activeOperationId !== interrupted.id || source.scope === undefined) return;
+      // Recheck the source after the user confirms. Never forward old messages,
+      // tool commands, attachments or capabilities into the new session.
+      try {
+        const fresh = await piJson<PiDetail>(`sessions/${encodeURIComponent(source.id)}`);
+        if (env !== environmentRevision.current || selectedRef.current !== source.id) return;
+        if (!fresh.canContinueSummary || fresh.session.activeOperationId !== interrupted.id ||
+            fresh.session.id !== source.id || source.epoch !== fresh.session.epoch ||
+            source.generation !== fresh.session.generation || fresh.session.scope === undefined) {
+          setError("原会话状态已变化，请刷新后核对。"); return;
+        }
+        if (pendingRef.current.length) return;
+        const result = await mutate<{session: PiSession}>("create","sessions", {
+          engine:"codex", scope:fresh.session.scope, shopSelection:fresh.session.shopSelection, title:"品类分析续查",
+        });
+        if (!result || env !== environmentRevision.current || selectedRef.current !== source.id) return;
+        selectSession(result.session.id);
+        summaryDraft.current = text;
+        setDraft(cur => cur.trim() ? cur : text);
+      } catch (cause) {
+        if (env !== environmentRevision.current) return;
+        if (cause instanceof PiRequestError && [401,403].includes(cause.status)) denyAccess();
+        else setError("未能核对原会话，本次未创建续查草稿。");
+      }
+    } : undefined;
   const budgetExceeded = frozen && frozenErrorCode === "ai_context_budget_exceeded";
   const shownPiCtxPercent = budgetExceeded ? 100 : isBlank ? 0 : (status?.contextPercent ?? piStatus?.contextPercent ?? 0);
   useEffect(() => {
@@ -1570,7 +1608,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               {shared && historyButton}
               <span>原 Windows 执行环境已退役：本会话只能查看历史对话和下载文件，不能继续执行。如需继续，请新建对话。</span>
               <span className="ai-pi-frozen-actions">
-                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
+                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(isCodexSession ? "codex" : "pi"); }}>新建对话</button>
               </span>
             </div>
           ) : budgetExceeded ? (
@@ -1579,15 +1617,15 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               <span className="ai-pi-frozen-actions">
                 {nav.canManage && nav.openView && <button type="button" className="ai-workbench-text" onClick={() => nav.openView?.("management")}>去模型配置</button>}
                 {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
-                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
+                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(isCodexSession ? "codex" : "pi"); }}>新建对话</button>
               </span>
             </div>
           ) : (
             <div className="ai-workbench-feedback is-error ai-pi-frozen-banner" role="alert">
-              <span>{piFailureLabel(frozenErrorCode) ?? "当前环境已关闭或被隔离，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</span>
+              <span>{interruption ?? "当前环境已关闭或被隔离，不能继续执行。"}{detail?.session.status === "unknown" || detail?.operations.some(operation => operation.status === "unknown") ? "请先核实原操作，不要重发原任务。" : "请创建新对话，并重新选择当前授权范围。"}</span>
               <span className="ai-pi-frozen-actions">
                 {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
-                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>新建对话</button>
+                <button type="button" className="ai-vision-switch-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(isCodexSession ? "codex" : "pi"); }}>新建对话</button>
               </span>
             </div>
           )
@@ -1612,7 +1650,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
           {isCodexSession && detail ? (
-            <CodexTurns followUp={piComposerEditable && !queueEdit && draft.length < 199600 ? addFollowUp : undefined} session={detail.session} actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
+            <CodexTurns onContinue={continueSummary} followUp={piComposerEditable && !queueEdit && draft.length < 199600 ? addFollowUp : undefined} session={detail.session} actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
               Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} />
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
