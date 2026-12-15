@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pandas_runner.key_file import dpapi
 from .dingtalk_settings import identity
@@ -121,7 +122,11 @@ def read_credentials(config):
             if len(nonce) != 12 or len(ciphertext) < 17:
                 raise ValueError("invalid_cipher_params")
             aad = canonical(identity(config)).encode("utf-8")
-            raw_plain = AESGCM(_mac_master_key(create_if_missing=False)).decrypt(nonce, ciphertext, aad)
+            try:
+                raw_plain = AESGCM(_mac_master_key(create_if_missing=False)).decrypt(nonce, ciphertext, aad)
+            except InvalidTag:
+                clear_key_cache()
+                raw_plain = AESGCM(_mac_master_key(create_if_missing=False)).decrypt(nonce, ciphertext, aad)
         else:
             raise ValueError("unsupported_platform")
         payload = json.loads(raw_plain, object_pairs_hook=unique)

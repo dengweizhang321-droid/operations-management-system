@@ -1,4 +1,5 @@
 import type { AppPrincipal } from "@/lib/auth/authorization";
+import { PublicApiError } from "@/lib/http/api-error";
 import {
   MARKET_CONSUMER_QUERY_PATH,
   MARKET_QUERIES_PATH,
@@ -151,9 +152,17 @@ export async function callMarketTool(
       : {};
     const limit = integer(args.limit, 50, 1, 100);
     const bounded = (key: string) => {
-      const items = Array.isArray(filters[key])
-        ? (filters[key] as unknown[]).filter((item): item is string => typeof item === "string")
-        : [];
+      const raw = Array.isArray(filters[key]) ? (filters[key] as unknown[]) : [];
+      const items = raw
+        .map((item) => {
+          if (typeof item === "string") return item.trim();
+          if (item && typeof item === "object" && !Array.isArray(item)) {
+            const val = (item as { value?: unknown }).value;
+            if (typeof val === "string") return val.trim();
+          }
+          return "";
+        })
+        .filter((item) => item.length > 0);
       return { items: items.slice(0, limit), total: items.length, truncated: items.length > limit };
     };
     return {
@@ -171,7 +180,11 @@ export async function callMarketTool(
   }
   if (name === "get_market_top_ranking_items") {
     const page = integer(args.page, 1, 1, 1000);
-    const pageSize = integer(args.limit, 20, 1, 30);
+    const requestedLimit = integer(args.limit, 20, 1, 30);
+    if (page > 1 && requestedLimit < 10) {
+      throw new PublicApiError(400, "invalid_request", "第 2 页及以上查询请将 limit 设为 10–30。");
+    }
+    const djangoPageSize = Math.max(10, requestedLimit);
     const result = await requestDjangoMarketService<Record<string, unknown>>(
       principal,
       {
@@ -181,7 +194,7 @@ export async function callMarketTool(
           operation: "overview",
           view: "ranking",
           page,
-          pageSize,
+          pageSize: djangoPageSize,
           filters: marketAiFilters(args),
         },
       },
@@ -192,16 +205,24 @@ export async function callMarketTool(
       : Array.isArray((result.data.ranking as Record<string, unknown> | undefined)?.items)
         ? ((result.data.ranking as Record<string, unknown>).items as unknown[])
         : [];
-    const pagination = result.data.pagination
-      ?? (result.data.ranking as Record<string, unknown> | undefined)?.pagination
-      ?? { page, pageSize, total: rawItems.length, returned: Math.min(rawItems.length, pageSize), truncated: rawItems.length > pageSize };
+    const sliced = rawItems.slice(0, requestedLimit);
+    const upstreamPag = (result.data.pagination ?? (result.data.ranking as Record<string, unknown> | undefined)?.pagination) as Record<string, unknown> | undefined;
+    const total = typeof upstreamPag?.total === "number" ? upstreamPag.total : rawItems.length;
+    const pagination = {
+      ...(upstreamPag ?? {}),
+      page,
+      pageSize: requestedLimit,
+      total,
+      returned: sliced.length,
+      truncated: Boolean(upstreamPag?.truncated) || rawItems.length > requestedLimit || total > (page - 1) * requestedLimit + sliced.length,
+    };
     return {
       basis: "current_top_ranking_coverage",
       currency: "CNY",
       monetaryUnit: "cents",
       dataRange: result.data.dataRange ?? null,
       pagination,
-      items: rawItems.slice(0, pageSize).map(projectMarketRankingItem),
+      items: sliced.map(projectMarketRankingItem),
       dataRevision: result.revision,
     };
   }

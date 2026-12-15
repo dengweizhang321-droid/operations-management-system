@@ -19,7 +19,6 @@ class Command(BaseCommand):
 
     def run_schedules(self, reader):
         while True:
-            close_old_connections()
             try:
                 with protected_activity(background=True):
                     dingtalk_schedules.step(reader,
@@ -29,7 +28,8 @@ class Command(BaseCommand):
             except AdmissionClosed:
                 pass  # Keep the original scheduled slot; no delivery was claimed.
             except (OperationalError, InterfaceError):
-                close_old_connections()
+                if not connection.in_atomic_block:
+                    close_old_connections()
             time.sleep(.5)
 
     def handle(self, *args, **options):

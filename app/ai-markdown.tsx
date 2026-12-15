@@ -90,7 +90,8 @@ function TableBlock({
     const extracted = extractDomTable(tableRef.current);
     if (!extracted) return;
     const bytes = buildExcelWorkbookBytes(extracted.columns, extracted.rows, "AI表格导出");
-    const blob = new Blob([bytes.buffer as ArrayBuffer], {
+    const safeBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const blob = new Blob([safeBuffer], {
       type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     });
     const url = URL.createObjectURL(blob);

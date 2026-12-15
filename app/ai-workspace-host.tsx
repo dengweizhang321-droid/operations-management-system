@@ -22,13 +22,14 @@ class ChatBoundary extends Component<{ children: ReactNode }, { failed: boolean 
 }
 
 /** One mounted controller per visited module; hiding never cancels an admitted request. */
-export default function AiWorkspaceHost({ currentUser, module, context, contextError, open, fullPage, onClose, prompt, promptModule, promptId, onAiViewChange, onOpenFullWorkspace }: {
+export default function AiWorkspaceHost({ currentUser, module, context, contextError, open, fullPage, onClose, prompt, promptModule, promptId, onAiViewChange, onOpenFullWorkspace, requestedMode }: {
   currentUser: AppCurrentUser; module: AiPageModule; context: AiPageContext;
   contextError?: string;
   open: boolean; fullPage: boolean; onClose: () => void;
   prompt: string; promptModule?: string; promptId: number;
   onAiViewChange?: (view: ModuleViewKey<"ai">) => void;
   onOpenFullWorkspace?: (mode?: "chat" | "agent") => void;
+  requestedMode?: { mode: "chat" | "agent"; nonce: number } | null;
 }) {
   const [visited, setVisited] = useState<AiPageModule[]>([]);
   useEffect(() => {
@@ -62,6 +63,7 @@ export default function AiWorkspaceHost({ currentUser, module, context, contextE
     </header>}
     <ChatBoundary><Suspense fallback={<p role="status">正在恢复本板块对话…</p>}>
       {key === "ai" ? <Conversation currentUser={currentUser} workspaceModule={key} compact={!fullPage} onModuleViewChange={fullPage ? onAiViewChange : undefined}
+        requestedMode={requestedMode}
         initialPageContext={key === module && context.module !== "ai" ? context : undefined}
         contextError={key === module ? contextError : undefined}
         initialContextPrompt={promptModule === key ? prompt : ""}

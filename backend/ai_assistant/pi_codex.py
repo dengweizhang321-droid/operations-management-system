@@ -396,7 +396,8 @@ def model_relay(payload, op, principal):
         if not isinstance(body, dict):
             raise AiError("Codex 请求体无效", "pi_codex_body_rejected", 400)
         is_subagent = _is_subagent_request(body)
-        tool_policy(body.get("tools", []), {entry["name"] for entry in mcp_catalog(principal, op)})
+        catalog_entries = mcp_catalog(principal, op)
+        tool_policy(body.get("tools", []), {entry["name"] for entry in catalog_entries})
     except AiError as error:
         if error.code not in ("pi_codex_model_unsupported", "pi_codex_tool_rejected", "pi_codex_body_rejected"):
             raise
@@ -470,7 +471,7 @@ def model_relay(payload, op, principal):
             library_skill_hint, _ = report_library.guidance(
                 str(op_payload.get("message", "")),
                 {},
-                mcp_catalog(principal, op),
+                catalog_entries,
                 selected_ids=library_skill_ids,
                 library=lib_snapshot,
             )

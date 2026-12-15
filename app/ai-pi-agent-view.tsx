@@ -422,7 +422,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     environmentRef.current = "";
     eventCursor.current = 0;
     setDetail(null); setEvents([]); setEventsCaughtUp(false); setFileIds([]);
-    setFilePreviews({}); setPreviewImage(null); setStagedFiles([]); setFileIssues([]);
+    setFilePreviews({}); setPreviewImage(null); setStagedFiles([]); setFileIssues([]); setLargeFileSuggestion(null);
     setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
     setHistoryOpen(false); setQueueEdit(null); setQueueNotice(null); setNotice(""); setUnseen(false); setShowReturn(false);
   }, [clearStreamDelay]);
@@ -443,6 +443,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     generation.current++;
     parametersRestoredRef.current = "";
     if (selectedRef.current) setFileIssues([]);
+    setLargeFileSuggestion(null);
     selectedRef.current = id;
     environmentRevision.current++;
     artifactWrite.current = undefined; setTransferProgress("");
@@ -1093,17 +1094,21 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     return () => clearTimeout(timer);
   }, [copiedSeq]);
   useEffect(() => {
-    if (!previewImage) return;
+    if (!previewImage && !detailsOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (previewImage) {
         event.preventDefault();
-        event.stopPropagation();
         setPreviewImage(null);
+      } else if (detailsOpen) {
+        event.preventDefault();
+        setDetailsOpen(false);
       }
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [previewImage]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewImage, detailsOpen]);
 
   const allowChunks = detail ? detail.session.engine === "codex" && detail.artifactWrite === true
     : !sessionId && newSessionEngine === "codex" && canStageOriginal;
@@ -1150,8 +1155,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       }
     } else {
       if (file.size > 512 * 1024) {
-        setLargeFileSuggestion({ fileName, sizeBytes: file.size });
-        reportFileIssue(`“${fileName}” · 单个附件不能超过 512 KiB；如需上传 ≤ 20 MiB 大文件，请切换至 Codex 大文件工作区。`);
+        const canOfferCodexUpgrade = canStageOriginal && detail?.session.engine !== "codex";
+        if (canOfferCodexUpgrade) {
+          setLargeFileSuggestion({ fileName, sizeBytes: file.size });
+          reportFileIssue(`“${fileName}” · 单个附件不能超过 512 KiB；如需上传 ≤ 20 MiB 大文件，请切换至 Codex 大文件工作区。`);
+        } else {
+          reportFileIssue(`“${fileName}” · 单个附件不能超过 512 KiB。`);
+        }
         return;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -1255,18 +1265,6 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const nav = useConversationNav();
   const rootRef = useRef<HTMLElement>(null);
   const [piStatus, setPiStatus] = useState<PiComposerStatus | null>(null);
-  useEffect(() => {
-    if (!detailsOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
-        event.preventDefault();
-        event.stopPropagation();
-        setDetailsOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [detailsOpen]);
   const openSection = (name: "mode" | "thinking") => {
     setDetailsOpen(true);
     window.requestAnimationFrame(() => {
@@ -1399,6 +1397,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         ? "已连接"
         : status.workspaceStatus;
 
+  const planModeNeedsSavedPlan = status?.mode === "plan" && !(status.planRevision && status.planRevision > 0);
   const permissionControl = <ComposerPopover label="权限" value={modeValue} icon={<Icon name="shield" />} disabled={!writable} title={`智能体执行权限：${modeValue}`} align="left" compactLabel active={effectivePerm === "execute"} wide>
     {close => <>
       <h4>智能体执行权限</h4>
@@ -1408,13 +1407,30 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         options={[
           // Codex sessions are fixed to execute (contract 5.2): no plan mode.
           ...(isCodexSession ? [] : [{ value: "plan", label: "先计划后执行", hint: "先生成可执行计划，经您确认后再执行", disabled: Boolean(status?.mode && status.transition !== "stable") }]),
-          { value: "execute", label: "授权内自动执行", hint: "在当前账号授权范围内自动执行只读分析、文件与工具步骤；业务写操作仍须逐笔预览确认", disabled: Boolean(status?.mode && status.transition !== "stable") },
+          {
+            value: "execute",
+            label: "授权内自动执行",
+            hint: planModeNeedsSavedPlan
+              ? "当前处于计划模式且尚未生成可批准计划，请先由智能体保存计划后再批准执行"
+              : "在当前账号授权范围内自动执行只读分析、文件与工具步骤；业务写操作仍须逐笔预览确认",
+            disabled: Boolean(status?.mode && (status.transition !== "stable" || planModeNeedsSavedPlan)),
+          },
         ]}
         onSelect={value => {
           const next = value as AgentPermissionChoice;
           setAgentPermPref(next);
           if (status && next !== status.mode && status.transition === "stable") {
-            void workspaceRef.current?.submit("mode_set", { mode: next, modeRevision: status.modeRevision, treeVersion: status.treeVersion });
+            if (next === "plan") {
+              void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
+            } else if (status.planRevision && status.planRevision > 0) {
+              void workspaceRef.current?.submit("mode_set", {
+                mode: "execute",
+                planRevision: status.planRevision,
+                modeRevision: status.modeRevision,
+                treeVersion: status.treeVersion,
+                ...(status.scopeSha256 ? { scopeSha256: status.scopeSha256 } : {}),
+              });
+            }
           }
           close();
         }}

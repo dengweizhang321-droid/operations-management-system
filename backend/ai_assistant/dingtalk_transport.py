@@ -194,8 +194,15 @@ def send_media(config_reader, session, raw, file_name, kind, caption="", *, befo
     upload_url = UPLOAD_API + "?access_token=" + token + "&type=" + kind
     # Upload is preparation. Its response cannot prove a recipient send.
     with attempt.phase("upload"):
-        uploaded = _request_json(upload_url, body,
-            headers={"Content-Type": "multipart/form-data; boundary=" + boundary}, timeout=30, maximum=4096)
+        try:
+            uploaded = _request_json(upload_url, body,
+                headers={"Content-Type": "multipart/form-data; boundary=" + boundary}, timeout=30, maximum=4096)
+        except Exception as error:
+            if _is_token_auth_error(error=error):
+                clear_token_cache()
+            raise
+        if _is_token_auth_error(reply=uploaded):
+            clear_token_cache()
         media_id = uploaded.get("media_id")
         if type(uploaded.get("errcode")) is not int or uploaded["errcode"] != 0 or not isinstance(media_id, str) or not media_id.startswith("@") or len(media_id) > 4096:
             attempt.platform = _platform_summary(uploaded)
@@ -248,6 +255,36 @@ _TOKEN_CACHE_SAFETY_BUFFER_SECONDS = 300
 _TOKEN_CACHE_MAX_TTL_SECONDS = 6900
 
 
+_TOKEN_INVALID_ERRCODES = frozenset({40014, 41001, 42001})
+_TOKEN_INVALID_PLATFORM_CODES = frozenset({"InvalidAccessToken", "invalidAccessToken"})
+
+
+def _is_token_auth_error(error=None, reply=None):
+    if isinstance(reply, dict):
+        if reply.get("errcode") in _TOKEN_INVALID_ERRCODES:
+            return True
+        if reply.get("code") in _TOKEN_INVALID_PLATFORM_CODES:
+            return True
+    if error is not None:
+        diag = getattr(error, "diagnostics", None)
+        if isinstance(diag, dict):
+            if diag.get("httpStatus") == 401:
+                return True
+            if diag.get("platformCode") in _TOKEN_INVALID_PLATFORM_CODES:
+                return True
+        rejection = getattr(error, "rejection_summary", None)
+        if isinstance(rejection, dict) and rejection.get("platformCode") in _TOKEN_INVALID_PLATFORM_CODES:
+            return True
+        delivery = getattr(error, "delivery", None)
+        if isinstance(delivery, dict):
+            transport_info = delivery.get("transport")
+            if isinstance(transport_info, dict) and transport_info.get("httpStatus") == 401:
+                return True
+            if delivery.get("platformCode") in _TOKEN_INVALID_PLATFORM_CODES:
+                return True
+    return False
+
+
 def clear_token_cache():
     with _TOKEN_CACHE_LOCK:
         _TOKEN_CACHE.clear()
@@ -294,8 +331,15 @@ def verify_group(config, group, token=None):
     headers = {"x-acs-dingtalk-access-token": token or access_token(config)}
     # The approved immutable openConversationId is the destination authority.
     # A mutable group display name is never resolved to a new recipient.
-    reply = _request_json(GROUP_BOTS_API, {"openConversationId": group["id"]},
-        headers=headers, timeout=15, maximum=65536)
+    try:
+        reply = _request_json(GROUP_BOTS_API, {"openConversationId": group["id"]},
+            headers=headers, timeout=15, maximum=65536)
+    except Exception as error:
+        if _is_token_auth_error(error=error):
+            clear_token_cache()
+        raise
+    if _is_token_auth_error(reply=reply):
+        clear_token_cache()
     bots = reply.get("chatbotInstanceVOList")
     if not isinstance(bots, list) or len(bots) > 100 or any(not isinstance(bot, dict) for bot in bots):
         raise AiError("群机器人列表无法确认", "access_denied", 403)
@@ -356,9 +400,11 @@ def _send_message(config_reader, config, session, token, message_key, params, be
         try:
             reply = _request_json(endpoint, body, headers={"x-acs-dingtalk-access-token": token}, timeout=30, maximum=8192, send_fence=fence)
         except Exception as error:
-            if getattr(error, "diagnostics", {}).get("httpStatus") == 401:
+            if _is_token_auth_error(error=error):
                 clear_token_cache()
             raise
+        if _is_token_auth_error(reply=reply):
+            clear_token_cache()
     with attempt.phase("receipt"):
         attempt.platform = _platform_summary(reply)
         receipt = validate_receipt(reply, staff_id=session.sender_id if endpoint == PERSON_MEDIA_API else None)

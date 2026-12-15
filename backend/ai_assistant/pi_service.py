@@ -763,15 +763,6 @@ def prompt(session_id, payload, principal, *, resume_after=None):
     skill_ids, skill_refs = skill_selection(payload)
     from . import report_library
     mention_ids, _ = report_library.parse_skill_mentions(message)
-    library_skill_version = None
-    if mention_ids:
-        library_snapshot = report_library.snapshot()
-        # Pi/Codex sessions read system datasets under the caller's principal;
-        # validate skill existence & enabled state here without an external catalog HTTP call.
-        report_library.validate_skill_mentions(
-            mention_ids, [{"name": "query_system_dataset"}], library=library_snapshot
-        )
-        library_skill_version = library_snapshot["version"]
     file_ids = payload.get("fileIds", [])
     if not isinstance(file_ids, list) or len(file_ids)>16:
         raise AiError("文件标识无效")
@@ -842,6 +833,18 @@ def prompt(session_id, payload, principal, *, resume_after=None):
         model = configuration.resolve_model(payload.get("modelId") or (workspace.model_id if workspace else None))
         if engine == "codex":
             pi_codex.require_codex_model(model)
+        # Validate mutable skill library state and unified daily dispatch budget AFTER
+        # the idempotent `if prior:` replay check above so retries of already-admitted
+        # requests never fail due to later skill toggles or quota exhaustion.
+        library_skill_version = None
+        if mention_ids:
+            library_snapshot = report_library.snapshot()
+            report_library.validate_skill_mentions(
+                mention_ids, [{"name": "query_system_dataset"}], library=library_snapshot
+            )
+            library_skill_version = library_snapshot["version"]
+        from . import chat as chat_module
+        chat_module.dispatch_budget(principal.email.lower(), model.id)
         # A scope change starts a clean environment; no context or file is reused.
         if session.status == "frozen" or canonical(scope) != session.scope_json or canonical(selection) != session.selection_json or session.actor_role != principal.role:
             from .pi_native import rotate_root_environment

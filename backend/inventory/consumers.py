@@ -72,14 +72,18 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
         status = payload["status"]
         if status is not None and status not in {"no_stock", "urgent", "warning", "stale", "slow", "healthy"}:
             raise _error("status 无效")
+        limit = _integer(payload["limit"], "limit", 1, 100)
+        offset = 0 if "offset" not in payload or payload["offset"] is None else _integer(payload["offset"], "offset", 0, 100_000)
+        if (offset // limit) + (2 if offset % limit else 1) > 10_000:
+            raise _error("offset 与 limit 组合超出分页上限（对应页码须 <= 10000）")
         return {
             "operation": operation,
             "warehouse": None if payload["warehouse"] is None else _text(payload["warehouse"], "warehouse", 120, allow_empty=False),
             "category": None if payload["category"] is None else _text(payload["category"], "category", 120, allow_empty=False),
             "status": status,
             "query": None if payload["query"] is None else _text(payload["query"], "query", 100, allow_empty=False),
-            "limit": _integer(payload["limit"], "limit", 1, 100),
-            "offset": 0 if "offset" not in payload or payload["offset"] is None else _integer(payload["offset"], "offset", 0, 100_000),
+            "limit": limit,
+            "offset": offset,
         }
     if operation == "import_batch_search":
         if set(payload) != {"operation", "dataset", "query", "offset", "limit"}:

@@ -50,8 +50,8 @@ export function shouldPreserveExcelText(raw: string): boolean {
 }
 
 function sanitizeSheetName(name: string): string {
-  const cleaned = name.replace(/[\\/*?:[\]]+/g, "_").trim();
-  return (cleaned || "数据表").slice(0, 31);
+  const cleaned = name.replace(/[\\/*?:[\]]+/g, "_").trim().replace(/^'+|'+$/g, "");
+  return Array.from(cleaned || "数据表").slice(0, 31).join("");
 }
 
 export function buildExcelWorkbookBytes(

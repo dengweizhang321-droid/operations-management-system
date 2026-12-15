@@ -69,6 +69,10 @@ export class PageDataToolInputError extends RegistryToolError {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
 export async function getInventoryGuangdongPageData(args: unknown, context: PageDataToolContext) {
   const principal = requirePrincipal(context);
   requireUnrestrictedDataScope(principal, "广东入仓库存监控");
@@ -334,18 +338,20 @@ const defaultPageDataToolServices: PageDataToolServices = {
     )).data;
   },
   async readInventoryTmallWarehouse(query, principal, signal) {
-    return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+    const raw = (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
       principal,
       { method: "GET", path: INVENTORY_TMALL_WAREHOUSE_PATH, service: "reader", rawQuery: query.toString() },
       { signal },
     )).data;
+    return isRecord(raw.data) ? raw.data : raw;
   },
   async readInventoryJdLogistics(query, principal, signal) {
-    return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+    const raw = (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
       principal,
       { method: "GET", path: INVENTORY_JD_LOGISTICS_PATH, service: "reader", rawQuery: query.toString() },
       { signal },
     )).data;
+    return isRecord(raw.data) ? raw.data : raw;
   },
   async readNetshopCatalog(input, principal, signal) {
     const query = new URLSearchParams({
@@ -569,11 +575,27 @@ const defaultPageDataToolServices: PageDataToolServices = {
         page: String(input.page),
         pageSize: String(input.pageSize),
       });
-      return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+      const raw = (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
         principal,
         { method: "GET", path: INVENTORY_TMALL_WAREHOUSE_PATH, service: "reader", rawQuery: query.toString() },
         { signal },
       )).data;
+      const unwrapped = isRecord(raw.data) ? raw.data : raw;
+      const items = Array.isArray(unwrapped.items) ? unwrapped.items : [];
+      const total = typeof unwrapped.total === "number" ? unwrapped.total : items.length;
+      return {
+        ...unwrapped,
+        items,
+        pagination: isRecord(unwrapped.pagination)
+          ? unwrapped.pagination
+          : {
+            page: typeof unwrapped.page === "number" ? unwrapped.page : input.page,
+            pageSize: typeof unwrapped.pageSize === "number" ? unwrapped.pageSize : input.pageSize,
+            total,
+            returned: items.length,
+            truncated: typeof unwrapped.truncated === "boolean" ? unwrapped.truncated : (input.page - 1) * input.pageSize + items.length < total,
+          },
+      };
     }
     if (source === "jd_logistics") {
       const query = new URLSearchParams({
@@ -581,11 +603,27 @@ const defaultPageDataToolServices: PageDataToolServices = {
         page: String(input.page),
         pageSize: String(input.pageSize),
       });
-      return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+      const raw = (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
         principal,
         { method: "GET", path: INVENTORY_JD_LOGISTICS_PATH, service: "reader", rawQuery: query.toString() },
         { signal },
       )).data;
+      const unwrapped = isRecord(raw.data) ? raw.data : raw;
+      const items = Array.isArray(unwrapped.items) ? unwrapped.items : [];
+      const total = typeof unwrapped.total === "number" ? unwrapped.total : items.length;
+      return {
+        ...unwrapped,
+        items,
+        pagination: isRecord(unwrapped.pagination)
+          ? unwrapped.pagination
+          : {
+            page: typeof unwrapped.page === "number" ? unwrapped.page : input.page,
+            pageSize: typeof unwrapped.pageSize === "number" ? unwrapped.pageSize : input.pageSize,
+            total,
+            returned: items.length,
+            truncated: typeof unwrapped.truncated === "boolean" ? unwrapped.truncated : (input.page - 1) * input.pageSize + items.length < total,
+          },
+      };
     }
     const { listCustomerServiceBatches } = await import("@/lib/customer-service/database");
     return listCustomerServiceBatches(input, principal, { signal });
@@ -1198,23 +1236,42 @@ export async function getInventoryTmallWarehousePageData(
   if (warehouse) query.set("warehouse", warehouse);
   if (q) query.set("q", q);
   const services = serviceSet(overrides);
-  const result = resultObject(await services.readInventoryTmallWarehouse!(query, principal, context.signal));
+  const rawResult = resultObject(await services.readInventoryTmallWarehouse!(query, principal, context.signal));
+  const result = isRecord(rawResult.data) ? rawResult.data : rawResult;
   const rawItems = Array.isArray(result.items) ? result.items : Array.isArray(result.batches) ? result.batches : [];
+  const projectedItems = rawItems.slice(0, pageInput.pageSize).map((item) => {
+    const rec = resultObject(item);
+    return {
+      ...projectShallowScalarRecord(rec),
+      ...(isRecord(rec.totals) ? projectShallowScalarRecord(rec.totals) : {}),
+    };
+  });
+  const total = typeof result.total === "number" ? result.total : rawItems.length;
+  const paginationOut = isRecord(result.pagination)
+    ? projectPagination(result.pagination)
+    : projectPagination({
+      page: typeof result.page === "number" ? result.page : pageInput.page,
+      pageSize: typeof result.pageSize === "number" ? result.pageSize : pageInput.pageSize,
+      total,
+      returned: projectedItems.length,
+      truncated: typeof result.truncated === "boolean" ? result.truncated : (pageInput.page - 1) * pageInput.pageSize + projectedItems.length < total,
+    });
   return {
     page: "inventory.tmall_warehouse",
     available: true,
     operation,
     filtersApplied: { owner: owner ?? null, warehouse: warehouse ?? null, q: q ?? null },
     sync: projectShallowScalarRecord(result.sync),
-    metrics: projectShallowScalarRecord(result.metrics ?? result.summary),
+    metrics: projectShallowScalarRecord(result.totals ?? result.metrics ?? result.summary),
+    asOf: Array.isArray(result.asOf) ? result.asOf.slice(0, 30).map(projectShallowScalarRecord) : undefined,
     options: operation === "options"
       ? {
         owners: boundedStrings(resultObject(result.options ?? result).owners, 50),
         warehouses: boundedStrings(resultObject(result.options ?? result).warehouses, 50),
       }
       : undefined,
-    pagination: projectPagination(result.pagination),
-    items: rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord),
+    pagination: paginationOut,
+    items: projectedItems,
   };
 }
 
@@ -1251,16 +1308,33 @@ export async function getInventoryJdLogisticsPageData(
     query.set("endDate", period.endDate);
   }
   const services = serviceSet(overrides);
-  const result = resultObject(await services.readInventoryJdLogistics!(query, principal, context.signal));
+  const rawResult = resultObject(await services.readInventoryJdLogistics!(query, principal, context.signal));
+  const result = isRecord(rawResult.data) ? rawResult.data : rawResult;
   const rawItems = Array.isArray(result.items) ? result.items : Array.isArray(result.rows) ? result.rows : [];
+  const projectedItems = rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord);
+  const total = typeof result.total === "number" ? result.total : rawItems.length;
+  const paginationOut = isRecord(result.pagination)
+    ? projectPagination(result.pagination)
+    : projectPagination({
+      page: typeof result.page === "number" ? result.page : pageInput.page,
+      pageSize: typeof result.pageSize === "number" ? result.pageSize : pageInput.pageSize,
+      total,
+      returned: projectedItems.length,
+      truncated: typeof result.truncated === "boolean" ? result.truncated : (pageInput.page - 1) * pageInput.pageSize + projectedItems.length < total,
+    });
   return {
     page: "inventory.jd_logistics",
     available: true,
     operation,
     sync: projectShallowScalarRecord(result.sync),
-    summary: projectShallowScalarRecord(result.summary ?? result.metrics),
-    pagination: projectPagination(result.pagination),
-    items: rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord),
+    summary: projectShallowScalarRecord(result.summary ?? result.totals ?? result.metrics),
+    totals: isRecord(result.totals) ? projectShallowScalarRecord(result.totals) : undefined,
+    healthCounts: isRecord(result.healthCounts) ? projectShallowScalarRecord(result.healthCounts) : undefined,
+    departments: Array.isArray(result.departments) ? result.departments.slice(0, 30).map(projectShallowScalarRecord) : undefined,
+    warehouses: Array.isArray(result.warehouses) ? result.warehouses.slice(0, 50).map(projectShallowScalarRecord) : undefined,
+    latestBatches: Array.isArray(result.latestBatches) ? result.latestBatches.slice(0, 12).map(projectShallowScalarRecord) : undefined,
+    pagination: paginationOut,
+    items: projectedItems,
   };
 }
 
@@ -1809,11 +1883,19 @@ export async function getAutomationRunStatusPageData(
   const allowed = ["jackyun", "tmall", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_customer_service", "jd_logistics", "tmall_warehouse"] as const;
   const workflowKey = optionalText(input.workflowKey, "workflowKey", 40);
   if (workflowKey && !allowed.includes(workflowKey as (typeof allowed)[number])) failInput("workflowKey 不受支持");
+  const automationChainKeyMap: Record<string, string> = {
+    jackyun: "jackyun_daily",
+    tmall: "tmall_daily",
+    jd: "jd_products",
+    jd_promotion_cut_meat: "jd_promotion",
+  };
+  const resolvedChainKey = workflowKey ? (automationChainKeyMap[workflowKey] ?? workflowKey) : undefined;
   const services = serviceSet(overrides);
   if (view === "runs") {
     const pageInput = pagination(input);
     const query = new URLSearchParams({ page: String(pageInput.page), pageSize: String(pageInput.pageSize) });
-    if (workflowKey) query.set("chainKey", workflowKey === "jd_promotion_cut_meat" ? "jd_promotion" : workflowKey);
+    if (resolvedChainKey) query.set("chainKey", resolvedChainKey);
+    if (workflowKey === "jd_promotion_cut_meat") query.set("ruleKey", "jd-promotion-cutmeat-daily");
     const from = isoDate(input.planDateFrom, "planDateFrom");
     const to = isoDate(input.planDateTo, "planDateTo");
     if (from) query.set("planDateFrom", from);
@@ -1829,26 +1911,50 @@ export async function getAutomationRunStatusPageData(
       available: true,
       view,
       workflowKey: workflowKey ?? null,
+      chainKey: resolvedChainKey ?? null,
       pagination: projectPagination(result.pagination),
       items: rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord),
     };
   }
   if (view === "exceptions") {
     const query = new URLSearchParams();
-    if (workflowKey) query.set("chainKey", workflowKey === "jd_promotion_cut_meat" ? "jd_promotion" : workflowKey);
+    if (resolvedChainKey) query.set("chainKey", resolvedChainKey);
+    if (workflowKey === "jd_promotion_cut_meat") query.set("subjectKey", "jd-maidehao-operator1");
     const from = isoDate(input.planDateFrom, "planDateFrom");
     const to = isoDate(input.planDateTo, "planDateTo");
     if (from) query.set("planDateFrom", from);
     if (to) query.set("planDateTo", to);
     const result = resultObject(await services.readAutomationExceptions!(query, principal, context.signal));
     const rawItems = Array.isArray(result.items) ? result.items : [];
+    const needsHuman = isRecord(result.needsHuman) ? projectShallowScalarRecord(result.needsHuman) : null;
+    const stuck = isRecord(result.stuck) ? projectShallowScalarRecord(result.stuck) : null;
+    const resultUnknown = isRecord(result.resultUnknown) ? projectShallowScalarRecord(result.resultUnknown) : null;
+    const hasBucketCounts = Boolean(needsHuman || stuck || resultUnknown);
+    const summaryObj = hasBucketCounts
+      ? {
+        needsHumanCount: typeof needsHuman?.count === "number" ? needsHuman.count : 0,
+        needsHumanLabel: typeof needsHuman?.label === "string" ? needsHuman.label : "待人工",
+        stuckCount: typeof stuck?.count === "number" ? stuck.count : 0,
+        stuckLabel: typeof stuck?.label === "string" ? stuck.label : "持续阻塞",
+        resultUnknownCount: typeof resultUnknown?.count === "number" ? resultUnknown.count : 0,
+        resultUnknownLabel: typeof resultUnknown?.label === "string" ? resultUnknown.label : "无法核实",
+      }
+      : projectShallowScalarRecord(result.summary ?? result.counts);
+    const bucketTotal = hasBucketCounts
+      ? (Number(summaryObj.needsHumanCount ?? 0) + Number(summaryObj.stuckCount ?? 0) + Number(summaryObj.resultUnknownCount ?? 0))
+      : rawItems.length;
     return {
       page: "workflow.automation.exceptions",
       available: true,
       view,
       workflowKey: workflowKey ?? null,
-      summary: projectShallowScalarRecord(result.summary ?? result.counts),
-      total: rawItems.length,
+      chainKey: resolvedChainKey ?? null,
+      needsHuman: needsHuman ?? undefined,
+      stuck: stuck ?? undefined,
+      resultUnknown: resultUnknown ?? undefined,
+      basis: isRecord(result.basis) ? projectShallowScalarRecord(result.basis) : undefined,
+      summary: summaryObj,
+      total: bucketTotal,
       returned: Math.min(rawItems.length, MAX_RESULT_ITEMS),
       truncated: rawItems.length > MAX_RESULT_ITEMS,
       items: rawItems.slice(0, MAX_RESULT_ITEMS).map(projectShallowScalarRecord),

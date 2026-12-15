@@ -1,6 +1,6 @@
 "use client";
 
-import { Component, lazy, Suspense, useCallback, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { AiConversationShell } from "./ai-conversation-shell";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 
@@ -16,7 +16,10 @@ class ModeBoundary extends Component<{ children: ReactNode; control: ReactNode }
 }
 
 /** Each mode keeps its own controller, drafts and server request identities. */
-export default function AiConversationWorkspace({ onModuleViewChange, ...props }: ComponentProps<typeof Chat> & { onModuleViewChange?: (view: ModuleViewKey<"ai">) => void }) {
+export default function AiConversationWorkspace({ onModuleViewChange, requestedMode, ...props }: ComponentProps<typeof Chat> & {
+  onModuleViewChange?: (view: ModuleViewKey<"ai">) => void;
+  requestedMode?: { mode: "chat" | "agent"; nonce: number } | null;
+}) {
   const [mode, setMode] = useState<Mode>("chat");
   const [agentVisited, setAgentVisited] = useState(false);
   // B3: set only by a Chat "交给 Agent" card. Agent appends it to (never
@@ -32,11 +35,17 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
       if (localStorage.getItem(storageKey) === "agent") { setMode("agent"); setAgentVisited(true); }
     } catch { /* Switching remains available without local preferences. */ }
   }, [storageKey]);
-  const changeMode = (next: Mode) => {
+  const changeMode = useCallback((next: Mode) => {
     setMode(next);
     if (next === "agent") setAgentVisited(true);
     try { localStorage.setItem(storageKey, next); } catch { /* No request state is stored here. */ }
-  };
+  }, [storageKey]);
+  const lastRequestedModeNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (!requestedMode || lastRequestedModeNonce.current === requestedMode.nonce) return;
+    lastRequestedModeNonce.current = requestedMode.nonce;
+    changeMode(requestedMode.mode);
+  }, [requestedMode, changeMode]);
   const handoffToAgent = (payload: { task: string; reason: string }) => {
     setHandoffTask({ text: payload.task, nonce: Date.now(), owner: agentKey });
     changeMode("agent");

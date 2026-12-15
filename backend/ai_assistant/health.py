@@ -303,10 +303,13 @@ def check(*, force_full=False):
             or adopted.source_counts != adopted.target_counts
         ):
             raise ValueError("AI adoption evidence invalid")
+        # AI runtime roles hold column-level SELECT (app, name) on public.django_migrations
+        # only (never id or table-level SELECT). Fingerprint all apps using only granted columns.
         cursor.execute(
-            "SELECT COALESCE(MAX(id),0),COUNT(*) FROM django_migrations WHERE app='ai_assistant'"
+            "SELECT COUNT(name), COALESCE(md5(string_agg(app || ':' || name, ',' ORDER BY app, name)), '') "
+            "FROM public.django_migrations"
         )
-        migration_fingerprint = tuple(cursor.fetchone() or (0, 0))
+        migration_fingerprint = tuple(cursor.fetchone() or (0, ""))
         cache_enabled = not force_full and settings.DJANGO_ENVIRONMENT != "test"
         cache_key = (
             settings.DJANGO_PROCESS_ROLE,

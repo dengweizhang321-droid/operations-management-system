@@ -129,17 +129,28 @@ test("market filter options and top ranking items propagate AbortSignal and boun
     seenPayload = JSON.parse(rawText) as Record<string, unknown>;
     if (seenPayload.operation === "filter_options") {
       return Response.json(
-        { filters: { categories: ["制冰机", "展示柜", "开水器"], scopes: ["TOP100"], brands: ["志高"], rankingDimensions: ["SKU", "SPU"], operationModes: ["POP"], subcategories: [], priceBands: [] } },
+        {
+          filters: {
+            categories: [{ value: "制冰机", count: 120 }, { value: "展示柜", count: 80 }, { value: "开水器", count: 40 }],
+            scopes: [{ value: "TOP100", count: 240 }],
+            brands: [{ value: "志高", count: 55 }],
+            rankingDimensions: [{ value: "SKU", count: 200 }, { value: "SPU", count: 40 }],
+            operationModes: [{ value: "POP", count: 100 }],
+            subcategories: [],
+            priceBands: [],
+          },
+        },
         { headers: { "x-market-data-revision": "9:abcdef123456" } },
       );
     }
     return Response.json(
       {
         dataRange: { startDate: "2026-09-01", endDate: "2026-09-30" },
-        pagination: { page: 1, pageSize: 2, total: 5, returned: 2, truncated: true },
+        pagination: { page: 1, pageSize: 10, total: 5, returned: 3, truncated: false },
         items: [
           { skuCode: "1001", productName: "热卖制冰机", brand: "志高", rank: 1, gmvCents: 120000, internalRaw: "omit" },
           { skuCode: "1002", productName: "竞品制冰机", brand: "某牌", rank: 2, gmvCents: 90000 },
+          { skuCode: "1003", productName: "第三名制冰机", brand: "他牌", rank: 3, gmvCents: 80000 },
         ],
       },
       { headers: { "x-market-data-revision": "9:abcdef123456" } },
@@ -151,9 +162,18 @@ test("market filter options and top ranking items propagate AbortSignal and boun
 
   const ranking = await callMarketTool("get_market_top_ranking_items", { category: "制冰机", limit: 2, page: 1 }, analyst, { signal: controller.signal });
   assert.equal(seenPayload?.view, "ranking");
+  assert.equal(seenPayload?.pageSize, 10); // Clamped to Django minimum 10 on page 1, then sliced to requested limit
   const items = ranking.items as Array<Record<string, unknown>>;
   assert.equal(items.length, 2);
+  assert.equal((ranking.pagination as { pageSize: number; returned: number; truncated: boolean }).pageSize, 2);
+  assert.equal((ranking.pagination as { pageSize: number; returned: number; truncated: boolean }).returned, 2);
+  assert.equal((ranking.pagination as { pageSize: number; returned: number; truncated: boolean }).truncated, true);
   assert.equal("internalRaw" in items[0]!, false);
+
+  await assert.rejects(
+    () => callMarketTool("get_market_top_ranking_items", { category: "制冰机", limit: 2, page: 2 }, analyst, { signal: controller.signal }),
+    (error: unknown) => (error as { status?: number }).status === 400,
+  );
 });
 
 test("sales category supports level/granularity/page and get_sales_shop_detail projects bounded categories", async () => {
@@ -210,6 +230,24 @@ test("sales category supports level/granularity/page and get_sales_shop_detail p
   );
   assert.equal(shop.categories.length, 2);
   assert.equal(shop.categoriesTruncated, true);
+
+  // Preserve 400/403 from Django instead of masking as 503, and reject missing `current`.
+  await assert.rejects(
+    () => getSalesShopDetailForAi(
+      { startDate: "2026-09-01", endDate: "2026-09-30", targetPlatform: "京东", targetShop: "无权店" },
+      analyst,
+      { route: (async () => Response.json({ error: "无权查看该店铺", code: "access_denied" }, { status: 403 })) as never },
+    ),
+    (error: unknown) => (error as { status?: number; code?: string }).status === 403 && (error as { code?: string }).code === "access_denied",
+  );
+  await assert.rejects(
+    () => getSalesShopDetailForAi(
+      { startDate: "2026-09-01", endDate: "2026-09-30", targetPlatform: "京东", targetShop: "志高商用设备旗舰店" },
+      analyst,
+      { route: (async () => Response.json({ current: null })) as never },
+    ),
+    (error: unknown) => (error as { status?: number }).status === 503,
+  );
 });
 
 test("page-data-tools cover tmall_warehouse, jd_logistics, new_product_lines, weekly_followup, finance target filters, automation runs/exceptions, and new import sources", async () => {
@@ -220,12 +258,26 @@ test("page-data-tools cover tmall_warehouse, jd_logistics, new_product_lines, we
       readInventoryTmallWarehouse: async (query) => {
         assert.equal(query.get("operation"), "monitor");
         assert.equal(query.get("warehouse"), "菜鸟杭州仓");
-        return { sync: { snapshotDate: "2026-10-01" }, metrics: { skuCount: 10 }, items: [{ skuCode: "S1", secretToken: "drop" }], pagination: { page: 1, pageSize: 2, total: 1 } };
+        return {
+          success: true,
+          data: {
+            totals: { itemCount: 10, totalQuantity: 250 },
+            asOf: [{ owner: "菜鸟", snapshotDate: "2026-10-01" }],
+            items: [{ productCode: "S1", totals: { availableQty: 30 }, secretToken: "drop" }],
+            total: 10,
+            page: 1,
+            pageSize: 2,
+          },
+        };
       },
     },
   );
   assert.equal(tmall.items.length, 1);
+  assert.equal(tmall.items[0]?.availableQty, 30);
   assert.equal("secretToken" in tmall.items[0]!, false);
+  assert.equal((tmall.metrics as Record<string, unknown>).totalQuantity, 250);
+  assert.equal(tmall.pagination.total, 10);
+  assert.equal(tmall.pagination.truncated, true);
 
   const jdLog = await getInventoryJdLogisticsPageData(
     { operation: "inventory_monitor", healthState: "warning", limit: 2 },
@@ -234,11 +286,24 @@ test("page-data-tools cover tmall_warehouse, jd_logistics, new_product_lines, we
       readInventoryJdLogistics: async (query) => {
         assert.equal(query.get("operation"), "inventory_monitor");
         assert.equal(query.get("healthState"), "warning");
-        return { summary: { totalSkus: 5 }, items: [{ warehouseName: "北京仓", availableQuantity: 20 }] };
+        return {
+          success: true,
+          data: {
+            totals: { totalAvailableQty: 200 },
+            healthCounts: { warning: 3, healthy: 12 },
+            items: [{ warehouseName: "北京仓", availableQuantity: 20 }],
+            total: 5,
+            page: 1,
+            pageSize: 2,
+          },
+        };
       },
     },
   );
   assert.equal(jdLog.items[0]?.warehouseName, "北京仓");
+  assert.equal((jdLog.healthCounts as Record<string, unknown>)?.warning, 3);
+  assert.equal(jdLog.pagination.total, 5);
+  assert.equal(jdLog.pagination.truncated, true);
 
   const lines = await listNewProductLinesPageData(
     { q: "制冰", limit: 5 },
@@ -304,24 +369,37 @@ test("page-data-tools cover tmall_warehouse, jd_logistics, new_product_lines, we
     { principal: analyst },
     {
       readAutomationRuns: async (query) => {
-        assert.equal(query.get("chainKey"), "jd");
+        assert.equal(query.get("chainKey"), "jd_products");
         assert.equal(query.get("planDateFrom"), "2026-10-01");
         return { items: [{ id: "run-1", overallStatus: "completed" }], pagination: { page: 1, pageSize: 5, total: 1 } };
       },
     },
   );
   assert.equal(runs.page, "workflow.automation.runs");
+  assert.equal(runs.chainKey, "jd_products");
   assert.equal(runs.items.length, 1);
 
   const exc = await getAutomationRunStatusPageData(
-    { view: "exceptions" },
+    { view: "exceptions", workflowKey: "jd_promotion_cut_meat" },
     { principal: analyst },
     {
-      readAutomationExceptions: async () => ({ summary: { needsHumanCount: 1 }, items: [{ id: "run-2", exceptionCategory: "needs_human" }] }),
+      readAutomationExceptions: async (query) => {
+        assert.equal(query.get("chainKey"), "jd_promotion");
+        assert.equal(query.get("subjectKey"), "jd-maidehao-operator1");
+        assert.equal(query.get("ruleKey"), null);
+        return {
+          needsHuman: { count: 2, label: "待人工" },
+          stuck: { count: 1, label: "持续阻塞" },
+          resultUnknown: { count: 0, label: "无法核实" },
+          basis: { planDateFrom: "2026-10-01" },
+        };
+      },
     },
   );
   assert.equal(exc.page, "workflow.automation.exceptions");
-  assert.equal(exc.items.length, 1);
+  assert.equal(exc.total, 3);
+  assert.equal((exc.summary as Record<string, unknown>).needsHumanCount, 2);
+  assert.equal((exc.summary as Record<string, unknown>).stuckCount, 1);
 
   await assert.rejects(
     () => getImportStatusPageData({ source: "market" }, { principal: analyst }),

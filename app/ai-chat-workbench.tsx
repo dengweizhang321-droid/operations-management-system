@@ -1,6 +1,6 @@
 "use client";
 
-import { lazy, Suspense, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
 import type { AiPageContext } from "@/lib/ai/page-context";
 import { aiPageFilterSummary } from "@/lib/ai/page-context";
 import { SearchableSelect } from "./ui/searchable-select";
@@ -218,41 +218,30 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.activeConversationId]);
   useEffect(() => {
-    if (!detailsOpen) return;
+    if (!previewImage && !memoryDialog && !openExecId && !canvasPayload && !detailsOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (previewImage) {
         event.preventDefault();
-        event.stopPropagation();
+        setPreviewImage(null);
+      } else if (memoryDialog) {
+        event.preventDefault();
+        if (!memoryDialog.saving) setMemoryDialog(null);
+      } else if (openExecId) {
+        event.preventDefault();
+        setOpenExecId("");
+      } else if (canvasPayload) {
+        event.preventDefault();
+        setCanvasPayload(null);
+      } else if (detailsOpen) {
+        event.preventDefault();
         setDetailsOpen(false);
       }
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [detailsOpen]);
-  useEffect(() => {
-    if (!canvasPayload) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
-        event.preventDefault();
-        event.stopPropagation();
-        setCanvasPayload(null);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [canvasPayload]);
-  useEffect(() => {
-    if (!memoryDialog) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!memoryDialog.saving) setMemoryDialog(null);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [memoryDialog]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewImage, memoryDialog, openExecId, canvasPayload, detailsOpen]);
   useEffect(() => {
     if (pinned.current && scroll.current && !props.loadingOlderMessages) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [props.messages, props.liveAnswer, props.activeConversationId, props.loadingOlderMessages]);
@@ -265,42 +254,23 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     element.style.height = `${Math.min(element.scrollHeight, props.compact ? 96 : 168)}px`;
   }, [props.draft, props.compact]);
   useEffect(() => {
-    if (!previewImage) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setPreviewImage(null);
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [previewImage]);
-  useEffect(() => {
     if (!openExecId) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target?.closest(".ai-exec-pop, [data-exec-toggle]")) setOpenExecId("");
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setOpenExecId("");
-      }
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKey, true);
-    return () => { document.removeEventListener("pointerdown", onPointerDown); document.removeEventListener("keydown", onKey, true); };
+    return () => { document.removeEventListener("pointerdown", onPointerDown); };
   }, [openExecId]);
 
+  const activeSend = props.sending || Boolean(props.stopping);
   const visible = props.messages.filter(m => m.conversationId === props.activeConversationId);
   const isBlank = !visible.length && !props.liveAnswer;
   const lastMessage = visible.at(-1);
   const latestGuidance = executionSelection(visible.filter(m => m.role === "assistant").at(-1)?.execution?.guidance, "rules");
   const showPendingPrompt = lastMessage?.role !== "user" || lastMessage.content !== props.liveAnswer?.prompt;
-  const canAttach = Boolean(props.canChat && !props.sending && !props.recoveryBlocked && props.onAddImages);
-  const canSend = props.canChat && !props.busy && !props.recoveryBlocked && !(props.contextError && props.context) && (!!props.draft.trim() || images.length > 0);
+  const canAttach = Boolean(props.canChat && !activeSend && !props.recoveryBlocked && props.onAddImages);
+  const canSend = props.canChat && !props.busy && !activeSend && !props.recoveryBlocked && !(props.contextError && props.context) && (!!props.draft.trim() || images.length > 0);
   async function copy(message: Message) {
     try { await navigator.clipboard.writeText(message.content); setCopied(message.id); } catch { setCopied("failed"); }
   }
@@ -371,7 +341,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     setMentionIndex(0);
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   };
-  const openCanvas = (payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); };
+  const openCanvas = useCallback((payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); }, []);
   const applySuggestion = (item: ComposerSuggestion, startIndex: number) => {
     setSkillMenuOpen(false);
     setMentionIndex(0);
@@ -470,7 +440,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       maxLength={12000}
       rows={1}
       placeholder={props.canChat ? (shared ? "给小特发消息…  输入 /技能 调用技能，@ 引用数据" : "向小特提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
-      disabled={!props.canChat || props.sending}
+      disabled={!props.canChat || activeSend}
       onChange={e => { props.onDraft(e.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }}
       onPaste={handlePaste}
       onKeyDown={e => {
@@ -540,13 +510,13 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const sendButton = (
     <button
       type="button"
-      className={`ai-workbench-send${props.sending ? " is-stop" : ""}`}
-      aria-label={props.sending ? (props.stopping ? "正在停止…" : "停止生成") : "发送消息"}
-      title={props.sending ? (props.stopping ? "正在保存停止请求…" : "停止生成") : "发送消息（Enter）"}
-      disabled={props.sending ? Boolean(props.stopping) : !canSend}
-      onClick={props.sending ? props.onStop : props.onSend}
+      className={`ai-workbench-send${activeSend ? " is-stop" : ""}`}
+      aria-label={activeSend ? (props.stopping ? "正在停止…" : "停止生成") : "发送消息"}
+      title={activeSend ? (props.stopping ? "正在保存停止请求…" : "停止生成") : "发送消息（Enter）"}
+      disabled={activeSend ? Boolean(props.stopping) : !canSend}
+      onClick={activeSend ? props.onStop : props.onSend}
     >
-      <Symbol name={props.sending ? "stop" : "arrow"} />
+      <Symbol name={activeSend ? "stop" : "arrow"} />
     </button>
   );
 
@@ -571,7 +541,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const feedbackIsError = Boolean(props.error);
 
   return <article className={`ai-workbench ${props.compact ? "ai-workbench-compact" : ""} ${shared ? "ai-conversation-controller" : ""}`} aria-label="AI 对话工作台">
-    {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || props.sending} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
+    {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || activeSend} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
     <div className="ai-workbench-layout">
       <aside className={`ai-workbench-history ${historyOpen ? "is-open" : ""} ${historyCollapsed ? "is-collapsed" : ""}`} aria-label="个人会话">
         <button type="button" className="ai-workbench-new" onClick={newChat} disabled={props.busy}><Symbol name="plus" />新建对话</button>

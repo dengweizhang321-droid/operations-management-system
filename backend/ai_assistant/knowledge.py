@@ -28,12 +28,12 @@ from .policy import AiError, canonical, integer, record, text
 CANDIDATE_ROW_CEILING = 4000
 
 
-def rank(query, principal):
+def _terms(query):
     normalized = re.sub(r"\s+", " ", query.lower()).strip()
     segments = [
         v for v in re.split(r"[\s,，。；;：:、/|()\[\]{}]+", normalized) if len(v) >= 2
     ]
-    terms = list(
+    return list(
         dict.fromkeys(
             [
                 *segments,
@@ -46,6 +46,11 @@ def rank(query, principal):
             ]
         )
     )[:20]
+
+
+def rank(query, principal):
+    normalized = re.sub(r"\s+", " ", query.lower()).strip()
+    terms = _terms(query)
     results = []
     # Fetch one row past the ceiling so admission truncation can be
     # detected exactly: if the table has precisely CANDIDATE_ROW_CEILING
@@ -220,16 +225,16 @@ def _fit_context_block(row, query, max_encoded_chars):
     lowered = row.content.lower()
     hit = lowered.find(query.lower())
     if hit < 0:
-        for term in terms(query):
+        for term in _terms(query):
             pos = lowered.find(term)
             if pos >= 0:
                 hit = pos
                 break
-    start = max(0, hit - 80) if hit >= 0 else 0
     # Start with a conservative raw character allowance and shrink if JSON
     # escaping (e.g. non-ASCII or quotes) expands the encoded string.
     available = max(60, max_encoded_chars - overhead - 8)
     for _ in range(8):
+        start = max(0, hit - min(80, available // 3)) if hit >= 0 else 0
         snippet = (
             ("…" if start else "")
             + row.content[start : start + available]

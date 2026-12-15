@@ -1614,13 +1614,13 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 )
             promotion_mode = False
             if promotion_allowed:
-                if prior_state and prior_state["status"] == "unsupported_store" and PROMOTION_SHOP not in prompt:
+                if prior_state and prior_state["status"] == "unsupported_store" and not any(shop in prompt for shop in PROMOTION_SHOPS):
                     raise AiError("最近一次切换的店铺尚未接入推广诊断；请明确受支持店铺与日期", "invalid_request", 400)
                 try:
                     promotion_args = _promotion_request_args(
                         prompt, prior_state["scope"] if prior_state else None, principal, page_scope=page_scope)
                 except AiError as error:
-                    if "仅支持" in str(error) and re.search(r"旗舰店|专卖店", prompt):
+                    if "尚未接入" in str(error) and re.search(r"旗舰店|专卖店", prompt):
                         with mutation(principal):
                             live(receipt.id)
                             user_meta = {"promotionScopeInvalidated": True}

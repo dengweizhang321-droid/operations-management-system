@@ -8,7 +8,7 @@ import AiPiRecovery, { type PiRecovery } from "./ai-pi-recovery";
 
 export type WorkspacePanel = "chat" | "files" | "terminal";
 /** Read-only mirror of mode/thinking state so the composer can show it; submits still go through `submit`. */
-export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean; contextPercent?: number | null; contextUsedTokens?: number | null; contextWindowTokens?: number | null; contextCachedTokens?: number | null };
+export type PiComposerStatus = { mode?: "plan" | "execute"; transition?: string; modeRevision?: number; treeVersion?: number; planRevision?: number; scopeSha256?: string; requested?: string; effective?: string; pending?: string; supported: string[]; workspaceStatus?: string; targetAgentLabel?: string; hasRunningBash?: boolean; contextPercent?: number | null; contextUsedTokens?: number | null; contextWindowTokens?: number | null; contextCachedTokens?: number | null };
 export type WorkspaceHandle = { submit: (command: string, payload?: Record<string, unknown>, submittedDraft?: string) => Promise<boolean>; reconnect: () => void; targetAgentId: string; targetAgent?: { status: string; activeOperationId?: string | null } };
 type Control = { id: string; clientRequestId: string; controlSeq: number; command: string; status: string; result?: Record<string, unknown>; errorCode?: string };
 type Entry = { path: string; name?: string; type?: string; kind?: string; sizeBytes?: number; sha256?: string };
@@ -255,13 +255,15 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
           for (const chunk of terminal.output ?? []) if (chunk.seq > (cursors.current[id] ?? 0)) { xterm.current.write(chunk.data); cursors.current[id] = chunk.seq; }
         }
         const hasPending = pendingRef.current.length > 0;
-        const nextDelay = !inView && !active && !hasPending && panel !== "terminal"
+        const isSwitching = (snapshotRef.current?.native ?? snapshotRef.current?.workspace.native)?.transitionStatus !== "stable"
+          && Boolean((snapshotRef.current?.native ?? snapshotRef.current?.workspace.native)?.transitionStatus);
+        const nextDelay = !inView && !active && !hasPending && !isSwitching && panel !== "terminal"
           ? null
           : !inView
             ? 10_000
             : panel === "terminal"
               ? 200
-              : active || hasPending
+              : active || hasPending || isSwitching
                 ? 1500
                 : 12_000;
         if (nextDelay !== null) timer = setTimeout(() => { void poll(); }, nextDelay);
@@ -320,7 +322,7 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
   const statusRequested = String(thinkingState.requested ?? native?.thinking?.requested ?? "");
   const statusEffective = String(thinkingState.effective ?? native?.thinking?.effective ?? snapshot?.workspace.effective?.thinkingLevel ?? "");
   const statusSupported = thinkingSupported.join(",");
-  const statusMode = native?.mode, statusTransition = native?.transitionStatus, statusModeRevision = native?.modeRevision, statusTreeVersion = native?.treeVersion;
+  const statusMode = native?.mode, statusTransition = native?.transitionStatus, statusModeRevision = native?.modeRevision, statusTreeVersion = native?.treeVersion, statusPlanRevision = native?.planRevision, statusScopeSha256 = native?.scopeSha256;
   const workspaceStatusText = label(snapshot?.workspace.status ?? "连接中");
   const targetAgentLabel = targetAgentId ? (native?.agents.find(agent => agent.id === targetAgentId)?.title || targetAgentId) : "";
   const hasRunningBash = Array.isArray(state.bashRuns) && state.bashRuns.some(run => ["accepted", "running"].includes(String(object(run).status)));
@@ -330,8 +332,8 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   useEffect(() => {
-    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent, contextUsedTokens: contextTokens.used, contextWindowTokens: contextTokens.window, contextCachedTokens: contextTokens.cached });
-  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent, contextTokens.used, contextTokens.window, contextTokens.cached]);
+    onStatusRef.current?.({ mode: statusMode, transition: statusTransition, modeRevision: statusModeRevision, treeVersion: statusTreeVersion, planRevision: statusPlanRevision, scopeSha256: statusScopeSha256, requested: statusRequested, effective: statusEffective, pending: pendingThinkingLabel, supported: statusSupported ? statusSupported.split(",") : [], workspaceStatus: workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent, contextUsedTokens: contextTokens.used, contextWindowTokens: contextTokens.window, contextCachedTokens: contextTokens.cached });
+  }, [statusMode, statusTransition, statusModeRevision, statusTreeVersion, statusPlanRevision, statusScopeSha256, statusRequested, statusEffective, pendingThinkingLabel, statusSupported, workspaceStatusText, targetAgentLabel, hasRunningBash, contextPercent, contextTokens.used, contextTokens.window, contextTokens.cached]);
   const forkMessages = (Array.isArray(history.forkMessages) ? history.forkMessages : Array.isArray(state.forkMessages) ? state.forkMessages : []).map(object);
   const effects = Array.isArray(state.uiEffects) ? state.uiEffects.map(object) : [];
   const liveStatuses = new Map<string, string>();

@@ -177,11 +177,23 @@ export async function getSalesShopDetailForAi(
     principal,
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    const errStatus = response.status === 400 || response.status === 403 || response.status === 404 ? response.status : null;
+    const errPayload = errStatus !== null
+      ? await response.json().catch(() => null) as { error?: unknown; code?: unknown } | null
+      : null;
+    if (!errPayload) await response.body?.cancel();
+    if (errStatus !== null && errPayload && typeof errPayload.error === "string" && errPayload.error.trim()) {
+      const code = errStatus === 403 ? "access_denied" : errStatus === 404 ? "not_found" : "invalid_request";
+      throw new PublicApiError(
+        errStatus,
+        code,
+        errPayload.error.trim().slice(0, 240),
+      );
+    }
     throw new PublicApiError(503, "service_unavailable", "Django 销售店铺详情服务暂时不可用，请稍后重试。");
   }
   const result = await response.json().catch(() => null) as Record<string, unknown> | null;
-  if (!result || !record(result.current)) {
+  if (!result || !result.current || typeof result.current !== "object" || Array.isArray(result.current)) {
     throw new PublicApiError(503, "service_unavailable", "Django 销售店铺详情响应无效，请稍后重试。");
   }
   const limit = integer(args.limit, 20, 50);
@@ -204,7 +216,7 @@ export async function getSalesShopDetailForAi(
     scopeNetSalesCents: result.scopeNetSalesCents,
     daily: allDaily.slice(-62),
     previousDaily: allPreviousDaily.slice(-62),
-    dailyTruncated: allDaily.length > 62,
+    dailyTruncated: allDaily.length > 62 || allPreviousDaily.length > 62,
     categories: allCategories.slice(0, limit),
     categoriesTotal: Number(record(result.pagination).total) || allCategories.length,
     categoriesReturned: Math.min(allCategories.length, limit),

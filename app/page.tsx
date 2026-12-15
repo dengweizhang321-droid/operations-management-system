@@ -222,6 +222,7 @@ export default function Home() {
   const [aiContextPrompt, setAiContextPrompt] = useState("");
   const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [aiPromptId, setAiPromptId] = useState(0);
+  const [requestedAiMode, setRequestedAiMode] = useState<{ mode: "chat" | "agent"; nonce: number; owner: string } | null>(null);
   const [aiDetails, setAiDetails] = useState<AiPageRegistration | null>(null);
   const publishAiDetails = useCallback((registration: AiPageRegistration) => {
     setAiDetails(registration);
@@ -739,11 +740,12 @@ export default function Home() {
             open={aiPanelOpen} fullPage={active === "ai" && activeModuleView === "assistant"}
             onClose={closeAiPanel} prompt={aiContextPrompt} promptModule={aiPageContext?.module} promptId={aiPromptId}
             onAiViewChange={selectModuleView}
+            requestedMode={requestedAiMode?.owner === currentUser.email ? requestedAiMode : null}
             onOpenFullWorkspace={(targetMode) => {
-              if (targetMode === "agent" && currentUser?.email) {
-                try { localStorage.setItem(`ai-conversation-mode:${currentUser.email}`, "agent"); } catch { /* ignore */ }
-              } else if (targetMode === "chat" && currentUser?.email) {
-                try { localStorage.setItem(`ai-conversation-mode:${currentUser.email}`, "chat"); } catch { /* ignore */ }
+              const mode: "chat" | "agent" = targetMode === "agent" ? "agent" : "chat";
+              if (currentUser?.email) {
+                try { localStorage.setItem(`ai-conversation-mode:${currentUser.email}`, mode); } catch { /* ignore */ }
+                setRequestedAiMode(prev => ({ mode, nonce: (prev?.nonce ?? 0) + 1, owner: currentUser.email }));
               }
               closeAiPanel();
               selectModule("ai", undefined, "assistant");

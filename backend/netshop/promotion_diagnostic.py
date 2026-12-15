@@ -160,6 +160,11 @@ def _group_rows(kind: str, groups: dict[tuple, dict[str, object]]) -> list[dict[
 
 
 def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision: str, shop_name: str = SHOP_NAME) -> dict[str, object]:
+    if shop_name not in SUPPORTED_SHOPS:
+        raise NetshopApiError(
+            f"店铺「{shop_name}」尚未接入京东推广深度诊断；当前支持：{'、'.join(SUPPORTED_SHOPS)}",
+            code="invalid_request", status=400,
+        )
     requested_dates = []
     current = date.fromisoformat(start_date)
     final = date.fromisoformat(end_date)

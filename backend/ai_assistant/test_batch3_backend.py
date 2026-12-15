@@ -3,12 +3,17 @@ import base64
 import json
 import os
 import subprocess
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from inventory import consumers as inventory_consumers
+from inventory.errors import InventoryApiError
 from sales.auth import Principal
 
 from . import (
@@ -17,6 +22,7 @@ from . import (
     dingtalk_transport,
     dispatch_limits,
     health,
+    knowledge,
     models as m,
     pi_codex,
     pi_gateway,
@@ -25,6 +31,7 @@ from . import (
     pi_worker,
     report_library,
     transport,
+    views,
 )
 from .pi_models import PiDispatch, PiOperation, PiSession
 from .policy import AiError, canonical, digest, uid
@@ -38,7 +45,8 @@ class HealthCheckOptimizationTests(SimpleTestCase):
         health.clear_static_contract_cache()
 
     def test_static_contract_cache_reuses_within_ttl_and_invalidates_on_migration_change(self):
-        migration_state = [(42, 42)]
+        migration_state = [(42, "hash-a")]
+        migration_sqls = []
 
         class FakeCursor:
             def __enter__(self):
@@ -49,6 +57,8 @@ class HealthCheckOptimizationTests(SimpleTestCase):
 
             def execute(self, sql, params=None):
                 self._sql = sql
+                if "django_migrations" in sql:
+                    migration_sqls.append(sql)
 
             def fetchone(self):
                 if "pg_auth_members" in self._sql:
@@ -96,7 +106,11 @@ class HealthCheckOptimizationTests(SimpleTestCase):
             self.assertEqual(verify_static.call_count, 1)
 
             # New migration invalidates the cached static verification immediately.
-            migration_state[0] = (43, 43)
+            self.assertTrue(migration_sqls)
+            for sql in migration_sqls:
+                self.assertIn("COUNT(name)", sql)
+                self.assertNotIn("MAX(id)", sql)
+            migration_state[0] = (43, "hash-b")
             health.check()
             self.assertEqual(verify_static.call_count, 2)
 
@@ -134,9 +148,63 @@ class PiWorkerAndTransportTuningTests(SimpleTestCase):
         with patch.dict(os.environ, {"PI_WORKER_MAX_CONCURRENT_OPERATIONS": "0"}):
             with self.assertRaises(SystemExit):
                 pi_worker.concurrency_limit()
+        with patch.dict(os.environ, {"PI_WORKER_MAX_CONCURRENT_OPERATIONS": "not-an-int"}):
+            with self.assertRaises(SystemExit):
+                pi_worker.concurrency_limit()
 
     def test_socket_cancel_poll_interval_reduced_db_load(self):
         self.assertEqual(transport._CANCEL_WATCH_INTERVAL_SECONDS, 0.75)
+
+    def test_lightweight_write_excludes_external_http_actions(self):
+        rf = RequestFactory()
+        req_profile_test = rf.post("/internal/ai/space/profiles", data=json.dumps({"action": "test"}), content_type="application/json")
+        req_profile_save = rf.post("/internal/ai/space/profiles", data=json.dumps({"action": "create"}), content_type="application/json")
+        req_channel_send = rf.post("/internal/ai/channels", data=json.dumps({"action": "send"}), content_type="application/json")
+        req_channel_test = rf.post("/internal/ai/channels", data=json.dumps({"action": "test"}), content_type="application/json")
+        req_channel_save = rf.post("/internal/ai/channels", data=json.dumps({"action": "create"}), content_type="application/json")
+        self.assertFalse(views._is_lightweight_write(req_profile_test, "space/profiles"))
+        self.assertTrue(views._is_lightweight_write(req_profile_save, "space/profiles"))
+        self.assertFalse(views._is_lightweight_write(req_channel_send, "channels"))
+        self.assertFalse(views._is_lightweight_write(req_channel_test, "channels"))
+        self.assertTrue(views._is_lightweight_write(req_channel_save, "channels"))
+
+    def test_inventory_consumer_rejects_offset_limit_page_overflow(self):
+        with self.assertRaises(InventoryApiError):
+            inventory_consumers.validate_consumer_request({
+                "operation": "inventory_health",
+                "warehouse": None,
+                "category": None,
+                "status": None,
+                "query": None,
+                "limit": 10,
+                "offset": 100_000,
+            })
+        valid = inventory_consumers.validate_consumer_request({
+            "operation": "inventory_health",
+            "warehouse": None,
+            "category": None,
+            "status": None,
+            "query": None,
+            "limit": 20,
+            "offset": 100_000,
+        })
+        self.assertEqual(valid["offset"], 100_000)
+
+    def test_knowledge_fit_context_block_handles_non_verbatim_oversized_entry(self):
+        long_content = ("无关前缀信息" * 800) + "核心关键毛利率计算口径说明" + ("后续补充文本" * 800)
+        entry = SimpleNamespace(
+            id="k-oversized",
+            source_ref="doc/gross-margin",
+            title="毛利计算规范",
+            content=long_content,
+            tags_json="[]",
+            updated_at=timezone.now(),
+        )
+        # Query does NOT appear verbatim in content, forcing _fit_context_block to match via _terms(query)
+        fitted = knowledge._fit_context_block(entry, "核算 毛利率 口径", 600)
+        self.assertIsNotNone(fitted)
+        self.assertLessEqual(len(fitted), 600)
+        self.assertIn("毛利率", fitted)
 
 
 class DingTalkCacheOptimizationTests(SimpleTestCase):
@@ -194,6 +262,59 @@ class DingTalkCacheOptimizationTests(SimpleTestCase):
             dingtalk_transport._fetch_token("bot-key", "bot-secret")
             dingtalk_transport._fetch_token("bot-key", "bot-secret")
             self.assertEqual(req_mock.call_count, 2)
+
+    def test_dingtalk_keychain_decrypt_retries_once_on_invalid_tag(self):
+        old_key = b"\x11" * 32
+        new_key = b"\x22" * 32
+        nonce = b"\x33" * 12
+        config = {
+            "profile": "default",
+            "corpId": "dingcorp123",
+            "unifiedAppId": "app-id-1",
+            "robotCode": "robot-1",
+            "robotName": "测试机器人",
+        }
+        aad = canonical(dingtalk_bot_credentials.identity(config)).encode("utf-8")
+        plaintext = canonical({
+            "identity": dingtalk_bot_credentials.identity(config),
+            "appKey": "robot-1",
+            "appSecret": "sec-1",
+        }).encode("utf-8")
+        ciphertext = AESGCM(new_key).encrypt(nonce, plaintext, aad)
+        envelope = {
+            "version": 1,
+            "backend": "macos_keychain_aes256gcm",
+            "nonceBase64": base64.b64encode(nonce).decode("ascii"),
+            "ciphertextBase64": base64.b64encode(ciphertext).decode("ascii"),
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cred_path = Path(tmpdir).resolve() / "bot-creds.json"
+            cred_path.write_text(json.dumps(envelope), encoding="utf-8")
+            # Prime cache with stale old_key; rotation returns new_key after InvalidTag clears cache.
+            with patch.dict(os.environ, {"TERUISI_DINGTALK_BOT_CREDENTIALS": str(cred_path)}), \
+                    patch.object(dingtalk_bot_credentials.sys, "platform", "darwin"), \
+                    patch.object(dingtalk_bot_credentials, "_mac_master_key", side_effect=[old_key, new_key]) as key_mock:
+                app_key, app_secret = dingtalk_bot_credentials.read_credentials(config)
+                self.assertEqual((app_key, app_secret), ("robot-1", "sec-1"))
+                self.assertEqual(key_mock.call_count, 2)
+
+    def test_dingtalk_token_auth_error_detection(self):
+        err_401 = dingtalk_transport.DingTalkDeliveryError(
+            "unauthorized", "dingtalk_send_rejected", 503, {"transport": {"httpStatus": 401}},
+        )
+        err_code = dingtalk_transport.DingTalkDeliveryError(
+            "bad token", "dingtalk_send_rejected", 503, {"platformCode": "InvalidAccessToken"},
+        )
+        err_provider = transport.ProviderHttpError(401)
+        err_other = dingtalk_transport.DingTalkDeliveryError(
+            "rate limit", "dingtalk_send_rejected", 503, {"transport": {"httpStatus": 429}},
+        )
+        self.assertTrue(dingtalk_transport._is_token_auth_error(error=err_401))
+        self.assertTrue(dingtalk_transport._is_token_auth_error(error=err_code))
+        self.assertTrue(dingtalk_transport._is_token_auth_error(error=err_provider))
+        self.assertTrue(dingtalk_transport._is_token_auth_error(reply={"errcode": 40014}))
+        self.assertFalse(dingtalk_transport._is_token_auth_error(error=err_other))
+        self.assertFalse(dingtalk_transport._is_token_auth_error(reply={"errcode": 0}))
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -256,6 +377,37 @@ class UnifiedDispatchBudgetAndSkillBridgeTests(TestCase):
             self.assertFalse(
                 PiDispatch.objects.filter(operation=op, request_id="quota-blocked-round").exists()
             )
+
+            # pi_worker.bridge catches ai_chat_quota_exceeded and replies via gateway_response without raising/freezing.
+            dispatched = []
+            with patch.object(pi_worker, "runner_dispatch", side_effect=lambda *a, **kw: dispatched.append((a, kw))):
+                pi_worker.bridge(op, {"pendingGatewayRequests": [payload]}, engine="pi")
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0][0][1], "gateway_response")
+            self.assertEqual(dispatched[0][0][2]["response"], {"error": "ai_chat_quota_exceeded"})
+
+            # New prompt() call is also gated cleanly by dispatch_budget with 429.
+            sess_new = pi_service.create_session({"clientRequestId": uid("sess"), "engine": "pi"}, self.admin)["session"]
+            with self.assertRaises(AiError) as prompt_caught:
+                pi_service.prompt(
+                    sess_new["id"],
+                    {"clientRequestId": uid("prompt"), "message": "超额提问", "modelId": self.model.id},
+                    self.admin,
+                )
+            self.assertEqual((prompt_caught.exception.code, prompt_caught.exception.status), ("ai_chat_quota_exceeded", 429))
+
+    def test_pi_prompt_idempotent_replay_succeeds_even_after_skill_removed_or_quota_exhausted(self):
+        lib = report_library.snapshot()
+        default_skill_id = lib["config"]["skills"][0]["id"]
+        sess = pi_service.create_session({"clientRequestId": uid("sess"), "engine": "codex"}, self.admin)["session"]
+        req_id = uid("prompt-replay")
+        body = {"clientRequestId": req_id, "message": f"/skill:{default_skill_id} 复盘", "modelId": self.model.id}
+        first = pi_service.prompt(sess["id"], body, self.admin)
+        # Simulate skill validation failure + zero quota; idempotent replay MUST still succeed!
+        with patch.object(report_library, "validate_skill_mentions", side_effect=AiError("skill disabled", "invalid_request", 400)), \
+                patch.dict(os.environ, {"TERUISI_AI_DISPATCH_DAILY_LIMIT_GLOBAL": "1"}):
+            replayed = pi_service.prompt(sess["id"], body, self.admin)
+        self.assertEqual(replayed["operation"]["id"], first["operation"]["id"])
 
     def test_report_library_skill_mention_flows_into_pi_and_codex_main_thread(self):
         # Seed a real report_library revision with default skills (including shop-diagnosis).

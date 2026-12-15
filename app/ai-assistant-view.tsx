@@ -904,6 +904,7 @@ function AiAssistantView({
       adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, recovered.conversationId);
       pendingChatRequestRef.current = null;
       setRecoveryBlocked(false);
+      setLiveAnswer(null);
       setMessageDraft("");
       setMessages([]);
       setActiveConversationId(recovered.conversationId);
@@ -1034,7 +1035,7 @@ function AiAssistantView({
   };
 
   const addImages = async (files: File[]) => {
-    if (!files.length || !canChat || sending || preparingImages) return;
+    if (!files.length || !canChat || sending || stopping || preparingImages) return;
     setError("");
     setPreparingImages(true);
     try {
@@ -1227,8 +1228,11 @@ function AiAssistantView({
     } catch (reason) {
       if (!mountedRef.current) { clearTimeout(deltaTimer); return; }
       flushDelta();
+      if (stopWasRequested()) {
+        setLiveAnswer(current => current ? { ...current, stage: "正在保存停止请求…" } : null);
+        return;
+      }
       setLiveAnswer(current => current ? { ...current, incomplete: true, stage: "连接已结束" } : null);
-      if (stopWasRequested()) return;
       if (reason instanceof AiChatStreamError && shouldReleasePendingAiChatRequest(reason.code)) {
         pendingChatRequestRef.current = null;
         rememberPending(null);

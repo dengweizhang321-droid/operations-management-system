@@ -1376,12 +1376,17 @@ def _codex_model_worker(op, payload, concurrency):
     except BaseException captures it as this run's first_error.
     """
     from . import pi_gateway, pi_service as service
+    from .policy import AiError
     request_id = payload["requestId"]
     try:
         try:
             response = pi_gateway.execute(payload, secrets.token_hex(16))
         except service.PiWorkCanceled:
             return
+        except AiError as error:
+            if error.code != "ai_chat_quota_exceeded":
+                raise
+            response = {"status": 429, "contentType": "application/json", "json": {"error": error.code}}
         runner_dispatch(op, "gateway_response", {"requestId": request_id, "response": response}, request_id=request_id)
     finally:
         concurrency.release(request_id)
@@ -1439,6 +1444,14 @@ def bridge(op, result, *, engine="pi", concurrency=None):
             response = pi_gateway.execute(payload, secrets.token_hex(16))
         except service.PiWorkCanceled:
             return  # The next loop sends abort; it clears Runner's pending work.
+        except AiError as error:
+            if error.code != "ai_chat_quota_exceeded":
+                raise
+            response = (
+                {"status": 429, "contentType": "application/json", "json": {"error": error.code}}
+                if payload.get("kind") == "codex_model"
+                else {"error": error.code}
+            )
         runner_dispatch(op, "gateway_response", {"requestId": payload["requestId"], "response": response}, request_id=payload["requestId"])
 
 
@@ -2280,7 +2293,10 @@ def lifecycle_control(path, token, stopped):
 
 def concurrency_limit():
     """Bounded concurrency ceiling for active Pi/Codex operation threads."""
-    raw = int(os.getenv("PI_WORKER_MAX_CONCURRENT_OPERATIONS", "4"))
+    try:
+        raw = int(os.getenv("PI_WORKER_MAX_CONCURRENT_OPERATIONS", "4"))
+    except ValueError as error:
+        raise SystemExit("PI_WORKER_MAX_CONCURRENT_OPERATIONS must be an integer") from error
     if not 1 <= raw <= 32:
         raise SystemExit("PI_WORKER_MAX_CONCURRENT_OPERATIONS out of bounds")
     return raw

@@ -1230,6 +1230,12 @@ def _is_lightweight_write(request, path):
     if root in _LIGHTWEIGHT_WRITE_ROOTS:
         return True
     if path.startswith("space/") and not path.startswith("space/jobs"):
+        if path == "space/profiles" and request.method != "DELETE":
+            try:
+                if body(request).get("action") == "test":
+                    return False
+            except AiError:
+                return False
         return True
     if path.startswith("pi/") and path != "pi/gateway" and not path.endswith("/skill-candidates/distill"):
         return True
@@ -1240,7 +1246,7 @@ def _is_lightweight_write(request, path):
             payload = body(request)
         except AiError:
             return False
-        return payload.get("action") != "test"
+        return payload.get("action") not in {"test", "send"}
     return False
 
 

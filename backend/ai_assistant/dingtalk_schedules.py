@@ -240,7 +240,7 @@ def _admit_due_schedules(now):
     due_rows = list(
         m.AiDingTalkSchedule.objects.select_for_update()
         .filter(enabled=True, next_run_at__lte=now)
-        .order_by("next_run_at", "id")[:20]
+        .order_by("next_run_at", "id")[:100]
     )
     admitted_denied = False
     for row in due_rows:
@@ -290,7 +290,7 @@ def step(config_reader, sender, media_sender=None):
     with mutation():
         now = timezone.now()
         admitted_denied = _admit_due_schedules(now)
-        run = m.AiDingTalkScheduleRun.objects.select_for_update().filter(status="queued").order_by("created_at").first()
+        run = m.AiDingTalkScheduleRun.objects.select_for_update().filter(status="queued").order_by("created_at", "id").first()
         if run:
             admitted_on_time = (
                 run.created_at is not None

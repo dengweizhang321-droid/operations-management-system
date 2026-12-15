@@ -260,9 +260,10 @@ export default function AiArtifactCanvas({
     if (payload.kind !== "table") return;
     const { title, columns, rows } = payload.artifact;
     const bytes = buildExcelWorkbookBytes(columns, rows, title || "数据产物");
+    const safeBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     const safeName = (title || "数据产物").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40);
     downloadBlob(
-      bytes.buffer as ArrayBuffer,
+      safeBuffer,
       `${safeName}.xlsx`,
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     );

@@ -146,9 +146,11 @@ def build_django_env(process_role: str) -> dict[str, str]:
             if mac_tools not in sys.path:
                 sys.path.insert(0, mac_tools)
             import ai_runtime  # noqa: E402
-            env.update(ai_runtime.django_env("ai_writer"))
+            # DingTalk workers only need AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST; use ai_reader
+            # so Pi/Pandas HMAC keys are not exposed or coupled to DingTalk startup.
+            env.update(ai_runtime.django_env("ai_reader"))
         except Exception as exc:
-            print(f"钉钉服务读取 AI 运行时配置失败，保持基础白名单：{type(exc).__name__}: {exc}", flush=True)
+            print(f"钉钉服务读取 AI 运行时配置失败，保持基础白名单：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     elif process_role == "workflow_writer":
         wf_epoch, wf_cutover = load_authority("workflow_write_authority")
         op_epoch, op_cutover = load_authority("workflow_operations_write_authority")
