@@ -70,6 +70,29 @@ class DatasetTests(TestCase):
         with self.assertRaises(AiError):
             pi_exports.consumer({**query, "codexReference": False}, self.actor, "check")
 
+    def test_reuse_rechecks_manifest_selection_and_worker_switch(self):
+        from . import codex_artifacts, pi_service
+        self.begin()
+        with patch.object(pi_exports.datasets, "query", side_effect=sample):
+            row = self.start(cd.PRODUCT)
+            pi_exports.perform(row)
+            row.refresh_from_db()
+        session = row.operation.session
+        keys = [row.file_id]
+        self.assertEqual(codex_artifacts.check_inputs(session, None, keys, codex=True, v2=True), keys)
+        with patch.dict(os.environ, AI_CODEX_DATASET_ENABLED="false"):
+            with self.assertRaises(AiError):
+                pi_service.download(row.file_id, self.actor, content=True, codex_input=True)
+            self.assertIn("base64", pi_service.download(row.file_id, self.actor, content=True))
+        original = session.selection_json
+        session.selection_json = canonical({"platform": "京东", "shop": "另一家店"})
+        with self.assertRaises(AiError):
+            codex_artifacts.check_inputs(session, None, keys, codex=True, v2=True)
+        session.selection_json = original
+        PiExport.objects.filter(pk=row.id).update(manifest_json="{}")
+        with self.assertRaises(AiError):
+            pi_service.download(row.file_id, self.actor, content=True, codex_input=True)
+
     def test_missing_or_duplicated(self):
         req = dict(dataset=cd.AD, collection="daily", query=QUERY, columns=cd.projection(cd.AD, "daily", QUERY, None))
         for change in ({"sourceRevision": None}, {"units": {}}, {"dataCutoffDate": None},

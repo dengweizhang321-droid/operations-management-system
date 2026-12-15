@@ -959,7 +959,7 @@ def upload(session_id, payload, principal):
         return {"file": file_record(save_file(session, None, key, payload["fileName"], payload["mimeType"], raw, request_binding=binding))}
 
 
-def download(file_id, principal, *, content=False, params=None):
+def download(file_id, principal, *, content=False, params=None, codex_input=False):
     params = params or {}
     if identifier(file_id).startswith("codex-art-"):
         from . import codex_artifacts
@@ -973,6 +973,9 @@ def download(file_id, principal, *, content=False, params=None):
     hidden = session.status == "frozen" and not pi_retirement.viewable(session, principal)
     if hidden or session.generation != f.generation or not scope_covers(principal.scope, f.scope_json):
         raise AiError("文件不在当前授权范围", "not_found", 404)
+    if codex_input and f.direction == "export":
+        from .codex_dataset import check_reuse
+        check_reuse(f, session)
     if not content:
         return {"file": file_record(f)}
     raw = bytes(f.payload)

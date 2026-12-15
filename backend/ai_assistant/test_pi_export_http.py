@@ -121,6 +121,34 @@ class PiExportHttpTests(TransactionTestCase):
         self.assertTrue(result["ok"], result)
         return result["data"]
 
+    @patch.dict(os.environ, AI_CODEX_DATASET_ENABLED="true")
+    def test_codex_signed_daily_comparison_and_status(self):
+        from .test_codex_dataset import QUERY, sample
+        from . import codex_dataset as cd
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses"})
+        self.model.save(update_fields=["generation_options_json"])
+        sid = service.create_session({"clientRequestId": "codex-http", "engine": "codex",
+            "shopSelection": {"platform": QUERY["platform"], "shop": QUERY["shop"]}}, self.actor)["session"]["id"]
+        service.prompt(sid, {"clientRequestId": "codex-http-prompt", "message": "合成对账",
+                             "modelId": self.model.id}, self.actor)
+        self.op = worker.claim()
+        self.assertEqual(self.op.session_id, sid)
+        ids = []
+        for dataset in (cd.PRODUCT, cd.AD):
+            args = {"dataset": dataset, "queryJson": canonical(QUERY), "collection": "daily"}
+            started = self.tool("request_codex_dataset", args, "start-"+dataset)
+            self.assertTrue(started["ok"], started)
+            ids.append(started["data"]["exportId"])
+            pending = self.tool("check_codex_dataset", {"exportId": ids[-1]}, "poll-"+dataset)
+            self.assertEqual(pending["data"]["status"], "queued")
+            with patch.object(pi_exports.datasets, "query", side_effect=sample):
+                pi_exports.perform(pi_exports.claim())
+        compared = self.tool("check_codex_dataset", {"exportId":ids[0], "compareExportId":ids[1]}, "compare")
+        self.assertTrue(compared["ok"], compared)
+        self.assertEqual(compared["data"]["reconciliation"]["totals"],
+                         {"transactionAmountCents": 400, "spendCents": 42})
+        self.assertNotIn("payload", compared["data"]["file"])
+
     def test_two_datasets_keep_parent_and_distinct_stable_write_receipts(self):
         first = self.start("pi_netshop_product_daily", "start-product")
         self.assertTrue(first["ok"], first)

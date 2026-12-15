@@ -327,10 +327,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const messageBody = useRef<HTMLDivElement>(null);
   const lastAnswer = useRef<HTMLElement>(null);
   const pinned = useRef(true);
+  const lastPinnedTop = useRef(0);
   const pointerScrolling = useRef(false);
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
-  useEffect(() => { pinned.current = true; }, [sessionId]);
+  useEffect(() => { pinned.current = true; lastPinnedTop.current = 0; }, [sessionId]);
   // B3: append a Chat handoff to whatever draft is already there (never
   // overwrite it), then let the caller clear handoffTask -- that is what
   // stops this effect from re-applying the same handoff, including across a
@@ -347,7 +348,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const body = messageBody.current;
     if (!body) return;
     const observer = new ResizeObserver(() => {
-      if (pinned.current && scroll.current?.clientHeight) scroll.current.scrollTop = scroll.current.scrollHeight;
+      if (pinned.current && scroll.current?.clientHeight) {
+        scroll.current.scrollTop = scroll.current.scrollHeight;
+        lastPinnedTop.current = scroll.current.scrollTop;
+      }
     });
     observer.observe(body);
     return () => observer.disconnect();
@@ -1368,8 +1372,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           onPointerDown={() => { pointerScrolling.current = true; }} onPointerUp={() => { pointerScrolling.current = false; }} onPointerCancel={() => { pointerScrolling.current = false; }} onPointerLeave={() => { pointerScrolling.current = false; }}
           onKeyDown={event => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) pinned.current = false; if (event.key === "End") pinned.current = true; }}
           onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
-              pinned.current = true; setShowReturn(false); setUnseen(false);
-            } else if (pointerScrolling.current || isCodexSession) { pinned.current = false; setShowReturn(isCodexSession); } } }}><div className="ai-workbench-messages" ref={messageBody}>
+              pinned.current = true; lastPinnedTop.current = element.scrollTop; setShowReturn(false); setUnseen(false);
+            } else if (pointerScrolling.current || (isCodexSession && (!pinned.current || element.scrollTop < lastPinnedTop.current - 1))) {
+              // A delayed bottom-scroll event can arrive after another chunk
+              // expands the answer. Only detach on movement away from the tail.
+              pinned.current = false; setShowReturn(isCodexSession);
+            } } }}><div className="ai-workbench-messages" ref={messageBody}>
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
           {isCodexSession && detail ? <>

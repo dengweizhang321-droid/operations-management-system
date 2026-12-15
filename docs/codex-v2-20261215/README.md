@@ -2,6 +2,8 @@
 
 2026 年 12 月 15 日　基线 `ae738dd`　开发分支 `codex/codex-v2-core-1215`
 
+最新进展见[第二轮施工与验证](round2.md)。下文保留第一轮记录，后续改动和验收状态以第二轮为准。
+
 当前交付为集成候选版。对话、文件、运行器三个工作树分别开发，由主工作树集成网关、校验进程、数据集和跨端检查。未合入主线，未操作生产数据库、服务和发布配置。本文按反审版 32 项、基础能力 B01–B10 和验收 01–26 记录范围。完成代码接入的功能仍需按实际运行环境验收。
 
 ## 已接入的处理路径
@@ -57,6 +59,6 @@
 
 1. 上线操作另按项目授权流程执行。先核实数据库、WAL、全量备份窗口和恢复空间，准备 0094 正向迁移与兼容读取。逻辑上限为每会话 512 MiB、每账号 2 GiB、全局 10 GiB。仅清理超过 24 小时的未封存上传，历史成品无自动淘汰，持续增长需另定保留策略。
 2. 对话订阅由 Worker 的 `AI_CODEX_STREAM_ENABLED=true` 控制。实测单进程预算、网关并发和 P95 后再扩大使用。出现超时可直接关闭，按旧轮询及事件游标续读。
-3. 先构建协议 2 的运行器和[独立转换镜像](../../containers/codex-preview/Dockerfile)。独立校验进程需要 AI writer 角色、可用的本用户 rootless Linux Docker 套接字和固定镜像 ID。入口为 `python backend/manage.py codex_validate --docker <绝对路径> --socket <套接字> --image <sha256镜像ID>`。单件 2 核、2 GiB、128 个进程、临时区 512 MiB、执行上限 90 秒。该进程尚未接入 Mac 启动编排，不能仅开启写开关。
+3. 先构建协议 2 的运行器和[独立转换镜像](../../containers/codex-preview/Dockerfile)。独立校验进程需要 AI writer 角色、可用的本用户 rootless Linux Docker 套接字和固定镜像 ID。入口为 `python backend/manage.py codex_validate --docker <绝对路径> --socket <套接字> --image <sha256镜像ID>`。单件 2 核、2 GiB、128 个进程、临时区 512 MiB、执行上限 90 秒。[第二轮已接入 Mac 编排](round2.md)，实际镜像待验证。
 4. 转换、容量及实机验证满足条件后，AI writer 和 Pi worker 对齐 `TERUISI_CODEX_ARTIFACT_WRITE=true`。数据集另用 `AI_CODEX_DATASET_ENABLED=true`，完成授权和完整性验收后单独开放。普通办公小样不依赖数据集功能。
 5. 回退先停止新提交，处理在途文件，关闭数据集及分片写入。保留兼容下载、0094 和已封存原件，禁止直接回到仅读旧表的版本。停写后可查看和下载新文件，暂停向运行器引用分片文件。

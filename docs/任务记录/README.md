@@ -1,6 +1,6 @@
 # 任务记录目录
 
-[AI 助理 Codex 对话与文件交付](../codex-v2-20261215/README.md)
+[AI 助理 Codex 对话与文件交付](../codex-v2-20261215/README.md) · [第二轮施工与验证](../codex-v2-20261215/round2.md)
 
 [Mac 智能体执行网关与启动检查](../mac-pi-gateway-20261214/README.md)
 

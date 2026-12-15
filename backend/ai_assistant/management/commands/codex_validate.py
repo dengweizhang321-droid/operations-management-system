@@ -1,4 +1,5 @@
 """Consume sealed Codex objects on a dedicated ai_writer, never a web thread."""
+import io
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import signal
 import tempfile
 import time
 import uuid
+import zipfile
 from pathlib import Path
 
 from django.conf import settings
@@ -15,6 +17,26 @@ from django.db import close_old_connections
 
 from pandas_runner.server import Broker
 from ai_assistant import codex_artifacts
+
+
+def probe_document():
+    """A self-contained, synthetic DOCX exercises both OOXML parsing and LibreOffice."""
+    package = "http://schemas.openxmlformats.org/package/2006/"
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, "w") as doc:
+        doc.writestr("[Content_Types].xml",
+            f'<Types xmlns="{package}content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'wordprocessingml.document.main+xml"/></Types>')
+        doc.writestr("_rels/.rels",
+            f'<Relationships xmlns="{package}relationships"><Relationship Id="rId1" '
+            f'Type="{office}/officeDocument" Target="word/document.xml"/></Relationships>')
+        doc.writestr("word/document.xml",
+            f'<w:document xmlns:w="{word}"><w:body><w:p><w:r><w:t>中文预览 123</w:t></w:r></w:p></w:body></w:document>')
+    return result.getvalue()
 
 
 class Converter:
@@ -133,7 +155,8 @@ class Command(BaseCommand):
         if options["probe"]:
             with tempfile.TemporaryDirectory() as state:
                 converter = Converter(options["docker"], options["socket"], options["image"], state, lima=lima)
-                if converter.run("probe.txt", b"codex-preview") != ("", None, ""):
+                result = converter.run("probe.docx", probe_document())
+                if not result or result[0] != "application/pdf" or not (result[1] or b"").startswith(b"%PDF-"):
                     raise CommandError("预览转换通道自检失败")
             self.stdout.write("preview_ready")
             return

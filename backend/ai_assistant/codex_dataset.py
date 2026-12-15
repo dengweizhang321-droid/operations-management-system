@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 import hashlib
 import json
+import os
 
 from .policy import AiError, canonical, digest
 from .pi_selection import DATASETS
@@ -156,6 +157,32 @@ def receipt(row, file, op):
             and m.get("fields") == req.get("columns") and m.get("dataCutoffDate") and m.get("pageProvenanceSha256")
             and m.get("domainRevisions") and m["domainRevisions"][0] and m.get("sha256") == file.sha256)
     return m
+
+
+def check_reuse(file, session):
+    """Recheck the original receipt when an explicit reference crosses turns.
+
+    Do not call principal_for_work on the completed source operation. The
+    current request already checked the actor and scope on the live session.
+    """
+    from . import pi_selection
+    from .pi_models import PiExport
+    if os.getenv("AI_CODEX_DATASET_ENABLED") != "true":
+        raise AiError("数据集交接已停用，不能继续引用", "access_denied", 403)
+    row = PiExport.objects.select_related("operation__session").filter(
+        operation_id=file.operation_id, file_id=file.pk).first()
+    require(row and row.operation.session_id == session.id and session.owner_email == file.owner_email
+            and session.generation == file.generation and session.actor_role == row.operation.actor_role
+            and session.scope_json == file.scope_json and session.actor_role in ("admin", "operator", "analyst")
+            and json.loads(row.operation.payload_json).get("engine") == "codex",
+            "原数据集已离开当前授权范围")
+    manifest = receipt(row, file, row.operation)
+    req = json.loads(row.query_json)
+    selection = pi_selection.for_operation(row.operation)
+    require(req.get("codexReference") is True and canonical(selection) == session.selection_json
+            and projection(req["dataset"], req["collection"], req["query"], req["columns"]) == req["columns"]
+            and pi_selection.validate_dataset(req["dataset"], req["query"], selection) == req["query"]
+            and manifest["query"] == req["query"], "数据集字段或门店约束已变化")
 
 
 def reconcile(pair):

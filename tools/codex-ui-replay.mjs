@@ -152,6 +152,9 @@ try {
   const scroller=p.locator(".ai-pi .ai-workbench-scroll");
   const bottom=()=>scroller.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight);
   await p.waitForFunction(()=>document.body.textContent.includes("全文结束"));
+  // Text insertion precedes the browser ResizeObserver delivery. Check the
+  // first frame after that layout pass, without forcing the scroll position.
+  await p.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
   assert.ok(await bottom()<80,"initial restore not pinned");
   await turn(1).getByText("复制 Markdown",{exact:true}).click();
   assert.equal(await p.evaluate(()=>window.copied),message);

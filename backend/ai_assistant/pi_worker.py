@@ -1942,7 +1942,7 @@ def perform(op, stopped=None):
                 raise AiError("已在派发前取消", "pi_canceled_before_prompt", 409) from error
         else:
             for file_id in payload["fileIds"]:
-                data = service.download(file_id, principal, content=True)
+                data = service.download(file_id, principal, content=True, codex_input=engine == "codex")
                 files.append({"id": file_id, "sizeBytes": PiFile.objects.values_list("size_bytes", flat=True).get(pk=file_id), **data})
         from .pi_native import handoff_file
         for handoff_id in payload.get("handoffIds", []):

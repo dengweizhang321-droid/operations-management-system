@@ -156,6 +156,9 @@ def check_inputs(session, scope, ids, *, codex, v2):
         if (not row or not scope_covers(scope, row.scope_json)
                 or row.direction == "export" and json.loads(row.manifest_json).get("complete") is not True):
             raise AiError("文件不在本轮授权范围", "access_denied", 403)
+        if codex and row.direction == "export":
+            from .codex_dataset import check_reuse
+            check_reuse(row, session)
         if getattr(row, "validation_status", "passed") != "passed":
             raise AiError("附件尚未通过校验", "conflict", 409)
         total += row.size_bytes
@@ -538,7 +541,7 @@ def send_inputs(op, ids):
                 raise AiError("附件未通过校验", "conflict", 409)
             parts = _parts(row)
         else:
-            raw = base64.b64decode(service.download(file_id, principal, content=True)["base64"], validate=True)
+            raw = base64.b64decode(service.download(file_id, principal, content=True, codex_input=True)["base64"], validate=True)
             parts = (raw[i:i+PART] for i in range(0, len(raw), PART))
         for index, data in enumerate(parts):
             service.principal_for_work(op)
