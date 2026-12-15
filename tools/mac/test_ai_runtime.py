@@ -277,5 +277,52 @@ class StopOrderTests(RuntimeTestCase):
         self.assertIsNone(self.rt.tunnel_owned())
 
 
+class CodexPreviewTests(RuntimeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.rt.ensure_private_tree()
+        self.image = "sha256:" + "f"*64
+        self.settings = {"version": 1, "previewImage": self.image, "write": True, "datasets": False}
+
+    def test_off_by_default_and_drain_only_after_writes_stop(self):
+        self.assertEqual(self.rt.codex_env(), {})
+        self.rt.publish_json(self.rt.CODEX_SETTINGS, self.settings)
+        env = self.rt.codex_env()
+        self.assertEqual(env["TERUISI_CODEX_ARTIFACT_WRITE"], "true")
+        self.assertEqual(env["AI_CODEX_DATASET_ENABLED"], "false")
+        self.assertNotIn("TERUISI_CODEX_PREVIEW_IMAGE", self.rt.django_env("ai_reader"))
+        self.rt.replace_json(self.rt.CODEX_SETTINGS, dict(self.settings, write=False))
+        env = self.rt.codex_env()
+        self.assertEqual(env["TERUISI_CODEX_ARTIFACT_WRITE"], "false")
+        self.assertEqual(env["TERUISI_CODEX_PREVIEW_IMAGE"], self.image)
+
+    def test_invalid_config_cannot_enable(self):
+        for change in ({"write": "true"}, {"previewImage": "demo:latest"}, {"previewImage": None},
+                       {"socket": "/tmp/socket"}, {"datasets": 1}):
+            self.rt.replace_json(self.rt.CODEX_SETTINGS, dict(self.settings, **change))
+            with self.assertRaises(ValueError):
+                self.rt.codex_env()
+
+    def test_probe_failure_never_launches_consumer(self):
+        self.rt.publish_json(self.rt.CODEX_SETTINGS, self.settings)
+        env = {**self.rt.codex_env(), "TERUISI_DJANGO_PROCESS_ROLE": "ai_writer"}
+        with patch.object(self.rt.subprocess, "run", return_value=FakeCompleted(returncode=1)) as run, \
+             patch.object(self.rt.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(ValueError, "probe_failed"):
+                self.rt.ensure_preview("/test/python", env, self.rt.RUN)
+            self.assertEqual(run.call_args.args[0][-4:], ["--lima", "--image", self.image, "--probe"])
+            start.assert_not_called()
+
+    def test_heartbeat_binds_process_and_image(self):
+        marker = self.rt.PREVIEW_READY
+        self.rt.publish_json(marker, [321, self.image])
+        self.assertFalse(self.rt.preview_ready({"pid": 321, "image": "old"}))
+        self.assertFalse(self.rt.preview_ready({"pid": 322, "image": self.image}))
+        receipt = {"pid": 321, "image": self.image}
+        self.assertTrue(self.rt.preview_ready(receipt))
+        os.utime(marker, (1, 1))
+        self.assertFalse(self.rt.preview_ready(receipt))
+
+
 if __name__ == "__main__":
     unittest.main()

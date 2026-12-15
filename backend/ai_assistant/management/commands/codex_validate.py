@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import sys
+import signal
 import tempfile
 import time
 import uuid
@@ -18,21 +20,34 @@ from ai_assistant import codex_artifacts
 class Converter:
     # The existing rootless broker's bounded, two-pipe CLI transport. No pandas
     # protocol, job code, database credentials, home directory or network access.
-    command = Broker.command
     label = "teruisi.codex-preview=v1"
 
-    def __init__(self, docker, socket, image, state):
-        if not (docker.is_absolute() and docker.is_file() and socket.is_absolute()
-                and socket.is_socket() and socket.stat().st_uid == os.getuid()
-                and re.fullmatch("sha256:[0-9a-f]{64}", image)):
-            raise CommandError("请提供受控 Docker 路径、本用户的 rootless 套接字和固定镜像 ID")
+    def command(self, args, **limits):
+        if self.lima:
+            args = self.lima.user_argv(["/usr/bin/docker", *args], docker=True)[1:]
+            limits.setdefault("timeout", 10)
+        return Broker.command(self, args, **limits)
+
+    def __init__(self, docker, socket, image, state, *, lima=None):
         self.image = image
-        self.docker = str(docker)
-        self.env = {"DOCKER_HOST": "unix://" + str(socket), "DOCKER_CONFIG": state, "PATH": "/usr/bin:/bin"}
+        self.lima = lima
+        if not re.fullmatch("sha256:[0-9a-f]{64}", image):
+            raise CommandError("请提供固定镜像 ID")
+        if lima:
+            # Fixed argv from Lima.user_argv. Never forward Django secrets,
+            # original filenames, host directories, or a Docker socket.
+            self.docker = lima.limactl
+            self.env = lima.host_env()
+        else:
+            if not (docker and socket and docker.is_absolute() and docker.is_file() and socket.is_absolute()
+                    and socket.is_socket() and socket.stat().st_uid == os.getuid()):
+                raise CommandError("请提供受控 Docker 路径和本用户的 rootless 套接字")
+            self.docker = str(docker)
+            self.env = {"DOCKER_HOST": "unix://" + str(socket), "DOCKER_CONFIG": state, "PATH": "/usr/bin:/bin"}
         info = json.loads(self.command(["info", "--format", "{{json .}}"], maximum=128000))
         security = " ".join(info.get("SecurityOptions", []))
         if (info.get("OSType") != "linux" or "rootless" not in security or "seccomp" not in security
-                or info.get("CgroupVersion") != "2"
+                or info.get("CgroupVersion") != "2" or info.get("CgroupDriver") != "systemd"
                 or any(info.get(k) is not True for k in ("MemoryLimit", "SwapLimit", "PidsLimit", "CpuCfsQuota"))):
             raise CommandError("预览运行时缺少 rootless 隔离或资源限额")
         meta = json.loads(self.command(["image", "inspect", image], maximum=128000))[0]
@@ -93,8 +108,10 @@ class Command(BaseCommand):
     help = "在独立进程逐件校验 Codex 文件并持久化办公预览"
 
     def add_arguments(self, parser):
-        parser.add_argument("--docker", type=Path, required=True)
-        parser.add_argument("--socket", type=Path, required=True)
+        parser.add_argument("--docker", type=Path)
+        parser.add_argument("--socket", type=Path)
+        parser.add_argument("--lima", action="store_true")
+        parser.add_argument("--probe", action="store_true")
         parser.add_argument("--image", required=True)
         parser.add_argument("--once", action="store_true")
 
@@ -105,10 +122,39 @@ class Command(BaseCommand):
             raise CommandError("校验服务需要本机 Unix 套接字")
         if settings.DJANGO_PROCESS_ROLE not in {"development", "ai_writer"}:
             raise CommandError("仅 AI writer 可领取校验任务")
+        lima = None
+        if options["lima"]:
+            if options["docker"] or options["socket"]:
+                raise CommandError("Lima 使用虚拟机内固定的 Docker 入口")
+            sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools" / "mac"))
+            from lima_control import Lima
+            lima = Lima()
+
+        if options["probe"]:
+            with tempfile.TemporaryDirectory() as state:
+                converter = Converter(options["docker"], options["socket"], options["image"], state, lima=lima)
+                if converter.run("probe.txt", b"codex-preview") != ("", None, ""):
+                    raise CommandError("预览转换通道自检失败")
+            self.stdout.write("preview_ready")
+            return
+        stopping = False
+
+        def drain(*_args):
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGTERM, drain)
         with tempfile.TemporaryDirectory() as state, open(Path.home() / ".codex-preview.lock", "ab") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            converter = Converter(options["docker"], options["socket"], options["image"], state)
-            while True:
+            converter = Converter(options["docker"], options["socket"], options["image"], state, lima=lima)
+            marker = os.getenv("TERUISI_CODEX_PREVIEW_HEARTBEAT")
+            if marker and os.getenv("TERUISI_CODEX_PREVIEW_IMAGE") != options["image"]:
+                raise CommandError("转换镜像与运行配置不一致")
+            renew = 0
+            while not stopping:
+                if marker and time.monotonic() >= renew:
+                    codex_artifacts.mark_ready(Path(marker), options["image"])
+                    renew = time.monotonic() + 10
                 close_old_connections()
                 claimed = codex_artifacts.claim_validation()
                 if claimed:
@@ -126,7 +172,9 @@ class Command(BaseCommand):
                                                  "durationMs": round((time.monotonic() - started) * 1000)}))
                     del raw, preview, result
                 if options["once"]:
-                    return
+                    break
                 if not claimed:
                     time.sleep(1)
                 del claimed
+            if marker:
+                Path(marker).unlink(missing_ok=True)

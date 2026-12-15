@@ -38,7 +38,9 @@ export async function codexStream(request: Request, principal: AppPrincipal, url
   async function read() {
     // Stagger bursts locally without occupying a Waitress thread. A request
     // owns its timer (never await another workerd request's pending promise).
-    const until = Date.now() + 125;
+    // The first signed read can pay Django's lazy import cost, especially
+    // when eight tabs arrive together. Renewals keep the short queue budget.
+    const until = Date.now() + (count === 0 ? 350 : 125);
     while (reading >= 3 && !released && Date.now() < until) {
       await new Promise(resolve => setTimeout(resolve, 12));
     }

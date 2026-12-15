@@ -10,6 +10,9 @@ import hashlib
 import json
 import os
 import re
+import time
+import tempfile
+from pathlib import Path
 
 from django.db.models import F, Q, Sum
 from django.utils import timezone
@@ -44,6 +47,33 @@ ALIASES = {
 
 def enabled():
     return os.environ.get("TERUISI_CODEX_ARTIFACT_WRITE") == "true"
+
+
+def mark_ready(path, image):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        stream.write(json.dumps([os.getpid(), image]).encode("ascii"))
+    os.replace(stream.name, path)
+
+
+def require_converter():
+    # A Mac writer must see its own managed converter. A missing consumer
+    # must not silently send new files through the legacy protocol instead.
+    path = os.getenv("TERUISI_CODEX_PREVIEW_HEARTBEAT")
+    if not path:
+        return
+    try:
+        marker = Path(path)
+        info = marker.lstat()
+        if (not marker.is_symlink() and marker.is_file() and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and info.st_size <= 256
+                and 0 <= time.time() - info.st_mtime <= 150):
+            pid, image = json.loads(marker.read_bytes())
+            if type(pid) is int and pid > 1 and image and image == os.getenv("TERUISI_CODEX_PREVIEW_IMAGE"):
+                os.kill(pid, 0)
+                return
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+    raise AiError("文件校验服务尚未就绪，已暂停新任务。请稍后重试", "codex_artifacts_unavailable", 503)
 
 
 def _allow_write():
@@ -110,6 +140,8 @@ def listing(session_id, params, principal):
 
 
 def check_inputs(session, scope, ids, *, codex, v2):
+    if codex and v2:
+        require_converter()
     keys = [identifier(value) for value in ids]
     if not keys:
         return []
@@ -219,6 +251,7 @@ def _receipt(row):
 
 def reserve(session_id, payload, principal):
     _allow_write()
+    require_converter()
     shape = {"clientRequestId", "fileName", "mimeType", "sizeBytes", "sha256"}
     fields(payload, shape, shape)
     key = identifier(payload["clientRequestId"])
@@ -322,6 +355,7 @@ def _seal(row, session, *, queue_full=False):
 
 def seal(file_id, principal):
     _allow_write()
+    require_converter()
     row, _ = _authorized(file_id, principal, upload=True)
     if row.validation_status == "uploading":
         for _ in _parts(row):
@@ -375,6 +409,10 @@ def _can_validate(row, session):
 
 def claim_validation():
     """Claim one file. Decompression/conversion runs outside the write lock."""
+    # Most polls are idle. Avoid the AI domain write lock in that case.
+    if not (CodexArtifact.objects.filter(validation_status__in=("pending", "processing")).exists()
+            or _expired().exists()):
+        return None
     with mutation():
         now = timezone.now()
         _expire_uploads()

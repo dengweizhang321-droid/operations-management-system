@@ -51,6 +51,9 @@ PANDAS_CONFIG = CONFIG / "pandas-sandbox.json"
 PANDAS_KEY = SECRETS / "pandas-sandbox.key"
 PANDAS_INTENT = CONFIG / "pandas-prepare-intent.json"
 SETTINGS = CONFIG / "ai-settings.json"
+CODEX_SETTINGS = CONFIG / "codex-v2.json"
+PREVIEW_RECEIPT = RUN / "codex-preview.json"
+PREVIEW_READY = RUN / "codex-preview-ready.json"
 TUNNEL_RECEIPT = RUN / "gateway-tunnel.json"
 PI_WORKER_RECEIPT = RUN / "pi-worker.json"
 PI_WORKER_CONTROL = RUN / "pi-worker.control.json"
@@ -134,6 +137,28 @@ def pandas_configured():
 
 # ---------------------------------------------------------------- Django env
 
+def codex_env():
+    """Opt-in per installation. No image tag, CLI path, host or URL in operator settings."""
+    if not CODEX_SETTINGS.exists():
+        return {}
+    cfg = json.loads(private_file(CODEX_SETTINGS).read_bytes())
+    if (not isinstance(cfg, dict) or set(cfg) != {"version", "previewImage", "write", "datasets"}
+            or type(cfg["version"]) is not int or cfg["version"] != 1
+            or type(cfg["write"]) is not bool or type(cfg["datasets"]) is not bool):
+        raise ValueError("invalid_codex_settings")
+    image = cfg["previewImage"]
+    # The consumer can continue draining sealed files after writes are disabled.
+    if image is not None and (not isinstance(image, str) or not re.fullmatch("sha256:[a-f0-9]{64}", image)):
+        raise ValueError("fixed_codex_preview_image_required")
+    if cfg["write"] and not image:
+        raise ValueError("codex_preview_image_required")
+    env = {"TERUISI_CODEX_ARTIFACT_WRITE": str(cfg["write"]).lower(),
+           "AI_CODEX_DATASET_ENABLED": str(cfg["datasets"]).lower()}
+    if image:
+        env.update(TERUISI_CODEX_PREVIEW_IMAGE=image, TERUISI_CODEX_PREVIEW_HEARTBEAT=str(PREVIEW_READY))
+    return env
+
+
 def django_env(role):
     """Extra environment for the AI services. Paths and identities only."""
     if role not in {"ai_reader", "ai_writer"}:
@@ -142,6 +167,8 @@ def django_env(role):
     if role == "ai_writer":
         pi = pi_configured()
         pandas = pandas_configured()
+        if pi:
+            env.update(codex_env())
         env.update({
             "PI_RUNNER_HMAC_KEY_FILE": str(PI_KEY) if pi else "",
             "PI_RUNNER_HMAC_SECRET": "",
@@ -433,6 +460,8 @@ def stop(lima):
     """The Pi worker must already be stopped by the service stack."""
     if pi_worker_owned():
         raise ValueError("stop_pi_worker_first")
+    if preview_owned():
+        raise ValueError("stop_codex_preview_first")
     result = {}
     if pi_configured():
         result["pi"] = lima_control.pi_control("stop", PI_CONFIG, PI_KEY, lima)
@@ -446,7 +475,7 @@ def status(lima):
     state = lima.status()
     result = {"vm": state.get("status") if state else "missing", "piConfigured": bool(pi_configured()),
               "pandasConfigured": bool(pandas_configured()), "tunnel": bool(tunnel_owned()),
-              "piWorker": bool(pi_worker_owned()),
+              "piWorker": bool(pi_worker_owned()), "codexPreview": bool(preview_owned()),
               "modelOriginAllowlist": read_settings()["modelOriginAllowlist"]}
     if result["piConfigured"]:
         try:
@@ -459,6 +488,73 @@ def status(lima):
         except (OSError, ValueError) as error:
             result["pandasProbe"] = {"error": type(error).__name__}
     return result
+
+
+# ---------------------------------------------------------------- Codex validation worker
+
+def preview_owned():
+    if PREVIEW_RECEIPT.exists():
+        receipt = json.loads(private_file(PREVIEW_RECEIPT).read_bytes())
+        if _owned(receipt):
+            return receipt
+    return None
+
+
+def preview_ready(receipt):
+    if not receipt or not PREVIEW_READY.exists():
+        return False
+    marker = private_file(PREVIEW_READY)
+    return (0 <= time.time() - marker.stat().st_mtime <= 150
+            and json.loads(marker.read_bytes()) == [receipt["pid"], receipt["image"]])
+
+
+def stop_preview(timeout=160):
+    receipt = preview_owned()
+    if receipt:
+        os.kill(receipt["pid"], signal.SIGTERM)  # drain the one in-flight conversion
+        deadline = time.monotonic() + timeout
+        while _owned(receipt):
+            if time.monotonic() >= deadline:
+                raise ValueError("codex_preview_stop_unknown")
+            time.sleep(.5)
+    PREVIEW_RECEIPT.unlink(missing_ok=True)
+    PREVIEW_READY.unlink(missing_ok=True)
+
+
+def ensure_preview(python, env, logs_dir, *, restart=False):
+    image = env.get("TERUISI_CODEX_PREVIEW_IMAGE")
+    previous = preview_owned()
+    if previous and (restart or previous["image"] != image):
+        stop_preview()
+        previous = None
+    if not image:
+        return
+    if previous:
+        if not preview_ready(previous):
+            raise ValueError("codex_preview_stalled")
+        return
+    if (env.get("TERUISI_DJANGO_PROCESS_ROLE") != "ai_writer" or
+            env.get("TERUISI_CODEX_PREVIEW_HEARTBEAT") != str(PREVIEW_READY)
+            or not re.fullmatch("sha256:[a-f0-9]{64}", image)):
+        raise ValueError("invalid_codex_preview_environment")
+    ensure_private_tree()
+    PREVIEW_READY.unlink(missing_ok=True)
+    argv = [str(python), "-u", "-B", "manage.py", "codex_validate", "--lima", "--image", image]
+    checked = subprocess.run([*argv, "--probe"], cwd=BACKEND, env=env, timeout=165, capture_output=True)
+    if checked.returncode or checked.stdout.strip().splitlines()[-1:] != [b"preview_ready"]:
+        raise ValueError("codex_preview_probe_failed")
+    with open(Path(logs_dir) / "ai.codex-preview.log", "ab") as log:
+        process = subprocess.Popen(argv, cwd=BACKEND, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=log, start_new_session=True)
+    receipt = {"pid": process.pid, "argv": argv, "image": image,
+               "startedAtProcess": _process_field(process.pid, "lstart")}
+    replace_json(PREVIEW_RECEIPT, receipt)
+    deadline = time.monotonic() + 40
+    while process.poll() is None and time.monotonic() < deadline:
+        if preview_ready(receipt) and _owned(receipt):
+            return
+        time.sleep(.25)
+    raise ValueError("codex_preview_start_unconfirmed")
 
 
 # ---------------------------------------------------------------- Pi worker
