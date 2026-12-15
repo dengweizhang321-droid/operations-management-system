@@ -3,20 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { PiEvent, PiSession } from "./ai-pi-agent-view";
 
-import { changeOf, parse, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
+import { changeOf, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
 export type AnalysisAccess = {session: PiSession; event: PiEvent; onDenied?: () => void};
 export type AnalysisOptions = {waiting?: boolean; access?: AnalysisAccess; followUp?: (question: string) => void};
-
-// Markdown may close an unfinished fence at EOF. Require a literal matching
-// closer from the final reply before interpreting even syntactically valid JSON.
-export function renderAnalysis(block: string, raw: string, options: AnalysisOptions) {
-  const lines = block.trim().split(/\r?\n/);
-  const open = /^(`{3,}|~{3,})analysis[ \t]*$/.exec(lines[0]);
-  const close = lines.at(-1)?.trim();
-  if (!open || !close || close.length < open[1].length || close !== open[1][0].repeat(close.length)) return null;
-  const data = parse(raw);
-  return data ? <Analysis data={data} {...options}/> : null;
-}
 
 const display = (value: Point["value"] | string) => value === null ? "缺测" : typeof value === "number" ?
   value.toLocaleString("zh-CN", {maximumSignificantDigits: 17}) : value;
@@ -167,11 +156,15 @@ export function Analysis({data, access, followUp, originalTable}: AnalysisOption
     </div>)}</div>}
     {data.chart && <Plot chart={data.chart} access={access} originalTable={originalTable}/>}
     {!originalTable && <div className="cx-provenance">
-      <span>来源　{data.source ?? "未提供"}</span><span>版本　{data.version ?? "未提供"}</span>
+      <span>来源　{data.source ?? "未提供"}</span>{data.version && <span>版本　{data.version}</span>}
       <span>截至　{data.asOf ?? "未提供"}</span><span>筛选　{data.filters ?? "未提供"}</span>
     </div>}
-    {data.next && <div className="cx-next"><strong>可继续追问</strong>
-      {followUp ? <button type="button" title="添加到输入框" onClick={() => followUp(data.next!)}>{data.next}</button> : data.next}
-    </div>}
+    {data.next && <AnalysisQuestion question={data.next} followUp={followUp}/>}
   </section>;
+}
+
+export function AnalysisQuestion({question,followUp}: Pick<AnalysisOptions,"followUp"> & {question:string}) {
+  return <div className="cx-next"><strong>可继续追问</strong>
+    {followUp ? <button type="button" title="添加到输入框" onClick={() => followUp(question)}>{question}</button> : question}
+  </div>;
 }

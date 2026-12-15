@@ -174,8 +174,8 @@ function readPlan(event?: PiEvent): PlanStep[] {
     && s.step.trim() && s.step.length <= 240 && ["completed","in_progress","pending"].includes(s.status)) ? steps : [];
 }
 
-function Progress({entries, Entry, pending, stopped, settled, duration, plan, complete, failed}: {
-  entries: ReturnType<typeof timeline>; Entry: Entry; pending: boolean; stopped: boolean; settled: boolean;
+function Progress({entries, Entry, links, pending, stopped, settled, duration, plan, complete, failed}: {
+  entries: ReturnType<typeof timeline>; Entry: Entry; links: CodexLinks; pending: boolean; stopped: boolean; settled: boolean;
   duration: string; plan: PlanStep[]; complete: number; failed: number;
 }) {
   const [manual, setManual] = useState<{phase: string; open: boolean}>();
@@ -205,6 +205,9 @@ function Progress({entries, Entry, pending, stopped, settled, duration, plan, co
         </li>;
       })}</ol>}
       {actions.map(({event,end}) => {
+          if (event.type === "assistant_message") return <div className="cx-comment" key={event.eventSeq}>
+            <AiMarkdown codex={links} content={text(event)}/>
+          </div>;
           if (event.type === "reasoning_summary") return <div className="cx-summary" key={event.eventSeq}>
             <strong>公开思考摘要</strong><Entry item={event} isCodex/>
           </div>;
@@ -278,9 +281,6 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const pending = ["running","queued","canceling","aborting"].includes(status);
   const stopped = terminal.has(status);
   const settled = caughtUp && ["succeeded", "completed"].includes(status);
-  const process = entries.filter(({event}) => processTypes.has(event.type));
-  const firstAction = process[0]?.event;
-  const plan = readPlan(process.filter(({event}) => event.type === "task_plan").at(-1)?.event);
   const duration = settled || stopped ? elapsed(operation?.createdAt ?? events[0]?.createdAt,
     operation?.updatedAt ?? events.at(-1)?.createdAt) : "";
   const live = useMemo(() => piLiveText(events, turn.id, {clearOnUnboundAnswer:true}), [events, turn.id]);
@@ -293,6 +293,14 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   // Conflicting or unknown phases remain visible without conclusion controls.
   const oldReply = settled && answers.every(({event}) => event.data.phase == null) ? answers.at(-1)?.event : undefined;
   const target = final ?? oldReply;
+  // Preserve the opening statement. Only fold labelled updates after work
+  // begins, and never hide the only remaining text of an interrupted reply.
+  const firstAction = entries.find(({event}) => processTypes.has(event.type))?.event;
+  const firstWork = entries.find(({event}) => processTypes.has(event.type) && event.type !== "reasoning_summary")?.event;
+  const progressNote = (event: PiEvent) => (pending || !!target) && firstWork && event.eventSeq > firstWork.eventSeq
+    && (!target || event.eventSeq < target.eventSeq) && event.type === "assistant_message" && event.data.phase === "commentary";
+  const process = entries.filter(({event}) => processTypes.has(event.type) || progressNote(event));
+  const plan = readPlan(process.filter(({event}) => event.type === "task_plan").at(-1)?.event);
   const copyText = target ? text(target) : [...answers.map(e => text(e.event)), preview].filter(Boolean).join("\n\n");
   const article = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState<{ key: number; message: string } | null>(null);
@@ -353,6 +361,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
         {entries.map(({event}) => {
           const key = event.eventSeq;
           if (event.type === "assistant_message") {
+            if (progressNote(event)) return null;
             if (event.data.phase === "commentary") return <div className="cx-comment" key={key}><AiMarkdown codex={links} content={text(event)}/></div>;
             return <div className="cx-reply" key={key} data-cx-answer={key}>
               {event.data.phase === "partial_answer" && <small>答复片段</small>}
@@ -365,7 +374,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
             </div>;
           }
           if (event.type === "notice") return <div key={key} className="cx-comment"><Entry item={event} isCodex/></div>;
-          return event === firstAction ? <Progress key="progress" entries={process} Entry={Entry}
+          return event === firstAction ? <Progress key="progress" entries={process} Entry={Entry} links={links}
             pending={pending} settled={settled} stopped={stopped} duration={duration} plan={plan}
             complete={complete} failed={failedSteps} /> : null;
         })}

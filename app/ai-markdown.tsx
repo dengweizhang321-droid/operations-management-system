@@ -5,8 +5,9 @@ import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
-import { Analysis, renderAnalysis, type AnalysisOptions } from "./ai-codex-analysis";
-import { fromTable } from "@/lib/ai/codex-analysis";
+import type { Root } from "mdast";
+import { Analysis, AnalysisQuestion, type AnalysisOptions } from "./ai-codex-analysis";
+import { fromTable, parseAnalysisBlock, type Data } from "@/lib/ai/codex-analysis";
 import { visibleAiMarkdown } from "@/lib/ai/stream-markdown";
 
 function extractText(node: ReactNode): string {
@@ -96,20 +97,56 @@ function codexLink(links: CodexLinks, url: string, children: ReactNode, image = 
 export default function AiMarkdown({ content, partial = false, expandTables = false, codex, analysis }: {
   content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks; analysis?: AnalysisOptions;
 }) {
+  // Inspect real Markdown nodes so an example inside another code block
+  // cannot suppress a chart. Positions still point to the unmodified reply.
+  const ready = analysis && !analysis.waiting && codex && !partial;
+  const blocks = new Map<number, Data | null>();
+  const summary = {hasChart:false};
+  const inspectAnalysis = () => (tree: Root) => {
+    if (!ready) return;
+    const nodes = tree.children;
+    let index = -1;
+    nodes.forEach((node, i) => {
+      if (node.type !== "code" || node.lang !== "analysis") return;
+      const start = node.position?.start.offset, end = node.position?.end.offset;
+      if (start == null || end == null || end - start > 65_000) return;
+      const data = parseAnalysisBlock(content.slice(start,end), node.value);
+      blocks.set(start, data);
+      if (data?.chart) summary.hasChart = true;
+      index = i;
+    });
+    // In a single opening summary, put the cards just after the lead and
+    // before the supporting list. Never cross a section, table or other code.
+    const lead = nodes[0]?.type === "heading" ? 1 : 0;
+    const single = blocks.size === 1 ? blocks.values().next().value : undefined;
+    if (single?.metrics.length &&
+      nodes[lead]?.type === "paragraph" && index === lead + 2 && nodes[index-1].type === "list") {
+      nodes.splice(lead+1,0,...nodes.splice(index,1));
+    }
+    // Keep a single suggested question at the end of a multi-part answer.
+    // Supply a literal text node, never parse model text as HTML or Markdown.
+    if (single?.next && nodes.at(-1)?.type !== "code") {
+      nodes.push({type:"paragraph",data:{hName:"aside"},children:[{type:"text",value:single.next}]});
+      delete single.next;
+    }
+  };
   return (
     <div className="ai-workbench-markdown">
       <Markdown
-        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough]}
+        remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough, inspectAnalysis]}
         urlTransform={url => codex && url.startsWith("sandbox:/") ? url : defaultUrlTransform(url)}
         skipHtml
         components={{
+          aside: ({ children }) => ready ? <aside className="cx-analysis">
+            <AnalysisQuestion question={extractText(children)} followUp={analysis.followUp}/>
+          </aside> : <aside>{children}</aside>,
           table: ({ children, node }) => {
             const start = node?.position?.start.offset;
             const end = node?.position?.end.offset;
-            const data = analysis && !analysis.waiting && codex && !partial && start != null && end != null && !/^(?:`{3,}|~{3,})analysis\s*$/m.test(content)
+            const data = ready && start != null && end != null && !summary.hasChart
               ? fromTable(content.slice(start,end)) : null;
             return <>
-              {data && <Analysis data={data} {...analysis} originalTable/>}
+              {data && <Analysis data={blocks.size ? {...data, metrics:[]} : data} {...analysis} originalTable/>}
               <TableBlock expand={expandTables && !partial}>{children}</TableBlock>
             </>;
           },
@@ -122,9 +159,14 @@ export default function AiMarkdown({ content, partial = false, expandTables = fa
                 const start = node?.position?.start.offset;
                 const end = node?.position?.end.offset;
                 if (analysis && start != null && end != null && end - start <= 65_000) {
-                  const card = renderAnalysis(content.slice(start, end), extractText(codeProps.children), analysis);
-                  if (card) return card;
+                  const data = blocks.has(start) ? blocks.get(start)
+                    : parseAnalysisBlock(content.slice(start,end), extractText(codeProps.children));
+                  if (data) return <Analysis data={data} {...analysis}/>;
                 }
+                if (analysis) return <details className="cx-analysis-error">
+                  <summary>分析数据格式不完整，查看原文</summary>
+                  <CodeBlock className={codeProps.className}>{codeProps.children}</CodeBlock>
+                </details>;
               }
               return <CodeBlock className={codeProps?.className}>{codeProps?.children}</CodeBlock>;
             }

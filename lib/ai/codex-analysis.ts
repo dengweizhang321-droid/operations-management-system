@@ -10,7 +10,15 @@ const text = (v: unknown, max = 200) => typeof v === "string" && v.length <= max
 const numeric = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER);
 const fields = (v: unknown, keys: string): v is Record<string,unknown> => !!v && typeof v === "object" &&
   !Array.isArray(v) && Object.keys(v).every(k => keys.split(" ").includes(k));
-const unit = (v: unknown) => v === undefined || text(v, 24);
+// Optional strings may be explicitly null in persisted model replies. Only
+// normalize known keys on the freshly decoded object, never values or labels.
+function optionalText(row: Record<string, unknown>, keys: string[], limit: number) {
+  for (const key of keys) {
+    if (row[key] === null) delete row[key];
+    else if (row[key] !== undefined && !text(row[key], limit)) return false;
+  }
+  return true;
+}
 
 function point(p: unknown) {
   return fields(p, "label value previous change") && text(p.label, 100) && numeric(p.value)
@@ -69,16 +77,16 @@ export function parse(raw: string): Data | null {
   let d: unknown;
   try { d = JSON.parse(raw); } catch { return null; }
   if (!fields(d, "metrics chart source version asOf filters next")) return null;
-  if (![d.source, d.version, d.asOf, d.filters, d.next].every(v => v === undefined || text(v, 400))) return null;
+  if (!optionalText(d, ["source","version","asOf","filters","next"], 400)) return null;
   const metrics = d.metrics ?? [];
   if (!Array.isArray(metrics) || metrics.length > 4 || (!metrics.length && !d.chart) ||
     !metrics.every(m => fields(m, "label value change unit") && text(m.label, 80) && (numeric(m.value) || text(m.value, 80)) &&
-      unit(m.unit) && (m.change == null || text(m.change, 80)))) return null;
+      optionalText(m, ["unit"], 24) && (m.change == null || text(m.change, 80)))) return null;
   const c = d.chart;
   if (c == null) return {...d, metrics, chart: undefined} as Data;
   if (!fields(c, "type title unit points dimension previousLabel currentLabel changeLabel total")
-    || (c.type !== undefined && c.type !== "rank" && c.type !== "trend") || !text(c.title) || !unit(c.unit)
-    || ![c.dimension,c.previousLabel,c.currentLabel,c.changeLabel].every(v => v === undefined || text(v,80))
+    || (c.type !== undefined && c.type !== "rank" && c.type !== "trend") || !text(c.title) || !optionalText(c, ["unit"], 24)
+    || !optionalText(c, ["dimension","previousLabel","currentLabel","changeLabel"], 80)
     || (c.total != null && !point(c.total)) || !Array.isArray(c.points)
     || !c.points.length || c.points.length > 100 || !c.points.every(point)) return null;
   const chart = normalize(c as Chart);
@@ -93,6 +101,61 @@ export function parse(raw: string): Data | null {
   return {...d, chart, metrics: visible.length ? visible : cards(chart)} as Data;
 }
 
+// Markdown may close an unfinished fence at EOF. Require a literal matching
+// closer from the final reply before interpreting even syntactically valid JSON.
+export function parseAnalysisBlock(block: string, raw: string) {
+  const lines = block.trim().split(/\r?\n/);
+  const open = /^(`{3,}|~{3,})analysis[ \t]*$/.exec(lines[0]);
+  const close = lines.at(-1)?.trim();
+  if (!open || !close || close.length < open[1].length || close !== open[1][0].repeat(close.length)) return null;
+  return parse(raw);
+}
+
+function parseNumber(s: string): number | null | undefined {
+  if (/^(?:—|--|缺测|暂无|无数据|N\/A)$/.test(s)) return null;
+  if (!/^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(s)) return;
+  const value = Number(s.replaceAll(",","").replace("−","-"));
+  return numeric(value) ? value : undefined;
+}
+
+// A related-category table can describe a different population from the KPI
+// cards. Rank one explicit amount column only, without deriving cards or totals.
+function salesRank(heading: string[], rows: string[][]): Data | null {
+  const dimension = heading[0];
+  if (!/^(?:ERP\s*)?(渠道|店铺|平台|品类|品牌|商品|地区)$/i.test(dimension)) return null;
+  const amounts = heading.map(h => /^((?:(?:最近|近)\d{1,3}天|本月|当月|本期)?净销售额)\s*(?:[（(](元|万元|分)[）)])?$/.exec(h));
+  const column = amounts.findIndex(Boolean);
+  const match = amounts[column];
+  if (!match || amounts.filter(Boolean).length !== 1) return null;
+  // Treat a second sales header as ambiguous unless it is explicitly a
+  // period comparison with percentage (or missing) cells.
+  for (const [i,header] of heading.entries()) {
+    if (i === column || !header.includes("净销售额")) continue;
+    if (!/较|环比|同比/.test(header) ||
+      !rows.every(row => /^(?:[+−-]?\d+(?:\.\d+)?%|—|--|不可算|缺测)$/.test(row[i]))) return null;
+  }
+  const labels = new Set<string>();
+  const points: Point[] = [];
+  let currency: string | undefined = match[2];
+  for (const cells of rows) {
+    const label = cells[0];
+    if (cells.length !== heading.length || !text(label,100) || labels.has(label)) return null;
+    labels.add(label);
+    if (/^(合计|总计)$/.test(label)) continue;
+    if (/(小计|合计|总计|汇总)/.test(label)) return null;
+    const cell = cells[column];
+    const suffix = /(万元|元|分)$/.exec(cell)?.[1];
+    const value = parseNumber(suffix ? cell.slice(0,-suffix.length).trimEnd() : cell);
+    if (value === undefined || (value !== null && !suffix && !match[2])) return null;
+    if (suffix && currency && currency !== suffix) return null;
+    currency ??= suffix;
+    points.push({label,value});
+  }
+  if (!currency || points.length > 100 || points.filter(p => p.value !== null).length < 2) return null;
+  const chart = normalize({type:"rank", dimension, unit:currency, points, currentLabel:match[1],
+    title:match[1] + " · " + dimension + "排名"});
+  return {chart, metrics:[]};
+}
 
 // Upgrade only simple GFM tables with an unambiguous dimension and unit.
 // The original table and its copy/expand controls remain the source of truth.
@@ -102,12 +165,14 @@ export function fromTable(markdown: string): Data | null {
   if (lines.length < 4 || lines.length > 103) return null;
   const split = (line: string) => line.trim().replace(/^\||\|$/g,"").split("|").map(s => s.trim().replace(/^\*\*(.+)\*\*$/, "$1"));
   const heading = split(lines[0]);
-  if (![2,4].includes(heading.length)) return null;
+  if (heading.length < 2 || heading.length > 12) return null;
+  const sales = () => salesRank(heading, lines.slice(2).map(split));
+  if (![2,4].includes(heading.length)) return sales();
   const [dimension, first, second, changeLabel] = heading;
-  if (!/^(渠道|店铺|平台|品类|品牌|商品|地区|日期|月份|时间|季度|周)$/.test(dimension)) return null;
+  if (!/^(渠道|店铺|平台|品类|品牌|商品|地区|日期|月份|时间|季度|周)$/.test(dimension)) return sales();
   const read = (s: string) => /^(.{1,50}?)\s*[（(](元|万元|分|件|台|单|人|次|%)[）)]$/.exec(s);
   const left = read(first), right = second ? read(second) : null;
-  if (!left || (second !== undefined && (!right || left[2] !== right[2] || !/^(环比|同比|增幅|变化率)(?:[（(]%[）)])?$/.test(changeLabel)))) return null;
+  if (!left || (second !== undefined && (!right || left[2] !== right[2] || !/^(环比|同比|增幅|变化率)(?:[（(]%[）)])?$/.test(changeLabel)))) return sales();
   // Avoid comparing two unrelated metrics merely because both are in yuan.
   if (right) {
     const before = left[1].trim(), after = right[1].trim();
@@ -125,12 +190,6 @@ export function fromTable(markdown: string): Data | null {
         && !(a && b && a[0] === b[0] && a[1] < b[1])) return null;
   }
   const isTime = /^(日期|月份|时间|季度|周)$/.test(dimension);
-  const parseNumber = (s: string): number | null | undefined => {
-    if (/^(?:—|--|缺测|暂无|无数据|N\/A)$/.test(s)) return null;
-    if (!/^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(s)) return;
-    const value = Number(s.replaceAll(",","").replace("−","-"));
-    return numeric(value) ? value : undefined;
-  };
   const labels = new Set<string>();
   const points: Point[] = [];
   let total: Point | undefined;

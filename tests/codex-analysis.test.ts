@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { CodexTurns } from "../app/ai-codex-turns";
 import { parse, fromTable, changeOf } from "../lib/ai/codex-analysis";
 
 test("comparison keeps total separate and suppresses ungrounded changes", () => {
@@ -31,4 +34,77 @@ test("quarter and week trends sort chronologically and invalid dates stay in Mar
   }
   assert.equal(series("2026-02-29","2026-02-01"),null);
   assert.equal(series("2026-02","2026-01-01"),null);
+});
+
+test("null metadata does not suppress metrics or relax required fields", () => {
+  const metrics = ["收入","件数","成本","占比"].map((label,i) => ({label,value:i,unit:i ? null : "元"}));
+  const reply = {metrics,version:null,filters:null,source:"合成样本",asOf:"2026-11-30",next:"查看渠道？"};
+  const data = parse(JSON.stringify(reply));
+  assert.equal(data?.metrics.length,4);
+  assert.equal(data?.version,undefined);
+  assert.equal(data?.metrics[0].value,0);
+  assert.equal(data?.metrics[1].unit,undefined);
+  assert.equal(data?.next,reply.next);
+  for (const patch of [{version:1},{next:{}},{source:"\u0000"},{metrics:[...metrics,metrics[0]]},
+    {metrics:[{label:null,value:1}]},{metrics:[{label:"收入",value:{}}]},{extra:true}]) {
+    assert.equal(parse(JSON.stringify({...reply,...patch})),null);
+  }
+});
+
+const categories = [
+  "| ERP 品类 | 近30天净销售额 | 净销量 | 退款金额率 | 最近7天较前7天净销售额 |",
+  "|---|---:|---:|---:|---:|",
+  "| 样例甲 | 0 元 | 0 件 | — | — |",
+  "| 样例乙 | 1,234.56 元 | 9 件 | 2% | +10% |",
+  "| 样例丙 | — | — | — | — |",
+  "| **合计** | 1,234.56 元 | 9 件 | 2% | +10% |",
+].join("\n");
+
+test("wide table ranks only one explicit sales measure and keeps source rows separate", () => {
+  const result = fromTable(categories);
+  assert.equal(result?.chart?.title,"近30天净销售额 · ERP 品类排名");
+  assert.equal(result?.chart?.unit,"元");
+  assert.deepEqual(result?.chart?.points.map(p => [p.label,p.value]),[["样例乙",1234.56],["样例甲",0],["样例丙",null]]);
+  assert.deepEqual(result?.metrics,[]);
+  assert.equal(fromTable(categories.replace("近30天净销售额","净销售额（元）").replaceAll(" 元",""))?.chart?.points[0].value,1234.56);
+});
+
+test("ambiguous or inconsistent sales columns remain ordinary tables", () => {
+  for (const [key, replacement] of [["0 元","0 万元"],["0 元","0"],["0 元","—"],["0 元","0 件"],
+    ["1,234.56","1,23.45"],["样例甲","样例乙"],["样例甲","华东小计"],["近30天净销售额","净销售额增幅"],
+    ["净销量","本月净销售额"],["净销量","上期净销售额"],["+10%","120 元"],["ERP 品类","业务备注"],["净销量","净销售额（元）"]]) {
+    assert.equal(fromTable(categories.replace(key,replacement)), null,replacement);
+  }
+});
+
+function replay(answer: string, status = "succeeded") {
+  const events = [
+    ["commentary","开场说明"],
+    ["commentary","任务计划\n- [x] 核对数据"],
+    ["commentary","进度一"],
+    ["commentary","进度二"],
+    ["final_answer",answer],
+  ].map(([phase,text],i) => ({type:"assistant_message",data:{phase,text},operationId:"demo",eventSeq:i+1,createdAt:"2026-12-15T01:00:00Z"}));
+  return renderToStaticMarkup(createElement(CodexTurns, {
+    events,operations:[{id:"demo",kind:"message",status}],caughtUp:true,Entry:()=>null,stateLabel:s=>s,failure:()=>undefined,
+  })).replace(/\n/g,"");
+}
+
+test("completed turn folds commentary, keeps one set of cards, chart and original table", () => {
+  const block = '~~~analysis\n{"metrics":[{"label":"收入","value":24}],"version":null,"next":"查询其他渠道？"}\n~~~';
+  const html = replay(["## 概览","覆盖有限","- 核对说明",block,"**其他品类**",categories].join("\n\n"));
+  assert.match(html,/开场说明.*?cx-progress.*?aria-expanded="false".*?<div hidden="">.*?进度一.*?进度二.*?<\/section>.*?cx-reply/);
+  assert.match(html,/覆盖有限.*?cx-metrics.*?核对说明.*?其他品类.*?cx-ranks.*?ai-workbench-table-wrap.*?查询其他渠道/);
+  assert.equal(html.match(/class="cx-metrics"/g)?.length,1);
+  assert.doesNotMatch(html,/复制代码|版本　未提供|进度一.*进度一/);
+  assert.match(replay(block,"running"),/正在整理图表/);
+  assert.match(replay(block.slice(0,-3)),/<details class="cx-analysis-error">/);
+  assert.doesNotMatch(replay(block.slice(0,-3)),/cx-metrics/);
+});
+
+test("a valid supplied chart prevents a second automatic chart", () => {
+  const chart = {title:"示例",type:"rank",unit:"元",points:[{label:"甲",value:10},{label:"乙",value:12}]};
+  const html = replay(categories+"\n\n~~~analysis\n"+JSON.stringify({chart})+"\n~~~");
+  assert.equal(html.match(/class="cx-ranks"/g)?.length,1);
+  assert.match(html,/ai-workbench-table-wrap/);
 });
