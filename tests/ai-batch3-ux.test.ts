@@ -8,6 +8,8 @@ import {
   detectMemoryRiskHint,
   formatCentsToYuan,
   formatScheduleWeekday,
+  isSummaryTableRow,
+  pickChartLabelColumn,
   shouldPreserveExcelText,
 } from "../lib/ai/ux-helpers";
 
@@ -68,5 +70,24 @@ describe("Batch 3 AI UX helpers", () => {
     assert.ok(csv.startsWith("\uFEFF"));
     assert.ok(csv.includes("'=cmd|' /C calc'!A0,\"1,234\""));
     assert.ok(csv.includes("正常,-12.5"));
+  });
+
+  it("excludes summary rows and picks high-cardinality entity column over repeated platform column", () => {
+    const columns = ["平台", "店铺", "净销量", "净销售额(元)"];
+    const rows = [
+      ["天猫", "志高炊之王专卖店", 551, 316514.02],
+      ["天猫", "志高亿玖专卖店", 199, 143349.2],
+      ["京东", "志高商用设备旗舰店", 230, 192882.66],
+      ["京东", "志高切肉机旗舰店", 210, 163520.3],
+      ["合计", "4 家店铺", 1190, 816266.18],
+    ];
+    assert.equal(isSummaryTableRow(rows[0]!, [0, 1]), false);
+    assert.equal(isSummaryTableRow(rows[4]!, [0, 1]), true);
+    assert.equal(isSummaryTableRow(["**总计**", "", 100, 200], [0, 1]), true);
+    assert.equal(isSummaryTableRow(["京东", "小计", 440, 356402.96], [0, 1]), true);
+
+    const nonSummary = rows.filter((r) => !isSummaryTableRow(r, [0, 1]));
+    assert.equal(nonSummary.length, 4);
+    assert.equal(pickChartLabelColumn(columns, nonSummary, [2, 3]), 1); // 店铺 (index 1), not 平台 (index 0)
   });
 });

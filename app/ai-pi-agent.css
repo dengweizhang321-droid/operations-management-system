@@ -187,6 +187,8 @@
 .ai-pi-new-session-row { display:flex; gap:6px; align-items:center; }
 .ai-pi-new-session-row .ai-workbench-new { flex:1; min-width:0; }
 .ai-pi-new-session-engine { width:128px; flex-shrink:0; }
+.ai-sidebar-top-row .ai-pi-new-session-engine { width:112px; min-width:96px; flex-shrink:1; }
+.ai-sidebar-top-row .ai-pi-new-session-engine .searchable-select-trigger { height:34px; min-height:34px; padding:0 8px; font-size:12px; }
 .ai-pi-engine-badge { display:inline-flex; align-items:center; margin-right:6px; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; letter-spacing:.02em; color:#2b5c77; background:#eef4f7; border:1px solid #d6e4ec; vertical-align:middle; }
 .ai-pi-close-env { color:#a4342d; }
 .ai-pi-close-env:hover:not(:disabled) { color:#842620; }

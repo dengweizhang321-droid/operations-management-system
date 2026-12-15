@@ -1882,7 +1882,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${networkEnabled ? " is-active" : ""}`} title={networkToolsAvailable ? "本轮允许模型使用付费公网搜索与读取任意网页，内容不可信且不能覆盖系统数据" : "计划模式或限定单店铺环境不支持联网工具"} aria-pressed={networkEnabled} disabled={!writable || !networkToolsAvailable} onClick={() => setNetworkEnabled(value => !value)}>
                 <Icon name="search" /><span className="ai-composer-trigger-label">本轮联网</span>
               </button>}
-              {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable || !networkToolsAvailable} title={networkToolsAvailable ? "本轮允许模型调用图片生成，草稿需人工复核" : "计划模式或限定单店铺环境不支持生图工具"} align="right" compactLabel active={imageGenEnabled}>
+              {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable || !networkToolsAvailable} title={networkToolsAvailable ? "本轮允许模型调用图片生成，草稿需人工复核" : "计划模式或限定单店铺环境不支持生图工具"} align="right" active={imageGenEnabled}>
                 {() => <>
                   <h4>本轮生图</h4>
                   <label className="ai-composer-options-toggle"><input type="checkbox" checked={imageGenEnabled} onChange={event => setImageGenEnabled(event.target.checked)} />启用本轮生图</label>

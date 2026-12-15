@@ -5,7 +5,7 @@ import { AnimatedBarTrendChart, type BarTrendItem } from "./ui/charts/AnimatedBa
 import { InteractiveDonutChart, type DonutSlice } from "./ui/charts/InteractiveDonutChart";
 import { chartColorAt } from "./ui/charts/chart-utils";
 import AiMarkdown from "./ai-markdown";
-import { buildCsvContent, buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
+import { buildCsvContent, buildExcelWorkbookBytes, isSummaryTableRow, pickChartLabelColumn } from "@/lib/ai/ux-helpers";
 
 export type CanvasArtifactCell = string | number | boolean | null;
 export type CanvasTableArtifact = {
@@ -188,19 +188,21 @@ export default function AiArtifactCanvas({
         numericCols.push(colIdx);
       }
     }
+    const textCols: number[] = [];
     for (let colIdx = 0; colIdx < columns.length; colIdx += 1) {
-      if (!numericCols.includes(colIdx)) {
-        labelCol = colIdx;
-        break;
-      }
+      if (!numericCols.includes(colIdx)) textCols.push(colIdx);
     }
+    const chartRows = rows.filter((row) => !isSummaryTableRow(row, textCols));
+    const excludedSummaryCount = rows.length - chartRows.length;
+    const effectiveRows = chartRows.length > 0 ? chartRows : rows;
+    labelCol = pickChartLabelColumn(columns, effectiveRows, numericCols);
     const metricCol = selectedMetricIndex >= 0 && numericCols.includes(selectedMetricIndex)
       ? selectedMetricIndex
       : (numericCols[0] ?? -1);
     const barItems: BarTrendItem[] = [];
     const donutSlices: DonutSlice[] = [];
     if (metricCol >= 0) {
-      const sample = rows.slice(0, 24);
+      const sample = effectiveRows.slice(0, 24);
       let positiveTotal = 0;
       sample.forEach((row, index) => {
         const num = toNumber(row[metricCol]);
@@ -215,11 +217,16 @@ export default function AiArtifactCanvas({
         });
         if (num > 0) positiveTotal += num;
       });
-      sample.slice(0, 10).forEach((row, index) => {
-        const num = toNumber(row[metricCol]);
-        if (num === null || num <= 0) return;
+      const positiveRows = sample.filter((row) => {
+        const n = toNumber(row[metricCol]);
+        return n !== null && n > 0;
+      });
+      const donutTotal = positiveTotal;
+      const topRows = positiveRows.slice(0, 10);
+      topRows.forEach((row, index) => {
+        const num = toNumber(row[metricCol])!;
         const label = String(row[labelCol] ?? `第${index + 1}项`).slice(0, 18);
-        const pct = positiveTotal > 0 ? `${((num / positiveTotal) * 100).toFixed(1)}%` : "";
+        const pct = donutTotal > 0 ? `${((num / donutTotal) * 100).toFixed(1)}%` : "";
         donutSlices.push({
           key: `${label}-${index}`,
           label,
@@ -231,8 +238,26 @@ export default function AiArtifactCanvas({
           tooltip: `${label}：${formatNum(num)}（${pct}）`,
         });
       });
+      if (positiveRows.length > 10) {
+        const restRows = positiveRows.slice(10);
+        const restSum = restRows.reduce((acc, row) => acc + (toNumber(row[metricCol]) ?? 0), 0);
+        if (restSum > 0) {
+          const restLabel = `其他（${restRows.length} 项）`;
+          const pct = donutTotal > 0 ? `${((restSum / donutTotal) * 100).toFixed(1)}%` : "";
+          donutSlices.push({
+            key: "__rest__",
+            label: restLabel,
+            value: restSum,
+            color: chartColorAt(10),
+            centerValue: formatNum(restSum),
+            centerSublabel: restLabel,
+            centerBadge: pct,
+            tooltip: `${restLabel}：${formatNum(restSum)}（${pct}）`,
+          });
+        }
+      }
     }
-    return { numericCols, labelCol, metricCol, barItems, donutSlices };
+    return { numericCols, labelCol, metricCol, barItems, donutSlices, excludedSummaryCount };
   }, [payload, selectedMetricIndex]);
 
   const effectiveMode = payload.kind === "table" && tableAnalysis && tableAnalysis.barItems.length > 0
@@ -336,7 +361,7 @@ export default function AiArtifactCanvas({
         ) : effectiveMode === "bar" && tableAnalysis && tableAnalysis.barItems.length > 0 ? (
           <div className="ai-canvas-chart-card">
             <p className="ai-canvas-meta">
-              指标：{payload.artifact.columns[tableAnalysis.metricCol]} · 展示前 {tableAnalysis.barItems.length} 项（共 {payload.artifact.rowCount} 行{payload.artifact.truncated ? "，已截断" : ""}）
+              指标：{payload.artifact.columns[tableAnalysis.metricCol]} · 维度：{payload.artifact.columns[tableAnalysis.labelCol]} · 展示前 {tableAnalysis.barItems.length} 项（共 {payload.artifact.rowCount} 行{payload.artifact.truncated ? "，已截断" : ""}）{tableAnalysis.excludedSummaryCount > 0 ? " · 已自动排除合计行" : ""}
             </p>
             <AnimatedBarTrendChart
               items={tableAnalysis.barItems}
@@ -349,7 +374,7 @@ export default function AiArtifactCanvas({
         ) : effectiveMode === "donut" && tableAnalysis && tableAnalysis.donutSlices.length > 0 ? (
           <div className="ai-canvas-chart-card ai-canvas-donut-wrap">
             <p className="ai-canvas-meta">
-              指标：{payload.artifact.columns[tableAnalysis.metricCol]} · 正向 Top {tableAnalysis.donutSlices.length} 占比分布
+              指标：{payload.artifact.columns[tableAnalysis.metricCol]} · 维度：{payload.artifact.columns[tableAnalysis.labelCol]} · 正向占比分布{tableAnalysis.excludedSummaryCount > 0 ? "（已自动排除合计行）" : ""}
             </p>
             <InteractiveDonutChart
               slices={tableAnalysis.donutSlices}

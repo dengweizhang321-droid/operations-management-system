@@ -199,9 +199,9 @@
 .ai-unified-chat { border:0; border-radius:0; background:#fff; }
 .ai-unified-layout { position:relative; }
 .ai-unified-backdrop { display:none; }
-.ai-claude-sidebar { width:256px; padding:12px 10px 10px; gap:8px; background:#f6f6f3; border-right:1px solid #e4eae6; }
-.ai-sidebar-top-row { display:flex; align-items:center; gap:6px; }
-.ai-claude-new { flex:1; min-width:0; display:flex; align-items:center; gap:8px; height:34px; border:1px solid #d5e0d9; background:#fff; color:var(--color-text-primary); border-radius:9px; padding:0 11px; font-size:12.5px; font-weight:500; box-shadow:0 1px 2px rgba(24,41,31,.04); transition:border-color .14s ease,background .14s ease,color .14s ease; }
+.ai-claude-sidebar { width:268px; padding:12px 10px 10px; gap:8px; background:#f6f6f3; border-right:1px solid #e4eae6; }
+.ai-sidebar-top-row { display:flex; align-items:center; gap:6px; min-width:0; }
+.ai-claude-new { flex:1 0 auto; min-width:86px; display:flex; align-items:center; justify-content:center; gap:6px; height:34px; white-space:nowrap; border:1px solid #d5e0d9; background:#fff; color:var(--color-text-primary); border-radius:9px; padding:0 9px; font-size:12.5px; font-weight:500; box-shadow:0 1px 2px rgba(24,41,31,.04); transition:border-color .14s ease,background .14s ease,color .14s ease; }
 .ai-claude-new:hover:not(:disabled) { border-color:#a5beae; background:#f8fbf9; color:var(--color-brand); }
 .ai-claude-search { margin:0; padding:0 9px; height:32px; border:1px solid #e4eae6; border-radius:8px; background:rgba(255,255,255,.86); color:var(--color-text-muted); }
 .ai-claude-search:focus-within { border-color:#98b6a3; background:#fff; outline:none; box-shadow:0 0 0 2px rgba(57,97,73,.08); }
@@ -497,9 +497,15 @@
   margin: 10px 0;
 }
 .ai-workbench-table-tools {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   justify-content: flex-end;
+  gap: 6px;
+  padding: 4px 0;
   margin-bottom: 4px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 78%, rgba(255, 255, 255, 0));
 }
 
 /* 交错式工具时间线卡片 */
@@ -912,13 +918,33 @@
   align-items: center;
   justify-content: space-between;
 }
+.ai-memory-quick-modal .ai-composer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+.ai-memory-quick-modal .ai-composer-field > span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary, #495d51);
+}
 .ai-memory-quick-modal select,
-.ai-memory-quick-modal input {
+.ai-memory-quick-modal input,
+.ai-memory-quick-modal textarea {
   width: 100%;
+  box-sizing: border-box;
   padding: 7px 10px;
   border: 1px solid var(--color-border-default, #d2dfd6);
   border-radius: 8px;
   font-size: 13px;
+  line-height: 1.55;
+  color: var(--color-text-primary);
+  background: #fff;
+}
+.ai-memory-quick-modal textarea {
+  min-height: 88px;
+  resize: vertical;
 }
 
 /* Pi Agent 空态按钮与 Popover 滚动 */

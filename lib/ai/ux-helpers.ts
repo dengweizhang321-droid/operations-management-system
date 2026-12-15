@@ -96,6 +96,68 @@ export function buildExcelWorkbookBytes(
   return out instanceof Uint8Array ? out : new Uint8Array(out);
 }
 
+const SUMMARY_ROW_LABEL_RE = /^(?:合\s*计|总\s*计|小\s*计|汇\s*总|总\s*和|全部合计|全渠道合计|total|subtotal|grand\s*total|summary)$/i;
+const PREFERRED_ENTITY_COL_RE = /(?:店铺|门店|商品|货品|名称|标题|sku|spu|品类|类目|子类目|品牌|仓库|渠道|日期|月份|周|周期|计划|关键词)/i;
+const RANK_OR_INDEX_COL_RE = /^(?:排名|序号|名次|rank|no\.?|#)$/i;
+
+/** Detect summary/total rows (e.g. 合计 / 总计 / 小计) so charts never double-count totals. */
+export function isSummaryTableRow(
+  row: readonly (string | number | boolean | null | undefined)[],
+  textColIndices: readonly number[],
+): boolean {
+  const colsToCheck = textColIndices.length ? textColIndices.slice(0, 3) : [0, 1];
+  for (const colIdx of colsToCheck) {
+    const raw = row[colIdx];
+    if (typeof raw !== "string") continue;
+    const cleaned = raw.replace(/\*\*/g, "").trim();
+    if (cleaned && SUMMARY_ROW_LABEL_RE.test(cleaned)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Pick the most informative non-numeric column for chart x-axis / donut legend labels. */
+export function pickChartLabelColumn(
+  columns: readonly string[],
+  rows: readonly (readonly (string | number | boolean | null | undefined)[])[],
+  numericCols: readonly number[],
+): number {
+  const numericSet = new Set(numericCols);
+  const candidates: number[] = [];
+  for (let i = 0; i < columns.length; i += 1) {
+    if (!numericSet.has(i)) candidates.push(i);
+  }
+  if (!candidates.length) return 0;
+  if (candidates.length === 1) return candidates[0]!;
+  const sample = rows.slice(0, 50);
+  let bestCol = candidates[0]!;
+  let bestScore = -1;
+  for (const colIdx of candidates) {
+    const header = String(columns[colIdx] ?? "").trim();
+    const values = new Set<string>();
+    let nonEmpty = 0;
+    for (const row of sample) {
+      const val = row[colIdx];
+      const text = val === null || val === undefined ? "" : String(val).trim();
+      if (text) {
+        nonEmpty += 1;
+        values.add(text);
+      }
+    }
+    const uniqueness = nonEmpty > 0 ? values.size / nonEmpty : 0;
+    const isRank = RANK_OR_INDEX_COL_RE.test(header);
+    const isPreferred = PREFERRED_ENTITY_COL_RE.test(header);
+    // Prioritize distinct entity columns (e.g. 店铺 with 20/20 unique values) over low-cardinality grouping columns (e.g. 平台 with 6/20).
+    const score = (isRank ? -1 : uniqueness * 10) + (isPreferred ? 1.5 : 0) + (nonEmpty > 0 ? 0.1 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      bestCol = colIdx;
+    }
+  }
+  return bestCol;
+}
+
 export function buildCsvContent(
   columns: string[],
   rows: (string | number | boolean | null | undefined)[][],

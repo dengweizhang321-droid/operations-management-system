@@ -531,7 +531,7 @@ table th[data-column-filter-active="true"]::after { content: "●"; border-color
 }
 
 /* AI workspace: conversation, governed image generation, and administration. */
-.ai-module-tabs { margin-bottom: 16px; }
+.ai-module-tabs { margin-bottom: 16px; flex-wrap: wrap; width: auto; max-width: 100%; overflow-x: visible; }
 .ai-space-workspace,
 .ai-space-management { display: grid; gap: 16px; }
 .ai-space-hero,
