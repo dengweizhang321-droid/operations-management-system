@@ -9,7 +9,7 @@ import os
 import re
 
 from django.utils import timezone
-from . import datasets, pandas_sandbox, pi_service as service
+from . import codex_dataset, datasets, pandas_sandbox, pi_service as service
 from .pi_models import PiSession, PiOperation, PiExport, PiExportPage, PiDispatch, PiFile
 from .policy import AiError, canonical, digest, fields, identifier, mutation, passive, scope_covers, uid
 
@@ -42,11 +42,43 @@ def pi_page(data, rows, args, expected_total, expected_revision):
     return more, total, revision
 
 
-def export_record(row):
+def verify_actor(operation, principal):
+    current = service.principal_for_work(operation)
+    from . import pi_selection
+    selection = pi_selection.normalize(pi_selection.for_operation(operation), current)
+    if (current.role not in ("analyst", "operator", "admin") or current.role != principal.role
+            or current.email.lower() != principal.email.lower() or not scope_covers(principal.scope, operation.scope_json)
+            or operation.session.selection_json != canonical(selection)
+            or operation.session.scope_json != operation.scope_json
+            or operation.session.actor_role != operation.actor_role
+            or json.loads(operation.payload_json).get("engine") != "codex"
+            or os.getenv("AI_CODEX_DATASET_ENABLED") != "true"):
+        raise AiError("数据集查询身份或店铺范围已失效", "access_denied", 403)
+    return current
+
+
+def export_record(row, *, reference=False, compare=None):
     result = {"id": row.id, "exportId": row.id, "status": row.status, "progress": json.loads(row.progress_json),
         "manifest": json.loads(row.manifest_json), "errorCode": row.error_code}
     if row.file_id:
-        result["file"] = service.file_record(PiFile.objects.defer("payload").get(pk=row.file_id))
+        file = PiFile.objects.defer("payload").get(pk=row.file_id)
+        if reference:
+            codex_dataset.receipt(row, file, row.operation)
+        result["file"] = service.file_record(file)
+    elif reference and row.status == "succeeded":
+        raise AiError("交接凭证缺少文件", "conflict", 409)
+    if compare:
+        other = PiExport.objects.filter(pk=compare, operation=row.operation, status="succeeded").first()
+        if not other or not other.file_id or not row.file_id:
+            raise AiError("需要同轮两组完整日表", "conflict", 409)
+        pair = {}
+        for item in (row, other):
+            file = PiFile.objects.defer("payload").get(pk=item.file_id)
+            m = codex_dataset.receipt(item, file, row.operation)
+            codex_dataset.require(m.get("collection") == "daily" and file.size_bytes < 512 * 1024)
+            pair[m["dataset"]] = (m, bytes(file.payload))
+        result["reconciliation"] = codex_dataset.reconcile(pair)
+        service.principal_for_work(row.operation)
     return result
 
 
@@ -62,21 +94,24 @@ def consumer(payload, principal, request_id):
         if (not operation or operation.status != "running" or
                 json.loads(operation.payload_json).get("engine") != "codex"):
             raise AiError("数据集交接不属于本轮", "access_denied", 403)
-        service.principal_for_work(operation)
+        verify_actor(operation, principal)
     if payload.get("operation") == "pi-export-status":
+        compare = None
         if reference:
             payload.pop("operationId")
+            if "compareExportId" in payload:
+                compare = identifier(payload.pop("compareExportId"))
         fields(payload, {"operation", "exportId", "surface"}, {"operation", "exportId"})
         rows = PiExport.objects.filter(id=identifier(payload["exportId"]))
         if reference:
             rows = rows.filter(operation=operation)
         row = rows.select_related("operation").first()
-        if not row or reference and json.loads(row.query_json).get("codexReference") is not True:
+        if not row or reference != (json.loads(row.query_json).get("codexReference") is True):
             raise AiError("Pi 导出不存在", "not_found", 404)
         session = service.get_session(row.operation.session_id, principal)
         if session.status == "frozen" or row.operation.generation != session.generation or not scope_covers(principal.scope, row.operation.scope_json):
             raise AiError("Pi 导出已隔离", "not_found", 404)
-        return export_record(row)
+        return export_record(row, reference=reference, compare=compare)
     fields(payload, {"operation", "sessionId", "operationId", "dataset", "queryJson", "collection", "columns", "surface"}, {"operation", "dataset", "queryJson"})
     if "operationId" in payload:
         bound_operation = PiOperation.objects.filter(id=identifier(payload["operationId"])).first()
@@ -115,6 +150,8 @@ def consumer(payload, principal, request_id):
         op = PiOperation.objects.filter(id=session.active_operation_id, status="running").first()
         if not op or bound_operation is not None and bound_operation.id != op.id:
             raise AiError("Pi 导出必须绑定当前执行操作", "conflict", 409)
+        if not reference and json.loads(op.payload_json).get("engine") == "codex":
+            raise AiError("Codex 仅允许受控数据集交接", "access_denied", 403)
         service.principal_for_work(op)
         if not scope_covers(principal.scope, op.scope_json):
             raise AiError("Pi 导出权限不匹配", "access_denied", 403)
@@ -122,11 +159,13 @@ def consumer(payload, principal, request_id):
         query = pi_selection.validate_dataset(dataset, query, pi_selection.for_operation(op))
         request = {"dataset": dataset, "query": query, "collection": path, "columns": columns}
         if reference:
+            pi_selection.normalize({k: query.get(k) for k in codex_dataset.KEY}, verify_actor(op, principal))
+            request["columns"] = codex_dataset.projection(dataset, path, query, columns)
             request["codexReference"] = True
         binding = digest(request)
         row, _ = PiExport.objects.get_or_create(operation=op, request_digest=binding,
             defaults={"id": uid("pi-export"), "query_json": canonical(request)})
-        return export_record(row)
+        return export_record(row, reference=reference)
 
 
 def claim():
@@ -144,6 +183,7 @@ def perform(row):
     op = row.operation
     request = json.loads(row.query_json)
     dataset, query, path = request["dataset"], request["query"], request["collection"]
+    reference = request.get("codexReference") is True
     records = dataset in datasets.record_catalog.SPECS
     args, cursors, count, used, pages, total = dict(query), set(), 0, 0, 0, None
     expected_revision = None
@@ -163,6 +203,9 @@ def perform(row):
             # under the AI authority lock. Do not hold that lock across HTTP.
             with mutation():
                 principal = service.principal_for_work(op)
+                if reference:
+                    verify_actor(op, principal)
+                    codex_dataset.require(row.request_digest == digest(request))
                 dispatch = PiDispatch.objects.create(id=uid("pi-export-read"), operation=op, kind="export:page",
                     request_id=page_key, request_digest=digest({"dataset": dataset, "query": args}), status="sent")
             try:
@@ -193,6 +236,8 @@ def perform(row):
                 if (more and (not current or not isinstance(cursor, str) or not cursor or cursor in cursors)
                         or not more and (cursor is not None or data.get("truncated"))):
                     raise AiError("源分页或截断标志不一致")
+            elif reference and path == "daily":
+                more, cursor = False, None
             elif dataset in PI_PAGED:
                 if path != "items":
                     raise AiError("Pi 网店分页必须使用 items")
@@ -201,7 +246,13 @@ def perform(row):
             else:
                 more, total = pandas_sandbox.native_page(dataset, data, path, parent, current, args, total)
                 cursor = None
-            projected = pandas_sandbox.select_columns(current, request["columns"])
+            if reference:
+                try:
+                    projected, controls = codex_dataset.source_page(request, envelope, pages + 1)
+                except (TypeError, KeyError, AttributeError, ValueError) as error:
+                    raise AiError("来源缺少必需的日期、版本或字段", "incomplete_dataset", 409) from error
+            else:
+                projected = pandas_sandbox.select_columns(current, request["columns"])
             encoded = canonical(projected)
             count, used, pages = count+len(projected), used+len(encoded.encode()), pages+1
             if count > max_rows or used > service.MAX_OUTPUT_FILE - 100000:
@@ -210,6 +261,9 @@ def perform(row):
                 "queriedAt": envelope.get("queriedAt"), "freshness": envelope.get("freshness"),
                 "domainRevision": data.get("domainRevision", data.get("sourceRevision", data.get("revision"))),
                 "fields": data.get("columns"), "units": data.get("units"), "rows": len(projected)}
+            if reference:
+                provenance.update(controls=controls, ordinal=pages, pageHash=digest(projected),
+                                  domainRevision=data["sourceRevision"])
             with mutation():
                 service.principal_for_work(op)
                 PiExportPage.objects.create(id=uid("pi-export-page"), export=row, ordinal=pages,
@@ -244,7 +298,7 @@ def perform(row):
             "sha256": hashlib.sha256(raw).hexdigest(), "consistency": "live_per_page", "pageProvenanceSha256": digest(sources),
             "revisionCoverage": "observed" if all(item["domainRevision"] is not None for item in sources) else "unknown"}
         if request.get("codexReference"):
-            validate_reference(manifest, rows, sources)
+            codex_dataset.validate(request, rows, sources, manifest)
         with mutation():
             service.principal_for_work(op)
             session = PiSession.objects.select_for_update().get(pk=op.session_id)
@@ -263,24 +317,3 @@ def perform(row):
                 status="failed", error_code=getattr(error, "code", "pi_export_failed"), updated_at=timezone.now())
         if not isinstance(error, AiError):
             raise
-
-
-
-def validate_reference(manifest, rows, sources):
-    """A Codex handoff is a scoped snapshot reference, never an inline tool payload."""
-    columns = manifest["fields"]
-    units = manifest["units"]
-    first = sources[0] if sources else {}
-    if (not columns or not isinstance(units, dict) or not units or not all(units.values())
-            or not manifest["dataCutoffDate"] or manifest["warnings"]
-            or manifest["rows"] != len(rows) or not sources or manifest["pages"] != len(sources)
-            or any(s["dataCutoffDate"] != manifest["dataCutoffDate"] or s["fields"] != first["fields"]
-                   or s["units"] != first["units"] for s in sources)
-            or any(set(r) != set(columns) for r in rows)):
-        raise AiError("来源截止日、字段、单位或修订号不一致，不能交接", "conflict", 409)
-    # Netshop readers use domain-wide units. Record tables supply per-column units.
-    if manifest["dataset"] in PI_PAGED:
-        if units.get("monetary") != "CNY_cents":
-            raise AiError("网店金额单位不明确，不能交接", "conflict", 409)
-    elif not all(units.get(column) for column in columns):
-        raise AiError("交接列缺少单位，不能交接", "conflict", 409)
