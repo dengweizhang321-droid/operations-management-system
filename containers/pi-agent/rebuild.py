@@ -34,6 +34,9 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import office
 
+# Retain the preceding generation only when a full deterministic rebuild
+# below also reproduces the supplied original byte for byte.
+PRIOR_GENERATOR = 'c8950278d48b8ccfc6cb9cd42193d252b16ed46f031e4b63523e3e00c26f4bfd'
 TYPES = ('docx', 'xlsx', 'pptx', 'html', 'csv')
 DESCRIPTORS = {'title', 'summary', 'scope', 'source', 'asOf', 'notes'}
 PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind'}
@@ -186,6 +189,9 @@ def build(args):
     fmt = args.output.suffix.lower()[1:]
     sidecar = args.output.with_name(args.output.name + '.recipe.json')
     require(fmt in TYPES and not args.output.exists() and not sidecar.exists(), 'choose_fresh_supported_output')
+    require(len(sidecar.name) <= 160 and len(sidecar.name.encode()) <= 255 and
+            not re.search(r'[\\:<>"|?*\x00-\x1f]', sidecar.name) and not sidecar.name.startswith(' '),
+            'invalid_output_name')
     snapshot = decode(read(args.recipe))
     version = 1
     changes = {}
@@ -195,7 +201,7 @@ def build(args):
     else:
         original = digest(read(args.original))
         require(args.original.suffix.lower() == '.' + fmt and snapshot['format'] == fmt and
-                snapshot['schema'] == 'codex-report-v1' and snapshot['generatorSha256'] == generator() and
+                snapshot['schema'] == 'codex-report-v1' and snapshot['generatorSha256'] in (generator(), PRIOR_GENERATOR) and
                 snapshot['sha256'] == original, 'original_or_generator_changed')
         old = snapshot['data']
         require(snapshot['dataSha256'] == digest(encoded(old)), 'snapshot_changed')
@@ -216,10 +222,17 @@ def build(args):
                 'visualReview': 'required'}
     payload = encoded(manifest)
     require(len(payload) <= 10 * 1024 * 1024 and len(raw) <= office.MAX_INPUT, 'output_limit')
-    with args.output.open('xb') as out:
-        out.write(raw)
-    with sidecar.open('xb') as out:
-        out.write(payload)
+    created = []
+    try:
+        for path, data in ((args.output, raw), (sidecar, payload)):
+            with path.open('xb') as out:
+                created.append(path)
+                out.write(data)
+    except OSError:
+        # Do not leave a partial report or sensitive partial snapshot on disk.
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise
     # No data values in process logs.
     print(json.dumps({'version': version, 'sha256': digest(raw), 'visualReview': 'required'}))
 

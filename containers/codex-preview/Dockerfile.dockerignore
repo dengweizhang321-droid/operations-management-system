@@ -4,3 +4,5 @@
 !containers/pi-agent/fetch_cjk.py
 !containers/codex-preview/
 !containers/codex-preview/validate.py
+!containers/codex-preview/NotoSansSC.ttf
+!containers/codex-preview/OFL.txt

@@ -1,0 +1,97 @@
+"use client";
+
+import type { PiFile } from "./ai-pi-agent-view";
+import { PiFileDownload, canReadPiFile } from "./ai-codex-download";
+import { CodexThumbnail } from "./ai-codex-preview";
+import { formatAttachmentSize } from "./ai-image-attachments";
+
+export type CodexFileActions = {
+  preview: (file: PiFile) => void;
+  compare: (file: PiFile) => void;
+  select: (files: PiFile[]) => void;
+  canSelect: (file: PiFile) => boolean;
+  selected: string[];
+  onDenied: () => void;
+};
+
+function pathOf(file: PiFile) {
+  const manifest = file.manifest as {sourcePath?: unknown} | undefined;
+  return typeof manifest?.sourcePath === "string" ? manifest.sourcePath : file.fileName;
+}
+
+function outputFolder(file: PiFile) {
+  return (file.manifest as {outputFolder?: unknown} | undefined)?.outputFolder ?? null;
+}
+
+export function localFile(href: string, files: PiFile[]) {
+  if (!href || href.length > 1500) return;
+  let path: string;
+  try { path = decodeURIComponent(href.replace(/^sandbox:(?=\/)/, "")); } catch { return; }
+  if (/^\/\/|[\\?#:\u0000-\u001f\u007f]/.test(path)) return;
+  path = path.replace(/^(?:\/workspace\/outputs\/|\/mnt\/data\/|outputs\/|\.\/)/, "");
+  if (!path || path.split("/").some(p => !p || p === ".." || p === ".")) return;
+  const matches = files.filter(file => {
+    const folder = outputFolder(file);
+    const source = pathOf(file);
+    if (typeof folder === "string" && /^codex-[a-f0-9]{32}$/.test(folder) && path === folder + "/" + source) return true;
+    if (/^codex-[a-f0-9]{32}\//.test(path)) return false;
+    return path === source || path === file.fileName || path === source.split("/").at(-1);
+  });
+  if (matches.length === 1 && canReadPiFile(matches[0]!)) return matches[0];
+}
+
+export function FileCommands({file, actions, siblings, compact}: {
+  file: PiFile; actions: CodexFileActions; siblings: PiFile[]; compact?: boolean;
+}) {
+  if (!canReadPiFile(file)) return null;
+  const selected = actions.selected.includes(file.id);
+  const targets = file.operationId && !pathOf(file).endsWith(".recipe.json")
+    ? siblings.filter(v => v.operationId === file.operationId && outputFolder(v) === outputFolder(file) && pathOf(v) === pathOf(file) + ".recipe.json")
+    : [];
+  const recipe = targets.length === 1 && targets[0];
+  return <>
+    <button type="button" className="ai-workbench-text" onClick={() => actions.preview(file)}>预览</button>
+    {file.parentId && <button type="button" className="ai-workbench-text" onClick={() => actions.compare(file)}>版本对比</button>}
+    {!compact && actions.canSelect(file) && <>
+      <button type="button" className="ai-workbench-text" aria-pressed={selected}
+        onClick={() => actions.select([file])}>{selected ? "取消引用" : "引用文件"}</button>
+      {recipe && actions.canSelect(recipe) &&
+        <button type="button" className="ai-workbench-text" disabled={selected && actions.selected.includes(recipe.id)}
+          onClick={() => {
+            if (window.confirm("追改将同时引用原件和生成配方。配方可能包含原始数据。确认加入本轮附件？")) actions.select([file,recipe]);
+          }}>引用原件与配方</button>}
+    </>}
+  </>;
+}
+
+export function TurnFiles({files, title, actions}: {files: PiFile[]; title: string; actions?: CodexFileActions}) {
+  if (!files.length) return null;
+  return <div className="cx-turn-files" aria-label={title}>
+    <small>{title}</small>
+    {files.map(file => {
+      const readable = canReadPiFile(file);
+      const isImage = file.validationStatus === "passed" && /^image\/(png|jpeg|webp)$/.test(file.mimeType);
+      return <div className="cx-attachment" key={file.id}>
+        {isImage && actions && <button type="button" aria-label={"查看原图 " + file.fileName}
+          className="cx-thumb-button" onClick={() => actions.preview(file)}>
+          <CodexThumbnail file={file} onDenied={actions.onDenied}/>
+        </button>}
+        <div className="cx-file-label">
+          <PiFileDownload file={file}/>
+          <small>{formatAttachmentSize(file.sizeBytes)}
+            {file.version && file.version > 1 ? " · 第 " + file.version + " 版" : ""}
+            {file.validationStatus === "passed" ? " · 校验通过" : ""}
+            {file.previewStatus === "failed" && readable ? " · 预览不可用，可下载原件" : ""}
+            {pathOf(file).endsWith(".recipe.json") ? " · 生成配方，可能含原始数据" : ""}
+          </small>
+        </div>
+        {readable && <div className="cx-file-commands">
+          {actions && <FileCommands file={file} actions={actions} siblings={files}/>}
+          <PiFileDownload file={file} compact/>
+          {file.previewStatus === "ready" &&
+            <a download href={"/api/ai/pi/files/" + encodeURIComponent(file.id) + "/content?preview=1"}>下载预览件</a>}
+        </div>}
+      </div>;
+    })}
+  </div>;
+}

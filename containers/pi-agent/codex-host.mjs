@@ -103,7 +103,7 @@ export const DEVELOPER_INSTRUCTIONS = 'Business reads must use the teruisi MCP t
   + 'short. Casual conversation and simple factual questions still get a short, direct reply. '
   + '缺数据不要画图，保留可核对的明细、口径说明和具体后续问题。公开进度只描述已发生的取数和计算动作，不输出原始推理。'
   + '用户需要可追改版本且原始数据可随结果交付时，用 python3 -I /opt/pi/rebuild.py create 或 revise；用 --help 查看参数。'
-  + '成品与 .recipe.json 同时交付，提示配方含原始数据，不得混入未要求的敏感字段。续改要求用户同时引用两份文件，同名输出生成新版本，不覆盖输入。'
+  + '成品与 .recipe.json 同时交付，提示配方含原始数据，不得混入未要求的敏感字段。续改要求用户同时引用两份文件。两个输入位于各自附件 ID 子目录。成品沿用原稿文件名，配方在该名称后追加 .recipe.json，两份均直接写入本轮指定输出目录，不覆盖输入。'
   + '不得声称已在 WPS 实机验证。修改时保留原版，以用户指定版本为准，列出差异及未验证项。';
 
 // Keys that must be repeated on the command line every turn because argv

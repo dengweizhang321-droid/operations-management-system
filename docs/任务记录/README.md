@@ -1,5 +1,7 @@
 # 任务记录目录
 
+[Codex 第四批文件预览、看板导出与版本对比](../codex-preview-20261215/README.md)
+
 [Codex 第三批对话与文件基础设施](../codex-files-20261215/README.md)
 
 [Codex 第二批对话与文件历史](../codex-dialog-20261215/README.md)

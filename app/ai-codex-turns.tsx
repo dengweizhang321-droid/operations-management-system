@@ -3,13 +3,15 @@
 import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { piLiveText } from "@/lib/ai/pi-live-text";
 import { Icon } from "./ai-composer-controls";
-import AiMarkdown from "./ai-markdown";
-import { canReadPiFile, PiFileDownload } from "./ai-codex-history";
+import AiMarkdown, { type CodexLinks } from "./ai-markdown";
+import { TurnFiles, localFile, type CodexFileActions } from "./ai-codex-files";
+import { canReadPiFile } from "./ai-codex-download";
 import type { PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
 
 type Entry = ComponentType<{ item: PiEvent; isCodex: boolean }>;
 type Props = {
   files?: PiFile[];
+  actions?: CodexFileActions;
   events: PiEvent[]; operations: PiOperation[]; caughtUp: boolean;
   Entry: Entry;
   stateLabel: (value: string) => string; failure: (code?: string) => string | undefined;
@@ -101,20 +103,8 @@ function stepState(item: PiEvent) {
   return "待确认";
 }
 
-function TurnFiles({ files, title }: { files: PiFile[]; title: string }) {
-  if (!files.length) return null;
-  return <div className="cx-turn-files" aria-label={title}>
-    <small>{title}</small>
-    {files.map(file => <div key={file.id}><PiFileDownload file={file}/>
-      {canReadPiFile(file) && file.previewStatus === "ready" &&
-        <a className="ai-workbench-text" download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content?preview=1`}>下载预览件</a>}
-      {canReadPiFile(file) && file.previewStatus === "failed" && <small> · 预览不可用，仍可下载原件</small>}
-      {file.version && file.version > 1 ? <small> · 第 {file.version} 版</small> : null}
-    </div>)}
-  </div>;
-}
-
-const Answer = memo(function Answer({ value }: { value: string }) {
+type AnswerProps = { value: string; links: CodexLinks; identity: string };
+const Answer = memo(function Answer({ value, links }: AnswerProps) {
   const root = useRef<HTMLDivElement>(null);
   const [headings, setHeadings] = useState<string[]>([]);
   const [folded, setFolded] = useState<Set<number>>(() => new Set());
@@ -154,11 +144,11 @@ const Answer = memo(function Answer({ value }: { value: string }) {
           })}>{folded.has(i) ? "展开" : "折叠"}</button>
       </div>)}
     </details>}
-    <div ref={root}><AiMarkdown content={value} expandTables /></div>
+    <div ref={root}><AiMarkdown content={value} codex={links} expandTables /></div>
   </div>;
-});
+}, (a, b) => a.value === b.value && a.identity === b.identity);
 
-function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
+function TurnView({ turn, files = [], actions, caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
   const entries = timeline(events);
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
@@ -181,7 +171,17 @@ function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { 
   const steps = entries.filter(({event}) => ["tool_start", "tool_end", "subagent"].includes(event.type));
   const inputs = new Set(user.flatMap(e => Array.isArray(e.data.fileIds) ? e.data.fileIds : []));
   const attached = files.filter(file => inputs.has(file.id));
-  const outputs = files.filter(file => file.operationId === turn.id && file.direction !== "input");
+  const outputs = files.filter(file => file.operationId === turn.id && file.direction !== "input" && !inputs.has(file.id));
+  // Reuse the Markdown tree on every streaming frame. The preview setter
+  // is stable for this view. Replace links when the authorized files change.
+  const linkFiles = [...outputs, ...attached];
+  const linkIdentity = actions ? JSON.stringify(linkFiles) : "";
+  const links: CodexLinks = {
+    open(url) {
+      const match = localFile(url, linkFiles);
+      if (actions && match) return () => actions.preview(match);
+    },
+  };
   const states = steps.map(({event, end}) => stepState(end ?? event));
   const complete = states.filter(value => value === "已结束").length;
   const failedSteps = states.filter(value => value === "异常").length;
@@ -206,7 +206,7 @@ function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { 
     {user.map(event => <article key={event.eventSeq} className="ai-workbench-message ai-workbench-user">
       <div className="ai-workbench-message-content"><p>{text(event)}</p></div>
     </article>)}
-    <TurnFiles files={attached} title="本轮引用"/>
+    <TurnFiles actions={actions} files={attached} title="本轮引用"/>
     <article ref={article} className="ai-workbench-message ai-workbench-assistant">
       <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
         {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !steps.length && !replies.length ? "思考中" : stateLabel(status)}
@@ -217,10 +217,10 @@ function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { 
         {entries.map(({event, end}) => {
           const key = event.eventSeq;
           if (event.type === "assistant_message") {
-            if (event.data.phase === "commentary") return <div className="cx-comment" key={key}><AiMarkdown content={text(event)}/></div>;
+            if (event.data.phase === "commentary") return <div className="cx-comment" key={key}><AiMarkdown codex={links} content={text(event)}/></div>;
             return <div className="cx-reply" key={key} data-cx-answer={key}>
               {event.data.phase === "partial_answer" && <small>答复片段</small>}
-              <Answer value={text(event)}/>
+              <Answer value={text(event)} links={links} identity={linkIdentity}/>
               {event !== target && (pending || replies.length > 1) && <button className="ai-workbench-text" type="button" onClick={() => void copyReply(key, text(event))}>{copied?.key === key ? copied.message : "复制此段"}</button>}
             </div>;
           }
@@ -235,11 +235,11 @@ function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { 
           </details>;
         })}
         {preview && <div aria-live="polite" className="cx-live">
-          <AiMarkdown content={preview} partial={pending}/>
+          <AiMarkdown codex={links} content={preview} partial={pending}/>
           {pending && <span className="ai-workbench-cursor"/>}
           {!pending && <small>未确认完整的输出</small>}
         </div>}
-        <TurnFiles files={outputs} title="本轮生成"/>
+        <TurnFiles actions={actions} files={outputs} title="本轮生成"/>
         {caughtUp && !pending && (steps.length > 0 || outputs.length > 0) && <div className="cx-outcome">
           {steps.length > 0 && <span>已结束 {complete} 步</span>}
           {failedSteps > 0 && <span>异常 {failedSteps} 步</span>}
@@ -261,5 +261,6 @@ function TurnView({ turn, files = [], caughtUp, Entry, stateLabel, failure }: { 
 
 export function CodexTurns({events, operations, ...props}: Props) {
   const turns = useMemo(() => collectTurns(events, operations), [events, operations]);
-  return <>{turns.map(turn => <TurnView key={turn.id} turn={turn} {...props}/>)}</>;
+  const unique = useMemo(() => Array.from(new Map((props.files ?? []).map(file => [file.id, file])).values()), [props.files]);
+  return <>{turns.map(turn => <TurnView key={turn.id} turn={turn} {...props} files={unique}/>)}</>;
 }

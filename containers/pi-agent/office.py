@@ -125,6 +125,15 @@ def xlsx(d, out):
         heading = book.add_format({'font_name': FONT, 'bold': True, 'font_color': 'white', 'bg_color': '#' + TEAL})
         body = book.add_format({'font_name': FONT, 'font_color': '#' + INK})
         total = book.add_format({'font_name': FONT, 'bold': True, 'bg_color': '#' + MINT})
+        # Enforce literal text even for array-formula syntax such as {=...}.
+        def write_cell(sheet, i, j, value, style):
+            writer = sheet.write_string if isinstance(value, str) and value else sheet.write
+            require(writer(i, j, value, style) == 0, 'xlsx_write')
+
+        def write_row(sheet, i, row, style):
+            for j, value in enumerate(row):
+                write_cell(sheet, i, j, value, style)
+
         def print_layout(sheet, width, *, header=False):
             sheet.set_paper(9)  # A4
             sheet.set_landscape()
@@ -145,7 +154,7 @@ def xlsx(d, out):
                                             *(('口径说明', t) for t in d['notes'])]):
             info.set_row(i, min(400, 24 * (1 + len(value) // 32 + value.count('\n'))))
             info.write(i, 0, label, heading)
-            info.write(i, 1, value, wrap)
+            write_cell(info, i, 1, value, wrap)
         data = book.add_worksheet('明细')
         print_layout(data, w, header=True)
         data.freeze_panes(1, 0)
@@ -153,9 +162,9 @@ def xlsx(d, out):
         for j, label in enumerate(columns):
             width = max(len(label), *(len(display(r[j])) for r in rows[:100]))
             data.set_column(j, j, max(14, min(54, width * 2 + 4)))
-        data.write_row(0, 0, columns, heading)
+        write_row(data, 0, columns, heading)
         for i, row in enumerate(rows, start=1):
-            data.write_row(i, 0, row, body)
+            write_row(data, i, row, body)
         sums = {}
         if d['sumColumns'] and 0 not in d['sumColumns']:
             data.write(n + 1, 0, '合计', total)
@@ -171,14 +180,14 @@ def xlsx(d, out):
             print_layout(rollup, 1 + len(measures), header=True)
             rollup.freeze_panes(1, 1)
             rollup.set_column(0, len(measures), 26)
-            rollup.write_row(0, 0, [columns[j] for j in [key, *measures]], heading)
+            write_row(rollup, 0, [columns[j] for j in [key, *measures]], heading)
             for row in rows:
                 if row[key] not in groups:
                     groups[row[key]] = [Decimal(0)] * len(measures)
                 for i, col in enumerate(measures):
                     groups[row[key]][i] += Decimal(str(row[col]))
             for i, (name, totals) in enumerate(groups.items(), start=1):
-                rollup.write_row(i, 0, [name, *map(float, totals)], body)
+                write_row(rollup, i, [name, *map(float, totals)], body)
             rollup.autofilter(0, 0, len(groups), len(measures))
         spec = d.get('chart')
         if spec:
@@ -210,6 +219,18 @@ def xlsx(d, out):
                 require(all(number(row[j]) and math.isclose(row[j], v, rel_tol=1e-14) for j, v in sums.items()), 'xlsx_cache')
     finally:
         check.close()
+    if sums:
+        # Cached display values alone cannot prove the formulas survived.
+        out.seek(0)
+        formulas = openpyxl.load_workbook(out, read_only=True, data_only=False, keep_links=False)
+        try:
+            last = next(formulas['明细'].iter_rows(min_row=n + 2, max_row=n + 2))
+            for j in sums:
+                letter = xl_col_to_name(j)
+                require(last[j].data_type == 'f' and last[j].value == f'=SUM({letter}2:{letter}{n + 1})',
+                        'xlsx_formula')
+        finally:
+            formulas.close()
 
 
 def docx(d, out):

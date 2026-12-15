@@ -13,7 +13,10 @@ version. From the repository root:
 
 Pass --office-assets "$CACHE" to the usual build. Only allowlisted wheels,
 NotoSansSC.ttf and OFL.txt are staged. Cache misses and digest mismatches
-fail closed. Node, npm, uv and Codex sourcing are unchanged.
+fail closed. For npm ci, use prepare_npm_assets.py and --npm-assets.
+When all asset arguments are supplied, runtime archives must already be
+present and Docker build steps use --network=none. Stage the pinned base
+image in the builder beforehand.
 """
 import argparse
 import base64
@@ -23,6 +26,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -201,11 +205,37 @@ def office_assets(folder, requirements):
     return assets
 
 
+def stage_npm_assets(folder, lock, destination):
+    """Keep the source lock immutable. Change only resolved URLs in the temporary lock."""
+    destination.mkdir()
+    if folder is None:
+        return
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("invalid_npm_assets")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from prepare_npm_assets import entries, checked as checked_package
+    finally:
+        sys.path.pop(0)
+    hashes = dict(entries(lock))
+    paths = {}
+    for sha, url in hashes.items():
+        name = sha + ".tgz"
+        (destination / name).write_bytes(checked_package(folder / name, sha))
+        paths[url] = "file:/tmp/npm-assets/" + name
+    data = json.loads(lock)
+    for key, value in data["packages"].items():
+        if key:
+            value["resolved"] = paths[value["resolved"]]
+    (destination / "package-lock.json").write_text(json.dumps(data), encoding="utf-8")
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--distribution',default='TERUISI-Pandas');parser.add_argument('--tag',required=True)
     parser.add_argument('--asset-directory',type=Path);parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--uv-wheel',type=Path)
+    parser.add_argument('--npm-assets', type=Path, help='Preverified npm dependency tarballs for offline ci')
     parser.add_argument('--office-assets', type=Path,
                         help='Fail-closed offline Office wheelhouse with NotoSansSC.ttf and OFL.txt')
     parser.add_argument('--source-commit')
@@ -227,6 +257,13 @@ def main():
     input_manifest,inputs_sha256=inputs_digest(files)
     check_image_inputs_pin(root,inputs_sha256)
     office = office_assets(args.office_assets, files['containers/pi-agent/office-requirements.txt'])
+    offline = bool(args.npm_assets and args.office_assets and args.asset_directory and args.uv_wheel)
+    if offline:
+        for name in (f'node-linux-{node_arch}-{lock["node"]["version"]}-mirror.tgz',
+                     f'npm-{lock["npm"]["version"]}-mirror.tgz',
+                     f'codex-{lock["codex"]["version"]}-linux-{node_arch}-mirror.tgz'):
+            if not (args.asset_directory / name).is_file():
+                raise ValueError('missing_offline_runtime_asset')
     assets={}
     for name in ['node','npm']:
         metadata=lock[name]
@@ -249,6 +286,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='pi-image-') as temp:
         context=Path(temp)
         (context/'.pi-build').mkdir()
+        stage_npm_assets(args.npm_assets, files['containers/pi-agent/package-lock.json'], context/'.pi-build'/'npm-assets')
         office_dir = context / '.pi-build' / 'office'
         office_dir.mkdir()
         for name, data in office.items():
@@ -275,6 +313,8 @@ def main():
         with tarfile.open(tarpath,'w:gz',format=tarfile.GNU_FORMAT) as archive:
             for directory in ['.pi-build','containers','backend']:archive.add(context/directory,arcname=directory)
         platform_args=[] if args.platform=='linux/amd64' else ['--platform',args.platform]
+        if offline:
+            platform_args.append('--network=none')
         process=subprocess.run([*docker,'build','--pull=false',*platform_args,
             '--build-arg','PYTHON_BASE='+lock['baseImage'],'--build-arg','CODEX_VERSION='+codex['version'],
             '--file','containers/pi-agent/Dockerfile','--tag',args.tag,'-'],input=tarpath.read_bytes())
@@ -292,7 +332,7 @@ def main():
         raise ValueError('pi_image_contract_unverified')
     result={'version':'teruisi-pi-image-build-v1','sourceCommit':args.source_commit,'sourceTree':args.source_tree,
         'inputsSha256':inputs_sha256,'image':inspected['Id'],'tag':args.tag,'platform':args.platform,'labels':expected_labels,
-        'artifactLabels':ARTIFACT_LABELS, 'officeLockSha256':input_manifest['containers/pi-agent/office-requirements.txt'],
+        'offlineBuild':offline,'artifactLabels':ARTIFACT_LABELS, 'officeLockSha256':input_manifest['containers/pi-agent/office-requirements.txt'],
         'piVersion':lock['piVersion'],'runtimeLockSha256':input_manifest['containers/pi-agent/runtime-lock.json'],
         'packageLockSha256':input_manifest['containers/pi-agent/package-lock.json'],'nodeVersion':lock['node']['version'],
         'npmVersion':lock['npm']['version'],'uvVersion':lock['uv']['version'],'uvBinarySha256':lock['uv']['binarySha256'],'baseImage':lock['baseImage'],

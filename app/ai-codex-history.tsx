@@ -1,32 +1,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { FileCommands, type CodexFileActions } from "./ai-codex-files";
 import type { PiFile } from "./ai-pi-agent-view";
 import { formatAttachmentSize } from "./ai-image-attachments";
 
-// Legacy files have neither marker. A new or unknown status fails closed.
-export function canReadPiFile(file: PiFile) {
-  return file.validationStatus === "passed" || (!file.chunked && file.validationStatus === undefined);
-}
-
-export function PiFileDownload({ file, compact = false }: { file: PiFile; compact?: boolean }) {
-  if (!canReadPiFile(file)) {
-    const label = file.validationStatus === "failed" ? "校验失败" :
-      ["pending", "processing"].includes(file.validationStatus ?? "") ? "校验中" : "尚未通过校验";
-    return <span className="cx-file-blocked">
-      {!compact && file.fileName + " · "}{label}{file.validationReason && " · " + file.validationReason}
-    </span>;
-  }
-  return <a download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} aria-label={`下载 ${file.fileName}`}>
-    {compact ? "下载" : file.fileName}
-  </a>;
-}
+import { PiFileDownload } from "./ai-codex-download";
+export { canReadPiFile, PiFileDownload } from "./ai-codex-download";
 
 type HistoryPage = { items: PiFile[]; nextCursor: string | null };
 type Query = { name: string; format: string; cursors: string[] };
 type Result = { query: Query; page?: HistoryPage; error?: string };
 
-export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn }: {
+export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn, actions }: {
+  actions?: CodexFileActions;
   sessionId: string;
   onClose: () => void;
   onDenied: () => void;
@@ -105,6 +92,7 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn 
       {current?.page?.items.map(file => <div className="cx-history-row" key={file.id}>
         <div>{file.fileName}<small>
           {file.direction === "input" ? "上传" : "产物"} · {formatAttachmentSize(file.sizeBytes)}
+          {file.version && file.version > 1 ? " · 第 " + file.version + " 版" : ""}
           {file.createdAt && ` · ${new Date(file.createdAt).toLocaleString("zh-CN")}`}
         </small></div>
         <div className="cx-history-actions">
@@ -113,6 +101,7 @@ export function CodexFileHistory({ sessionId, onClose, onDenied, onReturnToTurn 
               if (file.operationId && onReturnToTurn(file.operationId)) onClose();
               else setMissingTurn({ query, fileId: file.id });
             }}>回到原回答</button>}
+          {actions && <FileCommands file={file} actions={actions} siblings={current.page!.items}/>}
           <PiFileDownload file={file} compact/>
           {missingTurn?.query === query && missingTurn.fileId === file.id &&
             <small role="status">原回答尚未加载，请等会话同步后重试。</small>}

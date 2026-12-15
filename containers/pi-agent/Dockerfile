@@ -23,7 +23,16 @@ RUN set -eu; \
     python3 -I -m pip check; rm -rf /tmp/office
 COPY containers/pi-agent/artifact_files.py containers/pi-agent/office.py containers/pi-agent/rebuild.py containers/pi-agent/office-sample.json /opt/pi/
 COPY containers/pi-agent/package.json containers/pi-agent/package-lock.json ./
-RUN node /opt/npm/bin/npm-cli.js ci --registry=https://registry.npmmirror.com --omit=dev --ignore-scripts --no-audit --no-fund && rm -rf /root/.npm && ln -s /opt/npm/bin/npm-cli.js /usr/local/bin/npm && chmod -R a-w /opt/npm
+COPY .pi-build/npm-assets /tmp/npm-assets
+RUN set -eu; \
+    if [ -f /tmp/npm-assets/package-lock.json ]; then \
+      mv package-lock.json /tmp/original-lock.json; cp /tmp/npm-assets/package-lock.json .; \
+      node /opt/npm/bin/npm-cli.js ci --offline --omit=dev --ignore-scripts --no-audit --no-fund; \
+      mv /tmp/original-lock.json package-lock.json; \
+    else \
+      node /opt/npm/bin/npm-cli.js ci --registry=https://registry.npmmirror.com --omit=dev --ignore-scripts --no-audit --no-fund; \
+    fi; \
+    rm -rf /tmp/npm-assets /root/.npm; ln -s /opt/npm/bin/npm-cli.js /usr/local/bin/npm; chmod -R a-w /opt/npm
 COPY containers/pi-agent/entrypoint.mjs containers/pi-agent/gateway-extension.mjs containers/pi-agent/native-capabilities.mjs containers/pi-agent/plan-analysis.py containers/pi-agent/file-transfer.py containers/pi-agent/terminal.py containers/pi-agent/workspace-files.py containers/pi-agent/dependency-install.py /opt/pi/
 COPY containers/pi-agent/codex-host.mjs containers/pi-agent/codex-forwarder.mjs containers/pi-agent/codex-config.toml containers/pi-agent/codex-reaper.py containers/pi-agent/codex-base-instructions.md /opt/pi/
 COPY backend/pi_runner/bundled_skills /opt/pi/skill-bundles

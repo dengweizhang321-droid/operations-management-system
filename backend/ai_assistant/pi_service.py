@@ -989,6 +989,11 @@ def upload(session_id, payload, principal):
 
 def download(file_id, principal, *, content=False, params=None, codex_input=False):
     params = params or {}
+    if "compare" in params:
+        if content or params != {"compare": "1"}:
+            raise AiError("版本比较仅支持文件详情的 compare=1")
+        from .codex_versions import compare
+        return compare(identifier(file_id), principal)
     if identifier(file_id).startswith("codex-art-"):
         from . import codex_artifacts
         return codex_artifacts.download(file_id, principal, content, params)

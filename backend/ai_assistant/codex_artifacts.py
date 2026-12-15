@@ -5,6 +5,7 @@ The artifact row is the reservation; sealing never counts the same bytes twice.
 Large bytes are never placed in operations, events or command dispatch receipts.
 """
 import base64
+from collections import Counter
 from datetime import timedelta
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 import re
 import time
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from django.conf import settings
@@ -114,9 +116,11 @@ def _objects(session, *, v2=True, inputs=False):
         yield CodexArtifact.objects.filter(**match).exclude(validation_status="uploading")
 
 
-def check_inputs(session, scope, ids, *, codex, v2):
-    if codex and v2:
-        require_converter()
+def input_rows(session, scope, ids, *, codex, v2):
+    """Use the same authorization and explicit input list for admission,
+    transfer, output lineage and read-only comparison. Never read a PiFile blob."""
+    if not isinstance(ids, list) or len(ids) > 16:
+        raise AiError("附件标识无效")
     keys = [identifier(value) for value in ids]
     if not keys:
         return []
@@ -126,9 +130,12 @@ def check_inputs(session, scope, ids, *, codex, v2):
     for items in _objects(session, v2=v2, inputs=not codex):
         found.update(items.in_bulk(keys))
     total = 0
+    session_scope = json.loads(session.scope_json) if codex else None
     for key in keys:
         row = found.get(key)
         if (not row or not scope_covers(scope, row.scope_json)
+                or (codex and not scope_covers(session_scope, row.scope_json))
+                or (isinstance(row, CodexArtifact) and row.scope_json != session.scope_json)
                 or row.direction not in (("input", "output") if codex else ("input",))):
             raise AiError("文件不在本轮授权范围", "access_denied", 403)
         if getattr(row, "validation_status", "passed") in {"pending", "processing"}:
@@ -139,7 +146,13 @@ def check_inputs(session, scope, ids, *, codex, v2):
     maximum = MAX_ROUND if v2 else service.MAX_OUTPUT_FILE
     if total > maximum:
         raise AiError(f"本轮附件超过 {maximum // MIB} MiB", "payload_too_large", 413)
-    return keys
+    return [found[key] for key in keys]
+
+
+def check_inputs(session, scope, ids, *, codex, v2):
+    if codex and v2:
+        require_converter()
+    return [row.pk for row in input_rows(session, scope, ids, codex=codex, v2=v2)]
 
 
 def _quota(session, amount):
@@ -175,12 +188,18 @@ def _hash(value):
 def _metadata(payload, *, output=False):
     name = payload.get("fileName")
     source_path = None
-    if output and isinstance(name, str) and "/" in name:
-        source_path, name = name, name.split("/")[-1]
-        if (len(source_path) > 500 or "\\" in source_path or
-                any(p in {"", ".", ".."} for p in source_path.split("/"))):
+    if output:
+        if (not isinstance(name, str) or len(name) > 500 or re.search(r"[\\:\x00-\x1f\x7f-\x9f]", name)
+                or any(p in {"", ".", ".."} or p != p.strip() for p in name.split("/"))):
             raise AiError("产物来源路径无效")
-        name = digest(source_path)[:12] + "-" + name[-147:]
+        if "/" in name:
+            source_path, name = name, name.rsplit("/", 1)[1]
+    manifest = {"sourcePath": source_path, "declaredMimeType": payload.get("mimeType")}
+    if output and "outputFolder" in payload:
+        folder = payload["outputFolder"]
+        if not isinstance(folder, str) or not re.fullmatch(r"codex-[0-9a-f]{32}", folder):
+            raise AiError("产物目录无效")
+        manifest["outputFolder"] = folder
     mime = payload.get("mimeType")
     if not isinstance(mime, str) or len(mime) > 160 or not re.fullmatch(
             r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+", mime):
@@ -196,7 +215,7 @@ def _metadata(payload, *, output=False):
         expected = "application/octet-stream"  # record the failed item, never validate or deliver it
     return dict(file_name=name, mime_type=expected, size_bytes=_size(payload.get("sizeBytes")),
                 sha256=_hash(payload.get("sha256")),
-                manifest_json=canonical({"sourcePath": source_path, "declaredMimeType": mime}))
+                manifest_json=canonical(manifest))
 
 
 def _expired():
@@ -273,7 +292,8 @@ def _authorized(file_id, principal, *, upload=False, lock=False):
             row.validation_status == "uploading" and (not upload or row.expires_at <= timezone.now())):
         raise AiError("文件不存在或已过期", "not_found", 404)
     session = _session(row.session_id, principal, write=lock)
-    if session.generation != row.generation or not scope_covers(principal.scope, row.scope_json):
+    if (session.generation != row.generation or row.scope_json != session.scope_json
+            or not scope_covers(principal.scope, row.scope_json)):
         raise AiError("文件不在当前授权范围", "not_found", 404)
     return row, session
 
@@ -358,6 +378,22 @@ def seal(file_id, principal):
         return {"file": file_record(row)}
 
 
+def authorized_parts(row, session, principal, *, preview):
+    """Recheck the live generation and validation state in every binary SELECT."""
+    pieces = CodexPart.objects.filter(artifact=row, purpose="preview" if preview else "original",
+        artifact__session=session, artifact__owner_email=principal.email.lower(), artifact__generation=session.generation,
+        artifact__scope_json=session.scope_json, artifact__validation_status="passed",
+        artifact__session__owner_email=session.owner_email, artifact__session__actor_role=principal.role,
+        artifact__session__epoch=session.epoch, artifact__session__generation=row.generation,
+        artifact__session__scope_json=session.scope_json)
+    if session.status != "frozen":
+        pieces = pieces.exclude(artifact__session__status="frozen")
+    if preview:
+        pieces = pieces.filter(artifact__preview_status="ready", artifact__preview_size=row.preview_size,
+                              artifact__preview_mime=row.preview_mime, artifact__preview_sha256=row.preview_sha256)
+    return pieces
+
+
 def download(file_id, principal, content, params):
     fields(params, {"part", "preview"} if content else set())
     row, session = _authorized(file_id, principal)
@@ -371,14 +407,7 @@ def download(file_id, principal, content, params):
     preview = params.get("preview") == "1"
     if preview and row.preview_status != "ready":
         raise AiError("预览未就绪", "not_found", 404)
-    # A scope change can rotate the generation between metadata authorization
-    # and the binary read. Recheck the session in the SELECT for each part.
-    pieces = CodexPart.objects.filter(artifact=row, ordinal=part, purpose="preview" if preview else "original",
-        artifact__session__owner_email=session.owner_email, artifact__session__actor_role=principal.role,
-        artifact__session__generation=row.generation, artifact__session__scope_json=session.scope_json)
-    if session.status != "frozen":
-        pieces = pieces.exclude(artifact__session__status="frozen")
-    piece = pieces.first()
+    piece = authorized_parts(row, session, principal, preview=preview).filter(ordinal=part).first()
     if not piece:
         raise AiError("文件分片不存在", "not_found", 404)
     raw = bytes(piece.payload)
@@ -555,28 +584,57 @@ def send_inputs(op, ids):
     return files
 
 
+def _same_name(name):
+    # macOS may supply a decomposed Unicode file name. Do not fuzzy-match,
+    # fold case, or guess a parent from another turn with the same name.
+    return unicodedata.normalize("NFC", name)
+
+
+def unique_parent(sources, name):
+    matches = [row for row in sources if _same_name(row.file_name) == _same_name(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _qualify_name(name, folder, directory):
+    # The recipe must still be discoverable beside a duplicated report.
+    # Reserve 13 bytes for the prefix and 12 for the optional recipe suffix.
+    base = name.removesuffix(".recipe.json")
+    suffix = name[len(base):]
+    while len(base) > 135 or len(base.encode()) > 230:
+        base = base[1:]
+    return digest([folder, directory])[:12] + "-" + base + suffix
+
+
 def stage_outputs(op, files, staging):
     """Read an immutable manifest into a private spool before acquiring the
     global authority lock. Clean up on every return, including cancellation."""
     if len(files) > 20:
         raise AiError("本轮输出文件超过 20 个", "payload_too_large", 413)
     inputs = json.loads(op.payload_json)["fileIds"]
-    sources = [row for items in _objects(op.session) for row in items.filter(pk__in=inputs)]
+    sources = input_rows(op.session, json.loads(op.scope_json), inputs, codex=True, v2=True)
+    metadata = [_metadata(item, output=True) for item in files]
+    folders = {item["outputFolder"] for item in files if "outputFolder" in item}
+    if len(folders) > 1:
+        raise AiError("运行器返回多个本轮产物目录", "pi_runner_unknown", 503)
+    basenames = Counter(_same_name(meta["file_name"]) for meta in metadata)
     total = sum(row.size_bytes for row in sources)
     rows = []
-    for index, item in enumerate(files):
-        meta = _metadata(item, output=True)
+    for index, (item, meta) in enumerate(zip(files, metadata)):
         total += meta["size_bytes"]
         if total > MAX_ROUND:
             raise AiError("本轮输入与输出合计超过 50 MiB", "payload_too_large", 413)
-        # A version may only point to an explicitly supplied file. Do not
-        # infer parentage solely from an older unrelated conversation file.
-        parents = [f for f in sources if f.file_name == meta["file_name"]]
-        if len(parents) == 1:
-            parent = parents[0]
-            manifest = json.loads(meta["manifest_json"])
+        # Only this turn's managed outputs may get a new version link.
+        # An old Runner or an unrelated path still produces a standalone file.
+        folder, name = item.get("outputFolder"), meta["file_name"]
+        base = _same_name(name).removesuffix(".recipe.json")
+        manifest = json.loads(meta["manifest_json"])
+        if basenames[base] > 1 or basenames[base + ".recipe.json"] > 1:
+            manifest["sourcePath"] = item["fileName"]
+            meta["file_name"] = _qualify_name(name, folder, item["fileName"].rpartition("/")[0])
+        elif folder and (parent := unique_parent(sources, name)) is not None:
             manifest.update(parentSha256=parent.sha256, versionBasis="explicit_input_same_name")
-            meta.update(parent_id=parent.id, version=getattr(parent, "version", 1)+1, manifest_json=canonical(manifest))
+            meta.update(parent_id=parent.id, version=getattr(parent, "version", 1) + 1)
+        meta["manifest_json"] = canonical(manifest)
         row = CodexArtifact(id=uid("codex-art"), client_request_id=f"output-{op.id}-{index}",
             request_digest=digest([op.id, index, meta]), session_id=op.session_id, operation=op,
             generation=op.generation, owner_email=op.session.owner_email, scope_json=op.scope_json,

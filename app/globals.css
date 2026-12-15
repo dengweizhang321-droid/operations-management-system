@@ -3,6 +3,8 @@
 @import "./styles/tokens.css";
 @import "./ai-chat-workbench.css";
 @import "./ai-pi-agent.css";
+@import "./ai-codex-preview.css";
+@import "./ai-codex-files.css";
 @import "@xterm/xterm/css/xterm.css";
 
 /* Unified market SKU database */

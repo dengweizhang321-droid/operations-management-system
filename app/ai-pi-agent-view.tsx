@@ -1,5 +1,8 @@
 "use client";
 
+import { CodexPreview } from "./ai-codex-preview";
+import { CodexVersions } from "./ai-codex-versions";
+import { FileCommands, type CodexFileActions } from "./ai-codex-files";
 import { CodexTurns } from "./ai-codex-turns";
 import { CodexFileHistory, canReadPiFile, PiFileDownload } from "./ai-codex-history";
 import { transferInput, waitForValidation } from "./ai-codex-transfer";
@@ -22,7 +25,7 @@ type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
 export type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
 export type PiOperation = { id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
-export type PiFile = { id: string; version?: number; previewStatus?: string; chunked?: boolean; validationStatus?: string; validationReason?: string; createdAt?: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
+export type PiFile = { id: string; version?: number; parentId?: string | null; previewStatus?: string; previewMime?: string; previewSize?: number; previewSha256?: string; chunked?: boolean; validationStatus?: string; validationReason?: string; createdAt?: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
 type PiSkillRef = { id: string; packageVersion: string; sha256: string };
 type PiSkill = PiSkillRef & { name: string; description: string; status: string; reason?: string; version: string };
@@ -281,6 +284,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const abortInFlight = useRef(false);
   const stopAndEditInFlight = useRef(false);
   const [loading, setLoading] = useState(true);
+  const [previewFile, setPreviewFile] = useState<PiFile>();
+  const [compareFile, setCompareFile] = useState<PiFile>();
+  // Keep only explicitly selected rows outside the recent-file window.
+  const [historySelections, setHistorySelections] = useState<PiFile[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [documentVisible, setDocumentVisible] = useState(true);
   const [queueNotice, setQueueNotice] = useState<{ version: string; text: string } | null>(null);
@@ -371,7 +378,16 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     return () => document.removeEventListener("visibilitychange", visibility);
   }, []);
   const inView = foreground && documentVisible;
-  useEffect(() => { if (!inView) setHistoryOpen(false); }, [inView]);
+  useEffect(() => {
+    if (!inView) {
+      setHistoryOpen(false);
+      setPreviewFile(undefined);
+      setCompareFile(undefined);
+    }
+  }, [inView]);
+  useEffect(() => {
+    setHistorySelections(rows => rows.every(f => fileIds.includes(f.id)) ? rows : rows.filter(f => fileIds.includes(f.id)));
+  }, [fileIds]);
 
   const resetEnvironment = useCallback(() => {
     environmentRevision.current++;
@@ -382,6 +398,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     eventCursor.current = 0;
     setDetail(null); setEvents([]); setEventsCaughtUp(false); setFileIds([]);
     setFilePreviews({}); setPreviewImage(null); setStagedFiles([]); setFileIssues([]);
+    setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
     setHistoryOpen(false); setQueueEdit(null); setQueueNotice(null); setNotice(""); setUnseen(false); setShowReturn(false);
   }, []);
   const denyAccess = useCallback(() => {
@@ -407,6 +424,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setStreaming(false);
     eventCursor.current = 0;
     environmentRef.current = "";
+    setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
     setHistoryOpen(false); setQueueEdit(null); setQueueNotice(null); setSyncError("");
     pendingStaged.current.clear();
     setFilePreviews({}); setPreviewImage(null);
@@ -621,8 +639,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const shopSelection = shopName.trim() ? { platform: shopPlatform, shop: shopName.trim() } : undefined;
   const shopChanged = shopSelection !== undefined && (shopSelection.platform !== detail?.session.shopSelection?.platform || shopSelection.shop !== detail?.session.shopSelection?.shop);
   const attachmentEnvironmentChanged = scopeChanged || shopChanged;
+  const knownFiles = [...(detail?.files ?? []), ...historySelections.filter(f => !detail?.files.some(v => v.id === f.id))];
   const attachmentBlocked = fileIds.some(id => {
-    const file = detail?.files.find(item => item.id === id);
+    const file = knownFiles.find(item => item.id === id);
     return !file || !canReferencePiFile(file, detail);
   });
   const hasAttachments = stagedFiles.length > 0 || (detail?.session.engine === "codex" && fileIds.length > 0);
@@ -1082,7 +1101,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
 
   const uploadFiles = async (files: File[]) => {
     if (allowChunks) {
-      const attached = (detail?.files ?? []).filter(f => fileIds.includes(f.id));
+      const attached = knownFiles.filter(f => fileIds.includes(f.id));
       const bytes = [...stagedFiles, ...attached].reduce((sum, f) => sum + f.sizeBytes, 0)
         + files.reduce((sum, f) => sum + f.size, 0);
       if (bytes > 50 * 1024 * 1024) {
@@ -1290,14 +1309,47 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     </>}
   </ComposerPopover>;
 
+  const canSelectFile = (file: PiFile) => !!detail && writable && !active && !attachmentEnvironmentChanged
+    && (file.direction === "input" || file.direction === "output") && canReferencePiFile(file, detail);
+  const actions: CodexFileActions = {
+    preview: setPreviewFile,
+    compare: setCompareFile,
+    canSelect: canSelectFile,
+    selected: fileIds,
+    onDenied: denyAccess,
+    select(chosen) {
+      if (!chosen.length || !chosen.every(canSelectFile)) return;
+      const first = chosen[0]!;
+      if (chosen.length === 1 && fileIds.includes(first.id)) {
+        setFileIds(items => items.filter(id => id !== first.id));
+        return;
+      }
+      const ids = Array.from(new Set([...fileIds, ...chosen.map(file => file.id)]));
+      const byId = new Map([...knownFiles, ...chosen].map(f => [f.id, f]));
+      const bytes = stagedFiles.reduce((sum, file) => sum + file.sizeBytes, 0)
+        + ids.reduce((sum,id) => sum + (byId.get(id)?.sizeBytes ?? 0), 0);
+      const limit = detail?.artifactWrite ? 50 : 8;
+      if (bytes > limit * 1024 * 1024 || ids.length + stagedFiles.length > 16) {
+        setHistoryOpen(false);
+        reportFileIssue("本轮最多引用 16 个附件，合计不超过 " + limit + " MiB。请减少选择。");
+        return;
+      }
+      setHistorySelections(ids.map(id => byId.get(id)).filter((f): f is PiFile => !!f));
+      setFileIds(ids);
+      setHistoryOpen(false);
+      if (chosen.length > 1) setNotice("已加入原件和生成配方。请写明要修改的内容，核对后再发送。");
+    },
+  };
+
   const renderFile = (file: PiFile) => (
     <div key={file.id}>
       <PiFileDownload file={file}/>
+      {isCodexSession && <FileCommands compact file={file} actions={actions} siblings={detail?.files ?? []}/>}
       <small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>
       {(file.direction === "input" || (isCodexSession && file.direction === "output")) && <label>
         <input type="checkbox" checked={fileIds.includes(file.id)}
           disabled={!writable || active || attachmentEnvironmentChanged || !canReferencePiFile(file, detail)}
-          onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />
+          onChange={() => isCodexSession ? actions.select([file]) : setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />
         本轮使用{file.chunked && !detail?.artifactWrite && "（当前未开放引用）"}
       </label>}
       <details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details>
@@ -1451,8 +1503,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         )}
         {historyOpen && historyButton && detail && inView && <CodexFileHistory
           key={`${sessionId}:${detail.session.epoch}:${detail.session.generation}`}
-          sessionId={sessionId} onClose={() => setHistoryOpen(false)} onDenied={denyAccess} onReturnToTurn={returnToTurn}
+          sessionId={sessionId} actions={actions} onClose={() => setHistoryOpen(false)} onDenied={denyAccess} onReturnToTurn={returnToTurn}
         />}
+        {inView && detail && historyButton && compareFile && <CodexVersions file={compareFile} key={compareFile.id}
+          onClose={() => setCompareFile(undefined)} preview={setPreviewFile} onDenied={denyAccess}/>}
+        {inView && detail && historyButton && previewFile && <CodexPreview file={previewFile} key={previewFile.id}
+          onClose={() => setPreviewFile(undefined)} onDenied={denyAccess}/>}
         {!shared && <div className="ai-workbench-conversation-title ai-pi-conversation-meta">{historyButton}<h2>{isCodexSession && <span className="ai-pi-engine-badge">Codex</span>}{detail?.session.title || "新建智能体任务"}</h2>{detail && <span>{detail.session.retired ? PI_RETIRED_LABEL : stateLabel(displayStatus)} · 环境代际 {detail.session.epoch} / {detail.session.generation} · {currentScope ? (Object.entries(currentScope).map(([key, values]) => `${({ warehouses: "仓库", channels: "渠道", platforms: "平台" } as Record<string, string>)[key]}：${values.join("、") || "未选择"}`).join("；")) : "当前账号授权范围"}</span>}</div>}
         {detail && (!shared || detail.session.shopSelection) && <div className={`ai-pi-shop-current${detail.session.shopSelection ? " is-restricted" : ""}`}>{detail.session.shopSelection ? `仅该店：${detail.session.shopSelection.platform} / ${detail.session.shopSelection.shop}` : "当前环境未限定店铺，查询仍受账号数据权限约束"}</div>}
         {!!detail?.operations[0]?.skills?.length && <p className="ai-workbench-subtitle ai-pi-loaded-skills" role="status">本轮技能{detail.operations[0].skillsLoaded ? "已加载" : "等待加载"}：{detail.operations[0].skills.map(skill => `${skill.id} v${skill.version}`).join("、")}</p>}
@@ -1507,7 +1563,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
           {isCodexSession && detail ? (
-            <CodexTurns files={detail.files} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
+            <CodexTurns actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
               Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} />
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
@@ -1610,7 +1666,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 <div className="ai-composer-selection" aria-label="本轮已选内容">
                   {skillRefs.map(ref => <button type="button" key={ref.id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}
                   {stagedFiles.filter(f => !f.previewUrl).map(item => <button type="button" key={item.id} className="ai-composer-chip-btn" disabled={!writable} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>{item.fileName}（待上传） ×</button>)}
-                  {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{detail?.files.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
+                  {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{knownFiles.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
                 </div>
               )}
             </div>}

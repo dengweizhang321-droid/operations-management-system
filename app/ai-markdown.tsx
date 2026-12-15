@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState, type ReactNode } from "react";
-import Markdown from "react-markdown";
+import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough/parseOnly";
@@ -80,11 +80,25 @@ function TableBlock({ children, expand }: { children?: ReactNode; expand?: boole
   );
 }
 
-export default function AiMarkdown({ content, partial = false, expandTables = false }: { content: string; partial?: boolean; expandTables?: boolean }) {
+export type CodexLinks = { open: (url: string) => (() => void) | undefined };
+
+function codexLink(links: CodexLinks, url: string, children: ReactNode, image = false) {
+  if (!image && /^https?:\/\//i.test(url)) {
+    return <a href={url} target="_blank" rel="noopener noreferrer">{children}</a>;
+  }
+  const open = links.open(url);
+  return open ? <button className="cx-inline-file" type="button" onClick={open}>{children}</button>
+    : <span>{children}</span>;
+}
+
+export default function AiMarkdown({ content, partial = false, expandTables = false, codex }: {
+  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks;
+}) {
   return (
     <div className="ai-workbench-markdown">
       <Markdown
         remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough]}
+        urlTransform={url => codex && url.startsWith("sandbox:/") ? url : defaultUrlTransform(url)}
         skipHtml
         components={{
           table: ({ children }) => <TableBlock expand={expandTables && !partial}>{children}</TableBlock>,
@@ -96,8 +110,8 @@ export default function AiMarkdown({ content, partial = false, expandTables = fa
             }
             return <pre>{children}</pre>;
           },
-          a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
-          img: ({ alt }) => <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
+          a: ({ href, children }) => codex ? codexLink(codex, href ?? "", children) : <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+          img: ({ alt, src }) => codex ? codexLink(codex, typeof src === "string" ? src : "", alt || "查看图片", true) : <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
         }}
       >
         {visibleAiMarkdown(content, partial)}

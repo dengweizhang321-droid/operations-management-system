@@ -49,7 +49,8 @@ def page(session, principal, params):
     # Check live session identity and scope in both queries. Bound each source
     # separately so neither a long history nor a large binary increases memory.
     window = []
-    for rows in (PiFile.objects.defer("payload"), CodexArtifact.objects.exclude(validation_status="uploading")):
+    sealed = CodexArtifact.objects.filter(scope_json=session.scope_json).exclude(validation_status="uploading")
+    for rows in (PiFile.objects.defer("payload"), sealed):
         rows = rows.filter(position, session=session, owner_email=session.owner_email, generation=session.generation,
             session__generation=session.generation, session__owner_email=session.owner_email,
             session__actor_role=principal.role, session__scope_json=session.scope_json)

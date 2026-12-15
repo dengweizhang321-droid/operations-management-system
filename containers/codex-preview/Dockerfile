@@ -5,8 +5,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     python3-defusedxml python3-openpyxl python3-pil python3-pikepdf \
     && rm -rf /var/lib/apt/lists/*
 COPY containers/pi-agent/fetch_cjk.py /opt/fetch_cjk.py
-RUN python3 -I /opt/fetch_cjk.py /usr/local/share/fonts/teruisi && fc-cache -f
-COPY containers/codex-preview/validate.py /opt/validate.py
+COPY containers/codex-preview/ /tmp/preview/
+RUN set -eu; \
+    if [ -f /tmp/preview/OFL.txt ] || [ -f /tmp/preview/NotoSansSC.ttf ]; then \
+      python3 -I /opt/fetch_cjk.py /usr/local/share/fonts/teruisi /tmp/preview; \
+    else \
+      python3 -I /opt/fetch_cjk.py /usr/local/share/fonts/teruisi; \
+    fi; \
+    mv /tmp/preview/validate.py /opt/validate.py; rm -rf /tmp/preview; fc-cache -f
 RUN /usr/bin/python3 -I -B -c "import defusedxml,openpyxl,PIL,pikepdf" \
     && /usr/bin/python3 -I -B -m py_compile /opt/validate.py \
     && /usr/bin/libreoffice --version

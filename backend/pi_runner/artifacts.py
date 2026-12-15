@@ -110,7 +110,12 @@ class Turn:
             # only in memory, never in the terminal receipt or public state.
             if len(item['partDigests']) != (item['sizeBytes'] + PART - 1) // PART:
                 raise ValueError('file_manifest_changed')
-            files.append({'fileName': filename, **{k: item[k] for k in ('sizeBytes', 'mimeType', 'sha256')}})
+            # Preserve the managed prefix separately for exact Markdown links.
+            # Older or manually managed paths must not inherit this turn's folder.
+            entry = {'fileName': filename, **{k: item[k] for k in ('sizeBytes', 'mimeType', 'sha256')}}
+            if item['fileName'].startswith(self.folder + '/'):
+                entry['outputFolder'] = self.folder
+            files.append(entry)
         return files
 
     def read(self, session, payload):

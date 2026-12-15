@@ -1,6 +1,7 @@
 """Single-use, offline container entry point. Never import into the API process."""
 import csv
 import hashlib
+from html.parser import HTMLParser
 import io
 import json
 import re
@@ -26,9 +27,59 @@ class PreviewTooLarge(Exception):
     """Only raised after a successful format check."""
 
 
+class PreviewUnavailable(Exception):
+    """The original already passed the package and content policy."""
+
+
 def require(condition):
     if not condition:
         raise ValueError("invalid_document")
+
+
+class OfflineHTML(HTMLParser):
+    """Require a standalone document. This is NOT a script sandbox.
+
+    The application displays source or extracts plain report data only.
+    Never pass the original markup to a live browser document.
+    """
+    def __init__(self):
+        super().__init__()
+        self.opened = self.closed = False
+        self.style = False
+
+    def handle_starttag(self, tag, attrs):
+        require(tag not in {"iframe", "frame", "object", "embed", "base", "form", "applet", "link"})
+        if tag == "html":
+            require(not self.opened)
+            self.opened = True
+        if tag == "style":
+            self.style = True
+        for name, value in attrs:
+            name = name.rsplit(":", 1)[-1]
+            value = value or ""
+            require(name not in {"srcdoc", "srcset", "ping", "action", "formaction", "manifest"})
+            if name == "http-equiv":
+                require(value.strip().lower() != "refresh")
+            if name in {"src", "href", "poster", "background", "data"}:
+                require(value.startswith("#") or
+                        (tag in {"img", "image"} and re.match(r"(?i)^data:image/(png|jpeg|webp);base64,", value)))
+            if name == "style":
+                self.css(value)
+
+    def handle_endtag(self, tag):
+        if tag == "html":
+            require(self.opened and not self.closed)
+            self.closed = True
+        if tag == "style":
+            self.style = False
+
+    def handle_data(self, data):
+        if self.style:
+            self.css(data)
+
+    @staticmethod
+    def css(data):
+        require(not re.search(r"""(?i)@import|url\s*\(\s*['"]?\s*(?:[a-z]+:|//)""", data))
 
 
 class Budget:
@@ -84,6 +135,8 @@ class Budget:
                     node = xml.fromstring(payload, forbid_dtd=True, forbid_entities=True, forbid_external=True)
                     if name == OFFICE[extension]:
                         require(node.tag.rsplit("}", 1)[-1] == ROOTS[extension])
+                        required = {"docx": "body", "xlsx": "sheets", "pptx": "sldIdLst"}[extension]
+                        require(any(part.tag.rsplit("}", 1)[-1] == required for part in node))
                         main_parsed = True
                     for child in node.iter():
                         tag = child.tag.rsplit("}", 1)[-1]
@@ -100,7 +153,10 @@ class Budget:
                             content = child.get("ContentType", "").lower()
                             require("macroenabled" not in content and "vba" not in content)
                             members[child.get("PartName", "")] = content
-                        if tag == "f":
+                        if tag in {"instrText", "fldSimple"}:
+                            instruction = child.text or " ".join(child.attrib.values())
+                            require(not re.search(r"(?i)\b(?:DDE(?:AUTO)?|INCLUDETEXT|INCLUDEPICTURE|LINK)\b", instruction))
+                        if tag in {"f", "definedName", "formula1", "formula2"}:
                             require(not re.search(r"(?i)WEBSERVICE|HYPERLINK|DDE|RTD\s*\(|\|", child.text or ""))
                 else:
                     raise ValueError("unsupported_office_part")
@@ -111,7 +167,13 @@ class Budget:
             main = OFFICE[extension]
             family = {"docx": "wordprocessingml", "xlsx": "spreadsheetml", "pptx": "presentationml"}[extension]
             require(linked and main_parsed and {main, "_rels/.rels", "[content_types].xml"} <= seen)
-            require(members.get("/" + main, "").startswith("application/vnd.openxmlformats-officedocument." + family + "."))
+            suffix = {"docx": "document", "pptx": "presentation", "xlsx": "sheet"}[extension]
+            require(members.get("/" + main) ==
+                    f"application/vnd.openxmlformats-officedocument.{family}.{suffix}.main+xml")
+            if extension == "xlsx":
+                require(any(re.fullmatch(r"xl/worksheets/[^/]+[.]xml", entry) for entry in seen))
+            if extension == "pptx":
+                require(any(re.fullmatch(r"ppt/slides/slide[0-9]+[.]xml", entry) for entry in seen))
 
 
 def check_pdf(raw):
@@ -170,6 +232,23 @@ def sheet_view(raw):
         workbook.close()
 
 
+def render_office(raw, ext):
+    if ext == "xlsx":
+        return "application/json", sheet_view(raw)
+    path = Path("/tmp") / ("source." + ext)
+    path.write_bytes(raw)
+    subprocess.run(["/usr/bin/libreoffice", "-env:UserInstallation=file:///tmp/lo", "--headless",
+                    "--norestore", "--nodefault", "--convert-to", "pdf", "--outdir", "/tmp", str(path)],
+                   check=True, timeout=60, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    preview = path.with_suffix(".pdf")
+    require(preview.is_file() and not preview.is_symlink())
+    if preview.stat().st_size > MAX_PREVIEW:
+        raise PreviewTooLarge
+    pdf = preview.read_bytes()
+    check_pdf(pdf)
+    return "application/pdf", pdf
+
+
 def inspect_file(raw, ext, budget, embedded=False):
     require(0 < len(raw) <= 20 * MIB)
     if ext in OFFICE or ext == "zip":
@@ -178,19 +257,13 @@ def inspect_file(raw, ext, budget, embedded=False):
             rows = [["文件名", "大小（字节）", "格式", "SHA-256"], *listing]
             return "application/json", json.dumps({"sheets": [{"name": "压缩包清单", "rows": rows,
                     "truncated": False}]}, ensure_ascii=False).encode()
-        if ext == "xlsx" and not embedded:
-            return "application/json", sheet_view(raw)
-        if ext in {"pptx", "docx"} and not embedded:
-            path = Path("/tmp") / ("source." + ext)
-            path.write_bytes(raw)
-            subprocess.run(["/usr/bin/libreoffice", "-env:UserInstallation=file:///tmp/lo", "--headless",
-                            "--norestore", "--nodefault", "--convert-to", "pdf", "--outdir", "/tmp", str(path)],
-                           check=True, timeout=72, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-            preview = path.with_suffix(".pdf")
-            require(preview.is_file() and preview.stat().st_size <= 32 * MIB)
-            pdf = preview.read_bytes()
-            check_pdf(pdf)
-            return "application/pdf", pdf
+        if not embedded:
+            try:
+                return render_office(raw, ext)
+            except PreviewTooLarge:
+                raise
+            except Exception as error:
+                raise PreviewUnavailable from error
     elif ext in {"png", "jpg", "jpeg", "webp"}:
         budget.image(raw, ext)
     elif ext == "pdf":
@@ -205,9 +278,10 @@ def inspect_file(raw, ext, budget, embedded=False):
             width = len(next(reader))
             require(0 < width <= 4096 and all(len(row) == width for row in reader if row))
         elif ext in {"html", "htm"}:
-            # Static source only. Never mark a model-supplied script as a trusted template.
-            require(re.search(r"(?i)<html(?:\s|>)", text) and re.search(r"(?i)</html\s*>", text))
-            require(not re.search(r"(?i)<(?:iframe|object|embed|base|form)\b|(?:src|href)\s*=\s*['\"]?(?:https?:|//|file:)", text))
+            parser = OfflineHTML()
+            parser.feed(text)
+            parser.close()
+            require(parser.opened and parser.closed)
     else:
         raise ValueError("unsupported_type")
     return "", b""
@@ -220,6 +294,8 @@ def main():
         if len(data) > MAX_PREVIEW:
             raise PreviewTooLarge
         sys.stdout.buffer.write(b"OK " + mime.encode("ascii") + b"\n" + data)
+    except PreviewUnavailable:
+        sys.stdout.buffer.write(b"PREVIEW_FAILED\n")
     except PreviewTooLarge:
         sys.stdout.buffer.write(b"PREVIEW_LIMIT\n")
     except Exception:

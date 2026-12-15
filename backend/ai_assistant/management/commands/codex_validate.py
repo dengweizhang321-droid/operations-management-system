@@ -108,6 +108,10 @@ class Converter:
             if state["Running"] or state["OOMKilled"] or state["ExitCode"] != 0:
                 raise ValueError("converter_failed")
             head, sep, body = out.partition(b"\n")
+            # Only the image can attest a completed package check. An
+            # interrupted process or malformed reply must never grant access.
+            if out == b"PREVIEW_FAILED\n" and ext in {"docx", "pptx", "xlsx"}:
+                return "", None, "原件已通过格式检查，预览生成失败，可下载原件"
             if out == b"PREVIEW_LIMIT\n" and ext in {"docx", "pptx", "xlsx", "zip"}:
                 return "", None, "预览超过 10 MiB，原件已通过格式检查"
             if head == b"REJECT":
