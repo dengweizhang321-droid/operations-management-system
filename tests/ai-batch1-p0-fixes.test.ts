@@ -47,7 +47,7 @@ test("tool registry preserves safe 4xx PublicApiError messages while still maski
     allowedRoles: ["admin"],
     scopePolicy: "metadata_safe",
     risk: "read_only",
-    annotations: { readOnlyHint: true, idempotentHint: true },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     execution: {
       environment: "worker_inline",
       mode: "direct",

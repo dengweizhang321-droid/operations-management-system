@@ -75,8 +75,9 @@ test("Batch 2 registry validates cleanly and exposes new read-only business tool
     assert.ok(entry, `${name} must exist in aiToolRegistry`);
     assert.equal(entry.risk, "read_only");
     assert.equal(entry.inputSchema.additionalProperties, false);
-    assert.ok(entry.execution.allowedSurfaces.includes("dingtalk_chat"));
-    assert.ok(entry.execution.allowedSurfaces.includes("pi_agent"));
+    const surfaces: readonly string[] = entry.execution.allowedSurfaces;
+    assert.ok(surfaces.includes("dingtalk_chat"));
+    assert.ok(surfaces.includes("pi_agent"));
   }
   const dingTalkTools = getToolsForPrincipal(admin, "dingtalk_chat", aiToolRegistry).map((t) => t.name);
   assert.ok(dingTalkTools.includes("get_bi_cockpit"));
