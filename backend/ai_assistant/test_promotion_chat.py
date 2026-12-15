@@ -31,8 +31,12 @@ class PromotionChatLocatorTests(SimpleTestCase):
         self.assertEqual(_promotion_request_args("比较志高商用设备旗舰店2026-09-14至2026-09-19与2026-09-20至2026-09-25的推广", None, principal)["startDate"], "2026-09-20")
         self.assertIsNone(_promotion_request_args("生成库存报告", prior, principal))
         self.assertIsNone(_promotion_request_args("分析志高商用设备旗舰店推广效果", None, principal))
+        self.assertEqual(
+            _promotion_request_args("分析志高切肉机旗舰店2026年9月20日至25日的推广", None, principal),
+            {"shopName": "志高切肉机旗舰店", "startDate": "2026-09-20", "endDate": "2026-09-25", "mode": "overview"},
+        )
         with self.assertRaisesRegex(Exception, "仅支持"):
-            _promotion_request_args("分析志高切肉机旗舰店2026年9月20日至25日的推广", None, principal)
+            _promotion_request_args("分析其他品牌旗舰店2026年9月20日至25日的推广", None, principal)
         with self.assertRaisesRegex(Exception, "仅支持"):
             _promotion_request_args("比较志高商用设备旗舰店和志高切肉机旗舰店2026年9月20日至25日推广", None, principal)
         with self.assertRaisesRegex(Exception, "相邻等长周期"):
@@ -248,7 +252,7 @@ class PromotionChatFlowTests(TestCase):
         invalid_contexts = (
             {**context, "filters": {"platforms": ["天猫"], "outletKeys": ["天猫\x1f" + PROMOTION_SHOP]}},
             {**context, "filters": {"platforms": ["京东"], "outletKeys": ["京东\x1f" + PROMOTION_SHOP, "京东\x1f其他店"]}},
-            {**context, "period": {**period, "startDate": "2026-10-20"}},
+            {**context, "period": {**period, "startDate": "2026-09-20"}},
             {**context, "filters": {**context["filters"], "skus": ["123"]}},
         )
         with patch.object(chat.transport, "catalog", return_value=catalog), \

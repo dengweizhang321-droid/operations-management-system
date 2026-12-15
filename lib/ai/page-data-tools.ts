@@ -21,6 +21,7 @@ import {
   NETSHOP_PRODUCT_PERFORMANCE_PATH,
 } from "@/lib/django/netshop-service";
 import {
+  MARKET_CONSUMER_QUERY_PATH,
   MARKET_QUERIES_PATH,
   requestDjangoMarketService,
 } from "@/lib/django/market-service";
@@ -30,11 +31,17 @@ import {
   INVENTORY_IMPORTS_PATH,
   INVENTORY_INBOUND_MONITOR_PATH,
   INVENTORY_GUANGDONG_PATH,
+  INVENTORY_JD_LOGISTICS_PATH,
   INVENTORY_SETTINGS_PATH,
+  INVENTORY_TMALL_WAREHOUSE_PATH,
 } from "@/lib/django/inventory-service";
 import {
   createDjangoWorkflowService,
+  WORKFLOW_AUTOMATION_EXCEPTIONS_PATH,
+  WORKFLOW_AUTOMATION_RUNS_PATH,
   WORKFLOW_LAUNCH_PROJECTS_PATH,
+  WORKFLOW_NEW_PRODUCT_LINES_PATH,
+  WORKFLOW_NEW_PRODUCT_WEEKLY_FOLLOWUP_PATH,
   WORKFLOW_OPERATION_RECORDS_PATH,
   WORKFLOW_TASKS_PATH,
   WORKFLOW_TEMPLATES_PATH,
@@ -218,19 +225,39 @@ export type PageImportSource =
   | "combos"
   | "finance"
   | "netshop"
-  | "customer_service";
+  | "customer_service"
+  | "market"
+  | "tmall_warehouse"
+  | "jd_logistics";
+
+export type FinanceTargetListInput = {
+  page: number;
+  pageSize: number;
+  year?: string;
+  periodType?: "month" | "year" | "project";
+  periodKey?: string;
+  platform?: string;
+  shopName?: string;
+  manager?: string;
+};
 
 export type PageDataToolServices = {
   readAutomationStatus(principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readAutomationRuns?(query: URLSearchParams, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readAutomationExceptions?(query: URLSearchParams, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readFinanceAnalysis(input: FinanceAnalysisInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
-  readFinanceTargets(input: { page: number; pageSize: number }, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readFinanceTargets(input: FinanceTargetListInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readInventoryAge(input: InventoryAgeInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readInventoryInbound(input: InventoryInboundInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readInventoryTmallWarehouse?(query: URLSearchParams, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readInventoryJdLogistics?(query: URLSearchParams, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readNetshopCatalog(input: NetshopCatalogInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readNetshopPerformance(input: NetshopPerformanceInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readWorkflowTasks(input: WorkflowTaskListInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readOperationRecords(input: OperationRecordListInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readNewProductProjects(input: NewProductProjectListInput, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readNewProductLines?(principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
+  readNewProductWeeklyFollowup?(weekStart: string | undefined, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readWorkflowTemplates(includeInactive: boolean, principal: AppPrincipal, signal?: AbortSignal): Promise<unknown>;
   readImportBatches(
     source: PageImportSource,
@@ -252,6 +279,14 @@ const defaultPageDataToolServices: PageDataToolServices = {
     return (await createDjangoWorkflowService().requestJson(principal,
       { method: "GET", path: WORKFLOW_IMPORT_CHAIN_STATUS_PATH, service: "reader" }, { signal })).data;
   },
+  async readAutomationRuns(query, principal, signal) {
+    return (await createDjangoWorkflowService().requestJson<Record<string, unknown>>(principal,
+      { method: "GET", path: WORKFLOW_AUTOMATION_RUNS_PATH, service: "reader", rawQuery: query.toString() }, { signal })).data;
+  },
+  async readAutomationExceptions(query, principal, signal) {
+    return (await createDjangoWorkflowService().requestJson<Record<string, unknown>>(principal,
+      { method: "GET", path: WORKFLOW_AUTOMATION_EXCEPTIONS_PATH, service: "reader", rawQuery: query.toString() }, { signal })).data;
+  },
   async readFinanceAnalysis(input, principal, signal) {
     const query = new URLSearchParams();
     if (input.allMonths) query.append("month", "*");
@@ -264,6 +299,12 @@ const defaultPageDataToolServices: PageDataToolServices = {
   },
   async readFinanceTargets(input, principal, signal) {
     const query = new URLSearchParams({ page: String(input.page), pageSize: String(input.pageSize), view: "items" });
+    if (input.year) query.set("year", input.year);
+    if (input.periodType) query.set("periodType", input.periodType);
+    if (input.periodKey) query.set("periodKey", input.periodKey);
+    if (input.platform) query.set("platform", input.platform);
+    if (input.shopName) query.set("shopName", input.shopName);
+    if (input.manager) query.set("manager", input.manager);
     return (await createDjangoFinanceService().request<Record<string, unknown>>(principal,
       { method: "GET", path: FINANCE_TARGETS_PATH, query, service: "reader" }, { signal })).data;
   },
@@ -289,6 +330,20 @@ const defaultPageDataToolServices: PageDataToolServices = {
     return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
       principal,
       { method: "GET", path: INVENTORY_INBOUND_MONITOR_PATH, service: "reader", rawQuery: query.toString() },
+      { signal },
+    )).data;
+  },
+  async readInventoryTmallWarehouse(query, principal, signal) {
+    return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+      principal,
+      { method: "GET", path: INVENTORY_TMALL_WAREHOUSE_PATH, service: "reader", rawQuery: query.toString() },
+      { signal },
+    )).data;
+  },
+  async readInventoryJdLogistics(query, principal, signal) {
+    return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+      principal,
+      { method: "GET", path: INVENTORY_JD_LOGISTICS_PATH, service: "reader", rawQuery: query.toString() },
       { signal },
     )).data;
   },
@@ -385,6 +440,24 @@ const defaultPageDataToolServices: PageDataToolServices = {
     );
     return { ...result.data, workflowRevision: result.revision };
   },
+  async readNewProductLines(principal, signal) {
+    const result = await createDjangoWorkflowService().requestJson<Record<string, unknown>>(
+      principal,
+      { method: "GET", path: WORKFLOW_NEW_PRODUCT_LINES_PATH, service: "reader" },
+      { signal },
+    );
+    return { ...result.data, workflowRevision: result.revision };
+  },
+  async readNewProductWeeklyFollowup(weekStart, principal, signal) {
+    const query = new URLSearchParams();
+    if (weekStart) query.set("weekStart", weekStart);
+    const result = await createDjangoWorkflowService().requestJson<Record<string, unknown>>(
+      principal,
+      { method: "GET", path: WORKFLOW_NEW_PRODUCT_WEEKLY_FOLLOWUP_PATH, service: "reader", rawQuery: query.toString() },
+      { signal },
+    );
+    return { ...result.data, workflowRevision: result.revision };
+  },
   async readWorkflowTemplates(includeInactive, principal, signal) {
     return (await createDjangoWorkflowService().requestJson<Record<string, unknown>>(
       principal,
@@ -461,6 +534,56 @@ const defaultPageDataToolServices: PageDataToolServices = {
       return (await createDjangoNetshopService().request<Record<string, unknown>>(
         principal,
         { method: "GET", path: NETSHOP_IMPORTS_PATH, query, service: "reader" },
+        { signal },
+      )).data;
+    }
+    if (source === "market") {
+      const offset = (input.page - 1) * input.pageSize;
+      const result = await requestDjangoMarketService<Record<string, unknown>>(
+        principal,
+        {
+          path: MARKET_CONSUMER_QUERY_PATH,
+          service: "reader",
+          payload: { operation: "import_batch_search", query: "", offset, limit: input.pageSize },
+        },
+        { signal },
+      );
+      const items = Array.isArray(result.data.items) ? result.data.items : [];
+      const total = Number(result.data.total) || 0;
+      return {
+        items,
+        pagination: {
+          page: input.page,
+          pageSize: input.pageSize,
+          total,
+          returned: items.length,
+          totalPages: total === 0 ? 0 : Math.ceil(total / input.pageSize),
+          truncated: Boolean(result.data.truncated),
+        },
+        marketRevision: result.revision,
+      };
+    }
+    if (source === "tmall_warehouse") {
+      const query = new URLSearchParams({
+        operation: "batches",
+        page: String(input.page),
+        pageSize: String(input.pageSize),
+      });
+      return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+        principal,
+        { method: "GET", path: INVENTORY_TMALL_WAREHOUSE_PATH, service: "reader", rawQuery: query.toString() },
+        { signal },
+      )).data;
+    }
+    if (source === "jd_logistics") {
+      const query = new URLSearchParams({
+        operation: "batches",
+        page: String(input.page),
+        pageSize: String(input.pageSize),
+      });
+      return (await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+        principal,
+        { method: "GET", path: INVENTORY_JD_LOGISTICS_PATH, service: "reader", rawQuery: query.toString() },
         { signal },
       )).data;
     }
@@ -841,6 +964,14 @@ function projectFinanceAnalysis(value: unknown) {
       shops: boundedStrings(selection.shops, 20),
     },
     sync: pickScalars(sync, ["dataCutoffMonth", "sourceFileName", "importedAt"]),
+    expensesTotal: Array.isArray(result.expenses) ? result.expenses.length : 0,
+    expensesTruncated: Array.isArray(result.expenses) && result.expenses.length > MAX_RESULT_ITEMS,
+    shopsTotal: Array.isArray(result.shops) ? result.shops.length : 0,
+    shopsTruncated: Array.isArray(result.shops) && result.shops.length > MAX_RESULT_ITEMS,
+    projectsTotal: Array.isArray(targets.projects) ? targets.projects.length : 0,
+    projectsTruncated: Array.isArray(targets.projects) && targets.projects.length > MAX_RESULT_ITEMS,
+    anomaliesTotal: Array.isArray(result.anomalies) ? result.anomalies.length : 0,
+    anomaliesTruncated: Array.isArray(result.anomalies) && result.anomalies.length > 10,
     responseLimits: { timeline: 24, expenses: MAX_RESULT_ITEMS, shops: MAX_RESULT_ITEMS, projects: MAX_RESULT_ITEMS },
   };
 }
@@ -882,14 +1013,42 @@ export async function listFinanceTargetsPageData(
   const principal = requirePrincipal(context);
   requireUnrestrictedDataScope(principal, "经营目标");
   const input = inputObject(args);
-  assertOnlyKeys(input, ["page", "limit"]);
+  assertOnlyKeys(input, ["page", "limit", "year", "periodType", "periodKey", "platform", "shopName", "manager"]);
   const pageInput = pagination(input);
-  const result = resultObject(await serviceSet(overrides).readFinanceTargets(pageInput, principal, context.signal));
+  const year = optionalText(input.year, "year", 4);
+  if (year && !/^(19|20|21)\d{2}$/.test(year)) failInput("year 必须为 YYYY");
+  const periodTypeRaw = optionalText(input.periodType, "periodType", 16);
+  if (periodTypeRaw && !["month", "year", "project"].includes(periodTypeRaw)) {
+    failInput("periodType 必须为 month、year 或 project");
+  }
+  const periodType = periodTypeRaw as FinanceTargetListInput["periodType"];
+  const periodKey = optionalText(input.periodKey, "periodKey", 100);
+  const platform = optionalText(input.platform, "platform", 100);
+  const shopName = optionalText(input.shopName, "shopName", 100);
+  const manager = optionalText(input.manager, "manager", 120);
+  const requestInput: FinanceTargetListInput = {
+    ...pageInput,
+    ...(year ? { year } : {}),
+    ...(periodType ? { periodType } : {}),
+    ...(periodKey ? { periodKey } : {}),
+    ...(platform ? { platform } : {}),
+    ...(shopName ? { shopName } : {}),
+    ...(manager ? { manager } : {}),
+  };
+  const result = resultObject(await serviceSet(overrides).readFinanceTargets(requestInput, principal, context.signal));
   return {
     page: "bi.finance-targets",
     available: true,
     currency: "CNY",
     monetaryUnit: "cents",
+    filtersApplied: {
+      ...(year ? { year } : {}),
+      ...(periodType ? { periodType } : {}),
+      ...(periodKey ? { periodKey } : {}),
+      ...(platform ? { platform } : {}),
+      ...(shopName ? { shopName } : {}),
+      ...(manager ? { manager } : {}),
+    },
     items: Array.isArray(result.items) ? result.items.slice(0, pageInput.pageSize).map(projectFinanceTarget) : [],
     pagination: projectPagination(result.pagination),
   };
@@ -998,6 +1157,110 @@ export async function getInventoryInboundPageData(
       "outbound7dQuantity", "outbound30dQuantity", "outbound90dQuantity", "turnoverDays", "risk",
     ]),
     disclosures: boundedStrings(result.disclosures, 8),
+  };
+}
+
+function projectShallowScalarRecord(value: unknown) {
+  const source = resultObject(value);
+  const output: Record<string, string | number | boolean | null> = {};
+  for (const [key, item] of Object.entries(source)) {
+    if (key.toLowerCase().includes("secret") || key.toLowerCase().includes("token") || key.toLowerCase().includes("hash")) continue;
+    const scalar = safeScalar(item);
+    if (scalar !== undefined) output[key] = scalar;
+  }
+  return output;
+}
+
+export async function getInventoryTmallWarehousePageData(
+  args: unknown,
+  context: PageDataToolContext,
+  overrides?: Partial<PageDataToolServices>,
+) {
+  const principal = requirePrincipal(context);
+  requireUnrestrictedDataScope(principal, "天猫入仓库存监控");
+  const input = inputObject(args);
+  assertOnlyKeys(input, ["operation", "owner", "warehouse", "warehouses", "q", "page", "limit"]);
+  const operation = optionalText(input.operation, "operation", 32) ?? "monitor";
+  if (!["monitor", "options", "batches"].includes(operation)) {
+    failInput("天猫入仓监控 operation 必须为 monitor、options 或 batches");
+  }
+  const owner = optionalText(input.owner, "owner", 160);
+  const warehouses = stringList(input.warehouses, "warehouses", 1, 200);
+  const warehouse = optionalText(input.warehouse, "warehouse", 200) ?? warehouses[0];
+  const q = optionalText(input.q, "q", 120);
+  const pageInput = pagination(input);
+  const query = new URLSearchParams({
+    operation,
+    page: String(pageInput.page),
+    pageSize: String(pageInput.pageSize),
+  });
+  if (owner) query.set("owner", owner);
+  if (warehouse) query.set("warehouse", warehouse);
+  if (q) query.set("q", q);
+  const services = serviceSet(overrides);
+  const result = resultObject(await services.readInventoryTmallWarehouse!(query, principal, context.signal));
+  const rawItems = Array.isArray(result.items) ? result.items : Array.isArray(result.batches) ? result.batches : [];
+  return {
+    page: "inventory.tmall_warehouse",
+    available: true,
+    operation,
+    filtersApplied: { owner: owner ?? null, warehouse: warehouse ?? null, q: q ?? null },
+    sync: projectShallowScalarRecord(result.sync),
+    metrics: projectShallowScalarRecord(result.metrics ?? result.summary),
+    options: operation === "options"
+      ? {
+        owners: boundedStrings(resultObject(result.options ?? result).owners, 50),
+        warehouses: boundedStrings(resultObject(result.options ?? result).warehouses, 50),
+      }
+      : undefined,
+    pagination: projectPagination(result.pagination),
+    items: rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord),
+  };
+}
+
+export async function getInventoryJdLogisticsPageData(
+  args: unknown,
+  context: PageDataToolContext,
+  overrides?: Partial<PageDataToolServices>,
+) {
+  const principal = requirePrincipal(context);
+  requireUnrestrictedDataScope(principal, "京东物流库存与入仓");
+  const input = inputObject(args);
+  assertOnlyKeys(input, [
+    "operation", "departmentId", "businessUnitCode", "warehouseCode", "warehouseKey",
+    "startDate", "endDate", "q", "healthState", "monitoringState", "salesWindow", "layout", "page", "limit",
+  ]);
+  const operation = optionalText(input.operation, "operation", 32) ?? "overview";
+  const allowedOps = ["options", "overview", "inventory_monitor", "flows", "transfers", "mappings", "products", "batches"];
+  if (!allowedOps.includes(operation)) {
+    failInput("京东物流 operation 不受支持");
+  }
+  const period = datePair(input, "startDate", "endDate", 366);
+  const pageInput = pagination(input);
+  const query = new URLSearchParams({
+    operation,
+    page: String(pageInput.page),
+    pageSize: String(pageInput.pageSize),
+  });
+  for (const key of ["departmentId", "businessUnitCode", "warehouseCode", "warehouseKey", "q", "healthState", "monitoringState", "salesWindow", "layout"] as const) {
+    const val = optionalText(input[key], key, 200);
+    if (val) query.set(key, val);
+  }
+  if (period.startDate && period.endDate) {
+    query.set("startDate", period.startDate);
+    query.set("endDate", period.endDate);
+  }
+  const services = serviceSet(overrides);
+  const result = resultObject(await services.readInventoryJdLogistics!(query, principal, context.signal));
+  const rawItems = Array.isArray(result.items) ? result.items : Array.isArray(result.rows) ? result.rows : [];
+  return {
+    page: "inventory.jd_logistics",
+    available: true,
+    operation,
+    sync: projectShallowScalarRecord(result.sync),
+    summary: projectShallowScalarRecord(result.summary ?? result.metrics),
+    pagination: projectPagination(result.pagination),
+    items: rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord),
   };
 }
 
@@ -1364,6 +1627,95 @@ export async function listOperationsRecordsPageData(
   };
 }
 
+export async function listNewProductLinesPageData(
+  args: unknown,
+  context: PageDataToolContext,
+  overrides?: Partial<PageDataToolServices>,
+) {
+  const principal = requirePrincipal(context);
+  requireUnrestrictedDataScope(principal, "新品产品线");
+  const input = inputObject(args);
+  assertOnlyKeys(input, ["q", "includeInactive", "page", "limit"]);
+  const q = optionalText(input.q, "q", 80)?.toLowerCase();
+  const includeInactive = booleanValue(input.includeInactive, "includeInactive", false);
+  const pageInput = pagination(input);
+  const result = resultObject(await serviceSet(overrides).readNewProductLines!(principal, context.signal));
+  const rawItems = Array.isArray(result.items) ? result.items : [];
+  const filtered = rawItems.filter((raw) => {
+    const row = resultObject(raw);
+    if (!includeInactive && row.active === false) return false;
+    if (!q) return true;
+    const hay = `${String(row.name ?? "")} ${Array.isArray(row.matchTerms) ? row.matchTerms.join(" ") : ""}`.toLowerCase();
+    return hay.includes(q);
+  });
+  const start = (pageInput.page - 1) * pageInput.pageSize;
+  const pageRows = filtered.slice(start, start + pageInput.pageSize);
+  return {
+    page: "workflow.new_product_lines",
+    available: true,
+    workflowRevision: safeScalar(result.workflowRevision) ?? null,
+    currency: "CNY",
+    monetaryUnit: "cents",
+    pagination: {
+      page: pageInput.page,
+      pageSize: pageInput.pageSize,
+      total: filtered.length,
+      returned: pageRows.length,
+      truncated: start + pageRows.length < filtered.length,
+    },
+    items: pageRows.map((raw) => {
+      const row = resultObject(raw);
+      const codes = Array.isArray(row.codes) ? row.codes : [];
+      return {
+        ...pickScalars(row, [
+          "id", "name", "monitoringStartDate", "weeklyUnitTarget", "weeklySalesTargetCents",
+          "active", "version", "createdAt", "updatedAt",
+        ]),
+        matchTerms: boundedStrings(row.matchTerms, 20),
+        codeCount: codes.length,
+        sampleCodes: boundedRecords(codes, 10, ["productCode", "productName"]),
+      };
+    }),
+  };
+}
+
+export async function getNewProductWeeklyFollowupPageData(
+  args: unknown,
+  context: PageDataToolContext,
+  overrides?: Partial<PageDataToolServices>,
+) {
+  const principal = requirePrincipal(context);
+  requireUnrestrictedDataScope(principal, "新品销售周报跟进");
+  const input = inputObject(args);
+  assertOnlyKeys(input, ["weekStart", "limit"]);
+  const weekStart = isoDate(input.weekStart, "weekStart");
+  const limit = integerValue(input.limit, "limit", MAX_RESULT_ITEMS, MAX_RESULT_ITEMS);
+  const result = resultObject(await serviceSet(overrides).readNewProductWeeklyFollowup!(weekStart, principal, context.signal));
+  const rawLines = Array.isArray(result.lines) ? result.lines : Array.isArray(result.items) ? result.items : [];
+  return {
+    page: "workflow.new_product_weekly_followup",
+    available: true,
+    workflowRevision: safeScalar(result.workflowRevision) ?? null,
+    currency: "CNY",
+    monetaryUnit: "cents",
+    weekStart: safeScalar(result.weekStart) ?? weekStart ?? null,
+    weekEnd: safeScalar(result.weekEnd) ?? null,
+    dataCutoffDate: safeScalar(result.dataCutoffDate) ?? null,
+    summary: projectShallowScalarRecord(result.summary),
+    totalLines: rawLines.length,
+    returned: Math.min(rawLines.length, limit),
+    truncated: rawLines.length > limit,
+    lines: rawLines.slice(0, limit).map((raw) => {
+      const line = resultObject(raw);
+      return {
+        ...projectShallowScalarRecord(line),
+        current: projectShallowScalarRecord(line.current),
+        previous: projectShallowScalarRecord(line.previous),
+      };
+    }),
+  };
+}
+
 export async function listWorkflowTemplatesPageData(
   args: unknown,
   context: PageDataToolContext,
@@ -1406,6 +1758,7 @@ export async function getImportStatusPageData(
   const source = requiredText(input.source, "source", 40) as PageImportSource;
   const allowedSources: readonly PageImportSource[] = [
     "sales", "inventory", "products", "inventory_age", "combos", "finance", "netshop", "customer_service",
+    "market", "tmall_warehouse", "jd_logistics",
   ];
   if (!allowedSources.includes(source)) failInput("source 不受支持");
   let platforms: string[] = [];
@@ -1419,6 +1772,9 @@ export async function getImportStatusPageData(
     );
   } else {
     if (input.platforms !== undefined) failInput("platforms 仅适用于 netshop 导入历史");
+    if (source === "market" && principal.role !== "operator" && principal.role !== "admin") {
+      throw new AuthorizationError(403, "insufficient_role", "只有运营或管理员可以读取市场导入历史");
+    }
     requireUnrestrictedDataScope(principal, `${source} 导入历史`);
   }
   const pageInput = pagination(input);
@@ -1444,11 +1800,62 @@ export async function getAutomationRunStatusPageData(
   const principal = requirePrincipal(context);
   requireUnrestrictedDataScope(principal, "自动导入运行状态");
   const input = inputObject(args);
-  assertOnlyKeys(input, ["workflowKey"]);
-  const workflowKey = requiredText(input.workflowKey, "workflowKey", 40);
+  assertOnlyKeys(input, [
+    "view", "workflowKey", "planDateFrom", "planDateTo", "executionState",
+    "businessState", "deliveryState", "overallStatus", "exceptionCategory", "page", "limit",
+  ]);
+  const view = optionalText(input.view, "view", 20) ?? "today";
+  if (!["today", "runs", "exceptions"].includes(view)) failInput("view 必须为 today、runs 或 exceptions");
   const allowed = ["jackyun", "tmall", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_customer_service", "jd_logistics", "tmall_warehouse"] as const;
-  if (!allowed.includes(workflowKey as (typeof allowed)[number])) failInput("workflowKey 不受支持");
-  const payload = await serviceSet(overrides).readAutomationStatus(principal, context.signal) as ChainTodayResponse;
+  const workflowKey = optionalText(input.workflowKey, "workflowKey", 40);
+  if (workflowKey && !allowed.includes(workflowKey as (typeof allowed)[number])) failInput("workflowKey 不受支持");
+  const services = serviceSet(overrides);
+  if (view === "runs") {
+    const pageInput = pagination(input);
+    const query = new URLSearchParams({ page: String(pageInput.page), pageSize: String(pageInput.pageSize) });
+    if (workflowKey) query.set("chainKey", workflowKey === "jd_promotion_cut_meat" ? "jd_promotion" : workflowKey);
+    const from = isoDate(input.planDateFrom, "planDateFrom");
+    const to = isoDate(input.planDateTo, "planDateTo");
+    if (from) query.set("planDateFrom", from);
+    if (to) query.set("planDateTo", to);
+    for (const key of ["executionState", "businessState", "deliveryState", "overallStatus", "exceptionCategory"] as const) {
+      const value = optionalText(input[key], key, 64);
+      if (value) query.set(key, value);
+    }
+    const result = resultObject(await services.readAutomationRuns!(query, principal, context.signal));
+    const rawItems = Array.isArray(result.items) ? result.items : [];
+    return {
+      page: "workflow.automation.runs",
+      available: true,
+      view,
+      workflowKey: workflowKey ?? null,
+      pagination: projectPagination(result.pagination),
+      items: rawItems.slice(0, pageInput.pageSize).map(projectShallowScalarRecord),
+    };
+  }
+  if (view === "exceptions") {
+    const query = new URLSearchParams();
+    if (workflowKey) query.set("chainKey", workflowKey === "jd_promotion_cut_meat" ? "jd_promotion" : workflowKey);
+    const from = isoDate(input.planDateFrom, "planDateFrom");
+    const to = isoDate(input.planDateTo, "planDateTo");
+    if (from) query.set("planDateFrom", from);
+    if (to) query.set("planDateTo", to);
+    const result = resultObject(await services.readAutomationExceptions!(query, principal, context.signal));
+    const rawItems = Array.isArray(result.items) ? result.items : [];
+    return {
+      page: "workflow.automation.exceptions",
+      available: true,
+      view,
+      workflowKey: workflowKey ?? null,
+      summary: projectShallowScalarRecord(result.summary ?? result.counts),
+      total: rawItems.length,
+      returned: Math.min(rawItems.length, MAX_RESULT_ITEMS),
+      truncated: rawItems.length > MAX_RESULT_ITEMS,
+      items: rawItems.slice(0, MAX_RESULT_ITEMS).map(projectShallowScalarRecord),
+    };
+  }
+  if (!workflowKey) failInput("today 视图必须提供 workflowKey");
+  const payload = await services.readAutomationStatus(principal, context.signal) as ChainTodayResponse;
   if (!validateTodayStatus(payload)) throw new Error("工作流运行状态响应无效，无法核实今天是否完成。");
   const ids = new Set(importChainCatalog.rules.filter(rule => workflowKey === "jd_promotion_cut_meat"
     ? rule.workflowId === "autoimport-jd-promotion-cutmeat-daily" : workflowKey === "jd_promotion"

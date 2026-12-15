@@ -65,8 +65,9 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
             raise _error("库存新鲜度查询字段集合无效")
         return {"operation": operation}
     if operation == "inventory_health":
-        allowed = {"operation", "warehouse", "category", "status", "query", "limit"}
-        if set(payload) != allowed:
+        required = {"operation", "warehouse", "category", "status", "query", "limit"}
+        optional = {"offset"}
+        if not required.issubset(payload) or not set(payload).issubset(required | optional):
             raise _error("库存健康消费查询字段集合无效")
         status = payload["status"]
         if status is not None and status not in {"no_stock", "urgent", "warning", "stale", "slow", "healthy"}:
@@ -78,6 +79,7 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
             "status": status,
             "query": None if payload["query"] is None else _text(payload["query"], "query", 100, allow_empty=False),
             "limit": _integer(payload["limit"], "limit", 1, 100),
+            "offset": 0 if "offset" not in payload or payload["offset"] is None else _integer(payload["offset"], "offset", 0, 100_000),
         }
     if operation == "import_batch_search":
         if set(payload) != {"operation", "dataset", "query", "offset", "limit"}:
@@ -292,8 +294,22 @@ def execute_consumer_query(principal: Principal, request: dict[str, object]) -> 
             )
             if not requested_warehouses:
                 requested_warehouses = ["__teruisi_no_allowed_inventory_warehouse__"]
-        data = inventory_overview(principal, {"view": "overview", "page": 1, "pageSize": request["limit"], "query": request["query"], "warehouses": requested_warehouses, "categories": [request["category"]] if request["category"] else [], "statuses": [request["status"]] if request["status"] else []})
-        return {"sync": data["sync"], "settings": data["settings"], "metrics": data["metrics"], "health": data["health"], "filtersApplied": {"status": request["status"], "warehouse": request["warehouse"], "category": request["category"], "query": request["query"]}, "totalMatched": data["pagination"]["total"], "returned": data["pagination"]["returned"], "truncated": data["pagination"]["truncated"], "items": data["items"], "currency": "CNY", "monetaryUnit": "cents"}
+        offset = int(request.get("offset") or 0)
+        limit = int(request["limit"])
+        base_page = (offset // limit) + 1
+        inner_offset = offset % limit
+        common = {"view": "overview", "pageSize": limit, "query": request["query"], "warehouses": requested_warehouses, "categories": [request["category"]] if request["category"] else [], "statuses": [request["status"]] if request["status"] else []}
+        data = inventory_overview(principal, {**common, "page": base_page})
+        items = list(data["items"])
+        total = int(data["pagination"]["total"])
+        if inner_offset > 0:
+            items = items[inner_offset:]
+            if len(items) < limit and (base_page * limit) < total:
+                next_data = inventory_overview(principal, {**common, "page": base_page + 1})
+                items.extend(next_data["items"][: limit - len(items)])
+        returned = len(items)
+        truncated = offset + returned < total
+        return {"sync": data["sync"], "settings": data["settings"], "metrics": data["metrics"], "health": data["health"], "filtersApplied": {"status": request["status"], "warehouse": request["warehouse"], "category": request["category"], "query": request["query"], **({"offset": offset} if offset > 0 else {})}, "totalMatched": total, "returned": returned, "truncated": truncated, "items": items, "currency": "CNY", "monetaryUnit": "cents"}
     if operation == "import_batch_search":
         if principal.scope is not None:
             raise _error("受限数据范围账号不能读取库存导入批次", code="access_denied", status=403)

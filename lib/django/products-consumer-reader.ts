@@ -19,6 +19,9 @@ export type ProductsConsumerRequestMap = {
     sortBy: "netSalesCents" | "grossProfitCents" | "grossMarginRate" | "stockValueCents" | "netQuantity";
     direction: "asc" | "desc";
     limit: number;
+    startDate?: string;
+    endDate?: string;
+    page?: number;
   };
   import_batch_search: {
     operation: "import_batch_search";
@@ -81,6 +84,9 @@ function validateRequest(request: ProductsConsumerRequest): void {
     || (request.query !== null && (typeof request.query !== "string" || !request.query || request.query.length > 100))
     || !["netSalesCents", "grossProfitCents", "grossMarginRate", "stockValueCents", "netQuantity"].includes(request.sortBy)
     || !["asc", "desc"].includes(request.direction)
+    || ((request.startDate !== undefined) !== (request.endDate !== undefined))
+    || (request.startDate !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(request.startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(request.endDate ?? "") || request.startDate > (request.endDate ?? "")))
+    || (request.page !== undefined && (!Number.isSafeInteger(request.page) || request.page < 1 || request.page > 10_000))
     || !Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100) {
     throw invalid();
   }

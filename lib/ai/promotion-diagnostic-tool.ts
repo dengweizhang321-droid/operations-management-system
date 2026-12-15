@@ -2,7 +2,7 @@ import jdStoreRegistry from "@/config/jd-store-accounts.json";
 import { AuthorizationError } from "@/lib/auth/authorization";
 import type { AiToolExecutionContext } from "@/lib/ai/tool-registry-contract";
 import { createDjangoNetshopService, NETSHOP_PROMOTION_DIAGNOSTIC_PATH } from "@/lib/django/netshop-service";
-import { promotionSystemSourceReady } from "@/lib/jd/promotion-diagnostic-identity";
+import { promotionSystemSourceReady, SUPPORTED_JD_PROMOTION_SHOPS } from "@/lib/jd/promotion-diagnostic-identity";
 import { appendPromotionRelations, linksForPromotionTarget } from "@/lib/jd/promotion-diagnostic-relations";
 import {
   buildPromotionDiagnosticReport,
@@ -13,7 +13,7 @@ import {
 import { netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
 import { netshopOutletKey, resolveNetshopQueryPeriod } from "@/lib/netshop/query-contract";
 
-const SHOP_NAME = "志高商用设备旗舰店";
+const MAX_DIAGNOSTIC_DAYS = 31;
 const MAX_RESULT_CHARS = 36_000;
 const TABLE_KEYS = new Set(["summary", "daily", "plans", "products", "keywords", "searchTerms",
   "keywordSku", "planSku", "planKeyword", "searchTermSku", "actions", "coverage"]);
@@ -36,11 +36,11 @@ export type PromotionDiagnosticToolArgs = {
 };
 
 export type PromotionDiagnosticReader = (
-  context: AiToolExecutionContext, startDate: string, endDate: string,
+  context: AiToolExecutionContext, startDate: string, endDate: string, shopName?: string,
 ) => Promise<DiagnosticPeriod>;
 
-async function readSystemPeriod(context: AiToolExecutionContext, startDate: string, endDate: string) {
-  const query = new URLSearchParams({ platform: "京东", outlet: netshopOutletKey("京东", SHOP_NAME), startDate, endDate });
+async function readSystemPeriod(context: AiToolExecutionContext, startDate: string, endDate: string, shopName = "志高商用设备旗舰店") {
+  const query = new URLSearchParams({ platform: "京东", outlet: netshopOutletKey("京东", shopName), startDate, endDate });
   const response = await createDjangoNetshopService().request<DiagnosticPeriod>(context.principal,
     { method: "GET", path: NETSHOP_PROMOTION_DIAGNOSTIC_PATH, query, service: "reader" },
     { signal: context.signal });
@@ -55,10 +55,12 @@ function validateArgs(value: Record<string, unknown>): PromotionDiagnosticToolAr
   const allowed = new Set(["shopName", "startDate", "endDate", "sourceRevision", "mode", "tableKey", "groupKey",
     "filterColumn", "filterValue", "page", "pageSize", "sortColumn", "sortDirection"]);
   if (Object.keys(value).some((key) => !allowed.has(key))) invalid("包含未知字段");
-  if (value.shopName !== SHOP_NAME) invalid(`当前 AI 对话仅支持京东${SHOP_NAME}；其他店铺尚未接入`);
+  if (typeof value.shopName !== "string" || !SUPPORTED_JD_PROMOTION_SHOPS.has(value.shopName.trim())) {
+    invalid(`当前 AI 对话仅支持已接入京东店铺（${[...SUPPORTED_JD_PROMOTION_SHOPS].join("、")}）；其他店铺尚未接入`);
+  }
   if (typeof value.startDate !== "string" || typeof value.endDate !== "string") invalid("须明确起止日期");
-  const period = resolveNetshopQueryPeriod(value.startDate, value.endDate, 7);
-  if (!period) invalid("须明确1—7个完整自然日");
+  const period = resolveNetshopQueryPeriod(value.startDate, value.endDate, MAX_DIAGNOSTIC_DAYS);
+  if (!period) invalid(`须明确1—${MAX_DIAGNOSTIC_DAYS}个完整自然日`);
   const mode = value.mode ?? "overview";
   if (mode !== "overview" && mode !== "table" && mode !== "relations") invalid("mode 不受支持");
   if (mode === "overview" && ["sourceRevision", "tableKey", "groupKey", "filterColumn", "filterValue", "page", "pageSize", "sortColumn", "sortDirection"].some((key) => value[key] !== undefined)) invalid("总览不接受明细筛选");
@@ -168,34 +170,35 @@ export async function getJdPromotionDiagnosticForChat(
     throw new AuthorizationError(403, "access_denied", "当前账号或入口无权使用京东推广深度诊断");
   }
   const args = validateArgs(rawArgs);
-  const store = jdStoreRegistry.stores.find((item) => item.storeKey === "jd-yiyong-director");
-  if (!store || store.platform !== "京东" || store.shopName !== SHOP_NAME || store.shopId !== "701455") {
+  const shopName = args.shopName.trim();
+  const store = jdStoreRegistry.stores.find((item) => item.platform === "京东" && item.enabled !== false && item.shopName === shopName);
+  if (!store || store.platform !== "京东" || store.shopName !== shopName || !store.shopId) {
     throw new Error("运营系统受控店铺注册信息与推广诊断范围不一致");
   }
   netshopPlatformsForPrincipal(context.principal, ["京东"]);
-  netshopOutletsForPrincipal(context.principal, [{ platform: "京东", shopName: SHOP_NAME }], ["京东"]);
-  const period = resolveNetshopQueryPeriod(args.startDate, args.endDate, 7)!;
+  netshopOutletsForPrincipal(context.principal, [{ platform: "京东", shopName }], ["京东"]);
+  const period = resolveNetshopQueryPeriod(args.startDate, args.endDate, MAX_DIAGNOSTIC_DAYS)!;
   const previous = previousPeriod(period.startDate, period.days);
   const [current, baseline] = await Promise.all([
-    reader(context, period.startDate, period.endDate),
-    reader(context, previous.startDate, previous.endDate),
+    reader(context, period.startDate, period.endDate, shopName),
+    reader(context, previous.startDate, previous.endDate, shopName),
   ]);
   const availability = { currentMissingDates: current.coverage?.missingDates ?? [],
     previousMissingDates: baseline.coverage?.missingDates ?? [] };
-  if (!promotionSystemSourceReady(current, baseline)) {
-    return { status: "source_unavailable", shopName: SHOP_NAME, period: { startDate: period.startDate, endDate: period.endDate },
+  if (!promotionSystemSourceReady(current, baseline) || current.identity.shopName !== shopName || baseline.identity.shopName !== shopName) {
+    return { status: "source_unavailable", shopName, period: { startDate: period.startDate, endDate: period.endDate },
       previousPeriod: previous, ...availability,
       reason: "本期或前期的系统导入日期、批次归属或零警告条件尚未完整对账；不能形成可比诊断。" };
   }
   const report = appendPromotionRelations(buildPromotionDiagnosticReport(current, baseline), current);
-  if (!report.comparisonAvailable) return { status: "source_unavailable", shopName: SHOP_NAME,
+  if (!report.comparisonAvailable) return { status: "source_unavailable", shopName,
     period: report.period, previousPeriod: previous,
     reason: "两个周期的来源修订、天数或覆盖不可比；不能形成环比结论。" };
   if (args.sourceRevision !== undefined && args.sourceRevision !== report.sourceRevision) {
-    return { status: "source_changed", shopName: SHOP_NAME, period: report.period,
+    return { status: "source_changed", shopName, period: report.period,
       reason: "推广来源修订已变化，请重新运行总览并按新来源键定位对象。" };
   }
-  const locator = { shopName: SHOP_NAME, startDate: period.startDate, endDate: period.endDate,
+  const locator = { shopName, startDate: period.startDate, endDate: period.endDate,
     sourceRevision: report.sourceRevision };
   if (args.mode === "table") return tablePage(report, args, locator);
   if (args.mode === "relations") return relationView(report, current, args, locator);

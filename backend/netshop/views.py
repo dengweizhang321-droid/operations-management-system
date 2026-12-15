@@ -21,7 +21,7 @@ from .asset_uploads import execute_asset_upload_action
 from .consumers import execute_consumer_query, validate_consumer_request
 from .import_service import import_netshop_payload, list_import_batches
 from .models import NetshopPromotionShopDaily, NetshopWriteRequestReceipt
-from .promotion_diagnostic import SHOP_NAME as PROMOTION_DIAGNOSTIC_SHOP, read_promotion_diagnostic
+from .promotion_diagnostic import SHOP_NAME as PROMOTION_DIAGNOSTIC_SHOP, SUPPORTED_SHOPS as PROMOTION_DIAGNOSTIC_SHOPS, read_promotion_diagnostic
 from .query import (
     MAX_DAYS,
     MAX_PAGE,
@@ -642,8 +642,9 @@ def promotion_diagnostic(request: HttpRequest) -> JsonResponse:
             raise NetshopApiError("推广诊断必须指定唯一京东平台")
         _platforms(principal, ["京东"])
         outlets = _outlets(request, ["京东"])
-        if outlets != [{"platform": "京东", "shopName": PROMOTION_DIAGNOSTIC_SHOP}]:
+        if len(outlets) != 1 or outlets[0].get("platform") != "京东" or outlets[0].get("shopName") not in PROMOTION_DIAGNOSTIC_SHOPS:
             raise NetshopApiError("推广诊断必须指定唯一授权店铺的 outlet 复合键")
+        shop_name = str(outlets[0]["shopName"])
         if len(request.GET.getlist("startDate")) != 1 or len(request.GET.getlist("endDate")) != 1:
             raise NetshopApiError("推广诊断必须指定唯一的起止日期")
         requested_period = period(request.GET["startDate"], request.GET["endDate"], required=True)
@@ -655,6 +656,7 @@ def promotion_diagnostic(request: HttpRequest) -> JsonResponse:
                 start_date=str(requested_period["startDate"]),
                 end_date=str(requested_period["endDate"]),
                 source_revision=revision_value(),
+                shop_name=shop_name,
             )
         )
         payload["sourceRevision"] = revision

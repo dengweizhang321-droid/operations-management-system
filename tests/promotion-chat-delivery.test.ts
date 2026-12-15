@@ -16,9 +16,10 @@ test("download locator is tied to the exact authorized assistant message", () =>
 
 test("locator rejects unsupported stores and invalid or excessive dates", () => {
   assert.deepEqual(previousPromotionChatPeriod(locator), { startDate: "2026-09-14", endDate: "2026-09-19" });
+  assert.equal(parsePromotionChatLocator({ ...locator, shopName: "志高切肉机旗舰店", endDate: "2026-10-03" }).shopName, "志高切肉机旗舰店");
   assert.throws(() => parsePromotionChatLocator({ ...locator, shopName: "其他店" }), /范围无效/);
   assert.throws(() => parsePromotionChatLocator({ ...locator, endDate: "2026-09-31" }), /范围无效/);
-  assert.throws(() => parsePromotionChatLocator({ ...locator, endDate: "2026-09-28" }), /日期无效/);
+  assert.throws(() => parsePromotionChatLocator({ ...locator, endDate: "2026-10-21" }), /日期无效/);
   assert.throws(() => parsePromotionChatLocator({ ...locator, sourceRevision: "800:changed" }), /范围无效/);
 });
 

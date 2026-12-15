@@ -14,12 +14,12 @@ export const AI_PAGE_CONTEXT_CATALOG = {
   shop: {
     label: "网店分析",
     views: ["analysis", "outlets", "platforms", "products", "promotion"],
-    suggestedTools: ["get_data_freshness", "get_netshop_performance", "get_netshop_page_data", "search_system_data"],
+    suggestedTools: ["get_data_freshness", "get_netshop_product_insights", "get_netshop_product_detail", "get_netshop_promotion_insights", "get_netshop_erp_comparison", "get_netshop_performance", "get_netshop_page_data", "search_system_data"],
   },
   market: {
     label: "市场分析",
     views: ["ranking", "overview", "compare", "settings"],
-    suggestedTools: ["get_data_freshness", "get_market_overview", "get_market_sku_trend", "get_market_brand_analysis", "get_market_price_band_analysis", "get_market_workspace_data"],
+    suggestedTools: ["get_data_freshness", "get_market_filter_options", "get_market_overview", "get_market_top_ranking_items", "get_market_sku_trend", "get_market_brand_analysis", "get_market_price_band_analysis", "get_market_workspace_data"],
   },
   customer_service: {
     label: "客服分析",
@@ -29,7 +29,7 @@ export const AI_PAGE_CONTEXT_CATALOG = {
   sales: {
     label: "销售分析",
     views: ["overview", "channel", "category", "finance", "targets"],
-    suggestedTools: ["get_data_freshness", "get_sales_summary", "get_sales_category_analysis", "get_finance_page_data", "search_system_data"],
+    suggestedTools: ["get_data_freshness", "get_sales_summary", "get_sales_category_analysis", "get_sales_shop_detail", "get_finance_page_data", "search_system_data"],
   },
   inventory: {
     label: "库存管理",
@@ -39,7 +39,7 @@ export const AI_PAGE_CONTEXT_CATALOG = {
   product: {
     label: "商品经营",
     views: ["overview", "calculator"],
-    suggestedTools: ["get_data_freshness", "get_product_performance", "search_system_data"],
+    suggestedTools: ["get_data_freshness", "get_product_performance", "lookup_erp_product_master", "search_system_data"],
   },
   workflow: {
     label: "运营事务",

@@ -105,7 +105,7 @@ test("the actual central list entry uniquely derives closed schemas and explicit
   assert.equal(entry.handler, getNetshopProductInsightsForAi);
   assert.equal(entry.risk, "read_only"); assert.equal(entry.scopePolicy, "principal_scope");
   assert.equal(entry.inputSchema.additionalProperties, false);
-  assert.deepEqual(entry.execution, { environment: "worker_inline", mode: "direct", allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test"], timeoutMs: 30000, maxResultCharacters: 40000, maxCallsPerRequest: 3 });
+  assert.deepEqual(entry.execution, { environment: "worker_inline", mode: "direct", allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test", "dingtalk_chat", "pi_agent"], timeoutMs: 30000, maxResultCharacters: 40000, maxCallsPerRequest: 3 });
   assert.equal(aiToolRegistry.some(e => /get_netshop_product_insights_detail/.test(e.name)), false);
   for (const role of ["viewer", "analyst", "operator", "admin"] as const) {
     const actor = { ...principal, role };
@@ -114,7 +114,7 @@ test("the actual central list entry uniquely derives closed schemas and explicit
       assert.equal(getAnthropicTools(actor, surface, aiToolRegistry).find(t => t.name === name)?.input_schema, entry.inputSchema);
       assert.equal(getVisibleToolCatalog(actor, surface, aiToolRegistry).find(t => t.name === name)?.inputSchema, entry.inputSchema);
     }
-    for (const surface of ["dingtalk_chat", "ai_sandbox", "market_ai", "customer_service_ai", "business_collection", "business_agent_v2"] as const) {
+    for (const surface of ["ai_sandbox", "market_ai", "customer_service_ai", "business_collection", "business_agent_v2"] as const) {
       assert.equal(getOpenAiTools(actor, surface, aiToolRegistry).some(t => t.function.name === name), false);
     }
   }
@@ -146,7 +146,7 @@ test("platform-scoped actors work; incompatible scopes and forbidden surfaces ne
     { warehouses: [], channels: [], platforms: ["天猫"] },
     { warehouses: [], channels: [], platforms: [] },
   ]) await assert.rejects(entry.handler(args, { ...execution, principal: { ...principal, scope } }), errorIs("forbidden"));
-  const denied = await executeToolCallWithRegistry(name, args, { ...execution, surface: "dingtalk_chat" }, { entries: aiToolRegistry, audit: async () => undefined });
+  const denied = await executeToolCallWithRegistry(name, args, { ...execution, surface: "market_ai" }, { entries: aiToolRegistry, audit: async () => undefined });
   assert.equal(denied.ok, false); if (!denied.ok) assert.equal(denied.error.code, "forbidden");
   assert.equal(calls.length, 1);
 });

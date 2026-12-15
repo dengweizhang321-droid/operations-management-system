@@ -10,12 +10,39 @@ from __future__ import annotations
 import json
 import math
 from datetime import date, timedelta
+from pathlib import Path
 
 from .errors import NetshopApiError
 from .models import NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 
 
 SHOP_NAME = "志高商用设备旗舰店"
+
+
+def _load_supported_shops() -> frozenset[str]:
+    registry_path = Path(__file__).resolve().parents[2] / "config" / "jd-store-accounts.json"
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+        stores = raw.get("stores", []) if isinstance(raw, dict) else []
+        shops = {
+            str(item["shopName"]).strip()
+            for item in stores
+            if isinstance(item, dict)
+            and item.get("platform") == "京东"
+            and item.get("enabled", True) is not False
+            and isinstance(item.get("shopName"), str)
+            and str(item["shopName"]).strip()
+        }
+        if shops:
+            return frozenset(shops)
+    except OSError:
+        pass
+    except ValueError:
+        pass
+    return frozenset({SHOP_NAME})
+
+
+SUPPORTED_SHOPS = _load_supported_shops()
 SCHEMA_VERSION = "jd-promotion-diagnostic-v1"
 MAX_SOURCE_ROWS = 150_000
 MAX_GROUPS = 30_000
@@ -132,7 +159,7 @@ def _group_rows(kind: str, groups: dict[tuple, dict[str, object]]) -> list[dict[
     return result
 
 
-def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision: str) -> dict[str, object]:
+def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision: str, shop_name: str = SHOP_NAME) -> dict[str, object]:
     requested_dates = []
     current = date.fromisoformat(start_date)
     final = date.fromisoformat(end_date)
@@ -141,7 +168,7 @@ def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision
         current += timedelta(days=1)
 
     scope = NetshopRow.objects.filter(
-        source="jd_promotion", dataset="ad", platform="京东", shop_name=SHOP_NAME,
+        source="jd_promotion", dataset="ad", platform="京东", shop_name=shop_name,
         business_date__gte=start_date, business_date__lte=end_date,
     )
     row_count = scope.count()
@@ -217,7 +244,7 @@ def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision
     shop_rows = {
         item.business_date: item
         for item in NetshopPromotionShopDaily.objects.filter(
-            platform="京东", shop_name=SHOP_NAME, source="jd_promotion",
+            platform="京东", shop_name=shop_name, source="jd_promotion",
             business_date__gte=start_date, business_date__lte=end_date,
         )
     }
@@ -260,7 +287,7 @@ def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision
         return bool(
             owner is not None and owner.status == "completed"
             and owner.source == "jd_promotion" and owner.dataset == "ad"
-            and owner.platform == "京东" and owner.shop_name == SHOP_NAME
+            and owner.platform == "京东" and owner.shop_name == shop_name
             and owner.date_min and owner.date_max and owner.date_min <= owner.date_max
             and owner.row_count >= 1 and owner.warning_count >= 0
         )
@@ -299,7 +326,7 @@ def read_promotion_diagnostic(*, start_date: str, end_date: str, source_revision
 
     result: dict[str, object] = {
         "schemaVersion": SCHEMA_VERSION,
-        "identity": {"platform": "京东", "shopName": SHOP_NAME},
+        "identity": {"platform": "京东", "shopName": shop_name},
         "period": {"startDate": start_date, "endDate": end_date},
         "coverage": {
             "requestedDates": requested_dates,

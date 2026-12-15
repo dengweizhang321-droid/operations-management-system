@@ -5,8 +5,16 @@ import { RegistryToolError, type AiToolExecutionContext } from "@/lib/ai/tool-re
 import { AuthorizationError } from "@/lib/auth/authorization";
 import { netshopPlatformsForPrincipal, requireSupportedInsightScope } from "@/lib/netshop/access";
 import { NetshopQueryError, netshopOutletKey, resolveNetshopQueryPeriod } from "@/lib/netshop/query-contract";
-export const describeAiAnalysisDatasets = (principal: AppPrincipal) => aiConsumer<Record<string, unknown>>(principal, { operation: "analysis-describe" });
-export const runAndRecordAiAnalysisPlan = (input: unknown, principal: AppPrincipal, requestId: string) => aiConsumer<Record<string, unknown>>(principal, { operation: "analysis-plan", input }, { requestId });
+export const describeAiAnalysisDatasets = (
+  principal: AppPrincipal,
+  options: { signal?: AbortSignal } = {},
+) => aiConsumer<Record<string, unknown>>(principal, { operation: "analysis-describe" }, { signal: options.signal });
+export const runAndRecordAiAnalysisPlan = (
+  input: unknown,
+  principal: AppPrincipal,
+  requestId: string,
+  options: { signal?: AbortSignal } = {},
+) => aiConsumer<Record<string, unknown>>(principal, { operation: "analysis-plan", input }, { requestId, signal: options.signal });
 
 export async function runPandasAnalysis(args: Record<string, unknown>, context: AiToolExecutionContext) {
   return aiConsumer<Record<string, unknown>>(context.principal, {

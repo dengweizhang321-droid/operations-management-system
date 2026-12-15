@@ -58,12 +58,12 @@ test("actual central entries are unique, closed, role/scope aware and limited to
   for (const entry of [listEntry, detailEntry]) {
     assert.equal(entry.risk, "read_only"); assert.equal(entry.scopePolicy, "principal_scope"); assert.equal(entry.inputSchema.additionalProperties, false);
     // The list tool reads overview, rankings and list once each (3); the detail tool keeps 2.
-    assert.deepEqual(entry.execution, { environment: "worker_inline", mode: "direct", allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test"], timeoutMs: 30000, maxResultCharacters: 40000, maxCallsPerRequest: entry === listEntry ? 3 : 2 });
+    assert.deepEqual(entry.execution, { environment: "worker_inline", mode: "direct", allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test", "dingtalk_chat", "pi_agent"], timeoutMs: 30000, maxResultCharacters: 40000, maxCallsPerRequest: entry === listEntry ? 3 : 2 });
     assert.deepEqual(entry.allowedRoles, ["viewer", "analyst", "operator", "admin"]);
     for (const role of entry.allowedRoles) for (const surface of entry.execution.allowedSurfaces) {
       const actor = { ...principal, role }; assert.equal(getOpenAiTools(actor, surface, aiToolRegistry).find(t => t.function.name === entry.name)?.function.parameters, entry.inputSchema); assert.equal(getAnthropicTools(actor, surface, aiToolRegistry).find(t => t.name === entry.name)?.input_schema, entry.inputSchema); assert.equal(getVisibleToolCatalog(actor, surface, aiToolRegistry).find(t => t.name === entry.name)?.inputSchema, entry.inputSchema);
     }
-    for (const surface of ["dingtalk_chat", "ai_sandbox", "market_ai", "customer_service_ai", "business_collection"] as const) assert.equal(getOpenAiTools(principal, surface, aiToolRegistry).some(t => t.function.name === entry.name), false);
+    for (const surface of ["ai_sandbox", "market_ai", "customer_service_ai", "business_collection"] as const) assert.equal(getOpenAiTools(principal, surface, aiToolRegistry).some(t => t.function.name === entry.name), false);
     assert.equal(Object.hasOwn(entry.inputSchema.properties, "dimension"), false); assert.equal(Object.hasOwn(entry.inputSchema.properties, "focusDate"), false);
   }
   assert.deepEqual((listEntry.inputSchema.properties.objectKind as { enum: string[] }).enum, [...PROMOTION_OBJECT_KINDS]); assert.deepEqual((listEntry.inputSchema.properties.sort as { enum: string[] }).enum, [...PROMOTION_SORTS]);

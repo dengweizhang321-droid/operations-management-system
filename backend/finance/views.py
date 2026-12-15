@@ -312,14 +312,42 @@ def targets(request: HttpRequest) -> JsonResponse:
             if view == "annual" and year is None:
                 raise FinanceApiError("年度进度必须提供年份")
 
+            def _optional_filter(name: str, maximum: int = 120) -> str | None:
+                values = request.GET.getlist(name)
+                if len(values) > 1:
+                    raise FinanceApiError(f"{name} 不能重复")
+                if not values:
+                    return None
+                cleaned = values[0].strip()
+                if not cleaned:
+                    return None
+                if len(cleaned) > maximum:
+                    raise FinanceApiError(f"{name} 长度超出限制")
+                return cleaned
+
+            period_type = _optional_filter("periodType", 16)
+            if period_type is not None and period_type not in {"month", "year", "project"}:
+                raise FinanceApiError("periodType 必须为 month、year 或 project")
+            period_key = _optional_filter("periodKey", 100)
+            platform = _optional_filter("platform", 100)
+            shop_name = _optional_filter("shopName", 100)
+            manager = _optional_filter("manager", 120)
+
             def load() -> dict[str, object]:
                 if view == "annual":
                     return annual_progress(year, page, page_size)
+                target_filters = {
+                    "period_type": period_type,
+                    "period_key": period_key,
+                    "platform": platform,
+                    "shop_name": shop_name,
+                    "manager": manager,
+                }
                 if view == "items":
-                    return list_targets(page, page_size, annual_year=year) if year is not None else list_targets(page, page_size)
+                    return list_targets(page, page_size, annual_year=year, **target_filters) if year is not None else list_targets(page, page_size, **target_filters)
                 if view == "options":
                     return {"financeOptions": target_options()}
-                return {**list_targets(page, page_size), "financeOptions": target_options()}
+                return {**list_targets(page, page_size, **target_filters), "financeOptions": target_options()}
 
             payload, revision = _consistent_read(load)
             return _json(payload, revision=revision)

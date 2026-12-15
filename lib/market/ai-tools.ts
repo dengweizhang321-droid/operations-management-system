@@ -1,6 +1,7 @@
 import type { AppPrincipal } from "@/lib/auth/authorization";
 import {
   MARKET_CONSUMER_QUERY_PATH,
+  MARKET_QUERIES_PATH,
   requestDjangoMarketService,
 } from "@/lib/django/market-service";
 
@@ -62,7 +63,7 @@ export function marketAiFilters(args: Record<string, unknown>) {
   };
 }
 
-async function overview(args: Record<string, unknown>, principal: AppPrincipal) {
+async function overview(args: Record<string, unknown>, principal: AppPrincipal, signal?: AbortSignal) {
   return requestDjangoMarketService<Record<string, unknown>>(
     principal,
     {
@@ -76,6 +77,7 @@ async function overview(args: Record<string, unknown>, principal: AppPrincipal) 
         filters: marketAiFilters(args),
       },
     },
+    { signal },
   );
 }
 
@@ -107,17 +109,108 @@ export function marketAiOverview(data: Record<string, unknown>) {
   };
 }
 
+function projectMarketRankingItem(value: unknown) {
+  const row = value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+  const keys = [
+    "skuCode", "productName", "brand", "category", "scope", "subcategory",
+    "rankingDimension", "operationMode", "rank", "bestRank", "gmvCents",
+    "quantity", "visitors", "pageViews", "conversionBps", "priceCents",
+    "marketPriceCents", "averageTransactionPriceCents", "priceBand",
+    "priceStatus", "periodStart", "periodEnd", "shopName", "ownSalesCents",
+  ] as const;
+  const output: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (key in row && (row[key] === null || typeof row[key] === "string" || typeof row[key] === "number" || typeof row[key] === "boolean")) {
+      output[key] = typeof row[key] === "string" ? (row[key] as string).slice(0, 300) : row[key];
+    }
+  }
+  return output;
+}
+
 export async function callMarketTool(
   name: string,
   args: Record<string, unknown>,
   principal: AppPrincipal,
+  options: { signal?: AbortSignal } = {},
 ): Promise<Record<string, unknown>> {
+  const signal = options.signal;
+  if (name === "get_market_filter_options") {
+    const result = await requestDjangoMarketService<{ filters?: Record<string, unknown> }>(
+      principal,
+      {
+        path: MARKET_QUERIES_PATH,
+        service: "reader",
+        payload: { operation: "filter_options" },
+      },
+      { signal },
+    );
+    const filters = result.data.filters && typeof result.data.filters === "object" && !Array.isArray(result.data.filters)
+      ? result.data.filters
+      : {};
+    const limit = integer(args.limit, 50, 1, 100);
+    const bounded = (key: string) => {
+      const items = Array.isArray(filters[key])
+        ? (filters[key] as unknown[]).filter((item): item is string => typeof item === "string")
+        : [];
+      return { items: items.slice(0, limit), total: items.length, truncated: items.length > limit };
+    };
+    return {
+      basis: "current_top_ranking_coverage",
+      categories: bounded("categories"),
+      scopes: bounded("scopes"),
+      rankingDimensions: bounded("rankingDimensions"),
+      operationModes: bounded("operationModes"),
+      brands: bounded("brands"),
+      subcategories: bounded("subcategories"),
+      priceBands: bounded("priceBands"),
+      dataRange: filters.dataRange ?? null,
+      dataRevision: result.revision,
+    };
+  }
+  if (name === "get_market_top_ranking_items") {
+    const page = integer(args.page, 1, 1, 1000);
+    const pageSize = integer(args.limit, 20, 1, 30);
+    const result = await requestDjangoMarketService<Record<string, unknown>>(
+      principal,
+      {
+        path: MARKET_CONSUMER_QUERY_PATH,
+        service: "reader",
+        payload: {
+          operation: "overview",
+          view: "ranking",
+          page,
+          pageSize,
+          filters: marketAiFilters(args),
+        },
+      },
+      { signal },
+    );
+    const rawItems = Array.isArray(result.data.items)
+      ? result.data.items
+      : Array.isArray((result.data.ranking as Record<string, unknown> | undefined)?.items)
+        ? ((result.data.ranking as Record<string, unknown>).items as unknown[])
+        : [];
+    const pagination = result.data.pagination
+      ?? (result.data.ranking as Record<string, unknown> | undefined)?.pagination
+      ?? { page, pageSize, total: rawItems.length, returned: Math.min(rawItems.length, pageSize), truncated: rawItems.length > pageSize };
+    return {
+      basis: "current_top_ranking_coverage",
+      currency: "CNY",
+      monetaryUnit: "cents",
+      dataRange: result.data.dataRange ?? null,
+      pagination,
+      items: rawItems.slice(0, pageSize).map(projectMarketRankingItem),
+      dataRevision: result.revision,
+    };
+  }
   if (name === "get_market_overview") {
-    const result = await overview(args, principal);
+    const result = await overview(args, principal, signal);
     return { ...marketAiOverview(result.data), dataRevision: result.revision };
   }
   if (name === "get_market_brand_analysis") {
-    const result = await overview(args, principal);
+    const result = await overview(args, principal, signal);
     return {
       brandAnalysis: result.data.brandAnalysis,
       dataRange: result.data.dataRange,
@@ -126,7 +219,7 @@ export async function callMarketTool(
     };
   }
   if (name === "get_market_price_band_analysis") {
-    const result = await overview(args, principal);
+    const result = await overview(args, principal, signal);
     return {
       priceBandSummary: result.data.priceBandSummary,
       priceBandTrend: result.data.priceBandTrend,
@@ -144,6 +237,7 @@ export async function callMarketTool(
         service: "reader",
         payload: { operation: "pending_review_summary", category },
       },
+      { signal },
     );
     return { ...result.data, dataRevision: result.revision };
   }
@@ -168,6 +262,7 @@ export async function callMarketTool(
           rankingDimension,
         },
       },
+      { signal },
     );
     const limit = integer(args.limit, 24, 1, 60);
     const items = Array.isArray(result.data.items) ? result.data.items : [];

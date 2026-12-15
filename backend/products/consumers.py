@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date
+
 from django.db.models import Q
 
 from sales.auth import Principal
@@ -44,7 +46,9 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
             "offset": _integer(payload["offset"], "offset", 0, 100_000),
             "limit": _integer(payload["limit"], "limit", 1, 100),
         }
-    if set(payload) != {"operation", "days", "category", "query", "sortBy", "direction", "limit"}:
+    required = {"operation", "days", "category", "query", "sortBy", "direction", "limit"}
+    optional = {"startDate", "endDate", "page"}
+    if not required.issubset(payload) or not set(payload).issubset(required | optional):
         raise _error("商品表现消费查询字段集合无效")
     category = payload["category"]
     query = payload["query"]
@@ -63,6 +67,22 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
         raise _error("sortBy 无效")
     if payload["direction"] not in {"asc", "desc"}:
         raise _error("direction 无效")
+    start_date = payload.get("startDate")
+    end_date = payload.get("endDate")
+    if (start_date is None) != (end_date is None):
+        raise _error("startDate 和 endDate 必须同时提供")
+    if start_date is not None and end_date is not None:
+        start_text = _text(start_date, "startDate", 10, allow_empty=False)
+        end_text = _text(end_date, "endDate", 10, allow_empty=False)
+        try:
+            start_obj = date.fromisoformat(start_text)
+            end_obj = date.fromisoformat(end_text)
+        except ValueError as exc:
+            raise _error("日期格式无效，须使用 YYYY-MM-DD") from exc
+        if start_obj.isoformat() != start_text or end_obj.isoformat() != end_text or start_obj > end_obj or (end_obj - start_obj).days + 1 > 366:
+            raise _error("日期范围无效，最多 366 天")
+        start_date, end_date = start_text, end_text
+    page = 1 if "page" not in payload or payload["page"] is None else _integer(payload["page"], "page", 1, 10_000)
     return {
         "operation": operation,
         "days": _integer(payload["days"], "days", 7, 365),
@@ -71,6 +91,9 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
         "sortBy": sort_by,
         "direction": payload["direction"],
         "limit": _integer(payload["limit"], "limit", 1, 100),
+        "startDate": start_date,
+        "endDate": end_date,
+        "page": page,
     }
 
 
@@ -110,19 +133,21 @@ def _import_batch_search(principal: Principal, request: dict[str, object]) -> di
 
 
 def _product_performance(principal: Principal, request: dict[str, object]) -> dict[str, object]:
-    summary = product_summary(
-        principal,
-        {
-            "days": request["days"],
-            "page": 1,
-            "pageSize": request["limit"],
-            "query": request["query"] or "",
-            "categories": [request["category"]] if request["category"] else [],
-            "sortBy": request["sortBy"],
-            "direction": request["direction"],
-            "projection": "full",
-        },
-    )
+    summary_options: dict[str, object] = {
+        "days": request["days"],
+        "page": request.get("page") or 1,
+        "pageSize": request["limit"],
+        "query": request["query"] or "",
+        "categories": [request["category"]] if request["category"] else [],
+        "sortBy": request["sortBy"],
+        "direction": request["direction"],
+        "projection": "full",
+    }
+    if request.get("startDate") and request.get("endDate"):
+        summary_options["range"] = "custom"
+        summary_options["startDate"] = request["startDate"]
+        summary_options["endDate"] = request["endDate"]
+    summary = product_summary(principal, summary_options)
     return {
         "sync": summary["sync"],
         "metrics": summary["metrics"],
@@ -132,6 +157,8 @@ def _product_performance(principal: Principal, request: dict[str, object]) -> di
             "query": request["query"],
             "sortBy": request["sortBy"],
             "direction": request["direction"],
+            **({"startDate": request["startDate"], "endDate": request["endDate"]} if request.get("startDate") else {}),
+            **({"page": request["page"]} if (request.get("page") or 1) > 1 else {}),
         },
         "totalMatched": summary["pagination"]["total"],
         "returned": summary["pagination"]["returned"],

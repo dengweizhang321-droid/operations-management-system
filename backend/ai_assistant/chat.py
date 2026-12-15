@@ -7,6 +7,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 from django.db.models import Max, F, Func, IntegerField
 from django.db.models.functions import Substr
@@ -56,6 +57,32 @@ PROMOTION_SYSTEM = """\n京东推广深度诊断与后续对象追问使用 get_
 PROMOTION_CONTEXT_TAG = "verified_promotion_context"
 PROMOTION_TOOL = "get_jd_promotion_diagnostic"
 PROMOTION_SHOP = "志高商用设备旗舰店"
+PROMOTION_MAX_DAYS = 31
+
+
+def _load_promotion_shops():
+    path = Path(__file__).resolve().parents[2] / "config" / "jd-store-accounts.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        stores = raw.get("stores", []) if isinstance(raw, dict) else []
+        shops = tuple(
+            str(item["shopName"]).strip()
+            for item in stores
+            if isinstance(item, dict)
+            and item.get("platform") == "京东"
+            and item.get("enabled", True) is not False
+            and isinstance(item.get("shopName"), str)
+            and str(item["shopName"]).strip()
+        )
+        if shops:
+            return shops
+    except (OSError, ValueError):
+        pass
+    return (PROMOTION_SHOP,)
+
+
+PROMOTION_SHOPS = _load_promotion_shops()
+PROMOTION_SHOP_SET = frozenset(PROMOTION_SHOPS)
 # B3: Chat-only suggestion tool. The handler performs no action, so the only
 # thing to extract from a successful call is the task/reason the model wrote,
 # for the frontend's handoff card. Keep each piece well under the 16384-byte
@@ -88,7 +115,7 @@ def _promotion_locator(results):
         locator = data.get("reportLocator") if isinstance(data, dict) else None
         if not isinstance(locator, dict) or set(locator) != {"shopName", "startDate", "endDate", "sourceRevision"}:
             return None
-        if (locator.get("shopName") != PROMOTION_SHOP
+        if (locator.get("shopName") not in PROMOTION_SHOP_SET
                 or not all(isinstance(locator.get(key), str) for key in locator)
                 or not re.fullmatch(r"20\d\d-\d\d-\d\d", locator["startDate"])
                 or not re.fullmatch(r"20\d\d-\d\d-\d\d", locator["endDate"])
@@ -389,13 +416,13 @@ def _latest_promotion_state(conv, *, current_message_id=None):
             locator = None
         if isinstance(saved, dict) and saved.get("promotionScopeInvalidated") is True:
             return {"scope": None, "locator": None, "status": "unsupported_store"}
-        if isinstance(scope, dict) and set(scope) == {"shopName", "startDate", "endDate"} and scope.get("shopName") == PROMOTION_SHOP:
+        if isinstance(scope, dict) and set(scope) == {"shopName", "startDate", "endDate"} and scope.get("shopName") in PROMOTION_SHOP_SET:
             try:
                 start, end = date.fromisoformat(scope["startDate"]), date.fromisoformat(scope["endDate"])
             except (TypeError, ValueError):
                 continue
-            if start <= end and (end - start).days < 7:
-                verified = locator if locator and locator["startDate"] == scope["startDate"] and locator["endDate"] == scope["endDate"] else None
+            if start <= end and (end - start).days < PROMOTION_MAX_DAYS:
+                verified = locator if locator and locator["shopName"] == scope["shopName"] and locator["startDate"] == scope["startDate"] and locator["endDate"] == scope["endDate"] else None
                 return {"scope": scope, "locator": verified, "status": saved.get("promotionStatus") if verified is None else "complete"}
         if locator:
             return {"scope": {key: locator[key] for key in ("shopName", "startDate", "endDate")},
@@ -493,15 +520,20 @@ def _promotion_page_scope(context):
     filters = context["filters"]
     platform = filters.get("platforms")
     outlet = filters.get("outletKeys")
-    supported_outlet = "京东\x1f" + PROMOTION_SHOP
+    outlet_value = outlet[0] if isinstance(outlet, list) and len(outlet) == 1 else outlet if isinstance(outlet, str) else None
+    matched_shop = None
+    if isinstance(outlet_value, str) and outlet_value.startswith("京东\x1f"):
+        candidate = outlet_value.split("\x1f", 1)[1]
+        if candidate in PROMOTION_SHOP_SET:
+            matched_shop = candidate
     if (platform not in (None, "京东", ["京东"])
-            or outlet not in (supported_outlet, [supported_outlet])
+            or not matched_shop
             or any(key in filters for key in ("query", "skus", "spus", "categories"))):
         return None
     period = context["period"]
-    if not period or (date.fromisoformat(period["endDate"]) - date.fromisoformat(period["startDate"])).days >= 7:
+    if not period or (date.fromisoformat(period["endDate"]) - date.fromisoformat(period["startDate"])).days >= PROMOTION_MAX_DAYS:
         return None
-    return {"shopName": PROMOTION_SHOP, **period}
+    return {"shopName": matched_shop, **period}
 
 
 def _promotion_request_args(prompt, prior, principal, *, page_scope=None):
@@ -511,10 +543,18 @@ def _promotion_request_args(prompt, prior, principal, *, page_scope=None):
     if intent is None or (intent in {"followup", "page"} and prior is None):
         return None
     names = re.findall(r"[\u4e00-\u9fffA-Za-z0-9（）()]{2,50}?(?:旗舰店|专卖店)", prompt)
-    if any(PROMOTION_SHOP not in name for name in names):
-        raise AiError(f"首版 AI 对话推广深度诊断仅支持京东{PROMOTION_SHOP}；其他店铺尚未接入", "invalid_request", 400)
+    mentioned_supported = []
+    for shop in PROMOTION_SHOPS:
+        if shop in prompt:
+            mentioned_supported.append(shop)
+    for name in names:
+        if not any(shop in name for shop in PROMOTION_SHOPS):
+            raise AiError(f"当前 AI 对话推广深度诊断仅支持已接入京东店铺（{'、'.join(PROMOTION_SHOPS)}）；其他店铺尚未接入", "invalid_request", 400)
+    if len(mentioned_supported) > 1:
+        raise AiError("京东推广深度诊断单次仅支持单一京东店铺，请分别查询后再对比", "invalid_request", 400)
+    target_shop = mentioned_supported[0] if mentioned_supported else (prior.get("shopName") if isinstance(prior, dict) and prior.get("shopName") in PROMOTION_SHOP_SET else None)
     if principal.role != "admin" or principal.scope is not None:
-        if PROMOTION_SHOP in prompt or prior:
+        if target_shop:
             raise AiError("当前账号没有京东推广深度诊断权限", "access_denied", 403)
         return None
     dates = _promotion_date_range(prompt, prior)
@@ -522,15 +562,15 @@ def _promotion_request_args(prompt, prior, principal, *, page_scope=None):
         if prior is None or re.search(r"20\d\d[-年/]\d{1,2}|\d{1,2}月\d{1,2}日?", prompt):
             return None
         dates = prior["startDate"], prior["endDate"]
-    if PROMOTION_SHOP not in prompt and prior is None:
+    if not target_shop:
         return None
     try:
         start, end = date.fromisoformat(dates[0]), date.fromisoformat(dates[1])
     except ValueError:
         raise AiError("推广诊断日期无效，请提供明确的完整自然日", "invalid_request", 400)
-    if start > end or (end - start).days + 1 > 7:
-        raise AiError("首版推广诊断只支持1—7个完整自然日，请缩小日期范围", "invalid_request", 400)
-    return {"shopName": PROMOTION_SHOP, "startDate": start.isoformat(), "endDate": end.isoformat(), "mode": "overview"}
+    if start > end or (end - start).days + 1 > PROMOTION_MAX_DAYS:
+        raise AiError(f"推广诊断单次最多支持1—{PROMOTION_MAX_DAYS}个完整自然日，请缩小日期范围", "invalid_request", 400)
+    return {"shopName": target_shop, "startDate": start.isoformat(), "endDate": end.isoformat(), "mode": "overview"}
 
 
 def _append_round_notice(frames, notice):

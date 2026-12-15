@@ -1,15 +1,70 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import test from "node:test";
-import { executeToolCallWithRegistry, type AiToolEntry } from "../lib/ai/tool-registry-contract";
+import { executeToolCallWithRegistry, getToolsForPrincipal, type AiToolEntry } from "../lib/ai/tool-registry-contract";
 
-test("DingTalk opt-in is explicitly covers all business modules with read-only tools", async () => {
-  const source = (await readFile(new URL("../lib/ai/tool-registry.ts", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
-  const entries = source.split(/\n  \{\n    name: /).slice(1);
-  const names = entries.filter(entry => /execution:.*dingTalkReadOnlyExecution/.test(entry)).map(entry => entry.match(/^"([^"]+)"/)![1]).sort();
-  assert.deepEqual(names, ["get_data_freshness", "get_sales_summary", "get_sales_category_analysis", "get_inventory_health", "get_inventory_page_data", "get_netshop_performance", "get_netshop_page_data", "get_system_dataset_records", "describe_system_datasets", "query_system_dataset", "list_my_agent_jobs", "list_my_agent_workflows", "get_product_performance", "list_replenishment_plans", "get_customer_service_conversations", "get_market_overview", "get_market_sku_trend", "get_market_brand_analysis", "get_market_price_band_analysis", "get_market_pending_review_summary", "search_system_data", "get_finance_page_data", "get_workflow_page_data", "get_import_status", "get_automation_run_status", "get_market_workspace_data", "get_operating_settings_summary"].sort());
-  for (const entry of entries.filter(entry => /execution:.*dingTalkReadOnlyExecution/.test(entry))) {
-    assert.match(entry, /risk: "read_only"/);
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return { url: "data:text/javascript,export const env={};", shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { aiToolRegistry } = await import("../lib/ai/tool-registry");
+
+test("DingTalk opt-in explicitly covers all business modules with read-only tools", () => {
+  const admin = { email: "fixture@example.invalid", displayName: "Fixture", role: "admin" as const, scope: null };
+  const admitted = getToolsForPrincipal(admin, "dingtalk_chat", aiToolRegistry);
+  const names = admitted.map((entry) => entry.name).sort();
+  assert.deepEqual(names, [
+    "describe_system_datasets",
+    "get_automation_run_status",
+    "get_bi_cockpit",
+    "get_customer_service_conversations",
+    "get_data_freshness",
+    "get_finance_page_data",
+    "get_import_status",
+    "get_inventory_health",
+    "get_inventory_page_data",
+    "get_market_brand_analysis",
+    "get_market_filter_options",
+    "get_market_overview",
+    "get_market_pending_review_summary",
+    "get_market_price_band_analysis",
+    "get_market_sku_trend",
+    "get_market_top_ranking_items",
+    "get_market_workspace_data",
+    "get_netshop_erp_comparison",
+    "get_netshop_insights_context",
+    "get_netshop_page_data",
+    "get_netshop_performance",
+    "get_netshop_product_detail",
+    "get_netshop_product_insights",
+    "get_netshop_promotion_insights",
+    "get_netshop_promotion_object_detail",
+    "get_operating_settings_summary",
+    "get_product_performance",
+    "get_sales_category_analysis",
+    "get_sales_shop_detail",
+    "get_sales_summary",
+    "get_system_dataset_records",
+    "get_workflow_page_data",
+    "list_my_agent_jobs",
+    "list_my_agent_workflows",
+    "list_replenishment_plans",
+    "lookup_erp_goods_by_jd_sku",
+    "lookup_erp_product_master",
+    "query_system_dataset",
+    "run_pandas_analysis",
+    "search_system_data",
+  ].sort());
+  for (const entry of admitted) {
+    assert.equal(entry.risk, "read_only", `${entry.name} must be read_only on dingtalk_chat`);
+  }
+  for (const forbidden of ["search_personal_memory", "search_system_knowledge", "web_search", "web_fetch", "prepare_pi_work_plan"]) {
+    assert.equal(names.includes(forbidden), false, `${forbidden} must never be exposed on dingtalk_chat`);
   }
 });
 

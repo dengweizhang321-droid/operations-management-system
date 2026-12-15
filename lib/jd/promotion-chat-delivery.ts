@@ -1,7 +1,7 @@
 import { PublicApiError } from "@/lib/http/api-error";
 import { appendPromotionRelations } from "./promotion-diagnostic-relations";
 import { buildPromotionDiagnosticReport, type DiagnosticPeriod, type PromotionDiagnosticReport } from "./promotion-diagnostic-report";
-import { promotionSystemSourceReady } from "./promotion-diagnostic-identity";
+import { promotionSystemSourceReady, SUPPORTED_JD_PROMOTION_SHOPS } from "./promotion-diagnostic-identity";
 
 export type PromotionChatLocator = {
   shopName: string;
@@ -10,7 +10,6 @@ export type PromotionChatLocator = {
   sourceRevision: string;
 };
 
-const SHOP = "志高商用设备旗舰店";
 function date(value: unknown): value is string {
   return typeof value === "string" && /^20\d\d-\d\d-\d\d$/.test(value)
     && !Number.isNaN(Date.parse(`${value}T00:00:00Z`))
@@ -20,15 +19,16 @@ function date(value: unknown): value is string {
 export function parsePromotionChatLocator(value: unknown): PromotionChatLocator {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PublicApiError(404, "not_found", "这条消息没有推广诊断报告。");
   const input = value as Record<string, unknown>;
+  const shopName = typeof input.shopName === "string" ? input.shopName.trim() : "";
   if (Object.keys(input).sort().join(",") !== "endDate,shopName,sourceRevision,startDate"
-    || input.shopName !== SHOP || !date(input.startDate) || !date(input.endDate)
+    || !SUPPORTED_JD_PROMOTION_SHOPS.has(shopName) || !date(input.startDate) || !date(input.endDate)
     || input.startDate > input.endDate || typeof input.sourceRevision !== "string"
     || !/^[1-9]\d{0,18}:[0-9a-f]{12}$/.test(input.sourceRevision)) {
     throw new PublicApiError(404, "not_found", "这条消息的推广诊断范围无效。");
   }
   const days = (Date.parse(`${input.endDate}T00:00:00Z`) - Date.parse(`${input.startDate}T00:00:00Z`)) / 86_400_000 + 1;
-  if (days < 1 || days > 7) throw new PublicApiError(404, "not_found", "这条消息的推广诊断日期无效。");
-  return { shopName: SHOP, startDate: input.startDate, endDate: input.endDate, sourceRevision: input.sourceRevision };
+  if (days < 1 || days > 31) throw new PublicApiError(404, "not_found", "这条消息的推广诊断日期无效。");
+  return { shopName, startDate: input.startDate, endDate: input.endDate, sourceRevision: input.sourceRevision };
 }
 
 export function locatorFromChatMessage(payload: unknown, conversationId: string, messageId: string) {

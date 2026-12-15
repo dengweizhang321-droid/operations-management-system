@@ -33,7 +33,11 @@ type NetshopAiPerformancePayload = {
   summaryFieldAvailability?: unknown;
 };
 
-export async function getNetshopPerformanceForAi(rawArgs: unknown, principal: AppPrincipal) {
+export async function getNetshopPerformanceForAi(
+  rawArgs: unknown,
+  principal: AppPrincipal,
+  options: { signal?: AbortSignal } = {},
+) {
   const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as NetshopAiArgs;
   const platformNames = netshopPlatformsForPrincipal(principal, args.platform ? [args.platform] : []);
   const shopName = typeof args.shop === "string" ? args.shop.trim() : "";
@@ -52,6 +56,7 @@ export async function getNetshopPerformanceForAi(rawArgs: unknown, principal: Ap
     const { data: result } = await createDjangoNetshopService().request<NetshopAiPerformancePayload>(
       principal,
       { method: "GET", path: NETSHOP_PROMOTION_PERFORMANCE_PATH, query, service: "reader" },
+      { signal: options.signal },
     );
     return {
       dataset: "promotion",
@@ -70,6 +75,7 @@ export async function getNetshopPerformanceForAi(rawArgs: unknown, principal: Ap
   const { data: result } = await createDjangoNetshopService().request<NetshopAiPerformancePayload>(
     principal,
     { method: "GET", path: NETSHOP_PRODUCT_PERFORMANCE_PATH, query, service: "reader" },
+    { signal: options.signal },
   );
   return {
     dataset: "product_daily",

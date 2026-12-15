@@ -435,7 +435,7 @@ function AiPromotionReportLinks({ message }: { message: AiConversationMessage })
   const [busy, setBusy] = useState<"html" | "xlsx" | null>(null);
   const [error, setError] = useState("");
   const locator = message.execution?.promotionReport;
-  if (message.role !== "assistant" || !locator || locator.shopName !== "志高商用设备旗舰店"
+  if (message.role !== "assistant" || !locator || !locator.shopName?.trim() || locator.shopName.length > 100
     || !/^20\d\d-\d\d-\d\d$/.test(locator.startDate)
     || !/^20\d\d-\d\d-\d\d$/.test(locator.endDate)
     || !/^\d+:[0-9a-f]{12}$/.test(locator.sourceRevision)) return null;
@@ -498,7 +498,7 @@ function AiAgentHandoffCard({ message, onHandoff }: { message: AiConversationMes
 
 function AiPromotionEvidenceCard({ message }: { message: AiConversationMessage }) {
   const evidence = message.execution?.promotionEvidence;
-  if (message.role !== "assistant" || !evidence || evidence.shopName !== "志高商用设备旗舰店"
+  if (message.role !== "assistant" || !evidence || !evidence.shopName?.trim() || evidence.shopName.length > 100
     || !/^20\d\d-\d\d-\d\d$/.test(evidence.startDate) || !/^20\d\d-\d\d-\d\d$/.test(evidence.endDate)
     || !/^\d+:[0-9a-f]{12}$/.test(evidence.sourceRevision)) return null;
   return <section className="ai-artifact-card" aria-label="本条回复的推广对象依据"><details>

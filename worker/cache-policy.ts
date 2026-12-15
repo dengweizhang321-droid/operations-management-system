@@ -54,7 +54,10 @@ export function resolveDynamicCacheControl(input: DynamicCachePolicyInput): stri
       && hasCacheDirective(input.responseCacheControl, "private")
       && hasCacheDirective(input.responseCacheControl, "immutable")
       && hasOneYearMaxAge(input.responseCacheControl);
-    return canKeepImmutablePrivateImage ? null : NO_STORE;
+    if (canKeepImmutablePrivateImage) return null;
+    const isSseNoStore = (input.responseContentType?.toLowerCase().includes("text/event-stream") ?? false)
+      && hasCacheDirective(input.responseCacheControl, "no-store");
+    return isSseNoStore ? null : NO_STORE;
   }
 
   return isHtmlOrRsc(input) ? HTML_NO_STORE : null;

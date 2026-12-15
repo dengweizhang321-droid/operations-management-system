@@ -5,6 +5,7 @@ export const retrieveAiMemoriesForContext = (
   query: unknown,
   principal: AppPrincipal,
   singleShop = false,
+  options: { signal?: AbortSignal } = {},
 ) =>
   aiConsumer<Record<string, unknown>>(principal, {
     operation: "memory-recall",
@@ -15,4 +16,4 @@ export const retrieveAiMemoriesForContext = (
     // reach the registry with the model's arguments unfiltered, which is why
     // this value has no argument form at all.
     ...(singleShop ? { singleShopRestricted: true } : {}),
-  });
+  }, { signal: options.signal });

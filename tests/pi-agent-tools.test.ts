@@ -23,7 +23,36 @@ test("Pi explicitly admits its reviewed read tools without inheriting legacy age
   // 本基线就是这样变红的。补一条完整名册断言做兜底：pi_agent 成员只能经 piReadOnly()
   // 显式声明（lib/ai/tool-registry.ts:141），新增无关工具不会进入这里，所以这条只会在
   // 「确有一次 Pi 准入变更」时失败——那正是需要评审的时刻。
-  assert.deepEqual([...names].sort(), ["describe_system_datasets", "get_data_freshness", "get_inventory_health", "get_inventory_page_data", "get_netshop_page_data", "get_netshop_performance", "get_pi_dataset_export", "get_pi_netshop_performance_page", "get_product_performance", "get_sales_category_analysis", "get_sales_summary", "query_system_dataset", "search_personal_memory", "search_system_knowledge", "start_pi_dataset_export"]);
+  assert.deepEqual([...names].sort(), [
+    "check_codex_dataset",
+    "describe_system_datasets",
+    "get_bi_cockpit",
+    "get_data_freshness",
+    "get_inventory_health",
+    "get_inventory_page_data",
+    "get_market_filter_options",
+    "get_market_top_ranking_items",
+    "get_netshop_erp_comparison",
+    "get_netshop_insights_context",
+    "get_netshop_page_data",
+    "get_netshop_performance",
+    "get_netshop_product_detail",
+    "get_netshop_product_insights",
+    "get_netshop_promotion_insights",
+    "get_netshop_promotion_object_detail",
+    "get_pi_dataset_export",
+    "get_pi_netshop_performance_page",
+    "get_product_performance",
+    "get_sales_category_analysis",
+    "get_sales_shop_detail",
+    "get_sales_summary",
+    "lookup_erp_product_master",
+    "query_system_dataset",
+    "request_codex_dataset",
+    "search_personal_memory",
+    "search_system_knowledge",
+    "start_pi_dataset_export",
+  ]);
   assert.equal(new Set(names).size, names.length, "pi_agent 名册不得有重复条目");
   const existing = aiToolRegistry.find(item => item.name === "get_sales_summary")!;
   const future = { ...existing, name: "future_tool", execution: { ...existing.execution, allowedSurfaces: ["ai_agent" as const] } };

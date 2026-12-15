@@ -1,9 +1,19 @@
+import jdStoreRegistry from "@/config/jd-store-accounts.json";
 import type { DiagnosticPeriod } from "./promotion-diagnostic-report";
 
-/** The system-owned import scope is authoritative for this report's store. */
+export const SUPPORTED_JD_PROMOTION_SHOPS = new Set(
+  jdStoreRegistry.stores
+    .filter((store) => store.platform === "京东" && store.enabled !== false && typeof store.shopName === "string" && store.shopName.trim().length > 0)
+    .map((store) => store.shopName.trim()),
+);
+
+/** The system-owned import scope is authoritative for each supported JD store. */
 export function promotionSystemSourceReady(...periods: DiagnosticPeriod[]): boolean {
-  return periods.length > 0 && periods.every((period) => period.identity.platform === "京东"
-    && period.identity.shopName === "志高商用设备旗舰店"
+  if (periods.length === 0) return false;
+  const expectedShop = periods[0]?.identity?.shopName;
+  if (!expectedShop || !SUPPORTED_JD_PROMOTION_SHOPS.has(expectedShop)) return false;
+  return periods.every((period) => period.identity.platform === "京东"
+    && period.identity.shopName === expectedShop
     && period.coverage.complete && period.coverage.aggregateReconciled && period.coverage.batchOwnershipReconciled
     && period.sourceBatches.length === period.coverage.requestedDates.length
     && period.sourceBatches.every((batch) => batch.ownership.length === batch.batchIds.length && batch.ownership.length > 0

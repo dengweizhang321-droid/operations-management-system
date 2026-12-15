@@ -165,11 +165,12 @@ export async function callOperationsTool(
   }
 
   if (name === "get_inventory_health") {
-    assertOnlyKeys(args, ["warehouse", "category", "status", "query", "limit"]);
+    assertOnlyKeys(args, ["warehouse", "category", "status", "query", "offset", "limit"]);
     const status = optionalEnum(args.status, ["no_stock", "urgent", "warning", "stale", "slow", "healthy"] as const);
     const warehouse = optionalString(args.warehouse);
     const category = optionalString(args.category);
     const query = optionalString(args.query);
+    const offset = integer(args.offset, 0, 0, 100_000);
     const limit = integer(args.limit, 20, 1, 100);
     const overview = await inventoryReader.read(principal, {
       operation: "inventory_health",
@@ -178,17 +179,27 @@ export async function callOperationsTool(
       status: status ?? null,
       query: query ?? null,
       limit,
+      ...(offset > 0 ? { offset } : {}),
     }, { signal: dependencies.signal });
     return overview.data;
   }
 
   if (name === "get_product_performance") {
-    assertOnlyKeys(args, ["days", "category", "query", "sortBy", "direction", "limit"]);
+    assertOnlyKeys(args, ["days", "startDate", "endDate", "category", "query", "sortBy", "direction", "page", "limit"]);
     const days = integer(args.days, 30, 7, 365);
+    const startDate = optionalString(args.startDate);
+    const endDate = optionalString(args.endDate);
+    if (Boolean(startDate) !== Boolean(endDate)) {
+      throw new ToolInputError("startDate 和 endDate 必须同时提供。");
+    }
+    if (startDate && endDate) {
+      customSalesPeriod(startDate, endDate);
+    }
     const category = optionalString(args.category);
     const query = optionalString(args.query);
     const sortBy = optionalEnum(args.sortBy, ["netSalesCents", "grossProfitCents", "grossMarginRate", "stockValueCents", "netQuantity"] as const) ?? "netSalesCents";
     const direction = optionalEnum(args.direction, ["asc", "desc"] as const) ?? "desc";
+    const page = integer(args.page, 1, 1, 10_000);
     const limit = integer(args.limit, 20, 1, 100);
     const summary = await productsReader.read(principal, {
       operation: "product_performance",
@@ -198,26 +209,29 @@ export async function callOperationsTool(
       sortBy,
       direction,
       limit,
+      ...(startDate && endDate ? { startDate, endDate } : {}),
+      ...(page > 1 ? { page } : {}),
     }, { signal: dependencies.signal });
     return summary.data;
   }
 
   if (name !== "list_replenishment_plans") throw new ToolInputError("工具未注册");
-  assertOnlyKeys(args, ["status", "warehouse", "query", "limit"]);
+  assertOnlyKeys(args, ["status", "warehouse", "query", "offset", "limit"]);
   const status = optionalEnum(args.status, ["draft", "confirmed", "completed", "cancelled"] as const);
   const warehouse = optionalString(args.warehouse);
   const query = optionalString(args.query);
+  const offset = integer(args.offset, 0, 0, 100_000);
   const limit = integer(args.limit, 20, 1, 100);
   const plans = await inventoryReader.read(principal, {
     operation: "replenishment_search",
-    offset: 0,
+    offset,
     limit,
     status: status ?? null,
     warehouse: warehouse ?? null,
     query: query ?? "",
   }, { signal: dependencies.signal });
   return {
-    filtersApplied: { status, warehouse, query: query ?? null },
+    filtersApplied: { status, warehouse, query: query ?? null, ...(offset > 0 ? { offset } : {}) },
     totalMatched: plans.data.total,
     returned: plans.data.items.length,
     truncated: plans.data.truncated,

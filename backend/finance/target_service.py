@@ -100,7 +100,17 @@ def validate_target_payload(payload: object) -> dict[str, object]:
     }
 
 
-def list_targets(page: int, page_size: int, *, annual_year: str | None = None) -> dict[str, object]:
+def list_targets(
+    page: int,
+    page_size: int,
+    *,
+    annual_year: str | None = None,
+    period_type: str | None = None,
+    period_key: str | None = None,
+    platform: str | None = None,
+    shop_name: str | None = None,
+    manager: str | None = None,
+) -> dict[str, object]:
     offset = (page - 1) * page_size
     queryset = FinanceTarget.objects.annotate(
         period_rank=Case(
@@ -112,6 +122,16 @@ def list_targets(page: int, page_size: int, *, annual_year: str | None = None) -
     ).order_by("period_rank", "-period_key", "platform", "shop_name", "category")
     if annual_year is not None:
         queryset = queryset.filter(period_type="year", period_key=annual_year, category="")
+    if period_type:
+        queryset = queryset.filter(period_type=period_type)
+    if period_key:
+        queryset = queryset.filter(period_key=period_key)
+    if platform:
+        queryset = queryset.filter(platform=platform)
+    if shop_name:
+        queryset = queryset.filter(shop_name=shop_name)
+    if manager:
+        queryset = queryset.filter(manager=manager)
     total = queryset.count()
     selected = list(queryset[offset : offset + page_size])
     return {

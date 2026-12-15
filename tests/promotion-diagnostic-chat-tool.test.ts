@@ -183,7 +183,14 @@ test("permission, unsupported shop, date span and missing source are explicit", 
   }
   assert.equal(fixture.calls.length, 0);
   await assert.rejects(getJdPromotionDiagnosticForChat({ ...base, shopName: "其他店" }, context, fixture.read), /仅支持/);
-  await assert.rejects(getJdPromotionDiagnosticForChat({ ...base, endDate: "2026-09-28" }, context, fixture.read), /7|日期/);
+  await assert.rejects(getJdPromotionDiagnosticForChat({ ...base, endDate: "2026-10-21" }, context, fixture.read), /31|日期/);
+  const multiStore = await getJdPromotionDiagnosticForChat(
+    { shopName: "志高切肉机旗舰店", startDate: "2026-09-01", endDate: "2026-09-14" },
+    context,
+    async (_ctx, start, end, shop) => ({ ...source(start, 14), identity: { platform: "京东", shopName: shop ?? "志高切肉机旗舰店" }, sourceBatches: days(start, 14).map((d) => ({ date: d, batchIds: [`b-${d}`], accountNicknames: ["切肉机"], accountPresentRows: 1, rowCount: 1, aggregateBatchId: `b-${d}`, ownership: [{ batchId: `b-${d}`, status: "completed", source: "jd_promotion", dataset: "ad", platform: "京东", shopName: shop ?? "志高切肉机旗舰店", dateMin: d, dateMax: d, rowCount: 1, warningCount: 0 }], aggregateOwnership: { batchId: `b-${d}`, status: "completed", source: "jd_promotion", dataset: "ad", platform: "京东", shopName: shop ?? "志高切肉机旗舰店", dateMin: d, dateMax: d, rowCount: 1, warningCount: 0 } })) }),
+  );
+  assert.equal(multiStore.status, "complete");
+  assert.equal((multiStore.reportLocator as { shopName: string }).shopName, "志高切肉机旗舰店");
   const missing = reader(true);
   const result = await getJdPromotionDiagnosticForChat(base, context, missing.read);
   assert.equal(result.status, "source_unavailable");

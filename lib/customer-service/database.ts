@@ -299,6 +299,67 @@ export async function deleteCustomerServiceConversation(id: number, expectedVers
 }
 
 export async function getCustomerServiceConversationsForAi(args: Record<string, unknown>, principal: AppPrincipal, options: CustomerServiceOptions = {}) {
-  const payload = await listCustomerServiceConversations({ startDate: typeof args.startDate === "string" ? args.startDate : null, endDate: typeof args.endDate === "string" ? args.endDate : null, agent: typeof args.agent === "string" ? args.agent : null, problemType: typeof args.problemType === "string" ? args.problemType : null, conversionStatus: typeof args.conversionStatus === "string" ? args.conversionStatus : null, category: typeof args.category === "string" ? args.category : null, query: typeof args.query === "string" ? args.query : null, page: 1, pageSize: Math.max(1, Math.min(50, Number(args.limit) || 20)), includeOptions: false }, principal, options);
-  return { filtersApplied: { startDate: args.startDate ?? null, endDate: args.endDate ?? null, agent: args.agent ?? null, problemType: args.problemType ?? null, conversionStatus: args.conversionStatus ?? null, category: args.category ?? null, query: args.query ?? null }, returned: payload.items.length, totalMatched: Number(payload.pagination.total), truncated: Number(payload.pagination.total) > payload.items.length, items: payload.items.map((item) => ({ id: item.id, shopName: item.shopName, consultedAt: item.consultedAt, agent: item.agent, sourceProductCode: item.productSku, matchedSkuId: item.matchedSkuId, productSpuId: item.productSpuId, erpProductCode: item.erpProductCode, productCategory: item.productCategory, robotScope: item.robotScope, problemType: item.problemType, conversionStatus: item.conversionStatus, serviceIssues: item.serviceIssues, summary: item.summaryText, matchStatus: item.matchStatus })) };
+  const page = Math.max(1, Math.min(1000, Math.trunc(Number(args.page) || 1)));
+  const limit = Math.max(1, Math.min(50, Math.trunc(Number(args.limit) || 20)));
+  const shopName = typeof args.shopName === "string" && args.shopName.trim() ? args.shopName.trim() : null;
+  const robotScope = typeof args.robotScope === "string" && args.robotScope.trim() ? args.robotScope.trim() : null;
+  const payload = await listCustomerServiceConversations({
+    startDate: typeof args.startDate === "string" ? args.startDate : null,
+    endDate: typeof args.endDate === "string" ? args.endDate : null,
+    shopName,
+    agent: typeof args.agent === "string" ? args.agent : null,
+    robotScope,
+    problemType: typeof args.problemType === "string" ? args.problemType : null,
+    conversionStatus: typeof args.conversionStatus === "string" ? args.conversionStatus : null,
+    category: typeof args.category === "string" ? args.category : null,
+    query: typeof args.query === "string" ? args.query : null,
+    page,
+    pageSize: limit,
+    includeOptions: false,
+  }, principal, options);
+  const totalMatched = Number(payload.pagination.total);
+  return {
+    filtersApplied: {
+      startDate: args.startDate ?? null,
+      endDate: args.endDate ?? null,
+      shopName,
+      agent: args.agent ?? null,
+      robotScope,
+      problemType: args.problemType ?? null,
+      conversionStatus: args.conversionStatus ?? null,
+      category: args.category ?? null,
+      query: args.query ?? null,
+      page,
+    },
+    summary: payload.summary ?? null,
+    page,
+    returned: payload.items.length,
+    totalMatched,
+    truncated: (page - 1) * limit + payload.items.length < totalMatched,
+    items: payload.items.map((item) => ({
+      id: item.id,
+      shopName: item.shopName,
+      consultedAt: item.consultedAt,
+      consultationType: item.consultationType,
+      agent: item.agent,
+      skillGroup: item.skillGroup,
+      sourceProductCode: item.productSku,
+      matchedSkuId: item.matchedSkuId,
+      productSpuId: item.productSpuId,
+      erpProductCode: item.erpProductCode,
+      productCategory: item.productCategory,
+      responseSeconds: item.responseSeconds,
+      durationMinutes: item.durationMinutes,
+      customerMessageCount: item.customerMessageCount,
+      agentMessageCount: item.agentMessageCount,
+      satisfaction: item.satisfaction,
+      resolved: item.resolved,
+      robotScope: item.robotScope,
+      problemType: item.problemType,
+      conversionStatus: item.conversionStatus,
+      serviceIssues: item.serviceIssues,
+      summary: item.summaryText,
+      matchStatus: item.matchStatus,
+    })),
+  };
 }

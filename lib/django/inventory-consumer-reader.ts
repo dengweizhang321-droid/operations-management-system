@@ -15,6 +15,7 @@ export type InventoryConsumerRequestMap = {
     status: "no_stock" | "urgent" | "warning" | "stale" | "slow" | "healthy" | null;
     query: string | null;
     limit: number;
+    offset?: number;
   };
   import_batch_search: {
     operation: "import_batch_search";
@@ -93,6 +94,7 @@ function validate(request: InventoryConsumerRequest) {
     if ((request.warehouse !== null && (!request.warehouse || request.warehouse.length > 120))
       || (request.category !== null && (!request.category || request.category.length > 120))
       || (request.query !== null && (!request.query || request.query.length > 100))
+      || (request.offset !== undefined && (!Number.isSafeInteger(request.offset) || request.offset < 0 || request.offset > 100_000))
       || !Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100) throw invalid();
     return;
   }

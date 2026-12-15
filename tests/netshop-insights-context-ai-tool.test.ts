@@ -50,7 +50,7 @@ test("actual central entry uniquely derives schemas, scope and explicit surfaces
   assert.equal(aiToolRegistry.filter(e => e.name === name).length, 1);
   assert.equal(entry.handler, getNetshopInsightsContextForAi);
   assert.equal(entry.risk, "read_only"); assert.equal(entry.scopePolicy, "principal_scope");
-  assert.deepEqual(entry.execution, { environment: "worker_inline", mode: "direct", allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test"], timeoutMs: 30000, maxResultCharacters: 40000, maxCallsPerRequest: 2 });
+  assert.deepEqual(entry.execution, { environment: "worker_inline", mode: "direct", allowedSurfaces: ["ai_chat", "ai_agent", "codex_mcp", "test", "dingtalk_chat", "pi_agent"], timeoutMs: 30000, maxResultCharacters: 40000, maxCallsPerRequest: 2 });
   for (const role of ["viewer", "analyst", "operator", "admin"] as const) {
     const actor = { ...principal, role };
     for (const surface of entry.execution.allowedSurfaces) {
@@ -58,7 +58,7 @@ test("actual central entry uniquely derives schemas, scope and explicit surfaces
       assert.equal(getAnthropicTools(actor, surface, aiToolRegistry).find(t => t.name === name)?.input_schema, entry.inputSchema);
       assert.equal(getVisibleToolCatalog(actor, surface, aiToolRegistry).find(t => t.name === name)?.inputSchema, entry.inputSchema);
     }
-    for (const surface of ["dingtalk_chat", "ai_sandbox", "market_ai", "customer_service_ai", "business_collection"] as const) {
+    for (const surface of ["ai_sandbox", "market_ai", "customer_service_ai", "business_collection"] as const) {
       assert.equal(getOpenAiTools(actor, surface, aiToolRegistry).some(t => t.function.name === name), false);
     }
   }
