@@ -492,6 +492,9 @@ def _central_readonly(name, args, op, principal, request_id, *, catalog_entries=
     if result.get("auditStatus") == "unavailable":
         raise AiError("Pi 工具审计不可用", "service_unavailable", 503)
     service.principal_for(PiOperation.objects.get(pk=op.pk))
+    if json.loads(op.payload_json).get("engine") == "codex":
+        from . import codex_dataset
+        result = codex_dataset.describe_result(name, args, result)
     if selection and name == "describe_system_datasets" and not args.get("dataset") and isinstance(result.get("data"), dict):
         data = result["data"]
         data["items"] = [item for item in data.get("items", []) if item.get("id") in pi_selection.DATASETS]

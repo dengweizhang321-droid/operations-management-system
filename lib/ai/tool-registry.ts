@@ -341,7 +341,7 @@ export const aiToolRegistry = [
   },
   {
     name: "request_codex_dataset", title: "申请 Codex 只读数据集",
-    description: "仅限已启用数据集交接的 Codex 任务，在当前操作内按当前权限异步连续分页导出系统数据集，返回 exportId。先 describe_system_datasets 发现真实 ID、字段及 querySchema；不接收 SQL、URL、路径或身份。查询必须从第一页开始，结果保留来源、水位、单位、完整性与缺口。使用 check_codex_dataset 查询状态及获准文件。",
+    description: "仅限已启用数据集交接的 Codex 任务，在当前操作内按当前权限异步连续分页导出系统数据集，返回 exportId。先 describe_system_datasets 发现真实 ID、字段及 querySchema；不接收 SQL、URL、路径或身份。查询必须从第一页开始，仅支持 pi_netshop_product_daily 与 pi_netshop_promotion。queryJson 须提供 platform、shop、startDate、endDate。collection 选 items 或 daily，主键自动附加。商品指标 transactionAmountCents、transactionQuantity、visitors、transactionCustomers、refundAmountCents，推广指标 spendCents、netTransactionAmountCents、clicks、impressions、netOrders。用 check_codex_dataset 查状态。",
     inputSchema: { type: "object", properties: {
       dataset: { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$" },
       queryJson: { type: "string", minLength: 2, maxLength: 16000 },
@@ -354,8 +354,8 @@ export const aiToolRegistry = [
   },
   {
     name: "check_codex_dataset", title: "读取本轮 Codex 数据集凭证",
-    description: "仅返回本轮导出的状态、完整性凭证和文件编号，不传文件内容。成功后下轮由用户引用该文件。",
-    inputSchema: { type: "object", properties: { exportId: { type: "string", maxLength: 160 } }, required: ["exportId"], additionalProperties: false },
+    description: "仅返回本轮导出的状态、完整性凭证和文件编号，不传文件内容。成功后下轮由用户引用该文件。可加 compareExportId 对账同轮同店同日期的商品和推广 daily，分别需有 transactionAmountCents 与 spendCents。",
+    inputSchema: { type: "object", properties: { exportId: { type: "string", maxLength: 160 }, compareExportId: { type: "string", maxLength: 160 } }, required: ["exportId"], additionalProperties: false },
     annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: chatDataRoles, scopePolicy: "principal_scope",
     execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
     handler: (args, ctx) => getPiDatasetExport({ ...args, operationId: ctx.requestId, codexReference: true }, ctx),
