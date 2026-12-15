@@ -374,7 +374,9 @@ def detail(session_id, principal):
     operations = list(PiOperation.objects.filter(session=row, generation=row.generation).exclude(
         kind="environment:prewarm").order_by("-seq")[:100])
     loaded_ids = set(PiDispatch.objects.filter(operation_id__in=[op.id for op in operations], kind="control:skills_loaded", status="completed").values_list("operation_id", flat=True))
-    return {"session": session_record(row, retired_view=retired_view),
+    header = session_record(row, retired_view=retired_view)
+    return {"session": header,
+        **({"queuedFollowUp": queued_follow_up(row) if not retired_view else None} if header["engine"] == "codex" else {}),
         "operations": [operation_record(op, skills_loaded=op.id in loaded_ids) for op in operations],
         "files": [file_record(f) for f in PiFile.objects.filter(session=row, generation=row.generation).defer("payload").order_by("-created_at")[:100]],
         "controlRequests": [{"clientRequestId": d.request_id, "operationId": d.operation_id, "status": d.status}
@@ -491,121 +493,132 @@ CODEX_FOLLOW_UP_DISPATCH_KIND = "codex_follow_up"
 CODEX_FOLLOW_UP_REQUEST_ID = "queued"
 
 
-def _queue_codex_follow_up(session, key, payload):
-    """Batch 2 item 6 (user decision, queued follow-up): stores at most one
-    pending message as a PiDispatch row (kind=codex_follow_up) attached to
-    the operation currently occupying session.active_operation_id --
-    deliberately NOT PiWorkspace.state_json (second review, S2): that field
-    is wholesale-overwritten by pi_workspace.ingest() on every ordinary
-    workspace poll (ingest() computes `state` purely from the Runner's own
-    reported state and never merges in whatever was there before saving),
-    so a queued entry stored there is silently wiped by the next poll that
-    happens to report any workspace/pendingUi/controls/activities shape --
-    not a rare race, but routine: the frontend polls GET /sessions/<id>
-    every ~1.5s while an operation is active, and every one of those reads
-    can trigger exactly such an ingest() call on the backend's own next
-    worker pass. PiDispatch has no such wholesale-overwrite path anywhere
-    in this codebase (ingest() never touches that table at all) and already
-    carries request_digest/response_json columns that fit this shape
-    without a migration.
+def _prompt_file_ids(session, scope, ids):
+    keys = [identifier(key) for key in ids]
+    if not keys:
+        return []
+    rows = PiFile.objects.filter(session=session, generation=session.generation, direction="input",
+        owner_email=session.owner_email).only("id", "scope_json", "size_bytes").in_bulk(keys)
+    if any(key not in rows or not scope_covers(scope, rows[key].scope_json) for key in keys):
+        raise AiError("文件不在本轮授权范围", "access_denied", 403)
+    if sum(rows[key].size_bytes for key in keys) > MAX_OUTPUT_FILE:
+        raise AiError("本轮附件超过 8 MiB", "payload_too_large", 413)
+    return keys
 
-    request_digest here is not a content-binding check the way every other
-    PiDispatch kind uses it (replaying the identical clientRequestId with
-    different content would raise a conflict for those) -- a second queue
-    attempt is deliberately allowed to replace the first outright (the
-    user's most recent intent is what should run next, the same way
-    editing a draft before it sends replaces the draft rather than being
-    refused), so this just stores a fresh digest every time, informational
-    only.
 
-    Called only from prompt() with the session row already locked
-    (select_for_update) by that function's own `with mutation(principal):`
-    block -- never acquires its own lock, and never locks the PiOperation
-    row either (update_or_create's own atomic upsert is enough: no other
-    writer ever touches this exact (operation, kind, request_id) triple
-    concurrently, since prompt() is the only call site that ever creates or
-    updates it, always under the session lock).
+def _follow_up_row(operation_id, *, lock=False):
+    if not operation_id:
+        return None
+    rows = PiDispatch.objects.select_for_update() if lock else PiDispatch.objects
+    return rows.filter(operation_id=operation_id, kind=CODEX_FOLLOW_UP_DISPATCH_KIND,
+                       request_id=CODEX_FOLLOW_UP_REQUEST_ID, status="prepared").first()
 
-    Returns the same {"session"} shape a real prompt() success does, plus
-    "queued": True, so the frontend's `mutate()` can treat this exactly
-    like any other successful POST (no new error class to handle) while
-    still being able to tell a truly-started round apart from a merely-
-    queued one if it ever needs to.
-    """
-    # Suggestion item (2026-12-07 review): scope/shopSelection were
-    # previously also stored here, unused -- _settle_codex_follow_up
-    # (pi_worker.py) only ever reads this entry's own "payload" and
-    # "clientRequestId" keys; the resumed prompt()'s own scope/selection
-    # authorization is re-derived fresh from the session at resume time
-    # (prompt()'s own scope/selection defaulting, same as any other
-    # prompt() call with no explicit scope/shopSelection in its payload),
-    # never from anything stored here. Keeping them would have invited a
-    # future reader to assume they participate in authorization.
+
+def _follow_up_view(row):
+    if not row:
+        return None
+    entry = json.loads(row.response_json)
+    if not entry:
+        return None
+    payload = entry["payload"]
+    # A version identifies this operation and this edit, never an authorization.
+    return {"operationId": row.operation_id, "version": digest([row.operation_id, entry]),
+            "clientRequestId": entry["clientRequestId"], "message": payload["message"],
+            "fileIds": payload.get("fileIds", []), "queuedAt": entry["queuedAt"]}
+
+
+def queued_follow_up(session):
+    return _follow_up_view(_follow_up_row(session.active_operation_id))
+
+
+def _check_queue_version(actual, expected):
+    if (actual["version"] if actual else None) != expected:
+        raise AiError("排队消息已更新或已开始处理，请刷新后重试", "conflict", 409)
+
+
+def _follow_up_receipt_id(session_id, key):
+    return "pi-queued-" + digest([session_id, key])
+
+
+def _remember_follow_up(session_id, operation_id, entry, *, existing_ok=True):
+    # The reusable slot loses its previous key on edit/cancel. Keep an immutable
+    # receipt without the message, including across capacity retries. Legacy
+    # slots get their missing receipt the first time they are retired.
+    _, created = PiDispatch.objects.get_or_create(
+        id=_follow_up_receipt_id(session_id, entry["clientRequestId"]),
+        defaults={"operation_id": operation_id, "kind": "client:codex_follow_up",
+                  "request_id": entry["clientRequestId"], "request_digest": digest(entry["payload"]),
+                  "status": "completed", "completed_at": timezone.now()})
+    if not created and not existing_ok:
+        raise AiError("该排队请求已经处理，请刷新后重新发送", "conflict", 409)
+
+
+def _queue_codex_follow_up(session, key, payload, *, expected=None, moving=False):
+    """The caller owns the session lock. Only the response, not the original
+    dispatch binding, may change under the PostgreSQL identity trigger."""
+    row = _follow_up_row(session.active_operation_id, lock=True)
+    prior = _follow_up_view(row)
+    if prior and key == prior["clientRequestId"]:
+        if json.loads(row.response_json)["payload"] != payload:
+            raise AiError("请求标识已绑定其他排队内容", "conflict", 409)
+        return {"session": session_record(session), "queued": True, "replayed": True, "queuedFollowUp": prior}
+    _check_queue_version(prior, expected)
+    if prior:
+        _remember_follow_up(session.id, row.operation_id, json.loads(row.response_json))
+        event(session, "notice", {"message": "已替换上一条排队消息", "discardedClientRequestId": prior["clientRequestId"]})
     entry = {"clientRequestId": key, "payload": payload, "queuedAt": timezone.now().isoformat()}
-    # Plain filter-then-update-or-create, not Model.objects.update_or_create:
-    # this model's primary key (`id`) is an application-assigned TextField,
-    # not an AutoField -- putting a freshly generated uid() in `defaults`
-    # confuses update_or_create's own match-or-insert logic (its first SELECT
-    # by the (operation, kind, request_id) lookup finds the existing row on a
-    # second queue attempt, but it still re-evaluates whether an INSERT is
-    # needed using the defaults dict's own `id`, which never matches any
-    # existing row, racing a duplicate INSERT against the unique constraint
-    # this row's own (operation, kind, request_id) triple already enforces).
-    # select_for_update() here is for update-in-place correctness only (no
-    # other writer is ever expected to contend with it -- prompt() always
-    # holds the session row locked first), not a new lock call site.
-    row = PiDispatch.objects.select_for_update().filter(
-        operation_id=session.active_operation_id, kind=CODEX_FOLLOW_UP_DISPATCH_KIND, request_id=CODEX_FOLLOW_UP_REQUEST_ID).first()
-    replaced = row is not None
+    _remember_follow_up(session.id, session.active_operation_id, entry, existing_ok=moving)
     if row is None:
-        PiDispatch.objects.create(id=uid("pi-dispatch"), operation_id=session.active_operation_id,
+        row = PiDispatch.objects.create(id=uid("pi-dispatch"), operation_id=session.active_operation_id,
             kind=CODEX_FOLLOW_UP_DISPATCH_KIND, request_id=CODEX_FOLLOW_UP_REQUEST_ID,
             request_digest=digest(entry), status="prepared", response_json=canonical(entry))
     else:
-        row.request_digest, row.response_json = digest(entry), canonical(entry)
-        row.save(update_fields=["request_digest", "response_json"])
-    # Suggestion item (2026-12-07 review): lets the frontend tell the user
-    # "已替换上一条排队消息" instead of a generic "已排队" when this queue
-    # attempt overwrote one already pending, rather than being the first.
-    return {"session": session_record(session), "queued": True, "replaced": replaced}
+        row.response_json = canonical(entry)
+        row.save(update_fields=["response_json"])
+    return {"session": session_record(session), "queued": True, "replaced": bool(prior),
+            "queuedFollowUp": _follow_up_view(row)}
+
+
+def edit_follow_up(session_id, payload, principal):
+    from . import pi_codex
+    fields(payload, {"version", "action", "message"}, {"version", "action"})
+    if payload["action"] not in ("cancel", "replace"):
+        raise AiError("排队操作无效")
+    with mutation(principal):
+        session = get_session(session_id, principal, lock=True)
+        if (session.status not in {"queued", "running"} or pi_codex.engine_for(session) != "codex"
+                or not PiOperation.objects.filter(pk=session.active_operation_id, session=session,
+                    generation=session.generation, status__in=["queued", "running"], cancel_requested=False).exists()):
+            raise AiError("排队消息已结束", "conflict", 409)
+        row = _follow_up_row(session.active_operation_id, lock=True)
+        _check_queue_version(_follow_up_view(row), identifier(payload["version"]))
+        entry = json.loads(row.response_json)
+        if payload["action"] == "cancel":
+            _remember_follow_up(session.id, row.operation_id, entry)
+            event(session, "notice", {"message": "已取消排队消息", "discardedClientRequestId": entry["clientRequestId"]})
+            row.response_json = "{}"
+        else:
+            entry["revision"] = entry.get("revision", 0) + 1
+            entry["payload"]["message"] = text(payload.get("message"), "消息", 200000)
+            entry["editedAt"] = timezone.now().isoformat()
+            row.response_json = canonical(entry)
+        row.save(update_fields=["response_json"])
+        return {"queuedFollowUp": _follow_up_view(row)}
 
 
 def take_codex_follow_up(operation):
-    """Batch 2 item 6: pops and returns the pending follow-up payload queued
-    behind `operation` (the just-settled operation whose active slot a
-    queued follow-up, if any, was waiting for), if one is attached to it.
-    Takes the operation itself, not the session, so staleness is exactly
-    "was this follow-up queued behind this specific operation" -- no
-    separate generation check is needed the way the old state_json design
-    required (that stored the session's generation at queue time and
-    compared it against the session's current generation at pop time;
-    here, a generation rotation between queuing and this call means a
-    *new* operation now exists for the new generation, and this dispatch
-    row is still attached to the *old*, now-irrelevant operation, which is
-    never the one this function is called with -- pi_worker.perform() only
-    ever calls this with the operation that just settled, which is always
-    the exact operation the queue entry (if any) is attached to).
-
-    Called only from pi_worker.perform() once an operation has genuinely
-    settled (contract: only after complete() returns True), never from
-    inside prompt() or any HTTP-request-driven path.
-
-    The caller is responsible for actually calling prompt() with the
-    returned payload; this function only ever removes the queued entry (so
-    a crash between pop and the next prompt() does not replay the same
-    message twice -- the message is simply lost, which the task brief's own
-    "会话被冻结/关闭时排队消息丢弃并在界面说明" already accepts as a known,
-    narrow data-loss window rather than requiring exactly-once delivery for
-    a feature this small).
-    """
+    """Consume at most once. Runtime grants deliberately disallow DELETE
+    and operation rebinding on PiDispatch. Never store the consumed text."""
     with mutation():
-        row = PiDispatch.objects.select_for_update().filter(
-            operation_id=operation.id, kind=CODEX_FOLLOW_UP_DISPATCH_KIND, request_id=CODEX_FOLLOW_UP_REQUEST_ID).first()
+        row = _follow_up_row(operation.id, lock=True)
         if row is None:
             return None
         entry = json.loads(row.response_json)
-        row.delete()
-    return entry
+        if entry:
+            _remember_follow_up(operation.session_id, row.operation_id, entry)
+        row.status, row.response_json, row.completed_at = "completed", "{}", timezone.now()
+        row.save(update_fields=["status", "response_json", "completed_at"])
+    return entry or None
 
 
 def discard_codex_follow_up(operation, reason, *, session=None):
@@ -665,12 +678,16 @@ def discard_codex_follow_up(operation, reason, *, session=None):
             "pi_service failed to record dropped-follow-up notice for operation %s", operation.id)
 
 
-def prompt(session_id, payload, principal):
+def prompt(session_id, payload, principal, *, resume_after=None):
     from . import pi_selection
     from . import pi_business
     from . import pi_network
     fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds",
-        "shopSelection", "businessExecution", "network", "thinkingLevel", "engine"}, {"clientRequestId", "message"})
+        "shopSelection", "businessExecution", "network", "thinkingLevel", "engine", "queueVersion"}, {"clientRequestId", "message"})
+    payload = dict(payload)
+    expected = payload.pop("queueVersion", None)
+    if expected is not None:
+        identifier(expected, "queueVersion")
     business_grants = pi_business.grants(payload.get("businessExecution"))
     raw_thinking = payload.get("thinkingLevel")
     if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
@@ -682,6 +699,8 @@ def prompt(session_id, payload, principal):
     # retired-host session must never be, it stays read-only history.
     pi_retirement.refuse_if_retired(existing_session)
     engine = pi_codex.engine_for(existing_session)
+    if expected is not None and engine != "codex":
+        raise AiError("只有 Codex 会话可替换排队消息")
     if "engine" in payload and payload["engine"] != engine:
         raise AiError("Pi 引擎与会话不一致", "pi_engine_mismatch", 409)
     scope = payload.get("scope", json.loads(existing_session.scope_json) if existing_session.status != "frozen" else principal.scope)
@@ -739,6 +758,14 @@ def prompt(session_id, payload, principal):
     binding = digest({"payload": payload, "scope": scope, "role": principal.role, "shopSelection": selection})
     with mutation(principal):
         session = get_session(session_id, principal, lock=True)
+        if resume_after is not None and (
+                session.status != "idle" or session.active_operation_id or session.id != resume_after.session_id
+                or (session.generation, session.epoch, session.operation_seq) !=
+                   (resume_after.generation, resume_after.epoch, resume_after.seq)
+                or session.scope_json != canonical(scope) or session.selection_json != canonical(selection)
+                or not PiOperation.objects.filter(pk=resume_after.pk, session=session, status="succeeded",
+                    cancel_requested=False, actor_role=principal.role).exists()):
+            raise AiError("排队消息所属环境或当前任务已变化", "conflict", 409)
         from .pi_native import state_for
         native_state = state_for(session, lock=True)
         if native_state.transition_status != "stable":
@@ -752,37 +779,19 @@ def prompt(session_id, payload, principal):
             return {"session": session_record(session), "operation": operation_record(prior), "replayed": True}
         active_operation = PiOperation.objects.filter(session=session, status__in=ACTIVE).first()
         if active_operation:
-            # Batch 2 item 6 (user decision: queued follow-up, A -- "Codex
-            # 会话运行中可以发消息，当前轮结束后自动作为下一轮处理").
-            # CodexSession has no Pi RPC channel at all (contract 3.1/3.2:
-            # it skips session.bind's /runner-bind RPC and never calls rpc()
-            # for anything prompt-related), so Pi's own follow_up control
-            # (workspace.py's checked_rpc(session,'follow_up',...), which
-            # only exists on that RPC path) cannot be reused for Codex --
-            # implemented here in Django instead, at the one place that
-            # already holds the session row locked and already knows the
-            # operation is active. Pi sessions are completely unaffected:
-            # this branch only ever runs when engine == "codex", and the
-            # exact same pi_operation_active rejection below still applies
-            # to every Pi session and to a Codex session once its queue
-            # slot is already full.
-            #
-            # G3 (reviewer finding, 2026-12-07): ACTIVE includes "canceling"
-            # and "unknown", and this branch previously queued behind either
-            # of those, or behind a session already "frozen"/"unknown" --
-            # none of which can ever resolve to "succeeded" (the only
-            # outcome take_codex_follow_up's own caller resumes a queue
-            # entry on), so a message queued there would only ever be
-            # discarded moments later, never actually delivered. Queuing
-            # must stay limited to a round that can still genuinely finish:
-            # the active operation itself still "queued"/"running", and the
-            # session itself not already frozen/unknown. Every other case
-            # (canceling, unknown op, frozen/unknown session) falls through
-            # to the same pi_operation_active 409 a Pi session already gets
-            # here -- unchanged behavior for those, not a new rejection.
-            if engine == "codex" and active_operation.status in {"queued", "running"} and session.status not in {"frozen", "unknown"}:
-                return _queue_codex_follow_up(session, key, payload)
+            if (engine == "codex" and active_operation.kind == "prompt" and not active_operation.cancel_requested
+                    and active_operation.status in {"queued", "running"} and session.status in {"queued", "running"}
+                    and (active_operation.id, active_operation.generation, active_operation.epoch) ==
+                        (session.active_operation_id, session.generation, session.epoch)):
+                if canonical(scope) != session.scope_json or canonical(selection) != session.selection_json:
+                    raise AiError("排队消息不能切换店铺或数据范围", "conflict", 409)
+                _prompt_file_ids(session, scope, file_ids)
+                return _queue_codex_follow_up(session, key, payload, expected=expected)
             raise AiError("会话已有执行或未知操作，请观察原操作", "pi_operation_active", 409)
+        _check_queue_version(None, expected)
+        if (engine == "codex" and resume_after is None
+                and PiDispatch.objects.filter(pk=_follow_up_receipt_id(session.id, key)).exists()):
+            raise AiError("该排队请求已经处理，请刷新后重新发送", "conflict", 409)
         # Pause/model controls and new prompts share this authority ordering.
         # The earlier optimistic session read is not a model/admission snapshot.
         workspace = PiWorkspace.objects.select_for_update().filter(session=session, generation=session.generation).first()
@@ -811,14 +820,7 @@ def prompt(session_id, payload, principal):
         if raw_thinking is not None and current_workspace:
             current_workspace.thinking_level = effective_thinking
             current_workspace.save(update_fields=["thinking_level"])
-        files = []
-        for file_id in file_ids:
-            f = PiFile.objects.filter(id=identifier(file_id), session=session, generation=session.generation, direction="input").first()
-            if not f or not scope_covers(scope, f.scope_json):
-                raise AiError("文件不在本轮授权范围", "access_denied", 403)
-            files.append(f.id)
-        if sum(PiFile.objects.get(id=f).size_bytes for f in files)>MAX_OUTPUT_FILE:
-            raise AiError("本轮附件超过 8 MiB", "payload_too_large", 413)
+        files = _prompt_file_ids(session, scope, file_ids)
         selected = freeze_skills(skill_ids, skill_refs)
         session.operation_seq += 1
         if session.title == "新对话":
@@ -842,15 +844,26 @@ def prompt(session_id, payload, principal):
 
 
 def abort(session_id, payload, principal):
-    fields(payload, {"clientRequestId"}, {"clientRequestId"})
+    fields(payload, {"clientRequestId", "operationId"}, {"clientRequestId"})
     identifier(payload["clientRequestId"], "clientRequestId")
+    target = identifier(payload["operationId"], "operationId") if "operationId" in payload else None
     get_session(session_id, principal)
     with mutation(principal):
         session = get_session(session_id, principal, lock=True)
         prior = PiDispatch.objects.filter(operation__session=session, kind="client:abort", request_id=payload["clientRequestId"]).first()
         if prior:
+            # A retry of an acknowledged stop can arrive after the next turn starts.
+            # Never retarget it. A legacy client may omit operationId entirely.
+            if target is not None and target != prior.operation_id:
+                raise AiError("停止请求已绑定另一轮任务", "conflict", 409)
+            if prior.operation.generation != session.generation:
+                raise AiError("原任务所属环境已变化", "conflict", 409)
             return {"session": session_record(session), "operation": operation_record(prior.operation), "replayed": True}
-        op = PiOperation.objects.filter(id=session.active_operation_id).first()
+        if target is not None and session.active_operation_id != target:
+            raise AiError("原任务已结束或切换，请刷新后重试", "conflict", 409)
+        op = PiOperation.objects.filter(id=session.active_operation_id, session=session, generation=session.generation).first()
+        if target is not None and (not op or op.status not in ACTIVE):
+            raise AiError("原任务已结束，请刷新后重试", "conflict", 409)
         from .pi_native import cancel_tree
         cancel_tree(session)
         if op:
@@ -862,6 +875,8 @@ def abort(session_id, payload, principal):
                     request_digest=digest(payload), status="completed", completed_at=timezone.now())
             return {"session": session_record(session), "operation": operation_record(op) if op else None}
         op.cancel_requested = True
+        if op.status == "canceling" and json.loads(op.payload_json).get("engine") == "codex":
+            discard_codex_follow_up(op, "本轮已停止", session=session)
         # A request to stop cannot resolve an unknown POST or release its fence.
         #
         # Batch 2 item 6 (user decision): the real queued->canceled

@@ -82,8 +82,14 @@ def dispatch(request, path, principal):
                 return response(service.prompt(parts[2], payload, principal), 202)
             if name == "abort" and request.method == "POST":
                 return response(service.abort(parts[2], payload, principal), 202)
+            if name == "follow-up" and request.method == "PATCH":
+                return response(service.edit_follow_up(parts[2], payload, principal))
+            if name == "artifacts" and request.method == "GET":
+                from . import codex_history
+                return response(codex_history.listing(parts[2], params, principal))
             if name == "events" and request.method == "GET":
-                return response(service.events(parts[2], params, principal))
+                from . import codex_stream
+                return response(codex_stream.events(parts[2], params, principal))
             if name == "files" and request.method == "POST":
                 return response(service.upload(parts[2], payload, principal), 201)
     if len(parts) in {3, 4} and parts[:2] == ["pi", "files"] and request.method == "GET" and (len(parts)==3 or parts[3]=="content"):

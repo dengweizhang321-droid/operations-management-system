@@ -143,10 +143,23 @@ test("Pi thin route keeps origin, roles and bounded upload parsing, and forces p
       export const authorizationErrorResponse = () => null;`
       : args.path.includes("ai-stream") ? `export const requestDjangoAiStream = () => {throw Error('no SSE')}`
       : `export const isPublicAiPath = () => true;
+      export const aiEnvironment = async () => ({});
       export const requestDjangoAi = async (_,input) => {globalThis.__piInput=input;return {status:200,revision:'1',data:input.path.endsWith('/content') ? {base64:'PGgxPnJldmlldzwvaDE+',mimeType:'text/html',fileName:'报告.html'} : {ok:true}}};` }));
   } }] });
   const { forwardAiRequest } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);
   const request = (path: string, body: unknown, origin = "https://fixture.invalid") => new Request(`https://fixture.invalid/api/ai/pi/${path}`, { method: "POST", headers: { "content-type": "application/json", origin }, body: JSON.stringify(body) });
+  const path = "https://fixture.invalid/api/ai/pi/sessions/s_1/events";
+  const headers = {Accept:"text/event-stream"};
+  const fallback = await forwardAiRequest(new Request(path,{headers}));
+  assert.equal(fallback.status,200);
+  assert.match(fallback.headers.get("content-type") ?? "",/application\/json/);
+  assert.equal((await forwardAiRequest(new Request(path+"?streamKey=external",{headers}))).status,400);
+  const edit = (origin: string) => new Request(path.replace("/events","/follow-up"),{
+    method:"PATCH",headers:{origin,"content-type":"application/json"},
+    body:JSON.stringify({version:"v1",action:"replace",message:"追问".repeat(35000)}),
+  });
+  assert.equal((await forwardAiRequest(edit("https://cross-site.invalid"))).status,403);
+  assert.equal((await forwardAiRequest(edit("https://fixture.invalid"))).status,200);
   const uploaded = await forwardAiRequest(request("sessions/s_1/files", { clientRequestId: "fixture", fileName: "fixture.txt", mimeType: "text/plain", base64: "YQ==".repeat(160000) }));
   assert.equal(uploaded.status, 200);
   assert.deepEqual((globalThis as unknown as { __piRoles: string[] }).__piRoles, ["admin", "operator", "analyst"]);

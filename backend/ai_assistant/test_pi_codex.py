@@ -821,6 +821,37 @@ class RawResponsesStreamTests(runtime_fixture.PiRuntimeTests):
             stream.feed(sse(delta(0, "x" * (MAX_REPLY_CHARACTERS + 1))))
         self.assertEqual(caught.exception.code, "response_too_large")
 
+    def test_phases_bound_by_digest_preserve_unknowns_and_legacy(self):
+        from .pi_public_text import record_runner_answer
+        op = self.op()
+        stream = RawResponsesStream(op, "phase-test")
+        cases = [
+            ({}, {}, None),
+            ({"phase": "commentary"}, {}, "commentary"),
+            ({}, {"phase": "final_answer"}, "final_answer"),
+            ({"phase": "partial_answer"}, {"phase": "partial_answer"}, "partial_answer"),
+            ({"phase": "future"}, {}, "unclassified"),
+            ({}, {"phase": None}, "unclassified"),
+            ({"phase": "commentary"}, {"phase": "final_answer"}, "unclassified"),
+            ({"phase": {"nested": True}}, {}, "unclassified"),
+        ]
+        for i, (first, last, _) in enumerate(cases):
+            start, end = added(i), done(i, "同文")
+            start["item"].update(first)
+            end["item"].update(last)
+            self.feed_all(stream, [start, delta(i, "同文"), end])
+        self.feed_all(stream, [completed()])
+        stream.finish()
+        with mutation():
+            op.session.refresh_from_db()
+            for _ in cases:
+                record_runner_answer(op.session, op, "同文")
+        events = service.events(op.session_id, {}, self.owner)["items"]
+        replies = [e["data"] for e in events if e["type"] == "assistant_message"]
+        self.assertEqual([r.get("phase") for r in replies], [r[2] for r in cases])
+        self.assertNotIn("phase", replies[0])
+        self.assertEqual([r["messageId"] for r in replies], [f"phase-test:{i}" for i in range(len(cases))])
+
     def test_assistant_message_binds_to_provider_text_end_afterwards(self):
         from .pi_public_text import record_runner_answer
         op = self.op()

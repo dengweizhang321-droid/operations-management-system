@@ -22,6 +22,15 @@ from .pi_models import PiDispatch, PiOperation, PiSession
 from .policy import AiError, canonical, mutation
 
 
+def assert_consumed(case, operation):
+    # The production role cannot delete or rebind the original dispatch.
+    # A completed receipt has no readable message and cannot be replayed.
+    row = PiDispatch.objects.get(operation=operation, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND)
+    case.assertEqual((row.status, row.response_json), ("completed", "{}"))
+    case.assertIsNotNone(row.completed_at)
+    case.assertIsNone(service.take_codex_follow_up(operation))
+
+
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class CodexFollowUpQueueTests(runtime_fixture.PiRuntimeTests):
     """pi_service.prompt()'s queuing decision alone -- no worker involved."""
@@ -75,11 +84,97 @@ class CodexFollowUpQueueTests(runtime_fixture.PiRuntimeTests):
         self.assertIsNotNone(row, "queued follow-up must survive a routine workspace ingest")
         self.assertIn("排队消息", row.response_json)
 
+    def test_edit_cancel_and_requeue_reject_stale_tabs(self):
+        sid = self.codex_session()
+        service.prompt(sid, {"clientRequestId": "primary", "message": "开始", "modelId": self.model.id}, self.owner)
+        old = service.prompt(sid, {"clientRequestId": "follow", "message": "原文"}, self.owner)["queuedFollowUp"]
+        new = service.edit_follow_up(sid, {"action": "replace", "message": "修订", "version": old["version"]},
+                                     self.owner)["queuedFollowUp"]
+        self.assertNotEqual(old["version"], new["version"])
+        with self.assertRaises(AiError) as stale:
+            service.edit_follow_up(sid, {"action": "cancel", "version": old["version"]}, self.owner)
+        self.assertEqual(stale.exception.code, "conflict")
+        self.assertEqual(service.detail(sid, self.owner)["queuedFollowUp"]["message"], "修订")
+        self.assertIsNone(service.edit_follow_up(sid, {"action": "cancel", "version": new["version"]},
+                                                 self.owner)["queuedFollowUp"])
+        again = service.prompt(sid, {"clientRequestId": "again", "message": "重新排队"}, self.owner)
+        self.assertFalse(again["replaced"])
+        self.assertEqual(again["queuedFollowUp"]["message"], "重新排队")
+
+    def test_retried_post_cannot_revive_a_canceled_or_replaced_message(self):
+        sid = self.codex_session()
+        service.prompt(sid, {"clientRequestId": "root", "message": "起始", "modelId": self.model.id}, self.owner)
+        first = {"clientRequestId": "one", "message": "一"}
+        second = {"clientRequestId": "two", "message": "二"}
+        current = service.prompt(sid, first, self.owner)["queuedFollowUp"]
+        retry = service.prompt(sid, first, self.owner)
+        self.assertTrue(retry["replayed"])
+        self.assertEqual(retry["queuedFollowUp"], current)
+        with self.assertRaises(AiError):
+            service.prompt(sid, {**first, "message": "新内容"}, self.owner)
+        newer = service.prompt(sid, {**second, "queueVersion": current["version"]}, self.owner)["queuedFollowUp"]
+        service.edit_follow_up(sid, {"action": "cancel", "version": newer["version"]}, self.owner)
+        for old in (first, second):
+            with self.assertRaises(AiError) as err:
+                service.prompt(sid, old, self.owner)
+            self.assertEqual(err.exception.code, "conflict")
+        self.assertIsNone(service.detail(sid, self.owner)["queuedFollowUp"])
+        service.abort(sid, {"clientRequestId": "stop"}, self.owner)
+        with self.assertRaises(AiError):
+            service.prompt(sid, first, self.owner)
+        self.assertEqual(PiOperation.objects.filter(session_id=sid).count(), 1)
+
+    def test_queue_checks_files_and_environment_before_acceptance(self):
+        sid = self.codex_session()
+        service.prompt(sid, {"clientRequestId": "root", "message": "起始", "modelId": self.model.id}, self.owner)
+        for changes in ({"fileIds": ["no-such-file"]}, {"shopSelection": {"platform": "京东", "shop": "新店"}}):
+            with self.assertRaises(AiError):
+                service.prompt(sid, {"clientRequestId": "follow", "message": "测试", **changes}, self.owner)
+        self.assertIsNone(service.detail(sid, self.owner)["queuedFollowUp"])
+
+    def test_abort_binds_request_to_original_turn_and_does_not_stop_next(self):
+        sid = self.codex_session()
+        first = service.prompt(sid, {"clientRequestId": "first", "message": "起始", "modelId": self.model.id},
+                               self.owner)["operation"]["id"]
+        stop = {"clientRequestId": "stop", "operationId": first}
+        service.abort(sid, stop, self.owner)
+        second = service.prompt(sid, {"clientRequestId": "second", "message": "继续", "modelId": self.model.id},
+                                self.owner)["operation"]["id"]
+        with patch("ai_assistant.pi_native.cancel_tree") as cancel_tree:
+            replay = service.abort(sid, stop, self.owner)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["operation"]["id"], first)
+            for invalid in ({**stop, "operationId": second}, {**stop, "clientRequestId": "late"}):
+                with self.assertRaises(AiError) as stale:
+                    service.abort(sid, invalid, self.owner)
+                self.assertEqual(stale.exception.code, "conflict")
+            cancel_tree.assert_not_called()
+        self.assertEqual(PiOperation.objects.get(pk=second).status, "queued")
+        self.assertEqual(service.abort(sid, {"clientRequestId": "legacy"}, self.owner)["operation"]["id"], second)
+
+    def test_stop_immediately_retires_the_running_turn_queue(self):
+        sid = self.codex_session()
+        service.prompt(sid, {"clientRequestId": "root", "message": "起始", "modelId": self.model.id}, self.owner)
+        op = worker.claim()
+        follow = {"clientRequestId": "follow", "message": "排队"}
+        item = service.prompt(sid, follow, self.owner)["queuedFollowUp"]
+        service.abort(sid, {"clientRequestId": "stop", "operationId": op.pk}, self.owner)
+        assert_consumed(self, op)
+        self.assertIsNone(service.detail(sid, self.owner)["queuedFollowUp"])
+        with self.assertRaises(AiError):
+            service.edit_follow_up(sid, {"action": "replace", "message": "修改", "version": item["version"]}, self.owner)
+        with self.assertRaises(AiError):
+            service.prompt(sid, follow, self.owner)
+
     def test_second_queued_message_replaces_the_first(self):
         session_id = self.codex_session()
         first = service.prompt(session_id, {"clientRequestId": "p-1", "message": "第一轮", "modelId": self.model.id}, self.owner)
         second = service.prompt(session_id, {"clientRequestId": "p-2", "message": "排队消息A"}, self.owner)
-        third = service.prompt(session_id, {"clientRequestId": "p-3", "message": "排队消息B"}, self.owner)
+        replacement = {"clientRequestId": "p-3", "message": "排队消息B"}
+        with self.assertRaises(AiError) as missing_version:
+            service.prompt(session_id, replacement, self.owner)
+        self.assertEqual(missing_version.exception.code, "conflict")
+        third = service.prompt(session_id, {**replacement, "queueVersion": second["queuedFollowUp"]["version"]}, self.owner)
         # Suggestion item (2026-12-07 review): "replaced" lets the frontend
         # show "已替换上一条排队消息" instead of a generic "已排队" -- False
         # only for the first-ever queue attempt behind this operation, True
@@ -217,6 +312,26 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         second_op = PiOperation.objects.filter(session_id=session_id).exclude(pk=op.pk).get()
         self.assertEqual(second_op.client_request_id, "the-exact-original-id")
 
+    def test_stale_resume_cannot_attach_to_new_operation_or_be_replayed(self):
+        sid = self.codex_session()
+        service.prompt(sid, {"clientRequestId": "primary", "message": "开始", "modelId": self.model.id}, self.owner)
+        op = worker.claim()
+        original = {"clientRequestId": "follow", "message": "追问"}
+        service.prompt(sid, original, self.owner)
+        with patch.object(worker, "_settle_codex_follow_up"):
+            self._settle(op)
+        with self.assertRaises(AiError):
+            service.prompt(sid, original, self.owner)
+        service.prompt(sid, {"clientRequestId": "next", "message": "新提交", "modelId": self.model.id}, self.owner)
+        worker._settle_codex_follow_up(op, succeeded=True)
+        worker._settle_codex_follow_up(op, succeeded=True)
+        assert_consumed(self, op)
+        self.assertEqual(PiOperation.objects.filter(session_id=sid).count(), 2)
+        self.assertIsNone(service.detail(sid, self.owner)["queuedFollowUp"])
+        discarded = [e for e in service.events(sid, {}, self.owner)["items"]
+                     if e["data"].get("discardedClientRequestId") == "follow"]
+        self.assertEqual(len(discarded), 1)
+
     def test_no_queued_message_does_not_start_a_second_operation(self):
         session_id = self.codex_session()
         service.prompt(session_id, {"clientRequestId": "p-1", "message": "仅此一轮", "modelId": self.model.id}, self.owner)
@@ -247,7 +362,7 @@ class CodexFollowUpWorkerResumeTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "failed")
         # No second operation was ever started for the queued message.
         self.assertEqual(PiOperation.objects.filter(session_id=session_id).count(), 1)
-        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        assert_consumed(self, op)
         notices = [e for e in service.events(session_id, {"after": "0"}, self.owner)["items"] if e["type"] == "notice"]
         self.assertTrue(notices, "expected a notice event for the discarded follow-up")
         self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
@@ -337,7 +452,7 @@ class CodexFollowUpDiscardPathTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(op.status, "queued")
         service.abort(session_id, {"clientRequestId": "abort-1"}, self.owner)
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "canceled")
-        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        assert_consumed(self, op)
         notices = self._notices(session_id)
         self.assertTrue(notices, "expected a notice for the discarded follow-up")
         self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
@@ -350,7 +465,7 @@ class CodexFollowUpDiscardPathTests(runtime_fixture.PiRuntimeTests):
         error = AiError("镜像升级要求", "pi_native_image_upgrade_required", 409)
         self.assertTrue(worker.fail_before_prompt(op, error))
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "failed")
-        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        assert_consumed(self, op)
         notices = self._notices(session_id)
         self.assertTrue(notices, "expected a notice for the discarded follow-up")
         self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])
@@ -381,7 +496,7 @@ class CodexFollowUpDiscardPathTests(runtime_fixture.PiRuntimeTests):
         row = PiDispatch.objects.filter(operation=requeued, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first()
         self.assertIsNotNone(row, "the queued follow-up must have moved onto the requeued operation")
         self.assertIn("排队消息", row.response_json)
-        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        assert_consumed(self, op)
 
     def test_freeze_discards_the_queued_follow_up_with_a_notice(self):
         session_id = self.codex_session()
@@ -397,7 +512,7 @@ class CodexFollowUpDiscardPathTests(runtime_fixture.PiRuntimeTests):
             op.save()
         gateway.freeze(op, "pi_gateway_unknown")
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
-        self.assertIsNone(PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND).first())
+        assert_consumed(self, op)
         notices = self._notices(session_id)
         self.assertTrue(notices, "expected a notice for the discarded follow-up")
         self.assertIn("排队消息已丢弃", notices[-1]["data"]["message"])

@@ -3,6 +3,7 @@ import { isPublicAiPath, requestDjangoAi } from "@/lib/django/ai-service";
 import { aiJsonResponse, aiRouteErrorResponse, readAiJsonObject, requireAiSameOriginWrite } from "@/app/api/ai/route-helpers";
 import { PublicApiError } from "@/lib/http/api-error";
 import { normalizeAiPageContext } from "@/lib/ai/page-context";
+import { codexStream } from "./codex-stream";
 import { requestDjangoAiStream } from "@/lib/django/ai-stream";
 
 export async function forwardAiRequest(request: Request) {
@@ -34,7 +35,8 @@ export async function forwardAiRequest(request: Request) {
     }
     const chatPost = request.method === "POST" && url.pathname === "/api/ai/chat";
     const piUpload = request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/files$/.test(url.pathname);
-    const piMessage = request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/messages$/.test(url.pathname);
+    const piMessage = request.method === "PATCH" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/follow-up$/.test(url.pathname)
+      || request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/messages$/.test(url.pathname);
     const piWorkspace = request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/workspace$/.test(url.pathname);
     const payload = read || request.method === "DELETE" && !request.headers.get("content-type") ? undefined : await readAiJsonObject(request, chatPost ? 1024 * 1024 : piUpload ? 720 * 1024 : piMessage ? 800 * 1024 : piWorkspace ? 1600 * 1024 : undefined);
     if (url.pathname === "/api/ai/chat" && payload?.pageContext != null) {
@@ -45,6 +47,13 @@ export async function forwardAiRequest(request: Request) {
     if (url.pathname === "/api/ai/chat" && request.method === "POST" && request.headers.get("accept")?.includes("text/event-stream")) {
       if (url.search || !payload || typeof payload.clientRequestId !== "string") throw new PublicApiError(400, "invalid_request", "AI 流式请求无效。");
       return await requestDjangoAiStream(principal, payload, { signal: request.signal });
+    }
+    if (read && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/events$/.test(url.pathname)) {
+      if (url.searchParams.has("streamKey")) throw new PublicApiError(400, "invalid_request", "订阅参数无效。");
+      if (request.headers.get("accept")?.includes("text/event-stream")) {
+        const stream = await codexStream(request, principal, url);
+        if (stream) return stream;
+      }
     }
     const chatStatus = read && url.pathname === "/api/ai/chat" && url.searchParams.has("clientRequestId");
     const result = await requestDjangoAi<Record<string, unknown>>(principal, { path: url.pathname, method: request.method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE", query: url.searchParams, payload,

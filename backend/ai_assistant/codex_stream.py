@@ -13,9 +13,11 @@ longer for them.
 import codecs
 import json
 import re
+from time import monotonic
+from threading import BoundedSemaphore, Lock
 
 from .model_capabilities import MAX_PROVIDER_BYTES, MAX_REPLY_CHARACTERS
-from .pi_public_text import PublicText
+from .pi_public_text import PublicText, public_phase
 from .policy import AiError
 from .provider_contract import InvalidProviderResponse
 
@@ -145,6 +147,8 @@ class RawResponsesStream:
             raise _invalid("responses_duplicate_output_item")
         message_id = self.request_id + ":" + str(index)
         self.public[index] = PublicText(self.operation, message_id)
+        if "phase" in item:
+            self.public[index].phase = public_phase(item["phase"])
         self._fragments[index] = []
 
     def _delta(self, event):
@@ -186,7 +190,11 @@ class RawResponsesStream:
             self.public[index] = PublicText(self.operation, message_id)
             self._fragments[index] = []
         final = "".join(self._fragments.pop(index, []))
-        self.public.pop(index).flush(finished=True, final=final)
+        public = self.public.pop(index)
+        if "phase" in item:
+            end_phase = public_phase(item["phase"])
+            public.phase = end_phase if public.phase in (None, end_phase) else "unclassified"
+        public.flush(finished=True, final=final)
 
     def finish(self):
         self.decoder.decode(b"", final=True)
@@ -209,3 +217,57 @@ class RawResponsesStream:
             self.public.pop(index).flush(finished=True, final=final)
         return {"events": self.events, "usage": self.result.get("usage") if self.result else None,
                 "id": self.result.get("id", "") if self.result else ""}
+
+
+# The Mac stack runs one AI writer. Each reservation is ephemeral, bounded and
+# owned by that process. A crash must never leave durable subscriptions behind.
+
+_event_reads = BoundedSemaphore(3)
+_lease_lock = Lock()
+_leases = {}
+
+
+def events(session_id, params, principal):
+    from . import pi_service
+    if "streamKey" not in params:
+        return pi_service.events(session_id, params, principal)
+    query = dict(params)
+    token = query.pop("streamKey")
+    if not re.fullmatch(r"[0-9a-f-]{36}", token):
+        raise AiError("订阅参数无效")
+    owner = (principal.email, session_id)
+    busy = AiError("实时订阅繁忙，请稍后刷新", "rate_limited", 429)
+    if not _event_reads.acquire(blocking=False):
+        raise busy
+    try:
+        now = monotonic()
+        with _lease_lock:
+            for key, (_, expires) in list(_leases.items()):
+                if expires <= now:
+                    del _leases[key]
+            if owner not in _leases and len(_leases) >= 8:
+                raise busy
+            # Only this tab can renew a live subscription across Worker segments.
+            if owner in _leases and _leases[owner][0] != token:
+                raise busy
+            _leases[owner] = (token, now + 2)
+        try:
+            page = pi_service.events(session_id, query, principal)
+            session = page["session"]
+            if session["engine"] != "codex" or session["status"] in {"frozen", "revoked"}:
+                raise AiError("会话已失效", "access_denied", 403)
+            if session["activeOperationId"] or page["hasMore"]:
+                return page
+        except Exception:
+            _release_lease(owner, token)
+            raise
+        _release_lease(owner, token)
+        return page
+    finally:
+        _event_reads.release()
+
+
+def _release_lease(owner, token):
+    with _lease_lock:
+        if _leases.get(owner, (None,))[0] == token:
+            del _leases[owner]

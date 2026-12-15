@@ -11,7 +11,7 @@ test("retired-host sessions are labelled read-only instead of by their last oper
 
 test("only retired sessions keep loading history while frozen; ordinary frozen sessions are still cleared", async () => {
   const source = await readFile(new URL("../app/ai-pi-agent-view.tsx", import.meta.url), "utf8");
-  assert.match(source, /\["frozen", "revoked"\]\.includes\(effective\.status\) && !effective\.retired\) \{\s*setDetail\(\{ session: effective, operations: \[\], files: \[\] \}\)/);
+  assert.match(source, /\["frozen", "revoked"\]\.includes\(effective\.status\) && !effective\.retired\) \{\s*reset\(\);\s*setDetail\(\{ session: effective, operations: \[\], files: \[\] \}\)/);
   // The retired banner offers only a new conversation, never "关闭环境" (no environment exists on the new host).
   const banner = source.slice(source.indexOf("ai-pi-retired-banner"), source.indexOf(") : budgetExceeded ? ("));
   assert.match(banner, /新建对话/);

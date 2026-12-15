@@ -24,8 +24,9 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
   // handoffApplied below, which clears this back to null -- that clearing,
   // not a nonce comparison inside Agent, is what prevents the same handoff
   // from being applied twice. Never sent automatically.
-  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number } | null>(null);
+  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number; owner: string } | null>(null);
   const storageKey = `ai-conversation-mode:${props.currentUser?.email ?? "anonymous"}`;
+  const agentKey = JSON.stringify([storageKey, props.currentUser?.role, !!props.currentUser?.scopeRestricted]);
   useEffect(() => {
     try {
       if (localStorage.getItem(storageKey) === "agent") { setMode("agent"); setAgentVisited(true); }
@@ -37,7 +38,7 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
     try { localStorage.setItem(storageKey, next); } catch { /* No request state is stored here. */ }
   };
   const handoffToAgent = (payload: { task: string; reason: string }) => {
-    setHandoffTask({ text: payload.task, nonce: Date.now() });
+    setHandoffTask({ text: payload.task, nonce: Date.now(), owner: agentKey });
     changeMode("agent");
   };
   // Tracking "applied" here (not in a ref inside Agent) survives Agent
@@ -54,7 +55,7 @@ export default function AiConversationWorkspace({ onModuleViewChange, ...props }
       <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} onHandoffToAgent={handoffToAgent} /></Suspense></ModeBoundary>
     </div>
     {agentVisited && <div className="ai-conversation-surface" hidden={mode !== "agent"}>
-      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask} onHandoffApplied={handoffApplied} embedded composerModeControl={control} /></Suspense></ModeBoundary>
+      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent key={agentKey} foreground={mode === "agent"} currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} handoffTask={handoffTask?.owner === agentKey ? handoffTask : null} onHandoffApplied={handoffApplied} embedded composerModeControl={control} /></Suspense></ModeBoundary>
     </div>}
   </AiConversationShell></div>;
 }

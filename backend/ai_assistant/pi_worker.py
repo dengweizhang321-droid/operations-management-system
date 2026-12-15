@@ -1097,51 +1097,18 @@ def _settle_codex_follow_up(op, *, succeeded):
                 "pi_worker codex follow-up discard failed for operation %s", op.id)
         return
     try:
-        queued = service.take_codex_follow_up(op)
-    except Exception:
-        logging.getLogger(__name__).exception(
-            "pi_worker codex follow-up dequeue failed for operation %s; leaving any queued entry in place", op.id)
-        return
-    if queued is None:
-        return
-    reason = None
-    try:
-        # prompt()'s own frozen handling (pi_service.py's "a scope change
-        # starts a clean environment" branch) treats a frozen session as a
-        # signal to rotate a brand-new environment and proceed -- the right
-        # call for a user knowingly sending a fresh message to a session
-        # they can see is frozen, but wrong for a queued message resuming
-        # unattended in the background: the task brief's own "会话已冻结/
-        # 关闭时丢弃，并写一条可见事件" means dropped here, never silently
-        # started in a new environment. Re-checked under lock right before
-        # the call (not just from the unlocked `session` read above) so a
-        # freeze landing between take_codex_follow_up and here is still
-        # caught.
-        with mutation():
-            if PiSession.objects.select_for_update().get(pk=session.id).status == "frozen":
-                raise AiError("会话已隔离", "access_denied", 403)
+        if not service._follow_up_row(op.id):
+            return
+        # Background authorization may call the gateway. Do it before taking
+        # the write lock, then revalidate the parent and scope inside prompt.
         principal = current_principal(
             Principal(session.owner_email, session.owner_email, session.actor_role, json.loads(session.scope_json)),
             write=True, background=True)
-        payload = dict(queued.get("payload") or {})
-        # Second review fix (S1): reuse the original message's own
-        # clientRequestId instead of minting a fresh uid() here. The
-        # frontend's pending-request ledger (app/ai-pi-agent-view.tsx's
-        # reconcilePiPending) can only ever clear a pending entry by
-        # matching this exact id against a PiOperation.clientRequestId it
-        # observes later -- minting a new id here meant the id the
-        # frontend is actually watching for (the one `mutate()` itself
-        # generated and persisted to localStorage before the original
-        # POST) would never appear on any operation at all once the
-        # original POST came back queued:true with no new operation,
-        # leaving that pending entry (and the composer it locks) stuck
-        # forever. Reusing it also means prompt()'s own existing
-        # idempotent-replay handling (the `prior = PiOperation.objects.
-        # filter(session=session, client_request_id=key).first()` branch)
-        # is what protects against ever double-executing this exact
-        # resume if this worker pass were retried.
-        payload["clientRequestId"] = queued["clientRequestId"]
-        service.prompt(session.id, payload, principal)
+        with mutation(principal):
+            queued = service.take_codex_follow_up(op)
+            if queued:
+                payload = {**queued["payload"], "clientRequestId": queued["clientRequestId"]}
+                service.prompt(session.id, payload, principal, resume_after=op)
         return
     except AiError as error:
         reason = str(error)
@@ -1149,25 +1116,9 @@ def _settle_codex_follow_up(op, *, succeeded):
         logging.getLogger(__name__).exception(
             "pi_worker codex follow-up resume failed for session %s; dropping queued message", session.id)
         reason = "续接排队消息时发生未知错误"
-    try:
-        with mutation():
-            current_session = PiSession.objects.select_for_update().get(pk=session.id)
-            # S1 (reviewer finding, 2026-12-07): same reasoning as
-            # pi_service.discard_codex_follow_up's own notice -- `queued`
-            # was already popped above (take_codex_follow_up), so service.
-            # prompt() never ran far enough to create a new PiOperation
-            # (it raised, or the frozen-session check above raised, before
-            # that call), meaning no operation will ever carry this exact
-            # clientRequestId for the frontend's reconcilePiPending to
-            # match against. Carrying it on the notice lets the frontend
-            # clear that one pending entry directly instead of leaving it
-            # stuck.
-            discarded_client_request_id = queued.get("clientRequestId") if isinstance(queued, dict) else None
-            service.event(current_session, "notice", {"message": f"排队消息已丢弃：{reason}"[:500],
-                **({"discardedClientRequestId": discarded_client_request_id} if discarded_client_request_id else {})})
-    except Exception:
-        logging.getLogger(__name__).exception(
-            "pi_worker failed to record dropped-follow-up notice for session %s", session.id)
+    # An unsuccessful prompt rolls the pop back as well. Discard with the
+    # original request ID so pending clients can reconcile without resending.
+    service.discard_codex_follow_up(op, reason)
 
 
 def heartbeat(op, stopped):
@@ -1687,8 +1638,11 @@ def fail_before_prompt(operation, error):
             # along with it rather than be discarded, or a message the user
             # sent while this op was still merely `queued` (never actually
             # run) would be silently lost on a retry they never even see.
-            PiDispatch.objects.filter(operation=op, kind=service.CODEX_FOLLOW_UP_DISPATCH_KIND,
-                request_id=service.CODEX_FOLLOW_UP_REQUEST_ID).update(operation=requeued)
+            # PostgreSQL forbids rebinding a dispatch. Retire the old slot
+            # and allocate the retry's slot in this same authority transaction.
+            pending = service.take_codex_follow_up(op)
+            if pending:
+                service._queue_codex_follow_up(session, pending["clientRequestId"], pending["payload"], moving=True)
         else:
             service.discard_codex_follow_up(op, "本轮失败：" + error.code, session=session)
         return True
