@@ -15,7 +15,7 @@ export function PiFileDownload({ file, compact = false }: { file: PiFile; compac
       {!compact && file.fileName + " · "}{label}{file.validationReason && " · " + file.validationReason}
     </span>;
   }
-  return <a download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} aria-label={`下载 ${file.fileName}`}>
+  return <a download href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} aria-label={compact ? `下载 ${file.fileName}` : undefined}>
     {compact ? "下载" : file.fileName}
   </a>;
 }

@@ -786,9 +786,18 @@ def read(parts, params, principal):
             },
         }
     if root == "model-costs":
-        fields(params, set())
+        fields(params, {"days"})
         from . import model_cost_summary
-        return model_cost_summary.summary(principal)
+        raw_days = params.get("days")
+        if raw_days is None or raw_days == "":
+            days = 7
+        else:
+            if not isinstance(raw_days, str) or not raw_days.isdigit():
+                raise AiError("days 必须为 1–30 的整数")
+            days = int(raw_days)
+            if not 1 <= days <= 30:
+                raise AiError("days 必须在 1–30 之间")
+        return model_cost_summary.summary(principal, days=days)
     if root == "channels":
         return {
             "items": [
@@ -1196,10 +1205,43 @@ ANALYSIS_REPLY_BUDGET_SECONDS = 240
 # backlog run can neither starve nor be starved by human requests. Only a request whose internal
 # signature verifies may claim them (see _background_request).
 BACKGROUND_ANALYSIS_SLOTS = 3
+PI_GATEWAY_SLOTS = 6
+PI_GATEWAY_ACQUIRE_TIMEOUT_SECONDS = 2.0
 _primary_slots = BoundedSemaphore(2)
+_pi_gateway_slots = BoundedSemaphore(PI_GATEWAY_SLOTS)
 _consumer_slots = BoundedSemaphore(2)
 _background_slots = BoundedSemaphore(BACKGROUND_ANALYSIS_SLOTS)
 _dataset_slots = BoundedSemaphore(2)
+
+_LIGHTWEIGHT_WRITE_ROOTS = frozenset({
+    "conversations",
+    "memories",
+    "prompt-settings",
+    "network-settings",
+    "dingtalk-settings",
+    "dingtalk-schedules",
+    "customer-service-auto-analysis-settings",
+    "report-library",
+})
+
+
+def _is_lightweight_write(request, path):
+    root = path.split("/", 1)[0]
+    if root in _LIGHTWEIGHT_WRITE_ROOTS:
+        return True
+    if path.startswith("space/") and not path.startswith("space/jobs"):
+        return True
+    if path.startswith("pi/") and path != "pi/gateway" and not path.endswith("/skill-candidates/distill"):
+        return True
+    if root in {"models", "channels"}:
+        if request.method == "DELETE":
+            return True
+        try:
+            payload = body(request)
+        except AiError:
+            return False
+        return payload.get("action") != "test"
+    return False
 
 
 def _background_request(request, payload):
@@ -1225,6 +1267,7 @@ def dispatch(request, path=""):
     # thread for the whole model call. The thread count in tools/django-ai.ps1 must exceed that
     # sum by a few threads left for tool audits and cancellation.
     gate = None
+    gate_timeout = None
     analysis_reply_request = False
     dataset_request = path == "datasets" or path.startswith("datasets/")
     # The scheduler's once-per-tick switch read is a single-row SELECT; keep it out of the
@@ -1242,11 +1285,22 @@ def dispatch(request, path=""):
                 gate = _background_slots
             elif operation in {"analysis-reply", "analysis-plan", "pandas-analysis"}:
                 gate = _consumer_slots
-        else:
+        elif path == "pi/gateway":
+            gate = _pi_gateway_slots
+            gate_timeout = PI_GATEWAY_ACQUIRE_TIMEOUT_SECONDS
+        elif not _is_lightweight_write(request, path):
             gate = _primary_slots
     if dataset_request:
         gate = _dataset_slots
-    if gate and not gate.acquire(blocking=False):
+        gate_timeout = None
+    acquired = (
+        gate.acquire(timeout=gate_timeout)
+        if gate and gate_timeout is not None
+        else gate.acquire(blocking=False)
+        if gate
+        else True
+    )
+    if gate and not acquired:
         return JsonResponse(
             {"error": "AI 执行繁忙，请稍后重试", "code": "rate_limited"},
             status=429,

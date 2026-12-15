@@ -101,7 +101,7 @@ function renderHistoryTree(value: unknown, leafId: string, forkMessages: Record<
 function utf8Base64(value: string) { const bytes = new TextEncoder().encode(value); let raw = ""; for (let offset = 0; offset < bytes.length; offset += 8192) raw += String.fromCharCode(...bytes.subarray(offset, offset + 8192)); return btoa(raw); }
 function decodeBase64(value: string) { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(value), char => char.charCodeAt(0))); }
 
-const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: number; generation: number; ownerKey: string; writable: boolean; active: boolean; panel: WorkspacePanel; onPanel: (panel: WorkspacePanel) => void; onEditorText: (text: string) => void; onModelChange: (modelId: string) => void; onDraftSettled: (draft: string) => void; onOpenSession?: (id: string) => void; models: { id: string; name: string; supportedThinkingLevels?: string[] }[]; files?: { id: string; fileName: string }[]; parentSkills?: { id: string }[]; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[]; onStatus?: (status: PiComposerStatus) => void; hideTopBar?: boolean; hideDiagnostics?: boolean }>(function AiPiWorkspace({ sessionId, epoch, generation, ownerKey, writable, active, panel, onPanel, onEditorText, onModelChange, onDraftSettled, onOpenSession, models, files = [], parentSkills = [], businessIntents = [], onStatus, hideTopBar = false, hideDiagnostics = false }, ref) {
+const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: number; generation: number; ownerKey: string; writable: boolean; active: boolean; inView?: boolean; panel: WorkspacePanel; onPanel: (panel: WorkspacePanel) => void; onEditorText: (text: string) => void; onModelChange: (modelId: string) => void; onDraftSettled: (draft: string) => void; onOpenSession?: (id: string) => void; models: { id: string; name: string; supportedThinkingLevels?: string[] }[]; files?: { id: string; fileName: string }[]; parentSkills?: { id: string }[]; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[]; onStatus?: (status: PiComposerStatus) => void; hideTopBar?: boolean; hideDiagnostics?: boolean }>(function AiPiWorkspace({ sessionId, epoch, generation, ownerKey, writable, active, inView = true, panel, onPanel, onEditorText, onModelChange, onDraftSettled, onOpenSession, models, files = [], parentSkills = [], businessIntents = [], onStatus, hideTopBar = false, hideDiagnostics = false }, ref) {
   const key = `${ownerKey}:workspace:${sessionId}:${epoch}:${generation}`;
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const snapshotRef = useRef<Snapshot | null>(null);
@@ -254,11 +254,24 @@ const AiPiWorkspace = forwardRef<WorkspaceHandle, { sessionId: string; epoch: nu
           if (terminal.hasGap) xterm.current.write("\r\n[输出缓存已覆盖部分内容，以下为保留片段]\r\n");
           for (const chunk of terminal.output ?? []) if (chunk.seq > (cursors.current[id] ?? 0)) { xterm.current.write(chunk.data); cursors.current[id] = chunk.seq; }
         }
-        timer = setTimeout(() => { void poll(); }, panel === "terminal" ? 200 : 1500);
-      } catch (cause) { if (controller.signal.aborted || alive.current !== identity) return; setError(`${cause instanceof Error ? cause.message : "连接中断"}。重连只读取状态和输出，不重新发送命令。`); timer = setTimeout(() => { void poll(); }, 2500); }
+        const hasPending = pendingRef.current.length > 0;
+        const nextDelay = !inView && !active && !hasPending && panel !== "terminal"
+          ? null
+          : !inView
+            ? 10_000
+            : panel === "terminal"
+              ? 200
+              : active || hasPending
+                ? 1500
+                : 12_000;
+        if (nextDelay !== null) timer = setTimeout(() => { void poll(); }, nextDelay);
+      } catch (cause) { if (controller.signal.aborted || alive.current !== identity) return; setError(`${cause instanceof Error ? cause.message : "连接中断"}。重连只读取状态和输出，不重新发送命令。`); if (inView || active || pendingRef.current.length > 0) timer = setTimeout(() => { void poll(); }, 2500); }
+    }
+    if (!inView && !active && !pendingRef.current.length && panel !== "terminal" && snapshotRef.current) {
+      return () => { controller.abort(); };
     }
     void poll(); return () => { controller.abort(); clearTimeout(timer); };
-  }, [sessionId, key, ready, revision, persist, panel, onDraftSettled]);
+  }, [sessionId, key, ready, revision, persist, panel, onDraftSettled, inView, active]);
 
   useEffect(() => {
     if (panel !== "terminal" || !terminalHost.current || !terminalId) return;

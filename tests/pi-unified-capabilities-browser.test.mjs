@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { browserPath } from "./ai-browser-path.mjs";
 import { chromium } from "playwright-core";
 
 function fixture() {
@@ -58,7 +59,7 @@ test("child target hooks restore lost receipts by original child GET and expose 
     const bundle = await build({ nodePaths: (process.env.PI_TEST_NODE_MODULES || "").split(path.delimiter).filter(Boolean), stdin: { contents: `import React from 'react';import{createRoot}from'react-dom/client';import Agent from './app/ai-pi-agent-view';createRoot(document.getElementById('root')).render(<Agent currentUser={{email:'capabilities@example.invalid',role:'operator',displayName:'合成验收',roleLabel:'操作员'}} embedded/>);`, loader: "tsx", resolveDir: process.cwd() }, write: false, bundle: true, platform: "browser", format: "iife", define: { "process.env.NODE_ENV": '"production"' } });
     const css = (await Promise.all(["app/ai-chat-workbench.css", "app/ai-pi-agent.css"].map(file => readFile(file, "utf8")))).join("\n");
     await writeFile(path.join(directory, "index.html"), `<!doctype html><meta charset="utf-8"><style>:root{--color-border-default:#ddd}#root{height:900px;display:flex}${css}</style><div id="root"></div><script>(${fixture.toString()})();${bundle.outputFiles[0].text}</script>`);
-    browser = await chromium.launch({ executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe", headless: true });
+    browser = await chromium.launch({ executablePath: browserPath, headless: true });
     const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
     const errors = []; page.on("pageerror", error => errors.push(error.message));
     await page.goto(pathToFileURL(path.join(directory, "index.html")).href);

@@ -275,8 +275,12 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"),                 patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
             result = gateway.execute(payload, secrets.token_hex(16))
         self.assertEqual(result["status"], 200)
+        from . import codex_reporting, pi_selection
         sent_body = send.call_args.args[1]
-        self.assertEqual(sent_body["instructions"], gateway.PI_REPORTING_RULES)
+        expected_hint = codex_reporting.instructions_for_analysis(
+            pi_selection.codex_datasets_enabled(), native_plan=False, main=True
+        )
+        self.assertEqual(sent_body["instructions"], gateway.PI_REPORTING_RULES + expected_hint)
         self.assertEqual(sent_body["input"], original["input"])
 
     def test_body_non_string_instructions_is_known_rejection(self):
@@ -455,10 +459,14 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
                 patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
             gateway.execute(payload, secrets.token_hex(16))
+        from . import codex_reporting, pi_selection
         sent_body = send.call_args.args[1]
         self.assertEqual(sent_body["model"], self.model.model_name)
         self.assertIs(sent_body["stream"], True)
-        self.assertEqual(sent_body["instructions"], "base instructions\n" + gateway.PI_REPORTING_RULES)
+        expected_hint = codex_reporting.instructions_for_analysis(
+            pi_selection.codex_datasets_enabled(), native_plan=False, main=True
+        )
+        self.assertEqual(sent_body["instructions"], "base instructions\n" + gateway.PI_REPORTING_RULES + expected_hint)
         for key in ("input", "store", "tool_choice", "parallel_tool_calls", "reasoning", "include", "prompt_cache_key"):
             self.assertEqual(sent_body[key], original[key])
 

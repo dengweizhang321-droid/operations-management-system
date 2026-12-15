@@ -18,7 +18,8 @@ test("admin model list and cost summary GETs are sent to the writer service", as
         else if (args.path.includes("ai-service")) contents = `
           export const isPublicAiPath = () => true;
           export const requestDjangoAi = async (_, input) => { globalThis.__aiServiceCalls.push({path: input.path, service: input.service}); return {status:200, revision:'1', data:{items:[]}}; };
-          export const aiEnvironment = async () => ({});`;
+          export const aiEnvironment = async () => ({});
+          export const aiSha256 = async () => "0".repeat(64);`;
         else if (args.path.includes("ai-stream")) contents = `export const requestDjangoAiStream = () => {throw Error('unexpected stream')};`;
         else if (args.path.includes("page-context")) contents = `export const normalizeAiPageContext = value => value;`;
         else contents = `

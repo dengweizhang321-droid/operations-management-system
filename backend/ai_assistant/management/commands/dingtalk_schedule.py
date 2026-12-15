@@ -3,7 +3,7 @@ import os
 import time
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connection
+from django.db import InterfaceError, OperationalError, close_old_connections, connection
 from ai_assistant import dingtalk, dingtalk_settings, dingtalk_schedules, dingtalk_transport as platform
 from ai_assistant.policy import AiError, authority
 from teruisi_backend.automation_drain import AdmissionClosed, protected_activity
@@ -19,6 +19,7 @@ class Command(BaseCommand):
 
     def run_schedules(self, reader):
         while True:
+            close_old_connections()
             try:
                 with protected_activity(background=True):
                     dingtalk_schedules.step(reader,
@@ -27,6 +28,8 @@ class Command(BaseCommand):
                             platform.send_media(reader, session, raw, name, kind, caption, before_send=before_send))
             except AdmissionClosed:
                 pass  # Keep the original scheduled slot; no delivery was claimed.
+            except (OperationalError, InterfaceError):
+                close_old_connections()
             time.sleep(.5)
 
     def handle(self, *args, **options):

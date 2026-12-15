@@ -121,7 +121,7 @@ test("actual Pi UI persists request identity and restores by GET after a lost PO
     await page.getByRole("alert").filter({ hasText: "模型响应校验失败，执行已暂停。" }).waitFor();
     await page.evaluate(() => { window.fixture.frozen = true; window.fixture.operations = []; });
     await page.getByRole("button", { name: "刷新" }).click();
-    await page.getByText("当前环境因权限变化或未知结果被冻结", { exact: false }).waitFor();
+    await page.getByText("当前环境已关闭或被隔离", { exact: false }).waitFor();
     assert.equal(await page.getByRole("article").count(), 0);
     assert.equal(await page.getByRole("button", { name: "发送任务", exact: true }).isDisabled(), true);
     assert.equal(await page.getByRole("button", { name: "＋ 新建任务" }).isEnabled(), true);

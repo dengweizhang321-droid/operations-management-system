@@ -12,7 +12,7 @@ const views = new Set(["price_band", "rank_entry_exit"]);
 const id = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 const sha = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
-const invalid = (): never => { throw new PublicApiError(400, "invalid_request", "市场v2第五工具参数或注入身份无效。"); };
+const invalid: () => never = () => { throw new PublicApiError(400, "invalid_request", "市场v2第五工具参数或注入身份无效。"); };
 
 export function marketV2ToolArguments(raw: unknown) {
   if (!record(raw)) invalid();

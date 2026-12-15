@@ -234,15 +234,71 @@ def _accepted_delivery(receipt):
             "receiptSha256": sha, "recipientObservation": "unavailable"}
 
 
+def _admit_due_schedules(now):
+    """Claim all schedules due at `now` in one transaction so same-minute siblings
+    are admitted on time instead of starving past the 5-minute window behind an earlier slow run."""
+    due_rows = list(
+        m.AiDingTalkSchedule.objects.select_for_update()
+        .filter(enabled=True, next_run_at__lte=now)
+        .order_by("next_run_at", "id")[:20]
+    )
+    admitted_denied = False
+    for row in due_rows:
+        slot = row.next_run_at
+        row.next_run_at = next_slot(row.cadence, row.hour, row.minute, row.day, now)
+        row.save(update_fields=["next_run_at"])
+        if is_missed_window(now, slot, timedelta(minutes=5)):
+            skipped, created = claim_slot(
+                m.AiDingTalkScheduleRun.objects,
+                owner_field="schedule",
+                owner_value=row,
+                slot_field="scheduled_at",
+                slot_value=slot,
+                defaults={
+                    "id": uid("ding-run"),
+                    "schedule_version": row.version,
+                    "status": "denied",
+                    "error_code": "missed_window",
+                    "completed_at": now,
+                },
+            )
+            if created:
+                for phase in DEFAULT_PHASES:
+                    stage(skipped, phase, "not_required", "missed_window")
+            admitted_denied = True
+        else:
+            claim_slot(
+                m.AiDingTalkScheduleRun.objects,
+                owner_field="schedule",
+                owner_value=row,
+                slot_field="scheduled_at",
+                slot_value=slot,
+                defaults={
+                    "id": uid("ding-run"),
+                    "schedule_version": row.version,
+                    "status": "queued",
+                },
+            )
+    return admitted_denied
+
+
 def step(config_reader, sender, media_sender=None):
     """Called by the singleton Stream receiver; a slot is never replayed after dispatch."""
     if not config_reader()["enabled"]:
         return False
     with mutation():
         now = timezone.now()
+        admitted_denied = _admit_due_schedules(now)
         run = m.AiDingTalkScheduleRun.objects.select_for_update().filter(status="queued").order_by("created_at").first()
         if run:
-            if is_missed_window(now, run.scheduled_at, timedelta(minutes=5)):
+            admitted_on_time = (
+                run.created_at is not None
+                and not is_missed_window(run.created_at, run.scheduled_at, timedelta(minutes=5))
+            )
+            # An on-time sibling queued alongside another same-minute task gets up to 20 min
+            # to start; late-created or overdue runs keep the strict 5-minute no-backlog cutoff.
+            window = timedelta(minutes=20) if admitted_on_time else timedelta(minutes=5)
+            if is_missed_window(now, run.scheduled_at, window):
                 run.status, run.error_code, run.completed_at = "denied", "missed_window", now
                 run.save(update_fields=["status", "error_code", "completed_at"])
                 for phase in DEFAULT_PHASES:
@@ -251,28 +307,7 @@ def step(config_reader, sender, media_sender=None):
             run.status = "running"
             run.save(update_fields=["status"])
         else:
-            row = m.AiDingTalkSchedule.objects.select_for_update().filter(enabled=True, next_run_at__lte=now).order_by("next_run_at").first()
-            if row is None:
-                return False
-            slot = row.next_run_at
-            row.next_run_at = next_slot(row.cadence, row.hour, row.minute, row.day, now)
-            row.save(update_fields=["next_run_at"])
-            if is_missed_window(now, slot, timedelta(minutes=5)):
-                # A skipped original slot is observable, never a silent success
-                # or a new delivery under the recovery date.
-                skipped, created = claim_slot(m.AiDingTalkScheduleRun.objects, owner_field="schedule", owner_value=row,
-                    slot_field="scheduled_at", slot_value=slot,
-                    defaults={"id": uid("ding-run"), "schedule_version": row.version,
-                              "status": "denied", "error_code": "missed_window", "completed_at": now})
-                if created:
-                    for phase in DEFAULT_PHASES:
-                        stage(skipped, phase, "not_required", "missed_window")
-                return True  # Preserve the existing no-backlog delivery policy.
-            run, created = claim_slot(m.AiDingTalkScheduleRun.objects, owner_field="schedule", owner_value=row,
-                slot_field="scheduled_at", slot_value=slot,
-                defaults={"id": uid("ding-run"), "schedule_version": row.version, "status": "running"})
-            if not created:
-                return True
+            return admitted_denied
     row = run.schedule
     version, target = run.schedule_version, (row.target_type, row.target_id, row.sender_id)
     def live():

@@ -732,14 +732,30 @@ export default function Home() {
               </Suspense> : <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>}
             </ModuleErrorBoundary>
           </div>
-          {currentUser && shellLocationReady && <AiWorkspaceHost
+          {currentUser && shellLocationReady ? <AiWorkspaceHost
             key={JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted])}
             currentUser={currentUser} module={active} context={currentAiContext}
             contextError={aiContextError}
             open={aiPanelOpen} fullPage={active === "ai" && activeModuleView === "assistant"}
             onClose={closeAiPanel} prompt={aiContextPrompt} promptModule={aiPageContext?.module} promptId={aiPromptId}
             onAiViewChange={selectModuleView}
-          />}
+          /> : isAiChat && (
+            !authReady || !shellLocationReady ? (
+              <ModuleLoadingState title="正在打开 AI 对话">正在校验登录状态与会话工作区…</ModuleLoadingState>
+            ) : (
+              <section className="panel" role="status" style={{ maxWidth: 460, margin: "72px auto", padding: 28, textAlign: "center" }}>
+                <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>请先登录以使用 AI 对话</h2>
+                <p style={{ margin: "0 0 18px", color: "var(--color-text-secondary)" }}>当前未检测到有效登录会话，登录后即可恢复历史对话与智能体任务。</p>
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => { window.location.assign("/signin-with-chatgpt?return_to=%2F%3Fmodule%3Dai%26view%3Dassistant"); }}
+                >
+                  管理员登录
+                </button>
+              </section>
+            )
+          )}
           {!isAiChat && <footer className="page-footer"><span>TERUISI 电商运营中台 · 业务数据中心</span><span>销售分析以最近成功导入批次为准</span></footer>}
         </div>
       </AppShell>

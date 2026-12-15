@@ -45,7 +45,7 @@ export async function recoverAiWorkspaceRequest(input: {
   const receipt = readReceipt(await receiptResponse.json());
   if (!current() || !receiptResponse.ok || !receipt) return null;
   if (["cancelled", "stopped", "stopping", "unknown"].includes(receipt.status)
-    || (receipt.status === "failed" && receipt.dispatchState === "not_sent")) return receipt;
+    || (receipt.status === "failed" && (receipt.dispatchState === "not_sent" || receipt.dispatchState === "dispatched"))) return receipt;
   if (receipt.status !== "succeeded") return null;
   const { conversationId, assistantMessageId } = receipt;
   if (!conversationId || !assistantMessageId) throw new Error("上次回复的回执不完整，请稍后刷新。");

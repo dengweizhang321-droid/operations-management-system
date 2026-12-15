@@ -676,7 +676,11 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       </section>
       {canvasPayload && (
         <Suspense fallback={<aside className="ai-artifact-canvas"><p role="status">正在加载画布…</p></aside>}>
-          <ArtifactCanvas payload={canvasPayload} onClose={() => setCanvasPayload(null)} />
+          <ArtifactCanvas
+            key={canvasPayload.kind === "table" ? `table:${canvasPayload.artifact.id}` : `report:${canvasPayload.title}:${canvasPayload.createdAt ?? ""}`}
+            payload={canvasPayload}
+            onClose={() => setCanvasPayload(null)}
+          />
         </Suspense>
       )}
       {detailsOpen && <aside className="ai-workbench-details"><header><h3>对话详情</h3><button type="button" className="ai-workbench-icon" aria-label="关闭对话详情" onClick={() => setDetailsOpen(false)}><Symbol name="close" /></button></header><h4>当前模型</h4><p>{props.models.find(model => model.id === props.selectedModelId)?.name || "尚未选择"}</p><small>切换模型后从下一条消息起生效。</small><h4>思考强度（Thinking）</h4><p>{thinkingLabel(settings.thinkingLevel)}</p><small>设置保存在本浏览器，下一条消息起生效，不展示私有推理正文。</small><h4>页面上下文</h4>{props.context ? <><p>{props.context.moduleLabel}</p><ul>{aiPageFilterSummary(props.context.filters).map(item => <li key={item}>{item}</li>)}</ul><small>页面筛选不是查询结果，回复以实际读取的数据为准。</small></> : <p>未附加页面条件。</p>}<h4>最近回复采用的配置</h4>{latestGuidance ? <p>{latestGuidance.version === 0 ? "系统默认" : `版本 v${latestGuidance.version}`} · {latestGuidance.names.join("、") || "通用口径"}{selectionNote(latestGuidance)}</p> : <p>暂无配置版本记录。新回复将在执行用量中记录。</p>}<h4>会话与权限</h4><p>仅显示你有权访问的个人会话。查询按当前账号的数据范围执行。</p><small>断线后核对原请求回执，不自动重发模型请求。</small></aside>}

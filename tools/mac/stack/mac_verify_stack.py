@@ -422,9 +422,9 @@ def start_stack() -> None:
         args = [
             str(VENV_PYTHON), "-m", "waitress",
             f"--listen=127.0.0.1:{port}",
-            "--threads=12" if name == "ai.writer" else "--threads=4",
+            "--threads=16" if name == "ai.writer" else "--threads=4",
             "--connection-limit=40",
-            "--channel-timeout=35",
+            "--channel-timeout=320" if name == "ai.writer" else "--channel-timeout=35",
             f"--ident=teruisi-mac-{process_role}",
             "--max-request-header-size=32768",
             f"--max-request-body-size={max_body}",

@@ -14,6 +14,8 @@ test("source named content remains JSON while existing report and asset content 
           export const requireUnrestrictedDataScope = () => {};`;
         else if (args.path.includes("ai-service")) contents = `
           export const isPublicAiPath = () => true;
+          export const aiEnvironment = async () => ({});
+          export const aiSha256 = async () => "0".repeat(64);
           export const requestDjangoAi = async (_, input) => ({status:200,revision:'9', data:
             input.path.includes('/business-evidence/') ? {sourceKey:'content',pageCount:2} :
             {content:'verified-file',mimeType:'text/html',fileName:'report.html'}});`;

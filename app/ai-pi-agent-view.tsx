@@ -509,6 +509,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         if (!current()) return;
         const snapshotKey = `${sessionId}:${snapshot.session.epoch}:${snapshot.session.generation}`;
         if (environmentRef.current && environmentRef.current !== snapshotKey) reset();
+        if (["frozen", "revoked"].includes(snapshot.session.status) && !snapshot.session.retired) {
+          reset();
+          setDetail({ session: snapshot.session, operations: [], files: [] }); setSkillRefs([]); setDraft("");
+          setScope({ warehouses: "", channels: "", platforms: "" }); setShopName("");
+          setSyncError("");
+          if (inView) timer = setTimeout(() => { void refresh(); }, 5000);
+          return;
+        }
+        // Apply the latest authoritative session/operation snapshot before waiting on event pages
+        // so slow or paginated event fetches never leave the header or completion bar stale.
+        environmentRef.current = snapshotKey;
+        artifactWrite.current = snapshot.session.engine === "codex" && snapshot.artifactWrite === true;
+        setDetail(snapshot); setForbidden(false);
         const page = await piJson<EventPage>(`sessions/${encodeURIComponent(sessionId)}/events?after=${cursor}&limit=100`, { signal: controller.signal });
         if (controller.signal.aborted || generation.current !== currentGeneration) return;
         const effective = page.session ?? snapshot.session;
@@ -518,7 +531,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           setDetail({ session: effective, operations: [], files: [] }); setSkillRefs([]); setDraft("");
           setScope({ warehouses: "", channels: "", platforms: "" }); setShopName("");
           setSyncError("");
-          timer = setTimeout(() => { void refresh(); }, 2500);
+          if (inView) timer = setTimeout(() => { void refresh(); }, 5000);
           return;
         }
         if (effective.epoch !== snapshot.session.epoch || effective.generation !== snapshot.session.generation) {
@@ -578,9 +591,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         append(page.items, page.hasMore);
         setSyncError("");
         const codex = effective.engine === "codex";
+        const isOperationActive = !!effective.activeOperationId || snapshot.operations.some(op => piOperationBlocksSend(op.status));
         if (!effective.activeOperationId) clearStreamDelay();
         const catchUp = page.hasMore || (codex && effective.activeOperationId !== snapshot.session.activeOperationId);
-        let delay = catchUp ? 100 : codex && !inView ? 10_000 : 2500;
+        const hasPendingForSession = pendingRef.current.some(item => item.sessionId === sessionId);
+        let delay: number | null = catchUp
+          ? 100
+          : !inView && !isOperationActive && !hasPendingForSession
+            ? null
+            : !inView
+              ? 10_000
+              : isOperationActive || hasPendingForSession
+                ? 2500
+                : 15_000;
         if (codex && inView && !catchUp && effective.activeOperationId && !document.hidden && Date.now() >= retryStreamAt.current) {
           let batch: PiEvent[] = [], more = false, frame = 0, invalid = false, gap = false;
           let busy = false;
@@ -636,7 +659,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             if (current() && retryStreamAt.current > Date.now()) setStreaming(false);
           }
         } else setStreaming(false);
-        if (current()) timer = setTimeout(() => { void refresh(); }, delay);
+        if (current() && delay !== null) timer = setTimeout(() => { void refresh(); }, delay);
       } catch (cause) {
         if (controller.signal.aborted || generation.current !== currentGeneration) return;
         setSyncError(cause instanceof Error ? cause.message : "读取环境失败。");
@@ -1651,8 +1674,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         {restoringSession && !syncError && !error && !forbidden && <div className="ai-workbench-feedback" role="status">正在恢复会话，加载完成后可发送任务和附件。</div>}
         {currentPending && <div className="ai-workbench-feedback" role="status">原请求正在核实中。请点击刷新查看；当前任务暂不接收新消息。</div>}
         {detail && !frozen && !isCodexSession && (!shared || latest?.status === "succeeded") && <AiPiSkillDistillation key={`${storageKey}:${sessionId}`} operations={detail.operations} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} models={models} />}
-        {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} panel={shared ? "chat" : panel} onPanel={next => setPanel(shared ? "chat" : next)} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={isCodexSession ? detail.files.filter(file => canReferencePiFile(file, detail)) : detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} hideTopBar={shared} hideDiagnostics={shared || isCodexSession} />}
-        {detail && !isCodexSession && <AiPiBusinessActions sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status)} />}
+        {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} inView={inView} panel={shared ? "chat" : panel} onPanel={next => setPanel(shared ? "chat" : next)} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={isCodexSession ? detail.files.filter(file => canReferencePiFile(file, detail)) : detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} hideTopBar={shared} hideDiagnostics={shared || isCodexSession} />}
+        {detail && !isCodexSession && <AiPiBusinessActions sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status)} active={active} inView={inView} />}
         <div className="ai-workbench-scroll" hidden={!shared && panel !== "chat"} ref={scroll}
           onWheel={event => { if (event.deltaY < 0) pinned.current = false; }}
           onTouchMove={() => { pinned.current = false; }}

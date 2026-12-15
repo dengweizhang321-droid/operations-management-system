@@ -203,19 +203,65 @@ def search(query, principal, limit=4):
     }
 
 
+def _fit_context_block(row, query, max_encoded_chars):
+    """Fit a ranked knowledge entry into the remaining <knowledge> character budget.
+
+    Prefers the full content when it fits; otherwise slices a bounded excerpt
+    centered on the matched query term so an oversized #1 hit never wipes out
+    its own match or later shorter entries.
+    """
+    base = dict(id=row.id, source=row.source_ref, title=row.title, content="")
+    overhead = len(canonical(base).replace("<", "\\u003c"))
+    if overhead >= max_encoded_chars - 24:
+        return None
+    full = canonical({**base, "content": row.content}).replace("<", "\\u003c")
+    if len(full) <= max_encoded_chars:
+        return full
+    lowered = row.content.lower()
+    hit = lowered.find(query.lower())
+    if hit < 0:
+        for term in terms(query):
+            pos = lowered.find(term)
+            if pos >= 0:
+                hit = pos
+                break
+    start = max(0, hit - 80) if hit >= 0 else 0
+    # Start with a conservative raw character allowance and shrink if JSON
+    # escaping (e.g. non-ASCII or quotes) expands the encoded string.
+    available = max(60, max_encoded_chars - overhead - 8)
+    for _ in range(8):
+        snippet = (
+            ("…" if start else "")
+            + row.content[start : start + available]
+            + ("…" if start + available < len(row.content) else "")
+        )
+        encoded = canonical({**base, "content": snippet}).replace("<", "\\u003c")
+        if len(encoded) <= max_encoded_chars:
+            return encoded
+        available = int(available * 0.65)
+        if available < 24:
+            return None
+    return None
+
+
 def context(query, principal):
     if len(query.strip()) < 2:
         return ""
-    ranked, admission_truncated = rank(query[:80], principal)
+    clipped_query = query[:80]
+    ranked, admission_truncated = rank(clipped_query, principal)
     blocks = []
+    used = 0
     for row, _ in ranked[:4]:
-        item = dict(
-            id=row.id, source=row.source_ref, title=row.title, content=row.content
-        )
-        encoded = canonical(item).replace("<", "\\u003c")
-        if sum(len(v) for v in blocks) + len(encoded) > 3000:
+        remaining = 3000 - used
+        if remaining < 80:
             break
+        # Cap any single oversized entry to preserve room when multiple strong hits exist.
+        per_entry_budget = min(remaining, 1800) if len(ranked) > 1 and not blocks else remaining
+        encoded = _fit_context_block(row, clipped_query, per_entry_budget)
+        if encoded is None:
+            continue
         blocks.append(encoded)
+        used += len(encoded)
     if not blocks and not admission_truncated:
         return ""
     # Admission truncation has to be visible here too, not only on

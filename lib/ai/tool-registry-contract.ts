@@ -364,16 +364,35 @@ export async function executeToolCallWithRegistry(
     }
     return { ok: true, toolName: name, data };
   } catch (error) {
+    const errRecord = error instanceof Error ? (error as unknown as Record<string, unknown>) : null;
+    const errStatus = errRecord && typeof errRecord.status === "number" ? errRecord.status : null;
+    const errCode = errRecord && typeof errRecord.code === "string" ? errRecord.code : null;
+    const structuredClientError = error instanceof Error
+      && errStatus !== null
+      && [400, 404, 409, 413, 422].includes(errStatus)
+      && errCode !== null
+      && /^[a-z0-9_]{1,64}$/.test(errCode)
+      ? {
+          code: errCode,
+          message: error.message.trim().slice(0, 240),
+        }
+      : error instanceof Error && error.name === "NetshopQueryError"
+        ? { code: "invalid_arguments", message: error.message.trim().slice(0, 240) }
+        : null;
     const code = error instanceof RegistryToolError
       ? error.code
       : error instanceof Error && error.name === "ToolInputError"
         ? "invalid_arguments"
-        : "tool_execution_failed";
+        : structuredClientError
+          ? structuredClientError.code
+          : "tool_execution_failed";
     const message = code === "tool_execution_failed"
       ? "工具执行失败"
-      : error instanceof Error
-        ? error.message.slice(0, 240)
-        : "工具调用失败";
+      : structuredClientError
+        ? (structuredClientError.message || "工具参数或数据范围无效")
+        : error instanceof Error
+          ? error.message.slice(0, 240)
+          : "工具调用失败";
     const audited = await tryAudit(options.audit, {
       requestId: context.requestId,
       invocationId,

@@ -81,6 +81,8 @@ test("Pi skill-candidate writes keep same-origin enforcement and forward their b
       export const authorizationErrorResponse = () => null;`
       : args.path.includes("ai-stream") ? `export const requestDjangoAiStream = () => {throw Error('no SSE')}`
       : `export const isPublicAiPath = () => true;
+      export const aiEnvironment = async () => ({});
+      export const aiSha256 = async () => "0".repeat(64);
       export const requestDjangoAi = async (_,input) => {globalThis.__candidateInput=input;return {status:200,revision:'1',data:{ok:true}}};` }));
   } }] });
   const { forwardAiRequest } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);
@@ -149,6 +151,8 @@ test("the skill-candidate schema read is reachable as a GET on the create path",
       export const authorizationErrorResponse = () => null;`
       : args.path.includes("ai-stream") ? `export const requestDjangoAiStream = () => {throw Error('no SSE')}`
       : `export const isPublicAiPath = () => true;
+      export const aiEnvironment = async () => ({});
+      export const aiSha256 = async () => "0".repeat(64);
       export const requestDjangoAi = async (_,input) => {globalThis.__schemaInput=input;return {status:200,revision:'1',data:{outputSchemaRef:'skill-candidate-v1'}}};` }));
   } }] });
   const { forwardAiRequest } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`);

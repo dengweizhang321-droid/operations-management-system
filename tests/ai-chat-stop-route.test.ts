@@ -25,6 +25,8 @@ test("explicit same-origin Stop reaches only the signed write relay; stream disc
           }`
           : `
           export const isPublicAiPath = path => path === "/api/ai/chat" || path === "/api/ai/chat/cancel";
+          export const aiEnvironment = async () => ({});
+          export const aiSha256 = async () => "0".repeat(64);
           export async function requestDjangoAi(principal, input) {
             globalThis.__chatStopWrites.push({ principal, input });
             return { status: 200, revision: "1", data: { ok: true, request: { status: "cancelled" } } };

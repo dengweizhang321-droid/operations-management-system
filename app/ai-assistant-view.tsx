@@ -818,9 +818,10 @@ function AiAssistantView({
 
   const showUnfinishedReceipt = useCallback((receipt: AiChatRequestReceipt) => {
     const notDispatched = receipt.status === "failed" && receipt.dispatchState === "not_sent";
-    const terminal = receipt.status === "cancelled" || receipt.status === "stopped" || notDispatched;
+    const dispatchedFailed = receipt.status === "failed" && receipt.dispatchState === "dispatched";
+    const terminal = receipt.status === "cancelled" || receipt.status === "stopped" || notDispatched || dispatchedFailed;
     if (terminal) {
-      if (notDispatched) rememberPending(null);
+      if (notDispatched || dispatchedFailed) rememberPending(null);
       if (receipt.conversationId) adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, receipt.conversationId);
       pendingChatRequestRef.current = null;
       setRecoveryBlocked(false);
@@ -837,7 +838,13 @@ function AiAssistantView({
         setNotice("已停止后续生成。已结束的模型调用和工具查询记录仍保留。");
         break;
       case "failed":
-        setNotice(notDispatched ? "原请求已经结束，未向模型发送。" : "原请求未确认，刷新可核对，也可新建对话。");
+        setNotice(
+          notDispatched
+            ? "原请求已经结束，未向模型发送。"
+            : dispatchedFailed
+              ? "原请求已发送至模型但执行失败，未自动重发。已解除锁定，可重新提问或新建对话。"
+              : "原请求未确认，刷新可核对，也可新建对话。",
+        );
         break;
       case "stopping":
         setNotice("已保存停止请求，正在核对可能已发送的模型调用。刷新可查看状态，也可新建对话。");

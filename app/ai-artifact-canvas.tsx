@@ -23,16 +23,24 @@ export type CanvasPayload =
   | { kind: "report"; title: string; content: string; createdAt?: string }
   | { kind: "table"; artifact: CanvasTableArtifact };
 
-function toNumber(cell: CanvasArtifactCell | undefined): number | null {
+export function parseCanvasNumber(cell: CanvasArtifactCell | undefined): number | null {
   if (typeof cell === "number" && Number.isFinite(cell)) return cell;
   if (typeof cell === "string") {
-    const cleaned = cell.replace(/[,¥￥%\s元万件单]/g, "");
+    const trimmed = cell.trim();
+    if (!trimmed) return null;
+    let multiplier = 1;
+    if (/亿(?:元|件|单)?$/.test(trimmed)) multiplier = 1e8;
+    else if (/万(?:元|件|单)?$/.test(trimmed)) multiplier = 1e4;
+    else if (/千(?:元|件|单)?$/.test(trimmed)) multiplier = 1e3;
+    const cleaned = trimmed.replace(/[,¥￥%\s元亿万千件单]/g, "");
     if (!cleaned) return null;
     const parsed = Number(cleaned);
-    return Number.isFinite(parsed) ? parsed : null;
+    return Number.isFinite(parsed) ? parsed * multiplier : null;
   }
   return null;
 }
+
+const toNumber = parseCanvasNumber;
 
 function formatNum(value: number): string {
   const abs = Math.abs(value);
@@ -43,6 +51,96 @@ function formatNum(value: number): string {
 
 function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function renderInlineMarkdownToHtml(text: string): string {
+  return escapeHtml(text)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+}
+
+export function renderMarkdownReportBodyHtml(markdown: string): string {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    if (!trimmed) { i += 1; continue; }
+    if (trimmed.startsWith("```")) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !(lines[i] ?? "").trim().startsWith("```")) {
+        codeLines.push(lines[i] ?? "");
+        i += 1;
+      }
+      i += 1;
+      out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+    const heading = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (heading) {
+      const level = Math.min(4, heading[1].length + 1);
+      out.push(`<h${level}>${renderInlineMarkdownToHtml(heading[2])}</h${level}>`);
+      i += 1;
+      continue;
+    }
+    if (trimmed.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)+\s*\|?\s*$/.test(lines[i + 1] ?? "")) {
+      const parseRow = (raw: string) => raw.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+      const headers = parseRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().includes("|")) {
+        rows.push(parseRow(lines[i] ?? ""));
+        i += 1;
+      }
+      out.push(
+        `<div class="table-wrap"><table><thead><tr>${headers.map(h => `<th>${renderInlineMarkdownToHtml(h)}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${headers.map((_, idx) => `<td>${renderInlineMarkdownToHtml(r[idx] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`,
+      );
+      continue;
+    }
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i] ?? "")) {
+        items.push((lines[i] ?? "").replace(/^\s*[-*+]\s+/, ""));
+        i += 1;
+      }
+      out.push(`<ul>${items.map(it => `<li>${renderInlineMarkdownToHtml(it)}</li>`).join("")}</ul>`);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
+        items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
+        i += 1;
+      }
+      out.push(`<ol>${items.map(it => `<li>${renderInlineMarkdownToHtml(it)}</li>`).join("")}</ol>`);
+      continue;
+    }
+    if (trimmed.startsWith(">")) {
+      const quotes: string[] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
+        quotes.push((lines[i] ?? "").trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      out.push(`<blockquote>${quotes.map(renderInlineMarkdownToHtml).join("<br>")}</blockquote>`);
+      continue;
+    }
+    const para: string[] = [trimmed];
+    i += 1;
+    while (
+      i < lines.length
+      && (lines[i] ?? "").trim()
+      && !/^(?:#{1,4}\s+|[-*+]\s+|\d+\.\s+|>|```)/.test((lines[i] ?? "").trim())
+      && !(i + 1 < lines.length && (lines[i] ?? "").includes("|") && /^\s*\|?\s*:?-{3,}:?/.test(lines[i + 1] ?? ""))
+    ) {
+      para.push((lines[i] ?? "").trim());
+      i += 1;
+    }
+    out.push(`<p>${para.map(renderInlineMarkdownToHtml).join("<br>")}</p>`);
+  }
+  return out.join("\n");
 }
 
 function downloadBlob(content: string, fileName: string, mimeType: string) {
@@ -150,7 +248,8 @@ export default function AiArtifactCanvas({
   const exportReportHtml = () => {
     if (payload.kind !== "report") return;
     const title = payload.title || "AI 分析报告";
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title><style>body{margin:0;padding:32px;background:#f7f9f7;color:#1e2f26;font:14px/1.75 system-ui,"Microsoft YaHei",sans-serif}article{max-width:880px;margin:0 auto;background:#fff;border:1px solid #d7e2da;border-radius:14px;padding:28px 34px;box-shadow:0 8px 24px rgba(31,58,44,.06)}h1{margin:0 0 8px;color:#1f4331;font-size:20px}small{color:#65786c;display:block;margin-bottom:20px}pre{white-space:pre-wrap;word-break:break-word;background:#f4f7f5;padding:16px;border-radius:10px;border:1px solid #dce6df;font-family:inherit}</style></head><body><article><h1>${escapeHtml(title)}</h1><small>由运营管理系统 AI 助理导出 · 请结合来源与统计口径复核</small><pre>${escapeHtml(payload.content)}</pre></article></body></html>`;
+    const bodyHtml = renderMarkdownReportBodyHtml(payload.content);
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{margin:0;padding:32px 20px;background:#f4f7f5;color:#1e2f26;font:14px/1.75 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}article{max-width:920px;margin:0 auto;background:#fff;border:1px solid #d7e2da;border-radius:16px;padding:32px 38px;box-shadow:0 8px 24px rgba(31,58,44,.06)}h1{margin:0 0 6px;color:#173d2b;font-size:22px;line-height:1.35}small.meta{color:#65786c;display:block;margin-bottom:22px;padding-bottom:14px;border-bottom:1px solid #e6eee8}h2{margin:24px 0 10px;font-size:17px;color:#1d4a34;border-left:3px solid #2c5b43;padding-left:10px}h3{margin:18px 0 8px;font-size:15px;color:#274c39}h4{margin:14px 0 6px;font-size:14px;color:#345946}p{margin:8px 0}ul,ol{margin:8px 0;padding-left:22px}li{margin:4px 0}blockquote{margin:12px 0;padding:10px 14px;background:#f3f8f4;border-left:3px solid #2c5b43;border-radius:0 8px 8px 0;color:#334a3e}code{background:#eef4f0;padding:1px 5px;border-radius:4px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}pre{white-space:pre-wrap;word-break:break-word;background:#f4f7f5;padding:14px 16px;border-radius:10px;border:1px solid #dce6df;overflow-x:auto}.table-wrap{overflow-x:auto;margin:14px 0}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #d8e3db;padding:8px 10px;text-align:left}th{background:#eef5f0;color:#1d4230;font-weight:600}tbody tr:nth-child(even){background:#fafcfa}</style></head><body><article><h1>${escapeHtml(title)}</h1><small class="meta">由运营管理系统 AI 助理导出 · 请结合来源与统计口径复核</small><section>${bodyHtml}</section></article></body></html>`;
     downloadBlob(html, `${title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40)}.html`, "text/html; charset=utf-8");
   };
 

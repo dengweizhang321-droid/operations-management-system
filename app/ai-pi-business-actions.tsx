@@ -24,7 +24,7 @@ function Value({ value, depth = 0 }: { value: unknown; depth?: number }) {
   return <dl className="ai-pi-business-values">{Object.entries(value).slice(0, 60).map(([key, item]) => <div key={key}><dt>{fields[key] ?? key}</dt><dd>{["url", "objectUrl"].includes(key) && typeof item === "string" && safeLink(item) ? <a href={item}>打开对象</a> : <Value value={item} depth={depth + 1} />}</dd></div>)}</dl>;
 }
 
-export default function AiPiBusinessActions({ sessionId, epoch, generation, ownerKey, writable }: { sessionId: string; epoch: number; generation: number; ownerKey: string; writable: boolean }) {
+export default function AiPiBusinessActions({ sessionId, epoch, generation, ownerKey, writable, active = false, inView = true }: { sessionId: string; epoch: number; generation: number; ownerKey: string; writable: boolean; active?: boolean; inView?: boolean }) {
   const identity = `${ownerKey}:business:${sessionId}:${epoch}:${generation}`;
   const [snapshot, setSnapshot] = useState<Snapshot>({ items: [] });
   const [error, setError] = useState("");
@@ -54,11 +54,25 @@ export default function AiPiBusinessActions({ sessionId, epoch, generation, owne
         const acknowledged = new Set<string>(data.acknowledgedClientRequestIds ?? (data.items ?? []).flatMap((item: Action) => (item.controls ?? []).map(control => control.clientRequestId)));
         const remaining = pendingRef.current.filter(item => !acknowledged.has(item.clientRequestId));
         if (remaining.length !== pendingRef.current.length) persist(remaining);
-      } catch (cause) { if (!controller.signal.aborted && alive.current === identity) setError(cause instanceof Error ? cause.message : "连接中断，请读取原回执。"); }
-      finally { if (!controller.signal.aborted) timer = setTimeout(() => { void read(); }, 2500); }
+        const hasOpenItems = Array.isArray(data.items) && data.items.some((item: Action) => ["prepared", "queued", "claimed", "dispatched"].includes(item.status));
+        const nextDelay = !inView && !active && !hasOpenItems && !remaining.length
+          ? null
+          : !inView
+            ? 10_000
+            : active || hasOpenItems || remaining.length
+              ? 2500
+              : 15_000;
+        if (!controller.signal.aborted && nextDelay !== null) timer = setTimeout(() => { void read(); }, nextDelay);
+      } catch (cause) {
+        if (!controller.signal.aborted && alive.current === identity) {
+          setError(cause instanceof Error ? cause.message : "连接中断，请读取原回执。");
+          if (inView || active || pendingRef.current.length > 0) timer = setTimeout(() => { void read(); }, 4000);
+        }
+      }
     }
+    if (!inView && !active && !pendingRef.current.length) return () => { controller.abort(); };
     void read(); return () => { controller.abort(); clearTimeout(timer); };
-  }, [sessionId, identity, revision, persist]);
+  }, [sessionId, identity, revision, persist, inView, active]);
   async function command(action: Action, name: string) {
     if (!ready || !writable || busyRef.current || pendingRef.current.length) return;
     const request: Pending = { clientRequestId: crypto.randomUUID(), actionId: action.actionId, command: name };
