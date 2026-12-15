@@ -271,3 +271,23 @@
 .cx-turn-files { margin:10px 0; border:1px solid var(--color-border-default); border-radius:10px; padding:10px 14px; overflow-wrap:anywhere; }
 .cx-turn-files small { color:var(--color-text-secondary); }
 .cx-turn-files a { font-size:14px; text-underline-offset:3px; }
+
+.cx-turn .cx-progress {
+  --process-ink:var(--color-brand,#126e60);
+  border-left:2px solid color-mix(in srgb,var(--process-ink) 24%,transparent);
+  margin:12px 0 17px; padding:0 0 0 15px; font-size:14px; line-height:1.75;
+  color:var(--color-text-secondary,#576e73);
+}
+.cx-progress>button { display:flex; text-align:left; align-items:baseline; gap:6px; background:none; padding:1px 0; border:0; font:inherit; color:var(--process-ink); font-weight:650; cursor:pointer; }
+.cx-progress>button:hover { text-decoration:underline; text-underline-offset:4px; }
+.cx-progress ol { list-style:none; margin:10px 0 10px 10px; padding:0; }
+.cx-progress li { display:grid; grid-template-columns:1.6em 1fr; gap:5px; align-items:baseline; margin:3px 0; }
+.cx-progress li>span { text-align:center; font-weight:600; color:var(--color-text-secondary); }
+.cx-progress li:is([data-state="已完成"],[data-state="进行中"])>span, .cx-progress [aria-current] { color:var(--process-ink); }
+.cx-progress li[aria-current] { font-weight:550; }
+.cx-summary { margin:10px 0; }
+.cx-summary>strong { font-size:13px; }
+.ai-workbench .cx-progress .cx-summary .ai-workbench-markdown { color:inherit; font-size:14px; }
+.ai-workbench .cx-progress .cx-summary p { margin:2px 0; }
+.cx-turn .cx-progress+.cx-reply { border-top:1px solid var(--color-border-default); padding-top:12px; }
+.cx-outcome strong { color:var(--color-brand,#126e60); }

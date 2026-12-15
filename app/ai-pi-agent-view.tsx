@@ -1450,6 +1450,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     onDetails: () => setDetailsOpen(value => !value) });
   const visibleProcess = shared ? process.filter(item => item.type !== "session_created") : process;
   const piComposerEditable = writable;
+  const addFollowUp = useCallback((question: string) => {
+    setDraft(previous => previous.trim() ? previous + "\n" + question : question);
+    draftInputRef.current?.focus();
+  }, []);
   // Codex sessions never offer /skill triggers (contract 5.2: Codex has no
   // skill selection at all); @-mentions are plain text templates, unrelated
   // to skills, and stay available.
@@ -1608,7 +1612,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
           {isCodexSession && detail ? (
-            <CodexTurns session={detail.session} actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
+            <CodexTurns followUp={piComposerEditable && !queueEdit && draft.length < 199600 ? addFollowUp : undefined} session={detail.session} actions={actions} files={knownFiles} events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
               Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} />
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>

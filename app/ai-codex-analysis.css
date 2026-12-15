@@ -7,10 +7,8 @@
   font-variant-numeric:tabular-nums;
 }
 .cx-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr)); gap:10px; }
-.cx-metrics>div { padding:13px 15px; border:1px solid var(--chart-line); border-radius:13px; background:var(--color-bg-surface,#fff); }
+.cx-metrics>div { padding:14px 16px; border-radius:13px; background:var(--chart-tint); }
 .cx-metrics span, .cx-metrics small, .cx-plot small, .cx-plot figcaption span { font-size:12px; color:var(--chart-muted); }
-.cx-metrics strong { display:block; margin:3px 0; font-size:22px; letter-spacing:-.025em; }
-.cx-metrics strong small { margin-left:4px; font-weight:400; }
 .cx-analysis .cx-plot { margin:12px 0; padding:16px; border:1px solid var(--chart-line); border-radius:14px; }
 .cx-plot figcaption, .cx-axis { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
 .cx-plot figcaption strong { font-size:15px; }
@@ -19,15 +17,12 @@
 .cx-plot svg text { fill:var(--chart-muted); font-size:11px; }
 .cx-axis { color:var(--chart-muted); font-size:12px; }
 .cx-axis strong { text-align:center; color:var(--chart-accent); }
-.cx-plot details { margin-top:14px; padding-top:10px; border-top:1px solid var(--chart-line); max-height:320px; overflow:auto; }
-.cx-plot summary { color:var(--chart-muted); font-size:12px; cursor:pointer; }
 .cx-plot table { margin-top:8px; width:100%; border-collapse:collapse; }
 .cx-plot th,.cx-plot td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--chart-line); }
-.cx-plot th:last-child,.cx-plot td:last-child { text-align:right; }
 .cx-plot tbody tr:hover { background:var(--chart-tint); }
 .cx-ranks { max-height:320px; overflow:auto; margin-top:14px; }
 .cx-ranks>div { display:grid; grid-template-columns:24% 1fr 22%; gap:10px; align-items:center; margin:10px 0; }
-.cx-ranks>div>div { position:relative; height:10px; border-radius:4px; background:var(--chart-tint); }
+.cx-ranks>div>div { position:relative; height:13px; border-radius:4px; background:var(--chart-tint); }
 .cx-ranks i { position:absolute; height:100%; background:var(--chart-accent); border-radius:4px; }
 .cx-ranks strong { text-align:right; }
 .cx-provenance { display:flex; gap:3px 20px; flex-wrap:wrap; color:var(--chart-muted); margin-top:10px; font-size:12px; }
@@ -35,6 +30,24 @@
 .cx-next strong { color:var(--chart-accent); margin-right:8px; }
 @media (max-width:540px) {
   .cx-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .cx-metrics>div, .cx-analysis .cx-plot { padding:10px; }
-  .cx-metrics strong { font-size:18px; }
+  .cx-analysis .cx-plot { padding:10px; }
+}
+
+.cx-analysis .cx-metrics strong { display:block; letter-spacing:-.025em; font-size:clamp(20px,2vw,26px); line-height:1.35; margin:6px 0; }
+.cx-analysis .cx-metrics strong small { margin-left:4px; color:inherit; font-size:.82em; font-weight:600; }
+.cx-analysis .cx-change[data-direction="up"] { color:var(--color-danger,#bb3223); }
+.cx-analysis .cx-change[data-direction="down"] { color:var(--color-success,#087453); }
+.cx-analysis .cx-ranks>div:not(:first-child) i { opacity:.57; }
+.cx-analysis .cx-chart-table { margin:16px 0 6px; max-height:320px; overflow:auto; border:1px solid var(--chart-line); border-radius:10px; }
+.cx-analysis .cx-chart-table table { margin:0; min-width:max-content; width:100%; font-size:13px; }
+.cx-analysis .cx-chart-table :is(th,td) { text-align:right; padding:10px 13px; white-space:nowrap; }
+.cx-analysis .cx-chart-table tr>:first-child { font-weight:600; text-align:left; }
+.cx-analysis .cx-chart-table :is(th,tfoot td) { font-weight:650; background:var(--chart-tint); }
+.cx-analysis .cx-chart-table th { position:sticky; top:0; }
+.cx-chart-table tfoot td { border:0; }
+.cx-next button { color:inherit; text-align:left; background:none; border:0; font:inherit; padding:0; cursor:pointer; }
+.cx-next button:hover { text-decoration:underline; text-underline-offset:4px; }
+@media (max-width:540px) {
+  .cx-analysis .cx-metrics>div { padding:11px; }
+  .cx-analysis .cx-metrics>div:only-child,.cx-analysis .cx-metrics>div:first-child:nth-last-child(3) { grid-column:1/-1; }
 }

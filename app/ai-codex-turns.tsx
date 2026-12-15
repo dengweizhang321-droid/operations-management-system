@@ -6,7 +6,7 @@ import { Icon } from "./ai-composer-controls";
 import AiMarkdown, { type CodexLinks } from "./ai-markdown";
 import { TurnFiles, localFile, type CodexFileActions } from "./ai-codex-files";
 import { canReadPiFile } from "./ai-codex-download";
-import type { AnalysisAccess } from "./ai-codex-analysis";
+import type { AnalysisOptions } from "./ai-codex-analysis";
 import type { PiSession, PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
 
 type Entry = ComponentType<{ item: PiEvent; isCodex: boolean }>;
@@ -16,6 +16,7 @@ type Props = {
   actions?: CodexFileActions;
   events: PiEvent[]; operations: PiOperation[]; caughtUp: boolean;
   Entry: Entry;
+  followUp?: AnalysisOptions["followUp"];
   stateLabel: (value: string) => string; failure: (code?: string) => string | undefined;
 };
 type Turn = { id: string; operation?: PiOperation; events: PiEvent[]; };
@@ -106,6 +107,11 @@ function timeline(events: PiEvent[]) {
   const calls = new Map<string, number>();
   for (const event of events) {
     if (skip.has(event.type) || (event.type === "assistant_message" && !text(event))) continue;
+    const checklist = publicChecklist(event);
+    if (checklist) {
+      entries.push({event: {...event, type: "task_plan", data: {steps: checklist}}});
+      continue;
+    }
     const id = event.data.toolCallId;
     if (typeof id === "string" && /^[A-Za-z0-9._:-]{1,160}$/.test(id)) {
       const agent = event.type === "subagent";
@@ -137,7 +143,83 @@ function stepState(item: PiEvent) {
   return "待确认";
 }
 
-type AnswerProps = { analysis?: { access?: AnalysisAccess }; value: string; links: CodexLinks; identity: string };
+type PlanStep = {step: string; status: "completed" | "in_progress" | "pending"};
+const processTypes = new Set(["task_plan","tool_start","tool_end","subagent","reasoning_summary"]);
+
+// Exec builds without a native planner publish complete public commentary
+// snapshots. Never infer a plan from user text, tool output or final Markdown.
+function publicChecklist(event: PiEvent) {
+  if (event.type !== "assistant_message" || event.data.phase !== "commentary") return;
+  const raw = text(event).trim();
+  if (!raw.startsWith("任务计划") || raw.length > 9000) return;
+  const [heading, ...lines] = raw.split(/\r?\n/).filter(line => line.trim());
+  if (!/^任务计划[：:]?\s*$/.test(heading) || !lines.length || lines.length > 32) return;
+  const steps: PlanStep[] = [];
+  for (const line of lines) {
+    const match = /^- \[([ xX>])\]\s+(.{1,240})$/.exec(line.trim());
+    if (!match || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(match[2])) return;
+    steps.push({step: match[2], status: match[1] === ">" ? "in_progress" : match[1] === " " ? "pending" : "completed"});
+  }
+  if (steps.filter(s => s.status === "in_progress").length <= 1) return steps;
+}
+
+function readPlan(event?: PiEvent): PlanStep[] {
+  const steps = event?.data.steps;
+  return Array.isArray(steps) && steps.length <= 32 && steps.every(s => s && typeof s.step === "string"
+    && s.step.trim() && s.step.length <= 240 && ["completed","in_progress","pending"].includes(s.status)) ? steps : [];
+}
+
+function Progress({entries, Entry, pending, stopped, settled, duration, plan, complete, failed}: {
+  entries: ReturnType<typeof timeline>; Entry: Entry; pending: boolean; stopped: boolean; settled: boolean;
+  duration: string; plan: PlanStep[]; complete: number; failed: number;
+}) {
+  const [manual, setManual] = useState<{phase: string; open: boolean}>();
+  const phase = settled ? "done" : stopped ? "stopped" : "live";
+  const open = manual?.phase === phase ? manual.open : !settled;
+  const current = plan.findIndex(s => s.status === "in_progress");
+  const done = plan.filter(s => s.status === "completed").length;
+  const actions = entries.filter(({event}) => event.type !== "task_plan");
+  const state = stopped ? "执行中断" : settled ? "执行结束" : pending ? "执行中" : "同步中";
+  const title = !plan.length ? state + (complete ? " · 已结束 " + complete + " 项操作" : "")
+    : settled && done === plan.length ? "已完成 " + done + " 个步骤"
+    : pending && current >= 0 ? "执行中 · " + (current+1) + " / " + plan.length
+    : state + " · 已完成 " + done + " / " + plan.length + (settled ? " · 其余待确认" : "");
+  return <section className="cx-progress" aria-label="本轮执行过程">
+    <button type="button" aria-expanded={open} onClick={() => setManual({phase, open: !open})}>
+      <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+      <span aria-live="polite">{title}{failed > 0 && " · 异常 " + failed + " 项"}{duration}</span>
+    </button>
+    <div hidden={!open}>
+      {!!plan.length && <ol aria-label="任务计划">{plan.map(({step,status}, i) => {
+        const active = status === "in_progress" && pending;
+        const label = status === "completed" ? "已完成" : active ? "进行中" :
+          stopped ? "未完成" : settled ? "待确认" : "待执行";
+        return <li key={i} data-state={label} aria-current={active ? "step" : undefined}>
+          <span role="img" aria-label={label} title={label}>{status === "completed" ? "✓" : active ? "◉" : "○"}</span>{step}
+        </li>;
+      })}</ol>}
+      {actions.map(({event,end}) => {
+          if (event.type === "reasoning_summary") return <div className="cx-summary" key={event.eventSeq}>
+            <strong>公开思考摘要</strong><Entry item={event} isCodex/>
+          </div>;
+          const key = event.eventSeq;
+          const item = end ? (event.type === "subagent" ? end : {...end, data: {...event.data, ...end.data}}) : event;
+          const failed = stepState(item) === "异常";
+          const active = !end && event.type === "tool_start" && pending && actions.at(-1)?.event === event;
+          const note = event.type === "subagent" ? " · " + (pending && item.data.status === "in_progress" ? "进行中" : stepState(item))
+            : item.type === "tool_end" ? " · " + stepState(item)
+            : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
+          return <details key={key} className="cx-step"><summary>{label(event)}{note}{end && elapsed(event.createdAt, end.createdAt)}</summary>
+            {event.data.name === "system_tool" && protectedTools.has(String(event.data.tool))
+              ? <span>{failed ? "本次读取异常，不能据此确认结果。" : "仅展示本次读取的公开来源与状态。"}</span>
+              : <Entry item={item} isCodex/>}
+          </details>;
+      })}
+    </div>
+  </section>;
+}
+
+type AnswerProps = { analysis?: AnalysisOptions; value: string; links: CodexLinks; identity: string };
 const Answer = memo(function Answer({ value, links, analysis }: AnswerProps) {
   const root = useRef<HTMLDivElement>(null);
   const [headings, setHeadings] = useState<string[]>([]);
@@ -180,19 +262,27 @@ const Answer = memo(function Answer({ value, links, analysis }: AnswerProps) {
     </details>}
     <div ref={root}><AiMarkdown content={value} codex={links} analysis={analysis} expandTables /></div>
   </div>;
-}, (a, b) => a.value === b.value && a.identity === b.identity);
+}, (a, b) => a.value === b.value && a.identity === b.identity && a.analysis?.followUp === b.analysis?.followUp
+  && a.analysis?.waiting === b.analysis?.waiting);
 
-function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure }: { turn: Turn } & Omit<Props, "events"|"operations">) {
+function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure, followUp }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
   const entries = useMemo(() => timeline(events), [events]);
   const status = operation?.status ?? String(events.filter(e => e.type === "status").at(-1)?.data.status ?? "");
   const pending = ["running","queued","canceling","aborting"].includes(status);
   const stopped = terminal.has(status);
-  const preview = useMemo(() => piLiveText(events, turn.id, {clearOnUnboundAnswer:true}), [events, turn.id]);
+  const settled = caughtUp && ["succeeded", "completed"].includes(status);
+  const process = entries.filter(({event}) => processTypes.has(event.type));
+  const firstAction = process[0]?.event;
+  const plan = readPlan(process.filter(({event}) => event.type === "task_plan").at(-1)?.event);
+  const duration = settled || stopped ? elapsed(operation?.createdAt ?? events[0]?.createdAt,
+    operation?.updatedAt ?? events.at(-1)?.createdAt) : "";
+  const live = useMemo(() => piLiveText(events, turn.id, {clearOnUnboundAnswer:true}), [events, turn.id]);
+  const preview = pending && /^任务计划[：:]?\s*\n- \[/.test(live) ? "" : live;
   const user = events.filter(e => e.type === "user_message");
   const replies = entries.filter(({event}) => event.type === "assistant_message");
-  const final = caughtUp && ["succeeded","completed"].includes(status) ? replies.filter(({event}) => event.data.phase === "final_answer").at(-1)?.event : undefined;
-  const oldReply = !final && ["succeeded","completed"].includes(status) && caughtUp && replies.every(({event}) => event.data.phase == null) ? replies.at(-1)?.event : undefined;
+  const final = settled ? replies.filter(({event}) => event.data.phase === "final_answer").at(-1)?.event : undefined;
+  const oldReply = !final && settled && replies.every(({event}) => event.data.phase == null) ? replies.at(-1)?.event : undefined;
   const target = final ?? oldReply;
   const copyText = target ? text(target) : [...replies.filter(e => e.event.data.phase !== "commentary").map(e => text(e.event)), preview].filter(Boolean).join("\n\n");
   const article = useRef<HTMLElement>(null);
@@ -226,7 +316,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const error = operation?.errorCode || String(latestError?.data.code ?? latestError?.data.errorCode ?? "");
   const explanation = error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : "");
   const notices = entries.filter(({event}) =>
-    !["assistant_message","notice","tool_start","tool_end","subagent","reasoning_summary","artifact_status","file_ready"].includes(event.type));
+    !processTypes.has(event.type) && !["assistant_message","notice","artifact_status","file_ready"].includes(event.type));
   if (!user.length && !entries.length && !preview) return null;
   if (!events[0]?.operationId && !user.length && !replies.length && !preview) {
     return <div className="cx-comment"><Entry item={events[0]!} isCodex /></div>;
@@ -246,37 +336,29 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
     <TurnFiles actions={actions} files={attached} title="本轮引用"/>
     <article ref={article} className="ai-workbench-message ai-workbench-assistant">
       <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
-        {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !steps.length && !replies.length ? "思考中" : stateLabel(status)}
-          {!pending && elapsed(operation?.createdAt ?? events[0]?.createdAt, operation?.updatedAt ?? events.at(-1)?.createdAt)}
+        {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !firstAction && !replies.length ? "思考中" : stateLabel(status)}
+          {!firstAction && duration}
         </span>}
       </div>
       <div className="ai-workbench-message-content">
-        {entries.map(({event, end}) => {
+        {entries.map(({event}) => {
           const key = event.eventSeq;
           if (event.type === "assistant_message") {
             if (event.data.phase === "commentary") return <div className="cx-comment" key={key}><AiMarkdown codex={links} content={text(event)}/></div>;
             return <div className="cx-reply" key={key} data-cx-answer={key}>
               {event.data.phase === "partial_answer" && <small>答复片段</small>}
               <Answer value={text(event)} links={links} identity={linkIdentity}
-                analysis={event === target ? { access: session?.engine === "codex" && !session.retired &&
+                analysis={event === target ? { followUp, access: session?.engine === "codex" && !session.retired &&
                   !["revoked","frozen","unknown"].includes(session.status)
-                    ? { session, event, onDenied: actions?.onDenied } : undefined } : undefined}/>
+                    ? { session, event, onDenied: actions?.onDenied } : undefined }
+                  : event.data.phase === "final_answer" && !stopped && !settled ? {waiting:true} : undefined}/>
               {event !== target && (pending || replies.length > 1) && <button className="ai-workbench-text" type="button" onClick={() => void copyReply(key, text(event))}>{copied?.key === key ? copied.message : "复制此段"}</button>}
             </div>;
           }
           if (event.type === "notice") return <div key={key} className="cx-comment"><Entry item={event} isCodex/></div>;
-          if (!["tool_start","tool_end","subagent","reasoning_summary"].includes(event.type)) return null;
-          const item = end ? (event.type === "subagent" ? end : {...end, data: {...event.data, ...end.data}}) : event;
-          const failed = stepState(item) === "异常";
-          const active = !end && event.type === "tool_start" && pending && entries.at(-1)?.event === event;
-          const note = event.type === "subagent" ? " · " + (pending && item.data.status === "in_progress" ? "进行中" : stepState(item))
-            : item.type === "tool_end" ? " · " + stepState(item)
-            : active ? " · 进行中" : event.type === "tool_start" ? " · 开始" : "";
-          return <details key={key} className="cx-step"><summary>{label(event)}{note}{end && elapsed(event.createdAt, end.createdAt)}</summary>
-            {event.data.name === "system_tool" && protectedTools.has(String(event.data.tool))
-              ? <span>{failed ? "本次读取异常，不能据此确认结果。" : "仅展示本次读取的公开来源与状态。"}</span>
-              : <Entry item={item} isCodex/>}
-          </details>;
+          return event === firstAction ? <Progress key="progress" entries={process} Entry={Entry}
+            pending={pending} settled={settled} stopped={stopped} duration={duration} plan={plan}
+            complete={complete} failed={failedSteps} /> : null;
         })}
         {preview && <div aria-live="polite" className="cx-live">
           <AiMarkdown codex={links} content={preview} partial={pending}/>
@@ -284,12 +366,15 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
           {!pending && <small>未确认完整的输出</small>}
         </div>}
         <TurnFiles actions={actions} files={outputs} title="本轮生成"/>
-        {caughtUp && !pending && (steps.length > 0 || outputs.length > 0) && <div className="cx-outcome">
-          {steps.length > 0 && <span>已结束 {complete} 步</span>}
-          {failedSteps > 0 && <span>异常 {failedSteps} 步</span>}
-          {stoppedSteps > 0 && <span>已停止 {stoppedSteps} 步</span>}
-          {unconfirmed > 0 && <span>待确认 {unconfirmed} 步</span>}
+        {caughtUp && !pending && (firstAction || outputs.length > 0) && <div className="cx-outcome">
+          {settled && <strong>{ready < outputs.length ? "执行结束 · 文件待核对" : "已完成"}</strong>}
+          {plan.length > 0 && <span>计划完成 {plan.filter(s => s.status === "completed").length}/{plan.length} 步</span>}
+          {steps.length > 0 && <span>已结束 {complete} 项操作</span>}
+          {failedSteps > 0 && <span>异常 {failedSteps} 项</span>}
+          {stoppedSteps > 0 && <span>已停止 {stoppedSteps} 项</span>}
+          {unconfirmed > 0 && <span>待确认 {unconfirmed} 项</span>}
           {outputs.length > 0 && <span>可下载 {ready}/{outputs.length} 个文件</span>}
+          {duration && <span>用时 {duration.slice(3)}</span>}
         </div>}
         {stopped && <div className="cx-failed" role="status"><strong>{stateLabel(status)}</strong>{explanation && " · " + explanation} {recovery(status, error)}</div>}
         <div className="cx-footer">

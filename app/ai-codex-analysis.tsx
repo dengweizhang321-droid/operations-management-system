@@ -3,55 +3,54 @@
 import { useEffect, useRef, useState } from "react";
 import type { PiEvent, PiSession } from "./ai-pi-agent-view";
 
-type Point = {label: string; value: number | null};
-type Metric = {label: string; value: number | string | null; unit?: string; change?: string};
-type Chart = {type: "trend" | "rank"; title: string; unit?: string; points: Point[]};
-type Data = {metrics: Metric[]; chart?: Chart; source?: string; version?: string; asOf?: string; filters?: string; next?: string};
+import { changeOf, parse, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
 export type AnalysisAccess = {session: PiSession; event: PiEvent; onDenied?: () => void};
-
-const text = (v: unknown, max = 200) => typeof v === "string" && v.length <= max && !!v.trim()
-  && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(v);
-const numeric = (v: unknown) => v === null || (typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER);
-const fields = (v: unknown, keys: string): v is Record<string,unknown> => !!v && typeof v === "object" &&
-  !Array.isArray(v) && Object.keys(v).every(k => keys.split(" ").includes(k));
-const unit = (v: unknown) => v === undefined || text(v, 24);
-
-function parse(raw: string): Data | null {
-  if (raw.length > 64_000) return null;
-  let d: unknown;
-  try { d = JSON.parse(raw); } catch { return null; }
-  if (!fields(d, "metrics chart source version asOf filters next")) return null;
-  if (![d.source, d.version, d.asOf, d.filters, d.next].every(v => v === undefined || text(v, 400))) return null;
-  const metrics = d.metrics === undefined ? [] : d.metrics;
-  if (!Array.isArray(metrics) || metrics.length > 4 || (!metrics.length && !d.chart) ||
-    !metrics.every(m => fields(m, "label value change unit") && text(m.label, 80) && (numeric(m.value) || text(m.value, 80)) &&
-      unit(m.unit) && (m.change === undefined || text(m.change, 80)))) return null;
-  const c = d.chart;
-  if (c !== undefined && !(fields(c, "type title unit points") && (c.type === "rank" || c.type === "trend") &&
-    text(c.title) && unit(c.unit) && Array.isArray(c.points) && c.points.length >= 2 && c.points.length <= 100 &&
-    c.points.every(p => fields(p, "label value") && text(p.label, 100) && numeric(p.value)))) return null;
-  return {...d, metrics} as Data;
-}
+export type AnalysisOptions = {waiting?: boolean; access?: AnalysisAccess; followUp?: (question: string) => void};
 
 // Markdown may close an unfinished fence at EOF. Require a literal matching
 // closer from the final reply before interpreting even syntactically valid JSON.
-export function renderAnalysis(block: string, raw: string, access?: AnalysisAccess) {
+export function renderAnalysis(block: string, raw: string, options: AnalysisOptions) {
   const lines = block.trim().split(/\r?\n/);
   const open = /^(`{3,}|~{3,})analysis[ \t]*$/.exec(lines[0]);
   const close = lines.at(-1)?.trim();
   if (!open || !close || close.length < open[1].length || close !== open[1][0].repeat(close.length)) return null;
   const data = parse(raw);
-  return data ? <Analysis data={data} access={access}/> : null;
+  return data ? <Analysis data={data} {...options}/> : null;
 }
 
-const display = (value: Point["value"] | string) => value === null ? "缺测" : String(value);
+const display = (value: Point["value"] | string) => value === null ? "缺测" : typeof value === "number" ?
+  value.toLocaleString("zh-CN", {maximumSignificantDigits: 17}) : value;
+
+function columns(chart: Chart) {
+  const unit = chart.unit ? "（" + chart.unit + "）" : "";
+  const first = chart.dimension ?? "项目";
+  const previous = chart.points.some(p => p.previous !== undefined) || chart.total?.previous !== undefined;
+  return previous ? [first, (chart.previousLabel ?? "上期")+unit, (chart.currentLabel ?? "本期")+unit, chart.changeLabel ?? "变动"]
+    : [first,(chart.currentLabel ?? chart.title)+unit];
+}
+
+function cells(p: Point, comparison: boolean) {
+  return comparison ? [p.label,p.previous ?? null,p.value,changeOf(p) ?? "—"] : [p.label,p.value];
+}
+
+function Change({value}: {value: string}) {
+  const match = /([+＋↑↓−－-])\s*\d+(?:\.\d+)?\s*(?:%|％|个百分点|万?元|件|台|单|人|次|$)/.exec(value);
+  const up = match && "+＋↑".includes(match[1]);
+  const direction = match ? up ? "up" : "down" : undefined;
+  return <span className="cx-change" data-direction={direction}>{match && !/[↑↓]/.test(value)
+    ? value.slice(0,match.index) + (up ? "↑ " : "↓ ") + value.slice(match.index) : value}</span>;
+}
+
 function download(chart: Chart, points: Point[]) {
   const quote = (v: string | number | null) => {
-    let s = display(v);
+    let s = v === null ? "缺测" : String(v);
     if (typeof v === "string" && /^[\s\u200b-\u200f\u2060]*[=+@\-＝＋＠－]/.test(s)) s = "'" + s;
     return '"' + s.replaceAll('"','""') + '"';
   };
-  const rows = [["项目", chart.title, "单位"], ...points.map(p => [p.label, p.value, chart.unit ?? "未提供"])];
+  const header = columns(chart);
+  const all = chart.total ? [...points, chart.total] : points;
+  const rows = header.length === 4 ? [header, ...all.map(p => cells(p,true))] :
+    [[header[0], chart.title, "单位"], ...all.map(p => [p.label, p.value, chart.unit ?? "未提供"])];
   const csv = rows.map(r => r.map(quote).join(",")).join("\r\n");
   const a = document.createElement("a");
   const url = URL.createObjectURL(new Blob(["\uFEFF",csv], {type: "text/csv;charset=utf-8"}));
@@ -101,9 +100,10 @@ function Export({access, chart, points}: {access: AnalysisAccess; chart: Chart; 
   </button>{error && <span role="alert">{error}</span>}</>;
 }
 
-function Plot({chart, access}: {chart: Chart; access?: AnalysisAccess}) {
+function Plot({chart, access, originalTable}: {chart: Chart; access?: AnalysisAccess; originalTable?: boolean}) {
   const trend = chart.type === "trend";
-  const points = trend ? chart.points : [...chart.points].sort((a,b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
+  const points = chart.points;
+  const header = columns(chart);
   const values = points.flatMap(p => p.value === null ? [] : [p.value]);
   const min = Math.min(0,...values), max = Math.max(0,...values);
   const fraction = (n: number) => (n - min) / (max - min || 1);
@@ -115,7 +115,7 @@ function Plot({chart, access}: {chart: Chart; access?: AnalysisAccess}) {
   return <figure className="cx-plot">
     <figcaption><strong>{chart.title}</strong><span>单位 · {chart.unit ?? "未提供"}</span></figcaption>
     {missing > 0 && <small>{missing} 项缺测，未按零值计算</small>}
-    {trend ? <>
+    {values.length < 2 ? <small>有效数据不足两项，仅展示明细。</small> : trend ? <>
       <svg viewBox="0 0 588 155" role="img" aria-label={chart.title + "，各点数值见明细"}>
         {Array.from(new Set([min, max, 0])).map(n => <g key={n}>
           <line x1="68" x2="568" y1={y(n)} y2={y(n)} stroke="currentColor" opacity=".16"/>
@@ -141,30 +141,37 @@ function Plot({chart, access}: {chart: Chart; access?: AnalysisAccess}) {
         <strong>{display(p.value)}</strong>
       </div>)}
     </div>}
-    <details>
-      <summary>查看图表明细 · {points.length} 项</summary>
-      {access && <Export access={access} chart={chart} points={points}/>}
+    {!originalTable && <div className="cx-chart-table">
       <table data-column-filter-scope="none">
-        <thead><tr><th>项目</th><th>{chart.title}{chart.unit && "（" + chart.unit + "）"}</th></tr></thead>
+        <thead><tr>{header.map((label,i) => <th scope="col" key={i}>{label}</th>)}</tr></thead>
         <tbody>{points.map((p,i) => <tr key={i} onMouseEnter={() => select(i)}>
-          <td>{p.label}</td><td>{display(p.value)}</td>
+          <Row point={p} comparison={header.length === 4}/>
         </tr>)}</tbody>
+        {chart.total && <tfoot><tr><Row point={chart.total} comparison={header.length === 4}/></tr></tfoot>}
       </table>
-    </details>
+    </div>}
+    {access && <Export access={access} chart={chart} points={points}/>}
   </figure>;
 }
 
-function Analysis({data, access}: {data: Data; access?: AnalysisAccess}) {
+function Row({point, comparison}: {point: Point; comparison: boolean}) {
+  return <>{cells(point,comparison).map((v,i) => <td key={i}>{i === 3 && typeof v === "string" ?
+    <Change value={v}/> : display(v)}</td>)}</>;
+}
+
+export function Analysis({data, access, followUp, originalTable}: AnalysisOptions & {data: Data; originalTable?: boolean}) {
   return <section className="cx-analysis" aria-label="分析摘要">
     {!!data.metrics.length && <div className="cx-metrics">{data.metrics.map((m,i) => <div key={i}>
       <span>{m.label}</span><strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
-      {m.change && m.value !== null && <small>{m.change}</small>}
+      {m.change && m.value !== null && <Change value={m.change}/>}
     </div>)}</div>}
-    {data.chart && <Plot chart={data.chart} access={access}/>}
-    <div className="cx-provenance">
+    {data.chart && <Plot chart={data.chart} access={access} originalTable={originalTable}/>}
+    {!originalTable && <div className="cx-provenance">
       <span>来源　{data.source ?? "未提供"}</span><span>版本　{data.version ?? "未提供"}</span>
       <span>截至　{data.asOf ?? "未提供"}</span><span>筛选　{data.filters ?? "未提供"}</span>
-    </div>
-    {data.next && <div className="cx-next"><strong>建议追问</strong> {data.next}</div>}
+    </div>}
+    {data.next && <div className="cx-next"><strong>可继续追问</strong>
+      {followUp ? <button type="button" title="添加到输入框" onClick={() => followUp(data.next!)}>{data.next}</button> : data.next}
+    </div>}
   </section>;
 }

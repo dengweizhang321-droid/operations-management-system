@@ -489,7 +489,7 @@ def claim_validation():
     return row.id, row.preview_token, row.file_name, raw
 
 
-def finish_validation(artifact_id, token, *, valid, preview, mime, reason):
+def finish_validation(artifact_id, token, *, valid, preview, mime, reason, count=None):
     """A failed, stale or expired validator never publishes bytes."""
     with mutation():
         row = CodexArtifact.objects.select_for_update().filter(
@@ -520,6 +520,13 @@ def finish_validation(artifact_id, token, *, valid, preview, mime, reason):
                 row.preview_size, row.preview_sha256 = len(preview), hashlib.sha256(preview).hexdigest()
                 for pos in range(0, row.preview_size, PART):
                     _piece(row, pos // PART, preview[pos:pos+PART], "preview").save(force_insert=True)
+        if passed and (count == "report" or (type(count) is int and 1 <= count <= 1000)):
+            manifest = json.loads(row.manifest_json)
+            if count == "report":
+                manifest["reportTemplate"] = True
+            else:
+                manifest["previewCount"] = count
+            row.manifest_json = canonical(manifest)
         row.save()
         if authorized:
             service.event(session, "file_ready" if passed else "artifact_status",

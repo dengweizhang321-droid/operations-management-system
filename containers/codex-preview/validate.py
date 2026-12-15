@@ -4,6 +4,7 @@ import hashlib
 from html.parser import HTMLParser
 import io
 import json
+import os
 import re
 import stat
 import subprocess
@@ -206,15 +207,18 @@ def check_pdf(raw):
             if isinstance(obj, (pikepdf.Dictionary, pikepdf.Stream)):
                 require(not forbidden.intersection(obj.keys()) and str(obj.get("/S")) not in forbidden
                         and str(obj.get("/Type")) not in forbidden)
+        return len(pdf.pages)
 
 
-def sheet_view(raw, groups=None):
+def sheet_view(raw, groups=None, counts=None):
     import openpyxl
     # Parse only after the bounded package and relationship checks above.
     workbook = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True, keep_links=False)
     formulas = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False)
     try:
         require(0 < len(workbook.worksheets) <= 128)
+        if counts is not None:
+            counts["sheets"] = len(workbook.worksheets)
         # Keep just one rendered sheet in memory. Repeated references to
         # long shared strings can inflate a small workbook past the PDF/JSON
         # budget well before the last sheet.
@@ -269,9 +273,9 @@ def sheet_view(raw, groups=None):
         workbook.close()
 
 
-def render_office(raw, ext, groups=None):
+def render_office(raw, ext, groups=None, counts=None):
     if ext == "xlsx":
-        return "application/json", sheet_view(raw, groups)
+        return "application/json", sheet_view(raw, groups, counts)
     path = Path("/tmp") / ("source." + ext)
     path.write_bytes(raw)
     subprocess.run(["/usr/bin/libreoffice", "-env:UserInstallation=file:///tmp/lo", "--headless",
@@ -282,11 +286,13 @@ def render_office(raw, ext, groups=None):
     if preview.stat().st_size > MAX_PREVIEW:
         raise PreviewTooLarge
     pdf = preview.read_bytes()
-    check_pdf(pdf)
+    pages = check_pdf(pdf)
+    if counts is not None:
+        counts["pages"] = pages
     return "application/pdf", pdf
 
 
-def inspect_file(raw, ext, budget, embedded=False):
+def inspect_file(raw, ext, budget, embedded=False, counts=None):
     require(0 < len(raw) <= 20 * MIB)
     if ext in OFFICE or ext == "zip":
         listing = budget.archive(raw, ext)
@@ -296,7 +302,7 @@ def inspect_file(raw, ext, budget, embedded=False):
                     "truncated": False}]}, ensure_ascii=False).encode()
         if not embedded:
             try:
-                return render_office(raw, ext, listing)
+                return render_office(raw, ext, listing, counts)
             except PreviewTooLarge:
                 raise
             except Exception as error:
@@ -304,7 +310,9 @@ def inspect_file(raw, ext, budget, embedded=False):
     elif ext in {"png", "jpg", "jpeg", "webp"}:
         budget.image(raw, ext)
     elif ext == "pdf":
-        check_pdf(raw)
+        pages = check_pdf(raw)
+        if counts is not None:
+            counts["pages"] = pages
     elif ext in {"html", "htm", "txt", "md", "csv", "tsv", "json"}:
         text = raw.decode("utf-8-sig")
         require("\0" not in text)
@@ -319,6 +327,12 @@ def inspect_file(raw, ext, budget, embedded=False):
             parser.feed(text)
             parser.close()
             require(parser.opened and parser.closed)
+            # A display hint for our report template, never a trust decision.
+            if (counts is not None and text.startswith('<!doctype html><html lang="zh-CN"><meta charset="utf-8">')
+                    and text.count('<script type="application/json" id="codex-report-v1">') == 1
+                    and '<input id="query"' in text and '<button id="save">' in text
+                    and '<script>const cells=' in text and text.endswith("</script></html>")):
+                counts["report"] = 1
     else:
         raise ValueError("unsupported_type")
     return "", b""
@@ -327,10 +341,15 @@ def inspect_file(raw, ext, budget, embedded=False):
 def main():
     try:
         extension = sys.stdin.buffer.readline(12).strip().decode("ascii")
-        mime, data = inspect_file(sys.stdin.buffer.read(20 * MIB + 1), extension, Budget())
+        counts = {}
+        mime, data = inspect_file(sys.stdin.buffer.read(20 * MIB + 1), extension, Budget(), counts=counts)
         if len(data) > MAX_PREVIEW:
             raise PreviewTooLarge
-        sys.stdout.buffer.write(b"OK " + mime.encode("ascii") + b"\n" + data)
+        header = b"OK " + mime.encode("ascii")
+        if counts and os.getenv("CODEX_PREVIEW_COUNTS") == "1":
+            key, value = next(iter(counts.items()))
+            header += f" {key}={value}".encode("ascii")
+        sys.stdout.buffer.write(header + b"\n" + data)
     except PreviewUnavailable:
         sys.stdout.buffer.write(b"PREVIEW_FAILED\n")
     except PreviewTooLarge:

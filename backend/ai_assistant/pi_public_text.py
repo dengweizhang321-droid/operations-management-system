@@ -1,4 +1,5 @@
 """Persist only public text deltas for a foreground Pi model dispatch."""
+from contextlib import contextmanager
 import json
 from time import monotonic
 
@@ -11,6 +12,22 @@ def public_phase(value):
     # Missing phase is a legacy answer. An explicit unknown phase must
     # never fall back to treating the last such message as a conclusion.
     return value if value in ("commentary", "partial_answer", "final_answer") else "unclassified"
+
+
+@contextmanager
+def public_operation(operation):
+    try:
+        principal = pi_service.principal_for_work(operation)
+    except pi_service.PiWorkCanceled as error:
+        raise AiError("Pi 已停止，已派发的模型请求禁止重发", "pi_canceled_during_dispatch", 503) from error
+    with mutation(principal):
+        op = PiOperation.objects.select_for_update().get(pk=operation.pk)
+        session = PiSession.objects.select_for_update().get(pk=op.session_id)
+        if op.cancel_requested or op.status != "running":
+            raise AiError("Pi 已停止，已派发的模型请求禁止重发", "pi_canceled_during_dispatch", 503)
+        if (session.active_operation_id, session.epoch, session.generation) != (op.id, op.epoch, op.generation):
+            raise AiError("Pi 公开输出已离开原任务", "access_denied", 403)
+        yield session, op
 
 
 class PublicText:
@@ -33,17 +50,7 @@ class PublicText:
         if not self.pending and not finished:
             return
         text = "".join(self.pending)
-        try:
-            principal = pi_service.principal_for_work(self.operation)
-        except pi_service.PiWorkCanceled as error:
-            raise AiError("Pi 已停止，已派发的模型请求禁止重发", "pi_canceled_during_dispatch", 503) from error
-        with mutation(principal):
-            op = PiOperation.objects.select_for_update().get(pk=self.operation.pk)
-            session = PiSession.objects.select_for_update().get(pk=op.session_id)
-            if op.cancel_requested or op.status != "running":
-                raise AiError("Pi 已停止，已派发的模型请求禁止重发", "pi_canceled_during_dispatch", 503)
-            if (session.active_operation_id, session.epoch, session.generation) != (op.id, op.epoch, op.generation):
-                raise AiError("Pi 公开输出已离开原任务", "access_denied", 403)
+        with public_operation(self.operation) as (session, op):
             stage = {"phase": self.phase} if self.phase else {}
             if text:
                 pi_service.event(session, "provider_text_delta", {

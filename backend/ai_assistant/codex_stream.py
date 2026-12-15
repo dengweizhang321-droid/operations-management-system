@@ -17,7 +17,7 @@ from time import monotonic
 from threading import BoundedSemaphore, Lock
 
 from .model_capabilities import MAX_PROVIDER_BYTES, MAX_REPLY_CHARACTERS
-from .pi_public_text import PublicText, public_phase
+from .pi_public_text import PublicText, public_operation, public_phase
 from .policy import AiError
 from .provider_contract import InvalidProviderResponse
 
@@ -28,8 +28,37 @@ def _invalid(reason):
     return InvalidProviderResponse(reason, stage="stream", protocol="openai_responses", mode="sse")
 
 
+def public_plan(item):
+    """Whitelist just the main agent's public checklist, never arbitrary tool arguments."""
+    if (not isinstance(item, dict) or item.get("type") != "function_call"
+            or item.get("name") != "update_plan" or item.get("namespace") not in (None, "", "functions")
+            or item.get("status") not in (None, "completed")):
+        return
+    raw = item.get("arguments")
+    if not isinstance(raw, str) or len(raw) > 32768:
+        return
+    try:
+        args = json.loads(raw)
+    except (ValueError, RecursionError):
+        return
+    plan = args.get("plan") if isinstance(args, dict) else None
+    if not isinstance(plan, list) or not 1 <= len(plan) <= 32:
+        return
+    steps = []
+    for row in plan:
+        if not isinstance(row, dict) or row.get("status") not in ("pending", "in_progress", "completed"):
+            return
+        step = row.get("step")
+        if (not isinstance(step, str) or not step.strip() or len(step) > 240
+                or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u202a-\u202e\u2066-\u2069]", step)):
+            return
+        steps.append({"step": step.strip(), "status": row["status"]})
+    if sum(s["status"] == "in_progress" for s in steps) <= 1:
+        return steps
+
+
 class RawResponsesStream:
-    def __init__(self, operation, request_id, echo_live_text=True):
+    def __init__(self, operation, request_id, echo_live_text=True, native_plan=False):
         self.operation = operation
         self.request_id = request_id
         # Batch 2 item 2 (pi_codex.model_relay's own comment at its call
@@ -45,6 +74,7 @@ class RawResponsesStream:
         # path for the `model` kind is never constructed through this
         # class at all and is completely unaffected either way.
         self.echo_live_text = echo_live_text
+        self.native_plan = native_plan
         self.decoder = codecs.getincrementaldecoder("utf-8")("strict")
         self.buffer = ""
         self.done = False
@@ -123,7 +153,23 @@ class RawResponsesStream:
             # charge for.
             if kind in ("response.completed", "response.incomplete", "response.failed"):
                 self.result = event.get("response") if isinstance(event.get("response"), dict) else {}
+            if self.native_plan and self.echo_live_text and kind == "response.completed":
+                self._publish_plan()
             self.done = True
+
+    def _publish_plan(self):
+        # Some providers only include the final items in response.completed.
+        # Publish at most one snapshot per successful dispatch, never deltas.
+        from . import pi_service
+        output = self.result.get("output")
+        candidates = reversed(output) if isinstance(output, list) else ()
+        for source in (candidates, (e["data"].get("item") for e in reversed(self.events)
+                                    if e["event"] == "response.output_item.done")):
+            for item in source:
+                if steps := public_plan(item):
+                    with public_operation(self.operation) as (session, op):
+                        pi_service.event(session, "task_plan", {"steps": steps}, op)
+                    return
 
     def _added(self, event):
         item = event.get("item")

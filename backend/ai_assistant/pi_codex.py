@@ -47,7 +47,7 @@ from .policy import AiError, canonical, passive
 # get_pi_dataset_export alone was already meant to prevent.
 CODEX_MCP_EXCLUDED = {"start_pi_dataset_export", "get_pi_dataset_export"}
 
-# contract 4.2's tool_policy whitelist: the seven function tools Codex
+# Accept the optional public update_plan alongside the seven tools Codex
 # 0.172.0's own exec runtime always offers (containers/pi-agent/codex-
 # config.toml's model never sees anything else as a bare function), plus the
 # three MCP-resource-primitive functions the real probe confirmed Codex
@@ -57,7 +57,7 @@ CODEX_MCP_EXCLUDED = {"start_pi_dataset_export", "get_pi_dataset_export"}
 # are offered independently of which MCP servers are configured).
 CODEX_BUILTIN_TOOLS = {
     "exec_command", "write_stdin", "request_user_input", "view_image",
-    "get_goal", "create_goal", "update_goal",
+    "get_goal", "create_goal", "update_goal", "update_plan",
     "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
 }
 
@@ -456,7 +456,8 @@ def model_relay(payload, op, principal):
     # it also never sees these tool names declared at all (stripped just
     # below), so telling it it is authorized would be actively misleading.
     from .codex_reporting import instructions_for_analysis
-    analysis_hint = instructions_for_analysis(pi_selection.codex_datasets_enabled())
+    native_plan = any(t.get("type") == "function" and t.get("name") == "update_plan" for t in body.get("tools", []))
+    analysis_hint = instructions_for_analysis(pi_selection.codex_datasets_enabled(), native_plan=native_plan, main=not is_subagent)
     network_hint = "" if is_subagent else pi_network.authorization_hint(op)
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
@@ -502,7 +503,7 @@ def model_relay(payload, op, principal):
     # own commentary/final_answer multi-messageId case (4.2a) is unaffected:
     # this only ever suppresses a request this check identifies as a
     # collaborator's, never the main thread's.
-    stream = RawResponsesStream(op, payload["requestId"], echo_live_text=not is_subagent)
+    stream = RawResponsesStream(op, payload["requestId"], echo_live_text=not is_subagent, native_plan=native_plan)
 
     from .pi_cancellation import model_checks
     parent_cancel = transport._cancel_check.get()

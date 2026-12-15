@@ -88,21 +88,42 @@ function DatasetReceipt({file}: {file: PiFile}) {
   </details>;
 }
 
+function fileInfo(file: PiFile) {
+  const ext = file.fileName.split(".").at(-1)?.toUpperCase() ?? "";
+  const manifest = file.manifest as {previewCount?: unknown; reportTemplate?: unknown} | undefined;
+  const count = manifest?.previewCount;
+  const known = file.chunked && file.validationStatus === "passed" && typeof count === "number"
+    && Number.isInteger(count) && count > 0 && count <= 1000;
+  const report = file.chunked && file.validationStatus === "passed" && manifest?.reportTemplate === true
+    && ["HTML","HTM"].includes(ext);
+  const detail = report ? "交互看板" : known && ext === "XLSX" && count <= 128 ? count + " 张表"
+    : known && ["DOCX","PPTX","PDF"].includes(ext) ? (ext === "PDF" ? "" : "预览 ") + count + " 页" : "";
+  const color = ["XLSX","CSV","TSV"].includes(ext) ? "#148263" :
+    ["HTML","HTM","PPTX","PDF"].includes(ext) ? "#b4592a" : "#3966bd";
+  return {ext: /^[A-Z0-9]{1,8}$/.test(ext) ? ext : "文件", color, detail};
+}
+
 export function TurnFiles({files, title, actions}: {files: PiFile[]; title: string; actions?: CodexFileActions}) {
   if (!files.length) return null;
-  return <div className="cx-turn-files" aria-label={title}>
+  return <div className="cx-turn-files cx-file-grid" aria-label={title}>
     <small>{title}</small>
     {files.map(file => {
       const readable = canReadPiFile(file);
       const isImage = file.validationStatus === "passed" && /^image\/(png|jpeg|webp)$/.test(file.mimeType);
+      const {ext, color, detail} = fileInfo(file);
       return <div className="cx-attachment" key={file.id}>
+        {!isImage && <svg aria-hidden="true" width="24" height="28" viewBox="0 0 24 28" fill="none"
+          stroke={color} strokeWidth="1.8" strokeLinejoin="round" strokeLinecap="round">
+          <path d="M4 2h10l6 6v18H4zM14 2v7h6M8 14h8M8 19h5"/>
+        </svg>}
         {isImage && actions && <button type="button" aria-label={"查看原图 " + file.fileName}
           className="cx-thumb-button" onClick={() => actions.preview(file)}>
           <CodexThumbnail file={file} onDenied={actions.onDenied}/>
         </button>}
         <div className="cx-file-label">
-          <PiFileDownload file={file}/>
-          <small>{formatAttachmentSize(file.sizeBytes)}
+          {readable && actions ? <button className="cx-file-title" type="button" title={"预览 " + file.fileName}
+            onClick={() => actions.preview(file)}>{file.fileName}</button> : <PiFileDownload file={file}/>}
+          <small>{ext}{detail && " · " + detail} · {formatAttachmentSize(file.sizeBytes)}
             {file.version && file.version > 1 ? " · 第 " + file.version + " 版" : ""}
             {file.validationStatus === "passed" ? " · 校验通过" : ""}
             {file.previewStatus === "failed" && readable ? " · 预览不可用，可下载原件" : ""}
