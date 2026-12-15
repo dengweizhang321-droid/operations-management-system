@@ -3,7 +3,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { piLiveText } from "@/lib/ai/pi-live-text";
 import { Icon } from "./ai-composer-controls";
-import { AiMarkdown } from "./ai-chat-workbench";
+import AiMarkdown from "./ai-markdown";
 import type { PiEvent, PiFile, PiOperation } from "./ai-pi-agent-view";
 import { CodexFileCard, canRead, type FileActions } from "./ai-codex-files";
 
@@ -96,14 +96,10 @@ const Answer = memo(function Answer({ value, files, open }: { value: string; fil
   const headingSelector = ".ai-workbench-markdown > :is(h1,h2,h3,h4)";
   useEffect(() => {
     const node = root.current;
-    if (!node || value.length < 500) return;
-    function update() {
-      setHeadings(Array.from(node!.querySelectorAll(headingSelector)).map(h => h.textContent ?? "").slice(0, 100));
-    }
-    update();
-    const observer = new MutationObserver(update);
-    observer.observe(node, {childList: true, subtree: true});
-    return () => observer.disconnect();
+    if (!node || value.length < 500) { setHeadings([]); return; }
+    // The headings render alongside this component. Observing all descendants
+    // here would also observe code/table controls being remounted by Markdown.
+    setHeadings(Array.from(node.querySelectorAll(headingSelector)).map(h => h.textContent ?? "").slice(0, 100));
   }, [value]);
   return <div className="cx-answer">
     {headings.length >= 3 && <details className="cx-outline"><summary>答复目录 · {headings.length}</summary>
