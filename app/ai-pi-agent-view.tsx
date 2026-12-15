@@ -1,5 +1,6 @@
 "use client";
 
+import { CodexTurns } from "./ai-codex-turns";
 import { piLiveText } from "@/lib/ai/pi-live-text";
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
@@ -17,7 +18,7 @@ import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
 type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
-type PiOperation = { id: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
+export type PiOperation = { id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
 type PiFile = { id: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
 type PiSkillRef = { id: string; packageVersion: string; sha256: string };
@@ -306,10 +307,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const messageBody = useRef<HTMLDivElement>(null);
   const lastAnswer = useRef<HTMLElement>(null);
   const pinned = useRef(true);
+  const lastPinnedTop = useRef(0);
+  const [showReturn, setShowReturn] = useState(false);
+  const [unseen, setUnseen] = useState(false);
   const pointerScrolling = useRef(false);
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
-  useEffect(() => { pinned.current = true; }, [sessionId]);
+  useEffect(() => { pinned.current = true; lastPinnedTop.current = 0; setShowReturn(false); setUnseen(false); }, [sessionId]);
   // B3: append a Chat handoff to whatever draft is already there (never
   // overwrite it), then let the caller clear handoffTask -- that is what
   // stops this effect from re-applying the same handoff, including across a
@@ -326,7 +330,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const body = messageBody.current;
     if (!body) return;
     const observer = new ResizeObserver(() => {
-      if (pinned.current && scroll.current?.clientHeight) scroll.current.scrollTop = scroll.current.scrollHeight;
+      if (pinned.current && scroll.current?.clientHeight) {
+        scroll.current.scrollTop = scroll.current.scrollHeight;
+        lastPinnedTop.current = scroll.current.scrollTop;
+      }
     });
     observer.observe(body);
     return () => observer.disconnect();
@@ -440,6 +447,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         }
         const remaining = reconcilePiPending(pendingRef.current, snapshot, page.items);
         if (remaining.length !== pendingRef.current.length) persistPending(remaining);
+        if (snapshot.session.engine === "codex" && page.items.length && !pinned.current) setUnseen(true);
         setEvents(items => mergePiEvents(environmentChanged ? [] : items, page.items));
         setEventsCaughtUp(!page.hasMore);
         cursor = Math.max(cursor, ...page.items.map(item => item.eventSeq));
@@ -1171,9 +1179,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           onTouchMove={() => { pinned.current = false; }}
           onPointerDown={() => { pointerScrolling.current = true; }} onPointerUp={() => { pointerScrolling.current = false; }} onPointerCancel={() => { pointerScrolling.current = false; }} onPointerLeave={() => { pointerScrolling.current = false; }}
           onKeyDown={event => { if (["ArrowUp", "PageUp", "Home"].includes(event.key)) pinned.current = false; if (event.key === "End") pinned.current = true; }}
-          onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) pinned.current = true; else if (pointerScrolling.current) pinned.current = false; } }}><div className="ai-workbench-messages" ref={messageBody}>
+          onScroll={() => { const element = scroll.current; if (element?.clientHeight) { if (element.scrollHeight - element.scrollTop - element.clientHeight < 80) {
+              pinned.current = true; lastPinnedTop.current = element.scrollTop; setShowReturn(false); setUnseen(false);
+            } else if (pointerScrolling.current || (isCodexSession && (!pinned.current || element.scrollTop < lastPinnedTop.current - 1))) {
+              // A delayed bottom-scroll event can arrive after another chunk
+              // expands the answer. Only detach on movement away from the tail.
+              pinned.current = false; setShowReturn(isCodexSession);
+            } } }}><div className="ai-workbench-messages" ref={messageBody}>
           {isBlank && <div className="ai-workbench-empty ai-empty-hero ai-pi-empty"><span className="ai-workbench-brand"><Icon name="spark" /></span><h3>交给我来分步完成</h3><p>描述复杂分析任务或拖入表格文件，系统会自动准备运行环境并输出报告或表格。</p>{!shared && !detail && <button type="button" className="ai-pi-empty-new-btn" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>或先创建一个空白任务环境</button>}</div>}
           {!shared && !detail && detailsOpen && <div className="ai-workbench-feedback" role="status">尚未创建环境：已选模型 {selectedPiModel?.name || "未选择"}、技能 {skillRefs.length} 项、权限 {AGENT_PERM_LABELS[effectivePerm]}。直接发送任务将自动创建环境。</div>}
+          {isCodexSession && detail ? (
+            <CodexTurns events={events} operations={detail.operations} caughtUp={eventsCaughtUp}
+              Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} />
+          ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
             <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
@@ -1181,8 +1199,20 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
+          </>}
+          {isCodexSession && !frozen && !!completedFiles.length && <div className="ai-pi-completed">
+            <strong>本轮产物</strong>
+            {completedFiles.map(file => <a key={file.id} href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a>)}
+          </div>}
           {!!detail?.files.length && <section className="ai-pi-files" aria-label="附件与产物"><h3>附件与产物</h3>{detail.files.map(file => <div key={file.id}><a href={`/api/ai/pi/files/${encodeURIComponent(file.id)}/content`} download>{file.fileName}</a><small>{file.direction === "input" ? "上传" : "产物"} · {file.sizeBytes.toLocaleString()} 字节</small>{file.direction === "input" && <label><input type="checkbox" checked={fileIds.includes(file.id)} disabled={!writable || active || attachmentEnvironmentChanged} onChange={() => setFileIds(items => items.includes(file.id) ? items.filter(id => id !== file.id) : [...items, file.id])} />本轮使用</label>}<details><summary>来源清单与校验</summary><pre>{safeManifest(file.manifest)}</pre><code>SHA-256: {file.sha256}</code></details></div>)}</section>}
         </div></div>
+        {isCodexSession && showReturn && (shared || panel === "chat") && <button type="button" className="cx-return" onClick={() => {
+          pinned.current = true; setShowReturn(false); setUnseen(false);
+          if (scroll.current) {
+            scroll.current.scrollTop = scroll.current.scrollHeight;
+            lastPinnedTop.current = scroll.current.scrollTop;
+          }
+        }}>{unseen ? "有新内容 · " : ""}回到底部 ↓</button>}
         <form className="ai-pi-composer" hidden={!shared && panel !== "chat"} onSubmit={event => { void send(event); }}>
           <input ref={imageInput} type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { void upload(event); }} />
           <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />

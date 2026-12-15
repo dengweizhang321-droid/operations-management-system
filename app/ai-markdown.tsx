@@ -42,7 +42,9 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   );
 }
 
-function TableBlock({ children }: { children?: ReactNode }) {
+function TableBlock({ children, expand }: { children?: ReactNode; expand?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
   const [copied, setCopied] = useState(false);
   const copyTsv = async () => {
@@ -62,6 +64,11 @@ function TableBlock({ children }: { children?: ReactNode }) {
   return (
     <div className="ai-workbench-table-wrap">
       <div className="ai-workbench-table-tools">
+        {expand && <button type="button" className="ai-table-copy-btn" onClick={() => { setExpanded(true); dialog.current?.showModal(); }}>放大表格</button>}
+        {expand && <dialog ref={dialog} className="cx-table-dialog" aria-label="放大表格" onClose={() => setExpanded(false)}>
+          <button type="button" className="ai-table-copy-btn" onClick={() => dialog.current?.close()}>关闭</button>
+          {expanded && <TableBlock>{children}</TableBlock>}
+        </dialog>}
         <button type="button" className="ai-table-copy-btn" onClick={() => void copyTsv()}>
           {copied ? "已复制表格（可粘贴 Excel）" : "复制表格"}
         </button>
@@ -73,14 +80,14 @@ function TableBlock({ children }: { children?: ReactNode }) {
   );
 }
 
-export default function AiMarkdown({ content, partial = false }: { content: string; partial?: boolean }) {
+export default function AiMarkdown({ content, partial = false, expandTables = false }: { content: string; partial?: boolean; expandTables?: boolean }) {
   return (
     <div className="ai-workbench-markdown">
       <Markdown
         remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough]}
         skipHtml
         components={{
-          table: ({ children }) => <TableBlock>{children}</TableBlock>,
+          table: ({ children }) => <TableBlock expand={expandTables && !partial}>{children}</TableBlock>,
           pre: ({ children }) => {
             const first = Array.isArray(children) ? children[0] : children;
             if (first && typeof first === "object" && "props" in first) {
