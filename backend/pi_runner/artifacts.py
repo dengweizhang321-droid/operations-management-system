@@ -35,8 +35,8 @@ def _part_size(item, part):
     return min(PART, item['sizeBytes'] - part * PART)
 
 
-def _manifest(session):
-    values = session.broker.transfer(session, {'action': 'output_manifest'})['files']
+def _manifest(session, *, include_parts=False):
+    values = session.broker.transfer(session, {'action': 'output_manifest', 'partDigests': include_parts})['files']
     return {v['fileName']: v for v in values}
 
 
@@ -50,6 +50,7 @@ class Turn:
         self.folder = 'codex-' + uuid.uuid4().hex
         self.inputs = {}
         self.outputs = {}
+        self.delivered_parts = set()
         self.acked = False
         limits = session.broker.limits
         remaining = limits['workspaceBytes'] - ROUND_BYTES - HEADROOM
@@ -68,13 +69,17 @@ class Turn:
             raise ValueError('invalid_part')
         previous = self.inputs.get(item['id'])
         if previous is None:
+            if part:
+                raise ValueError('missing_part')
             if (len(self.inputs) >= MAX_FILES or self.size() + item['sizeBytes'] > ROUND_BYTES):
                 raise ValueError('file_input_limit')
         elif previous != item:
             raise ValueError('file_collision')
+        result = session.broker.transfer(session, {'action': 'artifact_write', 'folder': self.folder,
+                                                    'file': item, 'part': part, 'base64': raw})
+        if result.get('written') is not True:
+            raise ValueError('part_unconfirmed')
         self.inputs[item['id']] = item
-        session.broker.transfer(session, {'action': 'artifact_write', 'folder': self.folder,
-                                          'file': item, 'part': part, 'base64': raw})
         return {'part': part, 'sha256': item['sha256']}
 
     def size(self):
@@ -87,7 +92,7 @@ class Turn:
         return session.broker.transfer(session, {'action': 'artifact_commit', 'folder': self.folder, 'files': files})
 
     def collect(self, session):
-        current = _manifest(session)
+        current = _manifest(session, include_parts=True)
         changed = [item for path, item in current.items() if session.before_files.get(path) != item['sha256']]
         if (len(changed) > MAX_FILES or self.size() + sum(f['sizeBytes'] for f in changed) > ROUND_BYTES
                 or any(not 1 <= f['sizeBytes'] <= MAX_BYTES for f in changed)):
@@ -101,26 +106,34 @@ class Turn:
                 session.error = 'file_collision'
                 return []
             self.outputs[filename] = item
-            files.append({**item, 'fileName': filename})
+            # Per-part hashes are private Runner evidence. Retain them
+            # only in memory, never in the terminal receipt or public state.
+            if len(item['partDigests']) != (item['sizeBytes'] + PART - 1) // PART:
+                raise ValueError('file_manifest_changed')
+            files.append({'fileName': filename, **{k: item[k] for k in ('sizeBytes', 'mimeType', 'sha256')}})
         return files
 
     def read(self, session, payload):
-        item = self.outputs[payload['fileName']]
-        if self.acked or payload['sha256'] != item['sha256']:
+        item = self.outputs.get(payload['fileName'])
+        if self.acked or not item or payload['sha256'] != item['sha256']:
             raise ValueError('file_manifest_changed')
         part = payload['part']
         count = _part_size(item, part)
         data = session.broker.transfer(session, {'action': 'artifact_read', 'file': item, 'part': part})
-        if len(base64.b64decode(data['base64'], validate=True)) != count:
+        raw = base64.b64decode(data['base64'], validate=True)
+        if len(raw) != count or hashlib.sha256(raw).hexdigest() != item['partDigests'][part]:
             raise ValueError('file_integrity')
-        # Caller verifies the assembled SHA-256 before publication. In
-        # particular a concurrently changed output cannot be acknowledged.
+        # The caller additionally checks the assembled hash before storage.
+        self.delivered_parts.add((payload['fileName'], part))
         return {'part': part, 'sha256': item['sha256'], 'base64': data['base64']}
 
     def ack(self, session, payload):
         if not session.files_collected or payload['files'] != session.terminal_receipt['files']:
             raise ValueError('file_manifest_changed')
         if not self.acked:
+            if any((name, part) not in self.delivered_parts
+                   for name, item in self.outputs.items() for part in range(len(item['partDigests']))):
+                raise ValueError('file_transfer_incomplete')
             # Freeze every possible writer during compare + unlink. Never
             # remove a previous output or a manually managed workspace file.
             outputs = [v for v in self.outputs.values() if v['fileName'].startswith(self.folder + '/')]

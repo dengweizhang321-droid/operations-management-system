@@ -11,11 +11,12 @@ FILES = (
 )
 
 
-def install(directory):
+def install(directory, cache=None):
     directory.mkdir(mode=0o755, exist_ok=True, parents=True)
     for resource, name, size, sha256 in FILES:
-        with urllib.request.urlopen(BASE + resource, timeout=60) as response:
-            raw = response.read(size + 1)
+        source = (cache / name).open('rb') if cache else urllib.request.urlopen(BASE + resource, timeout=60)
+        with source:
+            raw = source.read(size + 1)
         if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
             raise ValueError('unexpected_font_resource')
         target = directory / name
@@ -24,4 +25,6 @@ def install(directory):
 
 
 if __name__ == '__main__':
-    install(Path(sys.argv[1]))
+    if len(sys.argv) not in (2, 3):
+        sys.exit('usage: fetch_cjk.py DESTINATION [OFFLINE_CACHE]')
+    install(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) == 3 else None)

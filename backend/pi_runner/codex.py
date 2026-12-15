@@ -292,7 +292,11 @@ class CodexSession(Session):
             labels = self.image_labels()
         if labels.get('teruisi.pi.codex') is None:
             raise ValueError('workspace_codex_image_required')
-        self.artifact_protocol = 2 if labels.get('teruisi.pi.artifacts') == '2' else None
+        # An earlier image may speak v2 but lack the private part-digest
+        # contract. Negotiate before ingress, never discover this at ACK.
+        self.artifact_protocol = 2 if (
+            labels.get('teruisi.pi.artifacts') == '2'
+            and labels.get('teruisi.pi.artifact-parts') == '1') else None
         self.native_capabilities = True
         self.local_restore_protocol = False
         self.local_bound = False
