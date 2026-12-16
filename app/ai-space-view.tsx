@@ -3,9 +3,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import Image from "next/image";
 
-type SceneId = "product_main" | "product_detail" | "promotion";
+type SceneId = "product_main" | "sku_spec" | "product_detail" | "promotion" | "buyer_show_draft";
 type ImageSize = "1024x1024" | "1024x1536" | "1536x1024";
-type SpaceScene = { id: SceneId; label: string; description: string; defaultSize: ImageSize };
+type SpaceScene = { id: SceneId; label: string; description: string; defaultSize: ImageSize; draftOnly?: boolean };
+type SpaceReferenceImage = {
+  id?: string;
+  source: "own_sku" | "market_competitor" | "custom";
+  imageUrl: string;
+  label?: string;
+  productName?: string;
+  sku?: string;
+};
 type SpaceTemplate = {
   id: string;
   scene: SceneId;
@@ -95,6 +103,7 @@ type SpaceDraft = {
   sku: string;
   sellingPoints: string;
   additionalInstructions: string;
+  referenceImages: SpaceReferenceImage[];
   count: number;
 };
 
@@ -110,6 +119,7 @@ function initialDraft(): SpaceDraft {
     sku: "",
     sellingPoints: "",
     additionalInstructions: "",
+    referenceImages: [],
     count: 1,
   };
 }
@@ -158,6 +168,10 @@ export default function AiSpaceView({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [syncWarning, setSyncWarning] = useState("");
+  const [refQuery, setRefQuery] = useState("");
+  const [refKind, setRefKind] = useState<"all" | "own_sku" | "market_competitor">("all");
+  const [refCandidates, setRefCandidates] = useState<SpaceReferenceImage[]>([]);
+  const [refLoading, setRefLoading] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const assetsPageControllerRef = useRef<AbortController | null>(null);
@@ -309,6 +323,37 @@ export default function AiSpaceView({
   const sceneProfiles = admittedProfiles(meta?.profiles, selectedTemplate);
   const hasAdmittedProfile = sceneProfiles.some((item) => item.id === draft.modelProfileId);
 
+  const searchReferences = async () => {
+    setRefLoading(true);
+    try {
+      const qs = new URLSearchParams({ kind: refKind, q: refQuery.trim(), limit: "12" });
+      const res = await fetch(`/api/ai/space/references?${qs.toString()}`, { cache: "no-store" });
+      const payload = await readJson<{ items: SpaceReferenceImage[] }>(res, "拉取参考图失败");
+      setRefCandidates(payload.items || []);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "拉取参考图失败");
+    } finally {
+      setRefLoading(false);
+    }
+  };
+
+  const toggleReference = (candidate: SpaceReferenceImage) => {
+    setDraft((current) => {
+      const exists = current.referenceImages.some((r) => r.imageUrl === candidate.imageUrl);
+      if (exists) {
+        return { ...current, referenceImages: current.referenceImages.filter((r) => r.imageUrl !== candidate.imageUrl) };
+      }
+      if (current.referenceImages.length >= 4) return current;
+      return {
+        ...current,
+        referenceImages: [
+          ...current.referenceImages,
+          { source: candidate.source, imageUrl: candidate.imageUrl, label: candidate.productName || candidate.sku || "" },
+        ],
+      };
+    });
+  };
+
   const chooseScene = (scene: SceneId) => {
     const candidates = meta?.templates.filter((item) => item.scene === scene && item.isEnabled) ?? [];
     const template = candidates.find((item) => item.isDefault) ?? candidates[0];
@@ -347,6 +392,15 @@ export default function AiSpaceView({
       sku: draft.sku.trim(),
       sellingPoints: draft.sellingPoints.trim(),
       additionalInstructions: draft.additionalInstructions.trim(),
+      ...(draft.referenceImages.length > 0
+        ? {
+            referenceImages: draft.referenceImages.slice(0, 4).map((ref) => ({
+              source: ref.source,
+              imageUrl: ref.imageUrl,
+              label: ref.label || ref.productName || ref.sku || "",
+            })),
+          }
+        : {}),
       count: draft.count,
     };
     const signature = JSON.stringify(requestBody);
@@ -477,14 +531,15 @@ export default function AiSpaceView({
 
     <div className="ai-space-create-grid">
       <article className="panel ai-space-scene-panel">
-        <div className="section-header"><div><h3>1. 选择生成场景</h3><p>首版聚焦三类可审计的商品视觉，不生成买家秀或真人背书。</p></div></div>
+        <div className="section-header"><div><h3>1. 选择生成场景</h3><p>覆盖主图、SKU 规格图、卖点详情、活动视觉及内部买家秀草稿（5 场景），支持拉取自家白底图与竞品参考图。</p></div></div>
         <div className="ai-space-scenes" role="radiogroup" aria-label="图片生成场景">
           {(meta?.scenes ?? []).map((scene) => <button key={scene.id} id={`ai-space-scene-${scene.id}`} type="button" role="radio" aria-checked={draft.scene === scene.id} tabIndex={draft.scene === scene.id ? 0 : -1} className={draft.scene === scene.id ? "active" : ""} onClick={() => chooseScene(scene.id)} onKeyDown={(event) => chooseSceneWithKeyboard(event, scene.id)}>
-            <span aria-hidden="true">{scene.id === "product_main" ? "◇" : scene.id === "product_detail" ? "▤" : "✦"}</span>
+            <span aria-hidden="true">{scene.id === "product_main" ? "◇" : scene.id === "sku_spec" ? "◫" : scene.id === "product_detail" ? "▤" : scene.id === "buyer_show_draft" ? "⚑" : "✦"}</span>
             <strong>{scene.label}</strong>
             <small>{scene.description}</small>
           </button>)}
         </div>
+        {draft.scene === "buyer_show_draft" && <div className="inventory-feedback inventory-feedback-warning" role="status"><span>!</span><div><strong>买家秀内部草稿风险提示</strong><p>本场景生成图仅供内部陈列与氛围构思参考，严禁直接对外发布为真实消费者评价或真人代言图。</p></div></div>}
         <div className="ai-space-safety"><span>安全边界</span><p>{meta?.safetyNotice ?? "禁止请求虚构背书、认证、价格或销量；生成物仅作草稿并须人工复核。"}</p></div>
       </article>
 
@@ -497,6 +552,38 @@ export default function AiSpaceView({
           <label><span>生成数量</span><select value={draft.count} onChange={(event) => setDraft((current) => ({ ...current, count: Number(event.target.value) }))}>{Array.from({ length: meta?.limits.maximumImages ?? 4 }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1} 张</option>)}</select></label>
           <label className="ai-space-form-wide"><span>可核验卖点</span><textarea maxLength={800} value={draft.sellingPoints} onChange={(event) => setDraft((current) => ({ ...current, sellingPoints: event.target.value }))} placeholder="用分号分隔；不要填写尚未核实的参数、认证、价格或销量" /></label>
           <label className="ai-space-form-wide"><span>补充构图要求</span><textarea maxLength={800} value={draft.additionalInstructions} onChange={(event) => setDraft((current) => ({ ...current, additionalInstructions: event.target.value }))} placeholder="例如：左侧柔光，右侧保留活动文案留白" /></label>
+          <div className="ai-space-form-wide" style={{ border: "1px solid var(--border, #e5e7eb)", borderRadius: 8, padding: 10 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+              <strong>多参考图选择（最多 4 张 · 已选 {draft.referenceImages.length}/4）</strong>
+              <select value={refKind} onChange={(e) => setRefKind(e.target.value as "all" | "own_sku" | "market_competitor")}>
+                <option value="all">全部参考源</option>
+                <option value="own_sku">自家 SKU 白底/主图</option>
+                <option value="market_competitor">市场竞品参考图</option>
+              </select>
+              <input value={refQuery} onChange={(e) => setRefQuery(e.target.value)} placeholder="按 SKU / 商品名搜索" />
+              <button type="button" className="secondary-button" disabled={refLoading} onClick={() => void searchReferences()}>
+                {refLoading ? "拉取中…" : "自动拉取参考图"}
+              </button>
+            </div>
+            {refCandidates.length > 0 && (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                {refCandidates.map((cand) => {
+                  const picked = draft.referenceImages.some((r) => r.imageUrl === cand.imageUrl);
+                  return (
+                    <button
+                      key={cand.imageUrl}
+                      type="button"
+                      className={picked ? "primary-button" : "secondary-button"}
+                      style={{ fontSize: 12 }}
+                      onClick={() => toggleReference(cand)}
+                    >
+                      {picked ? "✓ " : ""}{cand.source === "own_sku" ? "[自家]" : "[竞品]"} {cand.productName || cand.sku || "参考图"}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
           <label><span>场景模板 *</span><select required value={draft.templateId} onChange={(event) => {
             const template = sceneTemplates.find((item) => item.id === event.target.value);
             const templateId = event.target.value;

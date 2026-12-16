@@ -1381,6 +1381,15 @@ def _context(conv, principal, prompt, *, private_context=True, promotion_locator
         frames = summary_seed + frames
     if not private_context:
         return frames
+    if frames and getattr(conv, "project_id", None):
+        from . import projects as project_service
+        proj_ctx = project_service.build_project_context(conv.project_id, principal)
+        if proj_ctx:
+            frames[-1]["content"] += (
+                "\n<project_context>"
+                + proj_ctx.replace("<", "\\u003c")
+                + "</project_context>"
+            )
     if frames:
         frames[-1]["content"] += knowledge.context(prompt, principal)
     memories = memory.recall(prompt[:200], principal, include_preferences=True)

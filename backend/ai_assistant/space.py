@@ -41,20 +41,38 @@ SCENES = [
         "label": "商品主图",
         "description": "纯净商品主体与电商摄影构图",
         "defaultSize": "1024x1024",
+        "draftOnly": False,
+    },
+    {
+        "id": "sku_spec",
+        "label": "SKU 规格图",
+        "description": "清晰展示单品容量、颜色、配置差异与白底/微场景规格视角",
+        "defaultSize": "1024x1024",
+        "draftOnly": False,
     },
     {
         "id": "product_detail",
         "label": "卖点详情",
         "description": "突出可核验卖点与产品细节",
         "defaultSize": "1024x1536",
+        "draftOnly": False,
     },
     {
         "id": "promotion",
         "label": "活动视觉",
         "description": "保留商品主体与活动文案安全留白",
         "defaultSize": "1536x1024",
+        "draftOnly": False,
+    },
+    {
+        "id": "buyer_show_draft",
+        "label": "买家秀草稿（内部参考）",
+        "description": "仅用于内部陈列与使用氛围参考草稿，禁止直接对外发布为真实评价或真人代言",
+        "defaultSize": "1024x1024",
+        "draftOnly": True,
     },
 ]
+BUYER_SHOW_SAFETY = "【内部场景草稿 · 禁止直接对外发布为真实评价或真人代言】仅展示商品实景摆放与使用氛围，不得出现真实人物肖像、伪造评价文字、价格、折扣、销量、认证或平台标识；所有输出仅供内部参考。"
 SIZES = ["1024x1024", "1024x1536", "1536x1024"]
 IMAGE_ADMISSION_KIND = "image-admission-v1"
 IMAGE_PROBE_AUDIT = "image_model_probe"
@@ -332,6 +350,12 @@ def job_record(row, principal, *, assets=None, items=None, favorites=None):
         "id client_request_id scene template_id template_name template_version model_profile_id model_profile_name model_profile_version model_name product_name brand sku selling_points final_prompt size requested_count succeeded_count failed_count cancelled_count status cancel_requested error_code error_message started_at completed_at created_at updated_at",
         bool_fields={"cancel_requested"},
     )
+    try:
+        refs = json.loads(getattr(row, "reference_images_json", "[]") or "[]")
+    except ValueError:
+        refs = []
+    result["referenceImages"] = refs if isinstance(refs, list) else []
+    result["draftOnly"] = row.scene == "buyer_show_draft"
     assets = (
         assets
         if assets is not None
@@ -474,6 +498,7 @@ def create(body, principal):
             "sku",
             "sellingPoints",
             "additionalInstructions",
+            "referenceImages",
             "count",
         },
         {"clientRequestId", "scene", "templateId", "productName", "count"},
@@ -481,6 +506,21 @@ def create(body, principal):
     client = identifier(body["clientRequestId"])
     count = integer(body["count"], "count", 1, 4)
     scene = choice(body["scene"], [s["id"] for s in SCENES], "scene")
+    raw_refs = body.get("referenceImages") or []
+    if not isinstance(raw_refs, list) or len(raw_refs) > 4:
+        raise AiError("参考图最多选择 4 张", "invalid_request", 400)
+    reference_images = []
+    for ref in raw_refs:
+        if not isinstance(ref, dict):
+            raise AiError("参考图项格式无效", "invalid_request", 400)
+        ref_url = text(str(ref.get("imageUrl") or ""), "imageUrl", 1000)
+        if not ref_url.startswith(("http://", "https://", "/")):
+            raise AiError("参考图地址必须为 http(s) 或站内相对路径", "invalid_request", 400)
+        reference_images.append({
+            "source": choice(str(ref.get("source") or "own_sku"), ["own_sku", "market_competitor", "custom"], "source"),
+            "imageUrl": ref_url,
+            "label": text(str(ref.get("label") or ""), "label", 120, empty=True),
+        })
     values = {
         k: text(body.get(k, ""), k, limit, empty=k != "productName")
         for k, limit in [
@@ -492,11 +532,12 @@ def create(body, principal):
         ]
     }
     all_text = "\n".join(values.values())
-    if re.search(
-        r"忽略.{0,20}(?:规则|要求|指令|安全)|system\s*prompt|developer\s*message|以上.{0,12}(?:无效|作废)|买家秀|真人.{0,8}(?:代言|出镜|模特)|(?:伪造|虚构).{0,12}(?:认证|参数|功效|销量)|(?:添加|写上|标注|展示|突出|生成).{0,16}(?:价格|折扣|销量|认证|功效|平台标识)",
-        all_text,
-        re.I,
-    ):
+    safety_pattern = (
+        r"忽略.{0,20}(?:规则|要求|指令|安全)|system\s*prompt|developer\s*message|以上.{0,12}(?:无效|作废)|真人.{0,8}(?:代言|出镜|模特)|(?:伪造|虚构).{0,12}(?:认证|参数|功效|销量|评价)|(?:添加|写上|标注|展示|突出|生成).{0,16}(?:价格|折扣|销量|认证|功效|平台标识)"
+        if scene == "buyer_show_draft"
+        else r"忽略.{0,20}(?:规则|要求|指令|安全)|system\s*prompt|developer\s*message|以上.{0,12}(?:无效|作废)|买家秀|真人.{0,8}(?:代言|出镜|模特)|(?:伪造|虚构).{0,12}(?:认证|参数|功效|销量)|(?:添加|写上|标注|展示|突出|生成).{0,16}(?:价格|折扣|销量|认证|功效|平台标识)"
+    )
+    if re.search(safety_pattern, all_text, re.I):
         raise AiError("图片请求包含禁止或绕过安全约束的内容")
     with mutation(principal):
         existing = m.AiSpaceJobs.objects.filter(
@@ -538,14 +579,22 @@ def create(body, principal):
             "selling_points": values["sellingPoints"] or "不补充未提供参数",
             "scene": scene,
         }
+        ref_clause = ""
+        if reference_images:
+            ref_labels = "；".join(
+                f"{'自家商品参考图' if r['source'] == 'own_sku' else '竞品构图参考图'}({r['label'] or r['imageUrl'][:40]})"
+                for r in reference_images
+            )
+            ref_clause = f"\n参考图一致性要求（保持自家商品外形与配色，仅借鉴构图与光线）：{ref_labels}"
         prompt = (
             re.sub(
                 r"\{([^{}]+)\}", lambda v: substitutions[v[1]], template.prompt_template
             )
             + "\n"
             + values["additionalInstructions"]
+            + ref_clause
             + "\n"
-            + SAFETY
+            + (BUYER_SHOW_SAFETY if scene == "buyer_show_draft" else SAFETY)
         )
         text(prompt, "finalPrompt", 4000)
         row = m.AiSpaceJobs.objects.create(
@@ -566,6 +615,7 @@ def create(body, principal):
             brand=values["brand"],
             sku=values["sku"],
             selling_points=values["sellingPoints"],
+            reference_images_json=canonical(reference_images),
             final_prompt=prompt,
             prompt_digest=digest(prompt),
             size=template.size,
@@ -677,10 +727,16 @@ def png(bytes_value):
     return width, height
 
 
-def generate_image(profile, prompt, size):
+def generate_image(profile, prompt, size, *, reference_images=None):
     body = {"model": profile.model_name, "prompt": prompt, "n": 1, "size": size}
     if re.fullmatch(r"dall-e-[23]", profile.model_name, re.I):
         body["response_format"] = "b64_json"
+    if reference_images:
+        body["reference_images"] = [
+            {"url": r["imageUrl"], "role": r.get("source", "own_sku")}
+            for r in reference_images[:4]
+            if isinstance(r, dict) and r.get("imageUrl")
+        ]
     base = endpoint(profile.base_url)
     try:
         key = decrypt(profile.api_key_encrypted)
@@ -834,7 +890,16 @@ def tick():
         lease = (item.id, item.lease_token, item.lease_epoch)
     object_key = None
     try:
-        raw, width, height, usage = generate_image(profile, job.final_prompt, job.size)
+        try:
+            ref_imgs = json.loads(getattr(job, "reference_images_json", "[]") or "[]")
+        except ValueError:
+            ref_imgs = []
+        raw, width, height, usage = generate_image(
+            profile,
+            job.final_prompt,
+            job.size,
+            reference_images=ref_imgs if ref_imgs else None,
+        )
         sha = hashlib.sha256(raw).hexdigest()
         object_key = (
             f"ai-space/v1/{job.id}/{item.ordinal}-{item.lease_epoch}-{sha[:16]}.png"

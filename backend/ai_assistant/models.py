@@ -7,6 +7,13 @@ from .pi_models import (PiSession, PiOperation, PiDispatch, PiEvent, PiFile, PiE
 from .dingtalk_models import (AiDingTalkSession, AiDingTalkReceipt, AiDingTalkSettings, AiDingTalkSchedule,
     AiDingTalkScheduleRun, AiCustomerServiceAutoAnalysisSettings, AiWebSearchSettings)
 from .skill_package_models import AiSkillPackage, AiSkillPackageFile
+from .project_models import (
+    AiProject,
+    AiProjectFile,
+    AiProjectNote,
+    AiProjectThread,
+    AiConfirmedActionDraft,
+)
 from .control_models import (
     AiDataRevision,
     AiWriteAuthority,
@@ -739,6 +746,7 @@ class AiConversations(models.Model):
     title = models.TextField()
     model_id = models.TextField(null=True, blank=True)
     created_by = models.TextField()
+    project_id = models.TextField(null=True, blank=True, db_index=True)
     archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(default=timezone.now)
@@ -1231,6 +1239,7 @@ class AiSpaceJobs(models.Model):
     brand = models.TextField(default="")
     sku = models.TextField(default="")
     selling_points = models.TextField(default="")
+    reference_images_json = models.TextField(default="[]")
     final_prompt = models.TextField()
     prompt_digest = models.TextField()
     size = models.TextField()
@@ -1266,7 +1275,13 @@ class AiSpaceJobs(models.Model):
             ),
             models.CheckConstraint(
                 condition=models.Q(
-                    scene__in=["product_main", "product_detail", "promotion"]
+                    scene__in=[
+                        "product_main",
+                        "sku_spec",
+                        "product_detail",
+                        "promotion",
+                        "buyer_show_draft",
+                    ]
                 ),
                 name="ai_ck_f24492b337288a462d74",
             ),
@@ -1380,7 +1395,13 @@ class AiSpaceTemplates(models.Model):
             ),
             models.CheckConstraint(
                 condition=models.Q(
-                    scene__in=["product_main", "product_detail", "promotion"]
+                    scene__in=[
+                        "product_main",
+                        "sku_spec",
+                        "product_detail",
+                        "promotion",
+                        "buyer_show_draft",
+                    ]
                 ),
                 name="ai_ck_ce115ebcf2e3105df0ef",
             ),

@@ -5,7 +5,7 @@ import { probeAttempt } from "@/lib/ai/model-probe-request";
 
 import type { AppCurrentUser } from "./shell/view-contract";
 
-type SceneId = "product_main" | "product_detail" | "promotion";
+type SceneId = "product_main" | "sku_spec" | "product_detail" | "promotion" | "buyer_show_draft";
 type ImageSize = "1024x1024" | "1024x1536" | "1536x1024";
 type ImageProfile = {
   id: string;
@@ -69,13 +69,19 @@ type TemplateDraft = {
 
 const sceneLabels: Record<SceneId, string> = {
   product_main: "商品主图",
+  sku_spec: "SKU 规格图",
   product_detail: "卖点详情",
   promotion: "活动视觉",
+  buyer_show_draft: "买家秀草稿（内部参考）",
 };
 const sceneDefaultSizes: Record<SceneId, ImageSize> = {
-  product_main: "1024x1024", product_detail: "1024x1536", promotion: "1536x1024",
+  product_main: "1024x1024",
+  sku_spec: "1024x1024",
+  product_detail: "1024x1536",
+  promotion: "1536x1024",
+  buyer_show_draft: "1024x1024",
 };
-const imageSizes = Object.values(sceneDefaultSizes);
+const imageSizes: ImageSize[] = ["1024x1024", "1024x1536", "1536x1024"];
 
 function newProfileDraft(): ProfileDraft {
   return { name: "", modelName: "", baseUrl: "", apiKey: "", status: "enabled", timeoutMs: 90_000 };

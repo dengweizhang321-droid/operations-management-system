@@ -235,6 +235,8 @@ def _dispatch(request, path=""):
             r"business-v3-source-read/[A-Za-z0-9_-]{1,160}/pages/[A-Za-z0-9_-]{1,160}": {"POST"},
             r"report-library": {"GET", "POST"},
             r"skill-packages": {"GET", "POST", "DELETE"},
+            r"projects": {"GET", "POST", "PATCH", "DELETE"},
+            r"action-drafts": {"GET", "POST"},
             r"reports": {"GET", "POST"},
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
@@ -262,7 +264,7 @@ def _dispatch(request, path=""):
             r"workflow-runs/[A-Za-z0-9_-]{1,160}/nodes/[A-Za-z0-9_-]{1,160}/review": {
                 "POST"
             },
-            r"artifacts/[A-Za-z0-9_-]{1,160}|space/(?:meta|assets)|space/assets/[A-Za-z0-9_-]{1,160}/content": {
+            r"artifacts/[A-Za-z0-9_-]{1,160}|space/(?:meta|assets|references)|space/assets/[A-Za-z0-9_-]{1,160}/content": {
                 "GET"
             },
             r"space/assets/[A-Za-z0-9_-]{1,160}": {"PATCH"},
@@ -783,6 +785,12 @@ def read(parts, params, principal):
     if root == "skill-packages":
         from . import skill_packages
         return skill_packages.handle_get(params, principal)
+    if root == "projects":
+        from . import projects
+        return projects.handle_get(params, principal)
+    if root == "action-drafts":
+        from . import action_drafts
+        return action_drafts.handle_get(params, principal)
     if root == "models":
         return {
             "items": [
@@ -844,6 +852,9 @@ def read(parts, params, principal):
         section = parts[1]
         if section == "meta":
             return space.meta(principal)
+        if section == "references":
+            from . import space_references
+            return space_references.list_reference_images(params, principal)
         if section == "profiles":
             return {
                 "items": [
@@ -910,6 +921,16 @@ def mutate(parts, params, payload, principal, request_id, method):
         if method == "DELETE":
             return skill_packages.handle_delete(params, principal), 200
         return skill_packages.handle_post(payload, principal), 200
+    if root == "projects":
+        from . import projects
+        if method == "DELETE":
+            return projects.handle_delete(params, principal), 200
+        if method == "PATCH":
+            return projects.handle_patch(payload, principal), 200
+        return projects.handle_post(payload, principal), 200
+    if root == "action-drafts":
+        from . import action_drafts
+        return action_drafts.handle_post(payload, principal), 200
     if root == "models":
         if method == "DELETE":
             return configuration.delete_model(params, principal), 200
@@ -1250,6 +1271,8 @@ _LIGHTWEIGHT_WRITE_ROOTS = frozenset({
     "customer-service-auto-analysis-settings",
     "report-library",
     "skill-packages",
+    "projects",
+    "action-drafts",
 })
 
 

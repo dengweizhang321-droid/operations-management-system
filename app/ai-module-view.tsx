@@ -16,6 +16,7 @@ const AiNetworkToolsSettingsView = lazy(() => import("./ai-network-tools-setting
 const AiReportWorkbenchView = lazy(() => import("./ai-report-workbench-view"));
 const AiPromptSettingsView = lazy(() => import("./ai-prompt-settings-view"));
 const AiDailyTaskDrafts = lazy(() => import("./ai-daily-task-drafts"));
+const AiProjectsPanel = lazy(() => import("./ai-projects-panel"));
 const AiDingTalkSchedulesView = lazy(() => import("./ai-dingtalk-schedules-view"));
 const AiCustomerServiceAutoAnalysisSettingsView = lazy(() => import("./ai-customer-service-auto-analysis-settings-view"));
 
@@ -104,6 +105,7 @@ export default function AiModuleView({
     </div>}
     {moduleView === "agents" && <div id="ai-panel-agents" role="tabpanel" aria-labelledby="ai-tab-agents" tabIndex={0}>
       <Suspense fallback={<AiViewLoading label={aiViewLabels.agents} />}>
+        <AiProjectsPanel />
         <AiAgentWorkflowView
           currentUser={currentUser}
           initialContextPrompt={initialContextPrompt}
