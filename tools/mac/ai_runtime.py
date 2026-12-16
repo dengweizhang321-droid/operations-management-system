@@ -407,7 +407,10 @@ def tunnel_check(lima):
 def tunnel_start(lima):
     ensure_private_tree()
     if tunnel_owned():
-        return tunnel_check(lima)
+        try:
+            return tunnel_check(lima)
+        except Exception:
+            tunnel_stop()
     argv = tunnel_argv(lima)
     log = open(RUN / "gateway-tunnel.log", "ab")
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
@@ -530,9 +533,10 @@ def ensure_preview(python, env, logs_dir, *, restart=False):
     if not image:
         return
     if previous:
-        if not preview_ready(previous):
-            raise ValueError("codex_preview_stalled")
-        return
+        if preview_ready(previous):
+            return
+        stop_preview()
+        previous = None
     if (env.get("TERUISI_DJANGO_PROCESS_ROLE") != "ai_writer" or
             env.get("TERUISI_CODEX_PREVIEW_HEARTBEAT") != str(PREVIEW_READY)
             or not re.fullmatch("sha256:[a-f0-9]{64}", image)):

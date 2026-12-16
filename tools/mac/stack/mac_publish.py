@@ -355,6 +355,9 @@ def restart_django_and_worker(keep_worker: bool = False) -> None:
     records = load_pids()
     if not keep_worker:
         stop_worker(records)  # first: it refuses an unidentified process before any Django is stopped
+    # Drain and stop Pi worker / Codex preview before stopping ai.writer:8112 so in-flight sessions
+    # are not abruptly severed and the fresh stack starts them on the newly synced backend code.
+    subprocess.run([str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "ai-stop-worker"], cwd=str(MIGRATION_BASE), check=False)
     django = [rec for rec in (records.get("django") or {}).values() if int(rec.get("pid", 0) or 0) > 0]
     for rec in django:
         if not django_owned(rec, LAYOUT.backend):
@@ -552,6 +555,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             if "PostgreSQL: running" not in status_res.stdout or "Django services ready: 23/23" not in status_res.stdout or "Worker (127.0.0.1:3000): ready" not in status_res.stdout:
                 raise RuntimeError(f"发布后健康核验未全绿：\n{status_res.stdout}")
 
+            ai_runtime_degraded = "AI runtime: unavailable" in status_res.stdout
             out_receipt = {
                 "status": "deployed_and_ready",
                 "commit": outer_head,
@@ -562,6 +566,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 "scope": scope,
                 "restarted": restarted,
                 "restartSkipped": restart_skipped,
+                **({"aiRuntimeStatus": "unavailable"} if ai_runtime_degraded else {}),
             }
             receipt_tmp = PUBLISHED_RECEIPT.with_name(f".publish-{token}.tmp")
             receipt_tmp.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

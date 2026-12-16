@@ -263,17 +263,23 @@ def ensure_ai_runtime(ctx: dict, restart_worker: bool = False, light: bool = Fal
                     rt.lima_control.pi_control("probe", rt.PI_CONFIG, rt.PI_KEY, lima)
                 if rt.pandas_configured():
                     rt.lima_control.pandas_control("probe", rt.PANDAS_CONFIG, rt.PANDAS_KEY, lima)
+                rt.tunnel_check(lima)
 
             try:
                 probe()
-            except ValueError as exc:
+                return True
+            except Exception as exc:
                 # Recheck read-only readiness only. Never replay a user job.
-                if (str(exc) != "invalid_runner_response"
-                        or abs(rt.clock_drift(lima)) <= rt.MAX_CLOCK_DRIFT_SECONDS):
-                    raise
-                rt.preflight(lima)
-                probe()
-            return True
+                if (isinstance(exc, ValueError)
+                        and str(exc) in {"invalid_runner_response", "probe_failed"}):
+                    try:
+                        if abs(rt.clock_drift(lima)) > rt.MAX_CLOCK_DRIFT_SECONDS:
+                            rt.preflight(lima)
+                            probe()
+                            return True
+                    except Exception:
+                        pass
+                print(f"AI 快速探活失败，降级进入完整自愈流程：{type(exc).__name__}: {exc}", flush=True)
         state = lima.status()
         if not state:
             raise RuntimeError("lima_vm_missing")
@@ -462,10 +468,10 @@ def start_stack() -> None:
         failed_summary = {item[0]: last_reasons.get(item[0], "unknown") for item in pending}
         raise RuntimeError(f"以下 Django 服务未通过 /health/ready：{failed_summary}")
     print("All 23/23 Django services are READY!", flush=True)
+    # Start the :3000 Worker before Pi worker so internal edge calls succeed immediately.
+    start_worker(records)
     # A restarted AI writer means new backend code: the Pi worker must restart with it.
     ensure_ai_runtime(ctx, restart_worker=ai_writer_started)
-
-    start_worker(records)
 
 
 def start_worker(records: dict) -> None:
@@ -590,9 +596,21 @@ def status_stack() -> None:
         print(f"AI runtime: unavailable ({type(exc).__name__})")
 
 
+def stop_ai_worker_only() -> None:
+    """Gracefully stop Pi worker and Codex preview validator before Django backend restarts."""
+    try:
+        rt = load_ai_runtime()
+        if rt.pi_configured():
+            rt.stop_pi_worker()
+            if rt.preview_owned():
+                rt.stop_preview()
+    except Exception as exc:
+        print(f"停止 Pi worker / 预览校验进程时出现提示：{type(exc).__name__}: {exc}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "manage"))
+    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
     args, extra = parser.parse_known_args()
     LAYOUT.require_running_copy()
@@ -602,6 +620,9 @@ def main() -> None:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if args.action == "ai-ensure":
         raise SystemExit(0 if ensure_ai_runtime(stack_context(), light=True) else 1)
+    if args.action == "ai-stop-worker":
+        stop_ai_worker_only()
+        return
     if args.action == "start":
         start_stack()
     elif args.action == "stop":
