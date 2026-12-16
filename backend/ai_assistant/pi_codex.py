@@ -487,6 +487,11 @@ def model_relay(payload, op, principal):
     max_output = relayed.get("max_output_tokens")
     if isinstance(max_output, int) and not isinstance(max_output, bool) and max_output > model.max_tokens:
         relayed["max_output_tokens"] = model.max_tokens
+    from . import codex_guidance
+    try:
+        guidance_trace = codex_guidance.apply(op, model, relayed, subagent=is_subagent)
+    except AiError as error:
+        return _reject(error.code)
     passive(relayed, MAX_PROVIDER_BYTES)
 
     from . import pi_native
@@ -541,6 +546,8 @@ def model_relay(payload, op, principal):
     # usage_json, never a crash.
     usage = usage_numbers(result.get("usage"))
     usage_payload = dict(result.get("usage") or {})
+    if guidance_trace:
+        usage_payload["codexGuidance"] = guidance_trace
     exact_cost = cost_exact_cents(model, usage)
     if exact_cost is not None:
         usage_payload["costExactCents"] = round(exact_cost, 4)

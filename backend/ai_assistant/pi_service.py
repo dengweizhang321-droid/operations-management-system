@@ -27,7 +27,9 @@ def operation_record(row, *, skills_loaded=None):
     if skills_loaded is None:
         skills_loaded = PiDispatch.objects.filter(operation=row, kind="control:skills_loaded", status="completed").exists()
     from . import pi_business
+    pinned = json.loads(row.payload_json or "{}").get("codexGuidance") if row.kind == "prompt" else None
     return {**record(row, "id client_request_id kind status epoch generation seq model_id model_version error_code created_at updated_at"),
+        **({"guidanceVersion": pinned["version"]} if pinned else {}),
         "executionType": "pi_rpc", "skills": json.loads(row.skills_json), "skillsLoaded": skills_loaded,
         "businessIntents": pi_business.intents(row)}
 
@@ -869,10 +871,13 @@ def prompt(session_id, payload, principal, *, resume_after=None):
         if session.title == "新对话":
             session.title = " ".join(message.split())[:60]
         from .pi_context import branch_binding
+        from . import codex_guidance
+        guidance = codex_guidance.pin(model.id, message, principal) if engine == "codex" else {}
         op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=key, request_digest=binding,
             epoch=session.epoch, generation=session.generation, seq=session.operation_seq, actor_role=principal.role,
             scope_json=canonical(scope), model_id=model.id, model_version=model.version,
             skills_json=canonical(selected), payload_json=canonical({"message": message, "fileIds": files, "skillIds": skill_ids, "shopSelection": selection,
+                **guidance,
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
                 "engine": engine,

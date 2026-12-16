@@ -363,6 +363,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
       <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
         {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !firstAction && !replies.length ? "思考中" : succeeded && !caughtUp ? "正在核对交付" : settled && delivery ? outcome : stateLabel(status)}
           {!firstAction && duration}
+          {operation?.guidanceVersion && <small> · 规则 v{operation.guidanceVersion}</small>}
         </span>}
       </div>
       <div className="ai-workbench-message-content">

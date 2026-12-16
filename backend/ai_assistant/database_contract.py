@@ -66,6 +66,8 @@ MODELS = {
     "ai_report_runs": m.AiReportRun,
     "ai_report_deliveries": m.AiReportDelivery,
 
+    "ai_codex_guidance_revisions": m.CodexGuidanceRevision,
+    "ai_codex_guidance_releases": m.CodexGuidanceRelease,
     "ai_prompt_settings_revisions": m.AiPromptSettingsRevision,
     "ai_dingtalk_settings": m.AiDingTalkSettings,
     "ai_dingtalk_sessions": m.AiDingTalkSession,
@@ -96,6 +98,7 @@ READ_TABLES = {
     "ai_report_runs",
     "ai_report_deliveries",
 
+    "ai_codex_guidance_revisions", "ai_codex_guidance_releases",
     "ai_prompt_settings_revisions",
     "ai_dingtalk_settings",
     "ai_dingtalk_sessions",
@@ -161,6 +164,7 @@ APPEND_ONLY = {
     "ai_execution_guidance",
     "ai_report_runs",
 
+    "ai_codex_guidance_revisions", "ai_codex_guidance_releases",
     "ai_prompt_settings_revisions",
     "ai_space_asset_payloads",
     "ai_chat_provider_dispatches",
@@ -259,7 +263,7 @@ def provision(connection, reader_password, writer_password):
         from .table_manifest import (
             PI_TABLES, PI_WORKSPACE_TABLES, PI_BUSINESS_TABLES, PI_NATIVE_TABLES,
             TASK_FEEDBACK_TABLES, SKILL_CANDIDATE_TABLES, UNIFIED_TASK_TABLES,
-            CS_AUTO_ANALYSIS_SETTINGS_TABLES, WEB_SEARCH_SETTINGS_TABLES, CODEX_ARTIFACT_TABLES,
+            CS_AUTO_ANALYSIS_SETTINGS_TABLES, WEB_SEARCH_SETTINGS_TABLES, CODEX_ARTIFACT_TABLES, CODEX_GUIDANCE_TABLES,
         )
         cursor.execute("SELECT name FROM public.django_migrations WHERE app='ai_assistant' AND name='0084_pi_agent_independent_runtime'")
         pi_receipt = cursor.fetchone() is not None
@@ -322,6 +326,12 @@ def provision(connection, reader_password, writer_password):
         expected = set(CODEX_ARTIFACT_TABLES) if artifact_receipt else set()
         if {row[0] for row in cursor.fetchall()} != expected:
             raise ValueError("Codex artifacts receipt/table inventory mismatch")
+        cursor.execute("SELECT 1 FROM public.django_migrations WHERE app='ai_assistant' AND name='0096_codex_guidance'")
+        guidance_receipt = cursor.fetchone() is not None
+        cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename=ANY(%s)",
+                       [list(CODEX_GUIDANCE_TABLES)])
+        if {row[0] for row in cursor.fetchall()} != (set(CODEX_GUIDANCE_TABLES) if guidance_receipt else set()):
+            raise ValueError("Codex guidance receipt/table inventory mismatch")
         for role, password in [
             ("teruisi_ai_reader", reader_password),
             ("teruisi_ai_writer", writer_password),
@@ -394,6 +404,8 @@ def provision(connection, reader_password, writer_password):
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in UNIFIED_TASK_TABLES}
             if not cs_auto_analysis_receipt:
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in CS_AUTO_ANALYSIS_SETTINGS_TABLES}
+            if not guidance_receipt:
+                privileges = {table: allowed for table, allowed in privileges.items() if table not in CODEX_GUIDANCE_TABLES}
             if not artifact_receipt:
                 privileges = {table: allowed for table, allowed in privileges.items() if table not in CODEX_ARTIFACT_TABLES}
             if not web_search_settings_receipt:

@@ -86,7 +86,7 @@ def exercise(directory):
             print(ext, count, "saved, immutable guard intact")
 
 
-def main():
+def main(run_checks=exercise):
     if not __debug__:
         raise RuntimeError("Run without -O")
     pg_bin = Path(os.environ["PG_BIN"]).resolve()
@@ -107,7 +107,7 @@ def main():
                                DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test", SECRET_KEY="isolated")
             django.setup()
             try:
-                exercise(cluster)
+                run_checks(cluster)
             finally:
                 connection.close()
         finally:
