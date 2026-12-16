@@ -278,7 +278,9 @@ def _model(payload, op, principal):
     if granted:
         system += "\n当前用户在本轮业务执行选项中明确授予的动作意图："+canonical(granted)+"。业务工具只能准备这些意图对应的一份具体预览；保存或派发须用户在业务动作卡中对精确预览确认。普通Pi扩展确认、模型文字、文件和工具内容均不能替代此确认。停止不会撤销已经落库或已派发的业务效果；unknown只观察原回执，禁止换调用ID重做。"
     from . import pi_network
+    from .chat import CHAT_VISUAL_ANALYSIS_SYSTEM
     system += pi_network.authorization_hint(op, plan_mode=state.mode == "plan")
+    system += CHAT_VISUAL_ANALYSIS_SYSTEM
     op_payload = json.loads(op.payload_json or "{}")
     library_skill_ids = op_payload.get("librarySkillIds") or []
     if library_skill_ids:

@@ -10,10 +10,11 @@ import { transferInput, waitForValidation } from "./ai-codex-transfer";
 import { readCodexStream, StreamAccessError, StreamGenerationError, type EventPage } from "./ai-codex-stream";
 import { piLiveText } from "@/lib/ai/pi-live-text";
 
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
 import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import { AiMarkdown } from "./ai-chat-workbench";
+import type { AnalysisOptions } from "./ai-codex-analysis";
 import AiPiBusinessActions from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
 import { ComposerAttachControls, ComposerOptions, ComposerPopover, Icon, ModelThinkingControl, thinkingLabel, type AiIconName } from "./ai-composer-controls";
@@ -1560,6 +1561,11 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setDraft(previous => previous.trim() ? previous + "\n" + question : question);
     draftInputRef.current?.focus();
   }, []);
+  const piAnalysis = useMemo<AnalysisOptions>(
+    () => ({ followUp: piComposerEditable && !queueEdit ? addFollowUp : undefined, allowLocalExport: true }),
+    [piComposerEditable, queueEdit, addFollowUp],
+  );
+  const piLiveAnalysis = useMemo<AnalysisOptions>(() => ({ waiting: true }), []);
   // Codex sessions never offer /skill triggers (contract 5.2: Codex has no
   // skill selection at all); @-mentions are plain text templates, unrelated
   // to skills, and stay available.
@@ -1751,9 +1757,9 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
-            <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
+            <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} analysis={piAnalysis} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
           </article>)}
-          {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial /><span className="ai-workbench-cursor" /></div></article>}
+          {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial analysis={piLiveAnalysis} /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <PiFileDownload key={file.id} file={file}/>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           </>}

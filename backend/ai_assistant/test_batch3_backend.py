@@ -519,3 +519,34 @@ class UnifiedDispatchBudgetAndSkillBridgeTests(TestCase):
             )
         self.assertEqual(len(captured_systems), 1)
         self.assertNotIn("```analysis", captured_systems[0])
+
+        # Pi default agent model gateway also injects ```analysis visual reporting instructions.
+        pi_op = self._create_pi_op(engine="pi", message="分析最近7天销售和退款日趋势")
+        pi_captured = []
+
+        def fake_pi_turn(model, frames, system, tools, **kwargs):
+            pi_captured.append(system)
+            return {
+                "text": "Pi回复",
+                "calls": [],
+                "frame": {"role": "assistant", "content": "Pi回复"},
+                "usage": {},
+                "stop_reason": "stop",
+            }
+
+        token = pi_worker.gateway_capability(pi_op)["capability"]
+        gw_payload = {
+            **pi_worker.identity(pi_op),
+            "kind": "model",
+            "requestId": "pi-visual-check",
+            "capability": token,
+            "messages": [{"role": "user", "content": "分析最近7天销售和退款日趋势"}],
+            "tools": [],
+            "admission": pi_native.admission(pi_op),
+        }
+        with patch.dict(os.environ, {"AI_SECRET_ENCRYPTION_KEY": "a1b2c3d4e5f60718293a4b5c6d7e8f90" * 2}), \
+                patch.object(pi_gateway, "catalog", return_value=(None, [])), \
+                patch.object(pi_gateway.provider, "turn", side_effect=fake_pi_turn):
+            pi_gateway.execute(gw_payload, "m" * 32)
+        self.assertEqual(len(pi_captured), 1)
+        self.assertIn("```analysis", pi_captured[0])
