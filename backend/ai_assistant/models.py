@@ -14,6 +14,7 @@ from .project_models import (
     AiProjectThread,
     AiConfirmedActionDraft,
 )
+from .knowledge_rag_models import AiKnowledgeDocument, AiKnowledgeChunk
 from .control_models import (
     AiDataRevision,
     AiWriteAuthority,
@@ -983,7 +984,9 @@ class AiModels(models.Model):
                 name="ai_ck_f0310d6adef4714c9992",
             ),
             models.CheckConstraint(
-                condition=models.Q(model_type__in=["text", "image", "vision"]),
+                condition=models.Q(
+                    model_type__in=["text", "image", "vision", "embedding", "rerank"]
+                ),
                 name="ai_ck_e987526c81400be83cb4",
             ),
             models.CheckConstraint(

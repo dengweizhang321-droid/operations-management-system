@@ -150,7 +150,7 @@ def rank(query, principal):
     return ranked, truncated
 
 
-def search(query, principal, limit=4):
+def search(query, principal, limit=4, *, category="", brand="", product_code="", sku_id="", doc_kind=""):
     # No single-shop restriction here, on one stated premise: entries hold
     # general metric definitions and explanations, not per-shop operating data,
     # so there is nothing another shop's environment must not see. That premise
@@ -193,7 +193,7 @@ def search(query, principal, limit=4):
             score=score,
         )
         items.append(item)
-    return {
+    out = {
         "query": query,
         "matchMode": "deterministic_lexical",
         "filtersApplied": {"role": principal.role, "status": "active"},
@@ -210,6 +210,22 @@ def search(query, principal, limit=4):
         "admissionTruncated": admission_truncated,
         "items": items,
     }
+    from . import knowledge_rag
+    from .knowledge_rag_models import AiKnowledgeDocument
+    if AiKnowledgeDocument.objects.filter(status="active").exists():
+        rag_res = knowledge_rag.hybrid_search(
+            query,
+            principal,
+            limit=limit,
+            category=category,
+            brand=brand,
+            product_code=product_code,
+            sku_id=sku_id,
+            doc_kind=doc_kind,
+        )
+        if rag_res.get("items"):
+            out["productKnowledge"] = rag_res
+    return out
 
 
 def _fit_context_block(row, query, max_encoded_chars):
@@ -271,15 +287,8 @@ def context(query, principal):
             continue
         blocks.append(encoded)
         used += len(encoded)
-    if not blocks and not admission_truncated:
-        return ""
-    # Admission truncation has to be visible here too, not only on
-    # search()'s structured response: the model is the direct consumer of
-    # this string (chat.py inlines it into prompt history), and unlike a
-    # human or tool reading search()'s JSON, it has no other way to learn
-    # that the knowledge lookup behind this block may be incomplete. A
-    # silent empty string or a silently partial <knowledge> block both read
-    # to the model as "no better match exists", which is not what
-    # admission truncation means.
     note = "<truncated>知识库候选超过扫描上限，结果可能不完整</truncated>" if admission_truncated else ""
-    return "\n<knowledge>" + "\n".join(blocks) + note + "</knowledge>"
+    legacy_block = ("\n<knowledge>" + "\n".join(blocks) + note + "</knowledge>") if (blocks or admission_truncated) else ""
+    from . import knowledge_rag
+    product_block = knowledge_rag.product_context(query, principal)
+    return legacy_block + product_block

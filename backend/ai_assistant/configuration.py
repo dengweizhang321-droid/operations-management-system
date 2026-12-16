@@ -284,7 +284,11 @@ def save_model(body, principal, *, image=False):
         values.update(api_key_encrypted=encrypt(key), api_key_suffix=key[-4:])
     if not image:
         values.update(
-            model_type=choice(body.get("modelType"), ["text", "vision"], "能力类型"),
+            model_type=choice(
+                body.get("modelType"),
+                ["text", "vision", "embedding", "rerank"],
+                "能力类型",
+            ),
             is_default_text_model=boolean(
                 body.get("isDefaultTextModel", False), "isDefaultTextModel"
             ),

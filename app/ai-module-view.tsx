@@ -17,6 +17,7 @@ const AiReportWorkbenchView = lazy(() => import("./ai-report-workbench-view"));
 const AiPromptSettingsView = lazy(() => import("./ai-prompt-settings-view"));
 const AiDailyTaskDrafts = lazy(() => import("./ai-daily-task-drafts"));
 const AiProjectsPanel = lazy(() => import("./ai-projects-panel"));
+const AiKnowledgeBaseView = lazy(() => import("./ai-knowledge-base-view"));
 const AiDingTalkSchedulesView = lazy(() => import("./ai-dingtalk-schedules-view"));
 const AiCustomerServiceAutoAnalysisSettingsView = lazy(() => import("./ai-customer-service-auto-analysis-settings-view"));
 
@@ -97,7 +98,7 @@ export default function AiModuleView({
     </div>}
 
     {(["reports", "skills", "pipelines"] as string[]).includes(moduleView) && (canManage ? <div id={"ai-panel-" + moduleView} role="tabpanel" aria-labelledby={"ai-tab-" + moduleView}><Suspense fallback={<AiViewLoading label={aiViewLabels[moduleView]} />}><AiReportWorkbenchView key={moduleView} kind={moduleView === "reports" ? "templates" : moduleView === "skills" ? "skills" : "pipelines"} /></Suspense></div> : <section className="panel" role="alert">报告与方法管理仅允许无数据范围限制的管理员访问。</section>)}
-    {moduleView === "configuration" && (canManage ? <div id="ai-panel-configuration" role="tabpanel" aria-labelledby="ai-tab-configuration"><Suspense fallback={<AiViewLoading label="配置设置" />}><AiPromptSettingsView /></Suspense></div> : <section className="panel" role="alert">配置设置仅允许无数据范围限制的管理员访问。</section>)}
+    {moduleView === "configuration" && (canManage ? <div id="ai-panel-configuration" role="tabpanel" aria-labelledby="ai-tab-configuration"><Suspense fallback={<AiViewLoading label="配置设置" />}><AiPromptSettingsView /><AiKnowledgeBaseView /></Suspense></div> : <section className="panel" role="alert">配置设置仅允许无数据范围限制的管理员访问。</section>)}
     {moduleView === "assistant" && !externalChat && <div id="ai-panel-assistant" role="region" aria-label="AI 对话" tabIndex={0}>
       <Suspense fallback={<AiViewLoading label={aiViewLabels.assistant} />}>
         <AiConversationWorkspace currentUser={currentUser} initialContextPrompt={initialContextPrompt} initialPageContext={initialPageContext} workspace="chat" />

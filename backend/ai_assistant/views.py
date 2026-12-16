@@ -237,6 +237,7 @@ def _dispatch(request, path=""):
             r"skill-packages": {"GET", "POST", "DELETE"},
             r"projects": {"GET", "POST", "PATCH", "DELETE"},
             r"action-drafts": {"GET", "POST"},
+            r"knowledge-base": {"GET", "POST", "DELETE"},
             r"reports": {"GET", "POST"},
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
@@ -791,6 +792,9 @@ def read(parts, params, principal):
     if root == "action-drafts":
         from . import action_drafts
         return action_drafts.handle_get(params, principal)
+    if root == "knowledge-base":
+        from . import knowledge_rag
+        return knowledge_rag.handle_get(params, principal)
     if root == "models":
         return {
             "items": [
@@ -931,6 +935,11 @@ def mutate(parts, params, payload, principal, request_id, method):
     if root == "action-drafts":
         from . import action_drafts
         return action_drafts.handle_post(payload, principal), 200
+    if root == "knowledge-base":
+        from . import knowledge_rag
+        if method == "DELETE":
+            return knowledge_rag.handle_delete(params, principal), 200
+        return knowledge_rag.handle_post(payload, principal), 200
     if root == "models":
         if method == "DELETE":
             return configuration.delete_model(params, principal), 200
@@ -1273,6 +1282,7 @@ _LIGHTWEIGHT_WRITE_ROOTS = frozenset({
     "skill-packages",
     "projects",
     "action-drafts",
+    "knowledge-base",
 })
 
 

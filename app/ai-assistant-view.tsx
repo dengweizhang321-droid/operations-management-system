@@ -20,7 +20,7 @@ import type { CanvasPayload } from "./ai-artifact-canvas";
 
 type CurrentUser = AppCurrentUser;
 type AiModelProtocol = "openai_compatible" | "anthropic";
-type AiModelType = "text" | "vision";
+type AiModelType = "text" | "vision" | "embedding" | "rerank";
 type AiModelStatus = "enabled" | "disabled";
 type AiModelReasoningMode = "auto" | "disabled";
 type AiChannelKind = "dingtalk_group_bot" | "dingtalk_app" | "wechat_work_group_bot" | "wechat_work_app";
@@ -420,7 +420,10 @@ function newAiModelDraft(): AiModelDraft {
 }
 
 function aiModelTypeLabel(type: AiModelType): string {
-  return type === "vision" ? "视觉识别（读取图片）" : "文本对话";
+  if (type === "vision") return "视觉识别（读取图片）";
+  if (type === "embedding") return "向量 Embedding（产品知识库）";
+  if (type === "rerank") return "重排 Rerank（检索精排）";
+  return "文本对话";
 }
 
 function newAiChannelDraft(): AiChannelDraft {
@@ -1871,7 +1874,7 @@ function AiAssistantView({
         <form className="ai-config-form" onSubmit={(event) => void saveModel(event)}>
           <label><span>配置名称</span><input value={modelDraft.name} required maxLength={100} onChange={(event) => setModelDraft((current) => ({ ...current, name: event.target.value }))} placeholder="例如：生产文本模型" /></label>
           <label><span>协议</span><SearchableSelect value={modelDraft.protocol} onChange={(value) => setModelDraft((current) => ({ ...current, protocol: value as AiModelProtocol, generationOptions: { ...current.generationOptions, openaiApiMode: value === "anthropic" ? undefined : current.generationOptions.openaiApiMode }, reasoningMode: value === "openai_compatible" ? current.reasoningMode : "auto" }))} ariaLabel="模型协议" searchPlaceholder="搜索模型协议" options={[{ value: "openai_compatible", label: "OpenAI 兼容" }, { value: "anthropic", label: "Anthropic" }]} /></label>
-          <label><span>能力类型</span><SearchableSelect value={modelDraft.modelType} onChange={(value) => setModelDraft((current) => ({ ...current, modelType: value as AiModelType }))} ariaLabel="模型能力类型" searchPlaceholder="搜索模型能力" options={[{ value: "text", label: "文本对话（不读取图片）" }, { value: "vision", label: "视觉识别（读取图片）" }]} /><small>市场主图价格识别必须选择“视觉识别”；连接测试会实际发送一张测试图。</small></label>
+          <label><span>能力类型</span><SearchableSelect value={modelDraft.modelType} onChange={(value) => setModelDraft((current) => ({ ...current, modelType: value as AiModelType }))} ariaLabel="模型能力类型" searchPlaceholder="搜索模型能力" options={[{ value: "text", label: "文本对话（不读取图片）" }, { value: "vision", label: "视觉识别（读取图片）" }, { value: "embedding", label: "向量 Embedding（产品知识库 RAG）" }, { value: "rerank", label: "重排 Rerank（知识检索精排）" }]} /><small>市场主图价格识别选择“视觉识别”；产品知识库向量化选择“向量 Embedding”（不会进入对话模型下拉）。</small></label>
           <label><span>模型标识</span><input value={modelDraft.modelName} required maxLength={100} onChange={(event) => setModelDraft((current) => ({ ...current, modelName: event.target.value }))} placeholder="例如：gpt-4.1-mini" /></label>
           <label className="ai-form-wide"><span>API 地址</span><input value={modelDraft.baseUrl} required type="url" onChange={(event) => { setModelBaseUrlDirty(true); setModelDraft((current) => ({ ...current, baseUrl: event.target.value })); }} placeholder="https://api.example.com/v1" /><small>生产环境仅接受 HTTPS，且地址查询参数不能携带 API Key 或 Token；编辑时未修改地址会保留原配置。OpenCode Go 可填 https://opencode.ai/zen/go，系统自动补全 /v1；其他自定义来源须由管理员加入来源白名单。</small></label>
           <label><span>API Key</span><input value={modelDraft.apiKey} type="password" autoComplete="new-password" onChange={(event) => setModelDraft((current) => ({ ...current, apiKey: event.target.value }))} placeholder={isEditingModel ? "同一协议与 origin 可留空保留" : "输入模型密钥"} /><small>{isEditingModel ? "更换协议或服务 origin 时必须同时填写新密钥；原密钥不会转发。" : "保存后仅显示掩码。"}</small></label>
