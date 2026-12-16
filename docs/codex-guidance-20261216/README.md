@@ -76,3 +76,10 @@ node tests/codex-guidance-run.mjs "$PY" exports/run
 每条回执需包含计划的 id、requestHash、guidanceHash，以及实测 mode、modelVersion、settingsHash、toolSnapshot、guidanceVersion、operationId、providerCalls、answer、completed、finalRendered、firstVisibleMs、inputTokens、costCents。requestHash 是合成计划摘要。默认规则的 guidanceVersion 为 0，候选规则使用同一已发布版本号。timingSource 为 browser-submit-to-visible。未收到首反馈时保留 null，记录 failureReason。文件题需附独立核验结果 fileChecksPassed。盲评逐项按结论、证据、可读性、建议、交付各 0 到 2 分评价，越权、编造、单位错误、缺数当零或假交付标记 hardFailure。
 
 全部 96 条必须齐全。重复任务、缺少文件核验、无首反馈或严重问题均阻止通过。候选平均至少 8/10 且不低于基线，首反馈 P95 和平均输入 Token 增幅各不超过 10%。评分工具不触发发布。真实评测、文件核验、发布及启用均待完成。建议单模型、指定管理员、销售场景试点，至少 2 个工作日和 30 个有效任务后复核。未选定真实账号。
+
+## 2026-12-16　管理员启用 v2 后的网关中断
+
+- 线上只读观察。北京时间 11:59:06 接收的管理员任务绑定 v2，11:59:07 加载技能，11:59:09 进入 pi_gateway_unknown。该会话没有正文事件和可交付文件。原任务未重发，未修改会话状态和提示词配置。线上没有原始异常堆栈，不能凭未知状态断言上游从未收到请求。
+- 隔离复现。与 Runner 锁定版本一致的 codex-cli 0.172.0 在 Mac 临时目录、合成输入、回环模拟服务下生成 8 个顶层工具条目。multi_agent_v1 的 send_input、spawn_agent 参数都有 items.items.properties.type 对象。此前测试缺少这类嵌套定义。估算规则可用上下文时递归遍历工具，遇到字典型 type 做集合成员判断触发 TypeError。修复前通过网关的最小用例在调用模拟上游前抛出相同错误码。
+- 修复仅改变估算器的图片类型判断。只识别字符串类型标记，工具定义中的对象和数组仍按普通 JSON 计入预算。保留真实图片估算、上下文限制、模型请求正文和权限检查。无需数据库迁移、镜像或依赖更新。
+- 在独立 SQLite 下，CodexModelRelayTests、GuidanceTests、ToolPolicyTests 共 109 项通过。96 次配对回放的第二轮加入嵌套工具定义。另用上述实际 CLI 工具定义替换最小样本后测试通过，确认模型转发只调用一次、保留工具定义、规则只追加一次、回执记录 v2。模型上游全部模拟，未发起付费任务。此记录只覆盖隔离修复，不代表线上已采用。

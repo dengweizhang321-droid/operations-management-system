@@ -242,9 +242,16 @@ def structured_output_parameters(model, *, schema_name, schema, strict=None):
         "strict": not violations if strict is None else strict}}}
 
 
+def _image_kind(value):
+    # A JSON Schema may have a field named "type" (an object) or a union
+    # of types (an array). Only a string tag can identify an image block.
+    kind = value.get("type")
+    return kind if isinstance(kind, str) else None
+
+
 def _strip_image_data_for_estimate(value):
     if isinstance(value, dict):
-        kind = value.get("type")
+        kind = _image_kind(value)
         if kind == "image" and isinstance(value.get("source"), dict) and value["source"].get("type") == "base64":
             return {"type": "image", "estimatedImage": True}
         if kind in {"image_url", "input_image"}:
@@ -257,7 +264,7 @@ def _strip_image_data_for_estimate(value):
 
 def _count_images(value):
     if isinstance(value, dict):
-        kind = value.get("type")
+        kind = _image_kind(value)
         if kind == "image" and isinstance(value.get("source"), dict) and value["source"].get("type") == "base64":
             return 1
         if kind in {"image_url", "input_image"}:

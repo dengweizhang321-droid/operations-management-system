@@ -303,6 +303,48 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(json.loads(receipt)["codexGuidance"]["version"], 2)
         self.assertNotIn("合成规则甲", receipt)
 
+    @staticmethod
+    def collaborator_tools():
+        # Codex CLI 0.172.0: items[].type is itself a schema, not a media tag.
+        item = {"type": "object", "properties": {"type": {"type": "string"},
+                                                "text": {"type": ["string", "null"]}}}
+        params = {"type": "object", "properties": {"items": {"type": "array", "items": item}}}
+        return [{"type": "namespace", "name": "multi_agent_v1", "tools": [
+            {"type": "function", "name": name, "parameters": params}
+            for name in ("send_input", "spawn_agent")]}]
+
+    def test_guidance_handles_codex_tool_schema_type_property_before_dispatch(self):
+        from . import codex_guidance as rules
+        from .model_capabilities import estimate_tokens
+
+        admin = self.user("schema-test@example.invalid", "admin", None)
+        rules.save(admin, dict(action="draft", expectedVersion=0, requestId="draft", config=rules.STARTER))
+        rules.save(admin, dict(action="activate", expectedVersion=1, requestId="activate", version=1))
+        self.responses_model()
+        sid = self.session(actor=admin, engine="codex")
+        op, token = self.running(actor=admin, session_id=sid, message="生成合成经营报告")
+        tools = self.collaborator_tools()
+        body = {"model": "operation-model", "store": False, "tools": tools,
+                "input": [{"role": "user", "content": "合成样例"}]}
+        original = canonical(body)
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), patch.object(
+                pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "ok"}) as send:
+            result = gateway.execute(self.codex_request(op, token, body=body), secrets.token_hex(16))
+        self.assertEqual(result["status"], 200)
+        send.assert_called_once()
+        sent = send.call_args.args[1]
+        self.assertEqual(sent["tools"], json.loads(original)["tools"])
+        self.assertEqual(sent["instructions"].count(rules.STARTER["body"]), 1)
+        receipt = PiDispatch.objects.get(operation=op, kind="codex_model")
+        self.assertEqual(receipt.status, "completed")
+        self.assertEqual(json.loads(receipt.usage_json)["codexGuidance"]["version"], 2)
+        self.assertEqual(estimate_tokens(tools), (len(canonical(tools).encode()) + 1) // 2 + 16)
+        # Once an actual image is present, the second recursive walk strips only its data.
+        image = {"type": "input_image", "image_url": "data:image/png;base64," + "A"*20000}
+        stripped = {"type": "input_image", "estimatedImage": True}
+        self.assertEqual(estimate_tokens([tools, image]),
+                         (len(canonical([tools, stripped]).encode()) + 1) // 2 + 1616)
+
     def test_guidance_matrix_with_synthetic_provider(self):
         from django.db import transaction
         from pathlib import Path
@@ -327,6 +369,7 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
                             {"role":"developer", "content":"fixture"}, {"role":"user","content":question+"\n"+fixture}]}
                         if repeat == 2:
                             body["instructions"] = "base"
+                            body["tools"] = self.collaborator_tools()
                         with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), patch.object(
                                 pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}}) as send:
                             result = gateway.execute(self.codex_request(op, token, body=body), secrets.token_hex(16))
