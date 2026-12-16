@@ -1728,3 +1728,29 @@ from .business_screening_models import AiBusinessScreeningRun, AiBusinessScreeni
 from .feedback_models import AiTaskFeedback  # noqa: E402,F401
 from .candidate_models import AiSkillCandidate  # noqa: E402,F401
 from .task_models import TaskDefinition, TaskRevision, TaskGrant, TaskRun, TaskIncident  # noqa: E402,F401
+
+
+class CodexGuidanceRevision(models.Model):
+    """One monotonic admin journal, independent of ordinary chat settings."""
+    version = models.PositiveIntegerField(primary_key=True)
+    request_key = models.CharField(max_length=64, unique=True)
+    request_hash = models.CharField(max_length=64)
+    action = models.CharField(max_length=12)
+    source_version = models.PositiveIntegerField(null=True)
+    config_json = models.TextField()
+    config_hash = models.CharField(max_length=64)
+    created_by = models.CharField(max_length=320)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "ai_codex_guidance_revisions"
+
+
+class CodexGuidanceRelease(models.Model):
+    """Complete, bounded selection map. Only published journal entries have one."""
+    version = models.PositiveIntegerField(primary_key=True)
+    bindings_json = models.TextField()
+    blocked_version = models.PositiveIntegerField(null=True, db_index=True)
+
+    class Meta:
+        db_table = "ai_codex_guidance_releases"

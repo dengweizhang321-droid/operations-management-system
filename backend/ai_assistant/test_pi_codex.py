@@ -283,6 +283,62 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(sent_body["instructions"], gateway.PI_REPORTING_RULES + expected_hint)
         self.assertEqual(sent_body["input"], original["input"])
 
+    def test_codex_guidance_pinned_through_gateway_and_dispatch_receipt(self):
+        from . import codex_guidance as rules
+        self.responses_model()
+        admin = self.user("rule-owner@example.invalid", "admin", None)
+        cfg = dict(rules.STARTER, model=self.model.pk, scene="sales", audience="all", body="合成规则甲")
+        rules.save(admin, dict(action="draft", expectedVersion=0, requestId="one", config=cfg))
+        rules.save(admin, dict(action="activate", expectedVersion=1, requestId="two", version=1))
+        op, token = self.running_codex(session_id=self.session(engine="codex"), message="分析销售额", modelId=self.model.pk)
+        rules.save(admin, dict(action="disable", expectedVersion=2, requestId="three", version=2))
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), patch.object(
+                pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            result = gateway.execute(self.codex_request(op, token), secrets.token_hex(16))
+        self.assertEqual(result["status"], 200)
+        sent = send.call_args.args[1]["instructions"]
+        self.assertTrue(sent.startswith("base instructions"))
+        self.assertEqual(sent.count("合成规则甲"), 1)
+        receipt = PiDispatch.objects.get(operation=op, kind="codex_model").usage_json
+        self.assertEqual(json.loads(receipt)["codexGuidance"]["version"], 2)
+        self.assertNotIn("合成规则甲", receipt)
+
+    def test_guidance_matrix_with_synthetic_provider(self):
+        from django.db import transaction
+        from pathlib import Path
+        import runpy
+        from . import codex_guidance as rules
+        cases = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tests/codex-guidance-eval.py"))["CASES"]
+        admin = self.user("guidance-test@example.invalid", "admin", None)
+        self.responses_model()
+        cfg = dict(rules.STARTER, audience="all")
+        rules.save(admin, dict(action="draft", expectedVersion=0, requestId="one", config=cfg))
+        suffix = rules.compose(cfg, rules.LIMIT)["content"]
+        count = 0
+        for _, question, fixture, _, _ in cases:
+            for repeat in (1, 2):
+                sent = []
+                for candidate in (False, True):
+                    with transaction.atomic():
+                        if candidate:
+                            rules.save(admin, dict(action="activate", expectedVersion=1, requestId="two", version=1))
+                        op, token = self.running_codex(session_id=self.session(engine="codex"), message=question)
+                        body = {"model": "operation-model", "store": False, "input": [
+                            {"role":"developer", "content":"fixture"}, {"role":"user","content":question+"\n"+fixture}]}
+                        if repeat == 2:
+                            body["instructions"] = "base"
+                        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), patch.object(
+                                pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}}) as send:
+                            result = gateway.execute(self.codex_request(op, token, body=body), secrets.token_hex(16))
+                        self.assertEqual(result["status"], 200)
+                        sent.append(send.call_args.args[1])
+                        self.assertEqual(sent[-1]["input"], body["input"])
+                        count += 1
+                        transaction.set_rollback(True)
+                self.assertEqual(sent[1].pop("instructions"), sent[0].pop("instructions") + suffix)
+                self.assertEqual(sent[1], sent[0])
+        self.assertEqual(count, 96)
+
     def test_body_non_string_instructions_is_known_rejection(self):
         op, token = self.running_codex()
         payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False, "instructions": ["x"]})

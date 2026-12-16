@@ -22,3 +22,17 @@
 .ai-guidance-history>button { display:grid; grid-template-columns:100px minmax(0,1fr) 190px 130px; gap:12px; padding:15px; border:0; border-bottom:1px solid #e2e9e4; width:100%; background:white; text-align:left; cursor:pointer; color:#425b4c; font-size:14px; }.ai-guidance-history>button:hover { background:#f3f7f4; }.ai-guidance-history span { overflow-wrap:anywhere; }
 @media(max-width:1050px) { .ai-guidance-layout { grid-template-columns:155px minmax(0,1fr); gap:18px; }.ai-guidance-rule-grid { grid-template-columns:1fr; }.ai-guidance-rule-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }.ai-guidance-history>button { grid-template-columns:80px minmax(0,1fr); } }
 @media(max-width:650px) { .ai-guidance { padding:14px; }.ai-guidance-layout { grid-template-columns:1fr; }.ai-guidance-layout>nav { display:flex; gap:6px; padding:0; border:0; }.ai-guidance-layout>nav p,.ai-guidance-layout>nav small { display:none; }.ai-guidance-rule-list { grid-template-columns:1fr; }.ai-guidance-section { align-items:flex-start; flex-wrap:wrap; } }
+.cx-guidance{min-width:0;border:0;padding:0;margin:0;overflow-wrap:anywhere}
+.cx-guidance .ai-guidance-actions{justify-content:flex-start;gap:10px;margin:14px 0}
+.cx-guidance .ai-guidance-field{margin:8px 0}
+.cx-guidance h4{margin-top:22px}
+.cx-guidance-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 18px}
+.cx-guidance-grid>*{min-width:0}
+.cx-guidance-grid select{min-width:0;max-width:100%}
+.cx-guidance-preview,.cx-guidance-live{background:var(--color-bg-muted,#f1f7f3);border-radius:10px;padding:14px 18px;margin:16px 0}
+.cx-guidance-live{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.cx-guidance-live button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.cx-guidance-preview h4{margin-top:0}
+.cx-guidance-preview pre{white-space:pre-wrap;overflow:auto;max-height:330px}
+.cx-guidance .cx-guidance-danger{color:var(--color-danger,#ad402c)}
+@media(max-width:750px){.cx-guidance-grid{grid-template-columns:1fr}.ai-guidance-layout>nav{flex-wrap:wrap}.ai-guidance-layout>nav>button{flex:1 1 110px}}

@@ -30,7 +30,7 @@ export async function forwardAiRequest(request: Request) {
       if ((await service.aiEnvironment()).AI_MARKET_V2_HUMAN_CAP_ENABLED !== "true")
         throw new PublicApiError(409, "conflict", "市场单报告费用上限审批尚未启用。");
     }
-    if (/^\/api\/ai\/(?:report-library|prompt-settings|network-settings|dingtalk-settings|dingtalk-schedules(?:\/run)?|customer-service-auto-analysis-settings|models|model-costs|channels|space\/(?:profiles|templates))$/.test(url.pathname)) {
+    if (/^\/api\/ai\/(?:report-library|codex-guidance|prompt-settings|network-settings|dingtalk-settings|dingtalk-schedules(?:\/run)?|customer-service-auto-analysis-settings|models|model-costs|channels|space\/(?:profiles|templates))$/.test(url.pathname)) {
       if (principal.role !== "admin") throw new PublicApiError(403, "access_denied", "AI 管理仅允许管理员。");
       requireUnrestrictedDataScope(principal, "AI 管理");
     }
@@ -40,7 +40,7 @@ export async function forwardAiRequest(request: Request) {
     const piMessage = request.method === "PATCH" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/follow-up$/.test(url.pathname)
       || request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/messages$/.test(url.pathname);
     const piWorkspace = request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/workspace$/.test(url.pathname);
-    const payload = read || request.method === "DELETE" && !request.headers.get("content-type") ? undefined : await readAiJsonObject(request, chatPost ? 1024 * 1024 : piUpload || piPart ? 720 * 1024 : piMessage ? 800 * 1024 : piWorkspace ? 1600 * 1024 : undefined);
+    const payload = read || request.method === "DELETE" && !request.headers.get("content-type") ? undefined : await readAiJsonObject(request, chatPost || url.pathname === "/api/ai/codex-guidance" ? 1024 * 1024 : piUpload || piPart ? 720 * 1024 : piMessage ? 800 * 1024 : piWorkspace ? 1600 * 1024 : undefined);
     if (url.pathname === "/api/ai/chat" && payload?.pageContext != null) {
       const context = normalizeAiPageContext(payload.pageContext);
       if (!context) throw new PublicApiError(400, "invalid_request", "AI 页面上下文无效。");

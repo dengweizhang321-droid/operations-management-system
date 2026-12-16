@@ -237,6 +237,7 @@ def _dispatch(request, path=""):
             r"reports": {"GET", "POST"},
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
+            r"codex-guidance": {"GET", "POST"},
             r"prompt-settings": {"GET", "POST"},
             r"network-settings": {"GET", "PATCH"},
             r"dingtalk-settings": {"GET", "PATCH"},
@@ -342,7 +343,7 @@ def _dispatch(request, path=""):
                 principal, write=writer and not (model_admin_read or chat_status_read) and
                     root not in {"consumer", "artifacts", "reports"}
             )
-        if root in {"models", "model-costs", "channels", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "customer-service-auto-analysis-settings", "market-v2-cap-approvals"} or parts[:2] in [
+        if root in {"models", "model-costs", "channels", "codex-guidance", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "customer-service-auto-analysis-settings", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
         ]:
@@ -589,6 +590,14 @@ def _dispatch(request, path=""):
             if len(parts) == 1:
                 return write(request, principal, lambda: (reports.create(payload, principal), 200))
             return write(request, principal, lambda: (reports.send(parts[1], payload, principal), 200), external=True)
+        if root == "codex-guidance":
+            from . import codex_guidance
+            if request.method == "GET":
+                return response(codex_guidance.read(principal, params))
+            fields(params, set())
+            if payload.get("action") in ("validate", "preview"):
+                return response(codex_guidance.preview(principal, payload))
+            return write(request, principal, lambda: (codex_guidance.save(principal, payload), 200))
         if root == "prompt-settings":
             if request.method == "GET":
                 return response(prompt_settings.read(principal, params))
@@ -1216,6 +1225,7 @@ _dataset_slots = BoundedSemaphore(2)
 _LIGHTWEIGHT_WRITE_ROOTS = frozenset({
     "conversations",
     "memories",
+    "codex-guidance",
     "prompt-settings",
     "network-settings",
     "dingtalk-settings",

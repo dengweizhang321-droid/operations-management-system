@@ -25,7 +25,7 @@ import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
 export type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
-export type PiOperation = { deliveryStatus?: "file_failed" | "file_pending"; id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
+export type PiOperation = { guidanceVersion?: number; deliveryStatus?: "file_failed" | "file_pending"; id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
 export type PiFile = { retryAttempt?: number; id: string; version?: number; parentId?: string | null; previewStatus?: string; previewMime?: string; previewSize?: number; previewSha256?: string; chunked?: boolean; validationStatus?: string; validationReason?: string; createdAt?: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
 type PiSkillRef = { id: string; packageVersion: string; sha256: string };
@@ -62,6 +62,9 @@ export const piFailureLabel = (code?: string) => ({
   provider_empty_response: "模型未返回正文或工具调用，执行已暂停。",
   provider_error: "模型服务请求失败，本轮已暂停。",
   provider_timeout: "等待模型响应超时，执行已暂停。",
+  codex_guidance_blocked: "本轮补充规则已紧急停用，请联系管理员。",
+  codex_guidance_unavailable: "无法核对本轮规则版本，请检查配置记录。",
+  codex_guidance_budget: "补充规则超出剩余预算，请精简规则或缩短上下文。",
   ai_context_budget_exceeded: "对话上下文超过模型配置预算，执行已暂停。",
   ai_cancellation_check_unavailable: "任务状态暂时无法核验，结果待核实。请保留原任务，不要重复提交。",
 } as Record<string, string>)[code ?? ""];
