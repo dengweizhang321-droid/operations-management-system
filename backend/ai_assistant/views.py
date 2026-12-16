@@ -89,10 +89,10 @@ def response(payload, status=200, replayed=False):
     return result
 
 
-def body(request):
+def body(request, *, max_bytes=1024 * 1024):
     if request.content_type != "application/json":
         raise AiError("请求必须使用 application/json", "invalid_request", 415)
-    if len(request.body) > 1024 * 1024:
+    if len(request.body) > max_bytes:
         raise AiError("请求正文超限", "payload_too_large", 413)
     try:
         result = json.loads(request.body.decode("utf-8"))
@@ -588,7 +588,7 @@ def _dispatch(request, path=""):
                 return response(reports.detail(parts[1], principal))
             fields(params, set())
             if len(parts) == 1:
-                return write(request, principal, lambda: (reports.create(payload, principal), 200))
+                return write(request, principal, lambda: (reports.create(payload, principal), 200), external=True)
             return write(request, principal, lambda: (reports.send(parts[1], payload, principal), 200), external=True)
         if root == "codex-guidance":
             from . import codex_guidance

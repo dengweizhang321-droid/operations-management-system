@@ -21,7 +21,12 @@ export async function readAiChatStream<T>(response: Response, onEvent: (event: s
       const event = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
       if (terminal || !Number.isSafeInteger(id) || id !== serial + 1 || !event || !["status", "reset", "delta", "tool", "done", "failure"].includes(event)) throw new AiChatStreamError("流式事件顺序无效，请核对原请求结果。");
       serial = id;
-      const data: unknown = JSON.parse(content);
+      let data: unknown;
+      try {
+        data = JSON.parse(content);
+      } catch {
+        throw new AiChatStreamError("流式事件格式无效。");
+      }
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new AiChatStreamError("流式事件格式无效。");
       const value = data as Record<string, unknown>;
       if (event === "failure") throw new AiChatStreamError(typeof value.error === "string" ? value.error : "生成失败，请核对服务端记录。", typeof value.code === "string" ? value.code : undefined);
@@ -31,16 +36,27 @@ export async function readAiChatStream<T>(response: Response, onEvent: (event: s
     }
     if (buffer.length > MAX_AI_STREAM_BYTES) throw new AiChatStreamError("流式事件超出传输范围。");
   }
+  const onAbort = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     while (true) {
       signal?.throwIfAborted();
       const next = await reader.read();
-      if (next.done) { buffer += decoder.decode(); parse(); break; }
+      if (next.done) {
+        try { buffer += decoder.decode(); } catch { throw new AiChatStreamError("流式事件编码无效。"); }
+        parse();
+        break;
+      }
       bytes += next.value.byteLength;
       if (bytes > MAX_AI_STREAM_BYTES) throw new AiChatStreamError("流式回复超出传输上限。");
-      buffer += decoder.decode(next.value, { stream: true }); parse();
+      try { buffer += decoder.decode(next.value, { stream: true }); } catch { throw new AiChatStreamError("流式事件编码无效。"); }
+      parse();
     }
     if (!terminal) throw new AiChatStreamError("连接已中断，已收到的内容可能不完整；请核对服务端记录。");
     return result as T;
-  } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 }

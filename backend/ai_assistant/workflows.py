@@ -181,10 +181,10 @@ def report_effective_model(workflow_run_id, model):
     return effective_model(model, level)
 
 
-def admission(principal, model_id=None, *, surface="ai_agent"):
+def admission(principal, model_id=None, *, surface="ai_agent", catalog_entries=None):
     current_principal(principal, write=True)
     model = resolve_model(model_id)
-    entries = transport.catalog(principal, surface)
+    entries = catalog_entries if catalog_entries is not None else transport.catalog(principal, surface)
     if not entries or len(entries) > 64:
         raise AiError("Agent 工具目录无效", "service_unavailable", 503)
     return {
@@ -213,7 +213,7 @@ def event(row, principal, kind, previous=None, node=None):
         m.AiAgentEvents.objects.create(job_id=row.id, job_version=row.version, **values)
 
 
-def create(body, principal, workflow=False, *, skill_ids=None, library_snapshot=None, execution_profile=None, budget_prepared=None, integrated_prepared=None):
+def create(body, principal, workflow=False, *, skill_ids=None, library_snapshot=None, execution_profile=None, budget_prepared=None, integrated_prepared=None, catalog_entries=None):
     allowed = {"clientRequestId", "input", "modelId"} | (
         {"name", "graph", "dryRun"} if workflow else {"task"}
     )
@@ -253,8 +253,8 @@ def create(body, principal, workflow=False, *, skill_ids=None, library_snapshot=
     surface = ("business_agent_integrated_v1" if execution_profile == "business-agent-integrated-reference-v1" else
                "business_agent_budget_v1" if execution_profile == "business-agent-budget-reference-v1" else
                "business_agent_v2" if execution_profile is not None else "ai_agent")
-    admitted, entries = (admission(principal, body.get("modelId"), surface=surface) if execution_profile is not None
-                         else admission(principal, body.get("modelId"))) if not dry else ({}, [])
+    admitted, entries = (admission(principal, body.get("modelId"), surface=surface, catalog_entries=catalog_entries) if execution_profile is not None
+                         else admission(principal, body.get("modelId"), catalog_entries=catalog_entries)) if not dry else ({}, [])
     request_digest = digest({"payload": body, "admission": admitted})
     if execution_profile is not None:
         request_digest = digest({"payload": body, "admission": admitted, "executionProfile": execution_profile})

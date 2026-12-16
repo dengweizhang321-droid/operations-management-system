@@ -151,7 +151,8 @@ async function localDirectBackgroundEnabled(): Promise<boolean> {
       viteDevelopment: viteEnvironment?.DEV === true,
       viteProduction: viteEnvironment?.PROD === true,
       nodeEnvironment: globalThis.process?.env?.NODE_ENV,
-      localBuild: viteEnvironment?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true",
+      localBuild: viteEnvironment?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true"
+        || (typeof env.VITE_TERUISI_LOCAL_BUILD === "string" && env.VITE_TERUISI_LOCAL_BUILD.trim().toLowerCase() === "true"),
     }) === "allowed";
   } catch {
     return false;

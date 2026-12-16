@@ -15,9 +15,14 @@ export type AiToolAuditInput = {
   errorCode?: string;
 };
 
-export async function recordAiToolAudit(input: AiToolAuditInput, principal?: AppPrincipal) {
+export async function recordAiToolAudit(
+  input: AiToolAuditInput,
+  principal?: AppPrincipal,
+  options: { signal?: AbortSignal } = {},
+) {
   const actor = principal ?? await requireAppPrincipal();
-  await aiConsumer(actor, { operation: "tool-audit", entry: input });
+  const auditSignal = input.status === "started" ? options.signal : undefined;
+  await aiConsumer(actor, { operation: "tool-audit", entry: input }, auditSignal ? { signal: auditSignal } : {});
 }
 export function summarizeToolArguments(value: unknown): unknown {
   return summarize(value, 0);

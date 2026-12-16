@@ -225,15 +225,20 @@ def require_supported_scope(principal):
         raise NetshopApiError("共享网店读取尚不支持渠道或仓库限制范围", code="access_denied", status=403)
 
 
+_MCP_SERVICE_EMAIL_RE = re.compile(r"^mcp-[0-9a-f]{24}@service\.teruisi\.local$")
+
+
 def actor_fence(principal):
-    if principal.email == "local-admin@teruisi.local":
+    email_lower = principal.email.lower()
+    if email_lower == "local-admin@teruisi.local" or _MCP_SERVICE_EMAIL_RE.fullmatch(email_lower):
         if principal.role != "admin" or principal.scope is not None:
             raise NetshopApiError("保留边缘身份的角色或范围无效", code="access_denied", status=403)
         # This precise identity is accepted only after verify_principal at the
         # reader boundary. The existing Edge, not forwarded Host headers, owns
-        # explicit local-access/build/loopback flags. No absent-user fallback.
+        # explicit local-access/build/loopback or CODEX_MCP_TOKEN flags. No absent-user fallback.
         from django.conf import settings
-        return {"email": principal.email, "role": "admin", "scope": None, "kind": "reserved_edge", "version": "netshop-insights-reserved-edge-v1", "deployment": {"environment": settings.DJANGO_ENVIRONMENT, "processRole": settings.DJANGO_PROCESS_ROLE, "debug": settings.DEBUG}}
+        kind = "reserved_mcp_edge" if email_lower.startswith("mcp-") else "reserved_edge"
+        return {"email": principal.email, "role": "admin", "scope": None, "kind": kind, "version": "netshop-insights-reserved-edge-v1", "deployment": {"environment": settings.DJANGO_ENVIRONMENT, "processRole": settings.DJANGO_PROCESS_ROLE, "debug": settings.DEBUG}}
     from access_control.models import AppUser
     actor = AppUser.objects.filter(email=principal.email.lower()).values("email", "role", "status", "scope", "version").first()
     if not actor or actor["status"] != "active" or actor["role"] != principal.role or actor["scope"] != principal.scope:

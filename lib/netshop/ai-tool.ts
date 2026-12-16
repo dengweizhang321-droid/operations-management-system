@@ -1,5 +1,5 @@
 import type { AppPrincipal } from "@/lib/auth/authorization";
-import { netshopPlatformsForPrincipal } from "@/lib/netshop/access";
+import { netshopPlatformsForPrincipal, requireSupportedInsightScope } from "@/lib/netshop/access";
 import {
   createDjangoNetshopService,
   NETSHOP_PRODUCT_PERFORMANCE_PATH,
@@ -39,6 +39,7 @@ export async function getNetshopPerformanceForAi(
   options: { signal?: AbortSignal } = {},
 ) {
   const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as NetshopAiArgs;
+  requireSupportedInsightScope(principal);
   const platformNames = netshopPlatformsForPrincipal(principal, args.platform ? [args.platform] : []);
   const shopName = typeof args.shop === "string" ? args.shop.trim() : "";
   if (shopName && (typeof args.platform !== "string" || !args.platform.trim())) {

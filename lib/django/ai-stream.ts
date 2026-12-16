@@ -1,6 +1,6 @@
 import type { AppPrincipal } from "@/lib/auth/authorization";
 import { aiEnvironment, aiHeaders } from "./ai-service";
-import { PublicApiError } from "@/lib/http/api-error";
+import { PUBLIC_AI_ERROR_CODES, PublicApiError } from "@/lib/http/api-error";
 
 export async function requestDjangoAiStream(principal: AppPrincipal, payload: Record<string, unknown>, options: {
   signal?: AbortSignal; environment?: Record<string, string | undefined>; fetchImpl?: typeof fetch;
@@ -24,7 +24,7 @@ export async function requestDjangoAiStream(principal: AppPrincipal, payload: Re
   let upstream: Response;
   try {
     upstream = await (options.fetchImpl ?? fetch)(new URL("/api/ai/chat", base), { method: "POST", body, headers, cache: "no-store", redirect: "manual", signal: controller.signal });
-    if (!upstream.ok && upstream.body && /application\/json/i.test(upstream.headers.get("content-type") ?? "") && [400, 401, 403, 404, 409, 413, 429, 499, 503].includes(upstream.status)) {
+    if (!upstream.ok && upstream.body && /application\/json/i.test(upstream.headers.get("content-type") ?? "") && [400, 401, 403, 404, 405, 409, 413, 415, 422, 429, 499, 503].includes(upstream.status)) {
       const errorReader = upstream.body.getReader(); const decoder = new TextDecoder(); let text = ""; let size = 0;
       try {
         while (true) {
@@ -34,9 +34,14 @@ export async function requestDjangoAiStream(principal: AppPrincipal, payload: Re
         }
         text += decoder.decode();
         const parsed = JSON.parse(text) as { error?: string; code?: string };
-        const codes = new Set(["invalid_request", "access_denied", "not_found", "conflict", "payload_too_large", "rate_limited", "ai_chat_not_dispatched", "ai_chat_result_unknown", "ai_request_cancelled", "service_unavailable"]);
-        if (!codes.has(parsed.code ?? "") || typeof parsed.error !== "string") throw unavailable();
-        throw new PublicApiError((upstream.status === 401 ? 403 : upstream.status) as PublicApiError["status"], parsed.code as PublicApiError["code"], parsed.error);
+        if (typeof parsed.error !== "string") throw unavailable();
+        const status = upstream.status === 401 ? 403 : upstream.status === 405 ? 400 : upstream.status;
+        if (!PUBLIC_AI_ERROR_CODES.has(parsed.code ?? "")) {
+          if (status >= 500) throw unavailable();
+          const fallbackCode: PublicApiError["code"] = status === 403 ? "access_denied" : status === 429 ? "rate_limited" : status === 409 ? "conflict" : "invalid_request";
+          throw new PublicApiError(status as PublicApiError["status"], fallbackCode, parsed.error);
+        }
+        throw new PublicApiError(status as PublicApiError["status"], parsed.code as PublicApiError["code"], parsed.error);
       } finally { await errorReader.cancel().catch(() => undefined); errorReader.releaseLock(); }
     }
     if (!upstream.ok || !upstream.body || !/^text\/event-stream\b/i.test(upstream.headers.get("content-type") ?? "") || !/^(?:0|[1-9]\d{0,18})$/.test(upstream.headers.get("x-ai-revision") ?? "")) {
@@ -44,18 +49,26 @@ export async function requestDjangoAiStream(principal: AppPrincipal, payload: Re
       throw unavailable();
     }
   } catch (error) { cleanup(); controller.abort(); if (error instanceof PublicApiError) throw error; throw unavailable(); }
-  const reader = upstream.body!.getReader(); let bytes = 0;
+  const reader = upstream.body!.getReader(); let bytes = 0; let cancelled = false;
+  const release = () => { try { reader.releaseLock(); } catch { /* already released */ } };
   const bodyStream = new ReadableStream<Uint8Array>({
     async pull(output) {
+      if (cancelled) return;
       try {
         const part = await reader.read();
-        if (part.done) { cleanup(); reader.releaseLock(); output.close(); return; }
+        if (cancelled) { release(); return; }
+        if (part.done) { cleanup(); release(); output.close(); return; }
         bytes += part.value.byteLength;
         if (bytes > 32 * 1024 * 1024) throw unavailable();
         output.enqueue(part.value);
-      } catch { abort(); cleanup(); await reader.cancel().catch(() => undefined); output.error(unavailable()); }
+      } catch {
+        abort(); cleanup();
+        await reader.cancel().catch(() => undefined);
+        release();
+        if (!cancelled) output.error(unavailable());
+      }
     },
-    async cancel() { abort(); cleanup(); await reader.cancel().catch(() => undefined); },
+    async cancel() { cancelled = true; abort(); cleanup(); await reader.cancel().catch(() => undefined); release(); },
   });
   return new Response(bodyStream, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "private, no-store, no-transform", "x-content-type-options": "nosniff", "x-accel-buffering": "no", "x-ai-revision": upstream.headers.get("x-ai-revision")! } });
 }

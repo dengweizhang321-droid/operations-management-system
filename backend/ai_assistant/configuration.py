@@ -156,13 +156,21 @@ def resolve_probe_model(model_id):
 
 
 def model_has_active_execution(model_ids):
+    from datetime import timedelta
+    from .model_capabilities import ACTIVE_CHAT_LEASE_SECONDS
+    from .pi_models import PiOperation
+
+    cutoff = timezone.now() - timedelta(seconds=ACTIVE_CHAT_LEASE_SECONDS)
     return (
         m.AiAgentJobs.objects.filter(model_id__in=model_ids,
             status__in=["queued", "running", "paused"]).exists()
         or m.AiWorkflowRuns.objects.filter(model_id__in=model_ids,
             status__in=["queued", "running", "paused", "waiting_review"]).exists()
         or m.AiChatRequestReceipts.objects.filter(model_id__in=model_ids,
-            status__in=["processing", "dispatched"]).exists()
+            status__in=["processing", "dispatched"], cancel_requested=False,
+            updated_at__gte=cutoff).exists()
+        or PiOperation.objects.filter(model_id__in=model_ids,
+            status__in=["queued", "claiming", "running"]).exists()
         or m.AiDingTalkScheduleRun.objects.filter(status__in=["queued", "running", "ready", "sending"])
             .annotate(_active_model_id=Cast(KeyTextTransform("id", Cast("model_snapshot_json", JSONField())), CharField()))
             .filter(_active_model_id__in=model_ids).exists()

@@ -148,11 +148,13 @@ export async function runAnthropicToolLoop(input: {
     const blocks = response.content ?? [];
     const toolUses = blocks.filter((block): block is Extract<AnthropicContentBlock, { type: "tool_use" }> => block.type === "tool_use");
     if (toolUses.length === 0) {
-      return blocks
+      const text = blocks
         .filter((block): block is Extract<AnthropicContentBlock, { type: "text" }> => block.type === "text")
         .map((block) => block.text)
         .join("")
         .trim();
+      if (!text) throw new ModelProtocolError("Anthropic 模型返回空回复");
+      return text;
     }
     assertToolCallBudget(toolUses.length, totalCalls, maxCallsPerRound, maxTotalCalls);
     if (round === maxRounds - 1) throw new ToolLoopLimitError("模型工具调用轮数达到上限");

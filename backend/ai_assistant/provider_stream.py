@@ -198,10 +198,13 @@ class ProviderStream:
                 raise invalid()
             self.closed_blocks.add(index)
             if index in self.partial_json:
+                raw_json = self.partial_json.pop(index)
                 try:
-                    self.blocks[index]["input"] = json.loads(self.partial_json.pop(index))
+                    self.blocks[index]["input"] = json.loads(raw_json) if raw_json.strip() else {}
                 except (ValueError, RecursionError) as error:
                     raise invalid("sse_tool_arguments_json") from error
+            elif self.blocks[index].get("type") == "tool_use" and self.blocks[index].get("input") is None:
+                self.blocks[index]["input"] = {}
         elif kind == "message_delta":
             if not isinstance(event.get("delta"), dict) or not isinstance(event.get("usage", {}), dict):
                 raise invalid()

@@ -1,7 +1,7 @@
 import { AI_CHAT_RELAY_TIMEOUT_MS } from "@/lib/ai/model-generation";
 import type { AppPrincipal } from "@/lib/auth/authorization";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
-import { PublicApiError } from "@/lib/http/api-error";
+import { PUBLIC_AI_ERROR_CODES, PublicApiError } from "@/lib/http/api-error";
 import { isReportDetailPath, REPORT_DETAIL_BYTES, allowReportDetailBytes } from "@/lib/ai/business-screening-view";
 
 type Environment = Record<string, string | undefined>;
@@ -110,7 +110,10 @@ export async function requestDjangoAi<T>(principal: AppPrincipal, input: {
     || base.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includes(base.hostname)
     || environment.TERUISI_DJANGO_AI_READER_BASE_URL === environment.TERUISI_DJANGO_AI_WRITER_BASE_URL) throw unavailable();
   const body = input.payload === undefined ? "" : JSON.stringify(input.payload);
-  if (encoder.encode(body).length > 1024 * 1024 || method === "GET" && body) throw new PublicApiError(413, "payload_too_large", "AI 请求超过内部传输上限。");
+  const maxBodyBytes = /^\/api\/ai\/pi\/sessions\/[^/]+\/workspace$/.test(input.path)
+    ? 1600 * 1024
+    : 1024 * 1024;
+  if (encoder.encode(body).length > maxBodyBytes || method === "GET" && body) throw new PublicApiError(413, "payload_too_large", "AI 请求超过内部传输上限。");
   const query = input.query?.toString() ?? "";
   let requestId = options.requestId;
   if (input.payload?.action === "test" && (input.path === "/api/ai/space/profiles"
@@ -130,8 +133,7 @@ export async function requestDjangoAi<T>(principal: AppPrincipal, input: {
       const error = result.data as { error?: string; code?: string };
       if (![400, 401, 403, 404, 405, 409, 413, 415, 422, 429, 499, 503].includes(result.response.status)) throw unavailable();
       const status = result.response.status === 401 ? 403 : result.response.status === 405 ? 400 : result.response.status;
-      const codes = new Set(["invalid_request", "access_denied", "not_found", "conflict", "version_conflict", "payload_too_large", "rate_limited", "ai_chat_not_dispatched", "ai_chat_result_unknown", "ai_request_cancelled", "service_unavailable"]);
-      throw new PublicApiError(status as PublicApiError["status"], (codes.has(error.code ?? "") ? error.code : status === 503 ? "service_unavailable" : status === 403 ? "access_denied" : "invalid_request") as PublicApiError["code"], error.error ?? "AI 请求失败。");
+      throw new PublicApiError(status as PublicApiError["status"], (PUBLIC_AI_ERROR_CODES.has(error.code ?? "") ? error.code : status === 503 ? "service_unavailable" : status === 403 ? "access_denied" : "invalid_request") as PublicApiError["code"], error.error ?? "AI 请求失败。");
     }
     const revision = result.response.headers.get("x-ai-revision") ?? "";
     if (!/^(?:0|[1-9]\d{0,18})$/.test(revision)) throw unavailable();

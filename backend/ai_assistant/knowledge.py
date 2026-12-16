@@ -70,7 +70,11 @@ def rank(query, principal):
         if scanned > CANDIDATE_ROW_CEILING:
             truncated = True
             break
-        if principal.role not in json.loads(row.allowed_roles_json):
+        try:
+            allowed_roles = json.loads(row.allowed_roles_json)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(allowed_roles, list) or principal.role not in allowed_roles:
             continue
         if len(row.content) > 16000 or len(row.title) > 240:
             # Skip, don't raise. This guard used to run over at most 100

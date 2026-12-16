@@ -23,7 +23,7 @@ from . import (
 )
 from .configuration import MODEL_AVAILABLE_COLUMNS, model_record, resolve_model
 from .control_models import AiWriteReceipt
-from .model_capabilities import options as generation_options, fit_context, usage_numbers, cost_exact_cents, round_cents, price_version as pricing_version, MAX_REPLY_CHARACTERS, MAX_CHAT_SECONDS
+from .model_capabilities import options as generation_options, fit_context, usage_numbers, cost_exact_cents, round_cents, price_version as pricing_version, MAX_REPLY_CHARACTERS, MAX_CHAT_SECONDS, ACTIVE_CHAT_LEASE_SECONDS
 from .policy import (
     AiError,
     canonical,
@@ -615,11 +615,7 @@ def conversations(principal):
     from django.db.models import Q
     query = m.AiConversations.objects.all()
     query = query.filter(Q(dingtalk_session__isnull=True) | Q(created_by__iexact=principal.email))
-    if principal.role != "admin":
-        query = query.filter(created_by__iexact=principal.email)
-    else:
-        from django.db.models import Q
-        query = query.filter(Q(workspace__isnull=True) | Q(created_by__iexact=principal.email))
+    query = query.filter(created_by__iexact=principal.email)
     if principal.scope is not None:
         scopes = scope_filter(m.AiConversationScopes.objects.all(), principal)
         query = query.filter(id__in=scopes.values("conversation_id"))
@@ -652,7 +648,8 @@ def listing(params, principal):
         keyword = text(q, "q", 100)
         from django.db.models import Q
         msg_hits = m.AiConversationMessages.objects.filter(
-            content__icontains=keyword
+            conversation_id__in=query.values("id"),
+            content__icontains=keyword,
         ).values("conversation_id")
         query = query.filter(Q(title__icontains=keyword) | Q(id__in=msg_hits))
     from django.db.models.functions import Coalesce
@@ -926,9 +923,19 @@ def delete(conversation_id, principal):
             conversation_id=row.id
         ).count(),
     )
+    now = timezone.now()
     m.AiChatRequestReceipts.objects.filter(
-        conversation_id=row.id, status__in=["processing", "dispatched"]
-    ).update(cancel_requested=True)
+        conversation_id=row.id, status="processing"
+    ).update(
+        cancel_requested=True,
+        status="failed",
+        error_code="ai_request_cancelled",
+        updated_at=now,
+        completed_at=now,
+    )
+    m.AiChatRequestReceipts.objects.filter(
+        conversation_id=row.id, status="dispatched"
+    ).update(cancel_requested=True, updated_at=now)
     m.AiConversationMessages.objects.filter(conversation_id=row.id).delete()
     m.AiArtifacts.objects.filter(conversation_id=row.id).delete()
     row.delete()
@@ -1416,6 +1423,19 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             normalized, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         )
     )
+    prefetched_catalog = None
+    if mentioned_skill_ids is not None:
+        shortcut_preview = None if scheduled_analysis is not None or chat_images else (
+            "help"
+            if prompt.strip().lower() in {"帮助", "help", "/help"}
+            else "context_reset"
+            if prompt.strip().lower() in {"新话题", "/new", "new topic"}
+            else None
+        )
+        if not shortcut_preview and not m.AiChatRequestReceipts.objects.filter(
+            owner_email=principal.email.lower(), client_request_id=client_id
+        ).exists():
+            prefetched_catalog = transport.catalog(principal, surface)
     with mutation(principal):
         owner = principal.email.lower()
         if dingtalk_session is None and _early_stop_receipts().filter(
@@ -1486,17 +1506,22 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             # Validate /skill: mentions after the replay lookup above but
             # before the receipt, user message and daily quota are written,
             # so a rejected mention leaves no trace and costs no quota.
+            # Catalog was prefetched outside mutation() so the AI revision row
+            # lock is never held across a 35s cross-process HTTP round-trip.
             from . import report_library
             skill_library_snapshot = report_library.snapshot()
+            catalog_for_validation = prefetched_catalog if prefetched_catalog is not None else transport.catalog(principal, surface)
             report_library.validate_skill_mentions(
                 mentioned_skill_ids,
-                [entry for entry in transport.catalog(principal, surface) if entry["name"] != PROMOTION_TOOL],
+                [entry for entry in catalog_for_validation if entry["name"] != PROMOTION_TOOL],
                 library=skill_library_snapshot)
         if not shortcut:
             transport.limit_request_budget(generation_options(model)["taskTimeoutMs"] / 1000)
+            now = timezone.now()
             active = m.AiChatRequestReceipts.objects.filter(
                 status__in=["processing", "dispatched"],
-                admitted_at__gte=timezone.now() - timedelta(seconds=MAX_CHAT_SECONDS),
+                cancel_requested=False,
+                updated_at__gte=now - timedelta(seconds=ACTIVE_CHAT_LEASE_SECONDS),
             )
             if (
                 active.count() >= 24
@@ -1559,7 +1584,9 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 else "已开启新话题。此前消息仍保留用于审计，但不会再进入后续模型上下文。"
             )
         else:
-            tools = [] if scheduled_analysis is not None else transport.catalog(principal, surface)
+            tools = [] if scheduled_analysis is not None else (
+                prefetched_catalog if prefetched_catalog is not None else transport.catalog(principal, surface)
+            )
             intent = _promotion_intent(prompt) if dingtalk_session is None else None
             prior_state = (_latest_promotion_state(conv, current_message_id=user_message.id)
                            if intent in {"explicit", "followup"} else None)
@@ -1801,7 +1828,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     reserved_at = timezone.now()
                     row.status = "dispatched"
                     row.provider_started_at = row.provider_started_at or reserved_at
-                    row.save(update_fields=["status", "provider_started_at"])
+                    row.updated_at = reserved_at
+                    row.save(update_fields=["status", "provider_started_at", "updated_at"])
                     if dingtalk_session is not None:
                         record_attempt()  # Preserve the independent channel's existing receipt contract.
 
@@ -2029,24 +2057,29 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         "summary": summary,
                     })
 
-                def _invoke_readonly_tool(call_item):
+                def _invoke_readonly_tool(call_item, *, close_db_after=False):
                     t0 = time.monotonic()
-                    res = transport.execute_tool(
-                        call_item["name"],
-                        call_item["arguments"],
-                        principal,
-                        surface=surface,
-                        request_id=request_id,
-                        provider_call_id=call_item["id"],
-                        policy_digest=policy_digest_value,
-                    )
-                    return res, int((time.monotonic() - t0) * 1000)
+                    try:
+                        res = transport.execute_tool(
+                            call_item["name"],
+                            call_item["arguments"],
+                            principal,
+                            surface=surface,
+                            request_id=request_id,
+                            provider_call_id=call_item["id"],
+                            policy_digest=policy_digest_value,
+                        )
+                        return res, int((time.monotonic() - t0) * 1000)
+                    finally:
+                        if close_db_after:
+                            from django.db import connections
+                            connections.close_all()
 
                 if len(runnable_calls) > 1 and not promotion_mode:
                     executed = {}
                     with ThreadPoolExecutor(max_workers=min(4, len(runnable_calls))) as pool:
                         futures = [
-                            (idx, pool.submit(contextvars.copy_context().run, _invoke_readonly_tool, call))
+                            (idx, pool.submit(contextvars.copy_context().run, _invoke_readonly_tool, call, close_db_after=True))
                             for idx, call, _, _ in runnable_calls
                         ]
                         for idx, future in futures:

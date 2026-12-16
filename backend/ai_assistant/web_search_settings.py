@@ -72,17 +72,22 @@ def save(body, principal):
             model_id = identifier(body.get("modelId", ""), "modelId")
             from . import configuration, pi_codex
             candidate = configuration.resolve_probe_model(model_id)
-            if candidate.status != "enabled" or candidate.model_type != "text" or not pi_codex.codex_eligible(candidate):
-                raise AiError("搜索模型必须是已启用的 Responses 模式文本模型")
+            if candidate.status != "enabled" or candidate.model_type not in {"text", "vision"} or not pi_codex.codex_eligible(candidate):
+                raise AiError("搜索模型必须是已启用的 Responses 模式对话模型")
         elif provider in EXTERNAL_PROVIDERS:
             if "modelId" in body:
                 raise AiError("使用第三方搜索服务时不能指定模型")
             base_url = text(body.get("baseUrl", row.base_url if existing else ""), "API 地址", 1000, empty=True)
+            from .configuration import endpoint, origin
+            from .pi_network import _PROVIDER_DEFAULT_BASE_URL
             if base_url:
-                from .configuration import endpoint, origin
                 base_url = endpoint(base_url)
                 origin_changed = existing and row.base_url and origin(row.base_url) != origin(base_url)
             else:
+                # Validate the effective built-in default endpoint at save time so
+                # admins get an immediate allowlist error instead of saving an
+                # unusable "configured" provider that fails at dispatch time.
+                endpoint(_PROVIDER_DEFAULT_BASE_URL[provider])
                 origin_changed = False
             if not key:
                 if not existing:

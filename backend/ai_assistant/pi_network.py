@@ -224,7 +224,7 @@ def read_search_settings(principal):
     model_columns = (*configuration.MODEL_AVAILABLE_COLUMNS, "reasoning_mode", "generation_options_json", "max_tokens")
     models = [configuration.model_record(row, available=True) | {"codexEligible": pi_codex.codex_eligible(row)}
         for row in model_table.AiModels.objects.only(*model_columns).filter(
-            status="enabled", model_type="text").order_by("-is_default_text_model", "id")[:100]]
+            status="enabled", model_type__in=["text", "vision"]).order_by("-is_default_text_model", "id")[:100]]
     return {"config": web_search_settings.read(principal)["config"], "status": search_config(),
         "providers": sorted(SEARCH_PROVIDERS), "models": [m for m in models if m["codexEligible"]]}
 

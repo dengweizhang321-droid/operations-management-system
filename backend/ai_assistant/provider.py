@@ -176,7 +176,11 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
                 {
                     "name": t["name"],
                     "description": t["description"],
-                    "input_schema": t["inputSchema"],
+                    "input_schema": (
+                        {**t["inputSchema"], "properties": {}}
+                        if isinstance(t.get("inputSchema"), dict) and "properties" not in t["inputSchema"]
+                        else t["inputSchema"]
+                    ),
                 }
                 for t in tools
             ]
@@ -293,7 +297,8 @@ def _turn(model, transcript, system, tools, timer, *, retain_reasoning, on_text,
             if not isinstance(call["function"].get("arguments"), str):
                 raise invalid("tool_arguments_shape")
             try:
-                args = json.loads(call["function"]["arguments"])
+                raw_args = call["function"]["arguments"]
+                args = json.loads(raw_args) if raw_args.strip() else {}
                 calls.append(
                     {
                         "id": call.get("id"),

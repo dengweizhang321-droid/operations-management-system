@@ -19,7 +19,7 @@ export const runAndRecordAiAnalysisPlan = (
 export async function runPandasAnalysis(args: Record<string, unknown>, context: AiToolExecutionContext) {
   return aiConsumer<Record<string, unknown>>(context.principal, {
     operation: "pandas-analysis", ...args,
-    surface: context.surface === "dingtalk_chat" ? "dingtalk_chat" : "ai_chat",
+    surface: context.surface,
     parentRequestRef: await aiSha256(context.requestId),
   }, { signal: context.signal, requestId: context.invocationId ?? context.requestId });
 }

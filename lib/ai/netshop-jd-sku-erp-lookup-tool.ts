@@ -1,7 +1,7 @@
 import { AuthorizationError } from "@/lib/auth/authorization";
 import { createDjangoNetshopService, DjangoNetshopServiceResponseError, NETSHOP_JD_SKU_ERP_LOOKUP_PATH } from "@/lib/django/netshop-service";
 import { PublicApiError } from "@/lib/http/api-error";
-import { netshopPlatformsForPrincipal } from "@/lib/netshop/access";
+import { netshopPlatformsForPrincipal, requireSupportedInsightScope } from "@/lib/netshop/access";
 import { RegistryToolError, validateToolArguments, type AiToolExecutionContext, type JsonSchema } from "./tool-registry-contract";
 
 export const NETSHOP_JD_SKU_ERP_LOOKUP_TOOL_NAME = "lookup_erp_goods_by_jd_sku";
@@ -42,6 +42,7 @@ export async function lookupErpGoodsByJdSkuForAi(args: Record<string, unknown>, 
   try {
     validateToolArguments(args, netshopJdSkuErpLookupInputSchema);
     const skuIds = args.skuIds as string[];
+    requireSupportedInsightScope(context.principal);
     netshopPlatformsForPrincipal(context.principal, ["京东"]);
     for (const skuId of skuIds) query.append("skuId", skuId);
     if (typeof args.shopName === "string") query.set("shopName", args.shopName);

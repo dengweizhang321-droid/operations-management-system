@@ -32,8 +32,34 @@ export type PublicApiErrorCode =
   | "rate_limited"
   | "ai_chat_not_dispatched"
   | "ai_chat_result_unknown"
+  | "ai_chat_stopped_after_dispatch"
+  | "ai_chat_quota_exceeded"
   | "ai_request_cancelled"
+  | "request_pending"
+  | "processing_lease_expired"
+  | "model_version_changed"
+  | "tool_limit_exceeded"
   | "service_unavailable";
+
+export const PUBLIC_AI_ERROR_CODES = new Set<string>([
+  "invalid_request",
+  "access_denied",
+  "not_found",
+  "conflict",
+  "version_conflict",
+  "payload_too_large",
+  "rate_limited",
+  "ai_chat_not_dispatched",
+  "ai_chat_result_unknown",
+  "ai_chat_stopped_after_dispatch",
+  "ai_chat_quota_exceeded",
+  "ai_request_cancelled",
+  "request_pending",
+  "processing_lease_expired",
+  "model_version_changed",
+  "tool_limit_exceeded",
+  "service_unavailable",
+]);
 
 export class PublicApiError extends Error {
   readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 499 | 503;

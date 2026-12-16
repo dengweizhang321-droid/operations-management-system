@@ -84,6 +84,10 @@ def create(body, principal):
         "method": "POST", "path": _ALIAS_PATH,
         "query_sha256": digest(""), "body_sha256": request_digest,
     }
+    prefetched_catalog = None
+    if not body["dryRun"]:
+        from . import transport
+        prefetched_catalog = transport.catalog(principal, "ai_agent")
     with mutation(principal):
         alias = m.AiWriteReceipt.objects.filter(pk=alias_id).first()
         if alias is not None:
@@ -159,7 +163,11 @@ def create(body, principal):
             "name": pipeline["name"], "graph": graph, "input": filters, "dryRun": body["dryRun"]}
         if model_id is not None:
             flow_body["modelId"] = model_id
-        result = workflows.create(flow_body, principal, True, skill_ids=pipeline["skillIds"], library_snapshot=version)
+        result = workflows.create(
+            flow_body, principal, True,
+            skill_ids=pipeline["skillIds"], library_snapshot=version,
+            catalog_entries=prefetched_catalog,
+        )
         row = m.AiReportRun.objects.create(id=uid("ai-report"), owner_email=owner, scope_json=canonical(principal.scope),
             client_request_id=client, request_digest=request_digest, workflow_id=result["item"]["id"],
             snapshot_json=snapshot_json)

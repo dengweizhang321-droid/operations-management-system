@@ -546,6 +546,9 @@ def model_relay(payload, op, principal):
     # usage_json, never a crash.
     usage = usage_numbers(result.get("usage"))
     usage_payload = dict(result.get("usage") or {})
+    for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
+        if usage.get(key) is not None:
+            usage_payload[key] = usage[key]
     if guidance_trace:
         usage_payload["codexGuidance"] = guidance_trace
     exact_cost = cost_exact_cents(model, usage)

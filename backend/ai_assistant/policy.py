@@ -182,9 +182,15 @@ def scope_covers(current, snapshot):
     return all(all(v in current[k] for v in snapshot[k]) for k in snapshot)
 
 
+_MCP_SERVICE_EMAIL_RE = re.compile(r"^mcp-[0-9a-f]{24}@service\.teruisi\.local$")
+
+
 def current_principal(principal, *, write=False, admin=False, background=False):
     # The reserved local actor is only issued by the edge's build + exact-loopback gate.
-    if principal.email.lower() == "local-admin@teruisi.local":
+    # The MCP service principal is only issued by /mcp after verifying CODEX_MCP_TOKEN
+    # and is strictly limited to read-only queries and tool-audit writes (write=False).
+    email_lower = principal.email.lower()
+    if email_lower == "local-admin@teruisi.local":
         if principal.role != "admin" or principal.scope is not None:
             raise AiError("当前账号不允许执行此操作", "access_denied", 403)
         if background:
@@ -200,6 +206,10 @@ def current_principal(principal, *, write=False, admin=False, background=False):
                 or result.get("principal", {}).get("role") != "admin"
             ):
                 raise AiError("本地后台身份已失效", "access_denied", 403)
+        current = principal
+    elif _MCP_SERVICE_EMAIL_RE.fullmatch(email_lower):
+        if write or background or principal.role != "admin" or principal.scope is not None:
+            raise AiError("MCP 服务身份仅允许受控只读查询与工具审计", "access_denied", 403)
         current = principal
     else:
         from access_control.models import AppUser

@@ -1,3 +1,4 @@
+import { RegistryToolError } from "@/lib/ai/tool-registry-contract";
 import type { AppPrincipal } from "@/lib/auth/authorization";
 import { PublicApiError } from "@/lib/http/api-error";
 import {
@@ -17,21 +18,21 @@ function optionalString(value: unknown, maxLength: number) {
 
 function stringArg(value: unknown, name: string, maxLength: number) {
   const normalized = optionalString(value, maxLength);
-  if (!normalized) throw new Error(`${name} is required`);
+  if (!normalized) throw new RegistryToolError("invalid_arguments", `${name} is required`);
   return normalized;
 }
 
 function integer(value: unknown, fallback: number, min: number, max: number) {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-    throw new Error(`integer argument must be between ${min} and ${max}`);
+    throw new RegistryToolError("invalid_arguments", `integer argument must be between ${min} and ${max}`);
   }
   return value;
 }
 
 function list(value: unknown, maximum = 50): string[] {
   if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.length > maximum) throw new Error("array argument is invalid");
+  if (!Array.isArray(value) || value.length > maximum) throw new RegistryToolError("invalid_arguments", "array argument is invalid");
   return [...new Set(value.map((item) => optionalString(item, 200)).filter(Boolean) as string[])];
 }
 
@@ -40,13 +41,13 @@ export function marketAiFilters(args: Record<string, unknown>) {
   const endDate = optionalString(args.endDate, 10);
   if ((startDate && !/^\d{4}-\d{2}-\d{2}$/.test(startDate))
     || (endDate && !/^\d{4}-\d{2}-\d{2}$/.test(endDate))) {
-    throw new Error("date argument must use YYYY-MM-DD");
+    throw new RegistryToolError("invalid_arguments", "date argument must use YYYY-MM-DD");
   }
   function selection(singleKey: string, listKey: string) {
     const single = optionalString(args[singleKey], 200);
     const multiple = list(args[listKey]);
     if (single && multiple.length && (multiple.length !== 1 || multiple[0] !== single)) {
-      throw new Error(`conflicting ${singleKey} filters`);
+      throw new RegistryToolError("invalid_arguments", `conflicting ${singleKey} filters`);
     }
     return single ? [single] : multiple;
   }
@@ -64,7 +65,7 @@ export function marketAiFilters(args: Record<string, unknown>) {
   };
 }
 
-async function overview(args: Record<string, unknown>, principal: AppPrincipal, signal?: AbortSignal) {
+async function overview(args: Record<string, unknown>, principal: AppPrincipal, signal?: AbortSignal, minPageSize = 10) {
   return requestDjangoMarketService<Record<string, unknown>>(
     principal,
     {
@@ -74,7 +75,7 @@ async function overview(args: Record<string, unknown>, principal: AppPrincipal, 
         operation: "overview",
         view: "full",
         page: 1,
-        pageSize: integer(args.limit, 20, 10, 50),
+        pageSize: Math.max(10, integer(args.limit, 20, minPageSize, 50)),
         filters: marketAiFilters(args),
       },
     },
@@ -240,10 +241,16 @@ export async function callMarketTool(
     };
   }
   if (name === "get_market_price_band_analysis") {
-    const result = await overview(args, principal, signal);
+    const limit = integer(args.limit, 20, 1, 50);
+    const result = await overview(args, principal, signal, 1);
+    const bands = Array.isArray(result.data.priceBandSummary) ? result.data.priceBandSummary : [];
+    const sliced = bands.slice(0, limit);
     return {
-      priceBandSummary: result.data.priceBandSummary,
+      priceBandSummary: sliced,
       priceBandTrend: result.data.priceBandTrend,
+      total: bands.length,
+      returned: sliced.length,
+      truncated: bands.length > sliced.length,
       dataRange: result.data.dataRange,
       basis: "confirmed_market_position_price",
       dataRevision: result.revision,
@@ -251,15 +258,27 @@ export async function callMarketTool(
   }
   if (name === "get_market_pending_review_summary") {
     const category = optionalString(args.category, 200) ?? "";
+    const limit = integer(args.limit, 20, 1, 50);
     const result = await requestDjangoMarketService<Record<string, unknown>>(
       principal,
       {
         path: MARKET_CONSUMER_QUERY_PATH,
         service: "reader",
-        payload: { operation: "pending_review_summary", category },
+        payload: { operation: "pending_review_summary", category, limit },
       },
       { signal },
     );
+    const rawItems = Array.isArray(result.data.items) ? result.data.items : null;
+    if (rawItems) {
+      const sliced = rawItems.slice(0, limit);
+      return {
+        ...result.data,
+        items: sliced,
+        returned: sliced.length,
+        truncated: Boolean(result.data.truncated) || rawItems.length > sliced.length,
+        dataRevision: result.revision,
+      };
+    }
     return { ...result.data, dataRevision: result.revision };
   }
   if (name === "get_market_sku_trend") {

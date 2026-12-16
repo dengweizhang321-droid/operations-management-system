@@ -14,5 +14,5 @@ export function querySystemDataset(args: Record<string, unknown>, context: AiToo
 }
 
 function datasetSurface(context: AiToolExecutionContext) {
-  return context.surface === "pi_agent" ? "pi_agent" : context.surface === "dingtalk_chat" ? "dingtalk_chat" : "ai_chat";
+  return context.surface;
 }

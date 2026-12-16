@@ -180,8 +180,8 @@ function isProductionRuntime(context: AiEndpointSecurityContext): boolean {
     || environment?.TERUISI_RUNTIME_ENV?.trim().toLowerCase()
     || environment?.NODE_ENV?.trim().toLowerCase();
   const viteEnvironment = (import.meta as ImportMeta & { env?: { DEV?: boolean } }).env;
-  if (explicit === "development" || explicit === "test" || viteEnvironment?.DEV === true) return false;
   if (explicit === "production") return true;
+  if (explicit === "development" || explicit === "test" || viteEnvironment?.DEV === true) return false;
   if (environment?.NODE_TEST_CONTEXT) return false;
   // Missing or unknown runtime evidence is production-equivalent and therefore fails closed.
   return true;
@@ -230,7 +230,7 @@ export async function loadAiEndpointSecurityContext(): Promise<AiEndpointSecurit
 
 function isLocalOrPrivateHost(hostname: string): boolean {
   const host = canonicalHostname(hostname);
-  if (!host || host === "localhost" || host.endsWith(".localhost")) return true;
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
   if (host.includes(":")) return isNonPublicIpv6(host);
   return isPrivateIpv4(host);
 }

@@ -51,7 +51,7 @@ MAX_RESULT_CHARACTERS = 39500
 
 
 def visible(principal, surface=SURFACE):
-    if surface not in {"ai_chat", "dingtalk_chat", "pi_agent"}:
+    if surface not in {"ai_chat", "dingtalk_chat", "pi_agent", "ai_agent", "codex_mcp", "test"}:
         raise AiError("数据集查询入口无效", "access_denied", 403)
     entries = transport.catalog(principal, surface)
     selected = {}

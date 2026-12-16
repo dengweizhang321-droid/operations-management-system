@@ -63,6 +63,7 @@ export async function POST(request: Request) {
       items: payload,
       totalBudgetMs: MAX_BATCH_DURATION_MS,
       perItemTimeoutMs: MAX_REQUEST_DURATION_MS,
+      signal: request.signal,
       operation: (item, signal) => handleRequest(item, request, principal, signal),
       notStarted: (item, reason) => batchBudgetError(item, reason),
     });
@@ -74,6 +75,7 @@ export async function POST(request: Request) {
 
   const { value: response } = await runWithCooperativeTimeout({
     timeoutMs: MAX_REQUEST_DURATION_MS,
+    signal: request.signal,
     operation: (signal) => handleRequest(payload, request, principal, signal),
     onTimeout: () => rpcError(readRpcId(payload), -32001, "Request timed out after the operation settled"),
   });

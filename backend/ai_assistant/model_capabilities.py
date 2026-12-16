@@ -8,6 +8,11 @@ MAX_REPLY_CHARACTERS = 524288
 MAX_PROVIDER_BYTES = 8 * 1024 * 1024
 MAX_PROVIDER_STREAM_BYTES = 64 * 1024 * 1024  # SSE repeats protocol metadata per delta.
 MAX_CHAT_SECONDS = 1_000_000
+# Bounded heartbeat lease for in-flight chat receipts so an unexpected ai.writer
+# restart or crash cannot lock user concurrency quotas or model config edits for
+# MAX_CHAT_SECONDS (11.57 days). Live chat requests refresh updated_at on every
+# provider/tool round.
+ACTIVE_CHAT_LEASE_SECONDS = 1800
 MAX_CONFIG_INTEGER = 2**53 - 1  # Lossless JSON/JavaScript numeric representation.
 STRUCTURED_OUTPUT_MAX_DEPTH = 8  # Bounded schema walk; not a provider limit.
 DEFAULTS = {
@@ -275,6 +280,14 @@ def _count_images(value):
     return 0
 
 
+def _is_tool_result_frame(frame):
+    if frame.get("role") == "tool":
+        return True
+    if frame.get("role") == "user" and isinstance(frame.get("content"), list):
+        return any(isinstance(block, dict) and block.get("type") == "tool_result" for block in frame["content"])
+    return False
+
+
 def _is_user_turn_frame(frame):
     if frame.get("role") != "user":
         return False
@@ -302,8 +315,18 @@ def fit_context(model, transcript, system, tools):
     reserve = max(2048, math.ceil(window * .05))
     budget = window - model.max_tokens - reserve
     frames = list(transcript)
-    # Discard complete old user turns only. Never split live tool calls/results.
-    starts = [i for i, f in enumerate(frames) if _is_user_turn_frame(f)]
+    # Discard complete old user turns only. Never split live tool calls/results,
+    # and never treat mid-turn round notices appended after tool results as a
+    # new user turn boundary (which would otherwise amputate the active question
+    # and all tool results when context trimming triggers).
+    live_tool_seen = False
+    starts = []
+    for i, f in enumerate(frames):
+        if _is_tool_result_frame(f):
+            live_tool_seen = True
+            continue
+        if not live_tool_seen and _is_user_turn_frame(f):
+            starts.append(i)
     dropped = 0
     if starts and starts[0] > 0:
         dropped = starts[0]

@@ -73,7 +73,7 @@ function entries(principal: AppPrincipal, value: unknown, marketV2Enabled = fals
   return getToolsForPrincipal(principal, surface(value, marketV2Enabled), getMarketV2EnabledRegistry(marketV2Enabled))
     .map(({ handler: _handler, shortDescription: _shortDescription, ...entry }) => { void _handler; void _shortDescription; return entry; });
 }
-async function dataset(body: Record<string, unknown>, principal: AppPrincipal) {
+async function dataset(body: Record<string, unknown>, principal: AppPrincipal, signal?: AbortSignal) {
   exact(body, ["action", "dataset", "query"]);
   const query = object(body.query);
   const limit = query.limit ?? 50;
@@ -81,11 +81,11 @@ async function dataset(body: Record<string, unknown>, principal: AppPrincipal) {
   let payload: Record<string, unknown>;
   if (body.dataset === "sales_category") {
     const { getSalesCategoryAnalysisForAi } = await import("@/lib/sales/category-ai-tool");
-    payload = await getSalesCategoryAnalysisForAi(query, principal);
+    payload = await getSalesCategoryAnalysisForAi(query, principal, { signal });
   } else {
     if (!["netshop_product_daily", "netshop_promotion"].includes(String(body.dataset))) throw denied();
     const { getNetshopPerformanceForAi } = await import("@/lib/netshop/ai-tool");
-    payload = await getNetshopPerformanceForAi({ ...query, dataset: body.dataset === "netshop_promotion" ? "promotion" : "product_daily" }, principal);
+    payload = await getNetshopPerformanceForAi({ ...query, dataset: body.dataset === "netshop_promotion" ? "promotion" : "product_daily" }, principal, { signal });
   }
   const rows = Array.isArray(payload.items) ? payload.items.slice(0, 50) : [];
   const sourceTotal = Number(payload.totalMatched ?? (payload.truncated ? rows.length + 1 : payload.returned ?? rows.length));
@@ -116,7 +116,7 @@ export async function handleAiEdge(request: Request) {
         if (body.pandasProductPage !== undefined && sales) throw denied();
         if ((sales ? body.pandasSalesCategoryPage : body.pandasProductPage) !== true
           || body.name !== (sales ? "get_sales_category_analysis" : "get_netshop_performance")
-          || (toolSurface !== "ai_chat" && toolSurface !== "dingtalk_chat")) throw denied();
+          || !["ai_chat", "dingtalk_chat", "ai_agent", "test"].includes(toolSurface)) throw denied();
         const exportTool = (sales ? pandasSalesCategoryPageTool : pandasProductPageTool)(registry);
         if (!exportTool) throw denied();
         registry = [exportTool];
@@ -128,7 +128,7 @@ export async function handleAiEdge(request: Request) {
     } else if (body.action === "pi_business_n8n_coverage") {
       const { piBusinessN8nCoverage } = await import("@/lib/ai/pi-business-n8n");
       result = await piBusinessN8nCoverage(body, principal, request.signal);
-    } else if (body.action === "dataset") result = await dataset(body, principal);
+    } else if (body.action === "dataset") result = await dataset(body, principal, request.signal);
     else throw denied();
     return Response.json(result, { headers: { "cache-control": "no-store" } });
   } catch (error) { return safeApiErrorResponse(error, "AI 内部执行失败", { headers: { "cache-control": "no-store" } }); }

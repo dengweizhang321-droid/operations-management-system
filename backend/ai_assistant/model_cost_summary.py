@@ -61,8 +61,12 @@ def _add_usage(bucket, usage, *, kind):
         bucket["exactCostCents"] += cost
     else:
         bucket[unpriced_key] += 1
+    from .model_capabilities import usage_numbers
+    normalized = usage_numbers(usage)
     for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
         value = usage.get(key)
+        if not (type(value) is int and value >= 0):
+            value = normalized.get(key)
         if type(value) is int and value >= 0:
             bucket[key] += value
 

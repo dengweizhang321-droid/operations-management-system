@@ -408,8 +408,8 @@ export const aiToolRegistry = [
         groupKey: { type: "string", maxLength: 240, description: "table 或 relations 中对象的精确 groupKey；先从 overview 或 table 的来源证据读取。" },
         filterColumn: { type: "string", maxLength: 40, description: "table 中表列 key，按精确值过滤；可用于关系表的 planKey、skuId、keyword、searchTerm。" },
         filterValue: { type: "string", maxLength: 240 },
-        page: { type: "integer", minimum: 1, maximum: 100000, default: 1 },
-        pageSize: { type: "integer", minimum: 1, maximum: 20, default: 10 },
+        page: { type: "integer", minimum: 1, maximum: 100000, description: "仅 table 模式生效，从 1 开始。" },
+        pageSize: { type: "integer", minimum: 1, maximum: 20, description: "仅 table 模式生效，默认 10，最多 20。" },
         sortColumn: { type: "string", maxLength: 40, description: "table 模式按返回表中的数值列 key 排序，例如 orderRatePointChange、spendChange、ordersChange；缺值始终排末。" },
         sortDirection: { type: "string", enum: ["asc", "desc"] },
       },
@@ -1142,6 +1142,7 @@ export const aiToolRegistry = [
         startDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
         endDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
         category: { type: "string", maxLength: 120 },
+        scope: { type: "string", maxLength: 120 },
         rankingDimension: { type: "string", enum: ["SKU", "SPU"] },
         operationMode: { type: "string", enum: ["POP", "自营", "未知"] },
         brand: { type: "string", maxLength: 120 },
@@ -1166,6 +1167,7 @@ export const aiToolRegistry = [
         startDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
         endDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
         category: { type: "string", maxLength: 120 },
+        scope: { type: "string", maxLength: 120 },
         rankingDimension: { type: "string", enum: ["SKU", "SPU"] },
         operationMode: { type: "string", enum: ["POP", "自营", "未知"] },
         subcategory: { type: "string", maxLength: 120 },
@@ -2029,7 +2031,7 @@ export function pandasSalesCategoryPageTool(entries: readonly AiToolEntry[]): Ai
     inputSchema: { ...source.inputSchema, required: [...(source.inputSchema.required ?? []), "page"],
       properties: { ...source.inputSchema.properties, page: { type: "integer", minimum: 1, maximum: 20 } },
     },
-    handler: (args, context) => getSalesCategoryPageForExport(args, context.principal),
+    handler: (args, context) => getSalesCategoryPageForExport(args, context.principal, { signal: context.signal }),
   };
 }
 
@@ -2073,7 +2075,7 @@ export function createRegisteredToolExecutionRuntime(
   const runtime = createAiToolExecutionRuntime({
     context,
     entries: aiToolRegistry,
-    audit: (entry) => recordAiToolAudit(entry, context.principal),
+    audit: (entry) => recordAiToolAudit(entry, context.principal, { signal: context.signal }),
     summarizeArguments: summarizeToolArguments,
     limits,
   });
@@ -2098,7 +2100,7 @@ export async function executeRegisteredToolCall(
   const runtime = createAiToolExecutionRuntime({
     context,
     entries: options.entries ?? aiToolRegistry,
-    audit: options.audit ?? ((entry) => recordAiToolAudit(entry, context.principal)),
+    audit: options.audit ?? ((entry) => recordAiToolAudit(entry, context.principal, { signal: context.signal })),
     summarizeArguments: summarizeToolArguments,
     limits: { maxTotalCalls: 1 },
   });

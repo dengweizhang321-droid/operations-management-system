@@ -168,9 +168,11 @@ def product_insights_detail(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def jd_sku_erp_lookup(request: HttpRequest) -> JsonResponse:
+    from .insights_common import require_supported_scope
     from .jd_sku_erp_lookup import read_jd_sku_erp_lookup, validate_lookup_query
     try:
         principal = _principal(request)
+        require_supported_scope(principal)
         _platforms(principal, ["京东"])
         shop_name = request.GET.get("shopName")
         spec = validate_lookup_query(request.GET.getlist("skuId"), shop_name)

@@ -372,7 +372,7 @@ def run(payload, principal, request_id):
         fields(payload, required | {"parentRequestRef"}, required)
         if "parentRequestRef" in payload and not valid_parent:
             raise AiError("pandas 关联标识无效")
-        if payload["surface"] not in {"ai_chat", "dingtalk_chat"}:
+        if payload["surface"] not in {"ai_chat", "dingtalk_chat", "ai_agent", "test"}:
             raise AiError("pandas 分析入口无效", "access_denied", 403)
         principal = current_principal(principal)
         if principal.role not in {"analyst", "operator", "admin"}:

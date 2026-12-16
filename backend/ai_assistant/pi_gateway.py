@@ -221,7 +221,14 @@ def transcript(payload, model):
         elif protocol != "anthropic":
             messages.append({key: item for key, item in value.items() if key not in {"providerFrame", "reasoning_content"}})
         elif role == "tool":
-            messages.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": value.get("tool_call_id"), "content": content}]})
+            block = {"type": "tool_result", "tool_use_id": value.get("tool_call_id"), "content": content}
+            if (messages and messages[-1].get("role") == "user"
+                    and isinstance(messages[-1].get("content"), list)
+                    and messages[-1]["content"]
+                    and all(isinstance(item, dict) and item.get("type") == "tool_result" for item in messages[-1]["content"])):
+                messages[-1]["content"].append(block)
+            else:
+                messages.append({"role": "user", "content": [block]})
         else:
             blocks = [{"type": "text", "text": content}] if content else []
             for call in value.get("tool_calls", []):
@@ -280,7 +287,8 @@ def _model(payload, op, principal):
     from . import pi_network
     from .chat import CHAT_VISUAL_ANALYSIS_SYSTEM
     system += pi_network.authorization_hint(op, plan_mode=state.mode == "plan")
-    system += CHAT_VISUAL_ANALYSIS_SYSTEM
+    if op.kind == "prompt" and state.root_session_id == op.session_id:
+        system += CHAT_VISUAL_ANALYSIS_SYSTEM
     op_payload = json.loads(op.payload_json or "{}")
     library_skill_ids = op_payload.get("librarySkillIds") or []
     if library_skill_ids:
@@ -339,7 +347,11 @@ def _model(payload, op, principal):
     # token rate, and keeps usage_json small), and the summary accumulates
     # those exact values across dispatches, rounding only once at the end.
     from .model_capabilities import cost_exact_cents, options as generation_options, price_version as pricing_version, usage_numbers
-    exact_cost = cost_exact_cents(model, usage_numbers(value.get("usage")))
+    normalized_usage = usage_numbers(value.get("usage"))
+    for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
+        if normalized_usage.get(key) is not None:
+            usage_with_context[key] = normalized_usage[key]
+    exact_cost = cost_exact_cents(model, normalized_usage)
     if exact_cost is not None:
         usage_with_context["costExactCents"] = round(exact_cost, 4)
         usage_with_context["priceVersion"] = pricing_version(generation_options(model)["pricing"])

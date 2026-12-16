@@ -1,6 +1,6 @@
 import jdStoreRegistry from "@/config/jd-store-accounts.json";
 import { AuthorizationError } from "@/lib/auth/authorization";
-import type { AiToolExecutionContext } from "@/lib/ai/tool-registry-contract";
+import { RegistryToolError, type AiToolExecutionContext } from "@/lib/ai/tool-registry-contract";
 import { createDjangoNetshopService, NETSHOP_PROMOTION_DIAGNOSTIC_PATH } from "@/lib/django/netshop-service";
 import { promotionSystemSourceReady, SUPPORTED_JD_PROMOTION_SHOPS } from "@/lib/jd/promotion-diagnostic-identity";
 import { appendPromotionRelations, linksForPromotionTarget } from "@/lib/jd/promotion-diagnostic-relations";
@@ -48,7 +48,7 @@ async function readSystemPeriod(context: AiToolExecutionContext, startDate: stri
 }
 
 function invalid(message: string): never {
-  throw new Error(`推广诊断参数无效：${message}`);
+  throw new RegistryToolError("invalid_arguments", `推广诊断参数无效：${message}`);
 }
 
 function validateArgs(value: Record<string, unknown>): PromotionDiagnosticToolArgs {
@@ -63,7 +63,14 @@ function validateArgs(value: Record<string, unknown>): PromotionDiagnosticToolAr
   if (!period) invalid(`须明确1—${MAX_DIAGNOSTIC_DAYS}个完整自然日`);
   const mode = value.mode ?? "overview";
   if (mode !== "overview" && mode !== "table" && mode !== "relations") invalid("mode 不受支持");
-  if (mode === "overview" && ["sourceRevision", "tableKey", "groupKey", "filterColumn", "filterValue", "page", "pageSize", "sortColumn", "sortDirection"].some((key) => value[key] !== undefined)) invalid("总览不接受明细筛选");
+  if (mode === "overview") {
+    if (["sourceRevision", "tableKey", "groupKey", "filterColumn", "filterValue", "sortColumn", "sortDirection"].some((key) => value[key] !== undefined)) {
+      invalid("总览不接受明细筛选");
+    }
+    if ((value.page !== undefined && value.page !== 1) || (value.pageSize !== undefined && value.pageSize !== 10)) {
+      invalid("总览不接受分页参数");
+    }
+  }
   if (mode !== "overview" && (typeof value.tableKey !== "string" || !TABLE_KEYS.has(value.tableKey))) invalid("表名不受支持");
   if (mode !== "overview" && (typeof value.sourceRevision !== "string" || !/^[A-Za-z0-9:._-]{1,120}$/.test(value.sourceRevision))) invalid("明细查询须带总览返回的来源修订");
   if (mode === "relations" && (!RELATION_TARGETS.has(value.tableKey as string)

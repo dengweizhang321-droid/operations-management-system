@@ -12,11 +12,21 @@ export type CooperativeTimeoutResult<T> = {
  */
 export async function runWithCooperativeTimeout<T>(input: {
   timeoutMs: number;
+  signal?: AbortSignal;
   operation: (signal: AbortSignal) => Promise<T>;
   onTimeout: () => T;
 }): Promise<CooperativeTimeoutResult<T>> {
   const controller = new AbortController();
   let timedOut = false;
+  const onParentAbort = () => {
+    timedOut = true;
+    controller.abort(input.signal?.reason ?? new Error("client_aborted"));
+  };
+  if (input.signal?.aborted) {
+    onParentAbort();
+    return { value: input.onTimeout(), timedOut: true };
+  }
+  input.signal?.addEventListener("abort", onParentAbort, { once: true });
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error("operation_timeout"));
@@ -29,6 +39,7 @@ export async function runWithCooperativeTimeout<T>(input: {
     throw error;
   } finally {
     clearTimeout(timer);
+    input.signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -36,6 +47,7 @@ export async function runSequentialBatchWithinBudget<Item, Result>(input: {
   items: readonly Item[];
   totalBudgetMs: number;
   perItemTimeoutMs: number;
+  signal?: AbortSignal;
   operation: (item: Item, signal: AbortSignal, index: number) => Promise<Result>;
   notStarted: (item: Item, reason: BudgetedBatchStopReason, index: number) => Result;
 }): Promise<Result[]> {
@@ -44,7 +56,7 @@ export async function runSequentialBatchWithinBudget<Item, Result>(input: {
   for (let index = 0; index < input.items.length; index += 1) {
     const item = input.items[index];
     const remaining = deadline - Date.now();
-    if (remaining <= 0) {
+    if (remaining <= 0 || input.signal?.aborted) {
       for (let skipped = index; skipped < input.items.length; skipped += 1) {
         results.push(input.notStarted(input.items[skipped], "total_budget", skipped));
       }
@@ -52,6 +64,7 @@ export async function runSequentialBatchWithinBudget<Item, Result>(input: {
     }
     const outcome = await runWithCooperativeTimeout({
       timeoutMs: Math.min(input.perItemTimeoutMs, remaining),
+      signal: input.signal,
       operation: (signal) => input.operation(item, signal, index),
       onTimeout: () => input.notStarted(item, "item_timeout", index),
     });

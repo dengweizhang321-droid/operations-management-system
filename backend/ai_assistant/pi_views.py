@@ -20,7 +20,8 @@ def dispatch(request, path, principal):
         raise AiError("查询参数不能重复")
     params = request.GET.dict()
     parts = path.split("/")
-    payload = body(request) if request.method in {"POST", "PATCH"} else {}
+    is_workspace_write = len(parts) == 4 and parts[:2] == ["pi", "sessions"] and parts[3] == "workspace"
+    payload = body(request, max_bytes=1600 * 1024 if is_workspace_write else 1024 * 1024) if request.method in {"POST", "PATCH"} else {}
     if request.method in {"POST", "PATCH"} and params:
         raise AiError("Pi 写接口不接受查询参数")
     if parts == ["pi", "task-connectors"] and request.method == "GET":
