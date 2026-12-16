@@ -65,6 +65,15 @@ class GuidanceTests(TestCase):
         self.assertEqual(rules.pin("fixture", "销售额", self.owner)["codexGuidance"]["version"], default)
         self.assertEqual(rules.pin("other", "销售额", self.admin)["codexGuidance"]["version"], global_v)
         self.assertFalse(rules.preview(self.admin, dict(candidate, config=rules.STARTER, model="fixture"))["matches"])
+        narrowed = dict(cfg, audience="list", members=self.owner.email)
+        result = rules.preview(self.admin, dict(candidate, config=narrowed))
+        self.assertEqual(result["current"], exact)
+        self.assertFalse(result["matches"])
+        self.assertEqual(result["fallback"], default)
+        self.activate(**narrowed)
+        self.assertEqual(rules.pin("fixture", "销售额", self.admin)["codexGuidance"]["version"], result["fallback"])
+        with self.assertRaises(AiError):
+            rules.preview(self.admin, dict(candidate, model="disabled"))
         denied = self.call("/api/ai/codex-guidance", candidate, self.owner)
         self.assertEqual(denied.status_code, 403)
         self.assertNotIn(cfg["body"].encode(), denied.content)
@@ -95,6 +104,15 @@ class GuidanceTests(TestCase):
             rules.apply(op, self.model, req, subagent=False)
         with self.assertRaises(AiError):
             self.save("restore", version=v)
+
+    def test_missing_and_damaged_binding_fail_closed(self):
+        for value in ({}, {"version": True}, "wrong", {"version": 443, "scene": "sales", "hash": "x"}):
+            op = SimpleNamespace(payload_json=json.dumps({"codexGuidance": value}))
+            request = {"instructions": "base"}
+            with self.assertRaises(AiError) as error:
+                rules.apply(op, self.model, request, subagent=False)
+            self.assertEqual(error.exception.code, "codex_guidance_unavailable")
+            self.assertEqual(request["instructions"], "base")
 
     def test_scope_and_budget(self):
         self.activate(audience="list", members=self.owner.email)

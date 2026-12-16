@@ -13,7 +13,7 @@ type Snapshot = {head:number; starter:Config; history:RecordInfo[]; hasMore:bool
   models:{id:string; name:string; model:string; version:number}[]; scenes:Record<string,string>};
 type Item = {config:Config; version:number; action:Action; blocked:boolean; sha256:string};
 type Preview = {content:string; tokens:number; budget:number; excluded:string[]; skipped:string[];
-  scene:string; current:number|null; matches:boolean; replaces:number|null; hash:string};
+  scene:string; afterSkipped:string[]; fallback:number|null; current:number|null; matches:boolean; replaces:number|null; hash:string};
 const audiences:Record<string,string> = {admins:"仅不限范围管理员", list:"指定试点账号", all:"所有适用账号"};
 const styles = {default:"沿用默认", brief:"简洁", detail:"详细", manager:"管理者视角"};
 const dimensions = {default:"按问题选择", shop:"店铺", channel:"渠道", product:"商品"};
@@ -93,7 +93,8 @@ export default function CodexGuidance(){
   }
   function simulate(){
     void run(async signal=>{
-      const result=await request<Preview>(signal,"",{action:"preview",config:cfg,question,model:model||cfg.model});
+      setSim(undefined);setBase(undefined);
+      const result=await request<Preview>(signal,"",{action:"preview",config:cfg,question,model:model||(cfg.model==="*" ? snapshot.models[0]?.id : cfg.model)||"*"});
       const previous=result.replaces?await request<Item>(signal,"?version="+result.replaces):undefined;
       if(signal.aborted)return;
       if((result.replaces??undefined)!==current){setUncertain(true);throw Error("生效范围已变化，请先刷新版本。");}
@@ -104,7 +105,9 @@ export default function CodexGuidance(){
     if(action!=="draft"){
       if(!saved)return;
       const note=action==="block"?"将阻止该版本在途任务的后续调用。":"已受理的任务保留其原版本。";
-      if(!window.confirm(names[action]+" v"+saved.version+" · "+cfg.title+"？\n"+slot+" · "+audiences[cfg.audience]+"\n"+note))return;
+      const change=(action==="activate"||action==="restore")&&sim?.replaces
+        ?"\n将替换同范围 v"+sim.replaces+"，不在新试点内的账号将重新匹配其他范围。":"";
+      if(!window.confirm(names[action]+" v"+saved.version+" · "+cfg.title+"？\n"+slot+" · "+audiences[cfg.audience]+change+"\n"+note))return;
     }
     void run(async signal=>{
       setUncertain(true);
@@ -153,14 +156,15 @@ export default function CodexGuidance(){
       {field("audience","试点范围",audiences)}{cfg.audience==="list"&&field("members","账号邮箱 · 逗号分隔，最多 20 个")}</div>
     <p className="ai-guidance-hint">优先采用指定模型与场景，其次采用模型默认和通用版本。相同范围仅保留一个生效版本。请人工复核语义冲突。</p>
     <div className="cx-guidance-grid"><label className="ai-guidance-field"><span>模拟模型</span>
-      <select value={model} onChange={e=>{setModel(e.target.value);setSim(undefined);}}><option value="">跟随适用模型</option>{options(models)}</select></label>
+      <select value={model} onChange={e=>{setModel(e.target.value);setSim(undefined);}}><option value="">{cfg.model==="*" ? snapshot.models[0]?.name||"仅模拟通用规则" : "跟随适用模型"}</option>{options(models)}</select></label>
       <label className="ai-guidance-field"><span>示例问题 · 仅模拟规则匹配</span><input value={question} onChange={e=>{setQuestion(e.target.value);setSim(undefined);}}/></label></div>
     <div className="ai-guidance-actions">
       <button className="secondary-button" onClick={simulate}>模拟预览与对比</button>
       <button className="primary-button" disabled={uncertain||!cfg.body.trim()||bytes(cfg.body)>65536} onClick={()=>write("draft")}>保存为新草稿</button>
     </div>
     {sim&&<div className="cx-guidance-preview"><h4>生效预览 · 不调用模型</h4>
-      <p>当前账号 · {state.scenes[sim.scene]} · {sim.current?"现用 v"+sim.current:"现用默认规则"} · 候选{sim.matches?"可匹配":"未匹配该条件"}</p>
+      <p>当前账号 · {state.scenes[sim.scene]} · {sim.current?"现用 v"+sim.current:"现用默认规则"} · 启用后{sim.matches?"使用候选规则":sim.fallback?"回退到 v"+sim.fallback:"使用默认规则"}</p>
+      {!sim.matches&&<p>候选规则不适用于此次模拟。{sim.afterSkipped?.join("，")}</p>}
       <p>预计 {sim.tokens} / {sim.budget} Token，实际还受当轮剩余上下文限制。{sim.excluded.join("，")}</p>
       <small>现有规则排除原因　{sim.skipped.join("，")||"无"}<br/>候选摘要　{sim.hash}</small>
       {base&&<p>同范围将替换 v{base.version}。变化字段　{changes?.join("、")||"无"}</p>}

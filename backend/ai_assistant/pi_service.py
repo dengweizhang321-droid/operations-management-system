@@ -29,7 +29,7 @@ def operation_record(row, *, skills_loaded=None):
     from . import pi_business
     pinned = json.loads(row.payload_json or "{}").get("codexGuidance") if row.kind == "prompt" else None
     return {**record(row, "id client_request_id kind status epoch generation seq model_id model_version error_code created_at updated_at"),
-        **({"guidanceVersion": pinned["version"]} if pinned else {}),
+        **({"guidanceVersion": pinned["version"]} if isinstance(pinned, dict) and type(pinned.get("version")) is int else {}),
         "executionType": "pi_rpc", "skills": json.loads(row.skills_json), "skillsLoaded": skills_loaded,
         "businessIntents": pi_business.intents(row)}
 

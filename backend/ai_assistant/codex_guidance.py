@@ -125,13 +125,20 @@ def _eligible(cfg, principal):
             (cfg["audience"] == "list" and principal.email.lower() in cfg["members"].split(",")))
 
 
-def _resolve(model, scene, principal, bindings):
+def _resolve(model, scene, principal, bindings, candidate=None):
     # A pilot that does not cover this account must not override its fallback.
     keys = list(dict.fromkeys((_slot(model, scene), _slot(model, "general"), "*/general")))
-    ids = [bindings[k] for k in keys if k in bindings]
+    replacing = _slot(candidate["model"], candidate["scene"]) if candidate else None
+    ids = [bindings[k] for k in keys if k in bindings and k != replacing]
     rows = Revision.objects.in_bulk(ids)
     reasons = []
     for key in keys:
+        if key == replacing:
+            if _eligible(candidate, principal):
+                return candidate, reasons
+            # The old version is replaced in this slot, even outside the new pilot.
+            reasons.append(key + " 不在候选试点范围")
+            continue
         if key not in bindings:
             reasons.append(key + " 未启用")
             continue
@@ -161,12 +168,17 @@ def apply(op, model, request, *, subagent):
     binding = json.loads(op.payload_json or "{}").get("codexGuidance")
     if binding is None:
         return
+    if (not isinstance(binding, dict) or type(binding.get("version")) is not int
+            or not 0 < binding["version"] < 2**31 or not isinstance(binding.get("hash"), str)
+            or not isinstance(binding.get("scene"), str) or binding["scene"] not in SCENES):
+        raise AiError("规则绑定不完整", "codex_guidance_unavailable", 409)
     version = binding["version"]
     if Release.objects.filter(blocked_version=version).exists():
         raise AiError("此版本已紧急停用", "codex_guidance_blocked", 409)
     row = Revision.objects.filter(pk=version).first()
     cfg = _config(row)
-    if row.config_hash != binding["hash"] or row.action not in ("activate", "restore") or cfg["model"] not in ("*", model.id):
+    if (row.config_hash != binding["hash"] or row.action not in ("activate", "restore")
+            or cfg["model"] not in ("*", model.id) or cfg["scene"] not in ("general", binding["scene"])):
         raise AiError("规则绑定不一致", "codex_guidance_unavailable", 409)
     if subagent:
         return {"version": version, "excluded": ["subagent"], "tokens": 0}
@@ -174,7 +186,8 @@ def apply(op, model, request, *, subagent):
     result = compose(cfg, min(LIMIT, max(0, available // 10)))
     request["instructions"] += result["content"]
     trace = {k: v for k, v in result.items() if k != "content"}
-    return dict(trace, **binding)
+    return dict(trace, version=version, hash=row.config_hash, scene=binding["scene"],
+                skipped=binding.get("skipped", []))
 
 
 def _head():
@@ -216,20 +229,22 @@ def preview(principal, payload):
     if cfg["model"] == "*" and cfg["scene"] != "general":
         raise AiError("领域规则需要指定模型")
     result = compose(cfg, LIMIT)
-    model = text(payload.get("model", cfg["model"]), "模型", 160)
+    model = payload.get("model", cfg["model"])
+    if model != "*":
+        model = identifier(model, "模型")
+    specific = {cfg["model"], model} - {"*"}
+    if specific and not specific.issubset({m["id"] for m in _models()}):
+        raise AiError("请选择可用的 Responses 模型")
     scene = scene_for(text(payload.get("question", ""), "示例问题", 2000, empty=True))
     bindings = _bindings()
     active, skipped = _resolve(model, scene, principal, bindings)
     slot = _slot(cfg["model"], cfg["scene"])
-    order = list(dict.fromkeys((_slot(model, scene), _slot(model, "general"), "*/general")))
-    priority = order.index(slot) if slot in order else len(order)
-    if active:
-        active_cfg = _config(active)
-        priority = min(priority, order.index(_slot(active_cfg["model"], active_cfg["scene"])))
-    match = slot == order[priority] if priority < len(order) else False
-    return {**result, "matches": match and _eligible(cfg, principal), "scene": scene, "current": active.pk if active else None, "skipped": skipped,
-            "slot": _slot(cfg["model"], cfg["scene"]), "hash": digest(cfg),
-            "replaces": bindings.get(_slot(cfg["model"], cfg["scene"]))}
+    selected, after_skipped = _resolve(model, scene, principal, bindings, cfg)
+    matches = selected is cfg
+    return {**result, "matches": matches, "scene": scene, "current": active.pk if active else None,
+            "skipped": skipped, "afterSkipped": after_skipped,
+            "fallback": selected.pk if selected and not matches else None,
+            "slot": slot, "hash": digest(cfg), "replaces": bindings.get(slot)}
 
 
 def save(principal, payload):

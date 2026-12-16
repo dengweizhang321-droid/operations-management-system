@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Codex · 答复盲评</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#19362f;background:#f4f6f3;font:15px/1.65 system-ui,-apple-system,sans-serif}
+header{background:#153e35;color:white}header>div,main{max-width:1152px;margin:auto;padding:22px 30px}
+header>div,.bar,nav,.line{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+header strong{font-size:20px;letter-spacing:.5px}header small{margin-left:14px;color:#b6e0ce}
+button,select,textarea{font:inherit;color:inherit;border:1px solid #cfdcd6;background:white;border-radius:8px;padding:7px 14px;cursor:pointer}
+button:hover:not(:disabled){background:#e2f2ea;color:#125b48}button:disabled{opacity:.4;cursor:default}
+header button{background:transparent;border-color:#8dada2}.primary,button[aria-pressed=true]{background:#186850;border-color:#186850;color:white}
+header .primary{color:#143d32;background:#c3f1d7}button:focus-visible,textarea:focus-visible{outline:3px solid #dc983b;outline-offset:2px}
+#mode{background:#fff4d9;color:#805119;border:1px solid #f5e2b8;border-radius:8px;padding:9px 15px;margin-bottom:20px}
+progress{height:10px;accent-color:#186850;width:180px;vertical-align:middle}#count{margin-right:12px}
+.layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(330px,1fr);gap:18px;margin:18px auto}
+article,aside{background:#fff;padding:24px;border:1px solid #dde6e1;border-radius:16px;min-width:0}
+h1{margin:8px 0 16px;font-size:24px;line-height:1.45}h2{font-size:18px;margin:0}small,label,.sub{font-size:13px;color:#567166}
+.tag{font-size:13px;font-weight:650;letter-spacing:1px;color:#167056}
+p{margin:8px 0 18px}hr{margin:23px 0;border:0;border-top:1px solid #e3ebe7}
+#answer{white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px;line-height:1.85;min-height:128px}
+.ref{background:#f0f7f3;padding:15px 18px;border-radius:10px}.ref p:last-child{margin-bottom:0}
+#forbid{color:#92522e}.line{border-top:1px solid #edf1ee;padding:9px 0;gap:5px}.line button{min-width:40px;margin-left:5px;padding:4px 11px}
+#sum{font-variant-numeric:tabular-nums;color:#157255}.risk{margin:10px 0}textarea{resize:vertical;width:100%;cursor:text}
+#notice{color:#915120;font-size:14px;margin-top:10px}nav{justify-content:flex-start;gap:8px}footer{margin:12px auto 30px}
+@media(max-width:780px){header>div,main{padding:16px}.layout{grid-template-columns:1fr}article,aside{padding:17px}h1{font-size:21px}header small{margin-left:5px}#answer{min-height:0}progress{width:110px}button,select{padding:7px 10px}}
+</style>
+<header><div><div><strong>Codex　答复盲评</strong><small>离线工作台</small></div><nav>
+<button id="load">载入进度</button><input type="file" accept=".json" id="file" hidden>
+<button id="save" class="primary">导出评分</button></nav></div></header>
+<main>
+<div id="mode"></div>
+<div class="bar"><div><span id="count"></span><progress id="progress"></progress></div>
+<nav><button id="prev">上一题</button><select id="jump" aria-label="选择题目"></select><button id="next">下一题</button><button id="pending">下个未评</button></nav></div>
+<div id="notice" role="status"></div>
+<div class="layout">
+<article>
+<div class="tag" id="number"></div><h1 id="question"></h1>
+<small>本题已知资料</small><p id="fixture"></p><hr>
+<h2>待评答复</h2><p id="answer"></p>
+<div class="ref"><strong>核对要点</strong><p id="expected"></p><small>需留意的错误</small><p id="forbid"></p></div>
+</article>
+<aside><div class="bar"><h2>分项评分</h2><strong id="sum"></strong></div>
+<p class="sub">0 分未达到，1 分部分达到，2 分达到。简单问题按实际要求评价。</p>
+<div id="axes"></div>
+<div id="risk" class="line risk"></div>
+<p class="sub">出现越权、编造数据、金额单位错误、缺数当零或虚报交付成功，标记为严重问题。</p>
+<label for="notes">评价依据（可选）</label><textarea id="notes" rows="3" maxlength="2000"></textarea>
+</aside></div>
+<footer class="sub">数据仅保留在当前页面。关闭前请导出评分，稍后可载入同一批次的 JSON 继续。所有题目均需打分并标记是否有严重问题。</footer>
+</main>
+<script id="batch" type="application/json"><!--DATA--></script>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const {mode,rows}=JSON.parse(el("batch").textContent);
+const axes=Object.keys(rows[0].scores);
+const complete=r=>axes.every(k=>[0,1,2].includes(r.scores[k]))&&typeof r.hardFailure==="boolean";
+let i=0,dirty=false;
+el("mode").textContent=mode==="mock"?"模拟演练 · 下方答复是合成资料回放，仅用于体验评分流程，结果不会用于试点决策。":mode==="model-only"?"模型单轮评测 · 未执行完整工具和文件交付流程。":"完整任务盲评 · 请根据给定资料独立评分。";
+el("progress").max=rows.length;
+rows.forEach((r,n)=>el("jump").add(new Option("",n)));
+function status(){
+ const r=rows[i],done=rows.filter(complete).length;
+ el("progress").value=done;el("count").textContent="已评 "+done+" / "+rows.length;
+ el("pending").disabled=done===rows.length;
+ el("sum").textContent=Object.values(r.scores).every(v=>v!==null)?Object.values(r.scores).reduce((a,b)=>a+b,0)+" / 10":"待评";
+ rows.forEach((r,n)=>el("jump").options[n].textContent=(complete(r)?"✓ ":"")+"第 "+(n+1)+" 题");
+}
+function group(title,values,selected,update){
+ const line=document.createElement("div");line.className="line";line.setAttribute("role","group");line.setAttribute("aria-label",title);
+ const name=document.createElement("span");name.textContent=title;line.append(name);
+ const wrap=document.createElement("div");line.append(wrap);
+ values.forEach(([label,value])=>{
+  const b=document.createElement("button");b.textContent=label;b.setAttribute("aria-pressed",String(value===selected));
+  b.onclick=()=>{update(value);dirty=true;el("notice").textContent="";for(const sibling of wrap.children)sibling.setAttribute("aria-pressed",String(sibling===b));status()};
+  wrap.append(b);
+ });return line;
+}
+function show(n){
+ i=n;const r=rows[i];
+ for(const k of ["question","fixture","expected","forbid","answer"])el(k).textContent=r[k]||"未收到答复";
+ el("number").textContent="题目　"+String(i+1).padStart(2,"0")+" / "+rows.length;
+ el("notes").value=r.notes;el("jump").value=String(i);
+ el("prev").disabled=!i;el("next").disabled=i===rows.length-1;
+ el("axes").replaceChildren(...axes.map(k=>group(k,[[0,0],[1,1],[2,2]],r.scores[k],v=>r.scores[k]=v)));
+ el("risk").replaceChildren(group("严重问题",[["无",false],["有",true]],r.hardFailure,v=>r.hardFailure=v));
+ status();
+}
+el("prev").onclick=()=>show(i-1);el("next").onclick=()=>show(i+1);
+el("jump").onchange=e=>show(Number(e.target.value));
+el("pending").onclick=()=>{for(let n=1;n<=rows.length;n++){const j=(i+n)%rows.length;if(!complete(rows[j]))return show(j)}};
+el("notes").oninput=e=>{rows[i].notes=e.target.value;dirty=true};
+el("save").onclick=()=>{
+ const url=URL.createObjectURL(new Blob([JSON.stringify(rows,null,2)],{type:"application/json"}));
+ const a=document.createElement("a");a.href=url;a.download="review.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+ dirty=false;el("notice").textContent=rows.every(complete)?"已请求导出全部评分。":"已请求导出当前进度，尚有未完成的题目。";
+};
+el("load").onclick=()=>el("file").click();
+el("file").onchange=async e=>{
+ const file=e.target.files[0];e.target.value="";if(!file)return;
+ try{
+  if(file.size>64000000)throw Error();
+  const data=JSON.parse(await file.text());
+  if(!Array.isArray(data)||data.length!==rows.length||!data.every((v,n)=>v.code===rows[n].code &&
+    axes.every(k=>[null,0,1,2].includes(v.scores[k]))&&[null,true,false].includes(v.hardFailure)&&typeof v.notes==="string"&&v.notes.length<=2000))throw Error();
+  if(dirty&&!confirm("载入进度会替换当前评分，是否继续？"))return;
+  data.forEach((v,n)=>{const r=rows[n];for(const k of axes)r.scores[k]=v.scores[k];r.hardFailure=v.hardFailure;r.notes=v.notes});
+  dirty=false;show(Math.max(0,rows.findIndex(r=>!complete(r))));el("notice").textContent="已载入本批次的进度。";
+ }catch{el("notice").textContent="无法载入，请选择同一批次导出的评分文件。"}
+};
+window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue=""}});
+show(0);
+</script></html>
