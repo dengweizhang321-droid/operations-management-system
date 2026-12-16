@@ -180,4 +180,16 @@ AI_TABLES_PRE_CODEX_ARTIFACTS = (*AI_TABLES_PRE_WEB_SEARCH_SETTINGS, *WEB_SEARCH
 CODEX_ARTIFACT_TABLES = ("ai_codex_artifacts", "ai_codex_parts")
 AI_TABLES_PRE_CODEX_GUIDANCE = (*AI_TABLES_PRE_CODEX_ARTIFACTS, *CODEX_ARTIFACT_TABLES)
 CODEX_GUIDANCE_TABLES = ("ai_codex_guidance_revisions", "ai_codex_guidance_releases")
-AI_TABLES = (*AI_TABLES_PRE_CODEX_GUIDANCE, *CODEX_GUIDANCE_TABLES)
+AI_TABLES_PRE_PHASE3_5 = (*AI_TABLES_PRE_CODEX_GUIDANCE, *CODEX_GUIDANCE_TABLES)
+PHASE3_5_TABLES = (
+    "ai_skill_packages",
+    "ai_skill_package_files",
+    "ai_projects",
+    "ai_project_files",
+    "ai_project_notes",
+    "ai_project_threads",
+    "ai_confirmed_action_drafts",
+    "ai_knowledge_documents",
+    "ai_knowledge_chunks",
+)
+AI_TABLES = (*AI_TABLES_PRE_PHASE3_5, *PHASE3_5_TABLES)
