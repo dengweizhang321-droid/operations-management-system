@@ -182,6 +182,29 @@ def jd_sku_erp_lookup(request: HttpRequest) -> JsonResponse:
         return _error(error, "京东SKU对应ERP货品查询失败")
 
 
+@require_GET
+def sku_attributes(request: HttpRequest) -> JsonResponse:
+    from .insights_common import require_supported_scope
+    from .sku_attributes import read_sku_attributes, validate_sku_attributes_query
+    try:
+        principal = _principal(request)
+        require_supported_scope(principal)
+        spec = validate_sku_attributes_query(
+            sku_ids=request.GET.getlist("skuId"),
+            spu_ids=request.GET.getlist("spuId"),
+            q=request.GET.get("q"),
+            platform=request.GET.get("platform"),
+            shop_name=request.GET.get("shopName"),
+            limit=request.GET.get("limit"),
+        )
+        requested_platforms = [spec["platform"]] if spec["platform"] else ["京东", "天猫"]
+        allowed_platforms = _platforms(principal, requested_platforms)
+        payload = read_sku_attributes(spec, allowed_platforms)
+        return _json(payload, revision=payload["sourceRevision"])
+    except Exception as error:
+        return _error(error, "网店商品原始属性查询失败")
+
+
 def _json(
     payload: object,
     status: int = 200,

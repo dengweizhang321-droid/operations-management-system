@@ -17,7 +17,103 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 export const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 export const SALES_ANALYSIS_OPTIONS_PATH = "/api/sales/analysis-options";
 export const SALES_ANALYSIS_CONTINUATION_PATH = "/api/sales/analysis-records/continuation";
+export const SALES_CATEGORY_SUBDIVISIONS_PATH = "/api/sales/category-analysis/subdivisions";
+export const SALES_PRODUCT_SUBDIVISIONS_PATH = "/api/sales/product-subdivisions";
 const encoder = new TextEncoder();
+
+async function requestSalesReadEndpoint(
+  principal: AppPrincipal,
+  path: string,
+  query: URLSearchParams,
+  fallbackMessage: string,
+  maxBytes: number,
+  options: { config?: SalesGatewayConfig; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<Record<string, unknown>> {
+  const rawQuery = query.toString();
+  if (options.signal?.aborted) throw serviceUnavailable();
+  const config = normalizeConfig(options.config ?? await loadRuntimeConfig());
+  const base = normalizeDjangoBaseUrl(config.djangoBaseUrl);
+  const secret = requireSecret(config.internalSecret);
+  const headers = await createSalesGatewayAuthHeaders({
+    secret,
+    principal,
+    method: "GET",
+    path,
+    rawQuery,
+    timestamp: Math.floor(Date.now() / 1000),
+    requestId: crypto.randomUUID(),
+  });
+  const target = new URL(path, base);
+  target.search = rawQuery;
+  try {
+    const { response, data } = await fetchBoundedJson({
+      url: target.toString(),
+      init: { method: "GET", headers, cache: "no-store", redirect: "manual" },
+      timeoutMs: config.timeoutMs,
+      maxBytes: Math.min(config.maxResponseBytes, maxBytes),
+      fetcher: options.fetchImpl,
+      signal: options.signal,
+    });
+    if (options.signal?.aborted || !isJsonContentType(response.headers.get("content-type"))
+      || !data || typeof data !== "object" || Array.isArray(data)) {
+      throw serviceUnavailable();
+    }
+    const value = data as Record<string, unknown>;
+    if (!response.ok) {
+      const status = response.status;
+      if (status === 400 || status === 403 || status === 409 || status === 413 || status === 422 || status === 503) {
+        throw new PublicApiError(
+          status,
+          status === 403 ? "access_denied" : status === 409 ? "conflict"
+            : status === 413 ? "payload_too_large" : status === 503 ? "service_unavailable" : "invalid_request",
+          typeof value.error === "string" ? value.error : typeof value.message === "string" ? value.message : fallbackMessage,
+        );
+      }
+      throw serviceUnavailable();
+    }
+    const revision = response.headers.get("x-sales-data-revision");
+    if (!revision || !/^(0|[1-9]\d*):(0|[1-9]\d*)$/.test(revision)) {
+      throw serviceUnavailable();
+    }
+    return { ...value, sourceRevision: revision };
+  } catch (error) {
+    if (error instanceof PublicApiError) throw error;
+    if (error instanceof BoundedFetchError && error.code === "response_too_large") {
+      throw new PublicApiError(413, "payload_too_large", "销售细分读取结果超过容量限制");
+    }
+    throw serviceUnavailable();
+  }
+}
+
+export function requestSalesCategorySubdivisions(
+  principal: AppPrincipal,
+  query: URLSearchParams,
+  options: { config?: SalesGatewayConfig; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<Record<string, unknown>> {
+  return requestSalesReadEndpoint(
+    principal,
+    SALES_CATEGORY_SUBDIVISIONS_PATH,
+    query,
+    "销售品类细分读取失败",
+    512 * 1024,
+    options,
+  );
+}
+
+export function requestSalesProductSubdivisions(
+  principal: AppPrincipal,
+  query: URLSearchParams,
+  options: { config?: SalesGatewayConfig; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<Record<string, unknown>> {
+  return requestSalesReadEndpoint(
+    principal,
+    SALES_PRODUCT_SUBDIVISIONS_PATH,
+    query,
+    "货品细分映射读取失败",
+    512 * 1024,
+    options,
+  );
+}
 
 /** Fixed reader continuation; checkpoint expectations never grant authority. */
 export async function requestSalesAnalysisContinuation(

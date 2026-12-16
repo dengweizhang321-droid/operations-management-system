@@ -52,8 +52,8 @@ class CoverageTests(SimpleTestCase):
                 result = datasets.describe(ADMIN, page=page)
                 items.extend(result["items"])
                 if not result["hasMore"]: break
-            self.assertEqual(len(items), 243)
-            self.assertEqual(len({v["id"] for v in items}), 243)
+            self.assertEqual(len(items), 248)
+            self.assertEqual(len({v["id"] for v in items}), 248)
             info = datasets.describe(ADMIN, "rows_sales_order_lines")
             self.assertIn("allocated_amount_cents", info["fields"])
             self.assertEqual(info["fields"]["allocated_amount_cents"]["unit"], "CNY_cent")

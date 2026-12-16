@@ -51,6 +51,23 @@ import { getNetshopProductDetailForAi, netshopProductDetailInputSchema, NETSHOP_
 import { getNetshopErpComparisonForAi, netshopComparisonInputSchema, NETSHOP_COMPARISON_TOOL_NAME, NETSHOP_COMPARISON_AI_TIMEOUT_MS, NETSHOP_COMPARISON_AI_MAX_CHARACTERS } from "@/lib/ai/netshop-comparison-tool";
 import { lookupErpProductMasterForAi, erpProductMasterInputSchema, ERP_PRODUCT_MASTER_TOOL_NAME } from "@/lib/ai/erp-reference-tool";
 import { lookupErpGoodsByJdSkuForAi, netshopJdSkuErpLookupInputSchema, NETSHOP_JD_SKU_ERP_LOOKUP_TOOL_NAME, NETSHOP_JD_SKU_ERP_LOOKUP_AI_TIMEOUT_MS, NETSHOP_JD_SKU_ERP_LOOKUP_AI_MAX_CHARACTERS } from "@/lib/ai/netshop-jd-sku-erp-lookup-tool";
+import {
+  getNetshopSkuAttributesForAi,
+  netshopSkuAttributesInputSchema,
+  NETSHOP_SKU_ATTRIBUTES_MAX_CHARACTERS,
+  NETSHOP_SKU_ATTRIBUTES_TIMEOUT_MS,
+  NETSHOP_SKU_ATTRIBUTES_TOOL_NAME,
+} from "@/lib/ai/netshop-sku-attributes-tool";
+import {
+  getProductSubdivisionMappingForAi,
+  getSalesSubdivisionAnalysisForAi,
+  productSubdivisionMappingInputSchema,
+  PRODUCT_SUBDIVISION_MAPPING_TOOL_NAME,
+  salesSubdivisionAnalysisInputSchema,
+  SALES_SUBDIVISION_ANALYSIS_TOOL_NAME,
+  SALES_SUBDIVISION_MAX_CHARACTERS,
+  SALES_SUBDIVISION_TIMEOUT_MS,
+} from "@/lib/ai/sales-subdivision-tools";
 import { getJdPromotionDiagnosticForChat } from "@/lib/ai/promotion-diagnostic-tool";
 import { getNetshopAnalysisRecords } from "@/lib/netshop/analysis-tool";
 import { getSalesAnalysisRecords } from "@/lib/sales/analysis-tool";
@@ -374,6 +391,45 @@ export const aiToolRegistry = [
     annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: ["admin"], scopePolicy: "unscoped_only",
     execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 1 },
     handler: (args, ctx) => startPiDatasetExport({ ...args, dataset: "pi_erp_sales", codexReference: true }, ctx),
+  },
+  {
+    name: "request_codex_domain_dataset",
+    title: "申请 Codex 跨业务域只读快照数据集",
+    description: "仅限无数据范围限制的管理员在未锁定单店的 Codex 任务中申请跨业务域受控只读快照并交接为工作区 JSON 文件，覆盖库存健康与库龄、全仓/广东入仓监控、备货计划、市场榜单/品牌/价格带/趋势、财务收支与目标、商品经营、品类细分及网店SKU原始属性。先用 describe_system_datasets 查看目标数据集的 querySchema，再传 queryJson，完成后用 check_codex_dataset 查看凭证。快照中的 truncated=true 时禁止按部分行推断全量。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dataset: {
+          type: "string",
+          enum: [
+            "sales_subdivisions",
+            "product_subdivision_mapping",
+            "netshop_sku_attributes",
+            "inventory_health",
+            "inventory_age",
+            "inventory_inbound",
+            "inventory_guangdong",
+            "replenishment_plans",
+            "market_overview",
+            "market_brands",
+            "market_price_bands",
+            "market_sku_trend",
+            "finance_analysis",
+            "finance_targets",
+            "product_performance",
+          ],
+        },
+        queryJson: { type: "string", minLength: 2, maxLength: 16000 },
+      },
+      required: ["dataset", "queryJson"],
+      additionalProperties: false,
+    },
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: ["admin"],
+    scopePolicy: "unscoped_only",
+    execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["pi_agent"], maxCallsPerRequest: 4 },
+    handler: (args, ctx) => startPiDatasetExport({ ...args, collection: "snapshot", codexReference: true }, ctx),
   },
   {
     name: "check_codex_dataset", title: "读取本轮 Codex 数据集凭证",
@@ -1903,6 +1959,60 @@ export const aiToolRegistry = [
     scopePolicy: "unscoped_only",
     execution: { ...synchronousReadOnlyExecution, allowedSurfaces: ["ai_chat", "test"], timeoutMs: 1_000, maxResultCharacters: 5_000, maxCallsPerRequest: 1 },
     handler: async (args) => ({ task: args.task, reason: args.reason }),
+  },
+  {
+    name: SALES_SUBDIVISION_ANALYSIS_TOOL_NAME,
+    title: "销售品类细分分析（含组合装凑套）",
+    shortDescription: "按直饮机/净水器/开水器二三级细分汇总销售、毛利、退货与组合装凑套归集。",
+    description: "直接复用 sales/subdivisions.py 权威映射与组合装（erp_combo_items）凑套及部分退货回冲口径，按吉客云规格代码汇总大类目（直饮机、净水器、开水器；开水器支持按二级 parent 或三级 leaf 查看）的净销量、净销售额、大毛利率、贡献率及同比/环比。金额单位人民币分；返回映射来源与 SHA-256。",
+    inputSchema: salesSubdivisionAnalysisInputSchema,
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: chatDataRoles,
+    scopePolicy: "unscoped_only",
+    execution: {
+      ...piReadOnly(synchronousReadOnlyExecution),
+      timeoutMs: SALES_SUBDIVISION_TIMEOUT_MS,
+      maxResultCharacters: SALES_SUBDIVISION_MAX_CHARACTERS,
+      maxCallsPerRequest: 4,
+    },
+    handler: getSalesSubdivisionAnalysisForAi,
+  },
+  {
+    name: PRODUCT_SUBDIVISION_MAPPING_TOOL_NAME,
+    title: "货品细分映射明细查询",
+    shortDescription: "查询吉客云规格代码到一级/二级/三级品类细分的生效映射与供应链归属。",
+    description: "只读返回货品细分映射（静态表 + 货品档案 + 销售名称精确匹配 + 手动覆盖）及组合装子件构成、供应链名称与未归类项。可用于核对规格代码归属哪个细分，不猜测未命中条目。",
+    inputSchema: productSubdivisionMappingInputSchema,
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: chatDataRoles,
+    scopePolicy: "unscoped_only",
+    execution: {
+      ...piReadOnly(synchronousReadOnlyExecution),
+      timeoutMs: SALES_SUBDIVISION_TIMEOUT_MS,
+      maxResultCharacters: SALES_SUBDIVISION_MAX_CHARACTERS,
+      maxCallsPerRequest: 4,
+    },
+    handler: getProductSubdivisionMappingForAi,
+  },
+  {
+    name: NETSHOP_SKU_ATTRIBUTES_TOOL_NAME,
+    title: "网店商品SKU/SPU原始属性与ERP映射查询",
+    shortDescription: "按SKU、SPU或关键词提取商品主数据及亿美表的颜色、规格、型号、状态、主图与精确ERP映射。",
+    description: "从京东/天猫最新商品主数据及关联亿美/资产表原始列提取颜色名称、销售属性/规格、型号、品牌、上下架状态、观察价格字段、主图/商品链接，并附带严格精确匹配的 ERP 货品档案或组合装 BOM 子件。判规格请以本工具返回的原始属性为准，禁止仅凭长标题猜测规格或编造 ERP 编号。",
+    inputSchema: netshopSkuAttributesInputSchema,
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: chatDataRoles,
+    scopePolicy: "principal_scope",
+    execution: {
+      ...piReadOnly(synchronousReadOnlyExecution),
+      timeoutMs: NETSHOP_SKU_ATTRIBUTES_TIMEOUT_MS,
+      maxResultCharacters: NETSHOP_SKU_ATTRIBUTES_MAX_CHARACTERS,
+      maxCallsPerRequest: 4,
+    },
+    handler: getNetshopSkuAttributesForAi,
   },
 ] satisfies readonly AiToolEntry[];
 

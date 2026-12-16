@@ -5,7 +5,7 @@ import json
 import re
 
 from .policy import AiError, canonical, digest
-from . import codex_sales, pi_selection
+from . import codex_domain_datasets, codex_sales, pi_selection
 
 ERP = codex_sales.DATASET
 
@@ -48,6 +48,8 @@ def dates(query):
 
 
 def projection(dataset, path, query, columns):
+    if codex_domain_datasets.is_domain_dataset(dataset):
+        return codex_domain_datasets.validate_request(dataset, path, query, columns)
     if dataset not in DATASETS or path not in ("items", "daily"):
         raise AiError("该来源尚不能证明截止日、权限与完整性，仅支持网店商品、推广和 ERP 的 items 或 daily", "access_denied", 403)
     dates(query)
@@ -242,8 +244,10 @@ def validate(request, rows, sources, manifest):
 
 
 def receipt(row, file, op):
-    m = json.loads(row.manifest_json)
     req = json.loads(row.query_json)
+    if codex_domain_datasets.is_domain_dataset(req.get("dataset")):
+        return codex_domain_datasets.verify_receipt(row, file, op)
+    m = json.loads(row.manifest_json)
     file_manifest = json.loads(file.manifest_json)
     erp = req.get("dataset") == ERP
     if erp:
@@ -293,10 +297,11 @@ def check_reuse(file, session):
     manifest = receipt(row, file, row.operation)
     req = json.loads(row.query_json)
     selection = pi_selection.for_operation(row.operation)
-    if req.get("dataset") == ERP:
+    if req.get("dataset") == ERP or codex_domain_datasets.is_domain_dataset(req.get("dataset")):
         require(session.actor_role == "admin" and session.scope_json == "null" and selection is None)
+    expected_columns = ["snapshot"] if codex_domain_datasets.is_domain_dataset(req.get("dataset")) else req["columns"]
     require(req.get("codexReference") is True and canonical(selection) == session.selection_json
-            and projection(req["dataset"], req["collection"], req["query"], req["columns"]) == req["columns"]
+            and projection(req["dataset"], req["collection"], req["query"], None if codex_domain_datasets.is_domain_dataset(req.get("dataset")) else req["columns"]) == expected_columns
             and pi_selection.validate_dataset(req["dataset"], req["query"], selection) == req["query"]
             and manifest["query"] == req["query"], "数据集字段或门店约束已变化")
 

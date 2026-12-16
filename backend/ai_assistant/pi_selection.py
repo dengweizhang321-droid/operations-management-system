@@ -12,7 +12,7 @@ TOOLS = {"get_pi_netshop_performance_page", "get_data_freshness", "describe_syst
          "query_system_dataset", "start_pi_dataset_export", "get_pi_dataset_export",
          "search_system_knowledge", "search_personal_memory"}
 CODEX_SHOP_TOOLS = {"request_codex_dataset", "check_codex_dataset"}
-CODEX_DATASET_TOOLS = CODEX_SHOP_TOOLS | {"request_codex_erp_dataset"}
+CODEX_DATASET_TOOLS = CODEX_SHOP_TOOLS | {"request_codex_erp_dataset", "request_codex_domain_dataset"}
 
 
 def codex_datasets_enabled():

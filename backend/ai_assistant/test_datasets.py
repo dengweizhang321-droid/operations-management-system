@@ -118,7 +118,7 @@ class DatasetContractTests(SimpleTestCase):
 
     def test_explicit_catalog_schema_and_fixed_selectors(self):
         result = datasets.describe(ADMIN)
-        self.assertEqual(result["count"], 24)
+        self.assertEqual(result["count"], 27)
         self.assertNotIn("query_system_dataset", str(result))
         item = datasets.describe(ADMIN, "inventory_age")
         self.assertNotIn("view", item["querySchema"]["properties"])
@@ -219,7 +219,7 @@ class DatasetEndpointTests(TestCase):
         with override_settings(DJANGO_PROCESS_ROLE="ai_reader", AI_WRITE_AUTHORITY_EPOCH="ab3213bd-2e10-4da1-b7a9-b0127eb76aaf", AI_WRITE_CUTOVER_ID="dataset-fixture"):
             response = self.call("/api/ai/datasets", method="GET")
             self.assertEqual(response.status_code, 200, response.content)
-            self.assertEqual(response.json()["count"], 24)
+            self.assertEqual(response.json()["count"], 27)
             self.assertEqual(response["Cache-Control"], "no-store")
             response = self.call("/api/ai/datasets/inventory_age", method="GET")
             self.assertEqual(response.status_code, 200, response.content)

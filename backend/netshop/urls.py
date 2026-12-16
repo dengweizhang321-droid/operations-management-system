@@ -20,6 +20,7 @@ read_patterns = [
     path("product-insights", views.product_insights, name="netshop-product-insights"),
     path("product-insights/detail", views.product_insights_detail, name="netshop-product-insights-detail"),
     path("jd-sku-erp-lookup", views.jd_sku_erp_lookup, name="netshop-jd-sku-erp-lookup"),
+    path("sku-attributes", views.sku_attributes, name="netshop-sku-attributes"),
     path("comparison-insights", views.comparison_insights, name="netshop-comparison-insights"),
     path("store-panorama", views.store_panorama, name="netshop-store-panorama"),
     path("overview", views.overview, name="netshop-overview"),

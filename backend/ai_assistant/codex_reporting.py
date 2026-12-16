@@ -32,7 +32,7 @@ metrics 取 2 至 4 项有依据的指标，缺数用 null，只有存在同口�
 """
 
 _DATASETS = """
-需要完整网店明细时，仅在工具目录提供时使用 request_codex_dataset，先发现字段，指定唯一平台、店铺、起止日与 items 或 daily。用 check_codex_dataset 在本轮查看凭证，等待完成后再引用。有 request_codex_erp_dataset 时可按真实渠道单独申请 ERP 日表。只核对本轮同平台同店同区间、日期完整的两张日表，分别列出来源版本与各自业务日期含义，使用 compareExportId 并核对覆盖、版本、单位和主键。缺页、失败、截断或超限均停止全量计算。只交付受权的文件编号及摘要，下一轮由用户选入才可在隔离环境使用。不要将凭证当成文件正文。
+需要完整网店明细时，仅在工具目录提供时使用 request_codex_dataset，先发现字段，指定唯一平台、店铺、起止日与 items 或 daily。用 check_codex_dataset 在本轮查看凭证，等待完成后再引用。有 request_codex_erp_dataset 时可按真实渠道单独申请 ERP 日表；有 request_codex_domain_dataset 时可申请库存、入仓监控、市场榜单/品牌/价格带、财务、品类细分与网店SKU属性等受控业务域快照并交接至工作区。只核对本轮同平台同店同区间、日期完整的两张日表，分别列出来源版本与各自业务日期含义，使用 compareExportId 并核对覆盖、版本、单位和主键。缺页、失败、截断或超限均停止全量计算。只交付受权的文件编号及摘要，下一轮由用户选入才可在隔离环境使用。不要将凭证当成文件正文。
 """
 
 _LIMITED = """

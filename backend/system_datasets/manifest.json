@@ -1572,7 +1572,8 @@
         }
       },
       "excludedFields": {
-        "execution_json": "Private execution evidence is available only through authorized conversation APIs"},
+        "execution_json": "Private execution evidence is available only through authorized conversation APIs"
+      },
       "keys": [
         "id"
       ],
@@ -17700,25 +17701,195 @@
         "admin"
       ],
       "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_sales_subdivision_labels",
+      "domain": "sales",
+      "model": "SalesSubdivisionLabel",
+      "table": "sales_subdivision_labels",
+      "title": "sales_subdivision_labels",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "major_category": {
+          "type": "TextField",
+          "column": "major_category",
+          "unit": null
+        },
+        "name": {
+          "type": "TextField",
+          "column": "name",
+          "unit": null
+        },
+        "sort_order": {
+          "type": "IntegerField",
+          "column": "sort_order",
+          "unit": null
+        },
+        "is_deleted": {
+          "type": "BooleanField",
+          "column": "is_deleted",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        },
+        "updated_at": {
+          "type": "DateTimeField",
+          "column": "updated_at",
+          "unit": null
+        },
+        "updated_by": {
+          "type": "TextField",
+          "column": "updated_by",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_sales_product_subdivision_overrides",
+      "domain": "sales",
+      "model": "SalesProductSubdivisionOverride",
+      "table": "sales_product_subdivision_overrides",
+      "title": "sales_product_subdivision_overrides",
+      "fields": {
+        "product_code": {
+          "type": "TextField",
+          "column": "product_code",
+          "unit": null
+        },
+        "major_category": {
+          "type": "TextField",
+          "column": "major_category",
+          "unit": null
+        },
+        "label": {
+          "type": "TextField",
+          "column": "label",
+          "unit": null
+        },
+        "source_name": {
+          "type": "TextField",
+          "column": "source_name",
+          "unit": null
+        },
+        "updated_at": {
+          "type": "DateTimeField",
+          "column": "updated_at",
+          "unit": null
+        },
+        "updated_by": {
+          "type": "TextField",
+          "column": "updated_by",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "product_code"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
     }
   ],
   "excludedModels": [
-    {"model": "inventory.JdLogisticsDelivery", "coveredBy": null, "reason": "京东缺货通知投递账本仅经管理员精确ID回查，禁止通过通用AI数据集暴露"},
-    {"model": "inventory.JdLogisticsDepartment", "coveredBy": null, "reason": "京东物流来源绑定与采集授权仅通过库存域专用接口访问"},
-    {"model": "inventory.JdLogisticsScope", "coveredBy": null, "reason": "京东物流导入所有权和版本栅栏，不作为通用AI数据集公开"},
-    {"model": "inventory.JdLogisticsBatch", "coveredBy": null, "reason": "京东物流批次通过库存域专用有界接口读取"},
-    {"model": "inventory.JdLogisticsFact", "coveredBy": null, "reason": "京东物流事实通过库存域专用范围与投影接口读取"},
-    {"model": "inventory.JdLogisticsProductMapping", "coveredBy": null, "reason": "京东物流人工映射通过专用CAS接口维护和读取"},
-    {"model": "inventory.JdLogisticsTransferManual", "coveredBy": null, "reason": "京东物流人工状态不等于ERP证据，仅经专用接口读取"},
-    {"model": "inventory.JdLogisticsAudit", "coveredBy": null, "reason": "京东物流导入与人工变更内部审计，不通过通用AI数据集公开"},
-    {"model": "ai_assistant.AiLibraryRevision", "coveredBy": null, "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"},
-    {"model": "ai_assistant.AiExecutionGuidance", "coveredBy": null, "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"},
-    {"model": "ai_assistant.AiReportRun", "coveredBy": null, "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"},
-    {"model": "ai_assistant.AiReportDelivery", "coveredBy": null, "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"},
-    {"model": "ai_assistant.AiDingTalkSchedule", "coveredBy": null, "reason": "钉钉 AI 定时任务定义含目标与权限绑定，仅通过管理员定时任务接口访问"},
-    {"model": "ai_assistant.AiDingTalkScheduleRun", "coveredBy": null, "reason": "钉钉 AI 定时投递账本与执行控制证据，不作为通用分析数据集公开"},
-    {"model": "ai_assistant.AiPromptSettingsRevision", "coveredBy": null, "reason": "管理员业务指导与版本历史仅通过专属配置接口管理，运行时按授权领域注入，不经通用数据集外泄"},
-    {"model": "ai_assistant.AiDingTalkSettings", "coveredBy": null, "reason": "钉钉 AI 群路由授权配置，仅通过管理员设置接口访问"},
+    {
+      "model": "inventory.JdLogisticsDelivery",
+      "coveredBy": null,
+      "reason": "京东缺货通知投递账本仅经管理员精确ID回查，禁止通过通用AI数据集暴露"
+    },
+    {
+      "model": "inventory.JdLogisticsDepartment",
+      "coveredBy": null,
+      "reason": "京东物流来源绑定与采集授权仅通过库存域专用接口访问"
+    },
+    {
+      "model": "inventory.JdLogisticsScope",
+      "coveredBy": null,
+      "reason": "京东物流导入所有权和版本栅栏，不作为通用AI数据集公开"
+    },
+    {
+      "model": "inventory.JdLogisticsBatch",
+      "coveredBy": null,
+      "reason": "京东物流批次通过库存域专用有界接口读取"
+    },
+    {
+      "model": "inventory.JdLogisticsFact",
+      "coveredBy": null,
+      "reason": "京东物流事实通过库存域专用范围与投影接口读取"
+    },
+    {
+      "model": "inventory.JdLogisticsProductMapping",
+      "coveredBy": null,
+      "reason": "京东物流人工映射通过专用CAS接口维护和读取"
+    },
+    {
+      "model": "inventory.JdLogisticsTransferManual",
+      "coveredBy": null,
+      "reason": "京东物流人工状态不等于ERP证据，仅经专用接口读取"
+    },
+    {
+      "model": "inventory.JdLogisticsAudit",
+      "coveredBy": null,
+      "reason": "京东物流导入与人工变更内部审计，不通过通用AI数据集公开"
+    },
+    {
+      "model": "ai_assistant.AiLibraryRevision",
+      "coveredBy": null,
+      "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"
+    },
+    {
+      "model": "ai_assistant.AiExecutionGuidance",
+      "coveredBy": null,
+      "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"
+    },
+    {
+      "model": "ai_assistant.AiReportRun",
+      "coveredBy": null,
+      "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"
+    },
+    {
+      "model": "ai_assistant.AiReportDelivery",
+      "coveredBy": null,
+      "reason": "AI报告、方法配置与执行证据仅经本人或管理员专用接口读取"
+    },
+    {
+      "model": "ai_assistant.AiDingTalkSchedule",
+      "coveredBy": null,
+      "reason": "钉钉 AI 定时任务定义含目标与权限绑定，仅通过管理员定时任务接口访问"
+    },
+    {
+      "model": "ai_assistant.AiDingTalkScheduleRun",
+      "coveredBy": null,
+      "reason": "钉钉 AI 定时投递账本与执行控制证据，不作为通用分析数据集公开"
+    },
+    {
+      "model": "ai_assistant.AiPromptSettingsRevision",
+      "coveredBy": null,
+      "reason": "管理员业务指导与版本历史仅通过专属配置接口管理，运行时按授权领域注入，不经通用数据集外泄"
+    },
+    {
+      "model": "ai_assistant.AiDingTalkSettings",
+      "coveredBy": null,
+      "reason": "钉钉 AI 群路由授权配置，仅通过管理员设置接口访问"
+    },
     {
       "model": "ai_assistant.AiDingTalkSession",
       "coveredBy": null,

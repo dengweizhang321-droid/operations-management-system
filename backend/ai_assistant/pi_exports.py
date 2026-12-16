@@ -9,7 +9,7 @@ import os
 import re
 
 from django.utils import timezone
-from . import codex_dataset, codex_sales, datasets, pandas_sandbox, pi_selection, pi_service as service
+from . import codex_dataset, codex_domain_datasets, codex_sales, datasets, pandas_sandbox, pi_selection, pi_service as service
 from .pi_models import PiSession, PiOperation, PiExport, PiExportPage, PiDispatch, PiFile
 from .policy import AiError, canonical, digest, fields, identifier, mutation, passive, scope_covers, uid
 
@@ -149,9 +149,10 @@ def consumer(payload, principal, request_id):
     if not isinstance(query, dict) or set(query) & {"cursor", "textOffset"} or query.get("page", 1) != 1:
         raise AiError("Pi 导出必须从完整范围第一页开始")
     records = dataset in datasets.record_catalog.SPECS
-    if not records and dataset not in pandas_sandbox.PAGED_DATASETS and dataset not in PI_PAGED and not (reference and dataset == codex_sales.DATASET):
+    domain_snapshot = reference and codex_domain_datasets.is_domain_dataset(dataset)
+    if not records and not domain_snapshot and dataset not in pandas_sandbox.PAGED_DATASETS and dataset not in PI_PAGED and not (reference and dataset == codex_sales.DATASET):
         raise AiError("来源没有完整分页契约，不能把 TOP 或聚合结果声明为完整导出")
-    path = payload.get("collection", "rows" if records else "items")
+    path = payload.get("collection", "snapshot" if domain_snapshot else ("rows" if records else "items"))
     if not isinstance(path, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*){0,3}", path) or records and path != "rows":
         raise AiError("导出 collection 无效")
     columns = payload.get("columns")
@@ -174,7 +175,9 @@ def consumer(payload, principal, request_id):
             request["columns"] = codex_dataset.projection(dataset, path, query, columns)
             # The full shop reader includes the time series, with item fields
             # and availability proofs. Keep the source page within its own cap.
-            if dataset == codex_sales.DATASET:
+            if domain_snapshot:
+                codex_domain_datasets.authorize(actor, pi_selection.for_operation(op))
+            elif dataset == codex_sales.DATASET:
                 codex_sales.authorize(actor, pi_selection.for_operation(op))
                 query.update(window="current", limit=query.get("limit", 20))
             else:
@@ -219,6 +222,51 @@ def perform(row):
         max_pages = int(os.getenv("PI_EXPORT_MAX_PAGES", "10000"))
         if not 2001 <= max_rows <= 1000000 or not 21 <= max_pages <= 20000:
             raise AiError("Pi 导出资源配置无效", "service_unavailable", 503)
+        if reference and codex_domain_datasets.is_domain_dataset(dataset):
+            page_key = f"{row.id}.0"
+            with mutation():
+                principal = service.principal_for_work(op)
+                _live(row)
+                codex_domain_datasets.authorize(principal, pi_selection.for_operation(op))
+                verify_actor(op, principal, current=principal)
+                codex_dataset.require(row.request_digest == digest(request))
+                dispatch = PiDispatch.objects.create(id=uid("pi-export-read"), operation=op, kind="export:page",
+                    request_id=page_key, request_digest=digest({"dataset": dataset, "query": query}), status="sent")
+            try:
+                service.principal_for_work(op)
+                envelope = datasets.query(dataset, {"query": query}, principal, page_key, surface="pi_agent")
+            except service.PiWorkCanceled as error:
+                with mutation():
+                    dispatch.status, dispatch.error_code, dispatch.completed_at = "completed", error.code, timezone.now()
+                    dispatch.response_json = canonical({"error": error.code})
+                    dispatch.save()
+                raise
+            except Exception as error:
+                with mutation():
+                    dispatch.status, dispatch.error_code, dispatch.completed_at = "unknown", getattr(error, "code", "pi_export_read_unknown"), timezone.now()
+                    dispatch.save()
+                raise
+            with mutation():
+                dispatch.status, dispatch.completed_at = "completed", timezone.now()
+                dispatch.save(update_fields=["status", "completed_at"])
+            raw, manifest = codex_domain_datasets.build_snapshot(dataset, request, envelope)
+            if len(raw) > service.MAX_OUTPUT_FILE - 100000:
+                raise AiError("跨业务域快照超出文件体积上限，请缩小查询范围", "payload_too_large", 413)
+            with mutation():
+                current = service.principal_for_work(op)
+                session = PiSession.objects.select_for_update().get(pk=op.session_id)
+                _live(row)
+                codex_domain_datasets.authorize(current, pi_selection.for_operation(op))
+                verify_actor(op, current, current=current)
+                if (session.active_operation_id != op.id or session.generation != op.generation
+                        or session.scope_json != op.scope_json or session.selection_json != canonical(pi_selection.for_operation(op))):
+                    raise AiError("数据集范围或完整性未确认，不能交接", "conflict", 409)
+                f = service.save_file(session, op, row.id, f"{dataset}.json", "application/json", raw, direction="export", manifest=manifest)
+                row.progress_json = canonical({"rows": manifest["rows"], "pages": 1, "bytes": len(raw)})
+                row.file, row.status, row.manifest_json, row.updated_at = f, "succeeded", canonical(manifest), timezone.now()
+                codex_domain_datasets.verify_receipt(row, f, op)
+                row.save()
+            return
         if reference:
             codex_dataset.require(codex_dataset.projection(dataset, path, query, request["columns"]) == request["columns"])
         sales = codex_sales.Reader(request) if reference and dataset == codex_sales.DATASET else None
