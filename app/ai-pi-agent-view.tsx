@@ -15,6 +15,8 @@ import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import { AiMarkdown } from "./ai-chat-workbench";
 import type { AnalysisOptions } from "./ai-codex-analysis";
+import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
+import { buildAiPageContextPrompt, type AiPageContext } from "@/lib/ai/page-context";
 import AiPiBusinessActions from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
 import { ComposerAttachControls, ComposerOptions, ComposerPopover, Icon, ModelThinkingControl, thinkingLabel, type AiIconName } from "./ai-composer-controls";
@@ -245,7 +247,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   execute: "授权内自动执行",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex" } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -370,13 +372,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // stops this effect from re-applying the same handoff, including across a
   // remount that would reset an in-component ref back to its initial value.
   // Never sends.
+  const appliedPageContextKeyRef = useRef("");
   useEffect(() => {
-    if (!handoffTask) return;
-    setDraft(current => current.trim() ? `${current}\n\n——以下为 Chat 交接的任务——\n\n${handoffTask.text}` : handoffTask.text);
-    setPanel("chat");
-    draftInputRef.current?.focus();
-    onHandoffApplied?.();
-  }, [handoffTask, onHandoffApplied]);
+    const trimmedPrompt = initialContextPrompt.trim();
+    const ctxPrompt = initialPageContext && initialPageContext.module !== "ai"
+      ? buildAiPageContextPrompt(initialPageContext)
+      : "";
+    const combined = [trimmedPrompt, ctxPrompt].filter(Boolean).join("\n");
+    if (!combined) return;
+    const key = `${contextRequestId}:${combined}`;
+    if (key === appliedPageContextKeyRef.current) return;
+    appliedPageContextKeyRef.current = key;
+    setDraft(current => current.trim() ? current : combined);
+  }, [initialContextPrompt, initialPageContext, contextRequestId]);
   useEffect(() => {
     const body = messageBody.current;
     if (!body) return;
@@ -457,6 +465,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
     setHistoryOpen(false); setQueueEdit(null); setQueueNotice(null); setSyncError("");
     pendingStaged.current.clear();
+    setStagedFiles([]);
     setFilePreviews({}); setPreviewImage(null);
     setSessionId(id); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
@@ -465,6 +474,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setDraft(cur => cur === previousSummary || /^\/(技能)?\s*$/.test(cur) ? "" : cur);
     try { localStorage.setItem(`${storageKey}:session`, id); } catch { /* Reads remain available. */ }
   }, [storageKey, clearStreamDelay]);
+  useEffect(() => {
+    if (!handoffTask) return;
+    if (handoffTask.preferredEngine === "codex") {
+      setNewSessionEngine("codex");
+      if (detail?.session.engine && detail.session.engine !== "codex") {
+        selectSession("");
+      }
+    }
+    setDraft(current => current.trim() ? `${current}\n\n——以下为 Chat 交接的任务——\n\n${handoffTask.text}` : handoffTask.text);
+    setPanel("chat");
+    draftInputRef.current?.focus();
+    onHandoffApplied?.();
+  }, [handoffTask, onHandoffApplied, detail?.session.engine, selectSession]);
 
   useEffect(() => {
     try {
@@ -1104,14 +1126,16 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       if (document.querySelector("dialog[open]")) return;
       if (previewImage) {
         event.preventDefault();
+        event.stopPropagation();
         setPreviewImage(null);
       } else if (detailsOpen) {
         event.preventDefault();
+        event.stopPropagation();
         setDetailsOpen(false);
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [previewImage, detailsOpen]);
 
   const allowChunks = detail ? detail.session.engine === "codex" && detail.artifactWrite === true
@@ -1564,10 +1588,14 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setDraft(previous => previous.trim() ? previous + "\n" + question : question);
     draftInputRef.current?.focus();
   }, []);
-  const piAnalysis = useMemo<AnalysisOptions>(
-    () => ({ followUp: piComposerEditable && !queueEdit ? addFollowUp : undefined, allowLocalExport: true }),
-    [piComposerEditable, queueEdit, addFollowUp],
-  );
+  const piAnalysisFor = useCallback((item: PiEvent): AnalysisOptions => {
+    const session = detail?.session;
+    const canExport = Boolean(session && !session.retired && !["frozen", "revoked", "unknown"].includes(session.status));
+    return {
+      followUp: piComposerEditable && !queueEdit ? addFollowUp : undefined,
+      access: canExport && session ? { session, event: item, onDenied: () => { setForbidden(true); } } : undefined,
+    };
+  }, [detail?.session, piComposerEditable, queueEdit, addFollowUp]);
   const piLiveAnalysis = useMemo<AnalysisOptions>(() => ({ waiting: true }), []);
   // Codex sessions never offer /skill triggers (contract 5.2: Codex has no
   // skill selection at all); @-mentions are plain text templates, unrelated
@@ -1624,7 +1652,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       ))}
       {!detail && (
         <div className="ai-starter-secondary-wrap">
-          <button type="button" className="ai-secondary-link" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(); }}>
+          <button type="button" className="ai-secondary-link" disabled={!canWrite || !storageReady || busy || pending.some(item => item.kind === "create")} onClick={() => { void createSession(newSessionEngine); }}>
             或先创建一个空白任务环境
           </button>
         </div>
@@ -1760,7 +1788,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
-            <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} analysis={piAnalysis} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(eventText(item)).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
+            <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} analysis={piAnalysisFor(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(renderAnalysisFencesToReadableMarkdown(eventText(item))).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
           </article>)}
           {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial analysis={piLiveAnalysis} /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <PiFileDownload key={file.id} file={file}/>)}</div>}
@@ -1864,12 +1892,15 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>}
             input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!piComposerEditable} onKeyDown={event => {
               if (activePiTrigger) {
-                if (event.key === "Escape") { event.preventDefault(); dismissPiMention(); return; }
-                if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
-                if (event.key === "ArrowUp") { event.preventDefault(); setMentionIndex(i => i - 1); return; }
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  const option = event.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
-                  if (option) { event.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
+                const menuOpen = Boolean(event.currentTarget.closest(".ai-workbench")?.querySelector(".ai-composer-mentions"));
+                if (menuOpen) {
+                  if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismissPiMention(); return; }
+                  if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
+                  if (event.key === "ArrowUp") { event.preventDefault(); setMentionIndex(i => i - 1); return; }
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    const option = event.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+                    if (option) { event.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
+                  }
                 }
               }
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
@@ -1999,7 +2030,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             <div className="ai-pi-detail-actions">
               {/* "compact" is not in CODEX_ALLOWED_COMMANDS (backend/ai_assistant/pi_workspace.py:686); hide for Codex rather than 409. */}
               {!isCodexSession && <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void workspaceRef.current?.submit("compact"); }}>压缩历史上下文</button>}
-              <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void createSession(); setDetailsOpen(false); }}>新建空白对话</button>
+              <button type="button" className="ai-workbench-text" disabled={!writable || active} onClick={() => { void createSession(detail ? (isCodexSession ? "codex" : "pi") : newSessionEngine); setDetailsOpen(false); }}>新建空白对话</button>
             </div>
           )}
         </aside>

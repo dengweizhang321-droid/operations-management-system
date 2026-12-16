@@ -6,7 +6,7 @@ import type { PiEvent, PiSession } from "./ai-pi-agent-view";
 import { changeOf, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
 import { buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
 export type AnalysisAccess = {session: PiSession; event: PiEvent; onDenied?: () => void};
-export type AnalysisOptions = {waiting?: boolean; access?: AnalysisAccess; allowLocalExport?: boolean; followUp?: (question: string) => void};
+export type AnalysisOptions = {waiting?: boolean; truncated?: boolean; access?: AnalysisAccess; allowLocalExport?: boolean; followUp?: (question: string) => void};
 
 const display = (value: Point["value"] | string) => value === null ? "缺测" : typeof value === "number" ?
   value.toLocaleString("zh-CN", {maximumSignificantDigits: 17}) : value;
@@ -24,11 +24,12 @@ function cells(p: Point, comparison: boolean) {
 }
 
 function Change({value}: {value: string}) {
-  const match = /([+＋↑↓−－-])\s*\d+(?:\.\d+)?\s*(?:%|％|个百分点|万?元|件|台|单|人|次|$)/.exec(value);
-  const up = match && "+＋↑".includes(match[1]);
-  const direction = match ? up ? "up" : "down" : undefined;
-  return <span className="cx-change" data-direction={direction}>{match && !/[↑↓]/.test(value)
-    ? value.slice(0,match.index) + (up ? "↑ " : "↓ ") + value.slice(match.index) : value}</span>;
+  const match = /(?:^|[^0-9~～/])([+＋↑↓−－-])\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|％|个百分点|万?元|件|台|单|人|次|$)/.exec(value);
+  const signIndex = match ? match.index + match[0].indexOf(match[1]!) : -1;
+  const up = Boolean(match && "+＋↑".includes(match[1]!));
+  const direction = match ? (up ? "up" : "down") : undefined;
+  return <span className="cx-change" data-direction={direction}>{match && signIndex >= 0 && !/[↑↓]/.test(value)
+    ? value.slice(0, signIndex) + (up ? "↑ " : "↓ ") + value.slice(signIndex) : value}</span>;
 }
 
 function download(chart: Chart, points: Point[]) {
@@ -73,11 +74,12 @@ function Export({access, chart, points}: {access: AnalysisAccess; chart: Chart; 
       if (!response.ok || Number(response.headers.get("content-length")) > 2 * 1024 * 1024) throw Error();
       const {items, session: latest} = await response.json();
       const row = Array.isArray(items) && items.length === 1 ? items[0] : null;
-      if (latest?.id !== session.id || latest.engine !== "codex" || latest.generation !== session.generation ||
-        latest.epoch !== session.epoch || ["frozen","revoked","unknown"].includes(latest.status) ||
-        row?.eventSeq !== event.eventSeq || row.operationId !== event.operationId || row.type !== "assistant_message" ||
-        row.data?.phase !== event.data.phase || row.data?.text !== event.data.text ||
-        document.hidden || controller.signal.aborted || !button.current?.getClientRects().length) throw Error();
+      if (latest?.id !== session.id || latest.engine !== session.engine || latest.retired
+        || latest.generation !== session.generation
+        || latest.epoch !== session.epoch || ["frozen","revoked","unknown"].includes(latest.status)
+        || row?.eventSeq !== event.eventSeq || row.operationId !== event.operationId || row.type !== "assistant_message"
+        || row.data?.phase !== event.data.phase || row.data?.text !== event.data.text
+        || document.hidden || controller.signal.aborted || !button.current?.getClientRects().length) throw Error();
       download(chart, points);
     } catch { setError("无法重新确认此回复的访问权限，未导出。"); }
     finally {
@@ -93,9 +95,10 @@ function Export({access, chart, points}: {access: AnalysisAccess; chart: Chart; 
 function downloadXlsx(chart: Chart, points: Point[]) {
   const header = columns(chart);
   const all = chart.total ? [...points, chart.total] : points;
+  const formatCell = (v: string | number | null) => (v === null ? "缺测" : v);
   const rows = header.length === 4
-    ? all.map(p => cells(p, true))
-    : all.map(p => [p.label, p.value]);
+    ? all.map(p => cells(p, true).map(formatCell))
+    : all.map(p => [p.label, formatCell(p.value)]);
   const bytes = buildExcelWorkbookBytes(header, rows, chart.title || "图表明细");
   const safeBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
   const a = document.createElement("a");
@@ -117,24 +120,29 @@ function Plot({chart, access, allowLocalExport, originalTable}: {chart: Chart; a
   const y = (v: number) => 136 - 118 * fraction(v);
   const missing = points.length-values.length;
   const [selected, select] = useState(points.length-1);
-  const focus = points[selected] ?? points[0];
+  const safeSelected = selected >= 0 && selected < points.length ? selected : Math.max(0, points.length - 1);
+  const focus = points[safeSelected] ?? points[0];
+  const yTicks = Array.from(new Set([min, max, 0])).filter((n) => {
+    if (n !== 0) return true;
+    return (min === 0 || Math.abs(y(0) - y(min)) >= 14) && (max === 0 || Math.abs(y(0) - y(max)) >= 14);
+  });
   return <figure className="cx-plot">
     <figcaption><strong>{chart.title}</strong><span>单位 · {chart.unit ?? "未提供"}</span></figcaption>
     {missing > 0 && <small>{missing} 项缺测，未按零值计算</small>}
     {values.length < 2 ? <small>有效数据不足两项，仅展示明细。</small> : trend ? <>
       <svg viewBox="0 0 588 155" role="img" aria-label={chart.title + "，各点数值见明细"}>
-        {Array.from(new Set([min, max, 0])).map(n => <g key={n}>
+        {yTicks.map(n => <g key={n}>
           <line x1="68" x2="568" y1={y(n)} y2={y(n)} stroke="currentColor" opacity=".16"/>
           <text x="60" y={y(n)+4} textAnchor="end">{String(Number(n.toPrecision(4)))}</text>
         </g>)}
         {points.map((p,i) => {
           const prev = points[i-1]?.value;
           return <g key={i} onMouseEnter={() => select(i)} onClick={() => select(i)}>
-            <title>{p.label} · {display(p.value)}</title>
+            <title>{`${p.label} · ${display(p.value)}`}</title>
             {p.value === null ? <path d={"M" + (x(i)-4) + " 69l8 8m0-8l-8 8"} stroke="currentColor" strokeWidth="2"/> :
               <>
                 {prev != null && <line x1={x(i-1)} x2={x(i)} y1={y(prev)} y2={y(p.value)} stroke="currentColor" strokeWidth="2.5"/>}
-                <circle cx={x(i)} cy={y(p.value)} r={i === selected ? 5 : 3.3} fill="currentColor"/>
+                <circle cx={x(i)} cy={y(p.value)} r={i === safeSelected ? 5 : 3.3} fill="currentColor"/>
               </>}
             <rect x={x(i)-250/(points.length-1)} y="0" width={500/(points.length-1)} height="155" fill="transparent"/>
           </g>;

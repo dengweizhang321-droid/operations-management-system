@@ -8,7 +8,10 @@ import AiMarkdown, { type CodexLinks } from "./ai-markdown";
 import { TurnFiles, localFile, type CodexFileActions } from "./ai-codex-files";
 import { canReadPiFile } from "./ai-codex-download";
 import type { AnalysisOptions } from "./ai-codex-analysis";
+import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import type { PiSession, PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
+
+const CODEX_LIVE_ANALYSIS: AnalysisOptions = { waiting: true };
 
 type Entry = ComponentType<{ item: PiEvent; isCodex: boolean }>;
 type Props = {
@@ -275,7 +278,7 @@ const Answer = memo(function Answer({ value, links, analysis }: AnswerProps) {
     <div ref={root}><AiMarkdown content={value} codex={links} analysis={analysis} expandTables /></div>
   </div>;
 }, (a, b) => a.value === b.value && a.identity === b.identity && a.analysis?.followUp === b.analysis?.followUp
-  && a.analysis?.waiting === b.analysis?.waiting);
+  && a.analysis?.waiting === b.analysis?.waiting && Boolean(a.analysis?.access) === Boolean(b.analysis?.access));
 
 function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLabel, failure, followUp, onContinue }: { turn: Turn } & Omit<Props, "events"|"operations">) {
   const {events, operation} = turn;
@@ -320,7 +323,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   // Reuse the Markdown tree on every streaming frame. The preview setter
   // is stable for this view. Replace links when the authorized files change.
   const linkFiles = [...outputs, ...attached];
-  const linkIdentity = JSON.stringify([actions ? linkFiles : [], target?.eventSeq, session?.id, session?.epoch, session?.generation, session?.status]);
+  const linkIdentity = JSON.stringify([actions ? linkFiles : [], target?.eventSeq, session?.id, session?.epoch, session?.generation, session?.status, Boolean(session?.retired)]);
   const links: CodexLinks = {
     open(url) {
       const match = localFile(url, linkFiles);
@@ -348,7 +351,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   }
   async function copyReply(key: number, value: string) {
     try {
-      await navigator.clipboard.writeText(value);
+      await navigator.clipboard.writeText(renderAnalysisFencesToReadableMarkdown(value));
       setCopied({key, message: "已复制"});
     } catch {
       setCopied({key, message: "复制失败"});
@@ -388,7 +391,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
             complete={complete} failed={failedSteps} /> : null;
         })}
         {preview && <div aria-live="polite" className="cx-live">
-          <AiMarkdown codex={links} content={preview} partial={pending}/>
+          <AiMarkdown codex={links} content={preview} partial={pending} analysis={CODEX_LIVE_ANALYSIS}/>
           {pending && <span className="ai-workbench-cursor"/>}
           {!pending && <small>未确认完整的输出</small>}
         </div>}

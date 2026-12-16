@@ -193,12 +193,17 @@ export function resolvePendingAiChatRequest(
 ): PendingAiChatRequest {
   // Conversation/model state can change after a lost response. The user's message and explicit
   // new-topic/model actions control rotation; otherwise retain the exact originally billed payload.
+  // Never reuse a request that already received a durable response for a new turn or different scope.
   const imagesKey = imageIntentSignature(candidate.images);
-  if (candidate.workspaceModule && current?.requestPayload.workspaceModule === candidate.workspaceModule
-    && current.requestPayload.message === candidate.message
-    && imageIntentSignature(current.requestPayload.images) === imagesKey) return current;
   const intentKey = JSON.stringify([candidate.message, candidate.title, candidate.pageContext ?? null, imagesKey]);
-  if (current?.intentKey === intentKey) return current;
+  if (current && !current.response) {
+    const sameOrNewlyCreatedConv = !current.requestPayload.conversationId
+      || current.requestPayload.conversationId === (candidate.conversationId ?? "");
+    if (sameOrNewlyCreatedConv && candidate.workspaceModule && current.requestPayload.workspaceModule === candidate.workspaceModule
+      && current.requestPayload.message === candidate.message
+      && imageIntentSignature(current.requestPayload.images) === imagesKey) return current;
+    if (sameOrNewlyCreatedConv && current.intentKey === intentKey) return current;
+  }
   return {
     clientRequestId: createId(),
     intentKey,
@@ -425,7 +430,7 @@ function AiMessageArtifacts({ artifacts, onOpenCanvas }: { artifacts: AiTableArt
         </span>
       </header>
       <div className="ai-artifact-table-wrap">
-        <table data-column-filter-scope={artifact.truncated ? "none" : "full"} data-column-filter-total={artifact.rowCount}><thead><tr>{artifact.columns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead><tbody>{artifact.rows.map((row, rowIndex) => <tr key={`${artifact.id}-${rowIndex}`}>{artifact.columns.map((column, columnIndex) => <td key={`${column}-${columnIndex}`}>{formatAiArtifactCell(row[columnIndex])}</td>)}</tr>)}</tbody></table>
+        <table data-column-filter-scope={artifact.truncated ? "none" : "full"} data-column-filter-total={artifact.rowCount}><thead><tr>{artifact.columns.map((column, columnIndex) => <th key={`${column}-${columnIndex}`} scope="col">{column}</th>)}</tr></thead><tbody>{artifact.rows.map((row, rowIndex) => <tr key={`${artifact.id}-${rowIndex}`}>{artifact.columns.map((column, columnIndex) => <td key={`${column}-${columnIndex}`}>{formatAiArtifactCell(row[columnIndex])}</td>)}</tr>)}</tbody></table>
       </div>
     </section>)}
   </div>;
@@ -548,7 +553,7 @@ function AiAssistantView({
    * recent Chat turns when the user presses "交给 Agent". AiConversationWorkspace
    * supplies this; it is absent (and the card's button hidden) everywhere else
    * AiAssistantView is mounted standalone. */
-  onHandoffToAgent?: (payload: { task: string; reason: string }) => void;
+  onHandoffToAgent?: (payload: { task: string; reason: string; preferredEngine?: "codex" }) => void;
 }) {
   const showChat = workspace === "chat";
   const showManagement = workspace === "management";
@@ -623,6 +628,9 @@ function AiAssistantView({
   const conversationMutationRef = useRef(false);
   const conversationLoadedRef = useRef(false);
   const navigationGenerationRef = useRef(0);
+  const searchQueryRef = useRef("");
+  const skipAutoLoadConversationRef = useRef("");
+  const dismissedContextKeyRef = useRef("");
   const currentContextRef = useRef(initialPageContext);
   useEffect(() => { currentContextRef.current = initialPageContext; }, [initialPageContext]);
   const conversationBusy = sending || stopping || chatLoading || activatingConversation || switchingModel || Boolean(busyConversationId);
@@ -642,7 +650,11 @@ function AiAssistantView({
     try { if (id) sessionStorage.setItem(recoveryKey, id); else sessionStorage.removeItem(recoveryKey); } catch { /* Server receipts remain authoritative. */ }
   }, [recoveryKey]);
   useEffect(() => {
-    if (initialPageContext) setPageContext(initialPageContext);
+    if (!initialPageContext) return;
+    const key = JSON.stringify(initialPageContext);
+    if (dismissedContextKeyRef.current && dismissedContextKeyRef.current === key) return;
+    dismissedContextKeyRef.current = "";
+    setPageContext(initialPageContext);
   }, [initialPageContext]);
 
   useEffect(() => {
@@ -725,12 +737,13 @@ function AiAssistantView({
     if (options.signal?.aborted) controller.abort();
     else options.signal?.addEventListener("abort", relayAbort, { once: true });
     try {
+      const effectiveQuery = options.q !== undefined ? options.q : searchQueryRef.current;
       const payload = await requestAiConversationPageWithIdentityRecovery({
         currentUser,
         workspaceModule,
         page,
         pageSize: 30,
-        q: options.q,
+        q: effectiveQuery || undefined,
         signal: controller.signal,
       });
       if (controller.signal.aborted || generation !== conversationGenerationRef.current) return;
@@ -958,6 +971,10 @@ function AiAssistantView({
         setMessagePagination({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
       }, 0);
       return () => window.clearTimeout(timer);
+    }
+    if (skipAutoLoadConversationRef.current === activeConversationId) {
+      skipAutoLoadConversationRef.current = "";
+      return;
     }
     void loadMessages(activeConversationId)
       .catch((reason: unknown) => { if (!(reason instanceof Error && reason.name === "AbortError")) setError(reason instanceof Error ? reason.message : "读取对话失败"); });
@@ -1200,6 +1217,9 @@ function AiAssistantView({
       setLiveAnswer(null);
       if (payload?.modelId) setSelectedModelId(payload.modelId);
       adoptDraftSettings(pendingRequest.requestPayload, conversationId);
+      if (conversationId !== activeConversationId) {
+        skipAutoLoadConversationRef.current = conversationId;
+      }
       setActiveConversationId(conversationId);
       const visibleMessage: AiConversationMessage = {
         id: payload.assistantMessageId,
@@ -1213,9 +1233,25 @@ function AiAssistantView({
         contentBytes: new TextEncoder().encode(payload.reply).byteLength,
         contentTruncated: false,
       };
+      const optimisticUserMessage: AiConversationMessage | null = pendingRequest.requestPayload.message
+        ? {
+            id: `pending-user-${clientRequestId}`,
+            conversationId,
+            role: "user",
+            content: pendingRequest.requestPayload.message,
+            messageKind: "message",
+            createdAt: new Date().toISOString(),
+            artifacts: [],
+            contentBytes: new TextEncoder().encode(pendingRequest.requestPayload.message).byteLength,
+            contentTruncated: false,
+          }
+        : null;
       setMessages((current) => {
         const scoped = current.every((item) => item.conversationId === conversationId) ? current : [];
-        return scoped.some((item) => item.id === visibleMessage.id) ? scoped : [...scoped, visibleMessage];
+        const withUser = optimisticUserMessage && !scoped.some((item) => item.role === "user" && item.content === optimisticUserMessage.content)
+          ? [...scoped, optimisticUserMessage]
+          : scoped;
+        return withUser.some((item) => item.id === visibleMessage.id) ? withUser : [...withUser, visibleMessage];
       });
       setNotice("消息已发送，正在核对服务端对话记录；核对完成前会保留原请求号。");
       await Promise.allSettled([
@@ -1264,6 +1300,8 @@ function AiAssistantView({
     setMessagePagination({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
     setMessageDraft("");
     setAttachedImages([]);
+    dismissedContextKeyRef.current = "";
+    setPageContext(currentContextRef.current ?? null);
     pendingChatRequestRef.current = null;
     setError("");
     setNotice("");
@@ -1385,6 +1423,7 @@ function AiAssistantView({
   };
 
   const searchConversations = (q: string) => {
+    searchQueryRef.current = q;
     void loadConversations({ page: 1, q }).catch(() => undefined);
   };
 
@@ -1606,10 +1645,10 @@ function AiAssistantView({
       onRename={(id, title) => renameConversation(id, title)}
       onSearch={searchConversations}
       onSaveMemory={saveMemoryFromChat}
-      onSwitchToAgentLargeFile={onHandoffToAgent ? (fileName) => onHandoffToAgent({ task: `请帮我分析刚准备上传的表格/文档「${fileName}」（请在智能体工作区中切换 Codex 大文件模式后拖入上传）。`, reason: "大文件与表格分析" }) : undefined}
+      onSwitchToAgentLargeFile={onHandoffToAgent ? (fileName) => onHandoffToAgent({ task: `请帮我分析刚准备上传的表格/文档「${fileName}」（已为您切换至 Codex 大文件工作区，可直接拖入 ≤ 20 MiB 表格/文档）。`, reason: "大文件与表格分析", preferredEngine: "codex" }) : undefined}
       onModel={id => void changeConversationModel(id)} onMore={() => void loadMoreConversations()}
       onExpand={id => void expandMessage(id)} onOlder={() => void loadOlderMessages()} onRefresh={() => { setLiveAnswer(null); void refresh(); }}
-      onRemoveContext={() => setPageContext(null)}
+      onRemoveContext={() => { dismissedContextKeyRef.current = JSON.stringify(currentContextRef.current ?? pageContext ?? null); setPageContext(null); }}
       renderArtifacts={(id, openCanvas) => { const message = messages.find(item => item.id === id); return <><AiMessageArtifacts artifacts={message?.artifacts ?? []} onOpenCanvas={openCanvas} />{message && <><AiPromotionEvidenceCard message={message} /><AiPromotionReportLinks message={message} /><AiAgentHandoffCard message={message} onHandoff={onHandoffToAgent ? handleHandoff : undefined} /></>}</>; }}
     />}
     {showManagement && (isAdmin ? <>

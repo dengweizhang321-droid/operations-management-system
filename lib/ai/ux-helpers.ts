@@ -69,14 +69,25 @@ export function buildExcelWorkbookBytes(
     ),
   ];
   const sheet = XLSX.utils.aoa_to_sheet(aoa);
-  // Enforce string cell type for long numeric IDs, leading-zero codes, and formula-like text.
+  // Enforce string cell type for long numeric IDs, leading-zero codes, and formula-like text,
+  // while converting plain/comma-formatted numeric strings into real Excel numeric cells so SUM/sort work.
   for (let r = 1; r < aoa.length; r += 1) {
     for (let c = 0; c < columns.length; c += 1) {
       const value = aoa[r]?.[c];
       if (value == null) continue;
       const addr = XLSX.utils.encode_cell({ r, c });
-      if (typeof value === "string" && shouldPreserveExcelText(value)) {
-        sheet[addr] = { t: "s", v: value, z: "@" };
+      if (typeof value === "string") {
+        if (shouldPreserveExcelText(value)) {
+          sheet[addr] = { t: "s", v: value, z: "@" };
+        } else {
+          const trimmed = value.trim();
+          if (/^[-+]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(trimmed)) {
+            const num = Number(trimmed.replaceAll(",", ""));
+            if (Number.isFinite(num) && Math.abs(num) < 1e11) {
+              sheet[addr] = { t: "n", v: num };
+            }
+          }
+        }
       } else if (typeof value === "number" && Number.isInteger(value) && Math.abs(value) >= 1e11) {
         sheet[addr] = { t: "s", v: String(value), z: "@" };
       }
@@ -165,7 +176,9 @@ export function buildCsvContent(
   const encodeCell = (raw: string | number | boolean | null | undefined): string => {
     if (raw == null) return "";
     let text = String(raw);
-    if (/^[=+\-@\t\r]/.test(text) && !/^[-+]?\d+(?:\.\d+)?$/.test(text)) {
+    const trimmed = text.trim();
+    const safeSignedNumber = /^[-+]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?%?$/.test(trimmed);
+    if (!safeSignedNumber && /^[\s\u200b-\u200f\u2060]*[=+\-@\t\r＝＋＠－]/.test(text)) {
       text = `'${text}`;
     }
     if (/[",\r\n]/.test(text)) {

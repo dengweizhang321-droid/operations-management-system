@@ -20,6 +20,7 @@ import { CHAT_IMAGE_MAX_COUNT, extractClipboardImages, formatAttachmentSize, has
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import type { CanvasPayload } from "./ai-artifact-canvas";
 import type { AnalysisOptions } from "./ai-codex-analysis";
+import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import { detectMemoryRiskHint, saveSchedulePrefillDraft } from "@/lib/ai/ux-helpers";
 
 const MarkdownContent = lazy(() => import("./ai-markdown"));
@@ -108,14 +109,14 @@ function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; 
   );
 }
 
-export function ExecutionPopover({ value, open }: { value?: AiExecutionInfo; open: boolean }) {
+export function ExecutionPopover({ value, open, below = false }: { value?: AiExecutionInfo; open: boolean; below?: boolean }) {
   if (!open || (!value?.durationMs && !value?.providerCalls)) return null;
   const guidance = executionSelection(value.guidance, "rules");
   const skills = executionSelection(value.skills, "skills");
   const number = (n: number | null | undefined) => n == null ? "未报告" : n.toLocaleString();
   const stops: Record<string, string> = { stop: "正常完成", end_turn: "正常完成", completed: "正常完成", length: "达到输出上限", max_tokens: "达到输出上限", output_limit: "达到输出上限", shortcut: "快捷回复", stop_sequence: "停止序列", tool_calls: "工具调用", tool_use: "工具调用" };
   return (
-    <div className="ai-exec-pop" role="dialog" aria-label="本轮执行与用量">
+    <div className={`ai-exec-pop${below ? " is-below" : ""}`} role="dialog" aria-label="本轮执行与用量">
       <h5>本轮执行与用量</h5>
       <dl>
         <div><dt>状态与耗时</dt><dd>{value.outputTruncated ? "达到输出上限" : stops[value.stopReason ?? ""] ?? "已完成"} · {((value.durationMs ?? 0) / 1000).toFixed(1)}s</dd></div>
@@ -213,6 +214,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   useEffect(() => {
     pinned.current = true;
     setOpenExecId("");
+    setCanvasPayload(null);
     setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
@@ -225,23 +227,28 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       if (document.querySelector("dialog[open]")) return;
       if (previewImage) {
         event.preventDefault();
+        event.stopPropagation();
         setPreviewImage(null);
       } else if (memoryDialog) {
         event.preventDefault();
+        event.stopPropagation();
         if (!memoryDialog.saving) setMemoryDialog(null);
       } else if (openExecId) {
         event.preventDefault();
+        event.stopPropagation();
         setOpenExecId("");
       } else if (canvasPayload) {
         event.preventDefault();
+        event.stopPropagation();
         setCanvasPayload(null);
       } else if (detailsOpen) {
         event.preventDefault();
+        event.stopPropagation();
         setDetailsOpen(false);
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [previewImage, memoryDialog, openExecId, canvasPayload, detailsOpen]);
   useEffect(() => {
     if (pinned.current && scroll.current && !props.loadingOlderMessages) scroll.current.scrollTop = scroll.current.scrollHeight;
@@ -273,9 +280,9 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const canAttach = Boolean(props.canChat && !activeSend && !props.recoveryBlocked && props.onAddImages);
   const canSend = props.canChat && !props.busy && !activeSend && !props.recoveryBlocked && !(props.contextError && props.context) && (!!props.draft.trim() || images.length > 0);
   async function copy(message: Message) {
-    try { await navigator.clipboard.writeText(message.content); setCopied(message.id); } catch { setCopied("failed"); }
+    try { await navigator.clipboard.writeText(renderAnalysisFencesToReadableMarkdown(message.content)); setCopied(message.id); } catch { setCopied("failed"); }
   }
-  function newChat() { props.onNew(); setHistoryOpen(false); input.current?.focus(); }
+  function newChat() { setCanvasPayload(null); props.onNew(); setHistoryOpen(false); input.current?.focus(); }
   function suggest(value: string) { props.onDraft(value); input.current?.focus(); }
   function handleDragEnter(event: DragEvent<HTMLElement>) {
     if (!canAttach || !hasFileTransfer(event.dataTransfer)) return;
@@ -324,7 +331,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     loading: props.loading || props.loadingMoreConversations, hasMore: props.hasMoreConversations,
     onNew: newChat, onOpen: props.onOpen, onDelete: props.onDelete, onRename: props.onRename, onSearch: props.onSearch,
     onMore: props.onMore, onRefresh: props.onRefresh,
-    onDetails: () => setDetailsOpen(value => !value) });
+    onDetails: () => setDetailsOpen(value => { const next = !value; if (next) setCanvasPayload(null); return next; }) });
 
   const nav = useConversationNav();
   const selectedModel = props.models.find(model => model.id === props.selectedModelId);
@@ -457,12 +464,15 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       onPaste={handlePaste}
       onKeyDown={e => {
         if (activeTrigger) {
-          if (e.key === "Escape") { e.preventDefault(); dismissMention(); return; }
-          if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex(i => i + 1); return; }
-          if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex(i => i - 1); return; }
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-            const option = e.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
-            if (option) { e.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
+          const menuOpen = Boolean(e.currentTarget.closest(".ai-workbench")?.querySelector(".ai-composer-mentions"));
+          if (menuOpen) {
+            if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dismissMention(); return; }
+            if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex(i => i + 1); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex(i => i - 1); return; }
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              const option = e.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+              if (option) { e.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
+            }
           }
         }
         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) { e.preventDefault(); if (canSend) props.onSend(); }
@@ -652,13 +662,13 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                     </div>
                   )}
                   {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} />}
-                  {message.role === "assistant" ? <AiMarkdown content={message.content} analysis={chatAnalysis} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>}
+                  {message.role === "assistant" ? <AiMarkdown content={message.content} analysis={message.contentTruncated ? { ...chatAnalysis, truncated: true } : chatAnalysis} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>}
                   {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}{props.renderArtifacts(message.id, openCanvas)}
                   <div className="ai-workbench-message-actions">
-                    <ExecutionPopover value={message.execution} open={openExecId === message.id} />
+                    <ExecutionPopover value={message.execution} open={openExecId === message.id} below={messageIdx <= 1} />
                     {message.role === "assistant" && <button type="button" className="ai-workbench-text" onClick={() => void copy(message)}><Icon name={copied === message.id ? "check" : "copy"} /><span>{copied === message.id ? "已复制" : "复制"}</span></button>}
                     {message.role === "assistant" && message.content.length >= 120 && <button type="button" className="ai-workbench-text" onClick={() => openCanvas({ kind: "report", title: props.currentTitle || "AI 分析报告", content: message.content, createdAt: message.createdAt })}><Icon name="panel-right" /><span>右侧展开</span></button>}
-                    {props.canChat && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: message.content.replace(/\s+/g, " ").trim().slice(0, 240) })}><Icon name="bookmark" /><span>记住这条</span></button>}
+                    {props.canChat && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: renderAnalysisFencesToReadableMarkdown(message.content).replace(/\s+/g, " ").trim().slice(0, 240) })}><Icon name="bookmark" /><span>记住这条</span></button>}
                     {message.role === "assistant" && message.messageKind === "message" && nav.canManage && nav.openView && pairedUserPrompt.trim() && (
                       <button
                         type="button"

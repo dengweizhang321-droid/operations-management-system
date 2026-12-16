@@ -49,13 +49,23 @@ function datedPoints(points: Point[]) {
   return dates.every(d => d && d[0] === dates[0]?.[0]);
 }
 
+const SUMMARY_POINT_LABEL_RE = /^(?:合\s*计|总\s*计|小\s*计|汇\s*总|总\s*和|全部合计|全渠道合计|total|subtotal|grand\s*total|summary)$/i;
+
 function normalize(chart: Chart): Chart {
-  const dated = datedPoints(chart.points);
+  let points = [...chart.points];
+  let total = chart.total;
+  const nonSummary = points.filter(p => !SUMMARY_POINT_LABEL_RE.test(p.label.trim()));
+  if (nonSummary.length > 0 && nonSummary.length < points.length) {
+    if (!total) {
+      total = points.find(p => SUMMARY_POINT_LABEL_RE.test(p.label.trim()));
+    }
+    points = nonSummary;
+  }
+  const dated = datedPoints(points);
   const type = chart.type ?? (dated ? "trend" : "rank");
-  const points = [...chart.points];
   if (type === "rank") points.sort((a,b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
   else if (dated) points.sort((a,b) => period(a.label)![1] - period(b.label)![1]);
-  return {...chart, type, points};
+  return {...chart, type, points, ...(total ? { total } : {})};
 }
 
 // Only present values carried by the reply. Never derive totals or changes here.
@@ -109,6 +119,92 @@ export function parseAnalysisBlock(block: string, raw: string) {
   const close = lines.at(-1)?.trim();
   if (!open || !close || close.length < open[1].length || close !== open[1][0].repeat(close.length)) return null;
   return parse(raw);
+}
+
+/**
+ * Convert ```analysis JSON fences into human-readable Markdown (KPI bullets + GFM table)
+ * for clipboard copy, memory prefill, and offline HTML/MD report exports.
+ */
+export function renderAnalysisFencesToReadableMarkdown(markdown: string): string {
+  if (!markdown.includes("analysis")) return markdown;
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const open = /^(\s*)(`{3,}|~{3,})analysis[ \t]*$/.exec(line);
+    if (!open) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    const fenceChar = open[2]![0]!;
+    const fenceLen = open[2]!.length;
+    const blockLines = [line];
+    const bodyLines: string[] = [];
+    i += 1;
+    let closed = false;
+    while (i < lines.length) {
+      const cur = lines[i] ?? "";
+      blockLines.push(cur);
+      const trimmed = cur.trim();
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
+        closed = true;
+        i += 1;
+        break;
+      }
+      bodyLines.push(cur);
+      i += 1;
+    }
+    const parsed = closed ? parseAnalysisBlock(blockLines.join("\n"), bodyLines.join("\n")) : null;
+    if (!parsed) {
+      out.push(...blockLines);
+      continue;
+    }
+    const fmt = (v: number | string | null | undefined) =>
+      v === null || v === undefined ? "缺测" : typeof v === "number" ? v.toLocaleString("zh-CN") : v;
+    if (parsed.metrics.length) {
+      out.push("**核心指标**");
+      for (const m of parsed.metrics) {
+        const val = `${fmt(m.value)}${m.unit && m.value !== null ? m.unit : ""}`;
+        out.push(`- ${m.label}：${val}${m.change && m.value !== null ? `（${m.change}）` : ""}`);
+      }
+      out.push("");
+    }
+    if (parsed.chart) {
+      const c = parsed.chart;
+      const unit = c.unit ? `（${c.unit}）` : "";
+      const first = c.dimension ?? "项目";
+      const hasPrev = c.points.some(p => p.previous !== undefined) || c.total?.previous !== undefined;
+      out.push(`**${c.title}**${c.unit ? `（单位：${c.unit}）` : ""}`);
+      const all = c.total ? [...c.points, c.total] : c.points;
+      if (hasPrev) {
+        out.push(`| ${first} | ${(c.previousLabel ?? "上期") + unit} | ${(c.currentLabel ?? "本期") + unit} | ${c.changeLabel ?? "变动"} |`);
+        out.push("| --- | --- | --- | --- |");
+        for (const p of all) {
+          out.push(`| ${p.label} | ${fmt(p.previous ?? null)} | ${fmt(p.value)} | ${changeOf(p) ?? "—"} |`);
+        }
+      } else {
+        out.push(`| ${first} | ${(c.currentLabel ?? c.title) + unit} |`);
+        out.push("| --- | --- |");
+        for (const p of all) {
+          out.push(`| ${p.label} | ${fmt(p.value)} |`);
+        }
+      }
+      out.push("");
+    }
+    const meta = [
+      parsed.source ? `来源：${parsed.source}` : "",
+      parsed.version ? `版本：${parsed.version}` : "",
+      parsed.asOf ? `截至：${parsed.asOf}` : "",
+      parsed.filters ? `筛选：${parsed.filters}` : "",
+    ].filter(Boolean);
+    if (meta.length) {
+      out.push(`> ${meta.join(" · ")}`);
+      out.push("");
+    }
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function parseNumber(s: string): number | null | undefined {

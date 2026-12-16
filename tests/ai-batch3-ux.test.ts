@@ -90,4 +90,66 @@ describe("Batch 3 AI UX helpers", () => {
     assert.equal(nonSummary.length, 4);
     assert.equal(pickChartLabelColumn(columns, nonSummary, [2, 3]), 1); // 店铺 (index 1), not 平台 (index 0)
   });
+
+  it("strips summary rows from analysis chart points and formats readable markdown for copy/export", async () => {
+    const { parse, renderAnalysisFencesToReadableMarkdown } = await import("../lib/ai/codex-analysis");
+    const raw = JSON.stringify({
+      metrics: [{ label: "总净销售额", value: 356000, unit: "元", change: "同比 +12.5%" }],
+      chart: {
+        type: "rank",
+        title: "店铺净销售额排行",
+        unit: "元",
+        dimension: "店铺",
+        points: [
+          { label: "志高商用设备旗舰店", value: 192882 },
+          { label: "志高切肉机旗舰店", value: 163118 },
+          { label: "合计", value: 356000 },
+        ],
+      },
+      source: "销售事实表",
+      asOf: "2026-12-15",
+    });
+    const parsed = parse(raw);
+    assert.ok(parsed?.chart);
+    assert.equal(parsed.chart.points.length, 2);
+    assert.equal(parsed.chart.total?.label, "合计");
+    assert.equal(parsed.chart.total?.value, 356000);
+
+    const readable = renderAnalysisFencesToReadableMarkdown(`简短结论如下。\n\n\`\`\`analysis\n${raw}\n\`\`\``);
+    assert.ok(!readable.includes("```analysis"));
+    assert.ok(readable.includes("总净销售额：356,000元（同比 +12.5%）"));
+    assert.ok(readable.includes("| 志高商用设备旗舰店 | 192,882 |"));
+    assert.ok(readable.includes("| 合计 | 356,000 |"));
+  });
+
+  it("visibleAiMarkdown isolates closed fenced code blocks containing ** and backticks", async () => {
+    const { visibleAiMarkdown } = await import("../lib/ai/stream-markdown");
+    const partialText = "```python\nx = a ** 2\n```\n普通正文正在输出";
+    const rendered = visibleAiMarkdown(partialText, true);
+    assert.equal(rendered, partialText);
+    const fourTick = "````markdown\n# 标题";
+    assert.equal(visibleAiMarkdown(fourTick, true), "````markdown\n# 标题\n````");
+  });
+
+  it("converts plain/comma numeric strings to Excel numeric cells while preserving CSV formula safety", () => {
+    const bytes = buildExcelWorkbookBytes(["商品", "金额(元)", "SKU"], [["制冰机", "12,345.67", "10008945123456"]]);
+    const wb = XLSX.read(bytes, { type: "array" });
+    const sheet = wb.Sheets[wb.SheetNames[0]!]!;
+    assert.equal(sheet.B2?.t, "n");
+    assert.equal(sheet.B2?.v, 12345.67);
+    assert.equal(sheet.C2?.t, "s");
+
+    const csv = buildCsvContent(["指标", "变动"], [["公式注入", " =1+1"], ["同比", "+15.2%"]]);
+    assert.ok(csv.includes("' =1+1"));
+    assert.ok(csv.includes("同比,+15.2%"));
+  });
+
+  it("parseCanvasNumber handles 台/人/次 units and rejects malformed compound text", async () => {
+    const { parseCanvasNumber } = await import("../app/ai-artifact-canvas");
+    assert.equal(parseCanvasNumber("100台"), 100);
+    assert.equal(parseCanvasNumber("12.5万台"), 125000);
+    assert.equal(parseCanvasNumber("¥1,234.50元"), 1234.5);
+    assert.equal(parseCanvasNumber("12万500元"), null);
+    assert.equal(parseCanvasNumber("¥199 ¥299"), null);
+  });
 });

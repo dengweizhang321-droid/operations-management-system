@@ -92,8 +92,8 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   const [pins, setPins] = useState<string[]>([]);
   const [renamingKey, setRenamingKey] = useState<string>("");
   const [renameDraft, setRenameDraft] = useState<string>("");
-  const [previewAgentEntries, setPreviewAgentEntries] = useState<{ id: string; title: string; updatedAt?: string; status?: string }[]>([]);
-  const lastSearchRef = useRef("");
+  const [previewAgentEntries, setPreviewAgentEntries] = useState<{ id: string; title: string; updatedAt?: string; status?: string; badge?: string }[]>([]);
+  const lastSearchByModeRef = useRef<Record<ConversationMode, string>>({ chat: "", agent: "" });
   const email = currentUser?.email ?? "anonymous";
   const agentRegistered = Boolean(registered.agent);
   useEffect(() => {
@@ -101,12 +101,18 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
     const controller = new AbortController();
     void fetch("/api/ai/pi/sessions?limit=30", { cache: "no-store", signal: controller.signal })
       .then(async (res) => (res.ok ? await res.json().catch(() => null) : null))
-      .then((payload: { items?: { id: string; title?: string; updatedAt?: string; status?: string; latestOperationStatus?: string; retired?: boolean }[] } | null) => {
+      .then((payload: { items?: { id: string; title?: string; engine?: string; updatedAt?: string; status?: string; latestOperationStatus?: string; retired?: boolean }[] } | null) => {
         if (controller.signal.aborted || !Array.isArray(payload?.items)) return;
-        const statusMap: Record<string, string> = { file_failed: "文件校验失败", file_pending: "正在校验文件", idle: "就绪", active: "就绪", queued: "排队中", running: "执行中", succeeded: "已完成", failed: "失败", canceled: "已停止", frozen: "已冻结", unknown: "结果待核实" };
+        const statusMap: Record<string, string> = {
+          file_failed: "文件校验失败", file_pending: "正在校验文件", idle: "就绪", active: "就绪",
+          queued: "排队中", running: "执行中", succeeded: "已完成", completed: "已完成",
+          failed: "失败", canceled: "已停止", cancelled: "已停止", aborted: "已中止",
+          aborting: "正在停止", canceling: "正在停止", frozen: "已冻结", revoked: "已撤回", unknown: "结果待核实",
+        };
         setPreviewAgentEntries(payload.items.map(item => ({
           id: item.id,
           title: item.title || "新对话",
+          badge: item.engine === "codex" ? "Codex" : undefined,
           updatedAt: item.updatedAt,
           status: item.retired ? "已退役·只读" : statusMap[item.latestOperationStatus ?? item.status ?? ""] ?? item.latestOperationStatus ?? item.status,
         })));
@@ -141,13 +147,19 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   });
   useEffect(() => {
     const trimmed = query.trim();
-    if (trimmed === lastSearchRef.current) return;
+    const pendingModes = (["chat", "agent"] as const).filter(
+      key => Boolean(registered[key]?.read().onSearch) && lastSearchByModeRef.current[key] !== trimmed,
+    );
+    if (!pendingModes.length) return;
+    const delay = pendingModes.every(key => lastSearchByModeRef.current[key] === "" && trimmed !== "") &&
+      (["chat", "agent"] as const).some(key => lastSearchByModeRef.current[key] === trimmed)
+      ? 0 : 320;
     const timer = window.setTimeout(() => {
-      lastSearchRef.current = trimmed;
-      (["chat", "agent"] as const).forEach(key => {
+      pendingModes.forEach(key => {
+        lastSearchByModeRef.current[key] = trimmed;
         registered[key]?.read().onSearch?.(trimmed);
       });
-    }, 320);
+    }, delay);
     return () => window.clearTimeout(timer);
   }, [query, registered]);
 
@@ -169,7 +181,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   const trimmedQuery = query.trim();
   // When server-side search has already returned matching conversations (including message-body matches),
   // avoid re-filtering chat entries by title only, which would drop valid body-matched conversations.
-  const serverSearched = trimmedQuery !== "" && trimmedQuery === lastSearchRef.current;
+  const serverSearched = trimmedQuery !== "" && trimmedQuery === lastSearchByModeRef.current.chat;
   const filtered = entries.filter(entry =>
     !trimmedQuery
     || (serverSearched && entry.mode === "chat" && Boolean(registered.chat?.read().onSearch))

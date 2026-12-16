@@ -6,6 +6,7 @@ import { InteractiveDonutChart, type DonutSlice } from "./ui/charts/InteractiveD
 import { chartColorAt } from "./ui/charts/chart-utils";
 import AiMarkdown from "./ai-markdown";
 import type { AnalysisOptions } from "./ai-codex-analysis";
+import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import { buildCsvContent, buildExcelWorkbookBytes, isSummaryTableRow, pickChartLabelColumn } from "@/lib/ai/ux-helpers";
 
 const REPORT_CANVAS_ANALYSIS: AnalysisOptions = { allowLocalExport: true };
@@ -27,19 +28,22 @@ export type CanvasPayload =
   | { kind: "report"; title: string; content: string; createdAt?: string }
   | { kind: "table"; artifact: CanvasTableArtifact };
 
+const NON_METRIC_COL_RE = /^(?:排名|序号|名次|rank|no\.?|#|id|sku|spu|商品id|商品编码|货品编号|编码|代码|货号|条码|计划id|年份|月份|日期|周次|周期)$/i;
+const NON_ADDITIVE_METRIC_RE = /(?:率|占比|份额|roi|roas|均价|客单|单价|天数|周转|指数|排名|同比|环比|增幅|变动|变化)/i;
+
 export function parseCanvasNumber(cell: CanvasArtifactCell | undefined): number | null {
   if (typeof cell === "number" && Number.isFinite(cell)) return cell;
   if (typeof cell === "string") {
     const trimmed = cell.trim();
     if (!trimmed) return null;
-    let multiplier = 1;
-    if (/亿(?:元|件|单)?$/.test(trimmed)) multiplier = 1e8;
-    else if (/万(?:元|件|单)?$/.test(trimmed)) multiplier = 1e4;
-    else if (/千(?:元|件|单)?$/.test(trimmed)) multiplier = 1e3;
-    const cleaned = trimmed.replace(/[,¥￥%\s元亿万千件单]/g, "");
-    if (!cleaned) return null;
-    const parsed = Number(cleaned);
-    return Number.isFinite(parsed) ? parsed * multiplier : null;
+    const match = /^([+-]?)\s*[¥￥]?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:(亿|万|千))?\s*(?:元|件|单|台|套|笔|人|次|%)?$/.exec(trimmed);
+    if (!match) return null;
+    const sign = match[1] === "-" ? -1 : 1;
+    const rawNum = Number(match[2]!.replaceAll(",", ""));
+    if (!Number.isFinite(rawNum)) return null;
+    const unit = match[3];
+    const multiplier = unit === "亿" ? 1e8 : unit === "万" ? 1e4 : unit === "千" ? 1e3 : 1;
+    return sign * rawNum * multiplier;
   }
   return null;
 }
@@ -65,7 +69,7 @@ function renderInlineMarkdownToHtml(text: string): string {
 }
 
 export function renderMarkdownReportBodyHtml(markdown: string): string {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const lines = renderAnalysisFencesToReadableMarkdown(markdown).replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];
   let i = 0;
   while (i < lines.length) {
@@ -178,6 +182,8 @@ export default function AiArtifactCanvas({
     const numericCols: number[] = [];
     let labelCol = 0;
     for (let colIdx = 0; colIdx < columns.length; colIdx += 1) {
+      const header = String(columns[colIdx] ?? "").trim();
+      if (NON_METRIC_COL_RE.test(header)) continue;
       let numCount = 0;
       let nonEmpty = 0;
       for (const row of rows.slice(0, 50)) {
@@ -206,7 +212,6 @@ export default function AiArtifactCanvas({
     const donutSlices: DonutSlice[] = [];
     if (metricCol >= 0) {
       const sample = effectiveRows.slice(0, 24);
-      let positiveTotal = 0;
       sample.forEach((row, index) => {
         const num = toNumber(row[metricCol]);
         if (num === null) return;
@@ -218,13 +223,16 @@ export default function AiArtifactCanvas({
           tooltipTitle: label,
           tooltipValue: formatNum(num),
         });
-        if (num > 0) positiveTotal += num;
       });
-      const positiveRows = sample.filter((row) => {
-        const n = toNumber(row[metricCol]);
-        return n !== null && n > 0;
-      });
-      const donutTotal = positiveTotal;
+      const metricHeader = String(columns[metricCol] ?? "").trim();
+      const allowDonut = !payload.artifact.truncated && !NON_ADDITIVE_METRIC_RE.test(metricHeader);
+      const positiveRows = allowDonut
+        ? effectiveRows.filter((row) => {
+            const n = toNumber(row[metricCol]);
+            return n !== null && n > 0;
+          })
+        : [];
+      const donutTotal = positiveRows.reduce((acc, row) => acc + (toNumber(row[metricCol]) ?? 0), 0);
       const topRows = positiveRows.slice(0, 10);
       topRows.forEach((row, index) => {
         const num = toNumber(row[metricCol])!;
@@ -270,7 +278,7 @@ export default function AiArtifactCanvas({
   const copyReport = async () => {
     if (payload.kind !== "report") return;
     try {
-      await navigator.clipboard.writeText(payload.content);
+      await navigator.clipboard.writeText(renderAnalysisFencesToReadableMarkdown(payload.content));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch { /* ignore */ }
@@ -316,7 +324,7 @@ export default function AiArtifactCanvas({
           {payload.kind === "report" ? (
             <>
               <button type="button" className="ai-workbench-text" onClick={() => void copyReport()}>{copied ? "已复制" : "复制"}</button>
-              <button type="button" className="ai-workbench-text" onClick={() => downloadBlob(payload.content, `${(payload.title || "报告").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40)}.md`, "text/markdown; charset=utf-8")}>导出 MD</button>
+              <button type="button" className="ai-workbench-text" onClick={() => downloadBlob(renderAnalysisFencesToReadableMarkdown(payload.content), `${(payload.title || "报告").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40)}.md`, "text/markdown; charset=utf-8")}>导出 MD</button>
               <button type="button" className="ai-workbench-text" onClick={exportReportHtml}>导出 HTML</button>
             </>
           ) : (
@@ -404,7 +412,7 @@ export default function AiArtifactCanvas({
             <div className="ai-artifact-table-wrap">
               <table>
                 <thead>
-                  <tr>{payload.artifact.columns.map((col) => <th key={col} scope="col">{col}</th>)}</tr>
+                  <tr>{payload.artifact.columns.map((col, colIdx) => <th key={`${col}-${colIdx}`} scope="col">{col}</th>)}</tr>
                 </thead>
                 <tbody>
                   {payload.artifact.rows.map((row, rIdx) => (

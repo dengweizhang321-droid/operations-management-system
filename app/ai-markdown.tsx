@@ -229,7 +229,9 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
                     : parseAnalysisBlock(content.slice(start,end), extractText(codeProps.children));
                   if (data) return <Analysis data={data} {...analysis}/>;
                 }
-                if (analysis) return <details className="cx-analysis-error">
+                if (analysis) return analysis.truncated ? (
+                  <span className="ai-workbench-stage" role="status">历史消息较长，点击下方「展开完整回复」后展示图表。</span>
+                ) : <details className="cx-analysis-error">
                   <summary>分析数据格式不完整，查看原文</summary>
                   <CodeBlock className={codeProps.className}>{codeProps.children}</CodeBlock>
                 </details>;

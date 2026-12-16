@@ -279,8 +279,9 @@
 .ai-unified-chat .ai-workbench-message-actions .ai-workbench-text { padding:3px 7px; border-radius:6px; font-size:11.5px; gap:4px; }
 .ai-unified-chat .ai-workbench-message-actions time { margin-left:auto; font-size:11px; color:var(--color-text-muted); }
 
-/* Lightweight execution metadata popover anchored above message actions */
+/* Lightweight execution metadata popover anchored above message actions (flips below on top messages) */
 .ai-exec-pop { position:absolute; left:0; bottom:calc(100% + 6px); width:min(320px,calc(100vw - 40px)); padding:11px 13px; border:1px solid #d2ddd6; border-radius:12px; background:#fff; box-shadow:0 12px 32px rgba(20,36,26,.14); z-index:45; font-size:12px; color:var(--color-text-primary); }
+.ai-exec-pop.is-below { bottom:auto; top:calc(100% + 6px); }
 .ai-exec-pop h5 { margin:0 0 8px; font-size:12px; font-weight:600; color:var(--color-text-secondary); }
 .ai-exec-pop dl { display:grid; gap:5px; margin:0; }
 .ai-exec-pop dl>div { display:flex; justify-content:space-between; gap:12px; }
@@ -288,9 +289,10 @@
 .ai-exec-pop dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; color:var(--color-text-primary); }
 .ai-exec-pop small { display:block; margin-top:8px; padding-top:7px; border-top:1px solid #edf2ee; font-size:11px; line-height:1.5; color:var(--color-text-muted); }
 
-/* Blank-state centered hero + starter chips (strictly shown only on newly created blank conversations) */
-.ai-unified-chat .ai-workbench-conversation.is-empty-centered { justify-content:center; }
-.ai-unified-chat .ai-workbench-conversation.is-empty-centered .ai-workbench-scroll { flex:0 1 auto; overflow:visible; }
+/* Blank-state centered hero + starter chips (safe scroll when tall drafts/images overflow) */
+.ai-unified-chat .ai-workbench-conversation.is-empty-centered { justify-content:flex-start; overflow-y:auto; }
+.ai-unified-chat .ai-workbench-conversation.is-empty-centered .ai-workbench-scroll { flex:0 0 auto; overflow:visible; margin-top:auto; }
+.ai-unified-chat .ai-workbench-conversation.is-empty-centered .ai-conversation-composer { margin-bottom:auto; }
 .ai-unified-chat .ai-workbench-empty.ai-empty-hero { padding:12px 16px 18px; }
 .ai-unified-chat .ai-workbench-empty.ai-empty-hero>.ai-workbench-brand { width:40px; height:40px; border-radius:12px; margin-bottom:12px; background:linear-gradient(145deg,#2d4c3a,#3e6c51); color:#d6f2e2; box-shadow:0 8px 20px rgba(41,63,50,.16); }
 .ai-unified-chat .ai-workbench-empty.ai-empty-hero>.ai-workbench-brand svg { width:20px; height:20px; }
@@ -975,7 +977,7 @@
     inset: 12px;
     width: auto;
     min-width: 0;
-    z-index: 40;
+    z-index: 70;
     border-radius: 14px;
     box-shadow: 0 18px 48px rgba(17, 36, 25, 0.28);
   }
