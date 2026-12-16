@@ -33,6 +33,8 @@ class AiSkillCandidate(models.Model):
     schema_digest = models.TextField()
     #: Which confirmed corrections the distillation was allowed to read.
     feedback_ids_json = models.TextField(default="[]")
+    #: Phase 3-C (Distillation 2.0): deterministic scripts/references bundled with the candidate.
+    attached_files_json = models.TextField(default="[]")
     #: Recommendations the report never executed stay flagged here too: an
     #: approved candidate is an approved method, not a validated outcome.
     unverified_count = models.PositiveIntegerField(default=0)

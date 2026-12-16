@@ -1,0 +1,559 @@
+"""Full Agent Skill package management, .zip import/export, .agents/skills sync and container materialization."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import mimetypes
+import re
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from django.db import transaction
+from django.utils import timezone
+
+from .candidate_models import AiSkillCandidate
+from .policy import AiError, canonical, current_principal, fields, identifier, text, uid
+from .skill_package_models import AiSkillPackage, AiSkillPackageFile
+
+MAX_PACKAGE_FILES = 120
+MAX_PACKAGE_TOTAL_BYTES = 12 * 1024 * 1024
+MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024
+FORBIDDEN_PATH_PARTS = frozenset({".git", ".pi", "node_modules", "__pycache__", "extensions", "routes"})
+ALLOWED_SUFFIX_ROLE = {
+    ".md": "reference",
+    ".txt": "reference",
+    ".pdf": "reference",
+    ".py": "script",
+    ".sh": "script",
+    ".mjs": "script",
+    ".js": "script",
+    ".json": "data",
+    ".csv": "data",
+    ".tsv": "data",
+    ".yaml": "data",
+    ".yml": "data",
+    ".xlsx": "template",
+    ".docx": "template",
+    ".pptx": "template",
+    ".html": "template",
+    ".png": "asset",
+    ".jpg": "asset",
+    ".jpeg": "asset",
+    ".webp": "asset",
+    ".svg": "asset",
+}
+TEXT_SUFFIXES = frozenset({".md", ".txt", ".py", ".sh", ".mjs", ".js", ".json", ".csv", ".tsv", ".yaml", ".yml", ".html", ".svg"})
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def parse_skill_frontmatter(md_text: str) -> tuple[dict[str, Any], str]:
+    """Parse standard Agent Skills YAML frontmatter (supports multi-line folded/literal descriptions)."""
+    cleaned = (md_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not cleaned.startswith("---\n"):
+        return {}, cleaned
+    end_idx = cleaned.find("\n---", 4)
+    if end_idx == -1:
+        return {}, cleaned
+    header_block = cleaned[4:end_idx]
+    body = cleaned[end_idx + 4 :].lstrip("\n")
+    meta: dict[str, Any] = {}
+    lines = header_block.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val in (">", "|", ">-", "|-"):
+            block_lines: list[str] = []
+            i += 1
+            while i < len(lines) and (lines[i].startswith("  ") or lines[i].startswith("\t") or not lines[i].strip()):
+                block_lines.append(lines[i].strip())
+                i += 1
+            joiner = "\n" if val.startswith("|") else " "
+            meta[key] = joiner.join(ln for ln in block_lines if ln).strip()
+            continue
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        meta[key] = val
+        i += 1
+    return meta, body
+
+
+def _normalize_slug(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower()).strip("-_")
+    if not SLUG_RE.fullmatch(slug):
+        raise AiError("技能包标识 slug 须为 2–64 位小写字母、数字、连字符或下划线")
+    return slug
+
+
+def _validate_rel_path(rel: str) -> tuple[str, str, bool]:
+    norm = rel.replace("\\", "/").strip("/")
+    if not norm or norm.startswith("/") or ".." in Path(norm).parts:
+        raise AiError(f"技能包包含不安全路径：{rel}", "invalid_skill_package", 400)
+    parts = Path(norm).parts
+    if any(p in FORBIDDEN_PATH_PARTS or p.startswith(".") for p in parts):
+        raise AiError(f"技能包包含禁止目录或隐藏文件：{norm}", "invalid_skill_package", 400)
+    suffix = Path(norm).suffix.lower()
+    if suffix not in ALLOWED_SUFFIX_ROLE:
+        raise AiError(f"技能包包含不受支持的文件类型：{norm}", "invalid_skill_package", 400)
+    role = "instructions" if norm == "SKILL.md" else ALLOWED_SUFFIX_ROLE[suffix]
+    return norm, role, suffix in TEXT_SUFFIXES
+
+
+def _compute_package_digest(entries: list[dict[str, Any]]) -> str:
+    ordered = sorted(
+        [{"path": e["relativePath"], "sha256": e["sha256"], "sizeBytes": e["sizeBytes"]} for e in entries],
+        key=lambda item: item["path"],
+    )
+    return hashlib.sha256(canonical(ordered).encode("utf-8")).hexdigest()
+
+
+def _extract_entries_from_zip(zip_bytes: bytes) -> dict[str, Any]:
+    if not zip_bytes or not zip_bytes.startswith(b"PK\x03\x04"):
+        raise AiError("上传文件不是有效的 .zip 技能包", "invalid_skill_package", 400)
+    if len(zip_bytes) > MAX_PACKAGE_TOTAL_BYTES:
+        raise AiError("技能包体积超过 12 MiB 上限", "payload_too_large", 413)
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
+    except zipfile.BadZipFile as error:
+        raise AiError("技能包 ZIP 损坏", "invalid_skill_package", 400) from error
+
+    with zf:
+        raw_members = [
+            info for info in zf.infolist()
+            if not info.is_dir() and not info.filename.startswith("__MACOSX/") and not Path(info.filename).name.startswith("._")
+        ]
+        if not raw_members:
+            raise AiError("技能包为空", "invalid_skill_package", 400)
+        if len(raw_members) > MAX_PACKAGE_FILES:
+            raise AiError(f"技能包文件数超过上限（{MAX_PACKAGE_FILES}）", "payload_too_large", 413)
+
+        # Strip optional single top-level folder prefix (e.g. my-skill/SKILL.md -> SKILL.md)
+        top_dirs = {Path(info.filename).parts[0] for info in raw_members if len(Path(info.filename).parts) > 1}
+        all_nested = all(len(Path(info.filename).parts) > 1 for info in raw_members)
+        strip_prefix = next(iter(top_dirs)) + "/" if (all_nested and len(top_dirs) == 1) else ""
+
+        entries: list[dict[str, Any]] = []
+        total_bytes = 0
+        for info in raw_members:
+            rel_raw = info.filename[len(strip_prefix):] if strip_prefix and info.filename.startswith(strip_prefix) else info.filename
+            rel_path, role, is_text = _validate_rel_path(rel_raw)
+            if info.file_size > MAX_SINGLE_FILE_BYTES:
+                raise AiError(f"单文件超过 2 MiB 上限：{rel_path}", "payload_too_large", 413)
+            data = zf.read(info)
+            total_bytes += len(data)
+            if total_bytes > MAX_PACKAGE_TOTAL_BYTES:
+                raise AiError("技能包解压总大小超过 12 MiB 上限", "payload_too_large", 413)
+            mime = mimetypes.guess_type(rel_path)[0] or ("text/plain" if is_text else "application/octet-stream")
+            entries.append({
+                "relativePath": rel_path,
+                "fileRole": role,
+                "mimeType": mime,
+                "isText": is_text,
+                "contentText": data.decode("utf-8", errors="replace") if is_text else "",
+                "contentBytesB64": "" if is_text else base64.b64encode(data).decode("ascii"),
+                "sizeBytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            })
+
+    skill_md = next((e for e in entries if e["relativePath"] == "SKILL.md"), None)
+    if skill_md is None:
+        raise AiError("技能包根目录必须包含 SKILL.md", "invalid_skill_package", 400)
+    meta, _ = parse_skill_frontmatter(skill_md["contentText"])
+    slug_guess = meta.get("name") or strip_prefix.strip("/") or "custom-skill"
+    slug = _normalize_slug(slug_guess)
+    name = str(meta.get("name") or slug)[:160]
+    description = str(meta.get("description") or "")[:2000]
+    return {
+        "slug": slug,
+        "name": name,
+        "description": description,
+        "frontmatter": meta,
+        "contentSha256": _compute_package_digest(entries),
+        "totalBytes": total_bytes,
+        "entries": entries,
+    }
+
+
+def preview_zip_import(zip_bytes: bytes) -> dict[str, Any]:
+    parsed = _extract_entries_from_zip(zip_bytes)
+    existing = AiSkillPackage.objects.filter(slug=parsed["slug"]).first()
+    return {
+        "slug": parsed["slug"],
+        "name": parsed["name"],
+        "description": parsed["description"],
+        "frontmatter": parsed["frontmatter"],
+        "contentSha256": parsed["contentSha256"],
+        "totalBytes": parsed["totalBytes"],
+        "fileCount": len(parsed["entries"]),
+        "files": [
+            {"relativePath": e["relativePath"], "fileRole": e["fileRole"], "sizeBytes": e["sizeBytes"], "sha256": e["sha256"]}
+            for e in parsed["entries"]
+        ],
+        "conflict": bool(existing),
+        "existingVersion": existing.version if existing else None,
+        "unchanged": bool(existing and existing.content_sha256 == parsed["contentSha256"]),
+    }
+
+
+@transaction.atomic
+def _upsert_package(parsed: dict[str, Any], *, source_kind: str, source_path: str, actor_email: str, overwrite: bool = True) -> tuple[AiSkillPackage, str]:
+    now = timezone.now()
+    existing = AiSkillPackage.objects.select_for_update().filter(slug=parsed["slug"]).first()
+    if existing:
+        if not overwrite:
+            raise AiError(f"技能包 {parsed['slug']} 已存在，请确认覆盖导入", "conflict", 409)
+        if existing.content_sha256 == parsed["contentSha256"] and existing.source_kind == source_kind:
+            return existing, "unchanged"
+        existing.name = parsed["name"]
+        existing.description = parsed["description"]
+        existing.version += 1
+        existing.source_kind = source_kind
+        existing.source_path = source_path
+        existing.frontmatter_json = canonical(parsed["frontmatter"])
+        existing.content_sha256 = parsed["contentSha256"]
+        existing.updated_at = now
+        existing.save()
+        pkg = existing
+        pkg.files.all().delete()
+        outcome = "updated"
+    else:
+        pkg = AiSkillPackage.objects.create(
+            id=uid("ai-skill-pkg"),
+            slug=parsed["slug"],
+            name=parsed["name"],
+            description=parsed["description"],
+            version=1,
+            source_kind=source_kind,
+            source_path=source_path,
+            frontmatter_json=canonical(parsed["frontmatter"]),
+            enabled=True,
+            content_sha256=parsed["contentSha256"],
+            created_by=actor_email,
+            created_at=now,
+            updated_at=now,
+        )
+        outcome = "created"
+
+    AiSkillPackageFile.objects.bulk_create([
+        AiSkillPackageFile(
+            id=uid("ai-skill-file"),
+            package=pkg,
+            relative_path=e["relativePath"],
+            file_role=e["fileRole"],
+            mime_type=e["mimeType"],
+            content_text=e["contentText"],
+            content_bytes_b64=e["contentBytesB64"],
+            size_bytes=e["sizeBytes"],
+            sha256=e["sha256"],
+            updated_at=now,
+        )
+        for e in parsed["entries"]
+    ])
+    return pkg, outcome
+
+
+def commit_zip_import(zip_bytes: bytes, principal, *, overwrite: bool = False) -> dict[str, Any]:
+    current_principal(principal, write=True, admin=True)
+    parsed = _extract_entries_from_zip(zip_bytes)
+    pkg, outcome = _upsert_package(
+        parsed,
+        source_kind="zip_import",
+        source_path="web:zip_upload",
+        actor_email=principal.email.lower(),
+        overwrite=overwrite,
+    )
+    return {"outcome": outcome, "item": package_record(pkg, include_files=True)}
+
+
+def export_skill_zip(pkg_id_or_slug: str) -> tuple[str, bytes]:
+    pkg = (
+        AiSkillPackage.objects.filter(id=pkg_id_or_slug).first()
+        or AiSkillPackage.objects.filter(slug=pkg_id_or_slug).first()
+    )
+    if not pkg:
+        raise AiError("技能包不存在", "not_found", 404)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in pkg.files.order_by("relative_path"):
+            raw = base64.b64decode(f.content_bytes_b64) if f.content_bytes_b64 else f.content_text.encode("utf-8")
+            zf.writestr(f"{pkg.slug}/{f.relative_path}", raw)
+    return f"{pkg.slug}-v{pkg.version}.zip", buf.getvalue()
+
+
+def _read_local_skill_dir(skill_dir: Path) -> dict[str, Any]:
+    entries: list[dict[str, Any]] = []
+    total_bytes = 0
+    for path in sorted(skill_dir.rglob("*"), key=lambda p: p.relative_to(skill_dir).as_posix()):
+        if path.is_dir() or path.is_symlink():
+            continue
+        rel_str = path.relative_to(skill_dir).as_posix()
+        try:
+            rel_path, role, is_text = _validate_rel_path(rel_str)
+        except AiError:
+            continue
+        data = path.read_bytes()
+        if len(data) > MAX_SINGLE_FILE_BYTES:
+            continue
+        total_bytes += len(data)
+        if total_bytes > MAX_PACKAGE_TOTAL_BYTES:
+            break
+        mime = mimetypes.guess_type(rel_path)[0] or ("text/plain" if is_text else "application/octet-stream")
+        entries.append({
+            "relativePath": rel_path,
+            "fileRole": role,
+            "mimeType": mime,
+            "isText": is_text,
+            "contentText": data.decode("utf-8", errors="replace") if is_text else "",
+            "contentBytesB64": "" if is_text else base64.b64encode(data).decode("ascii"),
+            "sizeBytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    skill_md = next((e for e in entries if e["relativePath"] == "SKILL.md"), None)
+    if not skill_md:
+        raise AiError(f"本地技能目录缺少 SKILL.md：{skill_dir.name}", "invalid_skill_package", 400)
+    meta, _ = parse_skill_frontmatter(skill_md["contentText"])
+    slug = _normalize_slug(skill_dir.name)
+    return {
+        "slug": slug,
+        "name": str(meta.get("name") or slug)[:160],
+        "description": str(meta.get("description") or "")[:2000],
+        "frontmatter": meta,
+        "contentSha256": _compute_package_digest(entries),
+        "totalBytes": total_bytes,
+        "entries": entries,
+    }
+
+
+def sync_local_skills(
+    *,
+    repo_root: Path | None = None,
+    actor_email: str = "system@local-sync",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Single-source sync of repository .agents/skills/* into AiSkillPackage."""
+    root = (repo_root or REPO_ROOT) / ".agents" / "skills"
+    if not root.is_dir():
+        return {"root": str(root), "found": 0, "created": 0, "updated": 0, "unchanged": 0, "items": []}
+    results = []
+    counts = {"created": 0, "updated": 0, "unchanged": 0}
+    for directory in sorted(root.iterdir(), key=lambda p: p.name):
+        if not directory.is_dir() or directory.name.startswith(".") or not (directory / "SKILL.md").is_file():
+            continue
+        parsed = _read_local_skill_dir(directory)
+        if dry_run:
+            existing = AiSkillPackage.objects.filter(slug=parsed["slug"]).first()
+            outcome = (
+                "unchanged"
+                if existing and existing.content_sha256 == parsed["contentSha256"]
+                else ("updated" if existing else "created")
+            )
+            counts[outcome] += 1
+            results.append({"slug": parsed["slug"], "name": parsed["name"], "files": len(parsed["entries"]), "outcome": outcome})
+        else:
+            pkg, outcome = _upsert_package(
+                parsed,
+                source_kind="local_sync",
+                source_path=f".agents/skills/{directory.name}",
+                actor_email=actor_email,
+                overwrite=True,
+            )
+            counts[outcome] += 1
+            results.append({"id": pkg.id, "slug": pkg.slug, "name": pkg.name, "version": pkg.version, "files": len(parsed["entries"]), "outcome": outcome})
+    return {
+        "root": str(root),
+        "dryRun": dry_run,
+        "found": len(results),
+        **counts,
+        "items": results,
+    }
+
+
+def materialize_enabled_packages(target_dir: Path) -> dict[str, Any]:
+    """Write all enabled AiSkillPackage rows into target_dir with a deterministic SHA-256 manifest."""
+    target = Path(target_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    manifest_skills = []
+    for pkg in AiSkillPackage.objects.filter(enabled=True).prefetch_related("files").order_by("slug"):
+        pkg_dir = target / pkg.slug
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        resources = []
+        for f in pkg.files.order_by("relative_path"):
+            out_file = (pkg_dir / f.relative_path).resolve()
+            if not out_file.is_relative_to(pkg_dir.resolve()):
+                continue
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            raw = base64.b64decode(f.content_bytes_b64) if f.content_bytes_b64 else f.content_text.encode("utf-8")
+            out_file.write_bytes(raw)
+            resources.append({"path": f.relative_path, "type": f.file_role, "sha256": f.sha256, "sizeBytes": f.size_bytes})
+        manifest_skills.append({
+            "id": pkg.slug,
+            "name": pkg.name,
+            "version": pkg.version,
+            "sourceKind": pkg.source_kind,
+            "sha256": pkg.content_sha256,
+            "resources": resources,
+        })
+    manifest = {"schemaVersion": 2, "packageCount": len(manifest_skills), "skills": manifest_skills}
+    (target / "manifest.json").write_text(canonical(manifest), encoding="utf-8")
+    return manifest
+
+
+def publish_candidate_to_package(candidate_id: str, principal, *, slug: str = "") -> dict[str, Any]:
+    """Phase 3-C (Distillation 2.0): publish an approved AiSkillCandidate + its scripts/references to AiSkillPackage."""
+    current_principal(principal, write=True, admin=True)
+    cand = AiSkillCandidate.objects.filter(id=identifier(candidate_id, "candidateId")).first()
+    if not cand:
+        raise AiError("技能候选不存在", "not_found", 404)
+    if cand.status != "approved":
+        raise AiError("仅已审核批准（approved）的技能候选可发布为技能包", "conflict", 409)
+    try:
+        content = json.loads(cand.content_json)
+        attached = json.loads(cand.attached_files_json or "[]")
+    except ValueError as error:
+        raise AiError("技能候选内容损坏", "invalid_skill_package", 400) from error
+
+    title = str(content.get("name") or content.get("title") or f"distilled-{cand.id[-8:]}")[:120]
+    description = str(content.get("summary") or content.get("description") or "由已审核任务提炼生成的技能包")[:500]
+    resolved_slug = _normalize_slug(slug or content.get("slug") or f"distilled-{cand.id[-8:]}")
+    body_md = str(content.get("instructions") or content.get("body") or json.dumps(content, ensure_ascii=False, indent=2))
+    skill_md_text = f"---\nname: {resolved_slug}\ndescription: >\n  {description}\n---\n\n# {title}\n\n{body_md}\n"
+    entries: list[dict[str, Any]] = [{
+        "relativePath": "SKILL.md",
+        "fileRole": "instructions",
+        "mimeType": "text/markdown",
+        "isText": True,
+        "contentText": skill_md_text,
+        "contentBytesB64": "",
+        "sizeBytes": len(skill_md_text.encode("utf-8")),
+        "sha256": hashlib.sha256(skill_md_text.encode("utf-8")).hexdigest(),
+    }]
+    if isinstance(attached, list):
+        for item in attached[:20]:
+            if not isinstance(item, dict) or not isinstance(item.get("relativePath"), str) or not isinstance(item.get("content"), str):
+                continue
+            rel_path, role, is_text = _validate_rel_path(item["relativePath"])
+            if not is_text or rel_path == "SKILL.md":
+                continue
+            raw_b = item["content"].encode("utf-8")
+            entries.append({
+                "relativePath": rel_path,
+                "fileRole": role,
+                "mimeType": mimetypes.guess_type(rel_path)[0] or "text/plain",
+                "isText": True,
+                "contentText": item["content"],
+                "contentBytesB64": "",
+                "sizeBytes": len(raw_b),
+                "sha256": hashlib.sha256(raw_b).hexdigest(),
+            })
+    parsed = {
+        "slug": resolved_slug,
+        "name": title,
+        "description": description,
+        "frontmatter": {"name": resolved_slug, "description": description, "candidateId": cand.id},
+        "contentSha256": _compute_package_digest(entries),
+        "totalBytes": sum(e["sizeBytes"] for e in entries),
+        "entries": entries,
+    }
+    pkg, outcome = _upsert_package(
+        parsed,
+        source_kind="distilled",
+        source_path=f"candidate:{cand.id}",
+        actor_email=principal.email.lower(),
+        overwrite=True,
+    )
+    return {"outcome": outcome, "item": package_record(pkg, include_files=True)}
+
+
+def package_record(pkg: AiSkillPackage, *, include_files: bool = False) -> dict[str, Any]:
+    files = list(pkg.files.order_by("relative_path"))
+    out = {
+        "id": pkg.id,
+        "slug": pkg.slug,
+        "name": pkg.name,
+        "description": pkg.description,
+        "version": pkg.version,
+        "sourceKind": pkg.source_kind,
+        "sourcePath": pkg.source_path,
+        "enabled": pkg.enabled,
+        "contentSha256": pkg.content_sha256,
+        "fileCount": len(files),
+        "scriptCount": sum(1 for f in files if f.file_role == "script"),
+        "createdBy": pkg.created_by,
+        "createdAt": pkg.created_at.isoformat(),
+        "updatedAt": pkg.updated_at.isoformat(),
+    }
+    if include_files:
+        out["files"] = [
+            {
+                "id": f.id,
+                "relativePath": f.relative_path,
+                "fileRole": f.file_role,
+                "mimeType": f.mime_type,
+                "sizeBytes": f.size_bytes,
+                "sha256": f.sha256,
+                "contentText": f.content_text if f.content_text else None,
+            }
+            for f in files
+        ]
+    return out
+
+
+def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
+    current_principal(principal, write=False, admin=True)
+    fields(params, {"id", "export"})
+    if params.get("export") == "zip":
+        if not params.get("id"):
+            raise AiError("导出技能包必须提供 id")
+        file_name, raw = export_skill_zip(identifier(params["id"], "id"))
+        return {"fileName": file_name, "mimeType": "application/zip", "base64": base64.b64encode(raw).decode("ascii")}
+    if params.get("id"):
+        pkg = AiSkillPackage.objects.prefetch_related("files").filter(id=identifier(params["id"], "id")).first()
+        if not pkg:
+            raise AiError("技能包不存在", "not_found", 404)
+        return {"item": package_record(pkg, include_files=True)}
+    rows = AiSkillPackage.objects.prefetch_related("files").order_by("-enabled", "slug")[:200]
+    return {"items": [package_record(r) for r in rows], "total": len(rows)}
+
+
+def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
+    current_principal(principal, write=True, admin=True)
+    action = payload.get("action")
+    if action == "preview_zip":
+        fields(payload, {"action", "base64"}, {"action", "base64"})
+        return preview_zip_import(base64.b64decode(payload["base64"], validate=True))
+    if action == "import_zip":
+        fields(payload, {"action", "base64", "overwrite"}, {"action", "base64"})
+        return commit_zip_import(base64.b64decode(payload["base64"], validate=True), principal, overwrite=bool(payload.get("overwrite")))
+    if action == "sync_local":
+        fields(payload, {"action", "dryRun"}, {"action"})
+        return sync_local_skills(actor_email=principal.email.lower(), dry_run=bool(payload.get("dryRun")))
+    if action == "toggle":
+        fields(payload, {"action", "id", "enabled"}, {"action", "id", "enabled"})
+        pkg = AiSkillPackage.objects.filter(id=identifier(payload["id"], "id")).first()
+        if not pkg:
+            raise AiError("技能包不存在", "not_found", 404)
+        pkg.enabled = bool(payload["enabled"])
+        pkg.updated_at = timezone.now()
+        pkg.save(update_fields=["enabled", "updated_at"])
+        return {"item": package_record(pkg)}
+    if action == "publish_candidate":
+        fields(payload, {"action", "candidateId", "slug"}, {"action", "candidateId"})
+        return publish_candidate_to_package(payload["candidateId"], principal, slug=str(payload.get("slug") or ""))
+    raise AiError("不支持的技能包操作", "invalid_request", 400)
+
+
+def handle_delete(params: dict[str, Any], principal) -> dict[str, Any]:
+    current_principal(principal, write=True, admin=True)
+    fields(params, {"id"}, {"id"})
+    deleted, _ = AiSkillPackage.objects.filter(id=identifier(params["id"], "id")).delete()
+    if not deleted:
+        raise AiError("技能包不存在", "not_found", 404)
+    return {"ok": True, "deleted": True}

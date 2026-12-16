@@ -234,6 +234,7 @@ def _dispatch(request, path=""):
             r"business-v3-source-read/[A-Za-z0-9_-]{1,160}/directory": {"POST"},
             r"business-v3-source-read/[A-Za-z0-9_-]{1,160}/pages/[A-Za-z0-9_-]{1,160}": {"POST"},
             r"report-library": {"GET", "POST"},
+            r"skill-packages": {"GET", "POST", "DELETE"},
             r"reports": {"GET", "POST"},
             r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
@@ -298,7 +299,7 @@ def _dispatch(request, path=""):
         # Cost summary aggregates chat receipts and Pi dispatch ledgers, which
         # only the writer role may read (the reader role is deliberately
         # denied those tables), so it is routed like the model admin GET.
-        model_admin_read = root in {"models", "model-costs", "network-settings", "customer-service-auto-analysis-settings"} and request.method == "GET"
+        model_admin_read = root in {"models", "model-costs", "network-settings", "customer-service-auto-analysis-settings", "skill-packages"} and request.method == "GET"
         chat_status_read = path == "chat" and request.method == "GET" and "clientRequestId" in request.GET
         report_detail_shape = (request.method == "GET" and
             re.fullmatch(r"reports/[A-Za-z0-9_-]{1,160}", endpoint) is not None)
@@ -779,6 +780,9 @@ def read(parts, params, principal):
     if root == "dingtalk-schedules":
         fields(params, set())
         return dingtalk_schedules.listing(principal)
+    if root == "skill-packages":
+        from . import skill_packages
+        return skill_packages.handle_get(params, principal)
     if root == "models":
         return {
             "items": [
@@ -901,6 +905,11 @@ def mutate(parts, params, payload, principal, request_id, method):
     if root == "dingtalk-schedules":
         fields(params, set())
         return (dingtalk_schedules.run_now(payload, principal) if parts[1:] == ["run"] else dingtalk_schedules.save(payload, principal)), 200
+    if root == "skill-packages":
+        from . import skill_packages
+        if method == "DELETE":
+            return skill_packages.handle_delete(params, principal), 200
+        return skill_packages.handle_post(payload, principal), 200
     if root == "models":
         if method == "DELETE":
             return configuration.delete_model(params, principal), 200
@@ -1240,6 +1249,7 @@ _LIGHTWEIGHT_WRITE_ROOTS = frozenset({
     "dingtalk-schedules",
     "customer-service-auto-analysis-settings",
     "report-library",
+    "skill-packages",
 })
 
 

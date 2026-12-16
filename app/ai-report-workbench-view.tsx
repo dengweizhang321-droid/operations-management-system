@@ -8,6 +8,7 @@ import AiBusinessWorkbench from "./ai-business-workbench";
 import AiBusinessScreeningDetail from "./ai-business-screening-detail";
 import AiBusinessPromotionDetail from "./ai-business-promotion-detail";
 import AiDistilledMethodPublication from "./ai-distilled-method-publication";
+import AiSkillPackagesPanel from "./ai-skill-packages-panel";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
 import { SCREENING_PROFILE, REPORT_DETAIL_BYTES, ORDINARY_RESPONSE_BYTES, isReportDetailPath, allowReportDetailBytes } from "@/lib/ai/business-screening-view";
 import { PROMOTION_PROFILE, allowPromotionReportDetailBytes, projectPromotionReport } from "@/lib/ai/business-promotion-view";
@@ -201,6 +202,7 @@ export default function AiReportWorkbenchView({ kind }: { kind: Kind }) {
   return <div className="ai-report-workbench">
     <section className="panel report-intro"><div><span className="eyebrow">{kind === "templates" ? "REPORT LIBRARY" : kind === "skills" ? "METHOD LIBRARY" : "REPEATABLE ANALYSIS"}</span><h2>{labels[kind]}</h2><p>{kind === "templates" ? "固定章节与写作要求，让每次交付都有一致结构和可核查来源。" : kind === "skills" ? "沉淀文字分析方法。聊天按触发词匹配，报告流水线可指定方法；任务固定资源库版本。" : "选择场景和范围，自动取数与分析，人工复核后交付报告。"}</p></div><div className="report-actions"><button className="secondary-button" onClick={() => void load()} disabled={loading}>刷新</button><button className="secondary-button" onClick={() => setHistoryOpen(!historyOpen)}>版本记录</button><button className="primary-button" onClick={add} disabled={!library || busy}>新增{kind === "skills" ? "技能" : kind === "templates" ? "模板" : "流水线"}</button></div></section>
     {kind === "pipelines" && <AiBusinessWorkbench onReportCreated={id => { void openDetail(id); void load(); }} />}
+    {kind === "skills" && <AiSkillPackagesPanel />}
     {kind === "skills" && <AiDistilledMethodPublication libraryVersion={library?.version} onLibraryChange={() => { void load(); }} />}
     {readError && <div role="alert" className="report-error">读取失败：{readError}</div>}
     {writeError && <div role="alert" className="report-error">操作未完成：{writeError}</div>}
