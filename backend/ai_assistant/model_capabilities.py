@@ -71,7 +71,7 @@ def validate_pricing(value):
 def options(model):
     try:
         value = json.loads(getattr(model, "generation_options_json", "{}"))
-        if not isinstance(value, dict) or set(value) - (set(DEFAULTS) | {"openaiApiMode", "pricing"}): raise ValueError()
+        if not isinstance(value, dict) or set(value) - (set(DEFAULTS) | {"openaiApiMode", "pricing", "retryMaxAttempts", "fallbackModelId"}): raise ValueError()
         # Older saves used the database boolean helper and persisted JSON 0/1.
         # Normalize only that stored legacy representation, not request input.
         if type(value.get("includeStreamUsage")) is int and value["includeStreamUsage"] in (0, 1):
@@ -92,14 +92,18 @@ def options(model):
 def validate(value, *, protocol, max_tokens, reasoning_mode):
     if not isinstance(value, dict):
         raise AiError("生成参数必须为对象")
-    fields(value, set(DEFAULTS) | {"openaiApiMode", "pricing"})
+    fields(value, set(DEFAULTS) | {"openaiApiMode", "pricing", "retryMaxAttempts", "fallbackModelId"})
     # Only touch the key when the caller actually sent it. Writing a literal
     # "pricing": None into every saved row would change the canonical JSON
     # (and therefore the capability-probe fingerprint digest) for every model
     # that never configured a price -- forbidden by this change's contract.
     has_pricing = "pricing" in value
     pricing_input = value.get("pricing")
-    result = {**DEFAULTS, **{k: v for k, v in value.items() if k != "pricing"}}
+    has_retry_max = "retryMaxAttempts" in value and value.get("retryMaxAttempts") is not None
+    retry_max_input = value.get("retryMaxAttempts")
+    has_fallback = "fallbackModelId" in value and bool(str(value.get("fallbackModelId") or "").strip())
+    fallback_input = value.get("fallbackModelId")
+    result = {**DEFAULTS, **{k: v for k, v in value.items() if k not in {"pricing", "retryMaxAttempts", "fallbackModelId"}}}
     api_mode = choice(value.get("openaiApiMode", "chat_completions"), ["chat_completions", "responses"], "OpenAI 请求协议")
     if api_mode == "responses" and protocol != "openai_compatible":
         raise AiError("Responses 仅适用于 OpenAI 协议")
@@ -119,6 +123,13 @@ def validate(value, *, protocol, max_tokens, reasoning_mode):
     result["structuredOutputSupport"] = choice(result["structuredOutputSupport"], ["none", "json_schema"], "正文结构化输出支持")
     if has_pricing:
         result["pricing"] = validate_pricing(pricing_input)
+    if has_retry_max:
+        result["retryMaxAttempts"] = integer(retry_max_input, "自动重试次数", 0, 3)
+    if has_fallback:
+        fallback_text = text(fallback_input, "备用模型", 120)
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", fallback_text):
+            raise AiError("备用模型标识无效")
+        result["fallbackModelId"] = fallback_text
     reserve = max(2048, math.ceil(result["contextWindowTokens"] * .05))
     if max_tokens + reserve + 1024 > result["contextWindowTokens"]:
         raise AiError("上下文窗口须容纳最大输出、安全余量及至少 1024 Token 输入空间")

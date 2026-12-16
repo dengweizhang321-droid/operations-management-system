@@ -13,8 +13,10 @@ export type ConversationSurface = {
   // entry (which seeds its draft from `entry.title`) never round-trips a
   // "[Codex] " prefix back into storage.
   titleBadge?: string;
-  entries: { id: string; title: string; updatedAt?: string; status?: string; badge?: string }[];
+  entries: { id: string; title: string; updatedAt?: string; status?: string; badge?: string; archivedAt?: string | null }[];
   canNew: boolean; canDelete?: boolean; busy?: boolean; loading?: boolean; hasMore?: boolean;
+  archivedCount?: number; showingArchived?: boolean; onToggleArchived?: () => void;
+  onArchive?: (id: string, archive: boolean) => Promise<void> | void;
   headerKey?: string; headerSlot?: ReactNode;
   // Rendered next to the "新建对话" button (e.g. an engine picker for a new
   // session); `onNew` keeps its existing single-click meaning for every
@@ -35,7 +37,8 @@ export function useConversationSurface(mode: ConversationMode, surface: Conversa
   const host = useContext(SurfaceContext);
   const latest = useRef(surface); latest.current = surface;
   const signature = JSON.stringify([surface.title, surface.titleBadge ?? "", surface.selectedId, surface.entries, surface.canNew,
-    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? "", surface.newMenuKey ?? ""]);
+    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? "", surface.newMenuKey ?? "",
+    surface.archivedCount ?? 0, Boolean(surface.showingArchived)]);
   const publish = host?.publish;
   useEffect(() => { publish?.(mode, signature, () => latest.current); }, [publish, mode, signature]);
   return !!host;
@@ -175,7 +178,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   const surface = registered[mode]?.read();
   const entries = [
     ...(registered.chat?.read().entries ?? []).map(entry => ({ ...entry, mode: "chat" as const })),
-    ...(registered.agent ? registered.agent.read().entries : previewAgentEntries).map(entry => ({ badge: undefined as string | undefined, ...entry, mode: "agent" as const })),
+    ...(registered.agent ? registered.agent.read().entries : previewAgentEntries).map(entry => ({ badge: undefined as string | undefined, archivedAt: undefined as string | null | undefined, ...entry, mode: "agent" as const })),
   ];
   entries.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
   const trimmedQuery = query.trim();
@@ -231,8 +234,21 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
             </div>}
           </section>}
           <div className="ai-workbench-history-title">
-            <span>历史对话</span>
-            <small>{entries.length}</small>
+            <span>{registered.chat?.read().showingArchived ? "已归档对话" : "历史对话"}</span>
+            <span className="ai-history-title-right">
+              {registered.chat?.read().onToggleArchived && (
+                <button
+                  type="button"
+                  className={`ai-workbench-text ai-archive-toggle${registered.chat?.read().showingArchived ? " is-active" : ""}`}
+                  onClick={() => registered.chat?.read().onToggleArchived?.()}
+                >
+                  {registered.chat?.read().showingArchived
+                    ? "返回活跃"
+                    : `归档夹${registered.chat?.read().archivedCount ? ` (${registered.chat?.read().archivedCount})` : ""}`}
+                </button>
+              )}
+              <small>{entries.length}</small>
+            </span>
           </div>
           <div className="ai-workbench-history-list">{groups.map(group => <section key={group.name} aria-label={group.name}>
             <h4 className="ai-workbench-history-group">{group.name}</h4>
@@ -281,6 +297,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                 )}
                 {!isRenaming && <div className="ai-history-row-actions">
                   {owner?.onRename && <button type="button" className="ai-workbench-rename" aria-label={`重命名对话 ${entry.title}`} title="重命名" disabled={owner.busy} onClick={() => { setRenamingKey(pinId); setRenameDraft(entry.title || ""); }}><Icon name="edit" /></button>}
+                  {owner?.onArchive && <button type="button" className="ai-workbench-rename" aria-label={`${entry.archivedAt ? "恢复" : "归档"}对话 ${entry.title}`} title={entry.archivedAt ? "移出归档" : "归档"} disabled={owner.busy} onClick={() => void owner.onArchive?.(entry.id, !entry.archivedAt)}><Icon name="box" /></button>}
                   <button type="button" className={`ai-workbench-pin ${pinned ? "is-pinned" : ""}`} aria-pressed={pinned} aria-label={`${pinned ? "取消置顶" : "置顶"}对话 ${entry.title}`} title={pinned ? "取消置顶" : "置顶"} onClick={() => togglePin(pinId)}><Icon name={pinned ? "star-filled" : "star"} /></button>
                   {owner?.canDelete && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${entry.title}`} title="删除" disabled={owner.busy} onClick={() => owner.onDelete?.(entry.id)}><Icon name="trash" /></button>}
                 </div>}

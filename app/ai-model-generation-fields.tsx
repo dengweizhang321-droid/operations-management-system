@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import type { AiGenerationOptions } from "@/lib/ai/model-generation";
 
-export default function AiModelGenerationFields({ value, protocol, maxTokens, onMaxTokensChange, onChange, temperatureMilli, onTemperatureChange, onPricingValidityChange }: { value: AiGenerationOptions; protocol: string; maxTokens?: number; onMaxTokensChange?: (value: number) => void; temperatureMilli: number; onTemperatureChange: (value: number) => void; onChange: (value: AiGenerationOptions) => void; onPricingValidityChange?: (valid: boolean) => void }) {
+export default function AiModelGenerationFields({ value, protocol, maxTokens, onMaxTokensChange, onChange, temperatureMilli, onTemperatureChange, onPricingValidityChange, fallbackCandidates = [] }: { value: AiGenerationOptions; protocol: string; maxTokens?: number; onMaxTokensChange?: (value: number) => void; temperatureMilli: number; onTemperatureChange: (value: number) => void; onChange: (value: AiGenerationOptions) => void; onPricingValidityChange?: (valid: boolean) => void; fallbackCandidates?: { id: string; name: string }[] }) {
   function set<K extends keyof AiGenerationOptions>(key: K, next: AiGenerationOptions[K]) { onChange({ ...value, [key]: next }); }
   const anthropic = protocol === "anthropic";
   const responses = !anthropic && value.openaiApiMode === "responses";
@@ -39,6 +39,48 @@ export default function AiModelGenerationFields({ value, protocol, maxTokens, on
     {value.reasoningFormat === "anthropic_budget" && <label><span>思考预算 Token</span><input type="number" min={1} step={1} value={value.thinkingBudgetTokens} onChange={e => set("thinkingBudgetTokens", Number(e.target.value))} /><small>可自由填写；必须小于最大输出，给最终正文留出空间。</small></label>}
     {!anthropic && !responses && <label className="checkbox-field"><input type="checkbox" checked={value.includeStreamUsage} onChange={e => set("includeStreamUsage", e.target.checked)} /><span>请求流式 Token 用量</span><small>端点须支持 stream_options.include_usage；未返回用量时显示“未报告”。</small></label>}
     <label className="ai-model-system-prompt"><span>附加系统提示词</span><textarea rows={3} maxLength={8000} value={value.systemPrompt} placeholder="业务背景、分析重点、回复风格…" onChange={e => set("systemPrompt", e.target.value)} /><small>适用于该模型的业务背景与风格；系统数据权限和工具规则始终生效。</small></label>
+    <div className="ai-model-section-title"><strong>首字节前自动重试与备用切换（可选）</strong><small>仅在未输出正文前收到 HTTP 429 / 502 / 503 / 504 时按指数退避重试（优先遵守 Retry-After），避免限流或网关抖动中断对话。</small></div>
+    <label>
+      <span>自动重试次数</span>
+      <select
+        value={value.retryMaxAttempts == null ? "" : String(value.retryMaxAttempts)}
+        onChange={e => {
+          const raw = e.target.value;
+          if (!raw) {
+            const next = { ...value };
+            delete next.retryMaxAttempts;
+            onChange(next);
+          } else {
+            set("retryMaxAttempts", Number(raw));
+          }
+        }}
+      >
+        <option value="">不自动重试（默认）</option>
+        <option value="1">最多重试 1 次（2s）</option>
+        <option value="2">最多重试 2 次（2s → 5s）</option>
+        <option value="3">最多重试 3 次（2s → 5s → 10s）</option>
+      </select>
+    </label>
+    <label>
+      <span>备用切换模型</span>
+      <select
+        value={value.fallbackModelId ?? ""}
+        onChange={e => {
+          const raw = e.target.value.trim();
+          if (!raw) {
+            const next = { ...value };
+            delete next.fallbackModelId;
+            onChange(next);
+          } else {
+            set("fallbackModelId", raw);
+          }
+        }}
+      >
+        <option value="">不配置备用模型</option>
+        {fallbackCandidates.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select>
+      <small>主模型重试耗尽仍遇 429/5xx 时，自动切换该启用模型继续本轮回答。</small>
+    </label>
     <AiModelPricingFields value={value.pricing} onChange={pricing => onChange({ ...value, pricing })} onValidityChange={onPricingValidityChange} />
   </>;
 }

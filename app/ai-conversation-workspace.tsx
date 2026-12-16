@@ -27,7 +27,7 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
   // handoffApplied below, which clears this back to null -- that clearing,
   // not a nonce comparison inside Agent, is what prevents the same handoff
   // from being applied twice. Never sent automatically.
-  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number; owner: string; preferredEngine?: "codex" } | null>(null);
+  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number; owner: string; preferredEngine?: "codex"; files?: File[] } | null>(null);
   const storageKey = `ai-conversation-mode:${props.currentUser?.email ?? "anonymous"}`;
   const agentKey = JSON.stringify([storageKey, props.currentUser?.role, !!props.currentUser?.scopeRestricted]);
   useEffect(() => {
@@ -46,8 +46,8 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
     lastRequestedModeNonce.current = requestedMode.nonce;
     changeMode(requestedMode.mode);
   }, [requestedMode, changeMode]);
-  const handoffToAgent = (payload: { task: string; reason: string; preferredEngine?: "codex" }) => {
-    setHandoffTask({ text: payload.task, nonce: Date.now(), owner: agentKey, preferredEngine: payload.preferredEngine });
+  const handoffToAgent = (payload: { task: string; reason: string; preferredEngine?: "codex"; files?: File[] }) => {
+    setHandoffTask({ text: payload.task, nonce: Date.now(), owner: agentKey, preferredEngine: payload.preferredEngine, files: payload.files });
     changeMode("agent");
   };
   // Tracking "applied" here (not in a ref inside Agent) survives Agent

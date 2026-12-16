@@ -104,7 +104,7 @@ def _network_budget(timeout, stage, request_started=False):
 
 class ProviderHttpError(AiError):
     """Keep transport status for audit without disclosing an upstream body."""
-    def __init__(self, status, body=b""):
+    def __init__(self, status, body=b"", *, retry_after_seconds=None):
         code = "provider_rate_limited" if status == 429 else "provider_error"
         message = f"模型服务返回 HTTP {status}，请检查 AI 助理中的模型配置与服务状态。"
         # Only a fixed code is interpreted; upstream prose may contain secrets
@@ -118,8 +118,12 @@ class ProviderHttpError(AiError):
             except (ValueError, TypeError, AttributeError, RecursionError):
                 pass
         super().__init__(message, code, 503)
+        self.http_status = status
+        self.retry_after_seconds = retry_after_seconds
         self.diagnostics = {"stage": "provider_http", "httpStatus": status,
                             "appStatus": self.status, "requestStarted": True}
+        if isinstance(retry_after_seconds, (int, float)) and retry_after_seconds > 0:
+            self.diagnostics["retryAfterSeconds"] = retry_after_seconds
 
 
 def _rejection_projection(project, rejected):
@@ -797,7 +801,15 @@ def _request_json(
                 except (OSError, ValueError, http.client.HTTPException, ProviderTransportError) as error:
                     if isinstance(error, CancellationCheckError):
                         raise
-            http_error = ProviderHttpError(response.status, bytes(rejected) if complete else b"")
+            retry_after_raw = (response.getheader("Retry-After") or "").strip()
+            retry_after_seconds = None
+            if retry_after_raw and retry_after_raw.isdigit():
+                retry_after_seconds = max(1, min(15, int(retry_after_raw)))
+            http_error = ProviderHttpError(
+                response.status,
+                bytes(rejected) if complete else b"",
+                retry_after_seconds=retry_after_seconds,
+            )
             if complete and rejection_summary is not None:
                 http_error.rejection_summary = _rejection_projection(rejection_summary, bytes(rejected))
             raise http_error

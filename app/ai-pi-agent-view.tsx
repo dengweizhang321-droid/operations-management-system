@@ -280,7 +280,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   execute: "授权内自动执行",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex" } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[] } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -509,10 +509,27 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   }, [storageKey, clearStreamDelay]);
   useEffect(() => {
     if (!handoffTask) return;
-    if (handoffTask.preferredEngine === "codex") {
+    if (handoffTask.preferredEngine === "codex" || handoffTask.files?.length) {
       setNewSessionEngine("codex");
       if (detail?.session.engine && detail.session.engine !== "codex") {
         selectSession("");
+      }
+    }
+    if (handoffTask.files?.length) {
+      const incoming = handoffTask.files
+        .filter(file => file.size > 0 && file.size <= 20 * 1024 * 1024)
+        .slice(0, 6)
+        .map(file => ({
+          id: crypto.randomUUID(),
+          fileName: file.name || "attachment",
+          mimeType: file.type || "application/octet-stream",
+          sizeBytes: file.size,
+          base64: "",
+          original: file,
+        }));
+      if (incoming.length) {
+        setStagedFiles(items => [...items, ...incoming].slice(0, 8));
+        setNotice(`已携带 ${incoming.length} 个原件切换至 Codex 大文件工作区，发送任务时将自动上传。`);
       }
     }
     setDraft(current => current.trim() ? `${current}\n\n——以下为 Chat 交接的任务——\n\n${handoffTask.text}` : handoffTask.text);

@@ -27,13 +27,22 @@ export type AiGenerationOptions = {
   reasoningEffort: "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   thinkingBudgetTokens: number; includeStreamUsage: boolean; systemPrompt: string;
   pricing?: AiModelPricing | null;
+  retryMaxAttempts?: number;
+  fallbackModelId?: string;
 };
 export const DEFAULT_AI_GENERATION: AiGenerationOptions = {
   contextWindowTokens: 128000, taskTimeoutMs: MAX_AI_CHAT_SECONDS * 1000, outputTokenParameter: "max_tokens",
   temperatureMode: "custom", reasoningFormat: "default", reasoningEffort: "default",
   thinkingBudgetTokens: 4096, includeStreamUsage: false, systemPrompt: "",
 };
-export type AiMessageAttachmentInfo = { name: string; mimeType: string; sizeBytes: number; sha256: string };
+export type AiMessageAttachmentInfo = {
+  kind?: "image" | "document";
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  summary?: string;
+};
 export type AiToolStepInfo = {
   id?: string;
   name: string;
@@ -52,6 +61,7 @@ export type AiExecutionInfo = {
   cachedInputTokens?: number | null; cacheWriteTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;
   stopReason?: string; outputTruncated?: boolean;
+  transientRetries?: number; fallbackModelId?: string; fallbackModelName?: string;
   // B2: whole CNY cents for this turn's priced provider calls, or null when
   // the model has no configured price (or no call reported usable usage).
   costCents?: number | null; priceVersion?: string;

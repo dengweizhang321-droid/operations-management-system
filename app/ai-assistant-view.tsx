@@ -9,6 +9,7 @@ import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import AiChatWorkbench, { type LiveAiAnswer } from "./ai-chat-workbench";
 import { CHAT_IMAGE_MAX_COUNT, CHAT_IMAGE_TOTAL_BYTES, formatAttachmentSize, prepareImageAttachment, type ChatImagePayload, type PendingChatImage } from "./ai-image-attachments";
+import { CHAT_DOCUMENT_MAX_COUNT, CHAT_DOCUMENT_TOTAL_BYTES, prepareDocumentAttachment, type ChatDocumentPayload, type PendingChatDocument } from "./ai-document-attachments";
 import { DEFAULT_CHAT_SETTINGS, chatSettingsKey, chatSettingsRequestFields, normalizeChatSettings, readChatSettings, removeChatSettings, writeChatSettings, type ChatComposerSettings } from "./ai-composer-controls";
 import { readAiChatStream, AiChatStreamError } from "@/lib/ai/chat-stream";
 
@@ -98,6 +99,7 @@ type AiConversationRecord = {
   title: string;
   modelId: string | null;
   createdBy: string;
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
   workspaceModule?: AiPageModule;
@@ -140,6 +142,7 @@ type AiChatSkill = { id: string; name: string; description?: string };
 
 type AiConversationPagePayload = {
   items?: AiConversationRecord[];
+  archivedCount?: number;
   models?: AiAvailableChatModel[];
   skills?: AiChatSkill[];
   pagination?: AiConversationPagination;
@@ -152,6 +155,7 @@ type AiConversationPageRequestOptions = {
   page?: number;
   pageSize?: number;
   q?: string;
+  archived?: boolean;
   signal?: AbortSignal;
 };
 
@@ -171,6 +175,7 @@ export type AiChatPostPayload = {
   promptPreset?: string;
   extraInstructions?: string;
   images?: ChatImagePayload[];
+  documents?: ChatDocumentPayload[];
 };
 
 export type PendingAiChatRequest = {
@@ -186,6 +191,11 @@ function imageIntentSignature(images?: ChatImagePayload[]): string {
   return images.map((item) => `${item.name}:${item.mimeType}:${item.base64.length}:${item.base64.slice(0, 24)}:${item.base64.slice(-24)}`).join("|");
 }
 
+function documentIntentSignature(documents?: ChatDocumentPayload[]): string {
+  if (!documents?.length) return "";
+  return documents.map((item) => `${item.name}:${item.mimeType}:${item.base64.length}:${item.base64.slice(0, 24)}:${item.base64.slice(-24)}`).join("|");
+}
+
 export function resolvePendingAiChatRequest(
   current: PendingAiChatRequest | null,
   candidate: AiChatPostPayload,
@@ -195,13 +205,15 @@ export function resolvePendingAiChatRequest(
   // new-topic/model actions control rotation; otherwise retain the exact originally billed payload.
   // Never reuse a request that already received a durable response for a new turn or different scope.
   const imagesKey = imageIntentSignature(candidate.images);
-  const intentKey = JSON.stringify([candidate.message, candidate.title, candidate.pageContext ?? null, imagesKey]);
+  const docsKey = documentIntentSignature(candidate.documents);
+  const intentKey = JSON.stringify([candidate.message, candidate.title, candidate.pageContext ?? null, imagesKey, docsKey]);
   if (current && !current.response) {
     const sameOrNewlyCreatedConv = !current.requestPayload.conversationId
       || current.requestPayload.conversationId === (candidate.conversationId ?? "");
     if (sameOrNewlyCreatedConv && candidate.workspaceModule && current.requestPayload.workspaceModule === candidate.workspaceModule
       && current.requestPayload.message === candidate.message
-      && imageIntentSignature(current.requestPayload.images) === imagesKey) return current;
+      && imageIntentSignature(current.requestPayload.images) === imagesKey
+      && documentIntentSignature(current.requestPayload.documents) === docsKey) return current;
     if (sameOrNewlyCreatedConv && current.intentKey === intentKey) return current;
   }
   return {
@@ -248,8 +260,9 @@ export async function requestAiConversationPage(
   const page = options.page ?? 1;
   const pageSize = options.pageSize ?? 30;
   const qParam = options.q?.trim() ? `&q=${encodeURIComponent(options.q.trim())}` : "";
+  const archivedParam = options.archived ? "&archived=1" : "";
   const response = await requestAiInitializationResponse(
-    () => fetcher(`/api/ai/conversations?page=${page}&pageSize=${pageSize}${options.workspaceModule ? `&workspaceModule=${options.workspaceModule}` : ""}${qParam}`, {
+    () => fetcher(`/api/ai/conversations?page=${page}&pageSize=${pageSize}${options.workspaceModule ? `&workspaceModule=${options.workspaceModule}` : ""}${qParam}${archivedParam}`, {
       cache: "no-store",
       signal: options.signal,
     }),
@@ -553,7 +566,7 @@ function AiAssistantView({
    * recent Chat turns when the user presses "交给 Agent". AiConversationWorkspace
    * supplies this; it is absent (and the card's button hidden) everywhere else
    * AiAssistantView is mounted standalone. */
-  onHandoffToAgent?: (payload: { task: string; reason: string; preferredEngine?: "codex" }) => void;
+  onHandoffToAgent?: (payload: { task: string; reason: string; preferredEngine?: "codex"; files?: File[] }) => void;
 }) {
   const showChat = workspace === "chat";
   const showManagement = workspace === "management";
@@ -571,7 +584,11 @@ function AiAssistantView({
   const [messagePagination, setMessagePagination] = useState<AiMessagePagination>({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
   const [messageDraft, setMessageDraft] = useState("");
   const [attachedImages, setAttachedImages] = useState<PendingChatImage[]>([]);
+  const [attachedDocuments, setAttachedDocuments] = useState<PendingChatDocument[]>([]);
   const [preparingImages, setPreparingImages] = useState(false);
+  const [archivedCount, setArchivedCount] = useState(0);
+  const [showingArchived, setShowingArchived] = useState(false);
+  const showingArchivedRef = useRef(false);
   const [pageContext, setPageContext] = useState<AiPageContext | null>(initialPageContext);
   const [selectedModelId, setSelectedModelId] = useState("");
   const [chatSettings, setChatSettings] = useState<ChatComposerSettings>(DEFAULT_CHAT_SETTINGS);
@@ -727,7 +744,7 @@ function AiAssistantView({
     }
   }, [isAdmin]);
 
-  const loadConversations = useCallback(async (options: { page?: number; append?: boolean; q?: string; signal?: AbortSignal } = {}) => {
+  const loadConversations = useCallback(async (options: { page?: number; append?: boolean; q?: string; archived?: boolean; signal?: AbortSignal } = {}) => {
     const page = options.page ?? 1;
     const generation = ++conversationGenerationRef.current;
     conversationControllerRef.current?.abort();
@@ -738,16 +755,19 @@ function AiAssistantView({
     else options.signal?.addEventListener("abort", relayAbort, { once: true });
     try {
       const effectiveQuery = options.q !== undefined ? options.q : searchQueryRef.current;
+      const effectiveArchived = options.archived !== undefined ? options.archived : showingArchivedRef.current;
       const payload = await requestAiConversationPageWithIdentityRecovery({
         currentUser,
         workspaceModule,
         page,
         pageSize: 30,
         q: effectiveQuery || undefined,
+        archived: effectiveArchived,
         signal: controller.signal,
       });
       if (controller.signal.aborted || generation !== conversationGenerationRef.current) return;
       const items = payload.items ?? [];
+      if (typeof payload.archivedCount === "number") setArchivedCount(payload.archivedCount);
       items.forEach((item) => {
         if (item.id && item.title) knownTitlesRef.current.set(item.id, item.title);
       });
@@ -1099,14 +1119,58 @@ function AiAssistantView({
     setAttachedImages((current) => current.filter((item) => item.id !== id));
   };
 
-  const sendMessage = async () => {
-    const text = messageDraft.trim();
-    const hasImages = attachedImages.length > 0;
-    if ((!text && !hasImages) || conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
+  const addDocuments = async (files: File[]) => {
+    if (!files.length || !canChat || sending || stopping || preparingImages) return;
+    setError("");
+    setPreparingImages(true);
+    try {
+      const next = [...attachedDocuments];
+      let totalBytes = next.reduce((sum, item) => sum + item.sizeBytes, 0);
+      const warnings: string[] = [];
+      for (const file of files) {
+        if (next.length >= CHAT_DOCUMENT_MAX_COUNT) {
+          warnings.push(`单条消息最多附带 ${CHAT_DOCUMENT_MAX_COUNT} 份直读文档。`);
+          break;
+        }
+        try {
+          const prepared = await prepareDocumentAttachment(file);
+          if (totalBytes + prepared.sizeBytes > CHAT_DOCUMENT_TOTAL_BYTES) {
+            warnings.push(`单条消息文档总大小不能超过 ${formatAttachmentSize(CHAT_DOCUMENT_TOTAL_BYTES)}，已跳过“${file.name || "未命名"}”。`);
+            continue;
+          }
+          totalBytes += prepared.sizeBytes;
+          next.push(prepared);
+        } catch (reason) {
+          warnings.push(reason instanceof Error ? reason.message : "文档处理失败。");
+        }
+      }
+      if (!mountedRef.current) return;
+      setAttachedDocuments(next);
+      if (warnings.length) setError(warnings[0]!);
+      else if (next.length > attachedDocuments.length) {
+        setNotice(`已添加 ${next.length - attachedDocuments.length} 份文档到本条消息，发送后将自动解析正文与表格。`);
+      }
+    } finally {
+      if (mountedRef.current) setPreparingImages(false);
+    }
+  };
+
+  const removeDocument = (id: string) => {
+    setAttachedDocuments((current) => current.filter((item) => item.id !== id));
+  };
+
+  const sendMessage = async (overrideMessage?: string) => {
+    const text = (overrideMessage !== undefined ? overrideMessage : messageDraft).trim();
+    const hasImages = overrideMessage === undefined && attachedImages.length > 0;
+    const hasDocuments = overrideMessage === undefined && attachedDocuments.length > 0;
+    if ((!text && !hasImages && !hasDocuments) || conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
       || recoveryBlocked || recoveryBlockedRef.current || (contextError && pageContext) || !canChat) return;
-    const displayPrompt = text || "请查看并分析附带的图片";
+    const displayPrompt = text || (hasDocuments && !hasImages ? "请阅读并分析附带的文档" : "请查看并分析附带的图片");
     const imagePayloads: ChatImagePayload[] | undefined = hasImages
       ? attachedImages.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
+      : undefined;
+    const documentPayloads: ChatDocumentPayload[] | undefined = hasDocuments
+      ? attachedDocuments.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
       : undefined;
     const previewImages = hasImages
       ? attachedImages.map(({ name, previewUrl, sizeBytes }) => ({ name, previewUrl, sizeBytes }))
@@ -1115,11 +1179,12 @@ function AiAssistantView({
       conversationId: activeConversationId || undefined,
       modelId: selectedModelId || undefined,
       message: text,
-      title: Array.from(text || attachedImages[0]?.name || "图片分析").slice(0, 40).join(""),
+      title: Array.from(text || attachedDocuments[0]?.name || attachedImages[0]?.name || "新对话").slice(0, 40).join(""),
       workspaceModule,
       pageContext: workspaceModule ? pageContext : pageContext ?? undefined,
       ...(settingsEnabled ? chatSettingsRequestFields({ ...chatSettings, thinkingLevel: effectiveThinkingLevel }) : {}),
       ...(imagePayloads ? { images: imagePayloads } : {}),
+      ...(documentPayloads ? { documents: documentPayloads } : {}),
     } satisfies AiChatPostPayload;
     const pendingRequest = resolvePendingAiChatRequest(pendingChatRequestRef.current, requestPayload);
     rememberPending(pendingRequest.clientRequestId);
@@ -1214,6 +1279,7 @@ function AiAssistantView({
       clearTimeout(deltaTimer); deltaBuffer = "";
       setMessageDraft("");
       setAttachedImages([]);
+      setAttachedDocuments([]);
       setLiveAnswer(null);
       if (payload?.modelId) setSelectedModelId(payload.modelId);
       adoptDraftSettings(pendingRequest.requestPayload, conversationId);
@@ -1300,6 +1366,7 @@ function AiAssistantView({
     setMessagePagination({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
     setMessageDraft("");
     setAttachedImages([]);
+    setAttachedDocuments([]);
     dismissedContextKeyRef.current = "";
     setPageContext(currentContextRef.current ?? null);
     pendingChatRequestRef.current = null;
@@ -1416,6 +1483,131 @@ function AiAssistantView({
       setNotice(`对话已重命名为“${payload.item.title}”。`);
     } catch (reason) {
       if (mountedRef.current) setError(reason instanceof Error ? reason.message : "重命名对话失败");
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const toggleArchivedView = () => {
+    const next = !showingArchivedRef.current;
+    showingArchivedRef.current = next;
+    setShowingArchived(next);
+    void loadConversations({ page: 1, archived: next }).catch((reason: unknown) => {
+      if (mountedRef.current) setError(reason instanceof Error ? reason.message : "切换归档列表失败");
+    });
+  };
+
+  const archiveConversation = async (conversationId: string, shouldArchive: boolean) => {
+    if (conversationBusy || conversationMutationRef.current || !canChat) return;
+    conversationMutationRef.current = true;
+    setBusyConversationId(conversationId); setError(""); setNotice("");
+    try {
+      const response = await fetch("/api/ai/conversations", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: shouldArchive ? "archive" : "unarchive", conversationId }),
+      });
+      const payload = await response.json().catch(() => null) as { item?: AiConversationRecord; error?: string } | null;
+      if (!mountedRef.current) return;
+      if (!response.ok || !payload?.item) throw new Error(payload?.error || (shouldArchive ? "归档对话失败" : "恢复对话失败"));
+      setNotice(shouldArchive ? `对话「${payload.item.title}」已移入归档夹。` : `对话「${payload.item.title}」已恢复至活跃列表。`);
+      if (activeConversationId === conversationId && shouldArchive && !showingArchivedRef.current) {
+        setActiveConversationId("");
+        setMessages([]);
+      }
+      await loadConversations({ page: 1, archived: showingArchivedRef.current });
+    } catch (reason) {
+      if (mountedRef.current) setError(reason instanceof Error ? reason.message : "更新归档状态失败");
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const rewindToMessage = async (messageId: string, inclusive: boolean = false): Promise<boolean> => {
+    if (!activeConversationId || conversationBusy || conversationMutationRef.current || !canChat) return false;
+    conversationMutationRef.current = true;
+    setBusyConversationId(activeConversationId); setError(""); setNotice("");
+    try {
+      const response = await fetch("/api/ai/conversations", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "rewind", conversationId: activeConversationId, messageId, inclusive }),
+      });
+      const payload = await response.json().catch(() => null) as { supersededCount?: number; error?: string } | null;
+      if (!mountedRef.current) return false;
+      if (!response.ok) throw new Error(payload?.error || "回退消息失败");
+      await loadMessages(activeConversationId);
+      if (!inclusive) {
+        setNotice(`已回退至该节点（隐藏 ${payload?.supersededCount ?? 0} 条后续消息，计费与审计记录完整保留）。`);
+      }
+      return true;
+    } catch (reason) {
+      if (mountedRef.current) setError(reason instanceof Error ? reason.message : "回退消息失败");
+      return false;
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const editAndResendMessage = async (messageId: string, nextContent: string) => {
+    const trimmed = nextContent.trim();
+    if (!trimmed) return;
+    const rewound = await rewindToMessage(messageId, true);
+    if (!rewound || !mountedRef.current) return;
+    pendingChatRequestRef.current = null;
+    rememberPending(null);
+    await sendMessage(trimmed);
+  };
+
+  const forkFromMessage = async (messageId: string) => {
+    if (!activeConversationId || conversationBusy || conversationMutationRef.current || !canChat) return;
+    conversationMutationRef.current = true;
+    setBusyConversationId(activeConversationId); setError(""); setNotice("");
+    try {
+      const response = await fetch("/api/ai/conversations", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "fork", conversationId: activeConversationId, messageId }),
+      });
+      const payload = await response.json().catch(() => null) as { item?: AiConversationRecord; copiedMessages?: number; error?: string } | null;
+      if (!mountedRef.current) return;
+      if (!response.ok || !payload?.item) throw new Error(payload?.error || "分叉新会话失败");
+      const newConv = payload.item;
+      if (showingArchivedRef.current) {
+        showingArchivedRef.current = false;
+        setShowingArchived(false);
+      }
+      setActiveConversationId(newConv.id);
+      setNotice(`已从此处创建分支会话「${newConv.title}」（继承 ${payload.copiedMessages ?? 0} 条消息）。`);
+      await Promise.allSettled([loadConversations({ page: 1, archived: false }), loadMessages(newConv.id)]);
+    } catch (reason) {
+      if (mountedRef.current) setError(reason instanceof Error ? reason.message : "分叉新会话失败");
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const compressConversationContext = async () => {
+    if (!activeConversationId || conversationBusy || conversationMutationRef.current || !canChat) return;
+    conversationMutationRef.current = true;
+    setBusyConversationId(activeConversationId); setError(""); setNotice("");
+    try {
+      const response = await fetch("/api/ai/conversations", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "compress", conversationId: activeConversationId }),
+      });
+      const payload = await response.json().catch(() => null) as { compressedCount?: number; error?: string } | null;
+      if (!mountedRef.current) return;
+      if (!response.ok) throw new Error(payload?.error || "压缩上下文失败");
+      await loadMessages(activeConversationId);
+      setNotice(`已将前 ${payload?.compressedCount ?? 0} 条消息压缩为保数字摘要断点，释放后续上下文空间。`);
+    } catch (reason) {
+      if (mountedRef.current) setError(reason instanceof Error ? reason.message : "压缩上下文失败");
     } finally {
       conversationMutationRef.current = false;
       if (mountedRef.current) setBusyConversationId("");
@@ -1638,6 +1830,13 @@ function AiAssistantView({
       models={availableChatModels} skills={availableChatSkills} selectedModelId={selectedModelId} canChat={canChat} busy={conversationBusy || preparingImages}
       sending={sending} stopping={stopping} loading={chatLoading} recoveryBlocked={recoveryBlocked} draft={messageDraft}
       images={attachedImages} onAddImages={files => void addImages(files)} onRemoveImage={removeImage}
+      documents={attachedDocuments} onAddDocuments={files => void addDocuments(files)} onRemoveDocument={removeDocument}
+      archivedCount={archivedCount} showingArchived={showingArchived} onToggleArchived={toggleArchivedView}
+      onArchive={(id, archive) => archiveConversation(id, archive)}
+      onRewind={(messageId) => void rewindToMessage(messageId, false)}
+      onEditAndResend={(messageId, nextContent) => void editAndResendMessage(messageId, nextContent)}
+      onFork={(messageId) => void forkFromMessage(messageId)}
+      onCompressContext={() => void compressConversationContext()}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}
       onDraft={setMessageDraft} onSend={() => void sendMessage()} onStop={() => void stopMessage()}
       onNew={startNewConversation} onOpen={id => { setLiveAnswer(null); void openConversation(id); }}
@@ -1645,7 +1844,15 @@ function AiAssistantView({
       onRename={(id, title) => renameConversation(id, title)}
       onSearch={searchConversations}
       onSaveMemory={saveMemoryFromChat}
-      onSwitchToAgentLargeFile={onHandoffToAgent ? (fileName) => onHandoffToAgent({ task: `请帮我分析刚准备上传的表格/文档「${fileName}」（已为您切换至 Codex 大文件工作区，可直接拖入 ≤ 20 MiB 表格/文档）。`, reason: "大文件与表格分析", preferredEngine: "codex" }) : undefined}
+      onSwitchToAgentLargeFile={onHandoffToAgent ? (fileName, rawFiles) => {
+        const recent = messages.slice(-4).map(m => `${m.role === "user" ? "用户" : "助手"}：${m.content.slice(0, 120)}`).join("\n");
+        onHandoffToAgent({
+          task: `请帮我深度分析文件「${fileName}」${recent ? `\n\n附前序对话背景：\n${recent}` : ""}`,
+          reason: "大文件与深度表格分析",
+          preferredEngine: "codex",
+          files: rawFiles,
+        });
+      } : undefined}
       onModel={id => void changeConversationModel(id)} onMore={() => void loadMoreConversations()}
       onExpand={id => void expandMessage(id)} onOlder={() => void loadOlderMessages()} onRefresh={() => { setLiveAnswer(null); void refresh(); }}
       onRemoveContext={() => { dismissedContextKeyRef.current = JSON.stringify(currentContextRef.current ?? pageContext ?? null); setPageContext(null); }}
@@ -1671,7 +1878,7 @@ function AiAssistantView({
           <label><span>状态</span><SearchableSelect value={modelDraft.status} onChange={(value) => setModelDraft((current) => ({ ...current, status: value as AiModelStatus, isDefaultTextModel: value === "enabled" && current.isDefaultTextModel }))} ariaLabel="模型状态" searchPlaceholder="搜索模型状态" options={[{ value: "enabled", label: "启用" }, { value: "disabled", label: "停用" }]} /></label>
           <label><span>最大输出 Token</span><input type="number" min={1} step={1} value={modelDraft.maxTokens} onChange={(event) => setModelDraft((current) => ({ ...current, maxTokens: Number(event.target.value) }))} /><small>可自由填写，按供应商端点的输出能力配置。</small></label>
           <label><span>推理开关</span><SearchableSelect value={modelDraft.reasoningMode} onChange={(value) => setModelDraft((current) => ({ ...current, reasoningMode: value as AiModelReasoningMode }))} ariaLabel="文本推理模式" searchPlaceholder="搜索推理模式" disabled={modelDraft.protocol !== "openai_compatible"} options={[{ value: "auto", label: "跟随供应商默认" }, { value: "disabled", label: "关闭推理（端点须支持）" }]} /><small>仅在端点明确支持时关闭；需要更多思考空间可调整输出额度与下方推理参数。</small></label>
-          <AiModelGenerationFields key={modelDraft.id || "new"} value={modelDraft.generationOptions} protocol={modelDraft.protocol} maxTokens={modelDraft.maxTokens} onMaxTokensChange={maxTokens => setModelDraft(current => ({ ...current, maxTokens }))} temperatureMilli={modelDraft.temperatureMilli} onTemperatureChange={temperatureMilli => setModelDraft(current => ({ ...current, temperatureMilli }))} onChange={generationOptions => setModelDraft(current => ({ ...current, generationOptions }))} onPricingValidityChange={setPricingValid} />
+          <AiModelGenerationFields key={modelDraft.id || "new"} value={modelDraft.generationOptions} protocol={modelDraft.protocol} maxTokens={modelDraft.maxTokens} onMaxTokensChange={maxTokens => setModelDraft(current => ({ ...current, maxTokens }))} temperatureMilli={modelDraft.temperatureMilli} onTemperatureChange={temperatureMilli => setModelDraft(current => ({ ...current, temperatureMilli }))} onChange={generationOptions => setModelDraft(current => ({ ...current, generationOptions }))} onPricingValidityChange={setPricingValid} fallbackCandidates={modelItems.filter(m => m.status === "enabled" && m.id !== modelDraft.id).map(m => ({ id: m.id, name: m.name }))} />
           <label><span>最大工具轮数</span><input type="number" min={1} step={1} value={modelDraft.maxToolRounds} onChange={(event) => setModelDraft((current) => ({ ...current, maxToolRounds: Number(event.target.value) }))} /><small>按复杂推理需要自由填写，不设固定轮数上限。</small></label>
           <label><span>工具调用总数</span><input type="number" min={1} step={1} value={modelDraft.maxTotalToolCalls} onChange={(event) => setModelDraft((current) => ({ ...current, maxTotalToolCalls: Number(event.target.value) }))} /><small>按填写值执行，不设固定总数上限；每项工具仍遵守权限、取消和自身资源保护。</small></label>
           <label className="ai-check-field"><input type="checkbox" checked={modelDraft.isDefaultTextModel} disabled={modelDraft.status !== "enabled"} onChange={(event) => setModelDraft((current) => ({ ...current, isDefaultTextModel: event.target.checked }))} /><span>设为默认对话模型</span></label>

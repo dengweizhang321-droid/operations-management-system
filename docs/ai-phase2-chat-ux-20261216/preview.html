@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>阶段二第一批：AI 对话工作台升级预览（合成演示）</title>
+  <style>
+    :root {
+      --bg: #f4f7f5;
+      --panel: #ffffff;
+      --border: #dce5df;
+      --ink: #172820;
+      --muted: #5d6f64;
+      --accent: #1f4d36;
+      --accent-soft: #e6f2ea;
+      --warn-bg: #fffaf0;
+      --warn-border: #f0d7a7;
+      --warn-ink: #6b4710;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--ink); background: var(--bg); }
+    .banner { padding: 8px 16px; background: #1f4d36; color: #fff; font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .banner span.tag { background: rgba(255,255,255,.18); padding: 2px 8px; border-radius: 99px; font-size: 11.5px; }
+    .shell { display: grid; grid-template-columns: 272px 1fr; height: calc(100vh - 38px); }
+    .side { background: #fbfdfb; border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 12px; gap: 10px; overflow-y: auto; }
+    .btn { border: 1px solid var(--border); background: #fff; color: var(--ink); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; }
+    .btn:hover { background: var(--accent-soft); border-color: #b7d1c1; color: var(--accent); }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn.primary:hover { opacity: .92; }
+    .btn.text { border: none; background: transparent; color: var(--muted); padding: 3px 6px; font-size: 12px; }
+    .btn.text:hover { background: var(--accent-soft); color: var(--accent); }
+    .side-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); margin-top: 6px; }
+    .conv-item { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; cursor: pointer; gap: 6px; }
+    .conv-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    .conv-item:hover { background: #eef5f0; }
+    .main { display: flex; flex-direction: column; min-width: 0; background: var(--panel); }
+    .topbar { padding: 10px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .find-bar { display: none; align-items: center; gap: 8px; padding: 6px 12px; margin: 10px 16px 0; border-radius: 10px; border: 1px solid #cfe0d6; background: #f7fbf8; }
+    .find-bar.open { display: flex; }
+    .find-bar input { flex: 1; border: none; background: transparent; outline: none; font-size: 13px; }
+    .messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+    .msg { max-width: 820px; border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; background: #fff; }
+    .msg.user { align-self: flex-end; background: #f5faf7; border-color: #d0e3d6; }
+    .msg.reset { background: #fffdf5; border-style: dashed; border-color: #e4cfa0; }
+    .msg.hit { outline: 1px solid #8ec2a3; }
+    .msg.hit-active { outline: 2px solid #1f4d36; background: #ebf7ef; }
+    .msg-head { font-size: 12px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
+    .msg-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 6px; border-top: 1px solid #edf3ef; font-size: 12px; color: var(--muted); }
+    .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 8px; background: #eef5f0; border: 1px solid #d5e2da; font-size: 12px; margin: 0 6px 6px 0; }
+    .pill .badge { background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 700; padding: 1px 5px; border-radius: 5px; }
+    .warn-bar { margin: 0 16px 8px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--warn-ink); font-size: 12.5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .composer-wrap { padding: 10px 16px 14px; border-top: 1px solid var(--border); background: #fbfdfb; }
+    .composer { border: 1px solid #c9dad0; border-radius: 12px; background: #fff; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .composer textarea { width: 100%; border: none; resize: none; outline: none; font: inherit; min-height: 46px; }
+    .composer-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .ctx-pill { border: 1px solid #cfe0d6; background: #f2f7f4; color: #1f4d36; border-radius: 99px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+    .ctx-pill.high { background: #fff3db; border-color: #f0d7a7; color: #8c5500; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .chip { border: 1px solid var(--border); background: #fff; border-radius: 99px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+    .chip.dashed { border-style: dashed; color: var(--accent); }
+    .edit-box textarea { width: 100%; border: 1px solid #b9d0c2; border-radius: 8px; padding: 8px; font: inherit; }
+    .toast { position: fixed; right: 16px; bottom: 16px; background: #172820; color: #fff; padding: 8px 14px; border-radius: 10px; font-size: 12.5px; display: none; }
+    @media (max-width: 760px) { .shell { grid-template-columns: 1fr; } .side { display: none; } }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <strong>AI 助理 · 阶段二第一批交互预览（2-A 文档直读 / 2-B 归档·回退·分叉·查找·快捷指令 / 2-C 压缩与退避重试）</strong>
+    <span class="tag">离线合成演示数据 · 不触发真实接口</span>
+  </div>
+  <div class="shell">
+    <aside class="side">
+      <button class="btn primary" onclick="toast('新建空白对话（可配置个人快捷指令 Chips）')">+ 新建对话</button>
+      <div class="side-head">
+        <span id="sideTitle">历史对话</span>
+        <button class="btn text" id="archiveToggleBtn" onclick="toggleArchiveView()">归档夹 (1)</button>
+      </div>
+      <div id="convList"></div>
+      <div style="margin-top:auto;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);">
+        <strong>模型重试策略（2-C 预览）</strong><br />
+        主力模型：自动重试 2 次（2s→5s，遵循 Retry-After）<br />
+        备用切换：已绑定「备用模型 B」
+      </div>
+    </aside>
+    <main class="main">
+      <div class="topbar">
+        <div>
+          <strong id="convTitle">直饮机 11 月复盘与新品参数核对</strong>
+          <span style="margin-left:8px;font-size:12px;color:var(--muted);">对话模式</span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn" onclick="toggleFind()">⌘F 对话内查找</button>
+          <button class="btn" onclick="compressDemo()">上下文 78% · 压缩</button>
+        </div>
+      </div>
+
+      <div class="find-bar" id="findBar">
+        <input id="findInput" placeholder="输入关键词（例如：直饮机 / 42.3% / ZG-70L），Enter 跳转，Esc 关闭" oninput="runFind()" onkeydown="onFindKey(event)" />
+        <span id="findCount" style="font-size:12px;color:var(--muted);"></span>
+        <button class="btn text" onclick="stepFind(-1)">上一条</button>
+        <button class="btn text" onclick="stepFind(1)">下一条</button>
+        <button class="btn text" onclick="toggleFind(false)">×</button>
+      </div>
+
+      <div class="messages" id="messages"></div>
+
+      <div class="warn-bar" id="largeFileBar">
+        <span>演示：当拖入 <strong>京东11月全量订单.xlsx（6.8 MB）</strong> 超 2 MiB 直读上限时，支持一键携带原件交接至 Codex。</span>
+        <button class="btn" onclick="toast('已携带原件 + 前序对话摘要切换至 Codex 工作区（演示）')">带原件转入 Codex（≤ 20 MiB）</button>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer">
+          <div id="docTray">
+            <span class="pill"><span class="badge">PDF</span><strong>ZG-70L产品说明书.pdf</strong><small>3页 · 420 KB · 对话直读</small></span>
+            <span class="pill"><span class="badge">XLSX</span><strong>11月重点SKU价格表.xlsx</strong><small>2个工作表 · 86 KB · 对话直读</small></span>
+          </div>
+          <textarea id="draft" placeholder="给小特发消息… 支持拖入图片或 PDF/DOCX/XLSX/CSV/MD（≤ 2 MiB 直读）"></textarea>
+          <div class="composer-foot">
+            <div style="display:flex;gap:6px;">
+              <button class="btn" onclick="toast('已选择图片/文档（≤ 2 MiB 直读，> 2 MiB 一键带原件转 Codex）')">+ 添加图片/文档</button>
+              <button class="btn" onclick="toast('模拟 429 限流：等待 2s 自动重试 → 主模型仍繁忙时自动切备用模型')">模拟 429 自动重试</button>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button class="ctx-pill high" onclick="compressDemo()">上下文 78% · 压缩</button>
+              <button class="btn primary" onclick="sendDemo()">发送</button>
+            </div>
+          </div>
+        </div>
+        <div class="chips" id="chips"></div>
+      </div>
+    </main>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let showingArchived = false;
+    let activeConvs = [
+      { id: "c1", title: "直饮机 11 月复盘与新品参数核对", archived: false },
+      { id: "c2", title: "广东仓 180 天库龄排查", archived: false },
+      { id: "c3", title: "双11历史价格复盘（已归档）", archived: true }
+    ];
+    let msgs = [
+      { id: "m1", role: "user", kind: "message", attachments: [{ kind: "document", name: "ZG-70L产品说明书.pdf", summary: "3页 · 420 KB" }], text: "结合这份说明书，核对 2026-11-01 至 2026-11-30 直饮机销售大毛利率和 ZG-70L 额定功率。" },
+      { id: "m2", role: "assistant", kind: "message", meta: "首字节前重试 1 次 · 耗时 2.4s", text: "1. 销售表现（2026-11-01 至 2026-11-30）：直饮机净销售额 128.5 万元，大毛利率 42.3%，退货率 6.2%（已排除刷刷仓）。\n2. 说明书直读结果：ZG-70L 额定功率 2200W，制热能力 70L/H。" },
+      { id: "m3", role: "user", kind: "message", attachments: [], text: "继续对比开水器同期表现，看看哪个细分毛利更高。" },
+      { id: "m4", role: "assistant", kind: "message", meta: "耗时 1.8s", text: "开水器同期净销售额 64.2 万元，大毛利率 38.1%，低于直饮机 4.2 个百分点。" }
+    ];
+    let chips = [
+      { label: "经营复盘", prompt: "请复盘近期核心品类净销售额、销量与大毛利率变化" },
+      { label: "库存预警", prompt: "盘点四类仓紧急补货 SKU" },
+      { label: "每周直饮机复盘（自定义）", prompt: "查直饮机近7天各细分品类净销售额、销量、大毛利率及退货率" }
+    ];
+    let editingId = "";
+    let findHits = [];
+    let findIdx = 0;
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(window._t);
+      window._t = setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+    function renderConvs() {
+      const list = activeConvs.filter(c => c.archived === showingArchived);
+      const archivedCnt = activeConvs.filter(c => c.archived).length;
+      document.getElementById("sideTitle").textContent = showingArchived ? "已归档对话" : "历史对话";
+      document.getElementById("archiveToggleBtn").textContent = showingArchived ? "返回活跃" : `归档夹 (${archivedCnt})`;
+      document.getElementById("convList").innerHTML = list.map((c, i) => `
+        <div class="conv-item ${i === 0 ? "active" : ""}">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${c.title}</span>
+          <button class="btn text" onclick="toggleConvArchive('${c.id}')">${c.archived ? "恢复" : "归档"}</button>
+        </div>
+      `).join("") || `<p style="font-size:12px;color:var(--muted);">暂无会话</p>`;
+    }
+    function toggleArchiveView() { showingArchived = !showingArchived; renderConvs(); }
+    function toggleConvArchive(id) {
+      const c = activeConvs.find(x => x.id === id);
+      if (c) { c.archived = !c.archived; toast(c.archived ? "已移入归档夹" : "已恢复至活跃列表"); renderConvs(); }
+    }
+    function renderMessages() {
+      const container = document.getElementById("messages");
+      const activeHit = findHits.length ? findHits[findIdx % findHits.length] : "";
+      container.innerHTML = msgs.map((m, idx) => `
+        <div class="msg ${m.role} ${m.kind === "context_reset" ? "reset" : ""} ${findHits.includes(m.id) ? "hit" : ""} ${activeHit === m.id ? "hit-active" : ""}" data-id="${m.id}">
+          <div class="msg-head">
+            <strong>${m.role === "user" ? "我" : (m.kind === "context_reset" ? "上下文摘要断点" : "小特")}</strong>
+            <span>${m.meta || ""}</span>
+          </div>
+          ${(m.attachments || []).map(a => `<div class="pill"><span class="badge">DOC</span>${a.name} <small>${a.summary}</small></div>`).join("")}
+          ${editingId === m.id ? `
+            <div class="edit-box">
+              <textarea id="editArea" rows="3">${m.text}</textarea>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+                <button class="btn" onclick="editingId='';renderMessages()">取消</button>
+                <button class="btn primary" onclick="commitEdit('${m.id}')">回退并重新发送</button>
+              </div>
+            </div>
+          ` : `<div style="white-space:pre-wrap;">${m.text}</div>`}
+          ${m.kind === "message" ? `
+            <div class="msg-actions">
+              ${m.role === "user" ? `<button class="btn text" onclick="editingId='${m.id}';renderMessages()">编辑重发</button>` : ""}
+              ${idx < msgs.length - 1 ? `<button class="btn text" onclick="rewindDemo('${m.id}')">回退至此</button>` : ""}
+              <button class="btn text" onclick="forkDemo('${m.id}')">分叉新对话</button>
+            </div>
+          ` : ""}
+        </div>
+      `).join("");
+    }
+    function commitEdit(id) {
+      const val = document.getElementById("editArea").value.trim();
+      if (!val) return;
+      const idx = msgs.findIndex(m => m.id === id);
+      msgs = msgs.slice(0, idx);
+      msgs.push({ id: "m" + Date.now(), role: "user", kind: "message", text: val });
+      msgs.push({ id: "a" + Date.now(), role: "assistant", kind: "message", meta: "已重新生成", text: "（演示回复）已按修改后的问题重新查询并更新回复，原计费与审计账本完整保留。" });
+      editingId = "";
+      renderMessages();
+      toast("已完成软回退并重新发送");
+    }
+    function rewindDemo(id) {
+      const idx = msgs.findIndex(m => m.id === id);
+      const removed = msgs.length - 1 - idx;
+      msgs = msgs.slice(0, idx + 1);
+      renderMessages();
+      toast(`已软回退 ${removed} 条后续消息（审计账本保留）`);
+    }
+    function forkDemo(id) {
+      const idx = msgs.findIndex(m => m.id === id);
+      activeConvs.unshift({ id: "fork-" + Date.now(), title: "直饮机 11 月复盘（分支）", archived: false });
+      renderConvs();
+      toast(`已从第 ${idx + 1} 条消息分叉出新分支会话`);
+    }
+    function compressDemo() {
+      msgs.push({
+        id: "reset-" + Date.now(),
+        role: "assistant",
+        kind: "context_reset",
+        text: "【上下文摘要压缩】（已将前序活跃消息压缩为保数字摘要）\n- 日期区间：2026-11-01 至 2026-11-30\n- 锁定数字：直饮机净销售额 128.5 万元、大毛利率 42.3%、退货率 6.2%；开水器净销售额 64.2 万元、大毛利率 38.1%；ZG-70L 额定功率 2200W。"
+      });
+      renderMessages();
+      toast("已插入保数字摘要断点，释放后续上下文窗口");
+    }
+    function sendDemo() {
+      const ta = document.getElementById("draft");
+      if (!ta.value.trim()) return;
+      msgs.push({ id: "u-" + Date.now(), role: "user", kind: "message", text: ta.value.trim() });
+      ta.value = "";
+      renderMessages();
+      toast("演示消息已加入对话");
+    }
+    function renderChips() {
+      document.getElementById("chips").innerHTML = chips.map(c => `
+        <button class="chip" onclick="document.getElementById('draft').value='${c.prompt.replace(/'/g, "\\'")}'">${c.label}</button>
+      `).join("") + `<button class="chip dashed" onclick="addChipDemo()">+ 自定义快捷指令</button>`;
+    }
+    function addChipDemo() {
+      const label = prompt("输入快捷指令短标签（例如：每日库存速查）：");
+      if (!label) return;
+      const text = prompt("输入完整指令内容：");
+      if (!text) return;
+      chips.push({ label, prompt: text });
+      renderChips();
+      toast("已保存个人快捷指令");
+    }
+    function toggleFind(force) {
+      const bar = document.getElementById("findBar");
+      const open = force !== undefined ? force : !bar.classList.contains("open");
+      bar.classList.toggle("open", open);
+      if (open) { document.getElementById("findInput").focus(); runFind(); }
+      else { findHits = []; renderMessages(); }
+    }
+    function runFind() {
+      const q = document.getElementById("findInput").value.trim().toLowerCase();
+      findHits = q ? msgs.filter(m => m.text.toLowerCase().includes(q)).map(m => m.id) : [];
+      findIdx = 0;
+      document.getElementById("findCount").textContent = q ? (findHits.length ? `1 / ${findHits.length}` : "0 匹配") : "";
+      renderMessages();
+    }
+    function stepFind(delta) {
+      if (!findHits.length) return;
+      findIdx = (findIdx + delta + findHits.length) % findHits.length;
+      document.getElementById("findCount").textContent = `${findIdx + 1} / ${findHits.length}`;
+      renderMessages();
+      const el = document.querySelector(`[data-id="${findHits[findIdx]}"]`);
+      if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+    function onFindKey(e) {
+      if (e.key === "Enter") { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
+      if (e.key === "Escape") { e.preventDefault(); toggleFind(false); }
+    }
+    window.addEventListener("keydown", e => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") { e.preventDefault(); toggleFind(true); }
+    });
+    renderConvs();
+    renderMessages();
+    renderChips();
+  </script>
+</body>
+</html>

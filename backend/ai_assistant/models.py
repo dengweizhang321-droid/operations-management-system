@@ -688,6 +688,7 @@ class AiConversationMessages(models.Model):
     role = models.TextField()
     content = models.TextField()
     message_kind = models.TextField(default="message")
+    superseded_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -699,6 +700,10 @@ class AiConversationMessages(models.Model):
             ),
             models.Index(
                 fields=["conversation_id", "created_at"], name="ai_701838ab3eade5e8d9e8"
+            ),
+            models.Index(
+                fields=["conversation_id", "superseded_at", "ordinal"],
+                name="ai_msg_conv_active_idx",
             ),
         ]
         constraints = [
@@ -733,6 +738,7 @@ class AiConversations(models.Model):
     title = models.TextField()
     model_id = models.TextField(null=True, blank=True)
     created_by = models.TextField()
+    archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(default=timezone.now)
 
@@ -742,6 +748,10 @@ class AiConversations(models.Model):
             models.Index(fields=["updated_at", "id"], name="ai_56a5a65c0a8e0cdee639"),
             models.Index(
                 fields=["created_by", "updated_at"], name="ai_1eb6c53b52c522d7a849"
+            ),
+            models.Index(
+                fields=["created_by", "archived_at", "updated_at"],
+                name="ai_conv_owner_archived_idx",
             ),
         ]
 
