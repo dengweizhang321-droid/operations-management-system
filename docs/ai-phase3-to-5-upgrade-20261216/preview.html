@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>特睿思 AI 能力升级（阶段 3–5）离线交互预览</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --border: #e5e7eb;
+    --text: #111827;
+    --muted: #6b7280;
+    --primary: #1d4ed8;
+    --primary-soft: #eff6ff;
+    --warn-bg: #fffbeb;
+    --warn-border: #f59e0b;
+    --ok-bg: #ecfdf5;
+    --ok-text: #065f46;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+  header { background: #0f172a; color: #fff; padding: 20px 28px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 4px 0 0; font-size: 13px; color: #cbd5e1; }
+  .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; color: #93c5fd; border: 1px solid #334155; }
+  nav { background: var(--panel); border-bottom: 1px solid var(--border); padding: 10px 28px; display: flex; gap: 8px; flex-wrap: wrap; position: sticky; top: 0; z-index: 10; }
+  nav button { border: 1px solid var(--border); background: #fff; color: var(--text); padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
+  nav button.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  main { max-width: 1180px; margin: 20px auto; padding: 0 20px 48px; }
+  .tab { display: none; }
+  .tab.active { display: grid; gap: 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+  .eyebrow { font-size: 11px; letter-spacing: 0.08em; color: var(--primary); font-weight: 700; text-transform: uppercase; }
+  h2 { margin: 4px 0 6px; font-size: 18px; }
+  h3 { margin: 0 0 8px; font-size: 15px; }
+  .muted { color: var(--muted); font-size: 13px; margin: 0; }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .card { border: 1px solid var(--border); border-radius: 10px; padding: 14px; background: #fcfcfd; }
+  .card-top { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; background: var(--primary-soft); color: var(--primary); }
+  .badge-ok { background: var(--ok-bg); color: var(--ok-text); }
+  .badge-warn { background: var(--warn-bg); color: #92400e; border: 1px solid var(--warn-border); }
+  .btn { padding: 7px 12px; border-radius: 7px; border: 1px solid var(--border); background: #fff; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .warn-box { background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 8px; padding: 10px 14px; font-size: 13px; color: #78350f; }
+  .cite { font-size: 12px; color: var(--primary); font-weight: 600; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; margin: 8px 0 0; }
+  .banner { background: #fef3c7; border-bottom: 1px solid #f59e0b; padding: 8px 28px; font-size: 12px; color: #78350f; }
+</style>
+</head>
+<body>
+<div class="banner">离线交互原型预览（演示数据均为虚构合成样本，非真实经营数据 · 零外链可离线双击打开）</div>
+<header>
+  <div>
+    <h1>特睿思运营管理系统 · AI 升级阶段 3–5 界面预览</h1>
+    <p>包含：完整形态技能包管理（阶段 3）· 专题项目空间与 DWS 确认卡 · AI 空间 2.0（阶段 4）· 产品知识库混合向量 RAG（阶段 5）</p>
+  </div>
+  <span class="pill">Offline Preview · v2026.12</span>
+</header>
+
+<nav role="tablist">
+  <button class="active" onclick="showTab('t-skills', this)">阶段 3 · 完整形态技能包</button>
+  <button onclick="showTab('t-projects', this)">阶段 4 · 项目空间 &amp; 确认卡</button>
+  <button onclick="showTab('t-space', this)">阶段 4 · AI 空间 2.0（5 场景）</button>
+  <button onclick="showTab('t-rag', this)">阶段 5 · 产品知识库 RAG</button>
+</nav>
+
+<main>
+  <section id="t-skills" class="tab active">
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div>
+          <span class="eyebrow">SKILL PACKAGES · PHASE 3</span>
+          <h2>完整形态技能包（SKILL.md + scripts + references）</h2>
+          <p class="muted">一键同步本地仓库 <code>.agents/skills/</code>（单源真相），支持两段式 <code>.zip</code> 安全预检导入、导出与提炼 2.0 随包发布。</p>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-primary" onclick="alert('模拟同步：发现 16 个本地技能，全部幂等同步完成')">同步本地 .agents/skills</button>
+          <button class="btn" onclick="alert('打开两段式 .zip 预检：路径穿越/可执行后缀拦截 + 冲突版本确认')">导入 .zip 技能包</button>
+        </div>
+      </div>
+      <div class="grid-3" style="margin-top:14px;">
+        <div class="card">
+          <div class="card-top"><span class="badge">本地仓库同步</span><span>v1 · 已启用</span></div>
+          <h3>promotion-diagnosis</h3>
+          <p class="muted">近 30 天推广深度诊断、SKU 花费异常定位与 6% 预算规划。</p>
+          <p class="muted" style="margin-top:6px;">4 个文件（含 1 个校验脚本） · SHA <code>9f4a21c0</code></p>
+        </div>
+        <div class="card">
+          <div class="card-top"><span class="badge badge-ok">提炼 2.0 发布</span><span>v2 · 已启用</span></div>
+          <h3>promo-anomaly-attribution</h3>
+          <p class="muted">由已审核任务提炼生成，捆绑 <code>scripts/check_roi.py</code> 与阈值参考表。</p>
+          <p class="muted" style="margin-top:6px;">3 个文件（含 1 个 Python 脚本） · SHA <code>c17b80e4</code></p>
+        </div>
+        <div class="card">
+          <div class="card-top"><span class="badge">ZIP 包导入</span><span>v1 · 已启用</span></div>
+          <h3>market-industry-competitor-analysis</h3>
+          <p class="muted">行业榜单大盘、价格带格局、品牌集中度与竞品 SKU 流失分析。</p>
+          <p class="muted" style="margin-top:6px;">5 个文件 · <code>manifest.json</code> 已就绪</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="t-projects" class="tab">
+    <div class="panel">
+      <span class="eyebrow">PROJECT SPACES · PHASE 4-A</span>
+      <h2>专题项目空间（共享资料 + 专属指令 + 多子线程汇总）</h2>
+      <div class="grid-2" style="margin-top:12px;">
+        <div class="card">
+          <div class="card-top"><span class="badge">进行中</span><span>2 份资料 · 2 条置顶备忘 · 3 个线程</span></div>
+          <h3>双11志高大促作战室</h3>
+          <p class="muted">专属指令：默认对比去年双11同期，突出净水器核心款与高毛利 SKU，推广费率不超 6%。</p>
+          <ul style="font-size:13px;padding-left:18px;margin:8px 0 0;">
+            <li>📄 <code>double11_plan.md</code>（目标净销 320 万，毛利底线 38%）</li>
+            <li>📌 核心底线：低 ROI 词先降价不盲目关停主推款</li>
+            <li>💬 子线程汇总：推广分析（chat）· 备货测算（agent）· 竞品价格追踪（chat）</li>
+          </ul>
+        </div>
+        <div class="card">
+          <div class="card-top"><span class="badge badge-warn">风险：high · 待人工确认</span><span>摘要 <code>a83f12d9c04e</code></span></div>
+          <h3>京准通推广调整建议草稿（确认卡）</h3>
+          <p class="muted">志高商用电器京东自营旗舰店 · 建议下调 3 个低 ROI 计划出价（系统不自动改投放账户，确认后锁定审计回执）。</p>
+          <div style="display:flex;gap:8px;margin-top:10px;">
+            <button class="btn btn-primary" onclick="alert('已按 SHA-256 摘要校验通过并写入幂等审计回执')">确认执行</button>
+            <button class="btn" onclick="alert('已驳回草稿')">驳回</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="panel">
+      <span class="eyebrow">HOST LOOPBACK DWS BRIDGE · PHASE 4-B</span>
+      <h3>宿主机 <code>127.0.0.1:5792</code> HMAC-SHA256 钉钉受控桥</h3>
+      <p class="muted">仅允许回环绑定，只读命令（<code>calendar.list / todo.list / doc.read / minutes.read</code>）直查；写入命令（<code>todo.create / doc.draft / reminder.send</code>）必须先经上方确认卡绑定摘要。</p>
+    </div>
+  </section>
+
+  <section id="t-space" class="tab">
+    <div class="panel">
+      <span class="eyebrow">AI SPACE 2.0 · PHASE 4-C</span>
+      <h2>5 场景商品视觉 + 自动拉取自家白底图与竞品参考图</h2>
+      <div class="grid-3" style="margin-top:12px;">
+        <div class="card"><strong>◇ 商品主图</strong><p class="muted">1024×1024 · 纯净主体与电商摄影构图</p></div>
+        <div class="card"><strong>◫ SKU 规格图（新增）</strong><p class="muted">1024×1024 · 清晰呈现容量、配色与配置差异</p></div>
+        <div class="card"><strong>▤ 卖点详情</strong><p class="muted">1024×1536 · 突出可核验卖点与材质细节</p></div>
+        <div class="card"><strong>✦ 活动视觉</strong><p class="muted">1536×1024 · 保留主图与大促文案安全留白</p></div>
+        <div class="card" style="border-color:#f59e0b;background:#fffbeb;"><strong>⚑ 买家秀草稿（内部参考 · 新增）</strong><p class="muted">1024×1024 · 严禁对外发布为真实评价或真人代言</p></div>
+      </div>
+      <div class="warn-box" style="margin-top:12px;">
+        <strong>多参考图拉取（最多 4 张）：</strong>支持从 <code>NetshopRow</code> 自动拉取自家 SKU 白底图，并从 <code>MarketImageCache</code> 勾选市场竞品构图参考图，一键传入图生图任务。
+      </div>
+    </div>
+  </section>
+
+  <section id="t-rag" class="tab">
+    <div class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <span class="eyebrow">PRODUCT KNOWLEDGE RAG · PHASE 5</span>
+          <h2>产品知识库 + 混合向量 RRF 检索（直供 Chat 问答）</h2>
+          <p class="muted">结构化 Excel/CSV 按「1 行 1 完整型号卡」入库，说明书 PDF/DOCX/MD 按章节树切块；支持独立 Embedding/Rerank 通道与无向量自动词法降级。</p>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <span class="badge badge-ok">Embedding：独立通道（不污染对话下拉）</span>
+          <span class="badge">RRF + 精确型号强加权</span>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top:14px;">
+        <div class="card">
+          <h3>混合召回命中示例（测试问：ZG-70L 额定功率和尺寸？）</h3>
+          <div class="cite">[出处：2026志高商用直饮机参数表 v2.0 · ZG-70L] · 精确型号命中 · RRF 0.5328</div>
+          <pre>品牌: 志高
+品类: 直饮机
+型号: ZG-70L
+SKU编码: 100088001
+额定功率: 3000W
+水箱容量: 70L
+机身尺寸: 420x400x1320mm
+质保政策: 整机质保1年，核心加热管3年</pre>
+        </div>
+        <div class="card">
+          <h3>Chat 强制出处溯源与未收录拒答</h3>
+          <p style="font-size:13px;margin:0 0 8px;"><strong>用户：</strong>ZG-70L 功率、尺寸和噪音分贝分别是多少？</p>
+          <p style="font-size:13px;margin:0;"><strong>AI 回答：</strong>志高 ZG-70L 额定功率为 <strong>3000W</strong>，机身尺寸为 <strong>420×400×1320mm</strong>，整机质保 1 年、核心加热管 3 年 <span class="cite">[出处：2026志高商用直饮机参数表 v2.0 · ZG-70L]</span>。<br />关于「运行噪音分贝」，<strong>当前产品知识库未收录该参数</strong>，建议核对出厂检验报告后再对外回复。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+function showTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+  btn.classList.add('active');
+}
+</script>
+</body>
+</html>
