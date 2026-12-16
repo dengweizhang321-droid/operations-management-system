@@ -9,8 +9,68 @@ import zipfile
 from xml.sax.saxutils import escape
 from .policy import AiError, canonical
 from .artifacts import UNSAFE
+from .report_visual_audit import audit_html_report
 
 NOTE = "取数明细仅包含本次任务实际收到的有界结果，不等于业务全量导出。日期覆盖、分页与截断以来源回执为准，缺失不等于零。"
+
+CN_COLUMN_LABELS = {
+    "imageUrl": "商品图",
+    "image_url": "商品图",
+    "imgUrl": "商品图",
+    "picUrl": "商品图",
+    "thumbnail": "商品图",
+    "skuId": "SKU编码",
+    "sku_id": "SKU编码",
+    "spuId": "SPU编码",
+    "spu_id": "SPU编码",
+    "productCode": "货品编码",
+    "product_code": "货品编码",
+    "productName": "商品名称",
+    "product_name": "商品名称",
+    "shopName": "店铺",
+    "shop_name": "店铺",
+    "platform": "平台",
+    "category": "类目",
+    "brand": "品牌",
+    "subdivisionName": "细分品类",
+    "businessDate": "业务日期",
+    "netSalesCents": "净销售额（分）",
+    "netSalesYuan": "净销售额（元）",
+    "netQuantity": "净销量",
+    "costAmountCents": "货品成本（分）",
+    "grossMarginRate": "大毛利率",
+    "returnRate": "退货率",
+    "averageOrderValueCents": "件均客单价（分）",
+    "visitors": "访客数",
+    "transactionCustomers": "成交客户数",
+    "conversionRate": "转化率",
+    "spendCents": "推广花费（分）",
+    "gmvCents": "平台成交额（分）",
+    "roi": "投产比 ROI",
+    "availableStock": "可用库存",
+    "inTransitStock": "在途库存",
+    "turnoverDays": "周转天数",
+}
+
+_IMAGE_COL_NAMES = frozenset({"imageurl", "image_url", "imgurl", "picurl", "thumbnail", "商品图", "主图", "缩略图"})
+_SKU_COL_NAMES = frozenset({"skuid", "sku_id", "sku编码", "sku", "productcode", "product_code", "货品编码"})
+_SAFE_IMG_URL_RE = re.compile(r"^(?:https://|data:image/(?:png|jpeg|webp|svg\+xml);base64,|/api/)", re.I)
+_SAFE_LINK_URL_RE = re.compile(r"^https://", re.I)
+
+
+def _cn_header(col: str) -> str:
+    return CN_COLUMN_LABELS.get(col, col)
+
+
+def _reorder_sku_image_first(columns: list[str], rows: list[list]):
+    """Hoist any product thumbnail image column to index 0 for visual SKU tables."""
+    img_idx = next((i for i, c in enumerate(columns) if str(c).strip().lower() in _IMAGE_COL_NAMES), None)
+    if img_idx is None or img_idx == 0:
+        return columns, rows, img_idx
+    order = [img_idx] + [i for i in range(len(columns)) if i != img_idx]
+    new_cols = [columns[i] for i in order]
+    new_rows = [[row[i] if i < len(row) else None for i in order] for row in rows]
+    return new_cols, new_rows, 0
 
 
 def safe_text(value):
@@ -105,15 +165,64 @@ def render(report_id, snapshot, sections, sources, format, draft):
     if format == "xlsx":
         report_rows = [[s["title"] if offset == 0 else "", s["body"][offset:offset+400]] for s in sections for offset in range(0, len(s["body"]), 400)]
         sheets = [("报告说明", [["项目", "内容"], *metadata]), ("分析报告", [["章节", "正文"], *report_rows]), ("取数来源", provenance)]
-        sheets.extend((f"明细{i}", [["来源路径", path], columns, *rows]) for i, (path, columns, rows) in enumerate(tables, 1))
+        for i, (path, columns, rows) in enumerate(tables, 1):
+            reordered_cols, reordered_rows, _ = _reorder_sku_image_first(columns, rows)
+            cn_cols = [_cn_header(c) for c in reordered_cols]
+            sheets.append((f"明细{i}", [["来源路径", path], cn_cols, *reordered_rows]))
         raw = workbook(sheets)
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        visual_review = None
     else:
         esc = lambda value: html.escape(safe_text(value))
+        def render_cell(col_raw, value):
+            col_key = str(col_raw).strip().lower()
+            raw_str = "" if value is None else safe_text(value).strip()
+            if col_key in _IMAGE_COL_NAMES and raw_str and _SAFE_IMG_URL_RE.match(raw_str):
+                return f'<td class="sku-img-cell"><img src="{esc(raw_str)}" alt="商品主图" loading="lazy" /></td>'
+            if col_key in _SKU_COL_NAMES and raw_str:
+                if re.fullmatch(r"\d{6,16}", raw_str) and "京东" in str(filters.get("platform", "")):
+                    href = f"https://item.jd.com/{raw_str}.html"
+                    return f'<td class="mono"><a href="{esc(href)}" target="_blank" rel="noopener noreferrer">{esc(raw_str)}</a></td>'
+                return f'<td class="mono">{esc(raw_str)}</td>'
+            if raw_str and _SAFE_LINK_URL_RE.match(raw_str) and ("url" in col_key or "链接" in col_key):
+                return f'<td><a href="{esc(raw_str)}" target="_blank" rel="noopener noreferrer">查看链接</a></td>'
+            if type(value) in (int, float) and math.isfinite(value):
+                return f'<td class="num">{esc(value)}</td>'
+            return f'<td>{esc(raw_str)}</td>'
+
         def table(headers, rows):
-            return '<div class="scroll"><table><thead><tr>' + ''.join('<th>'+esc(c)+'</th>' for c in headers) + '</tr></thead><tbody>' + ''.join('<tr>'+''.join('<td>'+esc('' if c is None else c)+'</td>' for c in row)+'</tr>' for row in rows) + '</tbody></table></div>'
-        raw = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title><style>body{margin:0;background:#f4f7f5;color:#172820;font:15px/1.75 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1080px;margin:40px auto;padding:36px;background:white;border-top:6px solid #246749}h1{font-size:30px}h2{font-size:20px;color:#246749;border-bottom:1px solid #dbe7df;padding-bottom:10px}section{margin:32px 0}.body{white-space:pre-wrap;overflow-wrap:anywhere}.note{padding:16px;background:#edf5ef}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #dbe7df;padding:8px;text-align:left;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere;max-width:600px}th{background:#edf5ef}@media(max-width:700px){main{margin:0;padding:20px}}@media print{main{margin:0;padding:0}section{break-inside:avoid}}</style><main><p>'+esc(label)+'</p><h1>'+esc(title)+'</h1><p>'+esc(filters["platform"]+' · '+filters["shop"]+' · '+filters["startDate"]+' 至 '+filters["endDate"])+'</p><p class="note">'+esc(NOTE)+'</p>' + ''.join('<section><h2>'+esc(s["title"])+'</h2><div class="body">'+esc(s["body"])+'</div></section>' for s in sections) + '<section><h2>报告版本与范围</h2>'+table(["项目", "内容"], metadata)+'</section><section><h2>取数来源</h2>'+table(provenance[0], provenance[1:])+'</section>'+''.join('<details><summary>'+esc(path)+'</summary>'+table(columns, rows)+'</details>' for path, columns, rows in tables)+'</main></html>').encode()
+            reordered_cols, reordered_rows, _ = _reorder_sku_image_first(headers, rows)
+            head_html = ''.join('<th>' + esc(_cn_header(c)) + '</th>' for c in reordered_cols)
+            body_html = ''.join(
+                '<tr>' + ''.join(render_cell(reordered_cols[j], c) for j, c in enumerate(row)) + '</tr>'
+                for row in reordered_rows
+            )
+            return f'<div class="scroll"><table><thead><tr>{head_html}</tr></thead><tbody>{body_html}</tbody></table></div>'
+
+        html_text = (
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'
+            + esc(title)
+            + '</title><style>body{margin:0;background:#f4f7f5;color:#172820;font:15px/1.75 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1120px;margin:40px auto;padding:36px;background:white;border-top:6px solid #246749}h1{font-size:30px}h2{font-size:20px;color:#246749;border-bottom:1px solid #dbe7df;padding-bottom:10px}section{margin:32px 0}.body{white-space:pre-wrap;overflow-wrap:anywhere}.note{padding:16px;background:#edf5ef}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #dbe7df;padding:8px;text-align:left;vertical-align:middle;white-space:pre-wrap;overflow-wrap:anywhere;max-width:600px}th{background:#edf5ef;white-space:nowrap}td.num{text-align:right;font-variant-numeric:tabular-nums}td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}td.sku-img-cell{width:68px;text-align:center;padding:4px}td.sku-img-cell img{width:56px;height:56px;object-fit:contain;background:#fff;border:1px solid #dce5df;border-radius:6px;display:block;margin:auto}.report-chart{margin:20px 0;padding:14px;border:1px solid #dbe7df;border-radius:10px;background:#fbfdfb}.report-chart figcaption{font-weight:600;color:#1f4d36;margin-bottom:8px}.report-chart svg{max-width:100%;height:auto;display:block;margin:auto}@media(max-width:700px){main{margin:0;padding:20px}}@media print{main{margin:0;padding:0}section{break-inside:avoid}}</style><main><p>'
+            + esc(label)
+            + '</p><h1>'
+            + esc(title)
+            + '</h1><p>'
+            + esc(filters["platform"] + ' · ' + filters["shop"] + ' · ' + filters["startDate"] + ' 至 ' + filters["endDate"])
+            + '</p><p class="note">'
+            + esc(NOTE)
+            + '</p>'
+            + ''.join('<section><h2>' + esc(s["title"]) + '</h2><div class="body">' + esc(s["body"]) + '</div></section>' for s in sections)
+            + '<section><h2>报告版本与范围</h2>' + table(["项目", "内容"], metadata) + '</section>'
+            + '<section><h2>取数来源</h2>' + table(provenance[0], provenance[1:]) + '</section>'
+            + ''.join('<details><summary>' + esc(path) + '</summary>' + table(columns, rows) + '</details>' for path, columns, rows in tables)
+            + '</main></html>'
+        )
+        visual_review = audit_html_report(html_text)
+        raw = html_text.encode()
         mime = "text/html; charset=utf-8"
     if len(raw) > 2*1024*1024:
         raise AiError("报告文件超过2 MiB", "payload_too_large", 413)
-    return {"base64": base64.b64encode(raw).decode(), "mimeType": mime, "fileName": f"{title}-{filters['startDate']}-{label}.{format}"}
+    out_payload = {"base64": base64.b64encode(raw).decode(), "mimeType": mime, "fileName": f"{title}-{filters['startDate']}-{label}.{format}"}
+    if visual_review is not None:
+        out_payload["visualReview"] = visual_review
+    return out_payload

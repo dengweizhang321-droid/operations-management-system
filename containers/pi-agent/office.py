@@ -74,7 +74,8 @@ def calculate(row, spec):
 def validate(d, fmt):
     require(isinstance(d, dict) and d.get('version', 1) == 1, 'recipe_version')
     require(set(d) <= {'version', 'title', 'summary', 'source', 'asOf', 'scope', 'notes', 'columns',
-                       'rows', 'sumColumns', 'rowFormulas', 'chart', 'summaryTable', 'sections'}, 'unexpected_fields')
+                       'rows', 'sumColumns', 'rowFormulas', 'chart', 'summaryTable', 'sections',
+                       'imageColumn', 'linkColumn'}, 'unexpected_fields')
     for key, length in [('title', 80), ('summary', 600), ('source', 200), ('asOf', 60), ('scope', 300)]:
         require(text(d.get(key), length) and d[key].strip(), 'invalid_' + key)
     if 'sections' in d:
@@ -119,12 +120,44 @@ def validate(d, fmt):
     sums = d.setdefault('sumColumns', [])
     require(isinstance(sums, list) and all(type(j) is int and 0 <= j < len(headers)
             and all(number(row[j]) for row in rows) for j in sums) and len(set(sums)) == len(sums), 'invalid_sum_columns')
+    if 'imageColumn' in d:
+        ic = d['imageColumn']
+        require(fmt == 'html' and type(ic) is int and 0 <= ic < len(headers), 'invalid_image_column')
+    if 'linkColumn' in d:
+        lc = d['linkColumn']
+        require(fmt == 'html' and type(lc) is int and 0 <= lc < len(headers), 'invalid_link_column')
     chart = d.get('chart')
     if chart is not None:
-        require(isinstance(chart, dict) and set(chart) == {'kind', 'x', 'y'} and chart.get('kind') in ('bar', 'line') and
-                all(type(chart.get(k)) is int and 0 <= chart[k] < len(headers) for k in ('x', 'y')) and
-                chart['x'] != chart['y'] and len(rows) <= 100 and
-                all(r[chart['x']] is not None and number(r[chart['y']]) for r in rows), 'invalid_chart')
+        require(isinstance(chart, dict), 'invalid_chart')
+        kind = chart.get('kind')
+        if kind in ('bar', 'line', 'horizontal_bar', 'pie_donut'):
+            require(set(chart) <= {'kind', 'x', 'y', 'title'} and {'x', 'y'} <= set(chart) and
+                    all(type(chart.get(k)) is int and 0 <= chart[k] < len(headers) for k in ('x', 'y')) and
+                    chart['x'] != chart['y'] and len(rows) <= 100 and
+                    all(r[chart['x']] is not None and number(r[chart['y']]) for r in rows), 'invalid_chart')
+        elif kind == 'stacked_bar':
+            require(fmt == 'html' and set(chart) <= {'kind', 'x', 'series', 'title'} and {'x', 'series'} <= set(chart) and
+                    type(chart['x']) is int and 0 <= chart['x'] < len(headers) and
+                    isinstance(chart['series'], list) and 2 <= len(chart['series']) <= 6 and
+                    all(type(c) is int and 0 <= c < len(headers) and c != chart['x'] for c in chart['series']) and
+                    len(rows) <= 60 and all(r[chart['x']] is not None and all(number(r[c]) for c in chart['series']) for r in rows), 'invalid_chart')
+        elif kind == 'dual_axis':
+            require(fmt == 'html' and set(chart) <= {'kind', 'x', 'y', 'y2', 'title'} and {'x', 'y', 'y2'} <= set(chart) and
+                    all(type(chart[k]) is int and 0 <= chart[k] < len(headers) for k in ('x', 'y', 'y2')) and
+                    len({chart['x'], chart['y'], chart['y2']}) == 3 and len(rows) <= 100 and
+                    all(r[chart['x']] is not None and number(r[chart['y']]) and number(r[chart['y2']]) for r in rows), 'invalid_chart')
+        elif kind == 'quadrant_scatter':
+            require(fmt == 'html' and set(chart) <= {'kind', 'x', 'y', 'label', 'size', 'xMid', 'yMid', 'title'} and {'x', 'y'} <= set(chart) and
+                    all(type(chart[k]) is int and 0 <= chart[k] < len(headers) for k in ('x', 'y')) and
+                    chart['x'] != chart['y'] and len(rows) <= 100 and
+                    all(number(r[chart['x']]) and number(r[chart['y']]) for r in rows), 'invalid_chart')
+        elif kind == 'price_heatmap':
+            require(fmt == 'html' and set(chart) <= {'kind', 'x', 'y', 'value', 'title'} and {'x', 'y', 'value'} <= set(chart) and
+                    all(type(chart[k]) is int and 0 <= chart[k] < len(headers) for k in ('x', 'y', 'value')) and
+                    len({chart['x'], chart['y'], chart['value']}) == 3 and len(rows) <= 200 and
+                    all(r[chart['x']] is not None and r[chart['y']] is not None and number(r[chart['value']]) for r in rows), 'invalid_chart')
+        else:
+            require(False, 'invalid_chart')
     if 'summaryTable' in d:
         table = d['summaryTable']
         require(fmt == 'xlsx' and isinstance(table, dict) and set(table) == {'groupColumn', 'sumColumns'}, 'invalid_summary')
@@ -599,47 +632,243 @@ def pdf(d, out):
     require(out.getvalue().rstrip().endswith(b'%%EOF'), 'pdf_incomplete')
 
 
+_SVG_PALETTE = ('#12655d', '#2b8a78', '#e08e45', '#3b6ea5', '#c95b48', '#6c5fa7', '#7c9a3d', '#8d6e63')
+_SAFE_IMG_RE = re.compile(r'^(?:https://|data:image/(?:png|jpeg|webp|svg\+xml);base64,|/api/)', re.I)
+_SAFE_LINK_RE = re.compile(r'^https://', re.I)
+
+
+def _fmt_num(v):
+    if isinstance(v, int) or abs(v - round(v)) < 1e-6:
+        return f'{int(round(v)):,}'
+    return f'{v:,.1f}' if abs(v) >= 100 else f'{v:,.2f}'
+
+
 def svg(d):
     spec = d.get('chart')
     if not spec:
         return ''
-    values = [r[spec['y']] for r in d['rows']]
-    low, high = min(0, *values), max(0, *values)
-    def y(v):
-        return 172 - 144 * (v - low) / (high - low or 1)
-    step = 640 / len(values)
-    points = [(60 + (i + .5) * step, y(v)) for i, v in enumerate(values)]
-    content = [f'<line stroke="#78948b" x1="60" x2="700" y1="{y(0)}" y2="{y(0)}"/>']
-    if spec['kind'] == 'line':
-        path = ' '.join(f'{a},{b}' for a, b in points)
-        content.append(f'<polyline fill="none" stroke="#12655d" stroke-width="2" points="{path}"/>')
-    for i, (a, b) in enumerate(points):
-        label = escape(display(d['rows'][i][spec['x']]))
-        if spec['kind'] == 'line':
-            shape = f'<circle cx="{a}" cy="{b}" r="3"/>'
-        else:
-            shape = f'<rect x="{a - step * .28}" y="{min(y(0), b)}" width="{step * .56}" height="{abs(y(0) - b)}"/>'
-        content.append(f'<g><title>{label}　{values[i]}</title>{shape}</g>')
-        if i % math.ceil(len(points) / 6) == 0:
-            content.append(f'<text x="{a}" y="195" text-anchor="middle" font-size="11">{escape(display(d["rows"][i][spec["x"]])[:7])}</text>')
-    label = escape(d['columns'][spec['y']])
-    return f'<h2>{label} · 全部明细</h2><svg viewBox="0 0 760 212" role="img" aria-label="{label}" fill="#12655d">{"".join(content)}</svg>'
+    kind = spec['kind']
+    rows = d['rows']
+    cols = d['columns']
+    title = str(spec.get('title') or '').strip()
+
+    if kind in ('bar', 'line'):
+        values = [r[spec['y']] for r in rows]
+        low, high = min(0, *values), max(0, *values)
+        def y(v):
+            return 172 - 144 * (v - low) / (high - low or 1)
+        step = 640 / len(values)
+        points = [(60 + (i + .5) * step, y(v)) for i, v in enumerate(values)]
+        content = [f'<line stroke="#78948b" x1="60" x2="700" y1="{y(0)}" y2="{y(0)}"/>']
+        if kind == 'line':
+            path = ' '.join(f'{a},{b}' for a, b in points)
+            content.append(f'<polyline fill="none" stroke="#12655d" stroke-width="2" points="{path}"/>')
+        for i, (a, b) in enumerate(points):
+            label = escape(display(rows[i][spec['x']]))
+            if kind == 'line':
+                shape = f'<circle cx="{a}" cy="{b}" r="3"/>'
+            else:
+                shape = f'<rect x="{a - step * .28}" y="{min(y(0), b)}" width="{step * .56}" height="{abs(y(0) - b)}"/>'
+            content.append(f'<g><title>{label}　{values[i]}</title>{shape}</g>')
+            if i % math.ceil(len(points) / 6) == 0:
+                content.append(f'<text x="{a}" y="195" text-anchor="middle" font-size="11">{escape(display(rows[i][spec["x"]])[:7])}</text>')
+        label = escape(title or cols[spec['y']])
+        return f'<h2>{label} · 全部明细</h2><svg viewBox="0 0 760 212" role="img" aria-label="{label}" fill="#12655d">{"".join(content)}</svg>'
+
+    if kind == 'horizontal_bar':
+        shown = rows[:20]
+        vals = [float(r[spec['y']]) for r in shown]
+        max_v = max(1e-9, *(abs(v) for v in vals))
+        h = 24 + len(shown) * 28 + 16
+        parts = []
+        for i, r in enumerate(shown):
+            y0 = 18 + i * 28
+            bw = max(2.0, 420.0 * abs(vals[i]) / max_v)
+            parts.append(
+                f'<text x="196" y="{y0 + 16}" text-anchor="end" font-size="11.5" fill="#203936">{escape(display(r[spec["x"]])[:16])}</text>'
+                f'<rect x="206" y="{y0 + 3}" width="{bw:.1f}" height="18" rx="3" fill="{_SVG_PALETTE[0] if vals[i] >= 0 else _SVG_PALETTE[4]}"><title>{escape(display(r[spec["x"]]))}：{_fmt_num(vals[i])}</title></rect>'
+                f'<text x="{214 + bw:.1f}" y="{y0 + 16}" font-size="11" fill="#35524b">{escape(_fmt_num(vals[i]))}</text>'
+            )
+        label = escape(title or f'{cols[spec["y"]]} 排行')
+        return f'<h2>{label}</h2><svg viewBox="0 0 760 {h}" role="img" aria-label="{label}">{"".join(parts)}</svg>'
+
+    if kind == 'stacked_bar':
+        series = spec['series']
+        max_tot = max(1e-9, *(sum(max(0.0, float(r[c])) for c in series) for r in rows))
+        step = 640.0 / len(rows)
+        bw = min(46.0, step * 0.58)
+        parts = ['<line stroke="#647f77" x1="68" x2="708" y1="184" y2="184"/>']
+        for si, c in enumerate(series):
+            lx = 72 + si * 124
+            parts.append(f'<rect x="{lx}" y="8" width="10" height="10" rx="2" fill="{_SVG_PALETTE[si % len(_SVG_PALETTE)]}"/><text x="{lx + 15}" y="17" font-size="11" fill="#203936">{escape(cols[c][:10])}</text>')
+        for i, r in enumerate(rows):
+            cx = 68.0 + (i + 0.5) * step
+            acc = 0.0
+            for si, c in enumerate(series):
+                v = max(0.0, float(r[c]))
+                bh = 144.0 * v / max_tot
+                y_top = 184.0 - acc - bh
+                acc += bh
+                parts.append(f'<rect x="{cx - bw / 2:.1f}" y="{y_top:.1f}" width="{bw:.1f}" height="{max(0.5, bh):.1f}" fill="{_SVG_PALETTE[si % len(_SVG_PALETTE)]}"><title>{escape(display(r[spec["x"]]))} · {escape(cols[c])}：{_fmt_num(v)}</title></rect>')
+            if i % max(1, math.ceil(len(rows) / 7)) == 0:
+                parts.append(f'<text x="{cx:.1f}" y="206" text-anchor="middle" font-size="10.5" fill="#35524b">{escape(display(r[spec["x"]])[:9])}</text>')
+        label = escape(title or '结构堆叠对比')
+        return f'<h2>{label}</h2><svg viewBox="0 0 760 224" role="img" aria-label="{label}">{"".join(parts)}</svg>'
+
+    if kind == 'dual_axis':
+        v1 = [float(r[spec['y']]) for r in rows]
+        v2 = [float(r[spec['y2']]) for r in rows]
+        lo1, hi1 = min(0.0, *v1), max(0.0, *v1)
+        lo2, hi2 = min(0.0, *v2), max(0.0, *v2)
+        y1 = lambda v: 184.0 - 138.0 * (v - lo1) / ((hi1 - lo1) or 1.0)
+        y2 = lambda v: 184.0 - 138.0 * (v - lo2) / ((hi2 - lo2) or 1.0)
+        step = 612.0 / len(rows)
+        bw = min(40.0, step * 0.5)
+        parts = [
+            f'<rect x="72" y="8" width="10" height="10" rx="2" fill="{_SVG_PALETTE[0]}"/><text x="87" y="17" font-size="11" fill="#203936">{escape(cols[spec["y"]])}（左轴）</text>',
+            f'<line x1="270" y1="13" x2="288" y2="13" stroke="{_SVG_PALETTE[2]}" stroke-width="2.5"/><text x="294" y="17" font-size="11" fill="#203936">{escape(cols[spec["y2"]])}（右轴）</text>',
+            '<line stroke="#647f77" x1="72" x2="684" y1="184" y2="184"/>',
+        ]
+        lpts = []
+        for i, r in enumerate(rows):
+            cx = 72.0 + (i + 0.5) * step
+            b1, z1 = y1(v1[i]), y1(0.0)
+            parts.append(f'<rect x="{cx - bw / 2:.1f}" y="{min(z1, b1):.1f}" width="{bw:.1f}" height="{max(1.0, abs(z1 - b1)):.1f}" rx="3" fill="{_SVG_PALETTE[0]}" fill-opacity="0.78"><title>{escape(display(r[spec["x"]]))}：{_fmt_num(v1[i])}</title></rect>')
+            lpts.append((cx, y2(v2[i])))
+            if i % max(1, math.ceil(len(rows) / 7)) == 0:
+                parts.append(f'<text x="{cx:.1f}" y="206" text-anchor="middle" font-size="10.5" fill="#35524b">{escape(display(r[spec["x"]])[:9])}</text>')
+        parts.append(f'<polyline fill="none" stroke="{_SVG_PALETTE[2]}" stroke-width="2.4" points="{" ".join(f"{a:.1f},{b:.1f}" for a, b in lpts)}"/>')
+        for i, (cx, cy) in enumerate(lpts):
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="3.5" fill="{_SVG_PALETTE[2]}"><title>{escape(display(rows[i][spec["x"]]))}：{_fmt_num(v2[i])}</title></circle>')
+        label = escape(title or f'{cols[spec["y"]]} vs {cols[spec["y2"]]}')
+        return f'<h2>{label}</h2><svg viewBox="0 0 760 224" role="img" aria-label="{label}">{"".join(parts)}</svg>'
+
+    if kind == 'quadrant_scatter':
+        xs = [float(r[spec['x']]) for r in rows]
+        ys = [float(r[spec['y']]) for r in rows]
+        xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+        xmid = float(spec['xMid']) if number(spec.get('xMid')) else sum(xs) / len(xs)
+        ymid = float(spec['yMid']) if number(spec.get('yMid')) else sum(ys) / len(ys)
+        sx = lambda v: 78.0 + 610.0 * (v - xmin) / ((xmax - xmin) or 1.0)
+        sy = lambda v: 236.0 - 188.0 * (v - ymin) / ((ymax - ymin) or 1.0)
+        mx, my = sx(xmid), sy(ymid)
+        parts = [
+            '<rect x="78" y="48" width="610" height="188" fill="#f8fbf9" stroke="#d5e2da"/>',
+            f'<line x1="{mx:.1f}" x2="{mx:.1f}" y1="48" y2="236" stroke="#78948b" stroke-dasharray="4 3"/>',
+            f'<line x1="78" x2="688" y1="{my:.1f}" y2="{my:.1f}" stroke="#78948b" stroke-dasharray="4 3"/>',
+        ]
+        lbl_col = spec.get('label')
+        for i, r in enumerate(rows[:60]):
+            cx, cy = sx(xs[i]), sy(ys[i])
+            c = _SVG_PALETTE[0] if (xs[i] >= xmid and ys[i] >= ymid) else _SVG_PALETTE[3] if ys[i] >= ymid else _SVG_PALETTE[2] if xs[i] >= xmid else _SVG_PALETTE[4]
+            nm = display(r[lbl_col])[:10] if type(lbl_col) is int and 0 <= lbl_col < len(cols) else f'#{i + 1}'
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="{c}" fill-opacity="0.75"><title>{escape(nm)}：{_fmt_num(xs[i])}, {_fmt_num(ys[i])}</title></circle>')
+        label = escape(title or f'{cols[spec["x"]]} × {cols[spec["y"]]} 四象限')
+        return f'<h2>{label}</h2><svg viewBox="0 0 760 264" role="img" aria-label="{label}">{"".join(parts)}</svg>'
+
+    if kind == 'price_heatmap':
+        xcats = list(dict.fromkeys(display(r[spec['x']])[:12] for r in rows))[:10]
+        ycats = list(dict.fromkeys(display(r[spec['y']])[:14] for r in rows))[:12]
+        grid = {}
+        for r in rows:
+            k = (display(r[spec['y']])[:14], display(r[spec['x']])[:12])
+            grid[k] = grid.get(k, 0.0) + float(r[spec['value']])
+        vals = list(grid.values())
+        vmin, vmax = min(vals, default=0.0), max(vals, default=1.0)
+        cw, ch = (740.0 - 148.0) / max(1, len(xcats)), 28.0
+        h = int(34 + len(ycats) * ch + 16)
+        parts = [f'<text x="{148 + (xi + .5) * cw:.1f}" y="22" text-anchor="middle" font-size="11" fill="#203936">{escape(xl)}</text>' for xi, xl in enumerate(xcats)]
+        for yi, yl in enumerate(ycats):
+            y0 = 34 + yi * ch
+            parts.append(f'<text x="140" y="{y0 + 18:.1f}" text-anchor="end" font-size="11" fill="#203936">{escape(yl)}</text>')
+            for xi, xl in enumerate(xcats):
+                x0 = 148 + xi * cw
+                v = grid.get((yl, xl))
+                if v is None:
+                    parts.append(f'<rect x="{x0 + 1:.1f}" y="{y0 + 1:.1f}" width="{cw - 2:.1f}" height="{ch - 2:.1f}" rx="3" fill="#f3f6f4"/>')
+                else:
+                    ratio = (v - vmin) / ((vmax - vmin) or 1.0)
+                    parts.append(
+                        f'<rect x="{x0 + 1:.1f}" y="{y0 + 1:.1f}" width="{cw - 2:.1f}" height="{ch - 2:.1f}" rx="3" fill="#12655d" fill-opacity="{0.14 + 0.78 * ratio:.2f}"><title>{escape(yl)} · {escape(xl)}：{_fmt_num(v)}</title></rect>'
+                        f'<text x="{x0 + cw / 2:.1f}" y="{y0 + 18:.1f}" text-anchor="middle" font-size="10.5" fill="{"#fff" if ratio >= 0.55 else "#172820"}">{escape(_fmt_num(v))}</text>'
+                    )
+        label = escape(title or f'{cols[spec["y"]]} × {cols[spec["x"]]} 热力图')
+        return f'<h2>{label}</h2><svg viewBox="0 0 760 {h}" role="img" aria-label="{label}">{"".join(parts)}</svg>'
+
+    if kind == 'pie_donut':
+        pairs = sorted([(display(r[spec['x']]), max(0.0, float(r[spec['y']]))) for r in rows if float(r[spec['y']]) > 0], key=lambda item: item[1], reverse=True)
+        if len(pairs) > 7:
+            pairs = pairs[:7] + [('其他', sum(v for _, v in pairs[7:]))]
+        tot = sum(v for _, v in pairs) or 1.0
+        cx, cy, ro, ri, ang = 175.0, 120.0, 86.0, 48.0, -math.pi / 2
+        parts = []
+        for i, (nm, v) in enumerate(pairs):
+            frac = v / tot
+            sw = frac * 2 * math.pi
+            ea = ang + sw
+            color = _SVG_PALETTE[i % len(_SVG_PALETTE)]
+            if frac >= 0.9999:
+                parts.append(f'<circle cx="{cx}" cy="{cy}" r="{ro}" fill="{color}"/><circle cx="{cx}" cy="{cy}" r="{ri}" fill="#fff"/>')
+            else:
+                lg = 1 if sw > math.pi else 0
+                d_path = f'M {cx + ro * math.cos(ang):.1f} {cy + ro * math.sin(ang):.1f} A {ro} {ro} 0 {lg} 1 {cx + ro * math.cos(ea):.1f} {cy + ro * math.sin(ea):.1f} L {cx + ri * math.cos(ea):.1f} {cy + ri * math.sin(ea):.1f} A {ri} {ri} 0 {lg} 0 {cx + ri * math.cos(ang):.1f} {cy + ri * math.sin(ang):.1f} Z'
+                parts.append(f'<path d="{d_path}" fill="{color}" stroke="#fff" stroke-width="1.2"><title>{escape(nm)}：{_fmt_num(v)}（{frac * 100:.1f}%）</title></path>')
+            ly = 42 + i * 24
+            parts.append(f'<rect x="315" y="{ly - 9}" width="11" height="11" rx="2" fill="{color}"/><text x="334" y="{ly}" font-size="12" fill="#203936">{escape(nm[:16])}</text><text x="690" y="{ly}" text-anchor="end" font-size="11.5" fill="#405e57">{escape(_fmt_num(v))}（{frac * 100:.1f}%）</text>')
+            ang = ea
+        label = escape(title or f'{cols[spec["y"]]} 占比结构')
+        return f'<h2>{label}</h2><svg viewBox="0 0 740 240" role="img" aria-label="{label}">{"".join(parts)}</svg>'
+
+    return ''
+
+
+def _audit_html_static(page_html):
+    """Lightweight built-in HTML visual self-check (empty SVG, NaN coords, bad img, placeholders)."""
+    issues = []
+    if re.search(r'<svg\b[^>]*>\s*</svg>', page_html):
+        issues.append('empty_svg_chart')
+    if re.search(r'(?:x|y|width|height|cx|cy|points|d)="[^"]*\b(?:NaN|Infinity)\b', page_html):
+        issues.append('svg_invalid_coords')
+    for m in re.finditer(r'<img\b([^>]*)>', page_html, re.I):
+        attrs = m.group(1)
+        src_m = re.search(r'src="([^"]*)"', attrs, re.I)
+        if not src_m or not _SAFE_IMG_RE.match(src_m.group(1)):
+            issues.append('unsafe_or_empty_img')
+    body_text = re.sub(r'<(?:script|style)\b[^>]*>.*?</(?:script|style)>', '', page_html, flags=re.S | re.I)
+    body_text = re.sub(r'<[^>]+>', ' ', body_text)
+    if re.search(r'\b(?:undefined|NaN)\b|\[object Object\]', body_text):
+        issues.append('raw_placeholder_leak')
+    return {'passed': not issues, 'issues': sorted(set(issues))}
 
 
 def html(d, out):
     title = escape(d['title'])
-    rows = ''.join('<tr>' + ''.join('<td>' + escape(display(v)) + '</td>' for v in row) + '</tr>' for row in d['rows'])
-    head = ''.join('<th>' + escape(v) + '</th>' for v in d['columns'])
+    img_col = d.get('imageColumn')
+    link_col = d.get('linkColumn')
+    order = [img_col] + [j for j in range(len(d['columns'])) if j != img_col] if img_col is not None else list(range(len(d['columns'])))
+    def render_cell(j, v):
+        val_str = '' if v is None else str(v).strip()
+        if j == img_col and val_str and _SAFE_IMG_RE.match(val_str):
+            return f'<td class="sku-img"><img src="{escape(val_str)}" alt="商品图" loading="lazy"/></td>'
+        if j == link_col and val_str and _SAFE_LINK_RE.match(val_str):
+            return f'<td><a href="{escape(val_str)}" target="_blank" rel="noopener noreferrer">商品链接</a></td>'
+        if number(v):
+            return '<td class="num">' + escape(_fmt_num(v)) + '</td>'
+        return '<td>' + escape(display(v)) + '</td>'
+    rows = ''.join('<tr>' + ''.join(render_cell(j, row[j]) for j in order) + '</tr>' for row in d['rows'])
+    head = ''.join('<th>' + escape(d['columns'][j]) + '</th>' for j in order)
     notes = ''.join('<p>' + escape(v) + '</p>' for v in d['notes'])
     # Raw strings enter the HTML as escaped text, never executable JS.
     export = json.dumps(csv_rows(d), ensure_ascii=True).replace('<', '\\u003c')
     model = json.dumps(d, ensure_ascii=True, sort_keys=True).replace('<', '\\u003c')
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<style>body{max-width:980px;margin:auto;padding:24px;color:#203936;font:16px/1.65 "Noto Sans SC",sans-serif;overflow-wrap:anywhere}
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src 'self' data: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>body{max-width:1040px;margin:auto;padding:24px;color:#203936;font:16px/1.65 "Noto Sans SC",sans-serif;overflow-wrap:anywhere}
 h1,h2{color:#12655d}h2{font-size:18px}small{color:#405e57}svg{max-width:760px;display:block;margin:auto}section{overflow:auto;max-height:70vh}
-table{border-collapse:collapse;width:100%}td,th{padding:9px 15px;text-align:left;border-bottom:1px solid #dfebe7;white-space:pre-wrap;min-width:100px}
+table{border-collapse:collapse;width:100%}td,th{padding:9px 15px;text-align:left;border-bottom:1px solid #dfebe7;white-space:pre-wrap;min-width:96px;vertical-align:middle}
 th{background:#12655d;color:white;position:sticky;top:0}tr:nth-child(even){background:#f2f8f6}
+td.num{text-align:right;font-variant-numeric:tabular-nums}td.sku-img{min-width:68px;width:68px;text-align:center;padding:5px}
+td.sku-img img{width:56px;height:56px;object-fit:contain;background:#fff;border:1px solid #dfebe7;border-radius:6px;display:block;margin:auto}
 button,input{font:inherit;max-width:100%;box-sizing:border-box;padding:6px 14px;margin:12px 6px 12px 0;background:#e5f2ef;border:none;border-radius:7px}
 @media print{section{overflow:visible;max-height:none}input,button{display:none}}</style>"""
     page += f"""<script type="application/json" id="codex-report-v1">{model}</script><title>{title}</title><h1>{title}</h1><p>{escape(d['summary'])}</p><small>{escape(source(d))}</small>
@@ -662,6 +891,7 @@ document.getElementById('save').onclick = () => {
   a.download='明细.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
 };
 </script></html>"""
+    d['_htmlVisualReview'] = _audit_html_static(page)
     out.write(page.encode('utf-8'))
 
 
@@ -681,10 +911,13 @@ def delivery_summary(d, fmt):
                        ('、合计及首页引用' if d['sumColumns'] else '') +
                        ('、行公式及缓存' if d.get('rowFormulas') else ''),
                'pptx': '页数、文本、表格' + ('及图表数值' if d.get('chart') else ''), 'docx': '段落及明细表',
-               'csv': '导出表头和数据行', 'pdf': '文件结束标记', 'html': '生成模板和数据输入'}
+               'csv': '导出表头和数据行', 'pdf': '文件结束标记',
+               'html': '生成模板、静态内联SVG、图片安全与占位符看版自检'}
+    html_review = d.get('_htmlVisualReview') if fmt == 'html' else None
     return {'format': fmt, 'rows': len(d['rows']), 'columns': len(d['columns']),
-            'sections': len(d.get('sections', [])), 'checked': checked[fmt], 'omitted': omitted, 'visualReview': 'required',
-            'limitations': '仅核对生成范围，未实机确认字体、分页、遮挡或 WPS 版式。'}
+            'sections': len(d.get('sections', [])), 'checked': checked[fmt], 'omitted': omitted,
+            'visualReview': ('passed' if html_review and html_review['passed'] else f"issues:{','.join(html_review['issues'])}") if html_review is not None else 'required',
+            'limitations': 'HTML 已完成静态结构/SVG/坏图/占位符自检；未实机核验不同分辨率字体换行或 WPS 版式。'}
 
 
 def main():
