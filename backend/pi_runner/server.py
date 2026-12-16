@@ -597,7 +597,7 @@ class Broker:
         empty.mkdir(mode=0o700,exist_ok=True)
         self.env={'PATH':'/usr/bin:/bin','DOCKER_HOST':'unix://'+str(socket),'DOCKER_CONFIG':str(empty)}
         self.sessions,self.lock={},threading.RLock()
-        self.limits=config.get('limits',{'workspaceBytes':268435456,'workspaceFiles':5000,'idleSeconds':1800,'maxSessions':8})
+        self.limits=config.get('limits',{'workspaceBytes':268435456,'workspaceFiles':5000,'idleSeconds':1800,'maxSessions':16})
         if (not isinstance(self.limits,dict) or set(self.limits)!={'workspaceBytes','workspaceFiles','idleSeconds','maxSessions'}
                 or any(type(v) is not int for v in self.limits.values()) or not 8388608<=self.limits['workspaceBytes']<=1073741824
                 or not 100<=self.limits['workspaceFiles']<=20000 or not 1<=self.limits['idleSeconds']<=86400 or not 1<=self.limits['maxSessions']<=16):

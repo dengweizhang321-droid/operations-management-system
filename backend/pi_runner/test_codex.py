@@ -1089,6 +1089,25 @@ class WorkspaceDispatchGateTests(CodexTestCase):
         result = workspace_dispatch(session, job)
         self.assertEqual(result['workspace']['environmentStatus'], 'idle')
 
+    def test_reclaim_stopped_control_is_allowed_for_codex_sessions(self):
+        session = self.make_session()
+        session.phase = 'stopped'
+        expected = {
+            'workspaceId': session.key,
+            'containerId': 'a' * 64,
+            'image': 'sha256:' + 'b' * 64,
+            'volume': 'pi-agent-v1-test-workspace',
+            'lastSeq': 1,
+        }
+        session.broker.reclaim_stopped = MagicMock(return_value={**expected, 'containerRemoved': True, 'volumePreserved': True})
+        job = {**session.identity, 'command': 'workspace', 'payload': {
+            'action': 'control', 'controlId': 'c-reclaim-1', 'controlSeq': 1, 'command': 'reclaim_stopped',
+            'payload': {'expected': expected, 'requireLocalRestore': False, 'admission': {'mode': 'execute', 'admissionEpoch': 1}}}}
+        with patch('pi_runner.admission.check', return_value={'mode': 'execute', 'admissionEpoch': 1}):
+            result = workspace_dispatch(session, job)
+        self.assertEqual(result['control']['status'], 'completed')
+        session.broker.reclaim_stopped.assert_called_once()
+
 
 class IdleStopHistoryTests(CodexTestCase):
     def make_session_with_docker(self, docker_command):

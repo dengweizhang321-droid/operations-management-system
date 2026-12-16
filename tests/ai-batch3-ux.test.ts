@@ -165,5 +165,27 @@ describe("Batch 3 AI UX helpers", () => {
     );
     assert.equal(formatCodexNoticeMessage("普通运行时提示"), "普通运行时提示");
     assert.equal(piFailureLabel("pi_agent_error"), "智能体执行过程中断。");
+    assert.ok(piFailureLabel("pi_session_limit")?.includes("关闭环境"));
+  });
+
+  it("collectCodexTurns folds transparent pi_session_limit capacity retries into the requeued turn", async () => {
+    const { collectCodexTurns } = await import("../app/ai-codex-turns");
+    const events = [
+      { eventSeq: 1, operationId: null, type: "session_created", data: { engine: "codex" }, createdAt: "2026-12-16T10:00:00Z" },
+      { eventSeq: 2, operationId: "op-1", type: "user_message", data: { text: "测试对比" }, createdAt: "2026-12-16T10:00:01Z" },
+      { eventSeq: 3, operationId: "op-1", type: "status", data: { status: "running" }, createdAt: "2026-12-16T10:00:01Z" },
+      { eventSeq: 4, operationId: "op-1", type: "error", data: { code: "pi_session_limit", capacityRequeuedOperationId: "op-2" }, createdAt: "2026-12-16T10:00:02Z" },
+      { eventSeq: 5, operationId: "op-2", type: "status", data: { status: "queued", code: "pi_session_limit_capacity_requeued", requeuedFromOperationId: "op-1" }, createdAt: "2026-12-16T10:00:02Z" },
+      { eventSeq: 6, operationId: "op-2", type: "assistant_message", data: { text: "已完成分析", phase: "final_answer" }, createdAt: "2026-12-16T10:00:10Z" },
+    ];
+    const ops = [
+      { id: "op-1", seq: 2, status: "failed", errorCode: "pi_session_limit", createdAt: "2026-12-16T10:00:01Z", updatedAt: "2026-12-16T10:00:02Z" },
+      { id: "op-2", seq: 3, status: "succeeded", createdAt: "2026-12-16T10:00:02Z", updatedAt: "2026-12-16T10:00:10Z" },
+    ];
+    const turns = collectCodexTurns(events as never, ops as never);
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0]!.id, "op-2");
+    assert.equal(turns[0]!.capacityRetried, true);
+    assert.equal(turns[0]!.events.some(e => e.type === "user_message" && e.data.text === "测试对比"), true);
   });
 });

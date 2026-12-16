@@ -96,6 +96,13 @@ class SessionCreatingRejected(AiError):
         super().__init__("原预热环境仍在创建，请稍后重试本轮", "pi_session_creating", 409)
 
 
+class EngineUnsupportedRejected(AiError):
+    """Runner deterministically rejected a workspace control before admission because the engine does not support it."""
+
+    def __init__(self):
+        super().__init__("当前运行器不支持对该引擎执行此工作区控制", "pi_engine_unsupported", 409)
+
+
 def secret():
     path = os.getenv("PI_RUNNER_HMAC_KEY_FILE", "")
     if path:
@@ -145,6 +152,8 @@ def command(value):
             raise SessionCreatingRejected()
         if reply.status == 400 and body == b'{"error":"session_unavailable"}' and value.get("command") == "dispose":
             raise DisposeSessionUnavailable()
+        if reply.status == 400 and body == b'{"error":"engine_unsupported"}' and value.get("command") == "workspace":
+            raise EngineUnsupportedRejected()
         result = json.loads(body)
         if (reply.status == 400 and result == {"error":"skill_update_while_busy"}
                 and value.get("command") == "create" and isinstance(value.get("payload", {}).get("compactControlId"), str)):

@@ -1075,11 +1075,12 @@ def dispatch(session, job):
     # Contract 3.1: a CodexSession has no Pi process to run bash/terminal/
     # file_*/model_set/etc against (there is no RPC to speak), and no
     # skills/compact/upgrade machinery either. state/receipt/download
-    # (handled above, before this point) stay available; every `control`
-    # command is rejected here instead of being individually special-cased
-    # throughout the rest of this function and execute_control().
+    # (handled above, before this point) stay available; lifecycle controls
+    # backed by CodexSession.record_stop_history/verify_stopped_history
+    # (reclaim_stopped/pause/wake) are allowed while all Pi-only RPC controls
+    # stay rejected with engine_unsupported.
     from .codex import CodexSession
-    if isinstance(session, CodexSession):
+    if isinstance(session, CodexSession) and command not in {'reclaim_stopped', 'pause', 'wake'}:
         raise Rejected('engine_unsupported')
     digest = hashlib.sha256(encode(job)).hexdigest()
     ledger = session.broker.ledger

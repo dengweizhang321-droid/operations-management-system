@@ -1201,6 +1201,17 @@ def reclaim_stopped(session_id, principal, *, request_id=None, expected=None):
                 workspace.status = "paused" if json.loads(row.payload_json)["requireLocalRestore"] else "ready"
                 workspace.save(update_fields=["status"])
             service.event(current, "workspace_control", {"controlId": row.id, "command": row.command, "status": row.status}, latest)
+    except pi_transport.EngineUnsupportedRejected as error:
+        # Runner rejected before inserting workspace_controls or touching Docker.
+        # Settle this control as deterministic failed without poisoning workspace.status = "unknown".
+        with mutation():
+            row.refresh_from_db()
+            if row.status == "sent":
+                current = PiSession.objects.select_for_update().get(pk=session_id)
+                row.status, row.error_code = "failed", error.code
+                row.save(update_fields=["status", "error_code"])
+                service.event(current, "workspace_control", {"controlId": row.id, "command": row.command, "status": row.status, "code": error.code}, latest)
+        raise
     except Exception as error:
         with mutation():
             row.refresh_from_db()
@@ -1482,6 +1493,34 @@ def idle_reclaim_candidates(*, idle_since, scan_limit, exclude_session_id=None):
     return candidates
 
 
+def _dispose_idle_codex_for_capacity(session_id, principal):
+    """Fallback capacity reclaim for idle stopped Codex sessions on older Runners
+    that reject workspace control `reclaim_stopped` with `engine_unsupported`.
+
+    Preserves all PostgreSQL chat history and generated files identically to the
+    user-facing close_codex_session action, then synchronously disposes the
+    stopped Docker container so the container slot is freed immediately.
+    """
+    from . import pi_codex, pi_worker
+    from .pi_models import PiDispatch
+    latest_operation = None
+    with mutation(principal):
+        current = service.get_session(session_id, principal, lock=True)
+        if current.status != "idle" or current.active_operation_id or pi_codex.engine_for(current) != "codex":
+            return False
+        service._freeze(current, reason="codex_idle_reclaimed")
+        current.refresh_from_db()
+        latest_operation = PiOperation.objects.filter(session=current, generation=current.generation).order_by("-seq").first()
+        if latest_operation is not None:
+            service.request_freeze(latest_operation)
+    if latest_operation is None:
+        return False
+    pi_worker.dispose_environment(latest_operation)
+    return PiDispatch.objects.filter(
+        operation=latest_operation, kind="control:freeze", request_id="dispose", status="completed"
+    ).exists()
+
+
 def reclaim_one_idle_session(session_id):
     """Observe, then apply, one exact stopped-shell reclaim for one session.
 
@@ -1492,6 +1531,7 @@ def reclaim_one_idle_session(session_id):
     pi_reclaim_unknown: that result is never retried or routed around, and
     the caller must stop sweeping rather than move on to another candidate.
     """
+    from . import pi_codex
     session = PiSession.objects.get(pk=session_id)
     principal = _reclaim_principal(session)
     try:
@@ -1506,6 +1546,14 @@ def reclaim_one_idle_session(session_id):
         result = reclaim_stopped(session_id, principal, request_id=request_id, expected=expected)
     except AiError as error:
         logger.info("pi auto-reclaim: session %s reclaim not completed (%s)", session_id, error.code)
+        if error.code == "pi_engine_unsupported" and pi_codex.engine_for(session) == "codex":
+            try:
+                disposed = _dispose_idle_codex_for_capacity(session_id, principal)
+                logger.info("pi auto-reclaim: session %s fell back to idle codex dispose (disposed=%s)", session_id, disposed)
+                return disposed
+            except Exception:
+                logger.exception("pi auto-reclaim: session %s idle codex dispose fallback failed", session_id)
+                return False
         if error.code == "pi_reclaim_unknown":
             raise
         return False

@@ -24,7 +24,7 @@ type Props = {
   onContinue?: (draft: string) => void;
   stateLabel: (value: string) => string; failure: (code?: string) => string | undefined;
 };
-type Turn = { id: string; operation?: PiOperation; events: PiEvent[]; };
+type Turn = { id: string; operation?: PiOperation; events: PiEvent[]; capacityRetried?: boolean };
 
 const text = (e: PiEvent) => typeof e.data.text === "string" ? e.data.text : "";
 const terminal = new Set(["failed", "cancelled", "canceled", "aborted", "unknown", "frozen"]);
@@ -71,7 +71,9 @@ function elapsed(start?: string, finish?: string) {
 
 // Some older events (for example session notices) have no operation.
 // Keep them in sequence without attaching them to an unrelated prompt.
-function collectTurns(events: PiEvent[], operations: PiOperation[]) {
+// Transparent capacity-reclaim retries (pi_session_limit -> capacityRequeuedOperationId)
+// are folded into the requeued turn so the user never sees a spurious failure banner.
+export function collectCodexTurns(events: PiEvent[], operations: PiOperation[]): Turn[] {
   const turns = new Map<string, Turn>();
   const ops = new Map(operations.map(op => [op.id, op]));
   for (const event of events) {
@@ -80,7 +82,23 @@ function collectTurns(events: PiEvent[], operations: PiOperation[]) {
     if (!turns.has(id)) turns.set(id, {id, operation: ops.get(id), events: []});
     turns.get(id)!.events.push(event);
   }
-  return Array.from(turns.values());
+  const hidden = new Set<string>();
+  for (const turn of turns.values()) {
+    const requeueEvent = turn.events.find(e => e.type === "error" && typeof e.data.capacityRequeuedOperationId === "string");
+    const targetId = typeof requeueEvent?.data.capacityRequeuedOperationId === "string" ? requeueEvent.data.capacityRequeuedOperationId : "";
+    if (!targetId || targetId === turn.id) continue;
+    const target = turns.get(targetId);
+    if (!target) continue;
+    const hasWork = turn.events.some(e => ["assistant_message", "tool_start", "tool_end", "subagent"].includes(e.type));
+    if (hasWork) continue;
+    const carriedUser = turn.events.filter(e => e.type === "user_message");
+    if (carriedUser.length && !target.events.some(e => e.type === "user_message")) {
+      target.events = [...carriedUser, ...target.events];
+    }
+    target.capacityRetried = true;
+    hidden.add(turn.id);
+  }
+  return Array.from(turns.values()).filter(turn => !hidden.has(turn.id));
 }
 
 const agentSettled = new Set(["completed", "failed", "canceled", "cancelled", "aborted"]);
@@ -102,7 +120,7 @@ function recovery(status: string, code: string) {
   if (["canceled","cancelled","aborted"].includes(status)) return "已保留本轮可见内容。继续前请检查已完成的步骤，避免重复执行。";
   if (code === "provider_output_limit") return "可在下一条消息中指定从哪个章节继续。";
   if (code === "ai_context_budget_exceeded") return "请新建对话，只附上必要的摘要和文件。";
-  if (["workspace_capacity","codex_artifacts_unavailable","payload_too_large"].includes(code)) return "";
+  if (["workspace_capacity","codex_artifacts_unavailable","payload_too_large","pi_session_limit","pi_session_creating"].includes(code)) return "";
   return "请先核对执行记录，再说明需要继续的步骤。";
 }
 
@@ -366,6 +384,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
       <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
         {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !firstAction && !replies.length ? "思考中" : succeeded && !caughtUp ? "正在核对交付" : settled && delivery ? outcome : stateLabel(status)}
           {!firstAction && duration}
+          {turn.capacityRetried && <small> · 已自动腾出环境重试</small>}
           {operation?.guidanceVersion && <small> · 规则 v{operation.guidanceVersion}</small>}
         </span>}
       </div>
@@ -423,7 +442,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
 }
 
 export function CodexTurns({events, operations, ...props}: Props) {
-  const turns = useMemo(() => collectTurns(events, operations), [events, operations]);
+  const turns = useMemo(() => collectCodexTurns(events, operations), [events, operations]);
   const unique = useMemo(() => Array.from(new Map((props.files ?? []).map(file => [file.id, file])).values()), [props.files]);
   return <>{turns.map(turn => <TurnView key={turn.id} turn={turn} {...props} files={unique}/>)}</>;
 }

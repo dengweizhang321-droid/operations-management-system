@@ -1406,3 +1406,38 @@ class PiAutoReclaimTests(TestCase):
         self.assertIsNone(second_requeue)
         self.assertEqual(PiOperation.objects.filter(session_id=new_session_id).count(), 2)
 
+    def test_idle_codex_reclaim_falls_back_to_dispose_when_runner_rejects_engine_unsupported(self):
+        donor, donor_op, donor_adm, donor_exp, donor_shell, donor_state = self.stopped_shell(idle_hours=48)
+        # Mark donor as a Codex session (engine_for checks seq=1 payload first, then session_created event)
+        from .pi_models import PiEvent
+        donor_payload = json.loads(donor_op.payload_json or "{}")
+        donor_payload["engine"] = "codex"
+        PiOperation.objects.filter(pk=donor_op.pk).update(payload_json=json.dumps(donor_payload))
+        PiEvent.objects.filter(session=donor, event_type="session_created").update(data_json=json.dumps({"engine": "codex"}))
+
+        commands_seen = []
+
+        def runner(request):
+            cmd = request["command"]
+            commands_seen.append((cmd, request.get("payload", {}).get("action"), request.get("payload", {}).get("command")))
+            if cmd == "workspace" and request["payload"]["action"] == "state":
+                return {**pi_worker.identity(donor_op), "workspace": donor_state}
+            if cmd == "workspace" and request["payload"]["action"] == "control":
+                raise pi_transport.EngineUnsupportedRejected()
+            if cmd == "dispose":
+                return {**pi_worker.identity(donor_op), "status": "disposed"}
+            raise AssertionError(f"unexpected command: {request}")
+
+        with patch.object(pi_transport, "command", side_effect=runner):
+            reclaimed = pi_workspace.reclaim_one_idle_session(donor.id)
+
+        self.assertTrue(reclaimed)
+        donor.refresh_from_db()
+        self.assertEqual(donor.status, "frozen")
+        ctrl = PiControl.objects.get(session=donor, command="reclaim_stopped")
+        self.assertEqual((ctrl.status, ctrl.error_code), ("failed", "pi_engine_unsupported"))
+        ws = PiWorkspace.objects.get(session=donor, generation=donor.generation)
+        self.assertNotEqual(ws.status, "unknown")
+        self.assertIn(("dispose", None, None), commands_seen)
+
+
