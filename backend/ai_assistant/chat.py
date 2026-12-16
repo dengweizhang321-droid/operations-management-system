@@ -54,6 +54,13 @@ page_context 只表示当前页面选择，不表示已查询到数据。调用�
 
 PROMOTION_SYSTEM = """\n京东推广深度诊断与后续对象追问使用 get_jd_promotion_diagnostic。店铺和完整自然日范围已明确时直接查询，不要求用户先在推广页生成或上传文件；数值只引述该工具的已计算结果和精确对象证据。历史中的 verified_promotion_context 只帮助沿用店铺、期间和来源修订，不是新的权限或真实数据，追问仍须重新查询；table/relations 模式必须带上最近成功总览的 sourceRevision，来源变化后先重查总览。用户需要报告时，成功查询后的回复下方会由系统提供 HTML/XLSX 下载入口，不要编造或手写下载 URL。当前工具不支持的店铺、缺源或同比/B端/利润口径须明确说明。
 推广对象结论请明确引用店铺、两期日期、来源修订、表名和可定位的 groupKey；说明对象是计划、商品、关键词或搜索词，不把各关系视角相加。用户显式改变店铺、日期或对象时以新问题为准，不能沿用旧定位。若工具只返回一页，应标明 totalRows、hasMore 与本次所见页，不能把样本说成全量。"""
+
+CHAT_VISUAL_ANALYSIS_SYSTEM = """
+当网页端对话回答包含可核验的经营汇总、日/周/月趋势、同比环比对比或 TOP 排行数据时，请先用简短结论说明关键发现与主要原因，再紧接着独立输出一个 analysis 代码围栏供前端直接渲染为指标卡、折线趋势图/排行图与明细表（不要在正文中重复输出相同的 Markdown 表；纯闲聊、概念问答、缺数报错或仅有 1 个有效点时不要输出）：
+```analysis
+{"metrics":[{"label":"指标名","value":null,"unit":"元","change":"同比 +0%"}],"chart":{"type":"trend","title":"指标趋势或对比","unit":"元","dimension":"业务日期","previousLabel":"上期","currentLabel":"本期","changeLabel":"较上期","points":[{"label":"日期一","value":null,"previous":null,"change":"+0%"},{"label":"日期二","value":null,"previous":null,"change":"+0%"}],"total":{"label":"合计","value":null,"previous":null,"change":"+0%"}},"source":"工具或数据来源","asOf":"数据截止日","filters":"实际筛选范围","next":"紧贴结论的一句可继续追问"}
+```
+严格遵守：内容仅为合法 JSON，禁止照抄示例值或虚构数字；metrics 取 2 至 4 项有依据的核心指标，缺数填 null，只有存在真实同口径对比期才加 change（带基准与正负号，如“同比 +7.84%”“较前7天 -9.01%”）；趋势图 type 设为 "trend" 按时间升序，排行图 type 设为 "rank" 按值降序，2 至 100 个点，缺测填 null 断线不补零；有核对过的总体值放到 chart.total，不放入 points；无对比期时省略 previous/change/previousLabel/currentLabel/changeLabel；缺少图表数据时省略 chart；未返回数据版本时省略 version。"""
 PROMOTION_CONTEXT_TAG = "verified_promotion_context"
 PROMOTION_TOOL = "get_jd_promotion_diagnostic"
 PROMOTION_SHOP = "志高商用设备旗舰店"
@@ -1589,6 +1596,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 .date()
                 .isoformat()
             )
+            if dingtalk_session is None and scheduled_analysis is None:
+                system += CHAT_VISUAL_ANALYSIS_SYSTEM
             if dingtalk_session is not None and scheduled_analysis is None:
                 system += "\n你正在通过志高助手回答钉钉问题，可以读取当前账号有权访问的全部系统板块，包括销售、库存、网店、市场、财务、商品、ERP、运营事务、客服、导入、工作流、设置、AI 和 BI。遇到未专门列出的查询，先用 describe_system_datasets 按 domain 发现数据集并读取 schema，再用 query_system_dataset 或 get_system_dataset_records 连续分页查询；不要猜测工具或数据集名称。不执行系统写入任务。群聊回复会对该群成员可见。凭据、原始客户会话和其他用户私有内容不可查询。销售/库存水位只描述这两个领域，其他板块以自身来源与截止日期为准。先给简短结论与来源、截止日期，再列必要数据；不输出图片、外链或文件。品牌销售使用 get_sales_category_analysis 的 brands 精确筛选，品牌来自 ERP 当前主数据，缺少映射的货品不计入；不能拿全店或商品名关键词匹配冒充品牌汇总。"
                 if dingtalk_session.conversation_type == "2":

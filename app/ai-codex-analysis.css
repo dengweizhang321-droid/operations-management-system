@@ -45,6 +45,7 @@
 .cx-analysis .cx-chart-table :is(th,tfoot td) { font-weight:650; background:var(--chart-tint); }
 .cx-analysis .cx-chart-table th { position:sticky; top:0; }
 .cx-chart-table tfoot td { border:0; }
+.cx-chart-actions { display:flex; align-items:center; gap:10px; margin-top:6px; flex-wrap:wrap; }
 .cx-next button { color:inherit; text-align:left; background:none; border:0; font:inherit; padding:0; cursor:pointer; }
 .cx-next button:hover { text-decoration:underline; text-underline-offset:4px; }
 @media (max-width:540px) {

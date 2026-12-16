@@ -165,7 +165,7 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
 }) {
   // Inspect real Markdown nodes so an example inside another code block
   // cannot suppress a chart. Positions still point to the unmodified reply.
-  const ready = analysis && !analysis.waiting && codex && !partial;
+  const ready = Boolean(analysis && !analysis.waiting && !partial);
   const blocks = new Map<number, Data | null>();
   const summary = {hasChart:false};
   const inspectAnalysis = () => (tree: Root) => {
@@ -204,7 +204,7 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
         skipHtml
         components={{
           aside: ({ children }) => ready ? <aside className="cx-analysis">
-            <AnalysisQuestion question={extractText(children)} followUp={analysis.followUp}/>
+            <AnalysisQuestion question={extractText(children)} followUp={analysis?.followUp}/>
           </aside> : <aside>{children}</aside>,
           table: ({ children, node }) => {
             const start = node?.position?.start.offset;
@@ -220,7 +220,7 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
             const first = Array.isArray(children) ? children[0] : children;
             if (first && typeof first === "object" && "props" in first) {
               const codeProps = (first as { props?: { className?: string; children?: ReactNode } }).props;
-              if (codex && codeProps?.className === "language-analysis") {
+              if (analysis && codeProps?.className === "language-analysis") {
                 if (partial || analysis?.waiting) return <span className="ai-workbench-stage">正在整理图表…</span>;
                 const start = node?.position?.start.offset;
                 const end = node?.position?.end.offset;

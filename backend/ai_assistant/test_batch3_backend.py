@@ -458,3 +458,64 @@ class UnifiedDispatchBudgetAndSkillBridgeTests(TestCase):
                 self.admin,
             )
             self.assertNotIn("本次任务采用的方法", captured["instructions"])
+
+    def test_chat_visual_analysis_prompt_enabled_only_for_web_chat_never_dingtalk(self):
+        captured_systems = []
+
+        def fake_turn(model, frames, system, tools, **kwargs):
+            captured_systems.append(system)
+            return {
+                "text": "测试回复",
+                "calls": [],
+                "frame": {"role": "assistant", "content": "测试回复"},
+                "usage": {},
+                "stop_reason": "stop",
+            }
+
+        with patch.object(chat.transport, "catalog", return_value=[]), \
+                patch.object(chat.provider, "turn", side_effect=fake_turn):
+            chat.answer(
+                {"clientRequestId": uid("web-chat"), "message": "查一下最近7天销售趋势", "modelId": self.model.id},
+                self.admin,
+                uid("req-web"),
+            )
+        self.assertEqual(len(captured_systems), 1)
+        self.assertIn("```analysis", captured_systems[0])
+
+        # DingTalk session must NEVER receive web-only ```analysis visual block instructions.
+        captured_systems.clear()
+        dt_session = m.AiDingTalkSession.objects.create(
+            id="session-dt-visual-iso",
+            config_digest="a" * 64,
+            corp_id="fixture",
+            robot_code="fixture",
+            sender_id="staff-1",
+            conversation_type="2",
+            external_conversation_id="cid-test",
+            owner_email=self.admin.email,
+        )
+        freshness_tool = {
+            "name": "get_data_freshness",
+            "title": "数据水位",
+            "description": "水位",
+            "inputSchema": {"type": "object", "properties": {}},
+            "execution": {"maxCallsPerRequest": 3},
+        }
+        with patch.object(chat.transport, "catalog", return_value=[freshness_tool]), \
+                patch.object(chat.transport, "execute_tool", return_value={"ok": True, "data": {}}), \
+                patch.object(chat.provider, "turn", side_effect=fake_turn):
+            chat.answer(
+                {
+                    "clientRequestId": uid("dt-chat"),
+                    "message": "查一下最近7天销售趋势",
+                    "modelId": self.model.id,
+                    "workspaceModule": "ai",
+                    "conversationId": dt_session.conversation_id,
+                },
+                self.admin,
+                uid("req-dt"),
+                dingtalk_session=dt_session,
+                channel_guard=lambda: None,
+            )
+        self.assertEqual(len(captured_systems), 1)
+        self.assertNotIn("```analysis", captured_systems[0])

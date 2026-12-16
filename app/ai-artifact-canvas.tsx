@@ -5,7 +5,10 @@ import { AnimatedBarTrendChart, type BarTrendItem } from "./ui/charts/AnimatedBa
 import { InteractiveDonutChart, type DonutSlice } from "./ui/charts/InteractiveDonutChart";
 import { chartColorAt } from "./ui/charts/chart-utils";
 import AiMarkdown from "./ai-markdown";
+import type { AnalysisOptions } from "./ai-codex-analysis";
 import { buildCsvContent, buildExcelWorkbookBytes, isSummaryTableRow, pickChartLabelColumn } from "@/lib/ai/ux-helpers";
+
+const REPORT_CANVAS_ANALYSIS: AnalysisOptions = { allowLocalExport: true };
 
 export type CanvasArtifactCell = string | number | boolean | null;
 export type CanvasTableArtifact = {
@@ -356,7 +359,7 @@ export default function AiArtifactCanvas({
       <div className="ai-canvas-body">
         {payload.kind === "report" ? (
           <div className="ai-canvas-report">
-            <AiMarkdown content={payload.content} />
+            <AiMarkdown content={payload.content} analysis={REPORT_CANVAS_ANALYSIS} />
           </div>
         ) : effectiveMode === "bar" && tableAnalysis && tableAnalysis.barItems.length > 0 ? (
           <div className="ai-canvas-chart-card">

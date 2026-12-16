@@ -173,3 +173,63 @@ test("delivery labels stay conservative until all generated files pass", async (
   assert.match(render("passed",true),/交付未完成/);
   assert.match(render("passed"),/已完成/);
 });
+
+test("AiMarkdown renders inline KPI cards, trend chart, comparison table and local export in Chat mode without codex", async () => {
+  const { default: AiMarkdown } = await import("../app/ai-markdown");
+  const reply = [
+    "## 近7天退款走势",
+    "最近7天退款金额较前7天下滑 9.01%。",
+    "```analysis",
+    JSON.stringify({
+      metrics: [
+        { label: "12月1–14日净销售额", value: 5417570.04, unit: "元", change: "同比 +7.84%" },
+        { label: "最近7天退款金额", value: 301939.15, unit: "元", change: "较前7天 -9.01%" },
+      ],
+      chart: {
+        type: "trend",
+        title: "最近7天退款金额：与前一周同星期对比",
+        unit: "元",
+        dimension: "业务日期",
+        previousLabel: "12月1–7日",
+        currentLabel: "12月8–14日",
+        changeLabel: "较前一周同星期",
+        points: [
+          { label: "2026-12-08", value: 67325.35, previous: 54655.92, change: "+23.18%" },
+          { label: "2026-12-14", value: 105847.53, previous: 90120.1, change: "+17.45%" },
+        ],
+      },
+      source: "get_sales_summary",
+      asOf: "2026-12-14",
+      filters: "全渠道",
+      next: "按店铺拆解12月14日退款激增原因",
+    }),
+    "```",
+  ].join("\n\n");
+
+  // Completed Chat reply renders inline KPI cards, SVG trend plot, comparison table, local XLSX/CSV export, and follow-up.
+  const chatHtml = renderToStaticMarkup(createElement(AiMarkdown, {
+    content: reply,
+    analysis: { allowLocalExport: true, followUp: () => {} },
+  }));
+  assert.match(chatHtml, /class="cx-metrics"/);
+  assert.match(chatHtml, /5,417,570\.04/);
+  assert.match(chatHtml, /class="cx-plot"/);
+  assert.match(chatHtml, /<svg /);
+  assert.match(chatHtml, /class="cx-chart-table"/);
+  assert.match(chatHtml, /导出图表 XLSX/);
+  assert.match(chatHtml, /可继续追问/);
+  assert.doesNotMatch(chatHtml, /复制代码/);
+
+  // Streaming Chat reply masks raw analysis JSON with a clean status pill.
+  const streamingHtml = renderToStaticMarkup(createElement(AiMarkdown, {
+    content: reply.slice(0, -10),
+    partial: true,
+    analysis: { waiting: true },
+  }));
+  assert.match(streamingHtml, /正在整理图表/);
+  assert.doesNotMatch(streamingHtml, /5417570/);
+
+  // Without `analysis`, code fence stays an ordinary code block (no regression on callers that opt out).
+  const plainHtml = renderToStaticMarkup(createElement(AiMarkdown, { content: reply }));
+  assert.doesNotMatch(plainHtml, /class="cx-metrics"/);
+});

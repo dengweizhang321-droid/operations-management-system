@@ -4,8 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import type { PiEvent, PiSession } from "./ai-pi-agent-view";
 
 import { changeOf, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
+import { buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
 export type AnalysisAccess = {session: PiSession; event: PiEvent; onDenied?: () => void};
-export type AnalysisOptions = {waiting?: boolean; access?: AnalysisAccess; followUp?: (question: string) => void};
+export type AnalysisOptions = {waiting?: boolean; access?: AnalysisAccess; allowLocalExport?: boolean; followUp?: (question: string) => void};
 
 const display = (value: Point["value"] | string) => value === null ? "缺测" : typeof value === "number" ?
   value.toLocaleString("zh-CN", {maximumSignificantDigits: 17}) : value;
@@ -89,7 +90,23 @@ function Export({access, chart, points}: {access: AnalysisAccess; chart: Chart; 
   </button>{error && <span role="alert">{error}</span>}</>;
 }
 
-function Plot({chart, access, originalTable}: {chart: Chart; access?: AnalysisAccess; originalTable?: boolean}) {
+function downloadXlsx(chart: Chart, points: Point[]) {
+  const header = columns(chart);
+  const all = chart.total ? [...points, chart.total] : points;
+  const rows = header.length === 4
+    ? all.map(p => cells(p, true))
+    : all.map(p => [p.label, p.value]);
+  const bytes = buildExcelWorkbookBytes(header, rows, chart.title || "图表明细");
+  const safeBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const a = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([safeBuffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+  const safeName = (chart.title || "图表明细").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 40);
+  a.href = url;
+  a.download = `${safeName}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  try { a.click(); } finally { setTimeout(() => URL.revokeObjectURL(url), 3000); }
+}
+
+function Plot({chart, access, allowLocalExport, originalTable}: {chart: Chart; access?: AnalysisAccess; allowLocalExport?: boolean; originalTable?: boolean}) {
   const trend = chart.type === "trend";
   const points = chart.points;
   const header = columns(chart);
@@ -140,6 +157,12 @@ function Plot({chart, access, originalTable}: {chart: Chart; access?: AnalysisAc
       </table>
     </div>}
     {access && <Export access={access} chart={chart} points={points}/>}
+    {!access && allowLocalExport && !originalTable && (
+      <div className="cx-chart-actions">
+        <button type="button" className="ai-workbench-text" onClick={() => downloadXlsx(chart, points)}>导出图表 XLSX</button>
+        <button type="button" className="ai-workbench-text" onClick={() => download(chart, points)}>导出图表 CSV</button>
+      </div>
+    )}
   </figure>;
 }
 
@@ -148,13 +171,13 @@ function Row({point, comparison}: {point: Point; comparison: boolean}) {
     <Change value={v}/> : display(v)}</td>)}</>;
 }
 
-export function Analysis({data, access, followUp, originalTable}: AnalysisOptions & {data: Data; originalTable?: boolean}) {
+export function Analysis({data, access, allowLocalExport, followUp, originalTable}: AnalysisOptions & {data: Data; originalTable?: boolean}) {
   return <section className="cx-analysis" aria-label="分析摘要">
     {!!data.metrics.length && <div className="cx-metrics">{data.metrics.map((m,i) => <div key={i}>
       <span>{m.label}</span><strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
       {m.change && m.value !== null && <Change value={m.change}/>}
     </div>)}</div>}
-    {data.chart && <Plot chart={data.chart} access={access} originalTable={originalTable}/>}
+    {data.chart && <Plot chart={data.chart} access={access} allowLocalExport={allowLocalExport} originalTable={originalTable}/>}
     {!originalTable && <div className="cx-provenance">
       <span>来源　{data.source ?? "未提供"}</span>{data.version && <span>版本　{data.version}</span>}
       <span>截至　{data.asOf ?? "未提供"}</span><span>筛选　{data.filters ?? "未提供"}</span>

@@ -1,6 +1,6 @@
 "use client";
 
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
 import type { AiPageContext } from "@/lib/ai/page-context";
 import { aiPageFilterSummary } from "@/lib/ai/page-context";
 import { SearchableSelect } from "./ui/searchable-select";
@@ -19,6 +19,7 @@ import {
 import { CHAT_IMAGE_MAX_COUNT, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, type PendingChatImage } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import type { CanvasPayload } from "./ai-artifact-canvas";
+import type { AnalysisOptions } from "./ai-codex-analysis";
 import { detectMemoryRiskHint, saveSchedulePrefillDraft } from "@/lib/ai/ux-helpers";
 
 const MarkdownContent = lazy(() => import("./ai-markdown"));
@@ -70,8 +71,8 @@ function Symbol({ name }: { name: "spark" | "plus" | "chat" | "arrow" | "stop" |
   return <svg width="16" height="16" viewBox="0 0 24 24" fill={name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
-export function AiMarkdown({ content, partial = false, onOpenTableCanvas }: { content: string; partial?: boolean; onOpenTableCanvas?: (payload: CanvasPayload) => void }) {
-  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} onOpenTableCanvas={onOpenTableCanvas} /></Suspense>;
+export function AiMarkdown({ content, partial = false, analysis, onOpenTableCanvas }: { content: string; partial?: boolean; analysis?: AnalysisOptions; onOpenTableCanvas?: (payload: CanvasPayload) => void }) {
+  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} analysis={analysis} onOpenTableCanvas={onOpenTableCanvas} /></Suspense>;
 }
 
 function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; live?: boolean }) {
@@ -342,6 +343,17 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   };
   const openCanvas = useCallback((payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); }, []);
+  const draftRef = useRef(props.draft);
+  draftRef.current = props.draft;
+  const onDraftRef = useRef(props.onDraft);
+  onDraftRef.current = props.onDraft;
+  const addFollowUp = useCallback((question: string) => {
+    const cur = draftRef.current.trim();
+    onDraftRef.current(cur ? `${cur}\n${question}` : question);
+    input.current?.focus();
+  }, []);
+  const chatAnalysis = useMemo<AnalysisOptions>(() => ({ followUp: addFollowUp, allowLocalExport: true }), [addFollowUp]);
+  const liveAnalysis = useMemo<AnalysisOptions>(() => ({ waiting: true }), []);
   const applySuggestion = (item: ComposerSuggestion, startIndex: number) => {
     setSkillMenuOpen(false);
     setMentionIndex(0);
@@ -640,7 +652,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                     </div>
                   )}
                   {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} />}
-                  {message.role === "assistant" ? <AiMarkdown content={message.content} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>}
+                  {message.role === "assistant" ? <AiMarkdown content={message.content} analysis={chatAnalysis} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>}
                   {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}{props.renderArtifacts(message.id, openCanvas)}
                   <div className="ai-workbench-message-actions">
                     <ExecutionPopover value={message.execution} open={openExecId === message.id} />
@@ -674,7 +686,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               {!!props.liveAnswer.images?.length && <div className="ai-message-image-grid">
                 {props.liveAnswer.images.map((img, idx) => <button key={`${img.name}-${idx}`} type="button" className="ai-message-image-card" onClick={() => setPreviewImage({ name: img.name, url: img.previewUrl })}><img src={img.previewUrl} alt={img.name} /><span>{img.name}</span></button>)}
               </div>}
-              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={props.liveAnswer.content} partial />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
+              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={props.liveAnswer.content} partial analysis={liveAnalysis} />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
           </div>
         </div>
         {attachInputs}
