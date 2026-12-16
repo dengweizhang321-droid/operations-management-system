@@ -75,3 +75,10 @@ test("every JD task that launches its own browser uses an owned page", async () 
     assert.match(source, /await openOwnedJdPage\(browser\)/, file);
   }
 });
+
+test("a Tmall run that launched the store Chromium starts from one owned page", async () => {
+  const source = await readFile(path.join(process.cwd(), "tools", "tmall-product-master-export.ts"), "utf8");
+  const session = source.slice(source.indexOf("export async function ensureTmallStoreAuthenticatedSession"), source.indexOf("export async function launchTmallProductMasterLogin"));
+  assert.match(session, /launched && store\.loginMode === "macos_workflow_vault"\s*\? await openOwnedJdPage\(browser\)/);
+  assert.ok(session.indexOf("openOwnedJdPage(browser)") < session.indexOf("page.goto("));
+});

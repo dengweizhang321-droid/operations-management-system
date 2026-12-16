@@ -8,6 +8,7 @@ import type { Browser, Frame, Locator, Page } from "playwright-core";
 import { launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
 import {
   getRegisteredTmallStore,
@@ -1764,7 +1765,7 @@ export async function launchStoreChrome(store: TmallStore, interactiveLogin = fa
   );
   if (!path.isAbsolute(launchTarget.executablePath)) throw new Error("天猫 Chromium 可执行文件必须是绝对路径");
   await mkdir(store.browser.downloadDir, { recursive: true });
-  await launchDedicatedChrome({
+  const launched = await launchDedicatedChrome({
     executablePath: launchTarget.executablePath,
     profileDirectory: launchTarget.profileDirectory,
     profileName: launchTarget.profileName,
@@ -1779,6 +1780,8 @@ export async function launchStoreChrome(store: TmallStore, interactiveLogin = fa
     profileDirectory: launchTarget.profileDirectory,
     profileName: launchTarget.profileName,
     debugPort: store.browser.debugPort,
+    /** False when this store's Chrome was already running. */
+    launched: launched !== null,
   };
 }
 
@@ -1871,7 +1874,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
 
 export async function ensureTmallStoreAuthenticatedSession(storeKey = "tmall-yijiu") {
   const store = await getTmallStore(storeKey);
-  await launchStoreChrome(store);
+  const { launched } = await launchStoreChrome(store);
   const browser = retainedTmallSessionBrowser?.isConnected()
     ? retainedTmallSessionBrowser
     : await connectPlaywrightBrowser(store.browser.debugPort);
@@ -1879,9 +1882,14 @@ export async function ensureTmallStoreAuthenticatedSession(storeKey = "tmall-yij
   const context = browser.contexts()[0];
   if (!context) throw new Error(`${store.shopName} 独立 Chromium 没有可用上下文`);
   const pages = context.pages();
-  const page = pages.find((candidate) => isTmallSellerBusinessUrl(candidate.url()))
-    ?? pages.find((candidate) => isTmallSellerLoginUrl(candidate.url()))
-    ?? await context.newPage();
+  // Chrome reopens every tab of the last run and each launch adds one more, so
+  // dead login pages pile up and the vault login can attach to one of them.
+  // Only right after our own launch: later stages share the tabs of this run.
+  const page = launched && store.loginMode === "macos_workflow_vault"
+    ? await openOwnedJdPage(browser)
+    : pages.find((candidate) => isTmallSellerBusinessUrl(candidate.url()))
+      ?? pages.find((candidate) => isTmallSellerLoginUrl(candidate.url()))
+      ?? await context.newPage();
   page.setDefaultTimeout(15_000);
   if (!/\/sellmanage\/on_sale/i.test(page.url()) && !isTmallSellerLoginUrl(page.url())) {
     await page.goto(TMALL_SELLER_ON_SALE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
