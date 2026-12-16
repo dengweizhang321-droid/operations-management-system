@@ -641,8 +641,9 @@ def cleanup_idle_unprompted_prewarm_sessions(*, idle_seconds=PREWARM_IDLE_CLEANU
             if not _prewarm_create_actually_registered(prewarm_op):
                 _mark_prewarm_cleanup_done(prewarm_op, disposed=False)
                 continue
+            session.epoch += 1
             session.generation += 1
-            session.save(update_fields=["generation"])
+            session.save(update_fields=["epoch", "generation"])
             new_generation = session.generation
         try:
             dispose_environment(prewarm_op, current=SimpleNamespace(generation=new_generation))
@@ -925,7 +926,26 @@ def ingest(op, result):
                 passive(effect, 64 * 1024)
                 service.event(session, "workspace_ui", effect, current)
             elif kind == "error":
-                service.event(session, "error", {"code": "pi_agent_error"}, current)
+                err_code = "pi_agent_error"
+                if codex_session:
+                    from .pi_models import PiDispatch
+                    for resp_raw in PiDispatch.objects.filter(
+                        operation=current, kind__in=["codex_model", "codex_mcp"], status="completed"
+                    ).order_by("-created_at").values_list("response_json", flat=True)[:5]:
+                        try:
+                            resp_obj = json.loads(resp_raw or "{}")
+                        except (ValueError, TypeError):
+                            resp_obj = {}
+                        cand = (resp_obj.get("json") or {}).get("error") if isinstance(resp_obj, dict) and isinstance(resp_obj.get("json"), dict) else None
+                        if isinstance(cand, str) and re.fullmatch(r"[a-z][a-z0-9_]{1,80}", cand):
+                            err_code = cand
+                            break
+                    else:
+                        if data.get("code") == "codex_turn_failed":
+                            err_code = "codex_turn_failed"
+                    if not current.error_code and err_code != "pi_agent_error":
+                        current.error_code = err_code
+                service.event(session, "error", {"code": err_code}, current)
             elif kind == "codex_notice" and codex_session:
                 # Batch 1 item 2 (contract section 8): a config/deprecation/
                 # model-rerouted or transient top-level notice from Codex
@@ -1005,7 +1025,7 @@ def ingest(op, result):
             from . import pi_workspace
             pi_workspace.ingest(session, pi_workspace._workspace(session), current, result)
         current.lease_expires_at, current.updated_at = timezone.now()+timedelta(seconds=120), timezone.now()
-        current.save(update_fields=["lease_expires_at", "updated_at"])
+        current.save(update_fields=["lease_expires_at", "updated_at", "error_code"])
     return settled
 
 

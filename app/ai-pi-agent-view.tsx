@@ -60,6 +60,10 @@ export const piFailureLabel = (code?: string) => ({
   codex_turn_failed: "本轮执行失败。",
   codex_turn_incomplete: "本轮结束时没有收到完整答复。",
   codex_startup_failed: "执行环境启动失败。",
+  pi_agent_error: "智能体执行过程中断。",
+  pi_codex_model_unsupported: "当前所选模型未开启 Responses 模式，无法用于 Codex。",
+  pi_codex_body_rejected: "Codex 请求参数未通过网关校验。",
+  pi_codex_tools_rejected: "Codex 工具声明未通过网关校验。",
   invalid_provider_response: "模型响应校验失败，执行已暂停。",
   provider_output_limit: "模型输出达到配置上限，执行已暂停。",
   provider_empty_response: "模型未返回正文或工具调用，执行已暂停。",
@@ -71,6 +75,32 @@ export const piFailureLabel = (code?: string) => ({
   ai_context_budget_exceeded: "对话上下文超过模型配置预算，执行已暂停。",
   ai_cancellation_check_unavailable: "任务状态暂时无法核验，结果待核实。请保留原任务，不要重复提交。",
 } as Record<string, string>)[code ?? ""];
+
+export function formatCodexNoticeMessage(message: string): string {
+  const trimmed = message.trim();
+  if (!trimmed) return "";
+  const tryTranslate = (jsonCandidate: string): string | null => {
+    if (!jsonCandidate.startsWith("{") || !jsonCandidate.endsWith("}")) return null;
+    try {
+      const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
+      const code = typeof parsed?.error === "string" ? parsed.error : "";
+      return code ? (piFailureLabel(code) ?? null) : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryTranslate(trimmed);
+  if (direct) return direct;
+  const braceIdx = trimmed.lastIndexOf('{"error":');
+  if (braceIdx >= 0) {
+    const tail = tryTranslate(trimmed.slice(braceIdx));
+    if (tail) {
+      const prefix = trimmed.slice(0, braceIdx).trim().replace(/[:：-]\s*$/, "");
+      return prefix ? `${prefix}：${tail}` : tail;
+    }
+  }
+  return message;
+}
 export function piEventDetail(data: Record<string, unknown>) {
   const code = typeof data.code === "string" ? data.code : typeof data.errorCode === "string" ? data.errorCode : "";
   if (code) {
@@ -188,7 +218,7 @@ function PiProcessEntry({ item, isCodex }: { item: PiEvent; isCodex: boolean }) 
   // provider (never a turn failure) -- plain text only, per contract 8.
   if (isCodex && item.type === "notice") {
     const message = typeof data.message === "string" ? data.message : "";
-    return <span className="ai-pi-process-notice">{message}</span>;
+    return <span className="ai-pi-process-notice">{formatCodexNoticeMessage(message)}</span>;
   }
   // Codex-only, batch 1 item 3: the model's own reasoning summary for this
   // turn (never the raw/original reasoning) -- rendered as Markdown like

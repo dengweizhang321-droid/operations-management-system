@@ -127,3 +127,54 @@ class GuidanceTests(TestCase):
             rules.apply(SimpleNamespace(payload_json=json.dumps(pin)), self.model, {"instructions": ""}, subagent=False)
         self.assertEqual(rules.scene_for("请生成销售看板"), "files")
         self.assertEqual(rules.scene_for("销售和库存"), "general")
+
+    def test_large_max_tokens_and_multistep_graceful_budget_degradation(self):
+        from .pi_models import PiDispatch, PiOperation, PiSession
+
+        self.activate(audience="all")
+        pin = rules.pin("fixture", "汇总昨天各平台净销售额", self.admin)
+        # Production scenario: 128k window + max_tokens=65536 + ~120 KB JSON tool payload (~60k byte/2 est)
+        # must NOT let max_tokens=65536 consume half the context window and starve the 239-token starter rule.
+        big_out_model = SimpleNamespace(
+            id="fixture",
+            max_tokens=65536,
+            generation_options_json=json.dumps({"contextWindowTokens": 128000}),
+        )
+        req_step5 = {"instructions": "base", "input": "X" * 120000}
+        trace_step5 = rules.apply(SimpleNamespace(payload_json=json.dumps(pin)), big_out_model, req_step5, subagent=False)
+        self.assertIn("body", trace_step5["included"])
+        self.assertGreaterEqual(trace_step5["budget"], 2000)
+
+        # Follow-up step inside a running PiOperation with a completed codex_model dispatch:
+        # 1) calibrates against real provider token usage; 2) if context genuinely fills near limit,
+        # gracefully skips optional presentation guidance instead of aborting the turn with 409.
+        sess = PiSession.objects.create(
+            id="pi-sess-guidance-follow", owner_email=self.admin.email, actor_role="admin",
+            client_request_id="req-g1", request_digest="d", scope_json="null", status="running", epoch=1, generation=1,
+        )
+        op = PiOperation.objects.create(
+            id="pi-op-guidance-follow", session=sess, client_request_id="op-g1", request_digest="d",
+            kind="prompt", status="running", epoch=1, generation=1, seq=1, actor_role="admin",
+            payload_json=json.dumps(pin),
+        )
+        PiDispatch.objects.create(
+            id="pi-disp-guidance-1", operation=op, kind="codex_model", request_id="r-prev",
+            request_digest="d", status="completed",
+            usage_json=json.dumps({
+                "inputTokens": 24691,
+                "outputTokens": 458,
+                "codexGuidance": {"version": 1, "requestEstimatedTokens": 57064},
+            }),
+        )
+        calibrated_req = {"instructions": "base", "input": "X" * 120000}
+        cal_trace = rules.apply(op, big_out_model, calibrated_req, subagent=False)
+        self.assertIn("body", cal_trace["included"])
+        self.assertEqual(cal_trace["budget"], 2000)
+
+        # Now simulate a late follow-up turn where real context genuinely exceeds remaining 1/10 budget:
+        exhausted_req = {"instructions": "base", "input": "X" * 300000}
+        degraded_trace = rules.apply(op, big_out_model, exhausted_req, subagent=False)
+        self.assertEqual(degraded_trace["tokens"], 0)
+        self.assertEqual(degraded_trace["included"], [])
+        self.assertIn("body 超出剩余预算", degraded_trace["excluded"])
+        self.assertEqual(exhausted_req["instructions"], "base")

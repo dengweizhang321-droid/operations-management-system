@@ -355,6 +355,7 @@ class PrewarmIdleCleanupTests(TestCase):
         self.assertEqual(sent["command"], "dispose")
 
         session = PiSession.objects.get(pk=session_id)
+        self.assertEqual(session.epoch, 2)
         self.assertEqual(session.generation, 2)
         dispose_dispatch = PiDispatch.objects.get(operation=prewarm_op, kind="control:rotate", request_id="generation-2")
         self.assertEqual(dispose_dispatch.status, "completed")
@@ -461,6 +462,7 @@ class PrewarmScopeChangeRotationTests(TestCase):
         prompt_result = service.prompt(session_id, {"clientRequestId": "prompt-1", "message": "合成问题", "scope": new_scope}, self.owner)
         real_op = PiOperation.objects.get(pk=prompt_result["operation"]["id"])
         session = PiSession.objects.get(pk=session_id)
+        self.assertEqual(session.epoch, 2)
         self.assertEqual(session.generation, 2)
         self.assertEqual(real_op.generation, 2)
         # perform()'s own "dispose the previous generation" scan must find

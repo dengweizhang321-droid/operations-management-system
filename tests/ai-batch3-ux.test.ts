@@ -152,4 +152,18 @@ describe("Batch 3 AI UX helpers", () => {
     assert.equal(parseCanvasNumber("12万500元"), null);
     assert.equal(parseCanvasNumber("¥199 ¥299"), null);
   });
+
+  it("formatCodexNoticeMessage translates raw gateway error JSON into human-readable Chinese", async () => {
+    const { formatCodexNoticeMessage, piFailureLabel } = await import("../app/ai-pi-agent-view");
+    assert.equal(
+      formatCodexNoticeMessage('{"error":"codex_guidance_budget"}'),
+      "补充规则超出剩余预算，请精简规则或缩短上下文。",
+    );
+    assert.equal(
+      formatCodexNoticeMessage('HTTP 400: {"error":"codex_guidance_blocked"}'),
+      "HTTP 400：本轮补充规则已紧急停用，请联系管理员。",
+    );
+    assert.equal(formatCodexNoticeMessage("普通运行时提示"), "普通运行时提示");
+    assert.equal(piFailureLabel("pi_agent_error"), "智能体执行过程中断。");
+  });
 });

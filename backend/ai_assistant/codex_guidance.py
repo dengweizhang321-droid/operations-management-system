@@ -164,6 +164,47 @@ def pin(model, message, principal):
     return {"codexGuidance": {"version": row.pk, "hash": row.config_hash, "scene": scene, "skipped": skipped}}
 
 
+def _prior_codex_model_turn(op, raw_estimate):
+    """Calibrate multi-step Codex request size against the previous step's real provider usage.
+
+    estimate_tokens() uses a conservative UTF-8 byte/2 ceiling, which inflates ASCII JSON
+    tool schemas and structured tool outputs by ~2.4x. Once an operation has completed at
+    least one real codex_model turn, use the provider-reported token total plus the bounded
+    delta of newly added content, and mark follow-up steps eligible for graceful omission
+    of optional presentation guidance instead of aborting an in-progress multi-step task.
+    """
+    op_id = getattr(op, "pk", None) or getattr(op, "id", None)
+    if not isinstance(op_id, str) or not op_id:
+        return False, raw_estimate
+    from .pi_models import PiDispatch
+    latest_usage = (
+        PiDispatch.objects.filter(operation_id=op_id, kind="codex_model", status="completed")
+        .exclude(usage_json="{}")
+        .order_by("-created_at")
+        .values_list("usage_json", flat=True)
+        .first()
+    )
+    if latest_usage is None:
+        has_any = PiDispatch.objects.filter(operation_id=op_id, kind="codex_model", status="completed").exists()
+        return has_any, raw_estimate
+    try:
+        usage = json.loads(latest_usage or "{}")
+    except (ValueError, TypeError):
+        return True, raw_estimate
+    if not isinstance(usage, dict):
+        return True, raw_estimate
+    in_tok = usage.get("inputTokens") if isinstance(usage.get("inputTokens"), int) else usage.get("input_tokens")
+    out_tok = usage.get("outputTokens") if isinstance(usage.get("outputTokens"), int) else usage.get("output_tokens")
+    if not isinstance(in_tok, int) or isinstance(in_tok, bool) or in_tok <= 0:
+        return True, raw_estimate
+    real_base = in_tok + (out_tok if isinstance(out_tok, int) and not isinstance(out_tok, bool) and out_tok > 0 else 0)
+    prev_trace = usage.get("codexGuidance")
+    prev_raw = prev_trace.get("requestEstimatedTokens") if isinstance(prev_trace, dict) else None
+    if isinstance(prev_raw, int) and not isinstance(prev_raw, bool) and prev_raw > 0:
+        return True, real_base + max(0, raw_estimate - prev_raw)
+    return True, min(raw_estimate, max(real_base, int(real_base * 1.25) + 2048))
+
+
 def apply(op, model, request, *, subagent):
     binding = json.loads(op.payload_json or "{}").get("codexGuidance")
     if binding is None:
@@ -182,12 +223,37 @@ def apply(op, model, request, *, subagent):
         raise AiError("规则绑定不一致", "codex_guidance_unavailable", 409)
     if subagent:
         return {"version": version, "excluded": ["subagent"], "tokens": 0}
-    available = options(model)["contextWindowTokens"] - model.max_tokens - estimate_tokens(request)
-    result = compose(cfg, min(LIMIT, max(0, available // 10)))
+    window = options(model)["contextWindowTokens"]
+    requested_out = request.get("max_output_tokens")
+    effective_out = (
+        min(requested_out, model.max_tokens)
+        if isinstance(requested_out, int) and not isinstance(requested_out, bool) and requested_out > 0
+        else min(model.max_tokens, max(4096, window // 8))
+    )
+    raw_est = estimate_tokens(request)
+    has_prior, calibrated_est = _prior_codex_model_turn(op, raw_est)
+    available = window - effective_out - calibrated_est
+    budget = min(LIMIT, max(0, available // 10))
+    try:
+        result = compose(cfg, budget)
+    except AiError as exc:
+        if exc.code == "codex_guidance_budget" and has_prior:
+            return {
+                "version": version,
+                "hash": row.config_hash,
+                "scene": binding["scene"],
+                "tokens": 0,
+                "budget": budget,
+                "included": [],
+                "excluded": ["body 超出剩余预算"],
+                "skipped": binding.get("skipped", []),
+                "requestEstimatedTokens": raw_est,
+            }
+        raise
     request["instructions"] += result["content"]
     trace = {k: v for k, v in result.items() if k != "content"}
     return dict(trace, version=version, hash=row.config_hash, scene=binding["scene"],
-                skipped=binding.get("skipped", []))
+                skipped=binding.get("skipped", []), requestEstimatedTokens=raw_est)
 
 
 def _head():
