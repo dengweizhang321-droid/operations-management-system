@@ -24,7 +24,7 @@ function cells(p: Point, comparison: boolean) {
 }
 
 function Change({value}: {value: string}) {
-  const match = /(?:^|[^0-9~～/])([+＋↑↓−－-])\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|％|个百分点|万?元|件|台|单|人|次|$)/.exec(value);
+  const match = /(?:^|[^0-9~～/])([+＋↑↓−－-])\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|％|个?百分点|pp|pct|万?元|件|台|单|人|次|$)/i.exec(value);
   const signIndex = match ? match.index + match[0].indexOf(match[1]!) : -1;
   const up = Boolean(match && "+＋↑".includes(match[1]!));
   const direction = match ? (up ? "up" : "down") : undefined;
