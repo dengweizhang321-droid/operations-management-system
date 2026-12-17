@@ -511,6 +511,36 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
         # Regular paragraph (highlight bottom-line takeaway nicely)
         formatted_lines.append(_colorize_inline(stripped))
 
+    if analysis is None and fallback_table is not None:
+        analysis = _build_fallback_analysis(headline_title, body_no_fence, fallback_table)
+    elif analysis is not None and fallback_table is not None and "table" not in analysis:
+        analysis["table"] = {
+            "headers": fallback_table["headers"][:6],
+            "rows": [r[:6] for r in fallback_table["rows"][:10]],
+        }
+
+    # Also ensure the DingTalk Markdown message text itself opens with 「📝 核心总结」
+    # right below the headline whenever summary takeaways exist and aren't already a section.
+    if isinstance(analysis, dict):
+        raw_sum = analysis.get("summary")
+        sum_lines = (
+            [str(x).strip() for x in raw_sum if str(x).strip()][:3]
+            if isinstance(raw_sum, list)
+            else [ln.strip() for ln in str(raw_sum or "").splitlines() if ln.strip()][:3]
+        )
+        if sum_lines and not re.search(r"(?:核心总结|核心结论|文字总结)", "\n".join(formatted_lines)):
+            sum_block = [
+                "",
+                "---",
+                f'#### <font color="{_COLOR_SECTION}">📝 核心总结</font>',
+                *["- " + _colorize_inline(ln) for ln in sum_lines],
+            ]
+            # Insert right after headline (and optional headline sub-note quote)
+            insert_at = 1
+            if len(formatted_lines) > 1 and formatted_lines[1].startswith("> "):
+                insert_at = 2
+            formatted_lines = formatted_lines[:insert_at] + sum_block + formatted_lines[insert_at:]
+
     markdown_text = "\n".join(formatted_lines).strip()
 
     # Keep safely within DingTalk sampleMarkdown limits (5000 chars / 20KB, reserve ~400 bytes for image tag)
@@ -524,14 +554,6 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
         if last_open > last_close:
             clipped = clipped[:last_open]
         markdown_text = clipped.rstrip() + f'\n\n> <font color="{_COLOR_MUTED}">（汇报内容较长已精简，如需细分明细可继续提问）</font>'
-
-    if analysis is None and fallback_table is not None:
-        analysis = _build_fallback_analysis(headline_title, body_no_fence, fallback_table)
-    elif analysis is not None and fallback_table is not None and "table" not in analysis:
-        analysis["table"] = {
-            "headers": fallback_table["headers"][:6],
-            "rows": [r[:6] for r in fallback_table["rows"][:10]],
-        }
 
     return {
         "title": headline_title,

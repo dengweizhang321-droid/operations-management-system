@@ -54,7 +54,8 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         self.assertNotIn("|---|", md)
         # Executive heading with navy color and chart icon
         self.assertIn('### <font color="#1E3A8A">📊', md)
-        # Section dividers and icons
+        # Section dividers and icons (including auto-prepended 文字总结 in Markdown text)
+        self.assertIn('#### <font color="#0F4C81">📝 核心总结</font>', md)
         self.assertIn('#### <font color="#0F4C81">📌 核心数据</font>', md)
         self.assertIn('#### <font color="#0F4C81">📈 对比</font>', md)
         self.assertIn('#### <font color="#0F4C81">🏆 平台分布</font>', md)
