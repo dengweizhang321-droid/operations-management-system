@@ -1,5 +1,8 @@
 export type Point = {label: string; value: number | null; previous?: number | null; change?: string | null};
-type Metric = {label: string; value: number | string | null; unit?: string; change?: string | null};
+export type Metric = {
+  label: string; value: number | string | null; unit?: string;
+  change?: string | null; mom?: string | null; yoy?: string | null;
+};
 export type Chart = {
   type: "trend" | "rank"; title: string; unit?: string; points: Point[]; total?: Point;
   dimension?: string; previousLabel?: string; currentLabel?: string; changeLabel?: string;
@@ -82,6 +85,28 @@ function cards(chart: Chart): Metric[] {
   }));
 }
 
+// Split metric comparison labels into top (MoM / 环比 above the big number)
+// and bottom (YoY / 同比 below the big number), supporting both structured
+// {mom, yoy} fields and legacy combined `change` strings.
+export function splitMetricChanges(metric: Pick<Metric, "change" | "mom" | "yoy">): { top?: string; bottom?: string } {
+  let top = metric.mom?.trim() || undefined;
+  let bottom = metric.yoy?.trim() || undefined;
+  const rawChange = metric.change?.trim();
+  if (rawChange && (!top || !bottom)) {
+    const parts = rawChange.split(/[，,;；|/]+/).map(s => s.trim()).filter(Boolean);
+    for (const part of parts) {
+      if (/(?:环比|较前|较昨[日天]|较上[周月]|MoM|QoQ|WoW)/i.test(part)) {
+        if (!top) top = part;
+      } else if (/(?:同比|较去年|去年同期|上年同期|YoY)/i.test(part)) {
+        if (!bottom) bottom = part;
+      } else if (!bottom) {
+        bottom = part;
+      }
+    }
+  }
+  return { ...(top ? { top } : {}), ...(bottom ? { bottom } : {}) };
+}
+
 export function parse(raw: string): Data | null {
   if (raw.length > 64_000) return null;
   let d: unknown;
@@ -90,8 +115,9 @@ export function parse(raw: string): Data | null {
   if (!optionalText(d, ["source","version","asOf","filters","next"], 400)) return null;
   const metrics = d.metrics ?? [];
   if (!Array.isArray(metrics) || metrics.length > 4 || (!metrics.length && !d.chart) ||
-    !metrics.every(m => fields(m, "label value change unit") && text(m.label, 80) && (numeric(m.value) || text(m.value, 80)) &&
-      optionalText(m, ["unit"], 24) && (m.change == null || text(m.change, 80)))) return null;
+    !metrics.every(m => fields(m, "label value change unit mom yoy") && text(m.label, 80) && (numeric(m.value) || text(m.value, 80)) &&
+      optionalText(m, ["unit"], 24) && (m.change == null || text(m.change, 80))
+      && (m.mom == null || text(m.mom, 80)) && (m.yoy == null || text(m.yoy, 80)))) return null;
   const c = d.chart;
   if (c == null) return {...d, metrics, chart: undefined} as Data;
   if (!fields(c, "type title unit points dimension previousLabel currentLabel changeLabel total")
@@ -106,7 +132,7 @@ export function parse(raw: string): Data | null {
   const rows = chart.total ? [chart.total, ...chart.points] : chart.points;
   const visible = metrics.map((m: Metric) => {
     const point = compare && rows.find(p => p.label === m.label);
-    return point && (!point.previous || point.value === null) ? {...m,change:undefined} : m;
+    return point && (!point.previous || point.value === null) ? {...m, change: undefined, mom: undefined, yoy: undefined} : m;
   });
   return {...d, chart, metrics: visible.length ? visible : cards(chart)} as Data;
 }
@@ -167,7 +193,9 @@ export function renderAnalysisFencesToReadableMarkdown(markdown: string): string
       out.push("**核心指标**");
       for (const m of parsed.metrics) {
         const val = `${fmt(m.value)}${m.unit && m.value !== null ? m.unit : ""}`;
-        out.push(`- ${m.label}：${val}${m.change && m.value !== null ? `（${m.change}）` : ""}`);
+        const delta = m.value !== null ? splitMetricChanges(m) : {};
+        const deltaText = [delta.top, delta.bottom].filter(Boolean).join("，");
+        out.push(`- ${m.label}：${val}${deltaText ? `（${deltaText}）` : ""}`);
       }
       out.push("");
     }

@@ -35,6 +35,10 @@
 
 .cx-analysis .cx-metrics strong { display:block; letter-spacing:-.025em; font-size:clamp(20px,2vw,26px); line-height:1.35; margin:6px 0; }
 .cx-analysis .cx-metrics strong small { margin-left:4px; color:inherit; font-size:.82em; font-weight:600; }
+.cx-analysis .cx-metric-head { display:flex; align-items:baseline; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+.cx-analysis .cx-metric-head .cx-change { font-size:11.5px; white-space:nowrap; }
+.cx-analysis .cx-metric-sub { margin-top:2px; }
+.cx-analysis .cx-metric-sub .cx-change { font-size:12px; }
 .cx-analysis .cx-change[data-direction="up"] { color:var(--color-danger,#bb3223); font-weight:600; }
 .cx-analysis .cx-change[data-direction="down"] { color:var(--color-success,#087453); font-weight:600; }
 .cx-analysis .cx-ranks>div:not(:first-child) i { opacity:.57; }

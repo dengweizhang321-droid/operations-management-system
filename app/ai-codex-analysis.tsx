@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { PiEvent, PiSession } from "./ai-pi-agent-view";
 
-import { changeOf, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
+import { changeOf, splitMetricChanges, type Chart, type Data, type Point } from "@/lib/ai/codex-analysis";
 import { buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
 export type AnalysisAccess = {session: PiSession; event: PiEvent; onDenied?: () => void};
 export type AnalysisOptions = {waiting?: boolean; truncated?: boolean; access?: AnalysisAccess; allowLocalExport?: boolean; followUp?: (question: string) => void};
@@ -181,10 +181,17 @@ function Row({point, comparison}: {point: Point; comparison: boolean}) {
 
 export function Analysis({data, access, allowLocalExport, followUp, originalTable}: AnalysisOptions & {data: Data; originalTable?: boolean}) {
   return <section className="cx-analysis" aria-label="分析摘要">
-    {!!data.metrics.length && <div className="cx-metrics">{data.metrics.map((m,i) => <div key={i}>
-      <span>{m.label}</span><strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
-      {m.change && m.value !== null && <Change value={m.change}/>}
-    </div>)}</div>}
+    {!!data.metrics.length && <div className="cx-metrics">{data.metrics.map((m,i) => {
+      const delta = m.value !== null ? splitMetricChanges(m) : {};
+      return <div key={i}>
+        <div className="cx-metric-head">
+          <span>{m.label}</span>
+          {delta.top && <Change value={delta.top}/>}
+        </div>
+        <strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
+        {delta.bottom && <div className="cx-metric-sub"><Change value={delta.bottom}/></div>}
+      </div>;
+    })}</div>}
     {data.chart && <Plot chart={data.chart} access={access} allowLocalExport={allowLocalExport} originalTable={originalTable}/>}
     {!originalTable && <div className="cx-provenance">
       <span>来源　{data.source ?? "未提供"}</span>{data.version && <span>版本　{data.version}</span>}

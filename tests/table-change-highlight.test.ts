@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import AiMarkdown from "../app/ai-markdown";
+import { parseAnalysisBlock, renderAnalysisFencesToReadableMarkdown, splitMetricChanges } from "../lib/ai/codex-analysis";
 import { highlightTableChangeText, isChangeLabel } from "../lib/ai/table-change-highlight";
 
 test("detects YoY/MoM column and row labels accurately", () => {
@@ -59,4 +60,42 @@ test("AiMarkdown colors YoY/MoM cells in horizontal and vertical tables while ke
   // Plain unsigned margin rate and date must NOT be wrapped in ai-delta-badge
   assert.match(html, /<td[^>]*>47\.60%<\/td>/);
   assert.match(html, /<td[^>]*>2026-12-16<\/td>/);
+});
+
+test("KPI cards place MoM above the big number and YoY below it with wan-yuan unit", () => {
+  assert.deepEqual(splitMetricChanges({ mom: "环比 +7.83%", yoy: "同比 +12.40%" }), {
+    top: "环比 +7.83%",
+    bottom: "同比 +12.40%",
+  });
+  assert.deepEqual(splitMetricChanges({ change: "环比 +9.32%，同比 -1.85%" }), {
+    top: "环比 +9.32%",
+    bottom: "同比 -1.85%",
+  });
+  const block = [
+    "```analysis",
+    JSON.stringify({
+      metrics: [
+        { label: "正向销售额", value: 48.65, unit: "万元", mom: "环比 +7.83%", yoy: "同比 +12.40%" },
+        { label: "净销售额", value: 44.2, unit: "万元", change: "环比 +9.32%，同比 -1.85%" },
+      ],
+      source: "get_sales_summary",
+      asOf: "2026-12-16",
+    }),
+    "```",
+  ].join("\n");
+  const parsed = parseAnalysisBlock(block, block.split("\n")[1]!);
+  assert.ok(parsed);
+  assert.equal(parsed.metrics[0]?.mom, "环比 +7.83%");
+  assert.equal(parsed.metrics[0]?.yoy, "同比 +12.40%");
+  const html = renderToStaticMarkup(createElement(AiMarkdown, { content: block, analysis: {} }));
+  assert.match(
+    html,
+    /cx-metric-head.*?正向销售额.*?环比 ↑ \+7\.83%.*?<\/div><strong>48\.65<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↑ \+12\.40%/,
+  );
+  assert.match(
+    html,
+    /cx-metric-head.*?净销售额.*?环比 ↑ \+9\.32%.*?<\/div><strong>44\.2<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↓ -1\.85%/,
+  );
+  const readable = renderAnalysisFencesToReadableMarkdown(block);
+  assert.match(readable, /正向销售额：48\.65万元（环比 \+7\.83%，同比 \+12\.40%）/);
 });
