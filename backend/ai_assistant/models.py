@@ -1243,6 +1243,7 @@ class AiSpaceJobs(models.Model):
     sku = models.TextField(default="")
     selling_points = models.TextField(default="")
     reference_images_json = models.TextField(default="[]")
+    reference_payloads_json = models.TextField(default="[]")
     final_prompt = models.TextField()
     prompt_digest = models.TextField()
     size = models.TextField()

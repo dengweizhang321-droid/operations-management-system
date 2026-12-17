@@ -171,7 +171,9 @@ export default function AiSpaceView({
   const [refQuery, setRefQuery] = useState("");
   const [refKind, setRefKind] = useState<"all" | "own_sku" | "market_competitor">("all");
   const [refCandidates, setRefCandidates] = useState<SpaceReferenceImage[]>([]);
+  const [refWarnings, setRefWarnings] = useState<string[]>([]);
   const [refLoading, setRefLoading] = useState(false);
+  const [creatingTpl, setCreatingTpl] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
   const assetsPageControllerRef = useRef<AbortController | null>(null);
@@ -325,15 +327,54 @@ export default function AiSpaceView({
 
   const searchReferences = async () => {
     setRefLoading(true);
+    setRefWarnings([]);
     try {
       const qs = new URLSearchParams({ kind: refKind, q: refQuery.trim(), limit: "12" });
       const res = await fetch(`/api/ai/space/references?${qs.toString()}`, { cache: "no-store" });
-      const payload = await readJson<{ items: SpaceReferenceImage[] }>(res, "拉取参考图失败");
+      const payload = await readJson<{ items: SpaceReferenceImage[]; warnings?: string[] }>(res, "拉取参考图失败");
       setRefCandidates(payload.items || []);
+      setRefWarnings(payload.warnings || []);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "拉取参考图失败");
     } finally {
       setRefLoading(false);
+    }
+  };
+
+  const createDefaultSceneTemplate = async () => {
+    if (!meta?.permissions.canManage || creatingTpl) return;
+    const sceneMeta = meta.scenes.find((s) => s.id === draft.scene);
+    if (!sceneMeta) return;
+    setCreatingTpl(true);
+    setError("");
+    setNotice("");
+    try {
+      const promptMap: Record<SceneId, string> = {
+        product_main: "为{brand}{product_name}（SKU：{sku}）生成纯净电商商品主图，居中构图。可核验卖点：{selling_points}。",
+        sku_spec: "为{brand}{product_name}（SKU：{sku}）生成清晰 SKU 规格图，纯净白底或微场景，准确呈现单品容量、颜色与结构差异。可核验卖点：{selling_points}。",
+        product_detail: "为{brand}{product_name}（SKU：{sku}）生成卖点详情图，突出材质工艺与可核验卖点：{selling_points}。",
+        promotion: "为{brand}{product_name}（SKU：{sku}）生成活动视觉图，保留商品主体与活动文案安全留白。可核验卖点：{selling_points}。",
+        buyer_show_draft: "为{brand}{product_name}（SKU：{sku}）生成室内实景摆放氛围内部参考草稿，无真人出镜，仅展示商品陈列。可核验卖点：{selling_points}。",
+      };
+      const res = await fetch("/api/ai/space/templates", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: sceneMeta.id,
+          name: `${sceneMeta.label}默认模板`,
+          promptTemplate: promptMap[sceneMeta.id],
+          size: sceneMeta.defaultSize,
+          isEnabled: true,
+          isDefault: true,
+        }),
+      });
+      await readJson(res, "创建默认模板失败");
+      setNotice(`已创建「${sceneMeta.label}默认模板」，请在「AI 管理」中确认模型已完成该场景尺寸测试后即可生成。`);
+      await loadWorkspace({ quiet: true });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "创建默认模板失败");
+    } finally {
+      setCreatingTpl(false);
     }
   };
 
@@ -553,10 +594,10 @@ export default function AiSpaceView({
           <label className="ai-space-form-wide"><span>可核验卖点</span><textarea maxLength={800} value={draft.sellingPoints} onChange={(event) => setDraft((current) => ({ ...current, sellingPoints: event.target.value }))} placeholder="用分号分隔；不要填写尚未核实的参数、认证、价格或销量" /></label>
           <label className="ai-space-form-wide"><span>补充构图要求</span><textarea maxLength={800} value={draft.additionalInstructions} onChange={(event) => setDraft((current) => ({ ...current, additionalInstructions: event.target.value }))} placeholder="例如：左侧柔光，右侧保留活动文案留白" /></label>
           <div className="ai-space-form-wide" style={{ border: "1px solid var(--border, #e5e7eb)", borderRadius: 8, padding: 10 }}>
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
               <strong>多参考图选择（最多 4 张 · 已选 {draft.referenceImages.length}/4）</strong>
               <select value={refKind} onChange={(e) => setRefKind(e.target.value as "all" | "own_sku" | "market_competitor")}>
-                <option value="all">全部参考源</option>
+                <option value="all">全部参考源（自家+竞品）</option>
                 <option value="own_sku">自家 SKU 白底/主图</option>
                 <option value="market_competitor">市场竞品参考图</option>
               </select>
@@ -565,8 +606,28 @@ export default function AiSpaceView({
                 {refLoading ? "拉取中…" : "自动拉取参考图"}
               </button>
             </div>
+            <small style={{ display: "block", opacity: 0.75, marginBottom: 8 }}>
+              已选站内高清缓存图将在提交时自动读取真实图片字节，通过图片模型 <code>/images/edits</code> 接口执行多参考图生图。
+            </small>
+            {refWarnings.length > 0 && (
+              <div className="inventory-feedback inventory-feedback-warning" role="status" style={{ marginBottom: 8 }}>
+                <span>!</span>
+                <div>{refWarnings.join("；")}</div>
+              </div>
+            )}
+            {draft.referenceImages.length > 0 && (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8, paddingBottom: 8, borderBottom: "1px dashed var(--border, #e5e7eb)" }}>
+                {draft.referenceImages.map((ref) => (
+                  <div key={ref.imageUrl} style={{ display: "flex", alignItems: "center", gap: 6, border: "1px solid var(--primary, #2563eb)", borderRadius: 6, padding: "4px 8px", fontSize: 12 }}>
+                    <img src={ref.imageUrl} alt={ref.label || "已选参考图"} style={{ width: 32, height: 32, objectFit: "contain", background: "#fff", borderRadius: 4 }} />
+                    <span>{ref.source === "own_sku" ? "[自家]" : "[竞品]"} {(ref.label || "参考图").slice(0, 14)}</span>
+                    <button type="button" aria-label="移除参考图" onClick={() => toggleReference(ref)} style={{ border: "none", background: "transparent", cursor: "pointer", fontWeight: 700 }}>×</button>
+                  </div>
+                ))}
+              </div>
+            )}
             {refCandidates.length > 0 && (
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))", gap: 8 }}>
                 {refCandidates.map((cand) => {
                   const picked = draft.referenceImages.some((r) => r.imageUrl === cand.imageUrl);
                   return (
@@ -574,16 +635,31 @@ export default function AiSpaceView({
                       key={cand.imageUrl}
                       type="button"
                       className={picked ? "primary-button" : "secondary-button"}
-                      style={{ fontSize: 12 }}
+                      style={{ display: "flex", alignItems: "center", gap: 8, textAlign: "left", padding: "6px 8px", fontSize: 12 }}
                       onClick={() => toggleReference(cand)}
                     >
-                      {picked ? "✓ " : ""}{cand.source === "own_sku" ? "[自家]" : "[竞品]"} {cand.productName || cand.sku || "参考图"}
+                      <img src={cand.imageUrl} alt={cand.productName || "参考图"} style={{ width: 44, height: 44, objectFit: "contain", background: "#fff", borderRadius: 4, flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>
+                        {picked ? "✓ " : ""}{cand.source === "own_sku" ? "[自家]" : "[竞品]"} {cand.productName || cand.sku || "参考图"}
+                      </span>
                     </button>
                   );
                 })}
               </div>
             )}
           </div>
+          {meta?.permissions.canManage && sceneTemplates.length === 0 && (
+            <div className="ai-space-form-wide inventory-feedback inventory-feedback-warning" role="status">
+              <span>!</span>
+              <div style={{ flex: 1 }}>
+                <strong>当前场景尚未配置模板</strong>
+                <p>点击右侧按钮可直接创建该场景默认模板，随后在「AI 管理」中完成该场景尺寸准入测试即可使用。</p>
+              </div>
+              <button type="button" className="secondary-button" disabled={creatingTpl} onClick={() => void createDefaultSceneTemplate()}>
+                {creatingTpl ? "创建中…" : "一键创建默认模板"}
+              </button>
+            </div>
+          )}
           <label><span>场景模板 *</span><select required value={draft.templateId} onChange={(event) => {
             const template = sceneTemplates.find((item) => item.id === event.target.value);
             const templateId = event.target.value;

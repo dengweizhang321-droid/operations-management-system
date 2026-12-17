@@ -86,6 +86,9 @@ LIMITS = {
     "maximumAssetsPageSize": 60,
     "maximumPromptCharacters": 4000,
     "maximumImageBytes": 6 * 1024 * 1024,
+    "maximumReferenceImages": 4,
+    "maximumReferenceImageBytes": 1536 * 1024,
+    "maximumReferenceTotalBytes": 5632 * 1024,
     "maximumProviderResponseBytes": 9 * 1024 * 1024,
     "maximumImagePixels": 1024 * 1536,
     "maximumDailyDispatchesGlobal": 200,
@@ -355,6 +358,15 @@ def job_record(row, principal, *, assets=None, items=None, favorites=None):
     except ValueError:
         refs = []
     result["referenceImages"] = refs if isinstance(refs, list) else []
+    has_payloads = False
+    if "reference_payloads_json" not in row.get_deferred_fields():
+        raw_payloads = getattr(row, "reference_payloads_json", "[]") or "[]"
+        has_payloads = len(raw_payloads) > 4
+    result["referenceMode"] = (
+        "images_edits"
+        if has_payloads
+        else ("prompt_only" if result["referenceImages"] else "text_to_image")
+    )
     result["draftOnly"] = row.scene == "buyer_show_draft"
     assets = (
         assets
@@ -411,7 +423,9 @@ def listing(params, principal, *, assets=False):
         else {"page", "pageSize"},
     )
     query = owned(
-        m.AiSpaceAssets.objects.all() if assets else m.AiSpaceJobs.objects.all(),
+        m.AiSpaceAssets.objects.all()
+        if assets
+        else m.AiSpaceJobs.objects.defer("reference_payloads_json"),
         principal,
     )
     if assets:
@@ -441,7 +455,9 @@ def listing(params, principal, *, assets=False):
         jobs = (
             {
                 r.id: r
-                for r in m.AiSpaceJobs.objects.filter(id__in={r.job_id for r in rows})
+                for r in m.AiSpaceJobs.objects.defer("reference_payloads_json").filter(
+                    id__in={r.job_id for r in rows}
+                )
             }
             if assets
             else {r.id: r for r in rows}
@@ -499,6 +515,7 @@ def create(body, principal):
             "sellingPoints",
             "additionalInstructions",
             "referenceImages",
+            "referenceImagePayloads",
             "count",
         },
         {"clientRequestId", "scene", "templateId", "productName", "count"},
@@ -507,7 +524,7 @@ def create(body, principal):
     count = integer(body["count"], "count", 1, 4)
     scene = choice(body["scene"], [s["id"] for s in SCENES], "scene")
     raw_refs = body.get("referenceImages") or []
-    if not isinstance(raw_refs, list) or len(raw_refs) > 4:
+    if not isinstance(raw_refs, list) or len(raw_refs) > LIMITS["maximumReferenceImages"]:
         raise AiError("参考图最多选择 4 张", "invalid_request", 400)
     reference_images = []
     for ref in raw_refs:
@@ -521,6 +538,16 @@ def create(body, principal):
             "imageUrl": ref_url,
             "label": text(str(ref.get("label") or ""), "label", 120, empty=True),
         })
+    raw_payloads = body.get("referenceImagePayloads") or []
+    if not isinstance(raw_payloads, list) or len(raw_payloads) > LIMITS["maximumReferenceImages"]:
+        raise AiError("参考图载荷最多 4 张", "invalid_request", 400)
+    reference_payloads = _validate_reference_payloads(raw_payloads)
+    digest_body = {
+        k: v for k, v in body.items() if k != "referenceImagePayloads"
+    }
+    if reference_payloads:
+        digest_body["referencePayloadDigests"] = [p["sha256"] for p in reference_payloads]
+    req_digest = digest(digest_body)
     values = {
         k: text(body.get(k, ""), k, limit, empty=k != "productName")
         for k, limit in [
@@ -545,7 +572,7 @@ def create(body, principal):
         ).first()
         if existing:
             authorize_owner(existing, principal)
-            if existing.request_digest != digest(body):
+            if existing.request_digest != req_digest:
                 raise AiError("相同请求标识已用于不同内容", "conflict", 409)
             return {"item": job_record(existing, principal), "replayed": True}
         template = m.AiSpaceTemplates.objects.filter(
@@ -600,7 +627,7 @@ def create(body, principal):
         row = m.AiSpaceJobs.objects.create(
             id=uid("ai-space-job"),
             client_request_id=client,
-            request_digest=digest(body),
+            request_digest=req_digest,
             owner_email=principal.email.lower(),
             scope_json=canonical(principal.scope),
             scene=scene,
@@ -616,6 +643,7 @@ def create(body, principal):
             sku=values["sku"],
             selling_points=values["sellingPoints"],
             reference_images_json=canonical(reference_images),
+            reference_payloads_json=canonical(reference_payloads),
             final_prompt=prompt,
             prompt_digest=digest(prompt),
             size=template.size,
@@ -727,29 +755,125 @@ def png(bytes_value):
     return width, height
 
 
-def generate_image(profile, prompt, size, *, reference_images=None):
-    body = {"model": profile.model_name, "prompt": prompt, "n": 1, "size": size}
-    if re.fullmatch(r"dall-e-[23]", profile.model_name, re.I):
-        body["response_format"] = "b64_json"
-    if reference_images:
-        body["reference_images"] = [
-            {"url": r["imageUrl"], "role": r.get("source", "own_sku")}
-            for r in reference_images[:4]
-            if isinstance(r, dict) and r.get("imageUrl")
-        ]
+_REF_MIME_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
+
+
+def _validate_image_magic(raw: bytes, mime_type: str) -> None:
+    if mime_type == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return
+    if mime_type == "image/jpeg" and raw.startswith(b"\xff\xd8\xff"):
+        return
+    if mime_type == "image/webp" and len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return
+    raise AiError("参考图字节头与声明的 MIME 类型不符", "invalid_request", 400)
+
+
+def _validate_reference_payloads(raw_payloads: list) -> list[dict]:
+    validated = []
+    total_bytes = 0
+    for idx, item in enumerate(raw_payloads):
+        if not isinstance(item, dict):
+            raise AiError("参考图载荷格式无效", "invalid_request", 400)
+        mime_type = choice(str(item.get("mimeType") or ""), list(_REF_MIME_EXT), "mimeType")
+        b64 = item.get("base64")
+        if not isinstance(b64, str) or not b64:
+            raise AiError("参考图载荷缺少 base64 数据", "invalid_request", 400)
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception as err:
+            raise AiError("参考图载荷不是合法的 base64", "invalid_request", 400) from err
+        if not 0 < len(raw) <= LIMITS["maximumReferenceImageBytes"]:
+            raise AiError("单张参考图大小不能超过 1.5 MB", "payload_too_large", 413)
+        total_bytes += len(raw)
+        if total_bytes > LIMITS["maximumReferenceTotalBytes"]:
+            raise AiError("所选参考图总大小不能超过 5.5 MB", "payload_too_large", 413)
+        _validate_image_magic(raw, mime_type)
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        declared_sha = str(item.get("sha256") or "").lower()
+        if declared_sha and declared_sha != actual_sha:
+            raise AiError("参考图校验和不一致", "invalid_request", 400)
+        validated.append({
+            "source": choice(str(item.get("source") or "own_sku"), ["own_sku", "market_competitor", "custom"], "source"),
+            "label": text(str(item.get("label") or f"ref-{idx + 1}"), "label", 120, empty=True),
+            "mimeType": mime_type,
+            "sha256": actual_sha,
+            "byteSize": len(raw),
+            "base64": b64,
+        })
+    return validated
+
+
+def _build_multipart_edits_body(model_name: str, prompt: str, size: str, reference_payloads: list[dict]) -> tuple[bytes, str]:
+    boundary = "----TeruisiAiSpaceBoundary" + hashlib.sha256(
+        f"{model_name}:{size}:{len(reference_payloads)}:{reference_payloads[0]['sha256']}".encode()
+    ).hexdigest()[:24]
+    parts: list[bytes] = []
+    form_fields = [
+        ("model", model_name),
+        ("prompt", prompt),
+        ("n", "1"),
+        ("size", size),
+    ]
+    if re.fullmatch(r"dall-e-[23]", model_name, re.I):
+        form_fields.append(("response_format", "b64_json"))
+    for name, val in form_fields:
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{val}\r\n".encode("utf-8")
+        )
+    field_name = "image[]" if len(reference_payloads) > 1 else "image"
+    for idx, ref in enumerate(reference_payloads[: LIMITS["maximumReferenceImages"]], 1):
+        mime = ref["mimeType"]
+        ext = _REF_MIME_EXT.get(mime, "png")
+        raw = base64.b64decode(ref["base64"], validate=True)
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="ref_{idx}.{ext}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+            + raw
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), boundary
+
+
+def generate_image(profile, prompt, size, *, reference_payloads=None):
     base = endpoint(profile.base_url)
     try:
         key = decrypt(profile.api_key_encrypted)
     except AiError as error:
         from .provider import ProviderCredentialError
         raise ProviderCredentialError(str(error), error.code, error.status) from error
-    result = transport.bounded_json(
-        base + "/images/generations",
-        body,
-        {"Authorization": "Bearer " + key},
-        timeout=profile.timeout_ms / 1000,
-        maximum=LIMITS["maximumProviderResponseBytes"],
-    )
+    if reference_payloads:
+        multipart_body, boundary = _build_multipart_edits_body(
+            profile.model_name, prompt, size, reference_payloads
+        )
+        result = transport.bounded_json(
+            base + "/images/edits",
+            multipart_body,
+            {
+                "Authorization": "Bearer " + key,
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+            timeout=profile.timeout_ms / 1000,
+            maximum=LIMITS["maximumProviderResponseBytes"],
+        )
+    else:
+        body = {"model": profile.model_name, "prompt": prompt, "n": 1, "size": size}
+        if re.fullmatch(r"dall-e-[23]", profile.model_name, re.I):
+            body["response_format"] = "b64_json"
+        result = transport.bounded_json(
+            base + "/images/generations",
+            body,
+            {"Authorization": "Bearer " + key},
+            timeout=profile.timeout_ms / 1000,
+            maximum=LIMITS["maximumProviderResponseBytes"],
+        )
     try:
         data = result["data"]
         if not isinstance(data, list) or len(data) != 1:
@@ -891,14 +1015,14 @@ def tick():
     object_key = None
     try:
         try:
-            ref_imgs = json.loads(getattr(job, "reference_images_json", "[]") or "[]")
+            ref_payloads = json.loads(getattr(job, "reference_payloads_json", "[]") or "[]")
         except ValueError:
-            ref_imgs = []
+            ref_payloads = []
         raw, width, height, usage = generate_image(
             profile,
             job.final_prompt,
             job.size,
-            reference_images=ref_imgs if ref_imgs else None,
+            reference_payloads=ref_payloads if ref_payloads else None,
         )
         sha = hashlib.sha256(raw).hexdigest()
         object_key = (

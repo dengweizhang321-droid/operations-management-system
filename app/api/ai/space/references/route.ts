@@ -10,7 +10,17 @@ type ReferenceItem = {
   productName: string;
   brand: string;
   imageUrl: string;
+  cached: boolean;
 };
+
+const OWN_BRAND_PATTERNS = [/志高/i, /chigo/i, /特睿思/i, /teruisi/i];
+const CACHED_NETSHOP_RE = /^\/api\/netshop\/product-images\/[a-f0-9]{64}$/;
+const CACHED_MARKET_RE = /^\/api\/market\/images\/[a-f0-9]{64}$/;
+
+function isOwnBrand(brand: string, title: string): boolean {
+  const text = `${brand} ${title}`;
+  return OWN_BRAND_PATTERNS.some((re) => re.test(text));
+}
 
 export async function GET(request: Request) {
   try {
@@ -21,13 +31,15 @@ export async function GET(request: Request) {
     const q = (params.get("q") || "").trim().slice(0, 120);
     const limit = Math.max(1, Math.min(30, Number(params.get("limit") || 12) || 12));
 
-    const items: ReferenceItem[] = [];
+    const ownItems: ReferenceItem[] = [];
+    const compItems: ReferenceItem[] = [];
+    const warnings: string[] = [];
     const seen = new Set<string>();
 
     if (kind === "all" || kind === "own_sku") {
       try {
-        const netParams = new URLSearchParams({ page: "1", pageSize: "50" });
-        if (q) netParams.set("search", q);
+        const netParams = new URLSearchParams({ page: "1", pageSize: "60" });
+        if (q) netParams.set("q", q);
         const netRes = await createDjangoNetshopService().request<{
           items?: Array<Record<string, unknown>>;
         }>(
@@ -37,26 +49,28 @@ export async function GET(request: Request) {
         );
         for (const row of netRes.data?.items ?? []) {
           const url = typeof row.imageUrl === "string" ? row.imageUrl.trim() : "";
-          if (!url || seen.has(url)) continue;
+          if (!CACHED_NETSHOP_RE.test(url) || seen.has(url)) continue;
           seen.add(url);
-          items.push({
-            id: `own-${String(row.skuId || row.spuId || items.length)}`,
+          ownItems.push({
+            id: `own-${String(row.skuId || row.spuId || ownItems.length)}`,
             source: "own_sku",
             sku: String(row.skuId || row.productCode || ""),
             productName: String(row.productName || row.skuId || "自家商品"),
-            brand: String(row.brand || ""),
+            brand: String(row.brand || "自家"),
             imageUrl: url,
+            cached: true,
           });
-          if (items.length >= limit) break;
+          if (ownItems.length >= limit) break;
         }
-      } catch {
-        // Keep market competitor references available even if netshop reader has no matching snapshot.
+      } catch (err) {
+        warnings.push(`自家商品参考图读取异常：${err instanceof Error ? err.message : "请稍后重试"}`);
       }
     }
 
-    if ((kind === "all" || kind === "market_competitor") && principal.scope === null && items.length < limit) {
+    if ((kind === "all" || kind === "market_competitor") && principal.scope === null) {
       try {
         const mktRes = await requestDjangoMarketService<{
+          items?: Array<Record<string, unknown>>;
           masterData?: { items?: Array<Record<string, unknown>> };
         }>(
           principal,
@@ -65,9 +79,9 @@ export async function GET(request: Request) {
             service: "reader",
             payload: {
               operation: "master",
-              view: "all",
+              view: "master",
               params: {
-                section: "all",
+                section: "data",
                 q,
                 category: "",
                 categories: [],
@@ -80,7 +94,7 @@ export async function GET(request: Request) {
                 candidatePriceSources: [],
                 annotationStatuses: [],
                 page: 1,
-                pageSize: 30,
+                pageSize: 60,
                 pendingPriceCategories: [],
                 pendingPriceSources: [],
                 pendingPricePage: 1,
@@ -94,29 +108,47 @@ export async function GET(request: Request) {
           },
           { signal: request.signal },
         );
-        for (const row of mktRes.data?.masterData?.items ?? []) {
+        const rows = mktRes.data?.items ?? mktRes.data?.masterData?.items ?? [];
+        for (const row of rows) {
+          if (row.imageCacheStatus !== "ready") continue;
           const display = typeof row.displayImageUrl === "string" ? row.displayImageUrl.trim() : "";
-          const rawUrl = typeof row.imageUrl === "string" ? row.imageUrl.trim() : "";
-          const url = display || rawUrl;
-          if (!url || seen.has(url)) continue;
-          seen.add(url);
-          items.push({
-            id: `mkt-${String(row.skuCode || row.id || items.length)}`,
+          if (!CACHED_MARKET_RE.test(display) || seen.has(display)) continue;
+          const brand = String(row.brand || "");
+          const title = String(row.productName || "市场竞品参考图");
+          if (isOwnBrand(brand, title)) continue;
+          seen.add(display);
+          compItems.push({
+            id: `mkt-${String(row.skuCode || row.id || compItems.length)}`,
             source: "market_competitor",
             sku: String(row.skuCode || ""),
-            productName: String(row.productName || "市场竞品参考图"),
-            brand: String(row.brand || ""),
-            imageUrl: url,
+            productName: title,
+            brand: brand || "竞品",
+            imageUrl: display,
+            cached: true,
           });
-          if (items.length >= limit) break;
+          if (compItems.length >= limit) break;
         }
-      } catch {
-        // Keep own SKU references available if market reader is empty or unavailable.
+      } catch (err) {
+        warnings.push(`市场竞品参考图读取异常：${err instanceof Error ? err.message : "请稍后重试"}`);
       }
     }
 
+    let items: ReferenceItem[];
+    if (kind === "own_sku") {
+      items = ownItems.slice(0, limit);
+    } else if (kind === "market_competitor") {
+      items = compItems.slice(0, limit);
+    } else {
+      const half = Math.ceil(limit / 2);
+      const pickedOwn = ownItems.slice(0, half);
+      const pickedComp = compItems.slice(0, limit - pickedOwn.length);
+      const extraOwn = ownItems.slice(pickedOwn.length, pickedOwn.length + Math.max(0, limit - pickedOwn.length - pickedComp.length));
+      const extraComp = compItems.slice(pickedComp.length, pickedComp.length + Math.max(0, limit - pickedOwn.length - pickedComp.length - extraOwn.length));
+      items = [...pickedOwn, ...pickedComp, ...extraOwn, ...extraComp].slice(0, limit);
+    }
+
     return Response.json(
-      { items: items.slice(0, limit), kind, query: q },
+      { items, kind, query: q, warnings },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (error) {

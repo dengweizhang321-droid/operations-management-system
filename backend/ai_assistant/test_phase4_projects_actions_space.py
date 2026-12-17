@@ -328,3 +328,82 @@ class Phase4ProjectsActionsSpaceTests(TestCase):
         )["item"]
         self.assertTrue(job_buyer["draftOnly"])
         self.assertIn("内部场景草稿", job_buyer["finalPrompt"])
+
+        # True multi-reference /images/edits pipeline with real PNG + JPEG magic bytes
+        import hashlib, struct, zlib
+
+        def _mini_png(w=2, h=2):
+            def _chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            raw_scan = b"".join(b"\x00" + b"\xff\x00\x00" * w for _ in range(h))
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw_scan)) + _chunk(b"IEND", b"")
+
+        png_bytes = _mini_png(2, 2)
+        jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        payloads = [
+            {
+                "source": "own_sku",
+                "label": "自家白底图",
+                "mimeType": "image/png",
+                "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                "base64": base64.b64encode(png_bytes).decode("ascii"),
+            },
+            {
+                "source": "market_competitor",
+                "label": "竞品构图图",
+                "mimeType": "image/jpeg",
+                "sha256": hashlib.sha256(jpg_bytes).hexdigest(),
+                "base64": base64.b64encode(jpg_bytes).decode("ascii"),
+            },
+        ]
+        # Reject mismatched magic bytes
+        with self.assertRaises(AiError):
+            space._validate_reference_payloads([{
+                "source": "own_sku",
+                "mimeType": "image/png",
+                "base64": base64.b64encode(b"NOT_A_PNG").decode("ascii"),
+            }])
+
+        job_edit = space.create(
+            {
+                "clientRequestId": "req-space-v2-edits",
+                "scene": "sku_spec",
+                "templateId": tpl_spec.id,
+                "modelProfileId": profile.id,
+                "productName": "志高70L商用直饮机",
+                "brand": "志高",
+                "referenceImages": [
+                    {"source": "own_sku", "imageUrl": "/api/netshop/product-images/" + "a" * 64, "label": "自家白底图"},
+                    {"source": "market_competitor", "imageUrl": "/api/market/images/" + "b" * 64, "label": "竞品构图图"},
+                ],
+                "referenceImagePayloads": payloads,
+                "count": 1,
+            },
+            self.owner,
+        )["item"]
+        self.assertEqual(job_edit["referenceMode"], "images_edits")
+
+        # Verify generate_image calls /images/edits with multipart/form-data and image[] parts
+        fake_out_png = _mini_png(1024, 1024)
+        fake_resp = {"data": [{"b64_json": base64.b64encode(fake_out_png).decode("ascii")}]}
+        with patch.object(space.transport, "bounded_json", return_value=fake_resp) as mock_http:
+            out_bytes, w, h, _ = space.generate_image(
+                profile, "test prompt", "1024x1024", reference_payloads=payloads
+            )
+            self.assertEqual((w, h), (1024, 1024))
+            self.assertEqual(out_bytes, fake_out_png)
+            called_url, called_body, called_headers = mock_http.call_args.args
+            self.assertTrue(called_url.endswith("/images/edits"))
+            self.assertIsInstance(called_body, bytes)
+            self.assertIn("multipart/form-data; boundary=", called_headers["Content-Type"])
+            self.assertIn(b'name="image[]"; filename="ref_1.png"', called_body)
+            self.assertIn(b'name="image[]"; filename="ref_2.jpg"', called_body)
+
+        # Verify text-only call uses /images/generations WITHOUT any illegal reference_images field
+        with patch.object(space.transport, "bounded_json", return_value=fake_resp) as mock_http:
+            space.generate_image(profile, "test prompt", "1024x1024", reference_payloads=None)
+            called_url, called_body, _ = mock_http.call_args.args
+            self.assertTrue(called_url.endswith("/images/generations"))
+            self.assertIsInstance(called_body, dict)
+            self.assertNotIn("reference_images", called_body)

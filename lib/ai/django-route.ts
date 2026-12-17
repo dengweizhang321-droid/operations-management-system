@@ -5,6 +5,7 @@ import { PublicApiError } from "@/lib/http/api-error";
 import { normalizeAiPageContext } from "@/lib/ai/page-context";
 import { codexDownload } from "./codex-download";
 import { codexStream } from "./codex-stream";
+import { hydrateSpaceReferencePayloads } from "./space-reference-bytes";
 import { requestDjangoAiStream } from "@/lib/django/ai-stream";
 
 export async function forwardAiRequest(request: Request) {
@@ -42,6 +43,9 @@ export async function forwardAiRequest(request: Request) {
     const piWorkspace = request.method === "POST" && /^\/api\/ai\/pi\/sessions\/[A-Za-z0-9_-]{1,160}\/workspace$/.test(url.pathname);
     const fileUploadRoute = request.method === "POST" && /^\/api\/ai\/(?:skill-packages|projects|knowledge-base)$/.test(url.pathname);
     const payload = read || request.method === "DELETE" && !request.headers.get("content-type") ? undefined : await readAiJsonObject(request, fileUploadRoute ? 16 * 1024 * 1024 : chatPost || url.pathname === "/api/ai/codex-guidance" ? 1024 * 1024 : piUpload || piPart ? 720 * 1024 : piMessage ? 800 * 1024 : piWorkspace ? 1600 * 1024 : undefined);
+    if (url.pathname === "/api/ai/space/jobs" && request.method === "POST" && Array.isArray(payload?.referenceImages) && payload.referenceImages.length > 0) {
+      payload.referenceImagePayloads = await hydrateSpaceReferencePayloads(principal, payload.referenceImages, request.signal);
+    }
     if (url.pathname === "/api/ai/chat" && payload?.pageContext != null) {
       const context = normalizeAiPageContext(payload.pageContext);
       if (!context) throw new PublicApiError(400, "invalid_request", "AI 页面上下文无效。");

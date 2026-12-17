@@ -112,9 +112,11 @@ export async function requestDjangoAi<T>(principal: AppPrincipal, input: {
   const body = input.payload === undefined ? "" : JSON.stringify(input.payload);
   const maxBodyBytes = /^\/api\/ai\/(?:skill-packages|projects|knowledge-base)$/.test(input.path)
     ? 16 * 1024 * 1024
-    : /^\/api\/ai\/pi\/sessions\/[^/]+\/workspace$/.test(input.path)
-      ? 1600 * 1024
-      : 1024 * 1024;
+    : input.path === "/api/ai/space/jobs"
+      ? 10 * 1024 * 1024
+      : /^\/api\/ai\/pi\/sessions\/[^/]+\/workspace$/.test(input.path)
+        ? 1600 * 1024
+        : 1024 * 1024;
   if (encoder.encode(body).length > maxBodyBytes || method === "GET" && body) throw new PublicApiError(413, "payload_too_large", "AI 请求超过内部传输上限。");
   const query = input.query?.toString() ?? "";
   let requestId = options.requestId;

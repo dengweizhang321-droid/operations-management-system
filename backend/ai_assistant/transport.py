@@ -750,7 +750,7 @@ def _request_json(
         connection.sock = sock
         # Fixed, audited media adapters may supply a bounded multipart body.
         # Model and tool JSON callers retain the canonical serialization path.
-        if isinstance(body, bytes) and len(body) > 3 * 1024 * 1024:
+        if isinstance(body, bytes) and len(body) > 8 * 1024 * 1024:
             raise AiError("请求正文超过上限", "payload_too_large", 413)
         data = (body if isinstance(body, bytes) else canonical(body).encode()) if method == "POST" else None
         request_headers = {

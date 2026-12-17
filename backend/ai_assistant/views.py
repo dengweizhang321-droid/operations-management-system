@@ -286,7 +286,16 @@ def _dispatch(request, path=""):
         parts = path.strip("/").split("/")
         root = parts[0]
         payload = (
-            body(request, max_bytes=16 * 1024 * 1024 if root in {"skill-packages", "projects", "knowledge-base"} else 1024 * 1024)
+            body(
+                request,
+                max_bytes=(
+                    16 * 1024 * 1024
+                    if root in {"skill-packages", "projects", "knowledge-base"}
+                    else 10 * 1024 * 1024
+                    if endpoint == "space/jobs"
+                    else 1024 * 1024
+                ),
+            )
             if request.method not in {"GET", "DELETE"} or request.body
             else {}
         )

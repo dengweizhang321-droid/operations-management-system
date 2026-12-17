@@ -194,17 +194,17 @@ class ModelAdmissionTests(TestCase):
                     self.assertEqual(space.tick()["status"], "succeeded")
                     self.assertEqual(paid.call_args.args[1]["size"], size)
                     self.assertIn("合成夹具", paid.call_args.args[1]["prompt"])
-            self.assertEqual(paid.call_count, 6)
-        self.assertEqual(m.AiSpaceAssets.objects.count(), 3)
+            self.assertEqual(paid.call_count, len(space.SCENES) * 2)
+        self.assertEqual(m.AiSpaceAssets.objects.count(), len(space.SCENES))
         profile.refresh_from_db()
-        self.assertEqual(len(space.image_admissions(profile)), 3)
+        self.assertEqual(len(space.image_admissions(profile)), len(space.SCENES))
         self.assertEqual(configuration.profile_record(profile)["lastSuccessResult"], "真实图片生成成功")
         with mutation(support.ADMIN):
             configuration.save_model({"id": profile.id, "expectedVersion": profile.version,
                 "name": profile.name, "modelName": "candidate-model"}, support.ADMIN, image=True)
         profile.refresh_from_db()
         self.assertEqual(space.image_admissions(profile), [])
-        self.assertEqual(m.AiSpaceAssets.objects.count(), 3)
+        self.assertEqual(m.AiSpaceAssets.objects.count(), len(space.SCENES))
 
     def test_wrong_size_and_unknown_images_never_open_admission(self):
         profile = self.image_profile()
