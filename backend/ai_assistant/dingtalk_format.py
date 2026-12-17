@@ -16,9 +16,11 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 from typing import Any
+import zlib
 
 from .policy import AiError, text as validate_text
 
@@ -211,15 +213,17 @@ def _sanitize_untrusted_text(raw: str) -> str:
 
 def _colorize_inline(line: str) -> str:
     """Apply executive semantic colors to metrics and YoY/MoM deltas on an already-escaped line."""
+    # Normalize unicode minus (U+2212) to ASCII hyphen so delta matching is consistent
+    line = line.replace("−", "-")
     # Positive deltas (green)
     line = re.sub(
-        r"((?:同比|环比)?(?:增长|上升|提升|增加)\s*[+]?\d[\d,]*(?:\.\d+)?(?:\s*[万元%件单笔]|个百分点)?|\+\d[\d,]*(?:\.\d+)?%)",
+        r"((?:同比|环比)?(?:增长|上升|提升|增加|增)\s*[+]?\d[\d,]*(?:\.\d+)?(?:\s*(?:pp|个百分点|[万元%件单笔]))?|\+\d[\d,]*(?:\.\d+)?(?:\s*(?:pp|%))?)",
         rf'<font color="{_COLOR_UP}">**\1**</font>',
         line,
     )
     # Negative deltas & alerts (red)
     line = re.sub(
-        r"((?:同比|环比)?(?:下降|减少|下滑|回落|降低|亏损)\s*[-]?\d[\d,]*(?:\.\d+)?(?:\s*[万元%件单笔]|个百分点)?|(?<![0-9A-Za-z])-\d[\d,]*(?:\.\d+)?%)",
+        r"((?:同比|环比)?(?:微降|微跌|下降|减少|下滑|回落|降低|亏损|降)\s*[-]?\d[\d,]*(?:\.\d+)?(?:\s*(?:pp|个百分点|[万元%件单笔]))?|(?<![0-9A-Za-z])-\d[\d,]*(?:\.\d+)?(?:\s*(?:pp|%))?)",
         rf'<font color="{_COLOR_DOWN}">**\1**</font>',
         line,
     )
@@ -413,6 +417,124 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
     }
 
 
+def _point_label(p: dict[str, Any]) -> str:
+    for key in ("label", "name", "platform", "shop", "shopName", "category", "channel", "title", "date", "key", "dimension"):
+        val = p.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:18]
+    return ""
+
+
+def _point_value(p: dict[str, Any]) -> float | None:
+    for key in ("value", "amount", "netSales", "sales", "gmv", "count", "val"):
+        if key in p and p[key] is not None:
+            num = _parse_number(p[key])
+            if num is not None:
+                return num
+    return None
+
+
+def _point_extra(p: dict[str, Any]) -> str:
+    for key in ("extra", "share", "ratio", "percent", "change"):
+        val = p.get(key)
+        if val is None or val == "":
+            continue
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if key in ("share", "ratio", "percent") and 0 < abs(val) < 1.0:
+                return f"{val * 100:.1f}%"
+            return f"{val:g}%"
+        s = str(val).strip()
+        if s:
+            if key in ("share", "ratio") and re.fullmatch(r"0?\.\d+", s):
+                return f"{float(s) * 100:.1f}%"
+            return s
+    return ""
+
+
+def _normalize_metric_value(label: str, raw_val: Any, unit_s: str, raw_text: str = "") -> tuple[str, str]:
+    if raw_val is None:
+        return "-", unit_s
+    s_raw = str(raw_val).strip().replace("−", "-")
+    if not s_raw:
+        return "-", unit_s
+    # Extract embedded trailing unit if unit_s is empty
+    if not unit_s:
+        m_u = re.match(r"^([+-]?[\d,]+(?:\.\d+)?)\s*(万元|亿元|元|%|单|件|笔|pp)$", s_raw)
+        if m_u:
+            s_raw, unit_s = m_u.group(1), m_u.group(2)
+    is_rate = (unit_s == "%") or any(k in label for k in ("率", "占比", "比重"))
+    is_money = (unit_s in ("元", "¥", "￥")) or (
+        not unit_s and any(k in label for k in ("额", "毛利", "成本", "销售", "GMV", "退款", "收入", "花费"))
+    )
+    num = _parse_number(s_raw)
+    if num is None:
+        return s_raw, unit_s
+
+    if is_rate:
+        unit_out = "%"
+        # Detect decimal ratio passed by LLM (e.g. 0.0915 -> 9.15%, 0.476 -> 47.60%)
+        if 0 < abs(num) < 1.0 and "%" not in str(raw_val):
+            scaled = num * 100.0
+            dec_part = s_raw.split(".", 1)[1] if "." in s_raw else ""
+            raw_explicit = bool(raw_text and re.search(rf"(?<!\d){re.escape(s_raw)}\s*%", raw_text))
+            scaled_seen = bool(
+                raw_text
+                and (f"{scaled:.1f}%" in raw_text or f"{scaled:.2f}%" in raw_text)
+            )
+            if not raw_explicit and (scaled_seen or abs(num) >= 0.01 or len(dec_part) >= 3):
+                return f"{scaled:.2f}", unit_out
+        return f"{num:.2f}", unit_out
+
+    if is_money and unit_s in ("元", "¥", "￥", ""):
+        if abs(num) >= 10000:
+            return f"{num / 10000:,.2f}", "万元"
+        return f"{num:,.2f}", "元"
+
+    if unit_s == "万元":
+        return f"{num:,.2f}", "万元"
+    if abs(num - round(num)) < 1e-6:
+        return f"{int(round(num)):,}", unit_s
+    return f"{num:,.2f}", unit_s
+
+
+def _normalize_delta_value(prefix: str, raw_delta: Any, *, is_rate_metric: bool) -> str:
+    if raw_delta is None:
+        return ""
+    if isinstance(raw_delta, (int, float)) and not isinstance(raw_delta, bool):
+        v = float(raw_delta)
+        if abs(v) < 1e-9:
+            return f"{prefix} 0.0%"
+        sign = "+" if v > 0 else ""
+        if is_rate_metric and abs(v) < 1.0:
+            return f"{prefix} {sign}{v * 100:.2f}pp"
+        if abs(v) < 10.0:
+            return f"{prefix} {sign}{v * 100:.1f}%"
+        return f"{prefix} {sign}{v:.1f}%"
+
+    s = str(raw_delta).strip().replace("−", "-")
+    if not s:
+        return ""
+    # Handle bare numeric string like "0.2043", "-0.0121", "0.004", "-0.044"
+    m_bare = re.fullmatch(r"(?:同比|环比)?\s*([+-]?\d+(?:\.\d+)?)", s)
+    if m_bare:
+        v = float(m_bare.group(1))
+        if abs(v) < 1e-9:
+            return f"{prefix} 0.0%"
+        sign = "+" if v > 0 else ""
+        if is_rate_metric and abs(v) < 1.0:
+            return f"{prefix} {sign}{v * 100:.2f}pp"
+        if abs(v) < 10.0:
+            return f"{prefix} {sign}{v * 100:.1f}%"
+        return f"{prefix} {sign}{v:.1f}%"
+
+    # Already formatted string (e.g. "+20.4%", "同比 +0.40pp", "-1.2%")
+    if prefix not in s and "同比" not in s and "环比" not in s:
+        if re.match(r"^\d", s):
+            s = "+" + s
+        return f"{prefix} {s}"
+    return s
+
+
 def _analysis_has_chart(analysis: dict[str, Any] | None) -> bool:
     if not isinstance(analysis, dict):
         return False
@@ -420,7 +542,7 @@ def _analysis_has_chart(analysis: dict[str, Any] | None) -> bool:
     if isinstance(chart, dict):
         pts = chart.get("points")
         if isinstance(pts, list):
-            valid = [p for p in pts if isinstance(p, dict) and _parse_number(p.get("value")) is not None]
+            valid = [p for p in pts if isinstance(p, dict) and _point_value(p) is not None]
             if len(valid) >= 2:
                 return True
     return False
@@ -516,11 +638,23 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
 
     if analysis is None and fallback_table is not None:
         analysis = _build_fallback_analysis(headline_title, body_no_fence, fallback_table)
-    elif analysis is not None and fallback_table is not None and "table" not in analysis:
-        analysis["table"] = {
-            "headers": fallback_table["headers"][:6],
-            "rows": [r[:6] for r in fallback_table["rows"][:10]],
-        }
+    elif analysis is not None:
+        if fallback_table is not None and "table" not in analysis:
+            analysis["table"] = {
+                "headers": fallback_table["headers"][:6],
+                "rows": [r[:6] for r in fallback_table["rows"][:10]],
+            }
+        # Preserve raw body text reference for accurate ratio-vs-percent disambiguation
+        analysis["_rawText"] = body_no_fence
+        # Auto-enrich generic source/asOf from reply prose when model omitted them
+        if not analysis.get("asOf"):
+            m_d = re.search(r"截止\s*(20\d\d-\d\d-\d\d)|\b(20\d\d-\d\d-\d\d)\b", body_no_fence)
+            if m_d:
+                analysis["asOf"] = m_d.group(1) or m_d.group(2)
+        if not analysis.get("source") or str(analysis.get("source")).strip() == "运营管理系统":
+            m_s = re.search(r"(?:数据源|来源)[：:]\s*([^）)\n]{2,60})", body_no_fence)
+            if m_s:
+                analysis["source"] = m_s.group(1).strip()
 
     # Also ensure the DingTalk Markdown message text itself opens with 「📝 核心总结」
     # right below the headline whenever summary takeaways exist and aren't already a section.
@@ -613,10 +747,13 @@ def _fmt_num(val: float, unit: str = "") -> str:
 
 def _build_svg_rank_chart(points: list[dict[str, Any]], unit: str) -> str:
     items = []
-    for p in points[:10]:
-        v = _parse_number(p.get("value"))
+    for idx_p, p in enumerate(points[:10], start=1):
+        if not isinstance(p, dict):
+            continue
+        v = _point_value(p)
         if v is not None:
-            items.append((str(p.get("label") or "")[:16], v, str(p.get("extra") or p.get("change") or "")))
+            lbl = _point_label(p) or f"项目{idx_p}"
+            items.append((lbl, v, _point_extra(p)))
     if not items:
         return ""
     max_v = max((abs(v) for _, v, _ in items), default=1.0) or 1.0
@@ -624,7 +761,7 @@ def _build_svg_rank_chart(points: list[dict[str, Any]], unit: str) -> str:
     top_pad = 10
     height = top_pad + len(items) * row_h + 12
     max_lbl_len = max((len(lbl) for lbl, _, _ in items), default=4)
-    label_x = min(160, max(76, max_lbl_len * 16 + 16))
+    label_x = min(176, max(82, max_lbl_len * 15 + 22))
     bar_x = label_x + 14
     bar_max_w = 880 - bar_x - 190
     rows_svg = []
@@ -646,11 +783,13 @@ def _build_svg_rank_chart(points: list[dict[str, Any]], unit: str) -> str:
 
 def _build_svg_trend_chart(points: list[dict[str, Any]], unit: str) -> str:
     items = []
-    for p in points[:31]:
-        v = _parse_number(p.get("value"))
+    for idx_p, p in enumerate(points[:31], start=1):
+        if not isinstance(p, dict):
+            continue
+        v = _point_value(p)
         if v is not None:
             prev = _parse_number(p.get("previous"))
-            items.append((str(p.get("label") or "")[:12], v, prev))
+            items.append(((_point_label(p) or f"D{idx_p}")[:12], v, prev))
     if len(items) < 2:
         return ""
     w_total, h_total = 880, 260
@@ -721,47 +860,45 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
     as_of = str(analysis.get("asOf") or "")
     table = analysis.get("table") if isinstance(analysis.get("table"), dict) else None
 
+    raw_text_ctx = str(analysis.get("_rawText") or "")
+
     def _delta_pill(text_val: str) -> str:
         t = text_val.strip()
         if not t:
             return ""
-        cls = "pill up" if ("+" in t or "增长" in t or "上升" in t) else "pill down" if ("-" in t or "下降" in t or "下滑" in t) else "pill"
+        cls = "pill up" if ("+" in t or "增长" in t or "上升" in t or "提升" in t) else "pill down" if ("-" in t or "下降" in t or "下滑" in t or "微降" in t) else "pill"
         return f'<span class="{cls}">{html_lib.escape(t)}</span>'
 
     metric_cards = []
     for m_item in metrics[:4]:
         if not isinstance(m_item, dict):
             continue
-        lbl = html_lib.escape(str(m_item.get("label") or ""))
-        val = m_item.get("value")
+        raw_lbl = str(m_item.get("label") or "")
+        lbl = html_lib.escape(raw_lbl)
         unit_s = str(m_item.get("unit") or "").strip()
-        if val is None:
-            val_html = "-"
-        else:
-            raw_v = str(val).strip()
-            # Separate trailing unit if caller embedded it in `value`
-            if not unit_s:
-                m_u = re.match(r"^([+-]?[\d,]+(?:\.\d+)?)\s*(万元|亿元|元|%|单|件|笔)$", raw_v)
-                if m_u:
-                    raw_v, unit_s = m_u.group(1), m_u.group(2)
-            unit_html = f'<span class="kpi-unit">{html_lib.escape(unit_s)}</span>' if unit_s else ""
-            val_html = f"{html_lib.escape(raw_v)}{unit_html}"
+        is_rate_m = (unit_s == "%") or any(k in raw_lbl for k in ("率", "占比", "比重"))
+        norm_v, norm_u = _normalize_metric_value(raw_lbl, m_item.get("value"), unit_s, raw_text_ctx)
+        unit_html = f'<span class="kpi-unit">{html_lib.escape(norm_u)}</span>' if norm_u else ""
+        val_html = f"{html_lib.escape(norm_v)}{unit_html}"
 
-        yoy_s = str(m_item.get("yoy") or "").strip()
-        mom_s = str(m_item.get("mom") or "").strip()
-        chg_s = str(m_item.get("change") or "").strip()
+        yoy_s = _normalize_delta_value("同比", m_item.get("yoy"), is_rate_metric=is_rate_m)
+        mom_s = _normalize_delta_value("环比", m_item.get("mom"), is_rate_metric=is_rate_m)
+        chg_raw = m_item.get("change")
         sub_s = str(m_item.get("sub") or "").strip()
 
         deltas = []
         if yoy_s:
-            deltas.append(_delta_pill(yoy_s if "同比" in yoy_s else f"同比 {yoy_s}"))
+            deltas.append(_delta_pill(yoy_s))
         if mom_s:
-            deltas.append(_delta_pill(mom_s if "环比" in mom_s else f"环比 {mom_s}"))
-        if not deltas and chg_s:
-            # Split combined "同比 +20.4% / 环比 -1.2%" cleanly into separate pills
-            for part in re.split(r"[·/|｜,，]+", chg_s):
-                if part.strip():
-                    deltas.append(_delta_pill(part.strip()))
+            deltas.append(_delta_pill(mom_s))
+        if not deltas and chg_raw not in (None, ""):
+            if isinstance(chg_raw, (int, float)):
+                deltas.append(_delta_pill(_normalize_delta_value("同比", chg_raw, is_rate_metric=is_rate_m)))
+            else:
+                for part in re.split(r"[·/|｜,，]+", str(chg_raw)):
+                    if part.strip():
+                        p_norm = _normalize_delta_value("变化", part.strip(), is_rate_metric=is_rate_m)
+                        deltas.append(_delta_pill(p_norm))
 
         footer_parts = []
         if deltas:
@@ -789,14 +926,14 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
     summary_html = ""
     if summary_items:
         def _style_summary_line(s: str) -> str:
-            esc = html_lib.escape(s.replace("**", ""))
+            esc = html_lib.escape(s.replace("**", "").replace("−", "-"))
             esc = re.sub(
-                r"(同比\s*\+[\d.]+%|环比\s*\+[\d.]+%|同比增长\s*[\d.]+%)",
+                r"(同比\s*\+[\d.]+(?:%|pp)|环比\s*\+[\d.]+(?:%|pp)|(?:同比|环比)?(?:增长|提升|上升|增)\s*[\d.]+(?:%|pp))",
                 r'<strong class="txt-up">\1</strong>',
                 esc,
             )
             esc = re.sub(
-                r"(同比\s*-[\d.]+%|环比\s*-[\d.]+%|(?:同比|环比)?(?:下降|下滑)\s*[\d.]+%)",
+                r"(同比\s*-[\d.]+(?:%|pp)|环比\s*-[\d.]+(?:%|pp)|(?:同比|环比)?(?:微降|微跌|下降|下滑|减少)\s*[\d.]+(?:%|pp))",
                 r'<strong class="txt-down">\1</strong>',
                 esc,
             )
@@ -977,13 +1114,113 @@ tr:nth-child(even) td {{ background: #F8FAFC; }}
     return doc, est_h
 
 
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _crop_png_bottom_bytes(raw: bytes, bg_rgb: tuple[int, int, int] = (241, 245, 249), pad_px: int = 40) -> bytes:
+    """Pure-stdlib exact top-left PNG crop to (width, last_non_bg_row + pad_px). Never clips or offsets."""
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return raw
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idats: list[bytes] = []
+    while pos + 8 <= len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        data = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(data) >= 13:
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", data[:10])
+        elif ctype == b"IDAT":
+            idats.append(data)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6) or width <= 0 or height <= 0:
+        return raw
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    try:
+        decomp = zlib.decompress(b"".join(idats))
+    except zlib.error:
+        return raw
+    if len(decomp) < height * (stride + 1):
+        return raw
+
+    prev = bytearray(stride)
+    rows: list[bytes] = []
+    offset = 0
+    for _ in range(height):
+        ftype = decomp[offset]
+        offset += 1
+        cur = bytearray(decomp[offset : offset + stride])
+        offset += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _paeth(left, up, up_left)) & 0xFF
+        rows.append(bytes(cur))
+        prev = cur
+
+    br, bg, bb = bg_rgb
+    step = max(1, bpp * 6)
+    last_y = height - 1
+    for y in range(height - 1, -1, -1):
+        row = rows[y]
+        found = False
+        for i in range(0, stride - bpp + 1, step):
+            if abs(row[i] - br) > 6 or abs(row[i + 1] - bg) > 6 or abs(row[i + 2] - bb) > 6:
+                found = True
+                break
+        if found:
+            last_y = y
+            break
+
+    target_h = min(height, max(320, last_y + 1 + pad_px))
+    if target_h >= height - 16:
+        return raw
+
+    ihdr = struct.pack(">IIBBBBB", width, target_h, 8, color_type, 0, 0, 0)
+    raw_scanlines = b"".join(b"\x00" + rows[y] for y in range(target_h))
+    compressed = zlib.compress(raw_scanlines, level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", compressed) + _png_chunk(b"IEND", b"")
+
+
 def render_executive_chart_png(title: str, analysis: dict[str, Any] | None) -> bytes | None:
-    """Render Retina PNG chart card via Mac Chrome headless; returns None gracefully on fallback."""
+    """Render Retina PNG chart card via Mac Chrome headless with exact bottom auto-crop (zero clipping)."""
     if not _analysis_has_chart(analysis):
         return None
     if not os.path.isfile(MAC_CHROME_BIN) or not os.access(MAC_CHROME_BIN, os.X_OK):
         return None
     html_str, est_h = build_executive_card_html(title, analysis)
+    # Render onto a generous tall viewport so wrapped titles/tables NEVER clip,
+    # then auto-crop tightly from top-left (0,0) to exact card bottom + 20px margin (40px @ 2x).
+    canvas_h = max(est_h + 600, 2200)
     with tempfile.TemporaryDirectory(prefix="teruisi-dt-chart-") as tmpdir:
         html_path = Path(tmpdir) / "card.html"
         png_path = Path(tmpdir) / "card.png"
@@ -996,7 +1233,7 @@ def render_executive_chart_png(title: str, analysis: dict[str, Any] | None) -> b
                 "--no-sandbox",
                 "--hide-scrollbars",
                 "--force-device-scale-factor=2",
-                f"--window-size=960,{est_h}",
+                f"--window-size=960,{canvas_h}",
                 f"--screenshot={png_path}",
                 html_path.as_uri(),
             ],
@@ -1005,7 +1242,7 @@ def render_executive_chart_png(title: str, analysis: dict[str, Any] | None) -> b
             check=False,
         )
         if proc.returncode == 0 and png_path.is_file():
-            raw = png_path.read_bytes()
+            raw = _crop_png_bottom_bytes(png_path.read_bytes(), pad_px=40)
             if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) <= 6 * 1024 * 1024:
                 return raw
     return None

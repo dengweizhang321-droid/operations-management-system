@@ -122,6 +122,82 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         self.assertIn("<svg", html_doc)
         self.assertGreaterEqual(height, 360)
 
+    def test_decimal_ratio_and_missing_label_llm_analysis_is_auto_fixed_and_uncropped(self):
+        """Regression for live DingTalk screenshot: LLM emitted decimal ratios (0.0915, 0.476, 0.2043) and `name` instead of `label`."""
+        llm_reply = (
+            "### 昨日（2026-12-16）净销售 44.20 万元，环比微降 1.2%，同比增 20.4%，大毛利率 47.60% 为近期高位\n\n"
+            "数据源：销售单明细账（已排除刷刷仓），截止 2026-12-16。\n"
+            "```analysis\n"
+            + json.dumps(
+                {
+                    "metrics": [
+                        {"label": "净销售额", "value": 442005.55, "unit": "元", "yoy": 0.2043, "mom": -0.0121},
+                        {"label": "大毛利额", "value": 210400.08, "unit": "元", "yoy": 0.2145, "mom": -0.0016},
+                        {"label": "退款率", "value": 0.0915, "unit": "%", "yoy": -0.044, "mom": 0.0041},
+                        {"label": "大毛利率", "value": 0.476, "unit": "%", "yoy": 0.004, "mom": 0.005},
+                    ],
+                    "summary": [
+                        "12月16日净销售 44.20 万元，环比微降 1.2%，但同比增长 20.4%，规模仍处高位。",
+                        "大毛利率 47.60%，同比提升 0.40pp，毛利额 21.04 万元，收入结构向好。",
+                        "拼多多净额增 63.9% 但退款率 19.8% 偏高；京东商用厨电旗舰店同比 −78.6%，需单独核查原因。",
+                    ],
+                    "chart": {
+                        "type": "rank",
+                        "title": "2026-12-16 各平台净销售额",
+                        "unit": "元",
+                        "points": [
+                            {"name": "天猫", "value": 197679.12, "share": 0.447},
+                            {"name": "京东", "value": 144563.29, "share": 0.327},
+                            {"name": "拼多多", "value": 86739.36, "share": 0.196},
+                            {"name": "1688", "value": 8319.78, "share": 0.019},
+                            {"name": "抖音", "value": 3950.0, "share": 0.009},
+                            {"name": "淘宝", "value": 754.0, "share": 0.002},
+                        ],
+                    },
+                    "table": {
+                        "headers": ["平台", "净销售额(元)", "占比", "退款额(元)", "大毛利率"],
+                        "rows": [
+                            ["天猫", "197,679.12", "44.7%", "9,671.00", "48.69%"],
+                            ["京东", "144,563.29", "32.7%", "13,407.09", "48.39%"],
+                            ["拼多多", "86,739.36", "19.6%", "21,465.42", "44.62%"],
+                            ["1688", "8,319.78", "1.9%", "0", "40.55%"],
+                            ["抖音", "3,950.00", "0.9%", "0", "45.75%"],
+                            ["淘宝", "754.00", "0.2%", "0", "42.31%"],
+                        ],
+                    },
+                    "source": "运营管理系统",
+                },
+                ensure_ascii=False,
+            )
+            + "\n```"
+        )
+        out = fmt.format_executive_markdown(llm_reply)
+        html_doc, _ = fmt.build_executive_card_html(out["title"], out["analysis"])
+        # Rate decimals auto-fixed to percentage values (NEVER 0.0915% or 0.476%)
+        self.assertIn("9.15", html_doc)
+        self.assertIn("47.60", html_doc)
+        self.assertNotIn("0.0915", html_doc)
+        self.assertNotIn("0.476", html_doc)
+        # Large yuan amounts normalized to 万元
+        self.assertIn("44.20", html_doc)
+        self.assertIn("21.04", html_doc)
+        # Bare decimal deltas auto-converted to signed % / pp with green/red pills
+        self.assertIn("同比 +20.4%", html_doc)
+        self.assertIn("环比 -1.2%", html_doc)
+        self.assertIn("同比 +0.40pp", html_doc)
+        self.assertIn("同比 -4.40pp", html_doc)
+        # Missing `label` recovered from `name` and decimal `share` formatted as %
+        self.assertIn(">天猫<", html_doc)
+        self.assertIn("(44.7%)", html_doc)
+        # Concise Markdown colors 微降 / 同比 −78.6% / 增 63.9%
+        self.assertIn('color="#DC2626"', out["conciseMarkdown"])
+        self.assertIn('color="#15803D"', out["conciseMarkdown"])
+        # Real PNG renders with full footer & auto-crop (never clipped)
+        png = fmt.render_executive_chart_png(out["title"], out["analysis"])
+        if png is not None:
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertGreater(len(png), 5000)
+
     def test_security_blocks_model_html_and_external_images(self):
         evil = "销售总结\n![img](https://evil.invalid/x.png) [点我](https://evil.invalid) @all <script>alert(1)</script>"
         out = fmt.format_executive_markdown(evil)
