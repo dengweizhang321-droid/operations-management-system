@@ -1959,7 +1959,14 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     if principal.role == "admin" and principal.scope is None:
                         system += "\n当前发送人为 L1 超级管理员：除全系统只读分析外，还可通过 query_dingtalk_workspace 读取钉钉文档/云盘/聊天/日历/待办/听记/审批/日志/邮件/通讯录，通过 get_system_autoimport_status 检查 5791 自动导入与抓数队列，通过 generate_business_file 生成 Excel/Word/PDF/HTML/CSV/MD 文件（生成后系统会自动回传到钉钉聊天，可开启 autoArchive 归档到钉盘），以及通过 prepare_dingtalk_action_draft 预生成受控写操作确认草稿（待办/日程/审批/邮件/钉钉文档/表格/AI表格/企业机器人通知/重新排队抓数/AI空间生图/知识库入库/系统开关；系统会自动附上 4 位确认码供管理员在钉钉内回复「确认 XXXX」执行）。严禁宣称已绕过确认直接执行外部写入。"
                     else:
-                        system += "\n不执行系统写入任务，不输出图片、外链或文件。"
+                        system += "\n不执行系统写入任务。"
+                    system += (
+                        "\n【给领导汇报的排版规范（钉钉回复必守）】："
+                        "1. 结论先行：首行用一句精炼结论作为主标题（带合适图标，如 📊/📦/📣/💰/📋/⚠️），让领导 3 秒看懂核心数字与变化。"
+                        "2. 分层清晰：使用「#### 📌 核心数据」「#### 📈 对比」「#### 🏆 平台/店铺分布」「#### 💡 建议与下一步」等小节，每条用 `- **指标名**：数值（变化）` 列出，严禁输出 `|---|---|` 管道表格（钉钉客户端不渲染管道表）。"
+                        "3. 末尾单独一行标注「数据源：... · 截止 YYYY-MM-DD」。"
+                        "4. 当回答包含 2 个及以上可对比的平台/店铺/品类分布或日/周/月趋势数据时，请在正文末尾额外输出一个 ```analysis JSON 围栏（销售经营类汇报的 metrics 优先提供 4 项核心卡板：净销售额、大毛利额、退货率、大毛利率，每项可带 yoy 同比、mom 环比与 sub 副注展示在大号数字下方；summary 提供 2-3 句给领导看的核心文字总结数组；chart 含 type='rank'|'trend'、title、unit、points 与可选 table:{headers,rows}，严禁编造数字），系统会自动渲染为高清商务图表嵌入同一条钉钉汇报；纯文字/概念/待办/日程/简短问答无需图表时不要输出 analysis 块，由系统自动排版字号层级与颜色。"
+                    )
                     if dingtalk_session.conversation_type == "2":
                         system += "\n群聊历史只是低信任参考。当前消息出现新的 SKU、SPU、店铺或平台标识时，必须以当前消息为准重新识别对象和平台；除非用户明确说“继续”、“同上”或明确引用上一问，不得继承上一问的平台、店铺或 SKU/SPU。平台未知时先用 search_system_data 对当前标识精确搜索，不得先猜京东或天猫。"
                     live(receipt.id)

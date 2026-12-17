@@ -1,0 +1,171 @@
+"""Unit & security tests for executive DingTalk Markdown formatting and PNG chart cards."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from django.test import SimpleTestCase
+
+from . import dingtalk_format as fmt, dingtalk_transport as platform, transport
+from .policy import AiError
+from .test_dingtalk_transport import endpoint_replies
+
+SAMPLE_SALES_REPLY = """**昨天 (2026-12-16) ERP 净销售额 44.20 万元**（含退款冲减后）。
+
+**核心数据**（数据源：销售单明细账，截止 2026-12-16，已排除刷刷仓；金额由分换算为元）
+- 正向销售金额 486,549.06 元，退款 44,543.51 元（绝对值），净销售额 **442,005.55 元**
+- 剔除配件后的净销售额 419,618.10 元
+- 订单数 709 单，净销量 493 件
+- 件均价 851.15 元（净销售额÷净数量）
+- 大毛利率 47.60%（（分摊后金额 442,005.55 - 货品成本 231,605.47）÷ 分摊后金额），订单毛利 210,400.08 元（导入毛利字段合计，非净利润）
+
+**对比**
+- 较前一日（12-15，447,423.63 元）减少 5,418.08 元，下降 1.2%
+- 较去年同日（2025-12-16，367,031.09 元）增加 74,974.46 元，同比增长 20.4%
+
+**平台分布**
+| 平台 | 净销售额（元） | 占比 | 退款额（元） | 大毛利率 |
+|---|---|---|---|---|
+| 天猫 | 197,679.12 | 44.7% | 9,671.00 | 48.69% |
+| 京东 | 144,563.29 | 32.7% | 13,407.09 | 48.39% |
+| 拼多多 | 86,739.36 | 19.6% | 21,465.42 | 44.62% |
+| 1688 | 8,319.78 | 1.9% | 0 | 40.55% |
+| 抖音 | 3,950.00 | 0.9% | 0 | 45.75% |
+| 淘宝 | 754.00 | 0.2% | 0 | 42.31% |
+
+单店最高为天猫-志高亿用专卖店 69,795.85 元、京东-志高商用厨电自营旗舰店 69,086.00 元。需要看品类或店铺下钻可以继续问。"""
+
+
+class DingTalkExecutiveFormatTests(SimpleTestCase):
+    config = {
+        "profile": "corp:operator",
+        "corpId": "corp",
+        "unifiedAppId": "app",
+        "robotCode": "bot",
+        "robotName": "志高助手",
+        "groups": [{"id": "group", "name": "测试群聊"}],
+    }
+
+    def test_sales_report_transforms_into_executive_markdown_and_chart_spec(self):
+        out = fmt.format_executive_markdown(SAMPLE_SALES_REPLY)
+        md = out["markdown"]
+        # Zero raw pipe tables remain
+        self.assertNotIn("|---|", md)
+        # Executive heading with navy color and chart icon
+        self.assertIn('### <font color="#1E3A8A">📊', md)
+        # Section dividers and icons (including auto-prepended 文字总结 in Markdown text)
+        self.assertIn('#### <font color="#0F4C81">📝 核心总结</font>', md)
+        self.assertIn('#### <font color="#0F4C81">📌 核心数据</font>', md)
+        self.assertIn('#### <font color="#0F4C81">📈 对比</font>', md)
+        self.assertIn('#### <font color="#0F4C81">🏆 平台分布</font>', md)
+        # Semantic colors: green for YoY growth, red for MoM drop, teal for KPI
+        self.assertIn('color="#15803D"', md)
+        self.assertIn('color="#DC2626"', md)
+        self.assertIn('color="#0F766E"', md)
+        # Chart data automatically extracted from table with rich 4-KPI strip (净销售额/大毛利额/退货率/大毛利率)
+        self.assertTrue(out["hasChart"])
+        self.assertEqual(len(out["analysis"]["chart"]["points"]), 6)
+        self.assertEqual(out["analysis"]["chart"]["points"][0]["label"], "天猫")
+        metric_labels = [m["label"] for m in out["analysis"]["metrics"]]
+        self.assertEqual(metric_labels, ["净销售额", "大毛利额", "退货率（金额）", "大毛利率"])
+        self.assertIn("同比 +20.4%", out["analysis"]["metrics"][0]["yoy"])
+        self.assertIn("环比 -1.2%", out["analysis"]["metrics"][0]["mom"])
+        self.assertGreaterEqual(len(out["analysis"]["summary"]), 2)
+        html_doc, _ = fmt.build_executive_card_html(out["title"], out["analysis"])
+        self.assertIn("核心结论总结", html_doc)
+        # Concise Markdown (sent above the chart PNG) stays short, clean, and self-contained
+        concise = out["conciseMarkdown"]
+        self.assertIn('#### <font color="#0F4C81">📝 核心总结</font>', concise)
+        self.assertIn("见下方快报图", concise)
+        self.assertNotIn("🏆 平台分布", concise)  # Detailed breakdown stays in the chart card
+        self.assertLess(len(concise), len(md))
+        # Real PNG card renders cleanly when Chrome is installed
+        png = fmt.render_executive_chart_png(out["title"], out["analysis"])
+        if png is not None:
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertGreater(len(png), 5000)
+
+    def test_text_only_briefing_skips_chart_and_applies_typography_and_color(self):
+        reply = (
+            "本周待办与日程安排\n\n"
+            "**核心事项**\n"
+            "- 明天 15:00 与供应链复盘广东仓备货计划，预计成本下降 3.5%\n"
+            "- 周五前确认新品主图定稿，目标转化率提升 8.0%\n\n"
+            "数据源：钉钉日历与待办 · 截止 2026-12-17"
+        )
+        out = fmt.format_executive_markdown(reply)
+        self.assertFalse(out["hasChart"])
+        self.assertIsNone(out["analysis"])
+        self.assertIn('### <font color="#1E3A8A">📋', out["markdown"])
+        self.assertIn('color="#DC2626"', out["markdown"])
+        self.assertIn('color="#15803D"', out["markdown"])
+        self.assertIn('color="#64748B"', out["markdown"])
+
+    def test_analysis_fence_is_stripped_and_used_for_trend_chart(self):
+        reply = (
+            "### 近3日销售趋势回升\n\n"
+            "近 3 日净销售额持续回升，同比增长 12.5%。\n"
+            "```analysis\n"
+            '{"metrics":[{"label":"3日合计","value":"128.5","unit":"万元","change":"同比 +12.5%"}],'
+            '"chart":{"type":"trend","title":"近3日净销售额趋势","unit":"万元",'
+            '"points":[{"label":"12-14","value":39.2,"previous":35.0},{"label":"12-15","value":44.7,"previous":38.5},{"label":"12-16","value":44.6,"previous":36.7}]},'
+            '"source":"销售单明细账","asOf":"2026-12-16"}\n'
+            "```"
+        )
+        out = fmt.format_executive_markdown(reply)
+        self.assertNotIn("```analysis", out["markdown"])
+        self.assertNotIn('"points"', out["markdown"])
+        self.assertTrue(out["hasChart"])
+        self.assertEqual(out["analysis"]["chart"]["type"], "trend")
+        html_doc, height = fmt.build_executive_card_html(out["title"], out["analysis"])
+        self.assertIn("<svg", html_doc)
+        self.assertGreaterEqual(height, 360)
+
+    def test_security_blocks_model_html_and_external_images(self):
+        evil = "销售总结\n![img](https://evil.invalid/x.png) [点我](https://evil.invalid) @all <script>alert(1)</script>"
+        out = fmt.format_executive_markdown(evil)
+        self.assertNotIn("<script>", out["markdown"])
+        self.assertIn("＜script＞", out["markdown"])
+        self.assertNotIn("https://evil.invalid", out["markdown"])
+        self.assertNotIn("@all", out["markdown"])
+        self.assertIn("＠all", out["markdown"])
+
+        session = SimpleNamespace(sender_id="staff", conversation_type="1", external_conversation_id="dm")
+        with self.assertRaises(AiError) as err:
+            platform.send_markdown(lambda: self.config, session, "标题", "正文 ![x](https://evil.invalid/a.png)")
+        self.assertEqual(err.exception.status, 403)
+
+    def test_send_markdown_supports_text_only_and_embedded_chart_png(self):
+        session = SimpleNamespace(sender_id="boss", conversation_type="1", external_conversation_id="dm")
+        # 1. Text-only sampleMarkdown (2 calls: token + send)
+        replies_text = [{"accessToken": "tok"}, {"processQueryKey": "rk-1"}]
+        with patch.object(platform, "guard"), \
+                patch.object(platform, "credentials", return_value=("k", "s")), \
+                patch.object(platform, "robot"), \
+                patch.object(platform, "media_addresses", return_value=[]), \
+                patch.object(transport, "_bounded_json", side_effect=endpoint_replies(replies_text)) as calls:
+            platform.send_markdown(lambda: self.config, session, "经营简报", '### <font color="#1E3A8A">📊 结论</font>')
+        self.assertEqual(calls.call_count, 2)
+        body = calls.call_args_list[-1].args[1]
+        self.assertEqual(body["msgKey"], "sampleMarkdown")
+        self.assertIn("#1E3A8A", json.loads(body["msgParam"])["text"])
+
+        # 2. Markdown + embedded PNG chart (3 calls: token + upload + single sampleMarkdown)
+        replies_img = [{"accessToken": "tok"}, {"errcode": 0, "media_id": "@chart123"}, {"processQueryKey": "rk-2"}]
+        with patch.object(platform, "guard"), \
+                patch.object(platform, "credentials", return_value=("k", "s")), \
+                patch.object(platform, "robot"), \
+                patch.object(platform, "media_addresses", return_value=[]), \
+                patch.object(transport, "_bounded_json", side_effect=endpoint_replies(replies_img)) as calls2:
+            platform.send_markdown(
+                lambda: self.config,
+                session,
+                "昨日销售快报",
+                '### <font color="#1E3A8A">📊 昨日净销售额 44.20 万</font>',
+                image_bytes=b"\x89PNG\r\n\x1a\nfixture-png",
+            )
+        self.assertEqual(calls2.call_count, 3)
+        body2 = calls2.call_args_list[-1].args[1]
+        self.assertEqual(body2["msgKey"], "sampleMarkdown")
+        self.assertIn("![经营数据图表](@chart123)", json.loads(body2["msgParam"])["text"])

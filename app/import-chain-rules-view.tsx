@@ -46,14 +46,22 @@ export type QueueJumpTarget = {
   logicalRunId?: string;
 };
 
+export type AutomationPlatformFilter = "全部" | "天猫" | "京东" | "抖音" | "拼多多" | "ERP";
+
 type Props = {
   currentUser: CurrentUser | null;
   initialView?: ViewMode;
   chainKey?: string;
   ruleKey?: string;
+  platformFilter?: AutomationPlatformFilter;
+  platformLabel?: string;
   onOpenQueueRecord?: (target: QueueJumpTarget) => void;
   onOpenBatches?: () => void;
 };
+
+function displayPlatformName(value: string): string {
+  return value === "ERP" ? "ERP平台" : value;
+}
 
 function sourceProgressCounts(rule: Rule, item?: ChainTodayItem) {
   const total = rule.sources.length;
@@ -107,15 +115,32 @@ function RuleSuccess({ counts }: { counts?: ChainSuccessCounts }) {
   </>;
 }
 
-export default function ImportChainRulesView({ currentUser, initialView = "timeline", onOpenQueueRecord, onOpenBatches, chainKey, ruleKey }: Props) {
-  const rules = fullCatalog.rules.filter(r => (!chainKey || r.chainKey === chainKey) && (!ruleKey || r.ruleKey === ruleKey));
-  const catalog = chainKey ? {
-    rules,
-    chains: fullCatalog.chains.filter(c => c.key === chainKey),
-    entities: fullCatalog.entities.filter(e => rules.some(r => r.entityKeys.includes(e.key))),
+export default function ImportChainRulesView({ currentUser, initialView = "timeline", onOpenQueueRecord, onOpenBatches, chainKey, ruleKey, platformFilter, platformLabel }: Props) {
+  const controlledPlatform = platformFilter !== undefined;
+  const activePlatformLabel = platformLabel || (platformFilter ? displayPlatformName(platformFilter) : "全部");
+  const baseRules = fullCatalog.rules.filter((r) => {
+    if (chainKey && r.chainKey !== chainKey) return false;
+    if (ruleKey && r.ruleKey !== ruleKey) return false;
+    if (platformFilter && platformFilter !== "全部") {
+      const entity = fullCatalog.entities.find((e) => e.key === r.entityKeys[0]);
+      const chain = fullCatalog.chains.find((c) => c.key === r.chainKey);
+      if (entity?.platform !== platformFilter && chain?.platform !== platformFilter) return false;
+    }
+    return true;
+  });
+  const scoped = Boolean(chainKey || (platformFilter && platformFilter !== "全部"));
+  const catalog = scoped ? {
+    rules: baseRules,
+    chains: fullCatalog.chains.filter((c) => {
+      if (chainKey && c.key !== chainKey) return false;
+      if (platformFilter && platformFilter !== "全部" && c.platform !== platformFilter) return false;
+      return true;
+    }),
+    entities: fullCatalog.entities.filter((e) => baseRules.some((r) => r.entityKeys.includes(e.key))),
   } : fullCatalog;
   const [viewMode, setViewMode] = useState<ViewMode>(initialView);
   const [platform, setPlatform] = useState("全部");
+  const [selectedChainKey, setSelectedChainKey] = useState("");
   const [browserGroup, setBrowserGroup] = useState("全部");
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
   const [summaryBucket, setSummaryBucket] = useState<AutoimportSummaryBucket>("all");
@@ -141,6 +166,10 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
   const chainByKey = new Map<string, Chain>(catalog.chains.map((c) => [c.key, c]));
 
   useEffect(() => {
+    if (catalog.rules.length === 0) {
+      setLoading(false);
+      return;
+    }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12_000);
     let disposed = false;
@@ -167,9 +196,10 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
     }
     void load();
     return () => { disposed = true; clearTimeout(timeout); controller.abort(); };
-  }, [refresh, currentUser?.email, currentUser?.role]);
+  }, [refresh, currentUser?.email, currentUser?.role, catalog.rules.length]);
 
   useEffect(() => {
+    if (catalog.rules.length === 0) return;
     const controller = new AbortController();
     requestJson<ChainSuccessResponse>("/api/imports/chain-success", { signal: controller.signal }).then((payload) => {
       if (controller.signal.aborted) return;
@@ -182,7 +212,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
       setSuccessError(true);
     });
     return () => controller.abort();
-  }, [successRefresh, currentUser?.email, currentUser?.role]);
+  }, [successRefresh, currentUser?.email, currentUser?.role, catalog.rules.length]);
 
   // A 30-day rate moves slowly; it does not need the 30-second status polling.
   useEffect(() => {
@@ -214,25 +244,38 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
     if (bucket in counts) counts[bucket as keyof typeof counts] += 1;
   }
 
+  const effectivePlatform = controlledPlatform ? "全部" : platform;
   const filteredRules = catalog.rules.filter((rule) => {
     const entity = entityByKey.get(rule.entityKeys[0]);
     const item = itemByWorkflowId.get(rule.workflowId);
     const bucket = classifyChainItem(item, rule.retry.maxAttempts).bucket;
-    if (platform !== "全部" && entity?.platform !== platform) return false;
+    if (effectivePlatform !== "全部" && entity?.platform !== effectivePlatform) return false;
+    if (selectedChainKey && rule.chainKey !== selectedChainKey) return false;
     if (!matchesBrowserGroupFilter(rule.browserGroup, browserGroup)) return false;
     if (onlyAbnormal && !isAbnormalBucket(bucket)) return false;
     if (summaryBucket !== "all" && bucket !== summaryBucket) return false;
     return true;
   });
 
-  const visibleChains = catalog.chains.filter((c) => platform === "全部" || c.platform === platform);
+  const visibleChains = catalog.chains.filter((c) => {
+    if (effectivePlatform !== "全部" && c.platform !== effectivePlatform) return false;
+    if (selectedChainKey && c.key !== selectedChainKey) return false;
+    return true;
+  });
   const visibleEntities = catalog.entities.filter((e) => {
-    if (platform !== "全部" && e.platform !== platform) return false;
-    if (onlyAbnormal || summaryBucket !== "all" || browserGroup !== "全部") {
+    if (effectivePlatform !== "全部" && e.platform !== effectivePlatform) return false;
+    if (selectedChainKey || onlyAbnormal || summaryBucket !== "all" || browserGroup !== "全部") {
       return filteredRules.some((r) => r.entityKeys.includes(e.key));
     }
     return true;
   });
+
+  const browserGroupOptions = [
+    catalog.rules.some((r) => r.browserGroup === "jd") ? { value: "jd", label: "jd（京东串行）" } : null,
+    catalog.rules.some((r) => r.browserGroup === "jackyun") ? { value: "jackyun", label: "jackyun（吉客云）" } : null,
+    catalog.rules.some((r) => r.browserGroup.startsWith("tmall-")) ? { value: "tmall", label: "tmall-*（天猫独立组）" } : null,
+    catalog.rules.some((r) => r.browserGroup === "warehouse") ? { value: "warehouse", label: "天猫入仓" } : null,
+  ].filter((item): item is { value: string; label: string } => item !== null);
 
   const runningRules = catalog.rules.filter((rule) => {
     const item = itemByWorkflowId.get(rule.workflowId);
@@ -240,10 +283,20 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
   });
 
   const timelineRules = [...filteredRules].sort((a, b) => a.scheduleAt.localeCompare(b.scheduleAt));
-  const successGroups = (chainKey ? ["全部"] : ["全部", "ERP", "京东", "天猫"]).map((name) => ({
-    name,
+  const successGroupDefs: Array<{ key: string; label: string }> = chainKey
+    ? [{ key: "全部", label: "全部" }]
+    : platformFilter && platformFilter !== "全部"
+      ? [{ key: platformFilter, label: activePlatformLabel }]
+      : [
+          { key: "全部", label: "全部" },
+          { key: "天猫", label: "天猫" },
+          { key: "京东", label: "京东" },
+          { key: "ERP", label: "ERP平台" },
+        ];
+  const successGroups = successGroupDefs.map(({ key, label }) => ({
+    name: label,
     counts: sumChainSuccess(catalog.rules
-      .filter((rule) => name === "全部" || entityByKey.get(rule.entityKeys[0])?.platform === name)
+      .filter((rule) => key === "全部" || entityByKey.get(rule.entityKeys[0])?.platform === key)
       .map((rule) => successByWorkflowId.get(rule.workflowId))),
   }));
   const selectedChain = selection ? chainByKey.get(selection.rule.chainKey) : undefined;
@@ -284,10 +337,20 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
     { key: "not_due", label: "未到点", value: counts.not_due, toneClass: "" },
   ];
 
+  if (catalog.rules.length === 0) {
+    return <div className="import-monitor">
+      <section className="panel data-state" role="status">
+        <span className="state-symbol">{activePlatformLabel.slice(0, 1) || "流"}</span>
+        <strong>「{activePlatformLabel}」平台暂未配置自动化工作流</strong>
+        <p>当前尚未接入该平台的自动采集与导入规则。后续在后端任务表新增对应平台工作流后，将在此统一展示排程时间轴、矩阵视图、今日执行状态及近 30 天自动完成率。</p>
+      </section>
+    </div>;
+  }
+
   return <div className="import-monitor">
     <div className="import-monitor-note" role="note">
       <strong>后端任务表统一调度模式（北京时间）· {catalog.chains.length} 条链路</strong>
-      <p>调度器每 10 秒轮询认领到期任务；同浏览器组严格串行、跨组可并行（全局上限 3 路）；普通失败与部分完成按规则自动重试至 23:00，仅重跑未成功来源；登录/验证码/凭据风险等需人工介入项立即暂停并推送钉钉提醒，人工处理后在「运行记录 › 任务队列运行记录」重新排队。</p>
+      <p>调度器每 10 秒轮询认领到期任务；同浏览器组严格串行、跨组可并行（全局上限 3 路）；普通失败与部分完成按规则自动重试至 23:00，仅重跑未成功来源；登录/验证码/凭据风险等需人工介入项立即暂停并推送钉钉提醒，人工处理后可在本页或「数据导入 › 运行记录 › 任务队列运行记录」重新排队。</p>
     </div>
 
     {actionFeedback && <div className={`import-inline-banner ${actionFeedback.tone === "error" ? "is-error" : ""}`} role="status">{actionFeedback.text}</div>}
@@ -312,27 +375,30 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
     <section className="panel table-panel import-chain-panel">
       <div className="import-monitor-toolbar">
         <div>
-          <h2>链路规则</h2>
+          <h2>{controlledPlatform ? `${activePlatformLabel}工作流` : "工作流规则"}</h2>
           <span className="import-monitor-muted">
             {catalog.chains.length} 条链路 · {catalog.rules.length} 条任务表规则 · {currentStatus?.date || "本地日期待核实"}
             {currentStatus?.source === "synthetic_n8n" ? " · 合成状态演示" : ""}
           </span>
         </div>
         <div className="import-chain-actions">
-          {!chainKey && <><label>平台
+          {!chainKey && !controlledPlatform && <label>平台
             <select aria-label="链路平台" value={platform} onChange={(e) => setPlatform(e.target.value)}>
-              {(chainKey ? ["全部"] : ["全部", "ERP", "京东", "天猫"]).map((p) => <option key={p}>{p}</option>)}
+              {["全部", "天猫", "京东", "抖音", "拼多多", "ERP"].map((p) => <option key={p} value={p}>{displayPlatformName(p)}</option>)}
             </select>
-          </label>
-          <label>浏览器组
+          </label>}
+          {!chainKey && catalog.chains.length > 1 && <label>链路
+            <select aria-label="工作流链路" value={selectedChainKey} onChange={(e) => setSelectedChainKey(e.target.value)}>
+              <option value="">全部链路（{catalog.chains.length}）</option>
+              {catalog.chains.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+            </select>
+          </label>}
+          {!chainKey && browserGroupOptions.length > 1 && <label>浏览器组
             <select aria-label="浏览器组" value={browserGroup} onChange={(e) => setBrowserGroup(e.target.value)}>
               <option value="全部">全部组</option>
-              <option value="jd">jd（京东串行）</option>
-              <option value="jackyun">jackyun（吉客云）</option>
-              <option value="tmall">tmall-*（天猫独立组）</option>
-              <option value="warehouse">天猫入仓</option>
+              {browserGroupOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
             </select>
-          </label></>}
+          </label>}
           <label className={`import-checkbox-pill ${onlyAbnormal ? "is-checked" : ""}`}>
             <input
               type="checkbox"
@@ -356,7 +422,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
 
       {statusError && <div className="import-monitor-error" role="alert">今日状态暂时无法核实：{statusError}</div>}
 
-      <div className="import-success-strip" role="group" aria-label="最近 30 天自动完成率">
+      <div className={`import-success-strip${successGroups.length === 1 ? " is-single" : ""}`} role="group" aria-label="最近 30 天自动完成率">
         <div className="import-success-head">
           <strong>最近 30 天自动完成率</strong>
           <span className="import-monitor-muted">
@@ -397,7 +463,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                 <tr><td colSpan={visibleChains.length + 1} className="import-monitor-muted">当前筛选条件下没有匹配的链路规则。</td></tr>
               ) : visibleEntities.map((entity) => (
                 <tr key={entity.key}>
-                  <th scope="row"><strong>{entity.name}</strong><small>{entity.platform}</small></th>
+                  <th scope="row"><strong>{entity.name}</strong><small>{displayPlatformName(entity.platform)}</small></th>
                   {visibleChains.map((chain) => {
                     const matched = filteredRules.filter((r) => r.chainKey === chain.key && r.entityKeys.includes(entity.key));
                     if (!matched.length) {
@@ -539,9 +605,9 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
       {selection && selectedChain && selectedVisual && <>
         <header>
           <div>
-            <span className="import-monitor-muted">链路规则详情 · <span className="import-mono">{selection.rule.ruleKey}</span></span>
+            <span className="import-monitor-muted">工作流规则详情 · <span className="import-mono">{selection.rule.ruleKey}</span></span>
             <h2 id="import-rule-title">{selectedChain.label}</h2>
-            <p>{selectedEntity?.name}（{selectedEntity?.platform} · 账号 <span className="import-mono">{selection.rule.accountKey}</span>）</p>
+            <p>{selectedEntity?.name}（{selectedEntity ? displayPlatformName(selectedEntity.platform) : ""} · 账号 <span className="import-mono">{selection.rule.accountKey}</span>）</p>
           </div>
           <button type="button" className="secondary-button" onClick={() => setSelection(null)} aria-label="关闭规则详情">关闭</button>
         </header>
@@ -622,7 +688,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
           <details className="import-rule-provenance">
             <summary>D. 配置来源与核验边界</summary>
             <p>配置文件：<span className="import-mono">{selection.rule.definitionFile}</span> · 后端链路：<span className="import-mono">{selection.rule.backendChain}</span></p>
-            <p>规则随系统发版生效；任务表状态只读查询数据库，不替代「运行记录 › 业务报表」的落库行数与日期覆盖验收。</p>
+            <p>规则随系统发版生效；任务表状态只读查询数据库，不替代「数据导入 › 运行记录 › 业务报表」的落库行数与日期覆盖验收。</p>
           </details>
         </div>
         <footer>

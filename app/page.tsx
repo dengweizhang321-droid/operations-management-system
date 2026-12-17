@@ -41,6 +41,7 @@ import {
   returnShopLocation,
   updateModuleViewLocation,
 } from "./shell/navigation-contract";
+import type { QueueJumpTarget } from "./import-chain-rules-view";
 import type { ProductIdentity } from "@/lib/netshop/insights-contract";
 import { defaultShopLocationContext, type ShopLocationContext, type ShopDrillScope } from "./shell/shop-context";
 import { bindShopPresentationHistory, readBoundShopLocationContext, shopPresentationHistoryMatches } from "./shell/shop-presentation-history";
@@ -160,6 +161,7 @@ function GlobalSearchLoadingDialog({ onClose, returnFocusRef }: { onClose: () =>
 type NavigationIntentOptions = {
   salesChannelDimension?: "shop" | "channel" | "platform";
   shopScope?: ShopDrillScope;
+  importQueueTarget?: QueueJumpTarget | null;
 };
 
 type ShellViewProps = {
@@ -170,6 +172,7 @@ type ShellViewProps = {
   moduleView: ModuleViewKey;
   onNavigate: (key: ModuleKey, importSource?: ImportSourceKey, requestedView?: ModuleViewKey, options?: NavigationIntentOptions) => void;
   salesChannelIntent?: { id: number; dimension: "shop" | "channel" | "platform" } | null;
+  importQueueIntent?: { id: number; target?: QueueJumpTarget | null } | null;
   onAskAi: (prompt: string) => void;
   aiContextPrompt: string;
   aiPageContext: AiPageContext | null;
@@ -187,7 +190,7 @@ type ShellViewProps = {
 };
 
 const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
-  n8n_workflows: ({ currentUser, moduleView, onModuleViewChange }) => <N8nWorkflowView currentUser={currentUser} moduleView={normalizeModuleView("n8n_workflows", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
+  n8n_workflows: ({ currentUser, moduleView, onModuleViewChange, onNavigate }) => <N8nWorkflowView currentUser={currentUser} moduleView={normalizeModuleView("n8n_workflows", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onOpenQueueRecord={(target) => onNavigate("import", undefined, "history", { importQueueTarget: target })} onOpenBatches={() => onNavigate("import", undefined, "history")} />,
   dashboard: ({ range, customStartDate, customEndDate, currentUser, authReady, onNavigate }) => <DashboardView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} authReady={authReady} onNavigate={onNavigate} />,
   shop: ({ range, customStartDate, customEndDate, onNavigate, moduleView, onModuleViewChange, overview, onOverviewChange, onApplyPeriod, currentUser, periodKind, shopContext, onShopContextChange, onShopDrill, onShopReturn }) => <ShopView context={shopContext} onContextChange={onShopContextChange} onDrill={onShopDrill} onReturn={onShopReturn} periodKind={periodKind} overview={overview} onOverviewChange={onOverviewChange} onApplyPeriod={onApplyPeriod} currentUser={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} onNavigate={onNavigate} moduleView={normalizeModuleView("shop", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   market: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onApplyPeriod }) => <MarketView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("market", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onApplyPeriod={onApplyPeriod} />,
@@ -196,7 +199,7 @@ const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
   inventory: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onAskAi }) => <InventoryView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("inventory", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onAskAi={onAskAi} />,
   product: ({ range, customStartDate, customEndDate, moduleView, onModuleViewChange, currentUser, authReady }) => authReady ? <ProductView key={JSON.stringify(currentUser)} identity={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} moduleView={normalizeModuleView("product", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} /> : <ModuleLoadingState title="正在加载货品管理">正在确认登录身份与数据范围…</ModuleLoadingState>,
   workflow: ({ currentUser, moduleView, onModuleViewChange }) => <OperationsView currentUser={currentUser} moduleView={normalizeModuleView("workflow", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
-  import: ({ importSource, currentUser, moduleView, onModuleViewChange }) => <ImportView importSource={importSource} currentUser={currentUser} moduleView={normalizeModuleView("import", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
+  import: ({ importSource, currentUser, moduleView, onModuleViewChange, importQueueIntent, onNavigate }) => <ImportView importSource={importSource} currentUser={currentUser} moduleView={normalizeModuleView("import", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} queueIntent={importQueueIntent} onOpenAutomationCenter={() => onNavigate("n8n_workflows", undefined, "all")} />,
   settings: ({ currentUser, moduleView, onModuleViewChange }) => <SettingsView currentUser={currentUser} moduleView={normalizeModuleView("settings", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   ai: ({ currentUser, aiContextPrompt, aiPageContext, moduleView, onModuleViewChange }) => <AiModuleView currentUser={currentUser} externalChat initialContextPrompt={aiContextPrompt} initialPageContext={aiPageContext} moduleView={normalizeModuleView("ai", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
 };
@@ -253,6 +256,7 @@ export default function Home() {
   const [overview, setOverview] = useState<StoreOverviewLocation>(defaultStoreOverviewLocation);
   const [shopContext, setShopContext] = useState<ShopLocationContext>(defaultShopLocationContext);
   const [salesChannelIntent, setSalesChannelIntent] = useState<{ id: number; dimension: "shop" | "channel" | "platform" } | null>(null);
+  const [importQueueIntent, setImportQueueIntent] = useState<{ id: number; target?: QueueJumpTarget | null } | null>(null);
   const globalPeriod = useMemo(
     () => skuSalesPeriod(range, customStartDate, customEndDate),
     [customEndDate, customStartDate, range],
@@ -499,6 +503,11 @@ export default function Home() {
       if (key === "sales" && options?.salesChannelDimension) {
         setSalesChannelIntent((prev) => ({ id: (prev?.id ?? 0) + 1, dimension: options.salesChannelDimension! }));
       }
+      if (key === "import") {
+        setImportQueueIntent(options?.importQueueTarget !== undefined
+          ? { id: Date.now(), target: options.importQueueTarget }
+          : null);
+      }
       setModuleViewSelection(key, nextView);
       setImportSource(nextSource ?? null);
       setActive(key);
@@ -730,7 +739,7 @@ export default function Home() {
               onOpenDashboard={() => selectModule("dashboard")}
             >
               {shellLocationReady ? <Suspense fallback={<ModuleLoadingState title={`正在加载${current.label}`}>正在按需载入当前业务工作区…</ModuleLoadingState>}>
-                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} salesChannelIntent={salesChannelIntent} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
+                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} salesChannelIntent={salesChannelIntent} importQueueIntent={importQueueIntent} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
               </Suspense> : <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>}
             </ModuleErrorBoundary>
           </div>

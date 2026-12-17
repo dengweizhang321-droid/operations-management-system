@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from django.utils import timezone
 from sales.auth import Principal
-from . import models as m, chat, transport
+from . import models as m, chat, dingtalk_format, transport
 from .policy import (
     AiError,
     EMPTY_BUSINESS_SCOPE,
@@ -387,22 +387,87 @@ def _deliver_queued_attachments(session, deliveries_json: str, principal, media_
         return
     from . import action_drafts
     for item in items[:5]:
-        if not isinstance(item, dict) or not item.get("fileId"):
+        if not isinstance(item, dict) or not item.get("fileId") or item.get("source") == "inline_chart":
             continue
         meta, raw = action_drafts.load_generated_file(str(item["fileId"]), principal)
         kind = "image" if meta.get("kind") == "image" else "file"
         media_sender(session, raw, meta["fileName"], kind)
 
 
-def _step_authorized(row, session, config, principal, config_reader, sender, media_sender, media_downloader):
+def _extract_inline_chart(deliveries_json: str, principal) -> tuple[str, bytes | None]:
+    try:
+        items = json.loads(deliveries_json or "[]")
+    except ValueError:
+        return "志高助手经营汇报", None
+    if not isinstance(items, list):
+        return "志高助手经营汇报", None
+    for item in items:
+        if isinstance(item, dict) and item.get("source") == "inline_chart":
+            title = str(item.get("title") or "志高助手经营汇报")
+            fid = item.get("fileId")
+            if fid:
+                try:
+                    from . import action_drafts
+                    _, raw = action_drafts.load_generated_file(str(fid), principal)
+                    return title, raw
+                except AiError:
+                    return title, None
+            return title, None
+    return "志高助手经营汇报", None
+
+
+def _format_and_render_reply(raw_reply: str, principal, existing_deliveries: list[dict]) -> tuple[str, list[dict]]:
+    formatted = dingtalk_format.format_executive_markdown(raw_reply)
+    deliveries = list(existing_deliveries or [])
+    chart_entry: dict = {"source": "inline_chart", "title": formatted["title"]}
+    chart_rendered = False
+    if formatted["hasChart"] and formatted["analysis"] is not None:
+        try:
+            png_bytes = dingtalk_format.render_executive_chart_png(formatted["title"], formatted["analysis"])
+        except Exception:
+            png_bytes = None
+        if png_bytes:
+            from . import action_drafts
+            stored = action_drafts.save_generated_file(
+                {
+                    "fileName": "executive-chart.png",
+                    "format": "png",
+                    "mimeType": "image/png",
+                    "contentBase64": base64.b64encode(png_bytes).decode("ascii"),
+                    "sha256": hashlib.sha256(png_bytes).hexdigest(),
+                },
+                principal.email,
+            )
+            chart_entry["fileId"] = stored["fileId"]
+            chart_rendered = True
+    deliveries.insert(0, chart_entry)
+    # When a Retina visual chart card is attached, deliver the concise executive summary
+    # text right above the image so busy leaders grasp the core numbers in 5 seconds;
+    # fall back to the full styled Markdown when no chart is rendered.
+    chosen_markdown = formatted["conciseMarkdown"] if chart_rendered else formatted["markdown"]
+    return chosen_markdown, deliveries
+
+
+def _step_authorized(
+    row,
+    session,
+    config,
+    principal,
+    config_reader,
+    sender,
+    media_sender,
+    media_downloader,
+    markdown_sender=None,
+):
     if row.status == "running":
         shortcut_res = _handle_confirm_shortcut(row.prompt, principal, config_reader)
         if shortcut_res is not None:
             reply_text, deliveries = shortcut_res
+            formatted_reply, final_deliveries = _format_and_render_reply(reply_text, principal, deliveries)
             with mutation(principal):
-                row.reply = plain_reply(reply_text)
+                row.reply = formatted_reply
                 row.prompt = ""
-                row.deliveries_json = canonical(deliveries) if deliveries else "[]"
+                row.deliveries_json = canonical(final_deliveries) if final_deliveries else "[]"
                 row.status = "ready"
                 row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
             return True
@@ -460,22 +525,27 @@ def _step_authorized(row, session, config, principal, config_reader, sender, med
         if principal.role == "admin" and principal.scope is None:
             reply_full += _pending_drafts_footer(principal.email, turn_started)
         deliveries = answer.get("deliveries") or []
+        formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
         with mutation(principal):
-            row.reply = plain_reply(reply_full)
+            row.reply = formatted_reply
             row.prompt = ""  # Canonical user message is now in the AI conversation.
-            row.deliveries_json = canonical(deliveries) if deliveries else "[]"
+            row.deliveries_json = canonical(final_deliveries) if final_deliveries else "[]"
             row.status = "ready"
             row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
         return True
     # Sending was durably reserved before the external effect. No retry on ambiguity.
-    sender(session, row.reply)
+    if markdown_sender is not None:
+        card_title, chart_bytes = _extract_inline_chart(getattr(row, "deliveries_json", "[]"), principal)
+        markdown_sender(session, card_title, row.reply, image_bytes=chart_bytes)
+    else:
+        sender(session, row.reply)
     _deliver_queued_attachments(session, getattr(row, "deliveries_json", "[]"), principal, media_sender)
     guard(session, config_reader())
     mark(row, "sent")
     return True
 
 
-def step(config_reader, sender, *, media_sender=None, media_downloader=None):
+def step(config_reader, sender, *, media_sender=None, media_downloader=None, markdown_sender=None):
     """One durable work item. Sender receives a trusted session and plain text."""
     with mutation():
         row = m.AiDingTalkReceipt.objects.filter(status="ready").order_by("created_at").first()
@@ -494,7 +564,17 @@ def step(config_reader, sender, *, media_sender=None, media_downloader=None):
         config = config_reader()
         principal = guard(session, config)
         with dingtalk_colleague_scope():
-            return _step_authorized(row, session, config, principal, config_reader, sender, media_sender, media_downloader)
+            return _step_authorized(
+                row,
+                session,
+                config,
+                principal,
+                config_reader,
+                sender,
+                media_sender,
+                media_downloader,
+                markdown_sender=markdown_sender,
+            )
     except AiError as error:
         if row.status == "running" and error.status != 403 and error.code != "delivery_unknown":
             with mutation():

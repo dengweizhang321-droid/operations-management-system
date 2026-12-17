@@ -123,7 +123,24 @@ function parsePeriod(params: URLSearchParams): ShellPeriodState {
   return { kind: "current_month" };
 }
 
+const legacyAutomationViewMap: Readonly<Record<string, ModuleViewKey<"n8n_workflows">>> = {
+  tmall_warehouse: "tmall",
+  jd_market: "jd",
+  jd_promotion: "jd",
+  jd_promotion_cut_meat: "jd",
+  jd_logistics: "jd",
+  jd_customer_service: "jd",
+  jackyun: "erp",
+};
+
 function parseShellView<M extends ModuleKey>(module: M, params: URLSearchParams): ModuleViewKey<M> {
+  if (module === "n8n_workflows") {
+    const raw = singleQueryValue(params, "view");
+    if (raw && Object.hasOwn(legacyAutomationViewMap, raw)) {
+      return legacyAutomationViewMap[raw] as ModuleViewKey<M>;
+    }
+    return parseModuleView(module, params);
+  }
   if (params.has("view") || module !== "sales") return parseModuleView(module, params);
   const legacySalesView = singleQueryValue(params, "salesTab");
   return normalizeModuleView(module, legacySalesView);

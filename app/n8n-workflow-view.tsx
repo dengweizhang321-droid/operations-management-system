@@ -1,30 +1,113 @@
 "use client";
 
-import ImportChainRulesView from "./import-chain-rules-view";
+import { useRef, type KeyboardEvent } from "react";
+import fullCatalog from "@/lib/imports/chain-catalog.generated.json";
+import ImportChainRulesView, {
+  type AutomationPlatformFilter,
+  type QueueJumpTarget,
+} from "./import-chain-rules-view";
 import type { CurrentUser } from "./module-view-shared";
 import { moduleSubNavCatalog, type ModuleViewKey } from "./shell/navigation-catalog";
 import "./import-monitor.css";
 
-type View = ModuleViewKey<"n8n_workflows">;
 type Props = {
   currentUser: CurrentUser | null;
-  moduleView: View;
-  onModuleViewChange: (view: View) => void;
+  moduleView: ModuleViewKey<"n8n_workflows">;
+  onModuleViewChange: (view: ModuleViewKey<"n8n_workflows">) => void;
+  onOpenQueueRecord?: (target: QueueJumpTarget) => void;
+  onOpenBatches?: () => void;
 };
 
-// Preserve existing deep links. The two promotion views have distinct accounts.
-export default function N8nWorkflowView({ currentUser, moduleView, onModuleViewChange }: Props) {
-  const ruleKey = moduleView === "jd_promotion_cut_meat" ? "jd-promotion-cutmeat-daily"
-    : moduleView === "jd_promotion" ? "jd-promotion-equipment-daily" : undefined;
-  return <>
-    <nav className="import-chain-actions" aria-label="自动化链路">
-      {moduleSubNavCatalog.n8n_workflows.map(({ view, label }) => (
-        <button key={view} type="button" aria-pressed={view === moduleView}
-          className={view === moduleView ? "primary-button" : "secondary-button"}
-          onClick={() => onModuleViewChange(view)}>{label}</button>
-      ))}
-    </nav>
-    <ImportChainRulesView key={moduleView} currentUser={currentUser}
-      chainKey={ruleKey ? "jd_promotion" : moduleView} ruleKey={ruleKey} />
-  </>;
+const platformByView: Record<ModuleViewKey<"n8n_workflows">, { filter: AutomationPlatformFilter; label: string }> = {
+  all: { filter: "全部", label: "全部" },
+  tmall: { filter: "天猫", label: "天猫" },
+  jd: { filter: "京东", label: "京东" },
+  douyin: { filter: "抖音", label: "抖音" },
+  pdd: { filter: "拼多多", label: "拼多多" },
+  erp: { filter: "ERP", label: "ERP平台" },
+};
+
+const entityPlatformByKey = new Map(fullCatalog.entities.map((e) => [e.key, e.platform]));
+const chainPlatformByKey = new Map(fullCatalog.chains.map((c) => [c.key, c.platform]));
+
+function countRulesForPlatform(filter: AutomationPlatformFilter): number {
+  if (filter === "全部") return fullCatalog.rules.length;
+  return fullCatalog.rules.filter((rule) => {
+    const platform = entityPlatformByKey.get(rule.entityKeys[0]) ?? chainPlatformByKey.get(rule.chainKey);
+    return platform === filter;
+  }).length;
+}
+
+const workflowTabs = moduleSubNavCatalog.n8n_workflows.map((item) => {
+  const meta = platformByView[item.view];
+  return {
+    key: item.view,
+    label: item.label,
+    filter: meta.filter,
+    count: countRulesForPlatform(meta.filter),
+  };
+});
+
+export default function N8nWorkflowView({
+  currentUser,
+  moduleView,
+  onModuleViewChange,
+  onOpenQueueRecord,
+  onOpenBatches,
+}: Props) {
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeMeta = platformByView[moduleView] ?? platformByView.all;
+  const activeTabId = `automation-platform-tab-${moduleView}`;
+  const activePanelId = `automation-platform-panel-${moduleView}`;
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % workflowTabs.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + workflowTabs.length) % workflowTabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = workflowTabs.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const key = workflowTabs[nextIndex].key;
+    onModuleViewChange(key);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
+  return (
+    <>
+      <div className="subnav" role="tablist" aria-label="工作流分类">
+        {workflowTabs.map(({ key, label, count }, index) => {
+          const selected = key === moduleView;
+          return (
+            <button
+              key={key}
+              ref={(element) => { tabRefs.current[index] = element; }}
+              id={`automation-platform-tab-${key}`}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={`automation-platform-panel-${key}`}
+              tabIndex={selected ? 0 : -1}
+              className={selected ? "active" : ""}
+              onClick={() => onModuleViewChange(key)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+            >
+              <span>{label}</span>
+              <span className="import-tab-count" aria-label={`${count} 条规则`}>{count}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div role="tabpanel" id={activePanelId} aria-labelledby={activeTabId}>
+        <ImportChainRulesView
+          key={moduleView}
+          currentUser={currentUser}
+          platformFilter={activeMeta.filter}
+          platformLabel={activeMeta.label}
+          onOpenQueueRecord={onOpenQueueRecord}
+          onOpenBatches={onOpenBatches}
+        />
+      </div>
+    </>
+  );
 }

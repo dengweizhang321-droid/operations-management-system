@@ -22,8 +22,8 @@ export type ModuleKey = (typeof moduleKeys)[number];
  */
 export const moduleViewCatalog = {
   n8n_workflows: {
-    defaultView: "tmall",
-    views: ["tmall", "tmall_warehouse", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics", "jd_customer_service", "jackyun"],
+    defaultView: "all",
+    views: ["all", "tmall", "jd", "douyin", "pdd", "erp"],
   },
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
@@ -33,7 +33,7 @@ export const moduleViewCatalog = {
   inventory: { defaultView: "overview", views: ["overview", "age", "plan", "stale", "inbound", "tmall_warehouse", "guangdong"] },
   product: { defaultView: "overview", views: ["overview", "calculator"] },
   workflow: { defaultView: "plan", views: ["plan", "inspection", "reviews", "launch", "launch-followup", "variables"] },
-  import: { defaultView: "files", views: ["files", "history", "chains"] },
+  import: { defaultView: "files", views: ["files", "history"] },
   settings: { defaultView: "parameters", views: ["parameters", "master", "warehouses", "subdivisions", "dingtalk", "backups", "permissions"] },
   ai: { defaultView: "assistant", views: ["assistant", "agents", "memory", "space", "management", "scheduled", "configuration", "reports", "skills", "pipelines"] },
 } as const satisfies Record<ModuleKey, { defaultView: string; views: readonly string[] }>;
@@ -44,7 +44,6 @@ export type ModuleViewKey<M extends ModuleKey = ModuleKey> =
 /** View opened by clicking the module itself in the sidebar, when it differs from the URL default. */
 export function getModuleEntryView(module: ModuleKey): ModuleViewKey | undefined {
   if (module === "ai") return "agents";
-  if (module === "import") return "chains";
   return undefined;
 }
 
@@ -103,15 +102,12 @@ export const moduleSubNavCatalog: {
   [M in ModuleKey]: readonly ModuleSubNavItem<M>[];
 } = {
   n8n_workflows: [
-    { view: "tmall", label: "天猫店铺数据导入" },
-    { view: "tmall_warehouse", label: "天猫入仓导入" },
-    { view: "jd", label: "京东多店铺商品数据导入" },
-    { view: "jd_market", label: "京东市场商品榜单日补齐" },
-    { view: "jd_promotion", label: "京东 AI 推广数据导入" },
-    { view: "jd_promotion_cut_meat", label: "切肉机店 AI 推广导入" },
-    { view: "jd_logistics", label: "京东物流导入" },
-    { view: "jd_customer_service", label: "京东客服导入" },
-    { view: "jackyun", label: "吉客云 ERP" },
+    { view: "all", label: "全部" },
+    { view: "tmall", label: "天猫" },
+    { view: "jd", label: "京东" },
+    { view: "douyin", label: "抖音" },
+    { view: "pdd", label: "拼多多" },
+    { view: "erp", label: "ERP平台" },
   ],
   dashboard: [],
   shop: [
@@ -157,7 +153,6 @@ export const moduleSubNavCatalog: {
     { view: "variables", label: "变量配置" },
   ],
   import: [
-    { view: "chains", label: "链路规则" },
     { view: "files", label: "文件导入" },
     { view: "history", label: "运行记录" },
   ],

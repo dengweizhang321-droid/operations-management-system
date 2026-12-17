@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ImportSourceKey, ModuleViewKey } from "./shell/navigation-catalog";
-import ImportChainRulesView, { type QueueJumpTarget } from "./import-chain-rules-view";
+import type { QueueJumpTarget } from "./import-chain-rules-view";
 import ImportAutomationQueueView from "./import-automation-queue-view";
 import ImportRunRecordsView from "./import-run-records-view";
 import "./import-monitor.css";
@@ -41,13 +41,34 @@ const tmallProductAssetShopOptions = [
   { value: "天猫-志高拓丰专卖店", label: "志高拓丰专卖店" },
 ] as const;
 
-export default function ImportView({ importSource, currentUser, moduleView, onModuleViewChange }: { importSource?: ImportSourceKey; currentUser: CurrentUser | null; moduleView: ImportTab; onModuleViewChange: (view: ImportTab) => void }) {
+export default function ImportView({
+  importSource,
+  currentUser,
+  moduleView,
+  onModuleViewChange,
+  queueIntent,
+  onOpenAutomationCenter,
+}: {
+  importSource?: ImportSourceKey;
+  currentUser: CurrentUser | null;
+  moduleView: ImportTab;
+  onModuleViewChange: (view: ImportTab) => void;
+  queueIntent?: { id: number; target?: QueueJumpTarget | null } | null;
+  onOpenAutomationCenter?: () => void;
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
   const activeSection = moduleView;
   const [logisticsImport, setLogisticsImport] = useState(() => typeof window !== "undefined" && readJdLogisticsLocation(window.location.href).workspace === "import");
   const [tmallImport, setTmallImport] = useState(() => typeof window !== "undefined" && new URL(window.location.href).searchParams.get("tmImport") === "warehouse");
-  const [queueHistory, setQueueHistory] = useState(false);
-  const [queueFocus, setQueueFocus] = useState<QueueJumpTarget | null>(null);
+  const [queueHistory, setQueueHistory] = useState(() => Boolean(queueIntent));
+  const [queueFocus, setQueueFocus] = useState<QueueJumpTarget | null>(() => queueIntent?.target ?? null);
+  useEffect(() => {
+    if (!queueIntent) return;
+    setLogisticsImport(false);
+    setTmallImport(false);
+    setQueueHistory(true);
+    setQueueFocus(queueIntent.target ? { ...queueIntent.target } : null);
+  }, [queueIntent]);
   useEffect(() => {
     const restore = () => {
       const canonical = canonicalizeJdLogisticsLocation(window.location.href);
@@ -63,7 +84,6 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
     if (next === activeSection) return;
     onModuleViewChange(next);
     const url = new URL(window.location.href); url.searchParams.set("jdPage", "1");
-    if (next === "chains") { url.searchParams.delete("jdImport"); url.searchParams.delete("tmImport"); setLogisticsImport(false); setTmallImport(false); setQueueHistory(false); }
     if (next === "files") { setQueueHistory(false); }
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   };
@@ -352,13 +372,12 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
   return (
     <>
       <div className="subnav" role="tablist" aria-label="数据导入工作区">
-        <button type="button" role="tab" aria-selected={activeSection === "chains"} className={activeSection === "chains" ? "active" : ""} onClick={() => changeImportSection("chains")}>链路规则</button>
         <button type="button" role="tab" aria-selected={activeSection === "files"} className={activeSection === "files" ? "active" : ""} onClick={() => changeImportSection("files")}>文件导入</button>
         <button type="button" role="tab" aria-selected={activeSection === "history"} className={activeSection === "history" ? "active" : ""} onClick={() => changeImportSection("history")}>运行记录</button>
       </div>
-      {activeSection !== "chains" && <div className="subnav outlet-subnav" role="tablist" aria-label="数据导入来源">{activeSection === "history" && <button type="button" role="tab" aria-selected={queueHistory} className={queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectQueueHistory()}>任务队列运行记录</button>}<button type="button" role="tab" aria-selected={!logisticsImport && !tmallImport && !queueHistory} className={!logisticsImport && !tmallImport && !queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(false)}>业务报表</button><button type="button" role="tab" aria-selected={logisticsImport} className={logisticsImport ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(true)}>京东物流</button><button type="button" role="tab" aria-selected={tmallImport} className={tmallImport ? "active" : ""} disabled={uploading} onClick={selectTmall}>天猫入仓</button></div>}
-      {logisticsImport && activeSection !== "chains" && <JdLogisticsView key={`${JSON.stringify(currentUser)}:${activeSection}:logistics`} currentUser={currentUser} fixedTab="batches" presentation={activeSection === "history" ? "records" : "import"} />}
-      {tmallImport && activeSection !== "chains" && <TmallWarehouseView key={`${JSON.stringify(currentUser)}:${activeSection}:tmall`} currentUser={currentUser} presentation={activeSection === "history" ? "batches" : "import"} />}
+      <div className="subnav outlet-subnav" role="tablist" aria-label="数据导入来源">{activeSection === "history" && <button type="button" role="tab" aria-selected={queueHistory} className={queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectQueueHistory()}>任务队列运行记录</button>}<button type="button" role="tab" aria-selected={!logisticsImport && !tmallImport && !queueHistory} className={!logisticsImport && !tmallImport && !queueHistory ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(false)}>业务报表</button><button type="button" role="tab" aria-selected={logisticsImport} className={logisticsImport ? "active" : ""} disabled={uploading} onClick={() => selectLogistics(true)}>京东物流</button><button type="button" role="tab" aria-selected={tmallImport} className={tmallImport ? "active" : ""} disabled={uploading} onClick={selectTmall}>天猫入仓</button></div>
+      {logisticsImport && <JdLogisticsView key={`${JSON.stringify(currentUser)}:${activeSection}:logistics`} currentUser={currentUser} fixedTab="batches" presentation={activeSection === "history" ? "records" : "import"} />}
+      {tmallImport && <TmallWarehouseView key={`${JSON.stringify(currentUser)}:${activeSection}:tmall`} currentUser={currentUser} presentation={activeSection === "history" ? "batches" : "import"} />}
       {activeSection === "files" && !logisticsImport && !tmallImport && <>
       <section className="import-grid">
         <article className="panel import-panel">
@@ -407,9 +426,8 @@ export default function ImportView({ importSource, currentUser, moduleView, onMo
       </section>
       {feedback && <section className={`import-feedback import-feedback-${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"} aria-live="polite"><span className="feedback-symbol">{feedback.tone === "success" ? "✓" : feedback.tone === "duplicate" ? "≡" : feedback.tone === "warning" ? "!" : "×"}</span><div><strong>{feedback.title}</strong><p>{feedback.message}</p>{feedback.details.length > 0 && <ul>{feedback.details.map((detail, index) => <li key={`${detail}-${index}`}>{detail}</li>)}</ul>}</div></section>}
       </>}
-      {activeSection === "chains" && <ImportChainRulesView currentUser={currentUser} onOpenQueueRecord={(target) => selectQueueHistory(target)} onOpenBatches={() => { selectLogistics(false); onModuleViewChange("history"); }} />}
-      {activeSection === "history" && queueHistory && !logisticsImport && !tmallImport && <ImportAutomationQueueView currentUser={currentUser} initialFocus={queueFocus} onShowChains={() => changeImportSection("chains")} onShowBatches={() => selectLogistics(false)} />}
-      {activeSection === "history" && !queueHistory && !logisticsImport && !tmallImport && <ImportRunRecordsView refreshKey={historyVersion} onShowChains={() => changeImportSection("chains")} onShowQueue={() => selectQueueHistory()} />}
+      {activeSection === "history" && queueHistory && !logisticsImport && !tmallImport && <ImportAutomationQueueView currentUser={currentUser} initialFocus={queueFocus} onShowChains={onOpenAutomationCenter} onShowBatches={() => selectLogistics(false)} />}
+      {activeSection === "history" && !queueHistory && !logisticsImport && !tmallImport && <ImportRunRecordsView refreshKey={historyVersion} onShowChains={onOpenAutomationCenter} onShowQueue={() => selectQueueHistory()} />}
     </>
   );
 }
