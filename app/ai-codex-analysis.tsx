@@ -11,6 +11,13 @@ export type AnalysisOptions = {waiting?: boolean; truncated?: boolean; access?: 
 const display = (value: Point["value"] | string) => value === null ? "缺测" : typeof value === "number" ?
   value.toLocaleString("zh-CN", {maximumSignificantDigits: 17}) : value;
 
+const displayMetric = (value: Point["value"] | string, unit?: string) => {
+  if (typeof value === "number" && (unit === "万元" || unit === "%")) {
+    return value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  return display(value);
+};
+
 const SERIES_PALETTE = [
   { color: "#396149", barTop: "#4d7f62", barHover: "#558c6c", areaRgb: "57, 97, 73" },
   { color: "#2d8a7e", barTop: "#3ba194", barHover: "#46b3a5", areaRgb: "45, 138, 126" },
@@ -414,7 +421,7 @@ export function Analysis({data, access, allowLocalExport, followUp, originalTabl
           <i className="cx-metric-dot" aria-hidden="true" />
           <span className="cx-metric-label">{m.label}</span>
         </div>
-        <strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
+        <strong>{displayMetric(m.value, m.unit)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
         {(delta.bottom || delta.top) && <div className="cx-metric-sub">
           {delta.bottom && <Change value={delta.bottom}/>}
           {delta.top && <Change value={delta.top}/>}

@@ -94,7 +94,7 @@ test("KPI cards place MoM above the big number and YoY below it with wan-yuan un
   );
   assert.match(
     html,
-    /cx-metric-label">净销售额<\/span><\/div><strong>44\.2<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?<em>同比<\/em><b>↓ -1\.85%<\/b>.*?<em>环比<\/em><b>↑ \+9\.32%<\/b>/,
+    /cx-metric-label">净销售额<\/span><\/div><strong>44\.20<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?<em>同比<\/em><b>↓ -1\.85%<\/b>.*?<em>环比<\/em><b>↑ \+9\.32%<\/b>/,
   );
   const readable = renderAnalysisFencesToReadableMarkdown(block);
   assert.match(readable, /正向销售额：48\.65万元（环比 \+7\.83%，同比 \+12\.40%）/);
@@ -153,4 +153,42 @@ test("multi-series trend chart renders TERUISI combo bar+curve+dashed view and p
   const readable = renderAnalysisFencesToReadableMarkdown(block);
   assert.match(readable, /\| 业务日期 \| 净销售额（万元） \| 净销量（件） \| 大毛利率（%） \|/);
   assert.match(readable, /\| 2026-12-16 \| 44\.2 \| 493 \| 47\.6 \|/);
+});
+
+test("AiMarkdown hoists 4 KPI cards above the core metrics table and preserves 2 decimals on 万元/%", () => {
+  const md = [
+    "## 昨日销售概览",
+    "",
+    "昨天净销售额 44.20 万元，整体稳健。",
+    "",
+    "| 指标 | 本期数值 | 环比 |",
+    "| --- | ---: | ---: |",
+    "| 净销售额 | 44.20万元 | -1.21% |",
+    "",
+    "数据来源：ERP 销售单明细账。",
+    "",
+    "```analysis",
+    JSON.stringify({
+      metrics: [
+        { label: "净销售额", value: 44.2, unit: "万元", mom: "环比 -1.21%", yoy: "同比 +20.43%" },
+        { label: "净销量", value: 493, unit: "件", mom: "环比 -3.52%", yoy: "同比 -19.05%" },
+        { label: "退货率", value: 9.15, unit: "%", mom: "环比 +0.41pp", yoy: "同比 -4.40pp" },
+        { label: "大毛利率", value: 47.6, unit: "%", mom: "环比 +0.50pp", yoy: "同比 +0.40pp" },
+      ],
+      source: "get_sales_summary",
+      asOf: "2026-12-16",
+      next: "继续拆到各店铺对比？",
+    }),
+    "```",
+  ].join("\n");
+  const html = renderToStaticMarkup(createElement(AiMarkdown, { content: md, analysis: {} }));
+  const cardsPos = html.indexOf('class="cx-metrics"');
+  const tablePos = html.indexOf('class="ai-workbench-table-wrap"');
+  const nextPos = html.indexOf("继续拆到各店铺对比？");
+  assert.ok(cardsPos > 0 && tablePos > 0 && nextPos > 0);
+  assert.ok(cardsPos < tablePos, "KPI cards must render above the Markdown table");
+  assert.ok(tablePos < nextPos, "Follow-up prompt must stay at the end after the table");
+  assert.match(html, /<strong>44\.20<small>万元<\/small><\/strong>/);
+  assert.match(html, /<strong>47\.60<small>%<\/small><\/strong>/);
+  assert.match(html, /<strong>493<small>件<\/small><\/strong>/);
 });

@@ -265,13 +265,17 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
       if (data?.chart) summary.hasChart = true;
       index = i;
     });
-    // In a single opening summary, put the cards just after the lead and
-    // before the supporting list. Never cross a section, table or other code.
-    const lead = nodes[0]?.type === "heading" ? 1 : 0;
+    // Place the single KPI card + trend analysis block right after the opening
+    // heading and lead sentence (above summary tables, lists, and source notes)
+    // so replies always follow the top-cards -> chart -> table executive layout.
+    const first = nodes[0]?.type === "heading" ? 1 : 0;
+    const leadEnd = nodes[first]?.type === "paragraph" ? first + 1 : first;
     const single = blocks.size === 1 ? blocks.values().next().value : undefined;
-    if (single?.metrics.length &&
-      nodes[lead]?.type === "paragraph" && index === lead + 2 && nodes[index-1].type === "list") {
-      nodes.splice(lead+1,0,...nodes.splice(index,1));
+    if (single?.metrics.length && index > leadEnd) {
+      const between = nodes.slice(leadEnd, index);
+      if (between.every((n) => n.type === "table" || n.type === "list" || n.type === "paragraph" || n.type === "blockquote")) {
+        nodes.splice(leadEnd, 0, ...nodes.splice(index, 1));
+      }
     }
     // Keep a single suggested question at the end of a multi-part answer.
     // Supply a literal text node, never parse model text as HTML or Markdown.
