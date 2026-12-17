@@ -33,12 +33,33 @@ _ANALYSIS_FENCE_RE = re.compile(r"```analysis\s*\n(.*?)\n```", re.DOTALL | re.IG
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 _NUM_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 
-_COLOR_NAVY = "#1E3A8A"
-_COLOR_SECTION = "#0F4C81"
-_COLOR_KPI = "#0F766E"
-_COLOR_UP = "#15803D"
-_COLOR_DOWN = "#DC2626"
-_COLOR_MUTED = "#64748B"
+# Aligned with TERUISI Web AI Chat Option A palette (app/ai-codex-analysis.css & .tsx):
+# Forest-sage brand hierarchy + Chinese financial red-up (#C43424) / green-down (#0A7B58).
+_COLOR_NAVY = "#1B4332"      # Deep forest brand headline
+_COLOR_SECTION = "#2D6A4F"   # Forest sage section title
+_COLOR_KPI = "#147363"       # Brand emerald KPI accent
+_COLOR_UP = "#C43424"        # Chinese red-up (增长 / 上升 / 提升)
+_COLOR_DOWN = "#0A7B58"      # Chinese green-down (下降 / 减少 / 微降)
+_COLOR_MUTED = "#667C75"     # Muted sage footnote
+
+_METRIC_ACCENTS = (
+    ("#396149", "rgba(57, 97, 73, 0.06)"),    # 销售/净额
+    ("#2d8a7e", "rgba(45, 138, 126, 0.06)"),  # 毛利额/订单/销量
+    ("#c97a32", "rgba(201, 122, 50, 0.06)"),  # 退货/退款/异常
+    ("#7c6bb8", "rgba(124, 107, 184, 0.06)"), # 毛利率/费率/ROI
+)
+
+
+def _metric_accent(label: str, idx: int) -> tuple[str, str]:
+    if re.search(r"退货|退款|售后|异常|取消", label):
+        return _METRIC_ACCENTS[2]
+    if re.search(r"毛利率|利润率|费率|roi|转化", label, re.IGNORECASE):
+        return _METRIC_ACCENTS[3]
+    if re.search(r"毛利|销量|件数|数量|订单|单量", label):
+        return _METRIC_ACCENTS[1]
+    if re.search(r"销售|营收|金额|成交|收入", label):
+        return _METRIC_ACCENTS[0]
+    return _METRIC_ACCENTS[idx % len(_METRIC_ACCENTS)]
 
 _EXISTING_ICON_RE = re.compile(
     r"^[\u2600-\u27BF\U0001F300-\U0001FAFF]"
@@ -856,7 +877,7 @@ def _build_svg_rank_chart(points: list[dict[str, Any]], unit: str) -> str:
     bar_x = label_x + 14
     bar_max_w = 880 - bar_x - 190
     rows_svg = []
-    palette = ["#1E3A8A", "#1D4ED8", "#0F766E", "#0284C7", "#4F46E5", "#64748B", "#64748B", "#64748B", "#64748B", "#64748B"]
+    palette = ["#396149", "#2d8a7e", "#4d8c6e", "#6fa589", "#8fbca4", "#a9c8b7", "#a9c8b7", "#a9c8b7", "#a9c8b7", "#a9c8b7"]
     for idx, (lbl, val, extra) in enumerate(items):
         y = top_pad + idx * row_h
         w = max(8.0, (max(val, 0.0) / max_v) * bar_max_w)
@@ -864,10 +885,10 @@ def _build_svg_rank_chart(points: list[dict[str, Any]], unit: str) -> str:
         val_txt = _fmt_num(val, unit)
         suffix = f" ({extra})" if extra else ""
         rows_svg.append(
-            f'<text x="{label_x}" y="{y + 21}" text-anchor="end" font-size="14" font-weight="600" fill="#1E293B">{html_lib.escape(lbl)}</text>'
-            f'<rect x="{bar_x}" y="{y + 6}" width="{bar_max_w}" height="22" rx="6" fill="#F1F5F9"/>'
+            f'<text x="{label_x}" y="{y + 21}" text-anchor="end" font-size="14" font-weight="600" fill="#1b3127">{html_lib.escape(lbl)}</text>'
+            f'<rect x="{bar_x}" y="{y + 6}" width="{bar_max_w}" height="22" rx="6" fill="#f4f8f6"/>'
             f'<rect x="{bar_x}" y="{y + 6}" width="{w:.1f}" height="22" rx="6" fill="{fill}"/>'
-            f'<text x="{bar_x + w + 10:.1f}" y="{y + 21}" font-size="13.5" font-weight="700" fill="#0F172A">{html_lib.escape(val_txt + suffix)}</text>'
+            f'<text x="{bar_x + w + 10:.1f}" y="{y + 21}" font-size="13.5" font-weight="700" fill="#162920">{html_lib.escape(val_txt + suffix)}</text>'
         )
     return f'<svg viewBox="0 0 880 {height}" width="100%" height="{height}" xmlns="http://www.w3.org/2000/svg">{"".join(rows_svg)}</svg>'
 
@@ -902,8 +923,8 @@ def _build_svg_trend_chart(points: list[dict[str, Any]], unit: str) -> str:
         gv = min_v + (span * step / 4)
         gy = pad_t + plot_h - (step / 4) * plot_h
         grid.append(
-            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w_total - pad_r}" y2="{gy:.1f}" stroke="#E2E8F0" stroke-dasharray="4 4"/>'
-            f'<text x="{pad_l - 8}" y="{gy + 4:.1f}" text-anchor="end" font-size="11.5" fill="#64748B">{html_lib.escape(_fmt_num(gv, unit))}</text>'
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w_total - pad_r}" y2="{gy:.1f}" stroke="#dae7df" stroke-dasharray="4 4"/>'
+            f'<text x="{pad_l - 8}" y="{gy + 4:.1f}" text-anchor="end" font-size="11.5" fill="#667c75">{html_lib.escape(_fmt_num(gv, unit))}</text>'
         )
 
     cur_pts = [xy(i, v) for i, (_, v, _) in enumerate(items)]
@@ -914,26 +935,26 @@ def _build_svg_trend_chart(points: list[dict[str, Any]], unit: str) -> str:
     prev_coords = [xy(i, pr) for i, (_, _, pr) in enumerate(items) if pr is not None]
     if len(prev_coords) >= 2:
         p_path = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(prev_coords))
-        prev_svg = f'<path d="{p_path}" fill="none" stroke="#94A3B8" stroke-width="2" stroke-dasharray="6 4"/>'
+        prev_svg = f'<path d="{p_path}" fill="none" stroke="#8aa798" stroke-width="2" stroke-dasharray="6 4"/>'
 
     dots = []
     step_lbl = max(1, len(items) // 8)
     for i, ((lbl, val, _), (x, y)) in enumerate(zip(items, cur_pts)):
-        dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="#1E3A8A" stroke="#FFFFFF" stroke-width="2"/>')
+        dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="#147363" stroke="#FFFFFF" stroke-width="2"/>')
         if len(items) <= 10 or i % step_lbl == 0 or i == len(items) - 1:
-            dots.append(f'<text x="{x:.1f}" y="{h_total - 14}" text-anchor="middle" font-size="11.5" fill="#475569">{html_lib.escape(lbl)}</text>')
+            dots.append(f'<text x="{x:.1f}" y="{h_total - 14}" text-anchor="middle" font-size="11.5" fill="#41574e">{html_lib.escape(lbl)}</text>')
         if len(items) <= 8:
-            dots.append(f'<text x="{x:.1f}" y="{y - 10:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0F172A">{html_lib.escape(_fmt_num(val, unit))}</text>')
+            dots.append(f'<text x="{x:.1f}" y="{y - 10:.1f}" text-anchor="middle" font-size="11.5" font-weight="600" fill="#162920">{html_lib.escape(_fmt_num(val, unit))}</text>')
 
     return (
         f'<svg viewBox="0 0 {w_total} {h_total}" width="100%" height="{h_total}" xmlns="http://www.w3.org/2000/svg">'
         f'<defs><linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">'
-        f'<stop offset="0%" stop-color="#1D4ED8" stop-opacity="0.22"/><stop offset="100%" stop-color="#1D4ED8" stop-opacity="0.02"/>'
+        f'<stop offset="0%" stop-color="#147363" stop-opacity="0.22"/><stop offset="100%" stop-color="#147363" stop-opacity="0.02"/>'
         f'</linearGradient></defs>'
         f'{"".join(grid)}'
         f'<path d="{area_path}" fill="url(#areaGrad)"/>'
         f'{prev_svg}'
-        f'<path d="{cur_path}" fill="none" stroke="#1E3A8A" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+        f'<path d="{cur_path}" fill="none" stroke="#147363" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
         f'{"".join(dots)}'
         f'</svg>'
     )
@@ -957,15 +978,24 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
         t = text_val.strip()
         if not t:
             return ""
-        cls = "pill up" if ("+" in t or "增长" in t or "上升" in t or "提升" in t) else "pill down" if ("-" in t or "下降" in t or "下滑" in t or "微降" in t) else "pill"
-        return f'<span class="{cls}">{html_lib.escape(t)}</span>'
+        is_up = "+" in t or "增长" in t or "上升" in t or "提升" in t
+        is_down = "-" in t or "下降" in t or "下滑" in t or "微降" in t
+        cls = "cx-change up" if is_up else "cx-change down" if is_down else "cx-change"
+        m_pre = re.match(r"^(同比|环比|变化)\s*(.+)$", t)
+        if m_pre:
+            pre = html_lib.escape(m_pre.group(1))
+            rest = m_pre.group(2).strip()
+            arrow = "↑ " if is_up and "↑" not in rest else "↓ " if is_down and "↓" not in rest else ""
+            return f'<span class="{cls}"><em>{pre}</em><b>{arrow}{html_lib.escape(rest)}</b></span>'
+        return f'<span class="{cls}"><b>{html_lib.escape(t)}</b></span>'
 
     metric_cards = []
-    for m_item in metrics[:4]:
+    for idx_m, m_item in enumerate(metrics[:4]):
         if not isinstance(m_item, dict):
             continue
         raw_lbl = str(m_item.get("label") or "")
         lbl = html_lib.escape(raw_lbl)
+        accent_color, accent_tint = _metric_accent(raw_lbl, idx_m)
         unit_s = str(m_item.get("unit") or "").strip()
         is_rate_m = (unit_s == "%") or any(k in raw_lbl for k in ("率", "占比", "比重"))
         norm_v, norm_u = _normalize_metric_value(raw_lbl, m_item.get("value"), unit_s, raw_text_ctx)
@@ -991,19 +1021,18 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
                         p_norm = _normalize_delta_value("变化", part.strip(), is_rate_metric=is_rate_m)
                         deltas.append(_delta_pill(p_norm))
 
-        footer_parts = []
         if deltas:
-            footer_parts.append(f'<div class="kpi-deltas">{"".join(deltas)}</div>')
+            footer_html = f'<div class="kpi-sub-bar">{"".join(deltas)}</div>'
         elif sub_s:
-            footer_parts.append(f'<div class="kpi-sub">{html_lib.escape(sub_s)}</div>')
+            footer_html = f'<div class="kpi-sub-bar"><span class="kpi-sub-note">{html_lib.escape(sub_s)}</span></div>'
         else:
-            footer_parts.append('<div class="kpi-sub">&nbsp;</div>')
+            footer_html = '<div class="kpi-sub-bar"><span class="kpi-sub-note">&nbsp;</span></div>'
 
         metric_cards.append(
-            f'<div class="kpi-card">'
-            f'<div class="kpi-lbl">{lbl}</div>'
+            f'<div class="kpi-card" style="--cx-accent:{accent_color};--cx-accent-tint:{accent_tint};">'
+            f'<div class="kpi-head"><i class="kpi-dot"></i><div class="kpi-lbl">{lbl}</div></div>'
             f'<div class="kpi-val">{val_html}</div>'
-            f'{"".join(footer_parts)}'
+            f'{footer_html}'
             f'</div>'
         )
 
@@ -1070,67 +1099,93 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
 <style>
 * {{ box-sizing: border-box; margin: 0; padding: 0; }}
 body {{
-  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-  background: #F1F5F9;
-  color: #0F172A;
+  font-family: "SF Pro Display", "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  background: #f4f8f6;
+  color: #162920;
   width: 960px;
   padding: 20px;
 }}
 .card {{
-  background: #FFFFFF;
+  background: #ffffff;
   border-radius: 16px;
   overflow: hidden;
-  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.08);
-  border: 1px solid #E2E8F0;
+  box-shadow: 0 6px 24px rgba(22, 49, 36, 0.07);
+  border: 1px solid #dae7df;
 }}
 .header {{
-  background: linear-gradient(135deg, #0F2942 0%, #1E3A8A 100%);
-  color: #FFFFFF;
+  background: linear-gradient(135deg, #1b3127 0%, #2a4f3d 56%, #396149 100%);
+  color: #ffffff;
   padding: 20px 26px;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 16px;
 }}
-.header h1 {{ font-size: 20px; font-weight: 700; letter-spacing: 0.3px; }}
-.header .sub {{ font-size: 12.5px; color: #CBD5E1; margin-top: 5px; }}
+.header h1 {{ font-size: 19.5px; font-weight: 700; letter-spacing: 0.2px; line-height: 1.38; }}
+.header .sub {{ font-size: 12.5px; color: #cde0d6; margin-top: 5px; }}
 .badge {{
-  background: rgba(255,255,255,0.16);
-  border: 1px solid rgba(255,255,255,0.28);
-  color: #F8FAFC;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  color: #f4f8f6;
   font-size: 12px;
   font-weight: 600;
   padding: 5px 12px;
   border-radius: 999px;
   white-space: nowrap;
+  flex-shrink: 0;
 }}
 .body {{ padding: 20px 26px 16px; }}
 .kpi-grid {{
   display: grid;
-  grid-template-columns: repeat({max(1, min(len(metric_cards), 4))}, 1fr);
+  grid-template-columns: repeat({max(1, min(len(metric_cards), 4))}, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 18px;
 }}
 .kpi-card {{
-  background: #F8FAFC;
-  border: 1px solid #E2E8F0;
-  border-radius: 12px;
-  padding: 13px 14px 12px;
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(180deg, var(--cx-accent-tint, rgba(57, 97, 73, 0.06)) 0%, #ffffff 44%);
+  border: 1px solid #e2ebe6;
+  border-radius: 13px;
+  padding: 15px 15px 12px;
+  box-shadow: 0 2px 8px rgba(22, 49, 36, 0.035);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
 }}
-.kpi-lbl {{ font-size: 12px; color: #64748B; font-weight: 600; letter-spacing: 0.2px; }}
-.kpi-val {{ font-size: 24px; font-weight: 700; color: #0F172A; margin-top: 6px; line-height: 1.15; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 3px; }}
-.kpi-unit {{ font-size: 13px; font-weight: 600; color: #475569; }}
-.kpi-deltas {{ display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }}
-.kpi-sub {{ margin-top: 9px; font-size: 11.5px; color: #64748B; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-.pill {{ display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: #E2E8F0; color: #334155; font-variant-numeric: tabular-nums; }}
-.pill.up {{ background: #DCFCE7; color: #15803D; }}
-.pill.down {{ background: #FEE2E2; color: #DC2626; }}
+.kpi-card::before {{
+  content: "";
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 3px;
+  background: var(--cx-accent, #396149);
+  opacity: 0.92;
+}}
+.kpi-head {{ display: flex; align-items: center; gap: 7px; }}
+.kpi-dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--cx-accent, #396149); flex-shrink: 0; }}
+.kpi-lbl {{ font-size: 13px; color: #41574e; font-weight: 600; }}
+.kpi-val {{ font-size: 25px; font-weight: 700; color: #162920; margin: 10px 0 11px; line-height: 1.12; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 3px; }}
+.kpi-unit {{ font-size: 13px; font-weight: 500; color: #72867d; letter-spacing: 0; }}
+.kpi-sub-bar {{
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 0 -15px -12px;
+  padding: 8px 15px;
+  background: #f8fbf9;
+  border-top: 1px solid #ecf2ee;
+}}
+.cx-change {{ display: inline-flex; align-items: baseline; gap: 3px; font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }}
+.cx-change em {{ font-style: normal; color: #7d9088; font-weight: 400; font-size: 11px; }}
+.cx-change b {{ font-weight: 600; color: #41574e; }}
+.cx-change.up, .cx-change.up b {{ color: #c43424; }}
+.cx-change.down, .cx-change.down b {{ color: #0a7b58; }}
+.kpi-sub-note {{ font-size: 11.5px; color: #667c75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .summary-box {{
-  background: #F0F6FF;
-  border: 1px solid #BFDBFE;
-  border-left: 4px solid #1E3A8A;
+  background: #f4f8f6;
+  border: 1px solid #dae7df;
+  border-left: 4px solid #147363;
   border-radius: 10px;
   padding: 12px 16px;
   margin-bottom: 18px;
@@ -1138,7 +1193,7 @@ body {{
 .summary-title {{
   font-size: 13px;
   font-weight: 700;
-  color: #1E3A8A;
+  color: #1b3127;
   margin-bottom: 6px;
   letter-spacing: 0.3px;
 }}
@@ -1146,35 +1201,35 @@ body {{
   margin: 0;
   padding-left: 18px;
   font-size: 13px;
-  color: #1E293B;
+  color: #263d33;
   line-height: 1.65;
 }}
 .summary-box li {{ margin-bottom: 2px; }}
 .summary-box li:last-child {{ margin-bottom: 0; }}
-.txt-up {{ color: #15803D; font-weight: 700; }}
-.txt-down {{ color: #DC2626; font-weight: 700; }}
+.txt-up {{ color: #c43424; font-weight: 700; }}
+.txt-down {{ color: #0a7b58; font-weight: 700; }}
 .section-title {{
   font-size: 14.5px;
   font-weight: 700;
-  color: #0F4C81;
+  color: #1b3127;
   margin: 4px 0 10px;
   padding-left: 10px;
-  border-left: 4px solid #1E3A8A;
+  border-left: 4px solid #396149;
 }}
 .chart-box {{ margin-bottom: 14px; }}
-table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }}
-th {{ background: #F1F5F9; color: #334155; font-weight: 700; padding: 8px 10px; text-align: right; border-bottom: 2px solid #CBD5E1; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; border: 1px solid #dae7df; border-radius: 10px; overflow: hidden; }}
+th {{ background: #f4f8f6; color: #41574e; font-weight: 650; padding: 9px 11px; text-align: right; border-bottom: 1px solid #dae7df; }}
 th:first-child {{ text-align: left; }}
-td {{ padding: 8px 10px; border-bottom: 1px solid #E2E8F0; font-variant-numeric: tabular-nums; }}
-td.lbl {{ font-weight: 600; color: #0F172A; text-align: left; }}
-td.num {{ text-align: right; color: #1E293B; }}
-tr:nth-child(even) td {{ background: #F8FAFC; }}
+td {{ padding: 8.5px 11px; border-bottom: 1px solid #ecf2ee; font-variant-numeric: tabular-nums; }}
+td.lbl {{ font-weight: 600; color: #1b3127; text-align: left; }}
+td.num {{ text-align: right; color: #263d33; }}
+tr:nth-child(even) td {{ background: #f8fbf9; }}
 .footer {{
-  background: #F8FAFC;
-  border-top: 1px solid #E2E8F0;
+  background: #f8fbf9;
+  border-top: 1px solid #e2ebe6;
   padding: 11px 26px;
   font-size: 12px;
-  color: #64748B;
+  color: #667c75;
   display: flex;
   justify-content: space-between;
 }}
@@ -1222,7 +1277,7 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
-def _crop_png_bottom_bytes(raw: bytes, bg_rgb: tuple[int, int, int] = (241, 245, 249), pad_px: int = 40) -> bytes:
+def _crop_png_bottom_bytes(raw: bytes, bg_rgb: tuple[int, int, int] = (244, 248, 246), pad_px: int = 40) -> bytes:
     """Pure-stdlib exact top-left PNG crop to (width, last_non_bg_row + pad_px). Never clips or offsets."""
     if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return raw

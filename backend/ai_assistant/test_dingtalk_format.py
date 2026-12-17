@@ -52,17 +52,17 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         md = out["markdown"]
         # Zero raw pipe tables remain
         self.assertNotIn("|---|", md)
-        # Executive heading with navy color and chart icon
-        self.assertIn('### <font color="#1E3A8A">📊', md)
+        # Executive heading with Option A forest brand color and chart icon
+        self.assertIn('### <font color="#1B4332">📊', md)
         # Section dividers and icons (including auto-prepended 文字总结 in Markdown text)
-        self.assertIn('#### <font color="#0F4C81">📝 核心总结</font>', md)
-        self.assertIn('#### <font color="#0F4C81">📌 核心数据</font>', md)
-        self.assertIn('#### <font color="#0F4C81">📈 对比</font>', md)
-        self.assertIn('#### <font color="#0F4C81">🏆 平台分布</font>', md)
-        # Semantic colors: green for YoY growth, red for MoM drop, teal for KPI
-        self.assertIn('color="#15803D"', md)
-        self.assertIn('color="#DC2626"', md)
-        self.assertIn('color="#0F766E"', md)
+        self.assertIn('#### <font color="#2D6A4F">📝 核心总结</font>', md)
+        self.assertIn('#### <font color="#2D6A4F">📌 核心数据</font>', md)
+        self.assertIn('#### <font color="#2D6A4F">📈 对比</font>', md)
+        self.assertIn('#### <font color="#2D6A4F">🏆 平台分布</font>', md)
+        # Semantic colors (Chinese financial red-up #C43424, green-down #0A7B58, brand emerald KPI #147363)
+        self.assertIn('color="#C43424"', md)
+        self.assertIn('color="#0A7B58"', md)
+        self.assertIn('color="#147363"', md)
         # Chart data automatically extracted from table with rich 4-KPI strip (净销售额/大毛利额/退货率/大毛利率)
         self.assertTrue(out["hasChart"])
         self.assertEqual(len(out["analysis"]["chart"]["points"]), 6)
@@ -76,7 +76,7 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         self.assertIn("核心结论总结", html_doc)
         # Concise Markdown (sent above the chart PNG) stays short, clean, and self-contained
         concise = out["conciseMarkdown"]
-        self.assertIn('#### <font color="#0F4C81">📝 核心总结</font>', concise)
+        self.assertIn('#### <font color="#2D6A4F">📝 核心总结</font>', concise)
         self.assertIn("见下方快报图", concise)
         self.assertNotIn("🏆 平台分布", concise)  # Detailed breakdown stays in the chart card
         self.assertLess(len(concise), len(md))
@@ -97,10 +97,10 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         out = fmt.format_executive_markdown(reply)
         self.assertFalse(out["hasChart"])
         self.assertIsNone(out["analysis"])
-        self.assertIn('### <font color="#1E3A8A">📋', out["markdown"])
-        self.assertIn('color="#DC2626"', out["markdown"])
-        self.assertIn('color="#15803D"', out["markdown"])
-        self.assertIn('color="#64748B"', out["markdown"])
+        self.assertIn('### <font color="#1B4332">📋', out["markdown"])
+        self.assertIn('color="#0A7B58"', out["markdown"])
+        self.assertIn('color="#C43424"', out["markdown"])
+        self.assertIn('color="#667C75"', out["markdown"])
 
     def test_analysis_fence_is_stripped_and_used_for_trend_chart(self):
         reply = (
@@ -181,17 +181,17 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         # Large yuan amounts normalized to 万元
         self.assertIn("44.20", html_doc)
         self.assertIn("21.04", html_doc)
-        # Bare decimal deltas auto-converted to signed % / pp with green/red pills
-        self.assertIn("同比 +20.4%", html_doc)
-        self.assertIn("环比 -1.2%", html_doc)
-        self.assertIn("同比 +0.40pp", html_doc)
-        self.assertIn("同比 -4.40pp", html_doc)
+        # Bare decimal deltas auto-converted to signed % / pp with Option A ↑ / ↓ styling
+        self.assertIn("<em>同比</em><b>↑ +20.4%</b>", html_doc)
+        self.assertIn("<em>环比</em><b>↓ -1.2%</b>", html_doc)
+        self.assertIn("<em>同比</em><b>↑ +0.40pp</b>", html_doc)
+        self.assertIn("<em>同比</em><b>↓ -4.40pp</b>", html_doc)
         # Missing `label` recovered from `name` and decimal `share` formatted as %
         self.assertIn(">天猫<", html_doc)
         self.assertIn("(44.7%)", html_doc)
         # Concise Markdown colors 微降 / 同比 −78.6% / 增 63.9%
-        self.assertIn('color="#DC2626"', out["conciseMarkdown"])
-        self.assertIn('color="#15803D"', out["conciseMarkdown"])
+        self.assertIn('color="#0A7B58"', out["conciseMarkdown"])
+        self.assertIn('color="#C43424"', out["conciseMarkdown"])
         # Real PNG renders with full footer & auto-crop (never clipped)
         png = fmt.render_executive_chart_png(out["title"], out["analysis"])
         if png is not None:
