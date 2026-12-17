@@ -90,7 +90,7 @@ LIMITS = {
     "maximumReferenceImageBytes": 1536 * 1024,
     "maximumReferenceTotalBytes": 5632 * 1024,
     "maximumProviderResponseBytes": 9 * 1024 * 1024,
-    "maximumImagePixels": 1024 * 1536,
+    "maximumImagePixels": 2048 * 2048,
     "maximumDailyDispatchesGlobal": 200,
     "maximumDailyDispatchesPerProfile": 100,
     "leaseSeconds": 360,
@@ -165,7 +165,7 @@ def test_profile(body, principal, request_id):
     description = next(item["description"] for item in SCENES if item["id"] == scene)
     prompt = f"生成一张虚构的不锈钢厨具示意图，用于图片端点测试。构图要求：{description}。\n{SAFETY}"
     try:
-        generate_image(profile, prompt, size)
+        _raw, actual_width, actual_height, _usage = generate_image(profile, prompt, size)
     except AiError as error:
         known = probe_outcome_known(error)
         with mutation():
@@ -188,7 +188,12 @@ def test_profile(body, principal, request_id):
         current.save(update_fields=["last_success_result"])
         audit(principal, request_id, IMAGE_PROBE_AUDIT, "succeeded", arguments=arguments,
               invocation_id=invocation_id, surface="ai_space")
-    return {"ok": True, "message": "当前图片模型版本已通过该场景和尺寸的生成测试"}
+    actual_size = f"{actual_width}x{actual_height}"
+    if actual_size == size:
+        message = "当前图片模型版本已通过该场景和尺寸的生成测试"
+    else:
+        message = f"当前图片模型版本已通过该场景测试（请求 {size}，模型实际返回 {actual_size} PNG）"
+    return {"ok": True, "message": message}
 
 
 def template_record(row):
@@ -737,7 +742,7 @@ def png(bytes_value):
         or compression
         or filter_method
         or interlace
-        or not 0 < width * height <= 1024 * 1536
+        or not 0 < width * height <= LIMITS["maximumImagePixels"]
     ):
         raise AiError("PNG 格式或像素数不支持")
     row_bytes = width * channels + 1
@@ -874,16 +879,65 @@ def generate_image(profile, prompt, size, *, reference_payloads=None):
             timeout=profile.timeout_ms / 1000,
             maximum=LIMITS["maximumProviderResponseBytes"],
         )
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        raise AiError(
+            "供应商未返回有效的单张图片数据（data 缺失或数量不为 1）",
+            "invalid_image_generation_response",
+            503,
+        )
+    item0 = data[0]
+    raw_b64 = item0.get("b64_json")
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        if isinstance(item0.get("url"), str) and item0["url"].strip():
+            raise AiError(
+                "供应商仅返回图片链接（url），未返回 b64_json 字节数据",
+                "invalid_image_generation_response",
+                503,
+            )
+        raise AiError(
+            "供应商未返回 b64_json 图片数据",
+            "invalid_image_generation_response",
+            503,
+        )
+    b64_text = raw_b64.strip()
+    if b64_text.startswith("data:") and "," in b64_text:
+        b64_text = b64_text.split(",", 1)[1].strip()
+    b64_text = re.sub(r"\s+", "", b64_text)
     try:
-        data = result["data"]
-        if not isinstance(data, list) or len(data) != 1:
-            raise ValueError
-        raw = base64.b64decode(data[0]["b64_json"], validate=True)
+        raw = base64.b64decode(b64_text, validate=True)
+    except (TypeError, ValueError) as error:
+        raise AiError(
+            "供应商返回的 b64_json 无法解码为有效二进制图片",
+            "invalid_image_generation_response",
+            503,
+        ) from error
+    if raw.startswith(b"\xff\xd8\xff"):
+        raise AiError(
+            "供应商返回的图片格式为 JPEG，当前仅支持 PNG",
+            "invalid_image_generation_response",
+            503,
+        )
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        raise AiError(
+            "供应商返回的图片格式为 WebP，当前仅支持 PNG",
+            "invalid_image_generation_response",
+            503,
+        )
+    try:
         width, height = png(raw)
-        if f"{width}x{height}" != size:
-            raise ValueError
-    except (AiError, KeyError, TypeError, ValueError) as error:
-        raise AiError("供应商未返回符合请求尺寸的完整 PNG", "invalid_image_generation_response", 503) from error
+    except AiError as error:
+        raise AiError(
+            f"供应商未返回完整 PNG：{error}",
+            "invalid_image_generation_response",
+            503,
+        ) from error
+    if width < 64 or height < 64:
+        raise AiError(
+            f"供应商返回的 PNG 尺寸过小（{width}x{height}），至少需要 64x64",
+            "invalid_image_generation_response",
+            503,
+        )
     return raw, width, height, result.get("usage", {})
 
 

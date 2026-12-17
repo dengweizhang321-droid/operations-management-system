@@ -212,7 +212,7 @@ class ModelAdmissionTests(TestCase):
         profile.save(update_fields=["last_success_result"])
         path = "/api/ai/space/profiles"
         body = {"id": profile.id, "expectedVersion": profile.version, "scene": "promotion", "size": "1536x1024"}
-        wrong = {"data": [{"b64_json": base64.b64encode(self.image_bytes()).decode()}]}
+        wrong = {"data": [{"b64_json": base64.b64encode(self.image_bytes(1, 1)).decode()}]}
         other_admin = self.user("second-admin@example.invalid", "admin", None)
 
         def invalid_then_unknown(*_args, **_kwargs):
@@ -279,3 +279,69 @@ class ModelAdmissionTests(TestCase):
               patch.object(space.transport, "bounded_json", side_effect=self.image_reply) as paid):
             self.assertTrue(self.probe_call("/api/ai/space/profiles", {**image, "size": "1024x1536"}).json()["ok"])
             paid.assert_called_once()
+
+    def test_valid_png_with_relay_default_dimensions_is_accepted_and_records_actual_size(self):
+        profile = self.image_profile()
+        template = m.AiSpaceTemplates.objects.create(
+            id="template-relay-size",
+            scene="product_main",
+            name="电商商品主图",
+            prompt_template="{product_name}",
+            size="1024x1024",
+            model_profile_id=profile.id,
+            updated_by=support.ADMIN.email,
+        )
+        relay_png = self.image_bytes(1536, 1024)
+        relay_reply = {
+            "data": [
+                {
+                    "b64_json": "data:image/png;base64," + base64.b64encode(relay_png).decode() + "\n",
+                    "size": "1536x1024",
+                }
+            ]
+        }
+        with (patch.object(space, "decrypt", return_value="synthetic"),
+              patch.object(space.transport, "bounded_json", return_value=relay_reply)):
+            passed = self.probe_call(
+                "/api/ai/space/profiles",
+                {"id": profile.id, "expectedVersion": profile.version, "scene": "product_main", "size": "1024x1024"},
+            )
+            self.assertEqual(passed.status_code, 200, passed.content)
+            payload = passed.json()
+            self.assertTrue(payload["ok"])
+            self.assertIn("1536x1024", payload["message"])
+            created = self.call(
+                "/api/ai/space/jobs",
+                {
+                    "clientRequestId": "relay-size-job-1",
+                    "scene": "product_main",
+                    "templateId": template.id,
+                    "productName": "不锈钢切菜机",
+                    "count": 1,
+                },
+            )
+            self.assertEqual(created.status_code, 201, created.content)
+            self.assertEqual(space.tick()["status"], "succeeded")
+        asset = m.AiSpaceAssets.objects.get()
+        self.assertEqual((asset.width, asset.height), (1536, 1024))
+        downloaded = space.download(asset.id, self.owner)
+        self.assertEqual(base64.b64decode(downloaded["base64"]), relay_png)
+
+    def test_url_only_and_non_png_image_responses_report_specific_diagnostic_errors(self):
+        profile = self.image_profile()
+        cases = [
+            ({"data": [{"url": "https://cdn.example.invalid/out.png"}]}, "仅返回图片链接"),
+            ({"data": [{"b64_json": base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 64).decode()}]}, "JPEG"),
+            ({"data": [{"b64_json": base64.b64encode(b"RIFF\x20\x00\x00\x00WEBP" + b"\x00" * 32).decode()}]}, "WebP"),
+        ]
+        for reply_body, expected_fragment in cases:
+            with self.subTest(expected_fragment=expected_fragment):
+                with (patch.object(space, "decrypt", return_value="synthetic"),
+                      patch.object(space.transport, "bounded_json", return_value=reply_body)):
+                    failed = self.probe_call(
+                        "/api/ai/space/profiles",
+                        {"id": profile.id, "expectedVersion": profile.version, "scene": "product_main", "size": "1024x1024"},
+                    )
+                    self.assertEqual(failed.status_code, 200, failed.content)
+                    self.assertFalse(failed.json()["ok"])
+                    self.assertIn(expected_fragment, failed.json()["message"])
