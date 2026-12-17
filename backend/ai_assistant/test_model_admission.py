@@ -301,7 +301,7 @@ class ModelAdmissionTests(TestCase):
             ]
         }
         with (patch.object(space, "decrypt", return_value="synthetic"),
-              patch.object(space.transport, "bounded_json", return_value=relay_reply)):
+              patch.object(space.transport, "bounded_json", return_value=relay_reply) as paid):
             passed = self.probe_call(
                 "/api/ai/space/profiles",
                 {"id": profile.id, "expectedVersion": profile.version, "scene": "product_main", "size": "1024x1024"},
@@ -310,6 +310,7 @@ class ModelAdmissionTests(TestCase):
             payload = passed.json()
             self.assertTrue(payload["ok"])
             self.assertIn("1536x1024", payload["message"])
+            self.assertIn("strict 1:1 square aspect ratio", paid.call_args.args[1]["prompt"])
             created = self.call(
                 "/api/ai/space/jobs",
                 {
@@ -322,10 +323,87 @@ class ModelAdmissionTests(TestCase):
             )
             self.assertEqual(created.status_code, 201, created.content)
             self.assertEqual(space.tick()["status"], "succeeded")
+            self.assertIn("strict 1:1 square aspect ratio", paid.call_args.args[1]["prompt"])
         asset = m.AiSpaceAssets.objects.get()
         self.assertEqual((asset.width, asset.height), (1536, 1024))
         downloaded = space.download(asset.id, self.owner)
         self.assertEqual(base64.b64decode(downloaded["base64"]), relay_png)
+
+    def test_palette_png_jpeg_normalization_and_tick_diagnostic_error_message(self):
+        import os
+        import struct
+        import subprocess
+        import tempfile
+        import zlib
+
+        def chunk(kind, data):
+            return (
+                struct.pack(">I", len(data))
+                + kind
+                + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+            )
+
+        # 1) 8-bit indexed palette PNG (color=3 + PLTE) passes png() directly
+        palette_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 128, 128, 8, 3, 0, 0, 0))
+            + chunk(b"PLTE", b"\xff\xff\xff\x10\x20\x30")
+            + chunk(b"IDAT", zlib.compress((b"\x00" + b"\x00" * 128) * 128))
+            + chunk(b"IEND", b"")
+        )
+        self.assertEqual(space.png(palette_png), (128, 128))
+
+        # 2) Valid JPEG returned by relay normalizes to bounded PNG via sips on macOS
+        if os.path.isfile("/usr/bin/sips"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                p_in = os.path.join(tmpdir, "src.png")
+                j_out = os.path.join(tmpdir, "src.jpg")
+                with open(p_in, "wb") as f:
+                    f.write(self.image_bytes(1254, 1254))
+                subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", p_in, "--out", j_out], capture_output=True, check=True)
+                with open(j_out, "rb") as f:
+                    valid_jpeg = f.read()
+            norm_png, nw, nh = space._normalize_image_to_bounded_png(valid_jpeg)
+            self.assertEqual((nw, nh), (1254, 1254))
+            self.assertEqual(space.png(norm_png), (1254, 1254))
+
+        # 3) tick() surfaces controlled AiError message instead of swallowing cause
+        profile = self.image_profile()
+        template = m.AiSpaceTemplates.objects.create(
+            id="template-tick-err",
+            scene="product_main",
+            name="电商商品主图",
+            prompt_template="{product_name}",
+            size="1024x1024",
+            model_profile_id=profile.id,
+            updated_by=support.ADMIN.email,
+        )
+        with (patch.object(space, "decrypt", return_value="synthetic"),
+              patch.object(space.transport, "bounded_json", side_effect=self.image_reply)):
+            self.assertTrue(
+                self.probe_call(
+                    "/api/ai/space/profiles",
+                    {"id": profile.id, "expectedVersion": profile.version, "scene": "product_main", "size": "1024x1024"},
+                ).json()["ok"]
+            )
+        created = self.call(
+            "/api/ai/space/jobs",
+            {
+                "clientRequestId": "tick-err-job-1",
+                "scene": "product_main",
+                "templateId": template.id,
+                "productName": "不锈钢保温桶",
+                "count": 1,
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        with (patch.object(space, "decrypt", return_value="synthetic"),
+              patch.object(space.transport, "bounded_json", return_value={"data": [{"url": "https://cdn.example.invalid/x.png"}]})):
+            self.assertEqual(space.tick()["status"], "failed")
+        item = m.AiSpaceJobItems.objects.get(job_id=created.json()["item"]["id"])
+        self.assertIn("仅返回图片链接", item.error_message)
+        self.assertIn("已禁止自动重复付费", item.error_message)
 
     def test_url_only_and_non_png_image_responses_report_specific_diagnostic_errors(self):
         profile = self.image_profile()

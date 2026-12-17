@@ -2,8 +2,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import struct
+import subprocess
+import tempfile
 import zlib
 from datetime import timedelta
 from django.db.models import JSONField, Q, Sum
@@ -89,7 +92,7 @@ LIMITS = {
     "maximumReferenceImages": 4,
     "maximumReferenceImageBytes": 1536 * 1024,
     "maximumReferenceTotalBytes": 5632 * 1024,
-    "maximumProviderResponseBytes": 9 * 1024 * 1024,
+    "maximumProviderResponseBytes": 12 * 1024 * 1024,
     "maximumImagePixels": 2048 * 2048,
     "maximumDailyDispatchesGlobal": 200,
     "maximumDailyDispatchesPerProfile": 100,
@@ -705,6 +708,7 @@ def png(bytes_value):
     offset = 8
     compressed = []
     header = None
+    has_plte = False
     ended = False
     while offset < len(bytes_value):
         if offset + 12 > len(bytes_value):
@@ -723,21 +727,26 @@ def png(bytes_value):
             if header or offset != 8 or length != 13:
                 raise AiError("PNG 头无效")
             header = struct.unpack(">IIBBBBB", chunk)
+        elif kind == b"PLTE":
+            if not (3 <= length <= 768 and length % 3 == 0):
+                raise AiError("PNG 调色板无效")
+            has_plte = True
         elif kind == b"IDAT":
             compressed.append(chunk)
         elif kind == b"IEND":
             if length or end + 4 != len(bytes_value):
                 raise AiError("PNG 结束块无效")
             ended = True
-        elif kind[0] & 32 == 0 and kind != b"PLTE":
+        elif kind[0] & 32 == 0:
             raise AiError("不支持的 PNG 关键块")
         offset = end + 4
     if not header or not ended or not compressed:
         raise AiError("PNG 数据不完整")
     width, height, depth, color, compression, filter_method, interlace = header
-    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color)
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
     if (
         not channels
+        or (color == 3 and not has_plte)
         or depth != 8
         or compression
         or filter_method
@@ -847,6 +856,65 @@ def _build_multipart_edits_body(model_name: str, prompt: str, size: str, referen
     return b"".join(parts), boundary
 
 
+_SIZE_ASPECT_DIRECTIVES = {
+    "1024x1024": "画面比例要求：必须输出 1:1 正方形构图（1024x1024, strict 1:1 square aspect ratio）。",
+    "1024x1536": "画面比例要求：必须输出 2:3 竖版构图（1024x1536, strict 2:3 vertical portrait aspect ratio）。",
+    "1536x1024": "画面比例要求：必须输出 3:2 横版构图（1536x1024, strict 3:2 horizontal landscape aspect ratio）。",
+}
+
+
+def _with_size_directive(prompt: str, size: str) -> str:
+    directive = _SIZE_ASPECT_DIRECTIVES.get(size)
+    if not directive or directive in prompt:
+        return prompt
+    return f"{prompt.rstrip()}\n{directive}"
+
+
+def _normalize_image_to_bounded_png(raw: bytes) -> tuple[bytes, int, int]:
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        raise AiError("供应商返回的图片字节为空或超过 10 MB 上限", "invalid_image_generation_response", 503)
+    if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) <= LIMITS["maximumImageBytes"]:
+        try:
+            w, h = png(raw)
+            return raw, w, h
+        except AiError:
+            pass
+    if raw.startswith(b"\xff\xd8\xff"):
+        fmt_label, ext = "JPEG", "jpg"
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        fmt_label, ext = "WebP", "webp"
+    elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        fmt_label, ext = "PNG", "png"
+    else:
+        raise AiError("供应商未返回可识别的图片格式（需为 PNG / JPEG / WebP）", "invalid_image_generation_response", 503)
+
+    sips_bin = "/usr/bin/sips"
+    if os.path.isfile(sips_bin) and os.access(sips_bin, os.X_OK):
+        with tempfile.TemporaryDirectory(prefix="teruisi-aispace-") as tmpdir:
+            in_path = os.path.join(tmpdir, f"in.{ext}")
+            out_path = os.path.join(tmpdir, "out.png")
+            with open(in_path, "wb") as handle:
+                handle.write(raw)
+            for cmd in (
+                [sips_bin, "-s", "format", "png", in_path, "--out", out_path],
+                [sips_bin, "-Z", "1536", "-s", "format", "png", in_path, "--out", out_path],
+            ):
+                proc = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+                if proc.returncode == 0 and os.path.isfile(out_path):
+                    with open(out_path, "rb") as handle:
+                        converted = handle.read()
+                    try:
+                        w, h = png(converted)
+                        return converted, w, h
+                    except AiError:
+                        continue
+    raise AiError(
+        f"供应商返回的 {fmt_label} 图片无法解码或标准化为有界完整 PNG",
+        "invalid_image_generation_response",
+        503,
+    )
+
+
 def generate_image(profile, prompt, size, *, reference_payloads=None):
     base = endpoint(profile.base_url)
     try:
@@ -854,9 +922,10 @@ def generate_image(profile, prompt, size, *, reference_payloads=None):
     except AiError as error:
         from .provider import ProviderCredentialError
         raise ProviderCredentialError(str(error), error.code, error.status) from error
+    effective_prompt = _with_size_directive(prompt, size)
     if reference_payloads:
         multipart_body, boundary = _build_multipart_edits_body(
-            profile.model_name, prompt, size, reference_payloads
+            profile.model_name, effective_prompt, size, reference_payloads
         )
         result = transport.bounded_json(
             base + "/images/edits",
@@ -869,7 +938,7 @@ def generate_image(profile, prompt, size, *, reference_payloads=None):
             maximum=LIMITS["maximumProviderResponseBytes"],
         )
     else:
-        body = {"model": profile.model_name, "prompt": prompt, "n": 1, "size": size}
+        body = {"model": profile.model_name, "prompt": effective_prompt, "n": 1, "size": size}
         if re.fullmatch(r"dall-e-[23]", profile.model_name, re.I):
             body["response_format"] = "b64_json"
         result = transport.bounded_json(
@@ -912,26 +981,7 @@ def generate_image(profile, prompt, size, *, reference_payloads=None):
             "invalid_image_generation_response",
             503,
         ) from error
-    if raw.startswith(b"\xff\xd8\xff"):
-        raise AiError(
-            "供应商返回的图片格式为 JPEG，当前仅支持 PNG",
-            "invalid_image_generation_response",
-            503,
-        )
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        raise AiError(
-            "供应商返回的图片格式为 WebP，当前仅支持 PNG",
-            "invalid_image_generation_response",
-            503,
-        )
-    try:
-        width, height = png(raw)
-    except AiError as error:
-        raise AiError(
-            f"供应商未返回完整 PNG：{error}",
-            "invalid_image_generation_response",
-            503,
-        ) from error
+    raw, width, height = _normalize_image_to_bounded_png(raw)
     if width < 64 or height < 64:
         raise AiError(
             f"供应商返回的 PNG 尺寸过小（{width}x{height}），至少需要 64x64",
@@ -1133,7 +1183,12 @@ def tick():
             item.error_code = (
                 error.code if isinstance(error, AiError) else "dispatch_unknown"
             )
-            item.error_message = "图片生成或存储回查未获确认，已禁止自动重复付费"
+            if isinstance(error, AiError) and error.code == "cancelled":
+                item.error_message = str(error)
+            elif isinstance(error, AiError):
+                item.error_message = f"{error}（已禁止自动重复付费）"
+            else:
+                item.error_message = "图片生成或存储回查未获确认，已禁止自动重复付费"
             item.completed_at = timezone.now()
             item.lease_token = ""
             item.lease_expires_at = None

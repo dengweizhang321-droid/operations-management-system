@@ -322,6 +322,7 @@ export default function AiSpaceView({
     [draft.scene, meta?.templates],
   );
   const selectedTemplate = sceneTemplates.find((item) => item.id === draft.templateId) ?? null;
+  const activeScene = meta?.scenes.find((item) => item.id === draft.scene) ?? null;
   const sceneProfiles = admittedProfiles(meta?.profiles, selectedTemplate);
   const hasAdmittedProfile = sceneProfiles.some((item) => item.id === draft.modelProfileId);
 
@@ -557,7 +558,7 @@ export default function AiSpaceView({
       <div>
         <span className="eyebrow">AI SPACE · PRODUCT VISUALS</span>
         <h2>把商品信息变成可控的电商视觉</h2>
-        <p>选择场景、模板和独立图片模型后提交。任务在后台串行执行，PNG 完整解码且尺寸一致后才进入私有资产库。</p>
+        <p>选择场景、模板和独立图片模型后提交。任务在后台串行执行，图像经完整 PNG 校验落库后进入私有资产库，保留模型实际输出分辨率。</p>
       </div>
       <div className="ai-space-hero-actions">
         <span><strong>{jobsPagination.total}</strong> 个任务</span>
@@ -671,7 +672,23 @@ export default function AiSpaceView({
             <button type="submit" className="primary-button" disabled={!meta?.permissions.canGenerate || submitting || !hasAdmittedProfile}>{submitting ? "正在提交…" : meta?.permissions.canGenerate ? `生成 ${draft.count} 张图片` : "当前身份仅可浏览"}</button>
           </div>
         </form>
-        {meta && sceneProfiles.length === 0 && <div className="ai-space-config-needed"><div><strong>当前模板暂无可用图片模型</strong><p>管理员可在 AI 管理中配置 OpenAI Images 兼容端点，并测试该模板的场景与尺寸。</p></div>{meta.permissions.canManage && <button type="button" className="secondary-button" onClick={onOpenManagement}>前往 AI 管理</button>}</div>}
+        {meta && sceneProfiles.length === 0 && (
+          <div className="ai-space-config-needed">
+            <div>
+              <strong>
+                {meta.profiles.length > 0 && selectedTemplate
+                  ? `当前场景与尺寸（${activeScene?.label ?? selectedTemplate.scene} · ${selectedTemplate.size}）尚未完成模型测试准入`
+                  : "当前模板暂无可用图片模型"}
+              </strong>
+              <p>
+                {meta.profiles.length > 0 && selectedTemplate
+                  ? `已配置 ${meta.profiles.length} 个图片模型，但当前版本尚未测试「${activeScene?.label ?? selectedTemplate.scene} + ${selectedTemplate.size}」。请前往 AI 管理选择对应场景与尺寸点击「测试所选场景」，通过后即可在此下拉选择。`
+                  : "管理员可在 AI 管理中配置 OpenAI Images 兼容端点，并测试该模板的场景与尺寸。"}
+              </p>
+            </div>
+            {meta.permissions.canManage && <button type="button" className="secondary-button" onClick={onOpenManagement}>前往 AI 管理</button>}
+          </div>
+        )}
       </article>
     </div>
 
