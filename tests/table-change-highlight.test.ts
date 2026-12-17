@@ -99,3 +99,58 @@ test("KPI cards place MoM above the big number and YoY below it with wan-yuan un
   const readable = renderAnalysisFencesToReadableMarkdown(block);
   assert.match(readable, /正向销售额：48\.65万元（环比 \+7\.83%，同比 \+12\.40%）/);
 });
+
+test("multi-series trend chart renders TERUISI combo bar+curve+dashed view and preserves date ordering", () => {
+  const block = [
+    "```analysis",
+    JSON.stringify({
+      metrics: [
+        { label: "净销售额", value: 630.7, unit: "万元", mom: "环比 +9.32%", yoy: "同比 +12.40%" },
+        { label: "净销量", value: 7126, unit: "件", mom: "环比 +6.40%", yoy: "同比 +8.10%" },
+        { label: "退货率", value: 8.95, unit: "%", mom: "环比 -0.60pp", yoy: "同比 -0.25pp" },
+        { label: "大毛利率", value: 47.3, unit: "%", mom: "环比 +0.85pp", yoy: "同比 -0.40pp" },
+      ],
+      chart: {
+        type: "trend",
+        title: "近3日货品经营趋势",
+        dimension: "业务日期",
+        points: [
+          { label: "2026-12-16", value: 44.2 },
+          { label: "2026-12-14", value: 45.8 },
+          { label: "2026-12-15", value: 44.6 },
+        ],
+        series: [
+          { key: "netSales", label: "净销售额", unit: "万元", kind: "bar", values: [44.2, 45.8, 44.6] },
+          { key: "netQuantity", label: "净销量", unit: "件", kind: "line", values: [493, 455, 510] },
+          { key: "grossMargin", label: "大毛利率", unit: "%", kind: "dashed", values: [47.6, 47.1, 47.4] },
+        ],
+      },
+      source: "get_sales_summary",
+      asOf: "2026-12-16",
+    }),
+    "```",
+  ].join("\n");
+  const parsed = parseAnalysisBlock(block, block.split("\n")[1]!);
+  assert.ok(parsed?.chart?.series);
+  // Dates must be normalized in ascending order and series values reordered in lockstep
+  assert.deepEqual(parsed.chart.points.map((p) => p.label), ["2026-12-14", "2026-12-15", "2026-12-16"]);
+  assert.deepEqual(parsed.chart.series[0]?.values, [45.8, 44.6, 44.2]);
+  assert.deepEqual(parsed.chart.series[1]?.values, [455, 510, 493]);
+  assert.deepEqual(parsed.chart.series[2]?.values, [47.1, 47.4, 47.6]);
+
+  const html = renderToStaticMarkup(createElement(AiMarkdown, { content: block, analysis: {} }));
+  assert.match(html, /cx-series-toggles/);
+  assert.match(html, /柱折组合/);
+  assert.match(html, /平滑曲线/);
+  assert.match(html, /#396149/);
+  assert.match(html, /#2d8a7e/);
+  assert.match(html, /#7c6bb8/);
+  assert.match(html, /stroke-dasharray="6 4"/);
+  assert.match(html, /cx-combo-focus/);
+  assert.match(html, /2026-12-16 对应数据/);
+  assert.match(html, /环比 ↓ -0\.60pp/);
+
+  const readable = renderAnalysisFencesToReadableMarkdown(block);
+  assert.match(readable, /\| 业务日期 \| 净销售额（万元） \| 净销量（件） \| 大毛利率（%） \|/);
+  assert.match(readable, /\| 2026-12-16 \| 44\.2 \| 493 \| 47\.6 \|/);
+});

@@ -1,4 +1,7 @@
 export type Point = {label: string; value: number | null; previous?: number | null; change?: string | null};
+export type ChartSeries = {
+  key: string; label: string; unit?: string; kind?: "bar" | "line" | "dashed"; values: Array<number | null>;
+};
 export type Metric = {
   label: string; value: number | string | null; unit?: string;
   change?: string | null; mom?: string | null; yoy?: string | null;
@@ -6,6 +9,7 @@ export type Metric = {
 export type Chart = {
   type: "trend" | "rank"; title: string; unit?: string; points: Point[]; total?: Point;
   dimension?: string; previousLabel?: string; currentLabel?: string; changeLabel?: string;
+  series?: ChartSeries[];
 };
 export type Data = {metrics: Metric[]; chart?: Chart; source?: string; version?: string; asOf?: string; filters?: string; next?: string};
 const text = (v: unknown, max = 200) => typeof v === "string" && v.length <= max && !!v.trim()
@@ -26,6 +30,14 @@ function optionalText(row: Record<string, unknown>, keys: string[], limit: numbe
 function point(p: unknown) {
   return fields(p, "label value previous change") && text(p.label, 100) && numeric(p.value)
     && (p.previous === undefined || numeric(p.previous)) && (p.change == null || text(p.change, 80));
+}
+
+function seriesItem(s: unknown, expectedLen: number) {
+  return fields(s, "key label unit kind values")
+    && text(s.key, 40) && text(s.label, 60)
+    && optionalText(s, ["unit"], 24)
+    && (s.kind === undefined || s.kind === "bar" || s.kind === "line" || s.kind === "dashed")
+    && Array.isArray(s.values) && s.values.length === expectedLen && s.values.every(numeric);
 }
 
 // Only order periods at a single, explicit granularity. Do not guess a
@@ -55,20 +67,25 @@ function datedPoints(points: Point[]) {
 const SUMMARY_POINT_LABEL_RE = /^(?:合\s*计|总\s*计|小\s*计|汇\s*总|总\s*和|全部合计|全渠道合计|total|subtotal|grand\s*total|summary)$/i;
 
 function normalize(chart: Chart): Chart {
-  let points = [...chart.points];
+  let indexed = chart.points.map((point, index) => ({ point, index }));
   let total = chart.total;
-  const nonSummary = points.filter(p => !SUMMARY_POINT_LABEL_RE.test(p.label.trim()));
-  if (nonSummary.length > 0 && nonSummary.length < points.length) {
+  const nonSummary = indexed.filter(item => !SUMMARY_POINT_LABEL_RE.test(item.point.label.trim()));
+  if (nonSummary.length > 0 && nonSummary.length < indexed.length) {
     if (!total) {
-      total = points.find(p => SUMMARY_POINT_LABEL_RE.test(p.label.trim()));
+      total = indexed.find(item => SUMMARY_POINT_LABEL_RE.test(item.point.label.trim()))?.point;
     }
-    points = nonSummary;
+    indexed = nonSummary;
   }
-  const dated = datedPoints(points);
+  const dated = datedPoints(indexed.map(item => item.point));
   const type = chart.type ?? (dated ? "trend" : "rank");
-  if (type === "rank") points.sort((a,b) => (b.value ?? -Infinity) - (a.value ?? -Infinity));
-  else if (dated) points.sort((a,b) => period(a.label)![1] - period(b.label)![1]);
-  return {...chart, type, points, ...(total ? { total } : {})};
+  if (type === "rank") indexed.sort((a,b) => (b.point.value ?? -Infinity) - (a.point.value ?? -Infinity));
+  else if (dated) indexed.sort((a,b) => period(a.point.label)![1] - period(b.point.label)![1]);
+  const points = indexed.map(item => item.point);
+  const series = chart.series?.map(s => ({
+    ...s,
+    values: indexed.map(item => s.values[item.index] ?? null),
+  }));
+  return {...chart, type, points, ...(series ? { series } : {}), ...(total ? { total } : {})};
 }
 
 // Only present values carried by the reply. Never derive totals or changes here.
@@ -120,11 +137,14 @@ export function parse(raw: string): Data | null {
       && (m.mom == null || text(m.mom, 80)) && (m.yoy == null || text(m.yoy, 80)))) return null;
   const c = d.chart;
   if (c == null) return {...d, metrics, chart: undefined} as Data;
-  if (!fields(c, "type title unit points dimension previousLabel currentLabel changeLabel total")
+  if (!fields(c, "type title unit points dimension previousLabel currentLabel changeLabel total series")
     || (c.type !== undefined && c.type !== "rank" && c.type !== "trend") || !text(c.title) || !optionalText(c, ["unit"], 24)
     || !optionalText(c, ["dimension","previousLabel","currentLabel","changeLabel"], 80)
     || (c.total != null && !point(c.total)) || !Array.isArray(c.points)
     || !c.points.length || c.points.length > 100 || !c.points.every(point)) return null;
+  const pointCount = c.points.length;
+  if (c.series !== undefined && (!Array.isArray(c.series) || c.series.length < 2 || c.series.length > 4
+    || !c.series.every(item => seriesItem(item, pointCount)))) return null;
   const chart = normalize(c as Chart);
   // For a comparison, a missing previous cell carries no direction, even
   // when the model has also supplied a conflicting change on a metric.
@@ -202,11 +222,17 @@ export function renderAnalysisFencesToReadableMarkdown(markdown: string): string
     if (parsed.chart) {
       const c = parsed.chart;
       const unit = c.unit ? `（${c.unit}）` : "";
-      const first = c.dimension ?? "项目";
+      const first = c.dimension ?? (c.series?.length ? "日期" : "项目");
       const hasPrev = c.points.some(p => p.previous !== undefined) || c.total?.previous !== undefined;
-      out.push(`**${c.title}**${c.unit ? `（单位：${c.unit}）` : ""}`);
+      out.push(`**${c.title}**${c.unit && !c.series?.length ? `（单位：${c.unit}）` : ""}`);
       const all = c.total ? [...c.points, c.total] : c.points;
-      if (hasPrev) {
+      if (c.series?.length) {
+        out.push(`| ${first} | ${c.series.map(s => `${s.label}${s.unit ? `（${s.unit}）` : ""}`).join(" | ")} |`);
+        out.push(`| ${["---", ...c.series.map(() => "---")].join(" | ")} |`);
+        c.points.forEach((p, idx) => {
+          out.push(`| ${p.label} | ${c.series!.map(s => fmt(s.values[idx] ?? null)).join(" | ")} |`);
+        });
+      } else if (hasPrev) {
         out.push(`| ${first} | ${(c.previousLabel ?? "上期") + unit} | ${(c.currentLabel ?? "本期") + unit} | ${c.changeLabel ?? "变动"} |`);
         out.push("| --- | --- | --- | --- |");
         for (const p of all) {
