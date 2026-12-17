@@ -90,11 +90,11 @@ test("KPI cards place MoM above the big number and YoY below it with wan-yuan un
   const html = renderToStaticMarkup(createElement(AiMarkdown, { content: block, analysis: {} }));
   assert.match(
     html,
-    /cx-metric-label">正向销售额<\/span><strong>48\.65<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↑ \+12\.40%.*?环比 ↑ \+7\.83%/,
+    /--cx-accent:#396149.*?cx-metric-label">正向销售额<\/span><\/div><strong>48\.65<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?<em>同比<\/em><b>↑ \+12\.40%<\/b>.*?<em>环比<\/em><b>↑ \+7\.83%<\/b>/,
   );
   assert.match(
     html,
-    /cx-metric-label">净销售额<\/span><strong>44\.2<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↓ -1\.85%.*?环比 ↑ \+9\.32%/,
+    /cx-metric-label">净销售额<\/span><\/div><strong>44\.2<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?<em>同比<\/em><b>↓ -1\.85%<\/b>.*?<em>环比<\/em><b>↑ \+9\.32%<\/b>/,
   );
   const readable = renderAnalysisFencesToReadableMarkdown(block);
   assert.match(readable, /正向销售额：48\.65万元（环比 \+7\.83%，同比 \+12\.40%）/);
@@ -148,7 +148,7 @@ test("multi-series trend chart renders TERUISI combo bar+curve+dashed view and p
   assert.match(html, /stroke-dasharray="6 4"/);
   assert.match(html, /cx-combo-focus/);
   assert.match(html, /2026-12-16 对应数据/);
-  assert.match(html, /环比 ↓ -0\.60pp/);
+  assert.match(html, /<em>环比<\/em><b>↓ -0\.60pp<\/b>/);
 
   const readable = renderAnalysisFencesToReadableMarkdown(block);
   assert.match(readable, /\| 业务日期 \| 净销售额（万元） \| 净销量（件） \| 大毛利率（%） \|/);

@@ -18,6 +18,21 @@ const SERIES_PALETTE = [
   { color: "#c27a34", barTop: "#d48d47", barHover: "#df9b58", areaRgb: "194, 122, 52" },
 ];
 
+const METRIC_ACCENTS = [
+  { color: "#396149", tint: "rgba(57, 97, 73, 0.055)" },
+  { color: "#2d8a7e", tint: "rgba(45, 138, 126, 0.055)" },
+  { color: "#c97a32", tint: "rgba(201, 122, 50, 0.055)" },
+  { color: "#7c6bb8", tint: "rgba(124, 107, 184, 0.055)" },
+];
+
+function metricAccent(label: string, index: number) {
+  if (/退货|退款|售后|异常|取消/i.test(label)) return METRIC_ACCENTS[2]!;
+  if (/毛利|利润率|费率|roi|转化/i.test(label)) return METRIC_ACCENTS[3]!;
+  if (/销量|件数|数量|订单|单量/i.test(label)) return METRIC_ACCENTS[1]!;
+  if (/销售|营收|金额|成交|收入/i.test(label)) return METRIC_ACCENTS[0]!;
+  return METRIC_ACCENTS[index % METRIC_ACCENTS.length]!;
+}
+
 function seriesStyle(series: ChartSeries, index: number) {
   if (/毛利|利润率|退货率|margin|rate/i.test(series.key + series.label)) return SERIES_PALETTE[2]!;
   if (/销量|件数|数量|订单|qty|quantity/i.test(series.key + series.label)) return SERIES_PALETTE[1]!;
@@ -74,6 +89,14 @@ function Change({value}: {value: string}) {
   const signIndex = match ? match.index + match[0].indexOf(match[1]!) : -1;
   const up = Boolean(match && "+＋↑".includes(match[1]!));
   const direction = match ? (up ? "up" : "down") : undefined;
+  if (match && signIndex > 0) {
+    const prefix = value.slice(0, signIndex).trim();
+    const rest = value.slice(signIndex).trim();
+    const numericText = /[↑↓]/.test(rest) ? rest : `${up ? "↑ " : "↓ "}${rest}`;
+    if (prefix) {
+      return <span className="cx-change" data-direction={direction}><em>{prefix}</em><b>{numericText}</b></span>;
+    }
+  }
   return <span className="cx-change" data-direction={direction}>{match && signIndex >= 0 && !/[↑↓]/.test(value)
     ? value.slice(0, signIndex) + (up ? "↑ " : "↓ ") + value.slice(signIndex) : value}</span>;
 }
@@ -383,10 +406,14 @@ function Row({point, comparison}: {point: Point; comparison: boolean}) {
 
 export function Analysis({data, access, allowLocalExport, followUp, originalTable}: AnalysisOptions & {data: Data; originalTable?: boolean}) {
   return <section className="cx-analysis" aria-label="分析摘要">
-    {!!data.metrics.length && <div className="cx-metrics">{data.metrics.map((m,i) => {
+    {!!data.metrics.length && <div className="cx-metrics" data-count={data.metrics.length}>{data.metrics.map((m,i) => {
       const delta = m.value !== null ? splitMetricChanges(m) : {};
-      return <div key={i}>
-        <span className="cx-metric-label">{m.label}</span>
+      const accent = metricAccent(m.label, i);
+      return <div key={i} style={{ ["--cx-accent" as string]: accent.color, ["--cx-accent-tint" as string]: accent.tint }}>
+        <div className="cx-metric-head">
+          <i className="cx-metric-dot" aria-hidden="true" />
+          <span className="cx-metric-label">{m.label}</span>
+        </div>
         <strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
         {(delta.bottom || delta.top) && <div className="cx-metric-sub">
           {delta.bottom && <Change value={delta.bottom}/>}
