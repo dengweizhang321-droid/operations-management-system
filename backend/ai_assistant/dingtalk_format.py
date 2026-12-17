@@ -252,44 +252,110 @@ def _format_wan(val: float) -> tuple[str, str]:
     return f"{val:,.2f}", "元"
 
 
-def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -> dict[str, Any]:
-    headers = table["headers"]
-    rows = table["rows"]
-    val_col = table["valueCol"]
-    val_hdr = headers[val_col]
-    unit_m = re.search(r"[（(]([^）)]+)[）)]", val_hdr)
-    unit = unit_m.group(1) if unit_m else ""
-    points = []
-    for r in rows[:10]:
-        if val_col >= len(r):
+def _extract_bullet_breakdown(lines: list[str]) -> dict[str, Any] | None:
+    """Fallback: extract platform/shop/category breakdown bullets like `- **天猫**：197,679.12 元（占比 44.7%）`."""
+    # Only scan after a breakdown-like heading, or consecutive matching entity-amount bullets (>= 3 items)
+    known_entities = ("天猫", "京东", "拼多多", "1688", "抖音", "淘宝", "快手", "唯品会", "小红书", "线下", "旗舰店", "专卖店", "自营")
+    in_breakdown_sec = False
+    collected: list[list[str]] = []
+    for raw in lines:
+        s = raw.strip()
+        if not s:
             continue
-        num = _parse_number(r[val_col])
-        if num is None:
+        if re.match(r"^(?:#{1,4}\s+|\*\*).*(?:平台|店铺|分布|排行|TOP|品类|渠道|结构)", s):
+            in_breakdown_sec = True
+            collected = []
             continue
-        label = str(r[0]).strip()[:18]
-        extra = ""
-        if len(r) > val_col + 1 and r[val_col + 1].strip():
-            extra = r[val_col + 1].strip()
-        points.append({"label": label, "value": num, "extra": extra})
+        if re.match(r"^(?:#{1,4}\s+|\*\*[^*]{2,20}\*\*$)", s):
+            if len(collected) >= 2:
+                break
+            in_breakdown_sec = False
+            continue
+        m_b = re.match(r"^[-*•]\s*\*{0,2}([^：:*]{1,24})\*{0,2}[：:]\s*(.+)$", s)
+        if not m_b:
+            continue
+        label = m_b.group(1).strip()
+        rest = m_b.group(2).strip()
+        # Skip KPI summary bullets (净销售额/订单数/件均价/大毛利率/退款率/大毛利额)
+        if any(k in label for k in ("净销售", "销售金额", "订单", "件均", "毛利", "退货", "退款", "同比", "环比", "数据", "来源", "总计", "合计")):
+            continue
+        if not in_breakdown_sec and not any(ent in label for ent in known_entities):
+            continue
+        m_amt = re.search(r"([\d,]+(?:\.\d+)?)\s*(万元|元)", rest)
+        if not m_amt:
+            continue
+        amt_str = m_amt.group(1) + m_amt.group(2)
+        m_pct = re.search(r"(?:占比\s*)?([\d.]+%)", rest)
+        pct_str = m_pct.group(1) if m_pct else ""
+        collected.append([label, amt_str, pct_str])
+    if len(collected) >= 2:
+        has_pct = any(r[2] for r in collected)
+        headers = ["维度", "金额", "占比"] if has_pct else ["维度", "金额"]
+        rows = [r if has_pct else r[:2] for r in collected[:10]]
+        return {"headers": headers, "rows": rows, "valueCol": 1}
+    return None
 
-    # Extract YoY / MoM for the primary metric
+
+def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any] | None = None) -> dict[str, Any]:
+    points: list[dict[str, Any]] = []
+    val_hdr = "核心指标"
+    unit = ""
+    table_obj: dict[str, Any] | None = None
+    if table:
+        headers = table["headers"]
+        rows = table["rows"]
+        val_col = table["valueCol"]
+        val_hdr = headers[val_col]
+        unit_m = re.search(r"[（(]([^）)]+)[）)]", val_hdr)
+        unit = unit_m.group(1) if unit_m else ""
+        for r in rows[:10]:
+            if val_col >= len(r):
+                continue
+            num = _parse_number(r[val_col])
+            if num is None:
+                continue
+            label = str(r[0]).strip()[:18]
+            extra = ""
+            if len(r) > val_col + 1 and r[val_col + 1].strip():
+                extra = r[val_col + 1].strip()
+            points.append({"label": label, "value": num, "extra": extra})
+        table_obj = {"headers": headers[:6], "rows": [r[:6] for r in rows[:10]]}
+
+    norm_text = raw_text.replace("−", "-")
+
+    # Extract YoY / MoM for the primary metric (handles both 同比增长 and 较去年同日增长 / 较前一日减少（-1.2%）)
     yoy_str = ""
-    m_yoy = re.search(r"同比(?:增长|下降|上升|下滑)\s*([\d.]+%)", raw_text)
+    m_yoy = re.search(r"(?:同比|较去年同[日期月年])[^\n]{0,20}?(增长|上升|提升|增|下降|减少|下滑|微降|降)\s*([+-]?[\d.]+%)", norm_text)
     if m_yoy:
-        up = "增长" in m_yoy.group(0) or "上升" in m_yoy.group(0)
-        yoy_str = f"同比 {'+' if up else '-'}{m_yoy.group(1)}"
+        up = m_yoy.group(1) in ("增长", "上升", "提升", "增")
+        pct = m_yoy.group(2).lstrip("+-")
+        yoy_str = f"同比 {'+' if up else '-'}{pct}"
+    else:
+        m_yoy_p = re.search(r"(?:同比|较去年同[日期月年])[^\n]{0,36}?[（(]([+-][\d.]+%)[）)]", norm_text)
+        if m_yoy_p:
+            yoy_str = f"同比 {m_yoy_p.group(1)}"
 
     mom_str = ""
-    m_mom = re.search(r"较前(?:一日|日|一天|期)[^\n]{0,48}?(增长|上升|下降|减少|下滑)\s*([\d.]+%)", raw_text)
-    if m_mom:
-        up = m_mom.group(1) in ("增长", "上升")
-        mom_str = f"环比 {'+' if up else '-'}{m_mom.group(2)}"
+    # Stay within the same clause (stop before `较去年` / `同比` / newline) so YoY is never misread as MoM
+    m_mom_clause = re.search(r"(?:较前(?:一日|日|一天|期)|环比)([^\n；;。]{0,42})", norm_text)
+    if m_mom_clause:
+        clause = re.split(r"较去年|同比", m_mom_clause.group(1))[0]
+        m_mp = re.search(r"[（(]([+-]?[\d.]+%)[）)]", clause)
+        m_mw = re.search(r"(增长|上升|提升|下降|减少|下滑|微降|降)\s*([\d.]+%)", clause)
+        if m_mw:
+            up = m_mw.group(1) in ("增长", "上升", "提升")
+            mom_str = f"环比 {'+' if up else '-'}{m_mw.group(2)}"
+        elif m_mp:
+            pct_val = m_mp.group(1)
+            if pct_val[0] not in "+-":
+                pct_val = ("-" if re.search(r"减少|下降|下滑|微降", clause) else "+") + pct_val
+            mom_str = f"环比 {pct_val}"
 
     # Build rich 4-KPI executive strip: 净销售额 / 大毛利额 / 退货(款)率 / 大毛利率
     metrics: list[dict[str, Any]] = []
 
     # 1. 净销售额 (with YoY + MoM right below the hero figure)
-    m_net = re.search(r"净销售额[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
+    m_net = re.search(r"净销售额[^\d]{0,12}([\d,]+(?:\.\d+)?)\s*(万元|元)", norm_text)
     if m_net:
         net_val_raw = _parse_number(m_net.group(1) + m_net.group(2))
         val_disp, unit_disp = _format_wan(net_val_raw) if net_val_raw is not None else (m_net.group(1), m_net.group(2))
@@ -302,8 +368,8 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
         })
 
     # 2. 大毛利额 (explicit 大毛利额 / 订单毛利, or derived from 分摊后金额 - 货品成本)
-    m_gp = re.search(r"(?:大毛利额|订单毛利)[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
-    m_cost = re.search(r"货品成本[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)?", raw_text)
+    m_gp = re.search(r"(?:大毛利额|订单毛利)[^\d]{0,12}([\d,]+(?:\.\d+)?)\s*(万元|元)", norm_text)
+    m_cost = re.search(r"货品成本[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)?", norm_text)
     cost_sub = ""
     if m_cost:
         c_num = _parse_number(m_cost.group(1) + (m_cost.group(2) or "元"))
@@ -321,9 +387,9 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
         })
 
     # 3. 退货率 (explicit 退货率/退款率, or computed from 退款额 ÷ 正向销售金额)
-    m_ret_rate = re.search(r"(退货率|退款率)[^\d]{0,6}([\d.]+%)", raw_text)
-    m_refund = re.search(r"退款(?:额|金额)?[^\d]{0,6}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
-    m_pos = re.search(r"正向销售(?:金额|额)[^\d]{0,6}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
+    m_ret_rate = re.search(r"(退货率|退款率)[^\d]{0,10}([\d.]+%)", norm_text)
+    m_refund = re.search(r"退款(?:金额|额)?[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)", norm_text)
+    m_pos = re.search(r"正向销售(?:金额|额)?[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)", norm_text)
     refund_sub = ""
     if m_refund:
         r_num = _parse_number(m_refund.group(1) + m_refund.group(2))
@@ -350,9 +416,9 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
             })
 
     # 4. 大毛利率 (with order count / ASP as harmonious secondary caption)
-    m_gm = re.search(r"大毛利率[^\d]{0,6}([\d.]+%)", raw_text)
-    m_ord = re.search(r"订单数[^\d]{0,6}([\d,]+)\s*单", raw_text)
-    m_asp = re.search(r"件均价[^\d]{0,6}([\d,]+(?:\.\d+)?)\s*元", raw_text)
+    m_gm = re.search(r"大毛利率[^\d]{0,10}([\d.]+%)", norm_text)
+    m_ord = re.search(r"订单数[^\d]{0,10}([\d,]+)\s*单", norm_text)
+    m_asp = re.search(r"件均价[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*元", norm_text)
     gm_sub_parts = []
     if m_ord:
         gm_sub_parts.append(f"{m_ord.group(1)}单")
@@ -366,18 +432,16 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
             "sub": " · ".join(gm_sub_parts),
         })
 
-    m_src = re.search(r"(?:数据源|来源)[：:]\s*([^）)\n]{2,60})", raw_text)
+    m_src = re.search(r"(?:数据源|来源)[：:]\s*([^）)\n]{2,80})", norm_text)
     source = m_src.group(1).strip() if m_src else "运营管理系统"
-    m_date = re.search(r"截止\s*(20\d\d-\d\d-\d\d)", raw_text)
-    as_of = m_date.group(1) if m_date else ""
+    m_date = re.search(r"截止\s*(20\d\d-\d\d-\d\d)|\b(20\d\d-\d\d-\d\d)\b", norm_text)
+    as_of = (m_date.group(1) or m_date.group(2)) if m_date else ""
 
     # Build concise factual executive summary lines strictly from numbers present in raw_text
     summary_lines: list[str] = []
-    if m_net:
-        s1 = f"本期净销售额 **{metrics[0]['value']}{metrics[0]['unit']}**"
-        sub_kpis = []
-        for m_k in metrics[1:]:
-            sub_kpis.append(f"{m_k['label']} **{m_k['value']}{m_k['unit']}**")
+    if metrics:
+        s1 = f"本期{metrics[0]['label']} **{metrics[0]['value']}{metrics[0]['unit']}**"
+        sub_kpis = [f"{m_k['label']} **{m_k['value']}{m_k['unit']}**" for m_k in metrics[1:]]
         if sub_kpis:
             s1 += "（" + "，".join(sub_kpis) + "）"
         cmp_parts = [p for p in (yoy_str, mom_str) if p]
@@ -392,8 +456,22 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
             summary_lines.append(
                 f"核心结构：{p0['label']}（{p0['extra']}）与 {p1['label']}（{p1['extra']}）合计占比 **{pct0 + pct1:.1f}%**，为主要基本盘。"
             )
-    # Capture explicit highlight / takeaway sentence (e.g. 单店最高 / 核心建议) if present
-    for raw_ln in raw_text.splitlines():
+    elif m_ord or m_pos:
+        parts_s2 = []
+        if m_pos:
+            pn = _parse_number(m_pos.group(1) + m_pos.group(2))
+            if pn is not None:
+                pv, pu = _format_wan(pn)
+                parts_s2.append(f"正向销售 {pv}{pu}")
+        if refund_sub:
+            parts_s2.append(refund_sub)
+        if m_ord:
+            parts_s2.append(f"订单 {m_ord.group(1)} 单")
+        if m_asp:
+            parts_s2.append(f"件均价 {m_asp.group(1)} 元")
+        if parts_s2:
+            summary_lines.append("经营明细：" + "，".join(parts_s2) + "。")
+    for raw_ln in norm_text.splitlines():
         st = raw_ln.strip()
         if re.match(r"^(?:单店最高|最高单店|重点关注|建议|总结|核心结论)", st):
             clean_st = re.sub(r"需要看.{0,24}(?:继续问|下钻).*$", "", st).strip()
@@ -401,20 +479,23 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
                 summary_lines.append(clean_st)
                 break
 
-    return {
+    out: dict[str, Any] = {
         "metrics": metrics[:4],
         "summary": summary_lines[:3],
-        "chart": {
-            "type": "rank",
-            "title": re.sub(r"[（(][^）)]+[）)]", "", val_hdr).strip() + "分布",
-            "unit": unit,
-            "points": points,
-        },
-        "table": {"headers": headers[:6], "rows": [r[:6] for r in rows[:10]]},
         "source": source,
         "asOf": as_of,
         "headline": title,
     }
+    if len(points) >= 2:
+        out["chart"] = {
+            "type": "rank",
+            "title": re.sub(r"[（(][^）)]+[）)]", "", val_hdr).strip() + "分布",
+            "unit": unit,
+            "points": points,
+        }
+    if table_obj:
+        out["table"] = table_obj
+    return out
 
 
 def _point_label(p: dict[str, Any]) -> str:
@@ -536,6 +617,7 @@ def _normalize_delta_value(prefix: str, raw_delta: Any, *, is_rate_metric: bool)
 
 
 def _analysis_has_chart(analysis: dict[str, Any] | None) -> bool:
+    """True when the reply warrants an executive visual briefing card (chart >= 2 pts OR >= 2 structured KPIs)."""
     if not isinstance(analysis, dict):
         return False
     chart = analysis.get("chart")
@@ -545,6 +627,11 @@ def _analysis_has_chart(analysis: dict[str, Any] | None) -> bool:
             valid = [p for p in pts if isinstance(p, dict) and _point_value(p) is not None]
             if len(valid) >= 2:
                 return True
+    metrics = analysis.get("metrics")
+    if isinstance(metrics, list):
+        valid_m = [m for m in metrics if isinstance(m, dict) and m.get("label") and m.get("value") not in (None, "")]
+        if len(valid_m) >= 2:
+            return True
     return False
 
 
@@ -636,13 +723,17 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
         # Regular paragraph (highlight bottom-line takeaway nicely)
         formatted_lines.append(_colorize_inline(stripped))
 
-    if analysis is None and fallback_table is not None:
-        analysis = _build_fallback_analysis(headline_title, body_no_fence, fallback_table)
-    elif analysis is not None:
-        if fallback_table is not None and "table" not in analysis:
+    if analysis is None:
+        inferred_table = fallback_table or _extract_bullet_breakdown(raw_lines)
+        candidate = _build_fallback_analysis(headline_title, body_no_fence, inferred_table)
+        if _analysis_has_chart(candidate):
+            analysis = candidate
+    else:
+        inferred_table = fallback_table or _extract_bullet_breakdown(raw_lines)
+        if inferred_table is not None and "table" not in analysis:
             analysis["table"] = {
-                "headers": fallback_table["headers"][:6],
-                "rows": [r[:6] for r in fallback_table["rows"][:10]],
+                "headers": inferred_table["headers"][:6],
+                "rows": [r[:6] for r in inferred_table["rows"][:10]],
             }
         # Preserve raw body text reference for accurate ratio-vs-percent disambiguation
         analysis["_rawText"] = body_no_fence

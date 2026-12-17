@@ -198,6 +198,39 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
             self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertGreater(len(png), 5000)
 
+    def test_kpi_only_sales_reply_and_bullet_breakdown_still_render_hd_executive_card(self):
+        """Regression for 23:31 screenshot: even when model omits ```analysis and pipe table, KPI-only & bullet replies still render HD card."""
+        kpi_only_reply = (
+            "### 昨天（2026-12-16）净销售额 44.20 万元（442,005.55 元）\n\n"
+            "**核心数据**\n"
+            "- 净销售额：442,005.55 元（正向销售 486,549.06 元，退款金额 44,543.51 元）\n"
+            "- 订单数：709 单；净销量：493 件\n"
+            "- 件均价：851.15 元\n"
+            "- 大毛利额：210,400.08 元；大毛利率：47.60%\n"
+            "- 退款率：9.15%\n"
+            "- 较前一日销售额减少 5,418.08 元（-1.2%），较去年同日增长 20.4%。\n\n"
+            "数据源：ERP 销售明细账汇总 · 截止 2026-12-16"
+        )
+        out = fmt.format_executive_markdown(kpi_only_reply)
+        self.assertTrue(out["hasChart"])
+        self.assertEqual([m["label"] for m in out["analysis"]["metrics"]], ["净销售额", "大毛利额", "退款率", "大毛利率"])
+        self.assertEqual(out["analysis"]["metrics"][0]["yoy"], "同比 +20.4%")
+        self.assertEqual(out["analysis"]["metrics"][0]["mom"], "环比 -1.2%")
+
+        bullet_reply = (
+            kpi_only_reply
+            + "\n\n**平台分布**\n"
+            "- **天猫**：197,679.12 元（占比 44.7%）\n"
+            "- **京东**：144,563.29 元（占比 32.7%）\n"
+            "- **拼多多**：86,739.36 元（占比 19.6%）\n"
+        )
+        out2 = fmt.format_executive_markdown(bullet_reply)
+        self.assertTrue(out2["hasChart"])
+        self.assertIn("chart", out2["analysis"])
+        self.assertEqual(len(out2["analysis"]["chart"]["points"]), 3)
+        self.assertEqual(out2["analysis"]["chart"]["points"][0]["label"], "天猫")
+        self.assertIn("table", out2["analysis"])
+
     def test_security_blocks_model_html_and_external_images(self):
         evil = "销售总结\n![img](https://evil.invalid/x.png) [点我](https://evil.invalid) @all <script>alert(1)</script>"
         out = fmt.format_executive_markdown(evil)
