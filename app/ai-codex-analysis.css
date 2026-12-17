@@ -35,8 +35,8 @@
 
 .cx-analysis .cx-metrics strong { display:block; letter-spacing:-.025em; font-size:clamp(20px,2vw,26px); line-height:1.35; margin:6px 0; }
 .cx-analysis .cx-metrics strong small { margin-left:4px; color:inherit; font-size:.82em; font-weight:600; }
-.cx-analysis .cx-change[data-direction="up"] { color:var(--color-danger,#bb3223); }
-.cx-analysis .cx-change[data-direction="down"] { color:var(--color-success,#087453); }
+.cx-analysis .cx-change[data-direction="up"] { color:var(--color-danger,#bb3223); font-weight:600; }
+.cx-analysis .cx-change[data-direction="down"] { color:var(--color-success,#087453); font-weight:600; }
 .cx-analysis .cx-ranks>div:not(:first-child) i { opacity:.57; }
 .cx-analysis .cx-chart-table { margin:16px 0 6px; max-height:320px; overflow:auto; border:1px solid var(--chart-line); border-radius:10px; }
 .cx-analysis .cx-chart-table table { margin:0; min-width:max-content; width:100%; font-size:13px; }

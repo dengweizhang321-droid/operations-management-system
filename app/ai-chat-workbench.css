@@ -63,6 +63,12 @@
 .ai-workbench-table th,.ai-workbench-table td { padding:10px 12px; border-bottom:1px solid #e9eeeb; line-height:1.8; }
 .ai-workbench-table th { background:#f4f7f5; font-weight:500; color:#698271; }
 .ai-workbench-table tr:last-child td { border-bottom:0; }
+.ai-delta-badge { display:inline-flex; align-items:center; gap:2px; padding:1px 6px; border-radius:999px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.ai-delta-badge[data-direction="up"] { color:var(--color-danger,#bb3223); background:rgba(187,50,35,.08); }
+.ai-delta-badge[data-direction="down"] { color:var(--color-success,#087453); background:rgba(8,116,83,.08); }
+.ai-delta-badge[data-direction="flat"] { color:var(--color-text-secondary,#667c75); background:rgba(102,124,117,.08); }
+.ai-delta-badge[data-direction="up"][data-arrow="1"]::before { content:"↑"; font-size:.9em; }
+.ai-delta-badge[data-direction="down"][data-arrow="1"]::before { content:"↓"; font-size:.9em; }
 .ai-workbench-markdown blockquote { border-left:2px solid #cdded2; margin:20px 0; padding:2px 14px; background:#f8faf9; color:#7b8e82; font-size:12px; }
 .ai-workbench-markdown pre { padding:17px; border:1px solid #dfe9e2; background:#f5f7f6; border-radius:7px; overflow:auto; font-size:12px; }
 .ai-workbench-markdown code { font-family:var(--font-family-mono,Consolas,monospace); background:#eef4f0; color:#396149; border-radius:3px; padding:2px 4px; font-size:.92em; }

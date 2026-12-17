@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useRef, useState, type ReactNode } from "react";
+import { createContext, isValidElement, cloneElement, memo, useContext, useRef, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
@@ -9,8 +9,92 @@ import type { Root } from "mdast";
 import { Analysis, AnalysisQuestion, type AnalysisOptions } from "./ai-codex-analysis";
 import { fromTable, parseAnalysisBlock, type Data } from "@/lib/ai/codex-analysis";
 import { visibleAiMarkdown } from "@/lib/ai/stream-markdown";
+import { highlightTableChangeText, isChangeLabel } from "@/lib/ai/table-change-highlight";
 import { buildExcelWorkbookBytes } from "@/lib/ai/ux-helpers";
 import type { CanvasPayload } from "./ai-artifact-canvas";
+
+type HastNode = { type?: string; tagName?: string; value?: string; children?: HastNode[] };
+type TableMeta = { headers: string[] };
+type RowMeta = { rowLabel: string; cellIndexes: WeakMap<object, number> };
+
+const TableMetaContext = createContext<TableMeta>({ headers: [] });
+const RowMetaContext = createContext<RowMeta>({ rowLabel: "", cellIndexes: new WeakMap() });
+
+function hastText(node?: HastNode): string {
+  if (!node) return "";
+  if (node.type === "text" && typeof node.value === "string") return node.value;
+  if (Array.isArray(node.children)) return node.children.map(hastText).join("");
+  return "";
+}
+
+function extractHastHeaders(tableNode?: HastNode): string[] {
+  if (!tableNode?.children) return [];
+  const thead = tableNode.children.find((child) => child.type === "element" && child.tagName === "thead");
+  const headerRow = thead?.children?.find((child) => child.type === "element" && child.tagName === "tr");
+  if (!headerRow?.children) return [];
+  return headerRow.children
+    .filter((child) => child.type === "element" && (child.tagName === "th" || child.tagName === "td"))
+    .map((cell) => hastText(cell).replace(/\s+/g, " ").trim());
+}
+
+function extractHastRowMeta(trNode?: HastNode): RowMeta {
+  const cellIndexes = new WeakMap<object, number>();
+  let rowLabel = "";
+  if (trNode?.children) {
+    let idx = 0;
+    for (const child of trNode.children) {
+      if (child.type === "element" && (child.tagName === "td" || child.tagName === "th")) {
+        if (idx === 0) rowLabel = hastText(child).replace(/\s+/g, " ").trim();
+        cellIndexes.set(child, idx);
+        idx += 1;
+      }
+    }
+  }
+  return { rowLabel, cellIndexes };
+}
+
+function renderHighlightedCell(children: ReactNode, inChangeContext: boolean): ReactNode {
+  if (typeof children === "string") {
+    const segments = highlightTableChangeText(children, { inChangeContext });
+    if (!segments) return children;
+    return segments.map((seg, idx) =>
+      seg.direction ? (
+        <span
+          key={idx}
+          className="ai-delta-badge"
+          data-direction={seg.direction}
+          data-arrow={seg.hasArrow || seg.direction === "flat" ? "0" : "1"}
+        >
+          {seg.text}
+        </span>
+      ) : (
+        seg.text
+      ),
+    );
+  }
+  if (Array.isArray(children)) {
+    return children.map((child, idx) => {
+      const rendered = renderHighlightedCell(child, inChangeContext);
+      return isValidElement(rendered) ? cloneElement(rendered, { key: rendered.key ?? idx }) : rendered;
+    });
+  }
+  if (isValidElement<{ children?: ReactNode }>(children) && children.props.children !== undefined) {
+    const tag = typeof children.type === "string" ? children.type : "";
+    if (tag === "code" || tag === "a") return children;
+    const next = renderHighlightedCell(children.props.children, inChangeContext);
+    return next === children.props.children ? children : cloneElement(children, undefined, next);
+  }
+  return children;
+}
+
+function HighlightedTd({ children, node, ...rest }: { children?: ReactNode; node?: unknown } & Record<string, unknown>) {
+  const { headers } = useContext(TableMetaContext);
+  const { rowLabel, cellIndexes } = useContext(RowMetaContext);
+  const colIdx = node && typeof node === "object" ? cellIndexes.get(node) : undefined;
+  const header = colIdx !== undefined ? headers[colIdx] ?? "" : "";
+  const inChangeContext = isChangeLabel(header) || (colIdx !== undefined && colIdx > 0 && isChangeLabel(rowLabel));
+  return <td {...rest}>{renderHighlightedCell(children, inChangeContext)}</td>;
+}
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -211,11 +295,19 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
             const end = node?.position?.end.offset;
             const data = ready && start != null && end != null && !summary.hasChart
               ? fromTable(content.slice(start,end)) : null;
+            const headers = extractHastHeaders(node as unknown as HastNode | undefined);
             return <>
               {data && <Analysis data={blocks.size ? {...data, metrics:[]} : data} {...analysis} originalTable/>}
-              <TableBlock expand={expandTables && !partial} onOpenCanvas={!partial ? onOpenTableCanvas : undefined}>{children}</TableBlock>
+              <TableMetaContext.Provider value={{ headers }}>
+                <TableBlock expand={expandTables && !partial} onOpenCanvas={!partial ? onOpenTableCanvas : undefined}>{children}</TableBlock>
+              </TableMetaContext.Provider>
             </>;
           },
+          tr: ({ children, node }) => {
+            const rowMeta = extractHastRowMeta(node as unknown as HastNode | undefined);
+            return <RowMetaContext.Provider value={rowMeta}><tr>{children}</tr></RowMetaContext.Provider>;
+          },
+          td: ({ children, node, ...rest }) => <HighlightedTd node={node} {...rest}>{children}</HighlightedTd>,
           pre: ({ children, node }) => {
             const first = Array.isArray(children) ? children[0] : children;
             if (first && typeof first === "object" && "props" in first) {
