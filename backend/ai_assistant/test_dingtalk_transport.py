@@ -190,11 +190,12 @@ class DingTalkTransportTests(SimpleTestCase):
         first_failure = transport.ProviderTransportError(stage="connect", reason="unavailable")
 
         def query(url, *args, **kwargs):
-            if "1.1.1.1" in url:
+            if "1.12.12.12" in url:
                 clock[0] += 5.0
                 raise first_failure
             return dns_answer(1, "8.8.4.4")
 
+        transport.clear_doh_cache()
         with patch.object(
             transport.time, "monotonic", side_effect=lambda: clock[0]
         ), patch.object(
@@ -208,8 +209,8 @@ class DingTalkTransportTests(SimpleTestCase):
         # The first attempt must go to the primary pinned resolver and the
         # second (fallback) attempt to the next one in order; a bug that
         # starves the fallback window would never reach this second call.
-        self.assertTrue(dns.call_args_list[0].args[0].startswith("https://1.1.1.1/dns-query?"))
-        self.assertTrue(dns.call_args_list[1].args[0].startswith("https://1.12.12.12/dns-query?"))
+        self.assertTrue(dns.call_args_list[0].args[0].startswith("https://1.12.12.12/dns-query?"))
+        self.assertTrue(dns.call_args_list[1].args[0].startswith("https://1.1.1.1/dns-query?"))
 
     def test_post_upload_revocation_and_bad_receipt_never_fall_back_to_separate_messages(self):
         session=SimpleNamespace(sender_id="bound-staff",conversation_type="1",external_conversation_id="group")

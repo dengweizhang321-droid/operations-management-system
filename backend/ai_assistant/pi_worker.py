@@ -1975,6 +1975,7 @@ def perform(op, stopped=None):
         if finish_unstarted_compact(op): return
         result = accepted
         aborted = False
+        fast_poll_until = time.monotonic() + 2.5
         while not stopped.is_set():
             current = PiOperation.objects.get(pk=op.pk)
             if finish_unstarted_compact(op): return
@@ -2045,6 +2046,8 @@ def perform(op, stopped=None):
                 settled = ingest(op, result) or handled(result) or settled
                 aborted = True
             elif not current.cancel_requested:
+                if result.get("pendingGatewayRequests"):
+                    fast_poll_until = max(fast_poll_until, time.monotonic() + 1.5)
                 bridge(op, result, engine=engine, concurrency=concurrency)
                 # Batch 2 item 2: a worker thread's own exception (anything
                 # pi_gateway.execute() or runner_dispatch() itself raised
@@ -2121,7 +2124,9 @@ def perform(op, stopped=None):
             if result.get("status") == "unknown":
                 raise AiError("PiRunner 执行结果未知", "pi_runner_unknown", 503)
             settled = ingest(op, result) or handled(result) or (op.kind == "workspace:compact" and result.get("status") in {"settled", "handled", "failed", "aborted"}) or settled
-            stopped.wait(.5)
+            if result.get("events") or result.get("pendingGatewayRequests"):
+                fast_poll_until = max(fast_poll_until, time.monotonic() + 1.5)
+            stopped.wait(0.05 if time.monotonic() < fast_poll_until else 0.35)
         freeze(op, "pi_worker_stopped")
     except Exception as error:
         if getattr(error, "code", "") == "pi_compact_create_rejected" and op.kind == "workspace:compact":
@@ -2416,7 +2421,7 @@ def main():
                     running_prewarms[prewarm.id] = worker
                     worker.start()
                     continue
-            stopped.wait(.5)
+            stopped.wait(.15)
     except KeyboardInterrupt:
         stopped.set()
     finally:

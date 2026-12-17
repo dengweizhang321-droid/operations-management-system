@@ -40,6 +40,8 @@ def dns_answer(kind, *ips):
 @override_settings(DJANGO_ENVIRONMENT="production")
 class ModelDnsTests(SimpleTestCase):
     def setUp(self):
+        transport.clear_doh_cache()
+        self.addCleanup(transport.clear_doh_cache)
         self.env = patch.dict(
             "os.environ", {"AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST": f"https://{HOST}"}
         )
@@ -63,11 +65,11 @@ class ModelDnsTests(SimpleTestCase):
         )
         dns.assert_called_once()
         for call in dns.call_args_list:
-            self.assertTrue(call.args[0].startswith("https://1.1.1.1/dns-query?"))
+            self.assertTrue(call.args[0].startswith("https://1.12.12.12/dns-query?"))
             self.assertIsNone(call.args[1])
             self.assertEqual(call.args[2], {"Accept": "application/dns-json"})
             self.assertEqual(call.kwargs["method"], "GET")
-            self.assertEqual(call.kwargs["fixed_addresses"][0][4], ("1.1.1.1", 443))
+            self.assertEqual(call.kwargs["fixed_addresses"][0][4], ("1.12.12.12", 443))
             self.assertLessEqual(call.kwargs["timeout"], 5)
 
     def test_public_dns_does_not_use_recovery(self):
@@ -211,7 +213,7 @@ class ModelDnsTests(SimpleTestCase):
         self.assertEqual(system_dns.call_count, 1)
         self.assertEqual(
             [call.args[0] for call in sock.connect.call_args_list],
-            [("1.1.1.1", 443), ("8.8.4.4", 443)],
+            [("1.12.12.12", 443), ("8.8.4.4", 443)],
         )
         self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], HOST)
         for conn in connections[:1]:
@@ -336,8 +338,8 @@ class ModelDnsTests(SimpleTestCase):
         self.assertEqual(
             [doh_cf_sock.connect.call_args, model_cf_sock.connect.call_args,
              doh_tx_sock.connect.call_args, model_tx_sock.connect.call_args],
-            [((("1.1.1.1", 443),),), ((("161.117.70.119", 443),),),
-             ((("1.12.12.12", 443),),), ((("106.11.23.24", 443),),)],
+            [((("1.12.12.12", 443),),), ((("161.117.70.119", 443),),),
+             ((("1.1.1.1", 443),),), ((("106.11.23.24", 443),),)],
         )
         model_connection.request.assert_called_once()
 
@@ -366,8 +368,8 @@ class ModelDnsTests(SimpleTestCase):
         self.assertEqual(
             [sock.connect.call_args for sock in
              (doh_cf_sock, model_cf_sock, doh_tx_sock, model_tx_sock)],
-            [((("1.1.1.1", 443),),), ((("161.117.107.66", 443),),),
-             ((("1.12.12.12", 443),),), ((("106.11.23.24", 443),),)],
+            [((("1.12.12.12", 443),),), ((("161.117.107.66", 443),),),
+             ((("1.1.1.1", 443),),), ((("106.11.23.24", 443),),)],
         )
         model_connection.request.assert_called_once()
 
@@ -393,8 +395,8 @@ class ModelDnsTests(SimpleTestCase):
         self.assertEqual(
             [sock.connect.call_args for sock in
              (doh_cf_sock_1, model_bad_sock, doh_tx_sock, doh_cf_sock_2, model_good_sock)],
-            [((("1.1.1.1", 443),),), ((("161.117.107.66", 443),),),
-             ((("1.12.12.12", 443),),), ((("1.1.1.1", 443),),),
+            [((("1.12.12.12", 443),),), ((("161.117.107.66", 443),),),
+             ((("1.1.1.1", 443),),), ((("1.12.12.12", 443),),),
              ((("47.246.137.199", 443),),)],
         )
 
@@ -411,12 +413,13 @@ class ModelDnsTests(SimpleTestCase):
         def query(url, *args, **kwargs):
             urls.append(url)
             timeouts.append(kwargs["timeout"])
-            if ("1.12.12.12" if exclude else "1.1.1.1") in url:
+            if ("1.1.1.1" if exclude else "1.12.12.12") in url:
                 clock[0] += 5.0
                 raise transport.ProviderTransportError(stage="connect", reason="unavailable")
             return dns_answer(1, "47.246.137.199" if exclude else "106.11.23.24")
 
         for exclude in (frozenset({"161.117.107.66"}), frozenset()):
+            transport.clear_doh_cache()
             urls.clear()
             timeouts.clear()
             clock[0] = 100.0
@@ -430,15 +433,15 @@ class ModelDnsTests(SimpleTestCase):
                 [row[4][0] for row in result],
                 ["47.246.137.199" if exclude else "106.11.23.24"],
             )
-            first, second = ("1.12.12.12", "1.1.1.1") if exclude else ("1.1.1.1", "1.12.12.12")
+            first, second = ("1.1.1.1", "1.12.12.12") if exclude else ("1.12.12.12", "1.1.1.1")
             self.assertTrue(urls[0].startswith(f"https://{first}/dns-query?"))
             self.assertTrue(urls[1].startswith(f"https://{second}/dns-query?"))
             self.assertEqual(timeouts, [5, 3])
 
     def test_reresolution_slow_all_excluded_answer_leaves_last_resort_the_bounded_window(self):
-        # Re-resolution: tx is asked first with the shared budget and answers
+        # Re-resolution: secondary (1.1.1.1) is asked first with the shared budget and answers
         # slowly (4.5s) with only an address that is already excluded, so it
-        # lands in skip_resolvers and _recovery_answer runs again. cf, asked
+        # lands in skip_resolvers and _recovery_answer runs again. primary (1.12.12.12), asked
         # last, must get the bounded fallback window min(3, 5 + 3 - 4.5, ...)
         # = 3, not the 0.5s left of the shared budget. Pins the
         # `not skip_resolvers` half of the shared-budget condition.
@@ -449,7 +452,7 @@ class ModelDnsTests(SimpleTestCase):
         def query(url, *args, **kwargs):
             urls.append(url)
             timeouts.append(kwargs["timeout"])
-            if "1.12.12.12" in url:
+            if "1.1.1.1" in url:
                 clock[0] += 4.5
                 return dns_answer(1, "161.117.107.66")
             return dns_answer(1, "47.246.137.199")
@@ -462,9 +465,30 @@ class ModelDnsTests(SimpleTestCase):
             )
         self.assertEqual([row[4][0] for row in result], ["47.246.137.199"])
         self.assertEqual(len(urls), 2)
-        self.assertTrue(urls[0].startswith("https://1.12.12.12/dns-query?"))
-        self.assertTrue(urls[1].startswith("https://1.1.1.1/dns-query?"))
+        self.assertTrue(urls[0].startswith("https://1.1.1.1/dns-query?"))
+        self.assertTrue(urls[1].startswith("https://1.12.12.12/dns-query?"))
         self.assertEqual(timeouts, [5, 3])
+
+    def test_doh_cache_reuses_within_ttl_and_invalidates_on_exclude(self):
+        clock = [1000.0]
+        with patch.object(transport.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+            transport, "_bounded_json", side_effect=[dns_answer(1, "8.8.4.4"), dns_answer(1, "8.8.8.8"), dns_answer(1, "9.9.9.9")]
+        ) as dns:
+            first = transport.public_model_addresses(URL, addresses("198.18.0.9"), 60)
+            clock[0] += 30.0
+            second = transport.public_model_addresses(URL, addresses("198.18.0.9"), 60)
+            self.assertEqual([row[4][0] for row in first], ["8.8.4.4"])
+            self.assertEqual([row[4][0] for row in second], ["8.8.4.4"])
+            self.assertEqual(dns.call_count, 1)
+            # Exclude invalidates cached IP and re-resolves immediately.
+            third = transport.public_model_addresses(URL, addresses("198.18.0.9"), 60, exclude=frozenset({"8.8.4.4"}))
+            self.assertEqual([row[4][0] for row in third], ["8.8.8.8"])
+            self.assertEqual(dns.call_count, 2)
+            # After TTL expiration, re-resolves fresh.
+            clock[0] += transport._DOH_CACHE_TTL_SECONDS + 1.0
+            fourth = transport.public_model_addresses(URL, addresses("198.18.0.9"), 60)
+            self.assertEqual([row[4][0] for row in fourth], ["9.9.9.9"])
+            self.assertEqual(dns.call_count, 3)
 
     def test_multiple_addresses_first_fails_second_succeeds(self):
         # opencode.ai answers 4 IPs for one A query; only the first is

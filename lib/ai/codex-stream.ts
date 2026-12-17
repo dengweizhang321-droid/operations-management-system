@@ -73,17 +73,20 @@ export async function codexStream(request: Request, principal: AppPrincipal, url
     if (request.signal.aborted) throw busy();
     // Authorize before writing response headers so HTTP errors remain actionable.
     let first: Page | undefined = await read();
+    let lastHadItems = first.items.length > 0 || first.hasMore;
     const {epoch, generation} = first.session;
     const stream = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
           if (!first) {
-            const wait = lastRead + 250 - Date.now();
+            const cadence = lastHadItems ? 120 : 250;
+            const wait = lastRead + cadence - Date.now();
             if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
           }
           if (released) { controller.close(); return; }
           const page = first ?? await read();
           first = undefined;
+          lastHadItems = page.items.length > 0 || page.hasMore;
           if (released) { controller.close(); return; }
           if (page.session.epoch !== epoch || page.session.generation !== generation) {
             controller.enqueue(encoder.encode('data: {"status":409}\n\n'));
@@ -93,7 +96,7 @@ export async function codexStream(request: Request, principal: AppPrincipal, url
           }
           query.set("after", String(page.after));
           controller.enqueue(encoder.encode(`id: ${page.after}\ndata: ${JSON.stringify(page)}\n\n`));
-          if (count >= 32 || Date.now() - started >= 7750 || (!page.hasMore && !page.session.activeOperationId)) {
+          if (count >= 60 || Date.now() - started >= 7750 || (!page.hasMore && !page.session.activeOperationId)) {
             controller.close();
             release();
           }

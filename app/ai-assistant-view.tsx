@@ -1201,10 +1201,14 @@ function AiAssistantView({
     setLiveAnswer({ prompt: displayPrompt, images: previewImages, content: "", stage: "正在连接", tools: [], toolSteps: [] });
     let deltaBuffer = "";
     let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+    let hasFlushedDelta = false;
     const flushDelta = () => {
       clearTimeout(deltaTimer); deltaTimer = undefined;
       const content = deltaBuffer; deltaBuffer = "";
-      if (content && mountedRef.current) setLiveAnswer(current => current ? { ...current, content: (current.content + content).slice(0, MAX_AI_REPLY_CHARACTERS) } : null);
+      if (content && mountedRef.current) {
+        hasFlushedDelta = true;
+        setLiveAnswer(current => current ? { ...current, content: (current.content + content).slice(0, MAX_AI_REPLY_CHARACTERS) } : null);
+      }
     };
     try {
       const response = await fetch("/api/ai/chat", {
@@ -1218,10 +1222,14 @@ function AiAssistantView({
           if (!mountedRef.current || stopWasRequested()) return;
           if (event === "delta") {
             deltaBuffer += value.content as string;
-            if (!deltaTimer) deltaTimer = setTimeout(flushDelta, 80);
+            if (!hasFlushedDelta) {
+              flushDelta();
+            } else if (!deltaTimer) {
+              deltaTimer = setTimeout(flushDelta, 32);
+            }
             return;
           }
-          if (event === "reset") { clearTimeout(deltaTimer); deltaTimer = undefined; deltaBuffer = ""; }
+          if (event === "reset") { clearTimeout(deltaTimer); deltaTimer = undefined; deltaBuffer = ""; hasFlushedDelta = false; }
           else { flushDelta(); }
           setLiveAnswer(current => {
             if (!current) return current;

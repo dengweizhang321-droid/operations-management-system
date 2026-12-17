@@ -15,6 +15,8 @@ from .test_transport import HOST, URL, addresses, dns_answer
 @override_settings(DJANGO_ENVIRONMENT="production")
 class DnsPhaseTests(SimpleTestCase):
     def setUp(self):
+        transport.clear_doh_cache()
+        self.addCleanup(transport.clear_doh_cache)
         self.enterContext(patch.dict("os.environ", {"AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST": f"https://{HOST}"}))
 
     def wire(self, value=None):

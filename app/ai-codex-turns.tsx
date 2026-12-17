@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { piLiveText } from "@/lib/ai/pi-live-text";
+import { useProgressiveStreamText } from "@/lib/ai/stream-reveal";
 import { CodexCheckpoints, providerFailure } from "./ai-codex-checkpoints";
 import { Icon } from "./ai-composer-controls";
 import AiMarkdown, { type CodexLinks } from "./ai-markdown";
@@ -310,6 +311,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
     operation?.updatedAt ?? events.at(-1)?.createdAt) : "";
   const live = useMemo(() => piLiveText(events, turn.id, {clearOnUnboundAnswer:true}), [events, turn.id]);
   const preview = pending && /^任务计划[：:]?\s*\n- \[/.test(live) ? "" : live;
+  const smoothPreview = useProgressiveStreamText(preview, pending);
   const user = events.filter(e => e.type === "user_message");
   const replies = entries.filter(({event}) => event.type === "assistant_message");
   const final = settled ? replies.filter(({event}) => event.data.phase === "final_answer").at(-1)?.event : undefined;
@@ -409,8 +411,8 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
             pending={pending} settled={settled} stopped={stopped} duration={duration} plan={plan}
             complete={complete} failed={failedSteps} /> : null;
         })}
-        {preview && <div aria-live="polite" className="cx-live">
-          <AiMarkdown codex={links} content={preview} partial={pending} analysis={CODEX_LIVE_ANALYSIS}/>
+        {smoothPreview && <div aria-live="polite" className="cx-live">
+          <AiMarkdown codex={links} content={smoothPreview} partial={pending} analysis={CODEX_LIVE_ANALYSIS}/>
           {pending && <span className="ai-workbench-cursor"/>}
           {!pending && <small>未确认完整的输出</small>}
         </div>}

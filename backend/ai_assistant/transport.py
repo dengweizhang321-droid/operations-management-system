@@ -43,11 +43,39 @@ _dns_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ai-dns")
 _dns_slots = BoundedSemaphore(8)
 _dns_slot_wait_seconds = 3
 _synthetic_network = ipaddress.ip_network("198.18.0.0/15")
-# Pinned public DoH resolvers, tried in order. Each must answer the same
-# RFC 8427 JSON shape this module validates; resolvers that return a bare
-# Question object instead of a list are not interchangeable here.
-_doh_resolvers = (("1.1.1.1", "/dns-query"), ("1.12.12.12", "/dns-query"))
+# Pinned public DoH resolvers, tried in order. Domestic low-latency 1.12.12.12
+# is preferred first (~70ms vs ~1.1s to 1.1.1.1 on Mac Fake-IP setups) while
+# 1.1.1.1 stays the immediate fallback. Each must answer the same RFC 8427 JSON
+# shape this module validates; resolvers that return a bare Question object
+# instead of a list are not interchangeable here.
+_doh_resolvers = (("1.12.12.12", "/dns-query"), ("1.1.1.1", "/dns-query"))
 _fallback_resolver_budget = 3
+_DOH_CACHE_TTL_SECONDS = 180.0
+_DOH_CACHE_MAX_ENTRIES = 64
+_doh_cache_lock = Lock()
+_doh_cache = {}
+_REAL_CREATE_DEFAULT_CONTEXT = ssl.create_default_context
+_ssl_context_lock = Lock()
+_default_ssl_context = None
+
+
+def clear_doh_cache():
+    with _doh_cache_lock:
+        _doh_cache.clear()
+
+
+def _get_ssl_context():
+    """Reuse one read-only SSLContext so CA certs load once and TLS 1.3 tickets resume."""
+    global _default_ssl_context
+    if ssl.create_default_context is not _REAL_CREATE_DEFAULT_CONTEXT:
+        return ssl.create_default_context()
+    ctx = _default_ssl_context
+    if ctx is not None:
+        return ctx
+    with _ssl_context_lock:
+        if _default_ssl_context is None:
+            _default_ssl_context = _REAL_CREATE_DEFAULT_CONTEXT()
+        return _default_ssl_context
 
 
 class ProviderTransportError(AiError):
@@ -474,6 +502,20 @@ def _public_addresses(url, addresses, timeout, origin_guard, *, exclude=frozense
         raise AiError("禁止非公网模型地址", "access_denied", 403)
     started = time.monotonic()
     budget = min(5, timeout)
+    if budget <= 0:
+        raise ProviderTransportError(stage="dns_recovery", reason="timeout")
+    cache_key = (host.lower(), parts.port or 443)
+    if exclude:
+        with _doh_cache_lock:
+            _doh_cache.pop(cache_key, None)
+    else:
+        with _doh_cache_lock:
+            cached = _doh_cache.get(cache_key)
+            if cached is not None:
+                expires_at, cached_addrs = cached
+                if expires_at > started:
+                    return list(cached_addrs)
+                _doh_cache.pop(cache_key, None)
     result = []
     skip_resolvers = set()
     for record_type in (1, 28):
@@ -557,6 +599,16 @@ def _public_addresses(url, addresses, timeout, origin_guard, *, exclude=frozense
             break
     if not result or len(result) > 32:
         raise ProviderTransportError(stage="dns_recovery", reason="no_addresses")
+    now = time.monotonic()
+    with _doh_cache_lock:
+        if len(_doh_cache) >= _DOH_CACHE_MAX_ENTRIES and cache_key not in _doh_cache:
+            expired = [key for key, (exp, _) in _doh_cache.items() if exp <= now]
+            for key in expired:
+                _doh_cache.pop(key, None)
+            if len(_doh_cache) >= _DOH_CACHE_MAX_ENTRIES:
+                oldest = min(_doh_cache.items(), key=lambda item: item[1][0])[0]
+                _doh_cache.pop(oldest, None)
+        _doh_cache[cache_key] = (now + _DOH_CACHE_TTL_SECONDS, tuple(result))
     return result
 
 
@@ -718,7 +770,7 @@ def _request_json(
                     phase = "tls"
                     timer.advance(phase)
                     bounded_socket()
-                    sock = ssl.create_default_context().wrap_socket(
+                    sock = _get_ssl_context().wrap_socket(
                         sock, server_hostname=host, do_handshake_on_connect=False
                     )
                     bounded_socket()

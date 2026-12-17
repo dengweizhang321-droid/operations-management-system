@@ -23,6 +23,7 @@ import type { CanvasPayload } from "./ai-artifact-canvas";
 import type { AnalysisOptions } from "./ai-codex-analysis";
 import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import { detectMemoryRiskHint, saveSchedulePrefillDraft } from "@/lib/ai/ux-helpers";
+import { useProgressiveStreamText } from "@/lib/ai/stream-reveal";
 
 const MarkdownContent = lazy(() => import("./ai-markdown"));
 const ArtifactCanvas = lazy(() => import("./ai-artifact-canvas"));
@@ -348,6 +349,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const lastMessage = visible.at(-1);
   const latestGuidance = executionSelection(visible.filter(m => m.role === "assistant").at(-1)?.execution?.guidance, "rules");
   const showPendingPrompt = lastMessage?.role !== "user" || lastMessage.content !== props.liveAnswer?.prompt;
+  const liveStreamContent = useProgressiveStreamText(props.liveAnswer?.content ?? "", Boolean(props.liveAnswer && props.sending));
   const canAttach = Boolean(props.canChat && !activeSend && !props.recoveryBlocked && (props.onAddImages || props.onAddDocuments));
   const canSend = props.canChat && !props.busy && !activeSend && !props.recoveryBlocked && !(props.contextError && props.context) && (!!props.draft.trim() || images.length > 0 || documents.length > 0);
   function routeIncomingFiles(files: File[]) {
@@ -902,7 +904,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               {!!props.liveAnswer.images?.length && <div className="ai-message-image-grid">
                 {props.liveAnswer.images.map((img, idx) => <button key={`${img.name}-${idx}`} type="button" className="ai-message-image-card" onClick={() => setPreviewImage({ name: img.name, url: img.previewUrl })}><img src={img.previewUrl} alt={img.name} /><span>{img.name}</span></button>)}
               </div>}
-              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={props.liveAnswer.content} partial analysis={liveAnalysis} />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
+              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={liveStreamContent} partial analysis={liveAnalysis} />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
           </div>
         </div>
         {attachInputs}

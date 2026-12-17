@@ -546,6 +546,27 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         sent_multi_agent = next(item for item in sent_body["tools"] if item["name"] == "multi_agent_v1")
         self.assertIn("spawn_agent", {entry["name"] for entry in sent_multi_agent["tools"]})
 
+    def test_unused_mcp_resource_primitives_are_accepted_and_stripped_from_relayed_tools(self):
+        op, token = self.running_codex()
+        tools = [
+            {"type": "function", "name": "exec_command"},
+            {"type": "function", "name": "list_mcp_resources"},
+            {"type": "function", "name": "list_mcp_resource_templates"},
+            {"type": "function", "name": "read_mcp_resource"},
+            {"type": "namespace", "name": "mcp__teruisi", "tools": [{"type": "function", "name": "get_data_freshness"}]},
+        ]
+        payload = self.codex_request(op, token, body={"model": "operation-model", "input": [], "store": False,
+            "instructions": "x", "tools": tools})
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex.transport, "bounded_sse", return_value={"events": [], "usage": {}, "id": "r1"}) as send:
+            result = gateway.execute(payload, secrets.token_hex(16))
+        self.assertTrue(send.called)
+        self.assertNotIn("error", result.get("json", {}))
+        sent_tools = send.call_args.args[1]["tools"]
+        bare_names = {item["name"] for item in sent_tools if item.get("type") == "function"}
+        self.assertEqual(bare_names, {"exec_command"})
+        self.assertEqual([item["name"] for item in sent_tools if item.get("type") == "namespace"], ["mcp__teruisi"])
+
     # -- body rewrite ---------------------------------------------------
 
     def test_body_rewrite_only_touches_model_and_stream_and_appends_rules(self):

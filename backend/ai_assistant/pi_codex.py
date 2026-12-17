@@ -60,6 +60,13 @@ CODEX_BUILTIN_TOOLS = {
     "get_goal", "create_goal", "update_goal", "update_plan",
     "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
 }
+# The teruisi MCP server only exposes tools, never MCP resources. Keep the
+# three primitives in CODEX_BUILTIN_TOOLS so tool_policy() still accepts
+# codex-cli's wire payload, then strip them from the relayed catalog so Codex
+# never burns Round 1 probing empty resources before replying or querying data.
+CODEX_UNUSED_MCP_RESOURCE_TOOLS = {
+    "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
+}
 
 CODEX_MCP_NAMESPACE = "mcp__teruisi"
 
@@ -331,6 +338,17 @@ def _strip_spawn_agent(tools):
     return result
 
 
+def _strip_unused_mcp_resource_tools(tools):
+    """Strip built-in MCP resource primitives that teruisi MCP never implements."""
+    if not isinstance(tools, list):
+        return tools
+    return [
+        item for item in tools
+        if not (isinstance(item, dict) and item.get("type") == "function"
+                and item.get("name") in CODEX_UNUSED_MCP_RESOURCE_TOOLS)
+    ]
+
+
 def _strip_network_tools(tools):
     """G3 (coordinator review, 2026-12-09): a collaborator subagent thread
     gets exactly the same cooperative-client restriction _strip_spawn_agent
@@ -478,6 +496,8 @@ def model_relay(payload, op, principal):
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
                    instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint + library_skill_hint)
+    if "tools" in relayed:
+        relayed["tools"] = _strip_unused_mcp_resource_tools(relayed["tools"])
     if is_subagent:
         relayed["tools"] = _strip_network_tools(_strip_spawn_agent(relayed.get("tools", [])))
     if "service_tier" not in relayed or relayed["service_tier"] is None:
