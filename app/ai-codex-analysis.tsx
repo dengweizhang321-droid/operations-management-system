@@ -386,12 +386,12 @@ export function Analysis({data, access, allowLocalExport, followUp, originalTabl
     {!!data.metrics.length && <div className="cx-metrics">{data.metrics.map((m,i) => {
       const delta = m.value !== null ? splitMetricChanges(m) : {};
       return <div key={i}>
-        <div className="cx-metric-head">
-          <span>{m.label}</span>
-          {delta.top && <Change value={delta.top}/>}
-        </div>
+        <span className="cx-metric-label">{m.label}</span>
         <strong>{display(m.value)}{m.unit && m.value !== null && <small>{m.unit}</small>}</strong>
-        {delta.bottom && <div className="cx-metric-sub"><Change value={delta.bottom}/></div>}
+        {(delta.bottom || delta.top) && <div className="cx-metric-sub">
+          {delta.bottom && <Change value={delta.bottom}/>}
+          {delta.top && <Change value={delta.top}/>}
+        </div>}
       </div>;
     })}</div>}
     {data.chart && <Plot chart={data.chart} access={access} allowLocalExport={allowLocalExport} originalTable={originalTable}/>}

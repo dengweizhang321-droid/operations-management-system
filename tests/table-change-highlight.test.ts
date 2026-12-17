@@ -90,11 +90,11 @@ test("KPI cards place MoM above the big number and YoY below it with wan-yuan un
   const html = renderToStaticMarkup(createElement(AiMarkdown, { content: block, analysis: {} }));
   assert.match(
     html,
-    /cx-metric-head.*?正向销售额.*?环比 ↑ \+7\.83%.*?<\/div><strong>48\.65<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↑ \+12\.40%/,
+    /cx-metric-label">正向销售额<\/span><strong>48\.65<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↑ \+12\.40%.*?环比 ↑ \+7\.83%/,
   );
   assert.match(
     html,
-    /cx-metric-head.*?净销售额.*?环比 ↑ \+9\.32%.*?<\/div><strong>44\.2<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↓ -1\.85%/,
+    /cx-metric-label">净销售额<\/span><strong>44\.2<small>万元<\/small><\/strong><div class="cx-metric-sub">.*?同比 ↓ -1\.85%.*?环比 ↑ \+9\.32%/,
   );
   const readable = renderAnalysisFencesToReadableMarkdown(block);
   assert.match(readable, /正向销售额：48\.65万元（环比 \+7\.83%，同比 \+12\.40%）/);
