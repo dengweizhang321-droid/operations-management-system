@@ -73,10 +73,10 @@ test("data import navigation switches real workspaces instead of rendering inert
   assert.match(importView, /type ImportTab = ModuleViewKey<"import">/);
   assert.match(importView, /const activeSection = moduleView/);
   assert.match(importView, /role="tablist" aria-label="数据导入工作区"/);
-  assert.match(importView, /onClick=\{\(\) => onModuleViewChange\("history"\)\}/);
-  assert.match(importView, /activeSection === "chains" && <ImportChainRulesView/);
+  assert.match(importView, /onClick=\{\(\) => changeImportSection\("history"\)\}/);
+  assert.doesNotMatch(importView, /activeSection === "chains"|ImportChainRulesView|链路规则/);
   assert.doesNotMatch(importView, /数据连续性|latestBySource/);
-  assert.match(importView, /activeSection === "history" && <ImportRunRecordsView/);
+  assert.match(importView, /activeSection === "history" && !queueHistory && !logisticsImport && !tmallImport && <ImportRunRecordsView/);
 });
 
 test("operational navigation and tables use the balanced density baseline", async () => {

@@ -3,7 +3,7 @@ export const AI_PAGE_CONTEXT_VERSION = 1 as const;
 export const AI_PAGE_CONTEXT_CATALOG = {
   n8n_workflows: {
     label: "自动化中心",
-    views: ["tmall", "tmall_warehouse", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics", "jd_customer_service", "jackyun"],
+    views: ["all", "tmall", "jd", "douyin", "pdd", "erp"],
     suggestedTools: ["get_automation_run_status", "search_system_data"],
   },
   dashboard: {
@@ -48,7 +48,7 @@ export const AI_PAGE_CONTEXT_CATALOG = {
   },
   import: {
     label: "数据导入",
-    views: ["files", "history", "chains"],
+    views: ["files", "history"],
     suggestedTools: ["get_data_freshness", "get_import_status", "search_system_data"],
   },
   settings: {

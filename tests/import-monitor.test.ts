@@ -102,10 +102,14 @@ test("duration leaves missing, invalid and reversed timestamps unknown", () => {
   assert.equal(importRunDuration("2026-09-10T00:00:00Z", "2026-09-10T00:01:20Z"), "1 分 20 秒");
 });
 
-test("removed continuity links normalize safely and chain links survive refresh", () => {
+test("removed continuity and chain links normalize safely while legacy automation links map to platforms", () => {
   assert.equal(normalizeShellLocation("/?module=import&view=continuity"), "/?module=import");
-  assert.equal(normalizeShellLocation("/?module=import&view=chains"), "/?module=import&view=chains");
+  assert.equal(normalizeShellLocation("/?module=import&view=chains"), "/?module=import");
   assert.equal(normalizeShellLocation("/?module=import&view=history"), "/?module=import&view=history");
+  assert.equal(normalizeShellLocation("/?module=n8n_workflows"), "/?module=n8n_workflows");
+  assert.equal(normalizeShellLocation("/?module=n8n_workflows&view=tmall_warehouse"), "/?module=n8n_workflows&view=tmall");
+  assert.equal(normalizeShellLocation("/?module=n8n_workflows&view=jd_logistics"), "/?module=n8n_workflows&view=jd");
+  assert.equal(normalizeShellLocation("/?module=n8n_workflows&view=jackyun"), "/?module=n8n_workflows&view=erp");
 });
 
 test("display catalog matches allowlisted workflow definitions without bundling operational configuration", async () => {
@@ -170,12 +174,37 @@ test("the schedule timeline is the default view and shows the 30-day unattended 
   assert.match(html, /最近 30 天自动完成率/);
 });
 
-test("clicking the import module opens the chain rules while old links keep their view", () => {
-  assert.equal(getModuleEntryView("import"), "chains");
+test("import removes duplicate chain rules while automation center groups workflows by platform", () => {
+  assert.equal(getModuleEntryView("import"), undefined);
   assert.equal(getModuleEntryView("ai"), "agents");
   assert.equal(getModuleEntryView("sales"), undefined);
-  assert.equal(getModuleSubNavItems("import")[0].view, "chains");
+  assert.deepEqual(getModuleSubNavItems("import").map((item) => item.view), ["files", "history"]);
+  assert.deepEqual(
+    getModuleSubNavItems("n8n_workflows").map((item) => [item.view, item.label]),
+    [
+      ["all", "全部"],
+      ["tmall", "天猫"],
+      ["jd", "京东"],
+      ["douyin", "抖音"],
+      ["pdd", "拼多多"],
+      ["erp", "ERP平台"],
+    ],
+  );
   assert.equal(normalizeShellLocation("/?module=import&source=jd_sku_daily"), "/?module=import&source=jd_sku_daily");
+  const emptyDouyinHtml = renderToStaticMarkup(createElement(ImportChainRulesView, {
+    currentUser: null,
+    platformFilter: "抖音",
+    platformLabel: "抖音",
+  }));
+  assert.match(emptyDouyinHtml, /「抖音」平台暂未配置自动化工作流/);
+  const erpHtml = renderToStaticMarkup(createElement(ImportChainRulesView, {
+    currentUser: null,
+    platformFilter: "ERP",
+    platformLabel: "ERP平台",
+  }));
+  assert.match(erpHtml, /ERP平台工作流/);
+  assert.match(erpHtml, /吉客云 ERP/);
+  assert.doesNotMatch(erpHtml, /志高亿玖专卖店/);
 });
 
 test("success rates never round up to 100% and reject impossible counts", () => {

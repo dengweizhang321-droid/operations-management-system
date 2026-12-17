@@ -385,7 +385,7 @@ test("亿玖 P/M 直连现行模板保持同一工作流 ID、仓库默认停用
   assert.equal(JSON.stringify(rebuilt), JSON.stringify(candidate));
 });
 
-test("自动化中心保留旧路由并使用后端链路视图", async () => {
+test("自动化中心按平台分类并使用后端任务表视图", async () => {
   const [page, navigationCatalog, view] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/shell/navigation-catalog.ts", import.meta.url), "utf8"),
@@ -395,23 +395,24 @@ test("自动化中心保留旧路由并使用后端链路视图", async () => {
   const workflowNavigation = navigationCatalog.indexOf('{ key: "n8n_workflows", label: "自动化中心"');
   const dashboardNavigation = navigationCatalog.indexOf('{ key: "dashboard", label: "BI 看板"');
   assert.ok(dashboardNavigation >= 0 && workflowNavigation >= 0);
-  assert.match(page, /n8n_workflows: \(\{ currentUser, moduleView, onModuleViewChange \}\) => <N8nWorkflowView currentUser=\{currentUser\} moduleView=/);
+  assert.match(page, /n8n_workflows: \(\{ currentUser, moduleView, onModuleViewChange, onNavigate \}\) => <N8nWorkflowView currentUser=\{currentUser\} moduleView=/);
   assert.match(view, /<ImportChainRulesView/);
-  assert.match(view, /jd-promotion-cutmeat-daily/);
-  assert.match(view, /jd-promotion-equipment-daily/);
+  assert.match(view, /aria-label="工作流分类"/);
+  assert.match(view, /ERP平台/);
   assert.doesNotMatch(view, /localhost:5678|<iframe|\.workflow\.json/);
 });
 
 test("所有角色的自动化中心均不挂载旧版执行入口", async () => {
-  const [{ createElement }, { renderToStaticMarkup }, { default: WorkflowView }] = await Promise.all([
-    import("react"), import("react-dom/server"), import("../app/n8n-workflow-view"),
+  const [{ createElement }, { renderToStaticMarkup }, { default: ImportChainRulesView }] = await Promise.all([
+    import("react"), import("react-dom/server"), import("../app/import-chain-rules-view"),
   ]);
   for (const role of ["viewer", "analyst", "operator", "admin"] as const) {
-    const html = renderToStaticMarkup(createElement(WorkflowView, {
+    const html = renderToStaticMarkup(createElement(ImportChainRulesView, {
       currentUser: { role, roleLabel: role, email: "test@example.invalid", displayName: "测试" },
-      moduleView: "tmall", onModuleViewChange: () => undefined,
+      platformFilter: "天猫",
+      platformLabel: "天猫",
     }));
-    assert.match(html, /天猫店铺数据导入/);
+    assert.match(html, /天猫工作流/);
     assert.match(html, /后端任务表/);
     assert.doesNotMatch(html, /<iframe|localhost:5678|jd-promotion-equipment-daily/);
   }

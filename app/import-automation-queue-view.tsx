@@ -96,7 +96,7 @@ type RunDetailState = {
 type Props = {
   currentUser: CurrentUser | null;
   initialFocus?: QueueJumpTarget | null;
-  onShowChains: () => void;
+  onShowChains?: () => void;
   onShowBatches: () => void;
 };
 
@@ -297,7 +297,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
           清除筛选
         </button>
       )}
-      <button type="button" className="text-button import-filter-tail" onClick={onShowChains}>← 返回链路规则</button>
+      {onShowChains && <button type="button" className="text-button import-filter-tail" onClick={onShowChains}>← 前往自动化中心</button>}
     </div>
 
     <section className="panel table-panel import-history-panel data-refresh-region" aria-busy={loading}>

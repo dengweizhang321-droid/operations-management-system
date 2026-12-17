@@ -24,18 +24,18 @@ import {
 
 const expectedViews = {
   n8n_workflows: {
-    defaultView: "jackyun",
-    views: ["jackyun", "tmall", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics"],
+    defaultView: "all",
+    views: ["all", "tmall", "jd", "douyin", "pdd", "erp"],
   },
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
   market: { defaultView: "ranking", views: ["ranking", "overview", "compare", "settings"] },
   customer_service: { defaultView: "conversations", views: ["conversations"] },
   sales: { defaultView: "overview", views: ["overview", "channel", "category", "finance", "targets"] },
-  inventory: { defaultView: "overview", views: ["overview", "age", "plan", "stale", "inbound", "guangdong"] },
+  inventory: { defaultView: "overview", views: ["overview", "age", "plan", "stale", "inbound", "tmall_warehouse", "guangdong"] },
   product: { defaultView: "overview", views: ["overview", "calculator"] },
   workflow: { defaultView: "plan", views: ["plan", "inspection", "reviews", "launch", "launch-followup", "variables"] },
-  import: { defaultView: "files", views: ["files", "history", "chains"] },
+  import: { defaultView: "files", views: ["files", "history"] },
   settings: { defaultView: "parameters", views: ["parameters", "master", "warehouses", "subdivisions", "dingtalk", "backups", "permissions"] },
   ai: { defaultView: "assistant", views: ["assistant", "agents", "memory", "space", "management", "scheduled", "configuration", "reports", "skills", "pipelines"] },
 } as const;
@@ -153,14 +153,14 @@ test("import view coexists with source and period while preserving unrelated que
     period: { kind: "calendar_month", month: "2026-08" },
   });
 
-  const next = updateModuleViewLocation(input, "import", "chains");
+  const next = updateModuleViewLocation(input, "import", "files");
   assert.equal(
     next,
-    "/console?tenant=alpha&module=import&view=chains&source=jd_sku_daily&period=calendar_month&month=2026-08#upload",
+    "/console?tenant=alpha&module=import&source=jd_sku_daily&period=calendar_month&month=2026-08#upload",
   );
   assert.deepEqual(parseShellLocation(next), {
     module: "import",
-    view: "chains",
+    view: "files",
     source: "jd_sku_daily",
     period: { kind: "calendar_month", month: "2026-08" },
   });
