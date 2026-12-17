@@ -242,6 +242,12 @@ def _colorize_inline(line: str) -> str:
     return "".join(parts)
 
 
+def _format_wan(val: float) -> tuple[str, str]:
+    if abs(val) >= 10000:
+        return f"{val / 10000:,.2f}", "万元"
+    return f"{val:,.2f}", "元"
+
+
 def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -> dict[str, Any]:
     headers = table["headers"]
     rows = table["rows"]
@@ -262,33 +268,135 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
             extra = r[val_col + 1].strip()
         points.append({"label": label, "value": num, "extra": extra})
 
-    # Extract up to 4 headline metrics from the text
-    metrics = []
-    m_net = re.search(r"净销售额[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
-    if m_net:
-        metrics.append({"label": "净销售额", "value": m_net.group(1), "unit": m_net.group(2)})
+    # Extract YoY / MoM for the primary metric
+    yoy_str = ""
     m_yoy = re.search(r"同比(?:增长|下降|上升|下滑)\s*([\d.]+%)", raw_text)
     if m_yoy:
         up = "增长" in m_yoy.group(0) or "上升" in m_yoy.group(0)
-        metrics.append({"label": "同比变化", "value": ("+" if up else "-") + m_yoy.group(1), "unit": "", "trend": "up" if up else "down"})
+        yoy_str = f"同比 {'+' if up else '-'}{m_yoy.group(1)}"
+
+    mom_str = ""
     m_mom = re.search(r"较前(?:一日|日|一天|期)[^\n]{0,48}?(增长|上升|下降|减少|下滑)\s*([\d.]+%)", raw_text)
     if m_mom:
         up = m_mom.group(1) in ("增长", "上升")
-        metrics.append({"label": "环比变化", "value": ("+" if up else "-") + m_mom.group(2), "unit": "", "trend": "up" if up else "down"})
+        mom_str = f"环比 {'+' if up else '-'}{m_mom.group(2)}"
+
+    # Build rich 4-KPI executive strip: 净销售额 / 大毛利额 / 退货(款)率 / 大毛利率
+    metrics: list[dict[str, Any]] = []
+
+    # 1. 净销售额 (with YoY + MoM right below the hero figure)
+    m_net = re.search(r"净销售额[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
+    if m_net:
+        net_val_raw = _parse_number(m_net.group(1) + m_net.group(2))
+        val_disp, unit_disp = _format_wan(net_val_raw) if net_val_raw is not None else (m_net.group(1), m_net.group(2))
+        metrics.append({
+            "label": "净销售额",
+            "value": val_disp,
+            "unit": unit_disp,
+            "yoy": yoy_str,
+            "mom": mom_str,
+        })
+
+    # 2. 大毛利额 (explicit 大毛利额 / 订单毛利, or derived from 分摊后金额 - 货品成本)
+    m_gp = re.search(r"(?:大毛利额|订单毛利)[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
+    m_cost = re.search(r"货品成本[^\d]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)?", raw_text)
+    cost_sub = ""
+    if m_cost:
+        c_num = _parse_number(m_cost.group(1) + (m_cost.group(2) or "元"))
+        if c_num is not None:
+            cv, cu = _format_wan(c_num)
+            cost_sub = f"货品成本 {cv}{cu}"
+    if m_gp:
+        gp_num = _parse_number(m_gp.group(1) + m_gp.group(2))
+        gv, gu = _format_wan(gp_num) if gp_num is not None else (m_gp.group(1), m_gp.group(2))
+        metrics.append({
+            "label": "大毛利额",
+            "value": gv,
+            "unit": gu,
+            "sub": cost_sub or "分摊后净额 - 货品成本",
+        })
+
+    # 3. 退货率 (explicit 退货率/退款率, or computed from 退款额 ÷ 正向销售金额)
+    m_ret_rate = re.search(r"(退货率|退款率)[^\d]{0,6}([\d.]+%)", raw_text)
+    m_refund = re.search(r"退款(?:额|金额)?[^\d]{0,6}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
+    m_pos = re.search(r"正向销售(?:金额|额)[^\d]{0,6}([\d,]+(?:\.\d+)?)\s*(万元|元)", raw_text)
+    refund_sub = ""
+    if m_refund:
+        r_num = _parse_number(m_refund.group(1) + m_refund.group(2))
+        if r_num is not None:
+            rv, ru = _format_wan(r_num)
+            refund_sub = f"退款 {rv}{ru}"
+    if m_ret_rate:
+        metrics.append({
+            "label": m_ret_rate.group(1),
+            "value": m_ret_rate.group(2).rstrip("%"),
+            "unit": "%",
+            "sub": refund_sub,
+        })
+    elif m_refund and m_pos:
+        r_num = _parse_number(m_refund.group(1) + m_refund.group(2))
+        p_num = _parse_number(m_pos.group(1) + m_pos.group(2))
+        if r_num is not None and p_num and p_num > 0:
+            rate_pct = f"{(r_num / p_num) * 100:.2f}"
+            metrics.append({
+                "label": "退货率（金额）",
+                "value": rate_pct,
+                "unit": "%",
+                "sub": refund_sub,
+            })
+
+    # 4. 大毛利率 (with order count / ASP as harmonious secondary caption)
     m_gm = re.search(r"大毛利率[^\d]{0,6}([\d.]+%)", raw_text)
-    if m_gm:
-        metrics.append({"label": "大毛利率", "value": m_gm.group(1), "unit": ""})
     m_ord = re.search(r"订单数[^\d]{0,6}([\d,]+)\s*单", raw_text)
-    if m_ord and len(metrics) < 4:
-        metrics.append({"label": "订单数", "value": m_ord.group(1), "unit": "单"})
+    m_asp = re.search(r"件均价[^\d]{0,6}([\d,]+(?:\.\d+)?)\s*元", raw_text)
+    gm_sub_parts = []
+    if m_ord:
+        gm_sub_parts.append(f"{m_ord.group(1)}单")
+    if m_asp:
+        gm_sub_parts.append(f"件均 {m_asp.group(1)}元")
+    if m_gm:
+        metrics.append({
+            "label": "大毛利率",
+            "value": m_gm.group(1).rstrip("%"),
+            "unit": "%",
+            "sub": " · ".join(gm_sub_parts),
+        })
 
     m_src = re.search(r"(?:数据源|来源)[：:]\s*([^）)\n]{2,60})", raw_text)
     source = m_src.group(1).strip() if m_src else "运营管理系统"
     m_date = re.search(r"截止\s*(20\d\d-\d\d-\d\d)", raw_text)
     as_of = m_date.group(1) if m_date else ""
 
+    # Build concise factual executive summary lines strictly from numbers present in raw_text
+    summary_lines: list[str] = []
+    if m_net:
+        s1 = f"本期净销售额 {metrics[0]['value']}{metrics[0]['unit']}"
+        cmp_parts = [p for p in (yoy_str, mom_str) if p]
+        if cmp_parts:
+            s1 += "，" + "，".join(cmp_parts)
+        if m_gm:
+            s1 += f"，整体大毛利率 {m_gm.group(1)}"
+        summary_lines.append(s1 + "。")
+    if len(points) >= 2:
+        p0, p1 = points[0], points[1]
+        pct0 = _parse_number(p0.get("extra")) if "%" in str(p0.get("extra", "")) else None
+        pct1 = _parse_number(p1.get("extra")) if "%" in str(p1.get("extra", "")) else None
+        if pct0 is not None and pct1 is not None:
+            summary_lines.append(
+                f"核心结构：{p0['label']}（{p0['extra']}）与 {p1['label']}（{p1['extra']}）合计占比 {pct0 + pct1:.1f}%，为主要增长基本盘。"
+            )
+    # Capture explicit highlight / takeaway sentence (e.g. 单店最高 / 核心建议) if present
+    for raw_ln in raw_text.splitlines():
+        st = raw_ln.strip()
+        if re.match(r"^(?:单店最高|最高单店|重点关注|建议|总结|核心结论)", st):
+            clean_st = re.sub(r"需要看.{0,24}(?:继续问|下钻).*$", "", st).strip()
+            if clean_st:
+                summary_lines.append(clean_st)
+                break
+
     return {
         "metrics": metrics[:4],
+        "summary": summary_lines[:3],
         "chart": {
             "type": "rank",
             "title": re.sub(r"[（(][^）)]+[）)]", "", val_hdr).strip() + "分布",
@@ -551,25 +659,89 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
     as_of = str(analysis.get("asOf") or "")
     table = analysis.get("table") if isinstance(analysis.get("table"), dict) else None
 
+    def _delta_pill(text_val: str) -> str:
+        t = text_val.strip()
+        if not t:
+            return ""
+        cls = "pill up" if ("+" in t or "增长" in t or "上升" in t) else "pill down" if ("-" in t or "下降" in t or "下滑" in t) else "pill"
+        return f'<span class="{cls}">{html_lib.escape(t)}</span>'
+
     metric_cards = []
     for m_item in metrics[:4]:
         if not isinstance(m_item, dict):
             continue
         lbl = html_lib.escape(str(m_item.get("label") or ""))
         val = m_item.get("value")
-        val_str = "-" if val is None else html_lib.escape(f"{val}{m_item.get('unit') or ''}")
-        chg = str(m_item.get("change") or "")
-        trend = str(m_item.get("trend") or "")
-        val_cls = "kpi-val"
-        if trend == "up" or (not chg and str(val).startswith("+")):
-            val_cls += " up"
-        elif trend == "down" or (not chg and str(val).startswith("-")):
-            val_cls += " down"
-        chg_html = ""
-        if chg:
-            c_cls = "pill up" if ("+" in chg or "增长" in chg or "上升" in chg) else "pill down" if ("-" in chg or "下降" in chg or "下滑" in chg) else "pill"
-            chg_html = f'<div class="{c_cls}">{html_lib.escape(chg)}</div>'
-        metric_cards.append(f'<div class="kpi-card"><div class="kpi-lbl">{lbl}</div><div class="{val_cls}">{val_str}</div>{chg_html}</div>')
+        unit_s = str(m_item.get("unit") or "").strip()
+        if val is None:
+            val_html = "-"
+        else:
+            raw_v = str(val).strip()
+            # Separate trailing unit if caller embedded it in `value`
+            if not unit_s:
+                m_u = re.match(r"^([+-]?[\d,]+(?:\.\d+)?)\s*(万元|亿元|元|%|单|件|笔)$", raw_v)
+                if m_u:
+                    raw_v, unit_s = m_u.group(1), m_u.group(2)
+            unit_html = f'<span class="kpi-unit">{html_lib.escape(unit_s)}</span>' if unit_s else ""
+            val_html = f"{html_lib.escape(raw_v)}{unit_html}"
+
+        yoy_s = str(m_item.get("yoy") or "").strip()
+        mom_s = str(m_item.get("mom") or "").strip()
+        chg_s = str(m_item.get("change") or "").strip()
+        sub_s = str(m_item.get("sub") or "").strip()
+
+        deltas = []
+        if yoy_s:
+            deltas.append(_delta_pill(yoy_s if "同比" in yoy_s else f"同比 {yoy_s}"))
+        if mom_s:
+            deltas.append(_delta_pill(mom_s if "环比" in mom_s else f"环比 {mom_s}"))
+        if not deltas and chg_s:
+            # Split combined "同比 +20.4% / 环比 -1.2%" cleanly into separate pills
+            for part in re.split(r"[·/|｜,，]+", chg_s):
+                if part.strip():
+                    deltas.append(_delta_pill(part.strip()))
+
+        footer_parts = []
+        if deltas:
+            footer_parts.append(f'<div class="kpi-deltas">{"".join(deltas)}</div>')
+        elif sub_s:
+            footer_parts.append(f'<div class="kpi-sub">{html_lib.escape(sub_s)}</div>')
+        else:
+            footer_parts.append('<div class="kpi-sub">&nbsp;</div>')
+
+        metric_cards.append(
+            f'<div class="kpi-card">'
+            f'<div class="kpi-lbl">{lbl}</div>'
+            f'<div class="kpi-val">{val_html}</div>'
+            f'{"".join(footer_parts)}'
+            f'</div>'
+        )
+
+    summary_raw = analysis.get("summary")
+    summary_items: list[str] = []
+    if isinstance(summary_raw, list):
+        summary_items = [str(x).strip() for x in summary_raw if str(x).strip()][:3]
+    elif isinstance(summary_raw, str) and summary_raw.strip():
+        summary_items = [ln.strip() for ln in summary_raw.splitlines() if ln.strip()][:3]
+
+    summary_html = ""
+    if summary_items:
+        def _style_summary_line(s: str) -> str:
+            esc = html_lib.escape(s)
+            esc = re.sub(
+                r"(同比\s*\+[\d.]+%|环比\s*\+[\d.]+%|同比增长\s*[\d.]+%)",
+                r'<strong class="txt-up">\1</strong>',
+                esc,
+            )
+            esc = re.sub(
+                r"(同比\s*-[\d.]+%|环比\s*-[\d.]+%|(?:同比|环比)?(?:下降|下滑)\s*[\d.]+%)",
+                r'<strong class="txt-down">\1</strong>',
+                esc,
+            )
+            return f"<li>{esc}</li>"
+
+        lis = "".join(_style_summary_line(item) for item in summary_items)
+        summary_html = f'<div class="summary-box"><div class="summary-title">核心结论总结</div><ul>{lis}</ul></div>'
 
     svg_html = _build_svg_trend_chart(points, unit) if chart_type == "trend" else _build_svg_rank_chart(points, unit)
 
@@ -590,13 +762,15 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
     # Calculate exact snug window height so screenshot has zero excessive blank space
     est_h = 115  # header + outer padding
     if metric_cards:
-        est_h += 112
+        est_h += 132
+    if summary_items:
+        est_h += 56 + len(summary_items) * 26
     if svg_html:
         est_h += 60 + (268 if chart_type == "trend" else (22 + min(len(points), 10) * 38))
     if table_rows_count:
         est_h += 76 + table_rows_count * 36
     est_h += 62  # footer
-    est_h = max(360, min(est_h, 1600))
+    est_h = max(380, min(est_h, 1750))
 
     meta_line = f"数据来源：{source}" + (f" · 截止 {as_of}" if as_of and as_of not in source else "")
     doc = f"""<!DOCTYPE html>
@@ -650,15 +824,45 @@ body {{
   background: #F8FAFC;
   border: 1px solid #E2E8F0;
   border-radius: 12px;
-  padding: 13px 15px;
+  padding: 13px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
 }}
-.kpi-lbl {{ font-size: 12.5px; color: #64748B; font-weight: 500; }}
-.kpi-val {{ font-size: 22px; font-weight: 700; color: #0F172A; margin-top: 4px; font-variant-numeric: tabular-nums; }}
-.kpi-val.up {{ color: #15803D; }}
-.kpi-val.down {{ color: #DC2626; }}
-.pill {{ display: inline-block; margin-top: 5px; font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: #E2E8F0; color: #334155; }}
+.kpi-lbl {{ font-size: 12px; color: #64748B; font-weight: 600; letter-spacing: 0.2px; }}
+.kpi-val {{ font-size: 24px; font-weight: 700; color: #0F172A; margin-top: 6px; line-height: 1.15; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 3px; }}
+.kpi-unit {{ font-size: 13px; font-weight: 600; color: #475569; }}
+.kpi-deltas {{ display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }}
+.kpi-sub {{ margin-top: 9px; font-size: 11.5px; color: #64748B; line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.pill {{ display: inline-flex; align-items: center; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: #E2E8F0; color: #334155; font-variant-numeric: tabular-nums; }}
 .pill.up {{ background: #DCFCE7; color: #15803D; }}
 .pill.down {{ background: #FEE2E2; color: #DC2626; }}
+.summary-box {{
+  background: #F0F6FF;
+  border: 1px solid #BFDBFE;
+  border-left: 4px solid #1E3A8A;
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+}}
+.summary-title {{
+  font-size: 13px;
+  font-weight: 700;
+  color: #1E3A8A;
+  margin-bottom: 6px;
+  letter-spacing: 0.3px;
+}}
+.summary-box ul {{
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  color: #1E293B;
+  line-height: 1.65;
+}}
+.summary-box li {{ margin-bottom: 2px; }}
+.summary-box li:last-child {{ margin-bottom: 0; }}
+.txt-up {{ color: #15803D; font-weight: 700; }}
+.txt-down {{ color: #DC2626; font-weight: 700; }}
 .section-title {{
   font-size: 14.5px;
   font-weight: 700;
@@ -697,6 +901,7 @@ tr:nth-child(even) td {{ background: #F8FAFC; }}
   </div>
   <div class="body">
     {f'<div class="kpi-grid">{"".join(metric_cards)}</div>' if metric_cards else ''}
+    {summary_html}
     {f'<div class="section-title">{html_lib.escape(chart_title)}</div><div class="chart-box">{svg_html}</div>' if svg_html else ''}
     {table_html}
   </div>

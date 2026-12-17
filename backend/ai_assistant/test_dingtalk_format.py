@@ -62,10 +62,17 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         self.assertIn('color="#15803D"', md)
         self.assertIn('color="#DC2626"', md)
         self.assertIn('color="#0F766E"', md)
-        # Chart data automatically extracted from table
+        # Chart data automatically extracted from table with rich 4-KPI strip (净销售额/大毛利额/退货率/大毛利率)
         self.assertTrue(out["hasChart"])
         self.assertEqual(len(out["analysis"]["chart"]["points"]), 6)
         self.assertEqual(out["analysis"]["chart"]["points"][0]["label"], "天猫")
+        metric_labels = [m["label"] for m in out["analysis"]["metrics"]]
+        self.assertEqual(metric_labels, ["净销售额", "大毛利额", "退货率（金额）", "大毛利率"])
+        self.assertIn("同比 +20.4%", out["analysis"]["metrics"][0]["yoy"])
+        self.assertIn("环比 -1.2%", out["analysis"]["metrics"][0]["mom"])
+        self.assertGreaterEqual(len(out["analysis"]["summary"]), 2)
+        html_doc, _ = fmt.build_executive_card_html(out["title"], out["analysis"])
+        self.assertIn("核心结论总结", html_doc)
         # Real PNG card renders cleanly when Chrome is installed
         png = fmt.render_executive_chart_png(out["title"], out["analysis"])
         if png is not None:
