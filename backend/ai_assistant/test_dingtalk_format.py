@@ -74,6 +74,12 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         self.assertGreaterEqual(len(out["analysis"]["summary"]), 2)
         html_doc, _ = fmt.build_executive_card_html(out["title"], out["analysis"])
         self.assertIn("核心结论总结", html_doc)
+        # Concise Markdown (sent above the chart PNG) stays short, clean, and self-contained
+        concise = out["conciseMarkdown"]
+        self.assertIn('#### <font color="#0F4C81">📝 核心总结</font>', concise)
+        self.assertIn("见下方快报图", concise)
+        self.assertNotIn("🏆 平台分布", concise)  # Detailed breakdown stays in the chart card
+        self.assertLess(len(concise), len(md))
         # Real PNG card renders cleanly when Chrome is installed
         png = fmt.render_executive_chart_png(out["title"], out["analysis"])
         if png is not None:

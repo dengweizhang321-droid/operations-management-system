@@ -370,12 +370,15 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
     # Build concise factual executive summary lines strictly from numbers present in raw_text
     summary_lines: list[str] = []
     if m_net:
-        s1 = f"本期净销售额 {metrics[0]['value']}{metrics[0]['unit']}"
+        s1 = f"本期净销售额 **{metrics[0]['value']}{metrics[0]['unit']}**"
+        sub_kpis = []
+        for m_k in metrics[1:]:
+            sub_kpis.append(f"{m_k['label']} **{m_k['value']}{m_k['unit']}**")
+        if sub_kpis:
+            s1 += "（" + "，".join(sub_kpis) + "）"
         cmp_parts = [p for p in (yoy_str, mom_str) if p]
         if cmp_parts:
             s1 += "，" + "，".join(cmp_parts)
-        if m_gm:
-            s1 += f"，整体大毛利率 {m_gm.group(1)}"
         summary_lines.append(s1 + "。")
     if len(points) >= 2:
         p0, p1 = points[0], points[1]
@@ -383,7 +386,7 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any]) -
         pct1 = _parse_number(p1.get("extra")) if "%" in str(p1.get("extra", "")) else None
         if pct0 is not None and pct1 is not None:
             summary_lines.append(
-                f"核心结构：{p0['label']}（{p0['extra']}）与 {p1['label']}（{p1['extra']}）合计占比 {pct0 + pct1:.1f}%，为主要增长基本盘。"
+                f"核心结构：{p0['label']}（{p0['extra']}）与 {p1['label']}（{p1['extra']}）合计占比 **{pct0 + pct1:.1f}%**，为主要基本盘。"
             )
     # Capture explicit highlight / takeaway sentence (e.g. 单店最高 / 核心建议) if present
     for raw_ln in raw_text.splitlines():
@@ -555,9 +558,46 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
             clipped = clipped[:last_open]
         markdown_text = clipped.rstrip() + f'\n\n> <font color="{_COLOR_MUTED}">（汇报内容较长已精简，如需细分明细可继续提问）</font>'
 
+    concise_markdown = ""
+    if _analysis_has_chart(analysis):
+        raw_sum = analysis.get("summary") if isinstance(analysis, dict) else None
+        sum_lines = (
+            [str(x).strip() for x in raw_sum if str(x).strip()][:3]
+            if isinstance(raw_sum, list)
+            else [ln.strip() for ln in str(raw_sum or "").splitlines() if ln.strip()][:3]
+        )
+        # If model provided ```analysis without explicit `summary`, take up to 3 concise body bullets
+        if not sum_lines:
+            for fl in formatted_lines[1:]:
+                st = fl.strip()
+                if st.startswith("- ") and len(st) <= 180:
+                    sum_lines.append(st[2:])
+                if len(sum_lines) >= 3:
+                    break
+        icon = _pick_headline_icon(headline_title)
+        c_lines = [f'### <font color="{_COLOR_NAVY}">{icon}{headline_title}</font>']
+        if sum_lines:
+            c_lines.append("")
+            c_lines.append(f'#### <font color="{_COLOR_SECTION}">📝 核心总结</font>')
+            for ln in sum_lines:
+                c_lines.append("- " + (_colorize_inline(ln) if "<font" not in ln else ln))
+        src = str(analysis.get("source") or "运营管理系统")
+        as_of = str(analysis.get("asOf") or "")
+        meta_txt = f"数据源：{src}" + (f" · 截止 {as_of}" if as_of and as_of not in src else "")
+        c_lines.append("")
+        c_lines.append(f'> <font color="{_COLOR_MUTED}">📎 {meta_txt}（完整分布与明细见下方快报图）</font>')
+        # Preserve any pending confirmation code block so L1 admin never misses `确认 XXXX`
+        pending_idx = next((idx for idx, fl in enumerate(formatted_lines) if "待确认动作" in fl), None)
+        if pending_idx is not None:
+            c_lines.append("")
+            c_lines.append("---")
+            c_lines.extend(formatted_lines[pending_idx:])
+        concise_markdown = "\n".join(c_lines).strip()
+
     return {
         "title": headline_title,
         "markdown": markdown_text,
+        "conciseMarkdown": concise_markdown or markdown_text,
         "analysis": analysis if _analysis_has_chart(analysis) else None,
         "hasChart": _analysis_has_chart(analysis),
     }
@@ -749,7 +789,7 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
     summary_html = ""
     if summary_items:
         def _style_summary_line(s: str) -> str:
-            esc = html_lib.escape(s)
+            esc = html_lib.escape(s.replace("**", ""))
             esc = re.sub(
                 r"(同比\s*\+[\d.]+%|环比\s*\+[\d.]+%|同比增长\s*[\d.]+%)",
                 r'<strong class="txt-up">\1</strong>',

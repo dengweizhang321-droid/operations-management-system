@@ -420,6 +420,7 @@ def _format_and_render_reply(raw_reply: str, principal, existing_deliveries: lis
     formatted = dingtalk_format.format_executive_markdown(raw_reply)
     deliveries = list(existing_deliveries or [])
     chart_entry: dict = {"source": "inline_chart", "title": formatted["title"]}
+    chart_rendered = False
     if formatted["hasChart"] and formatted["analysis"] is not None:
         try:
             png_bytes = dingtalk_format.render_executive_chart_png(formatted["title"], formatted["analysis"])
@@ -438,8 +439,13 @@ def _format_and_render_reply(raw_reply: str, principal, existing_deliveries: lis
                 principal.email,
             )
             chart_entry["fileId"] = stored["fileId"]
+            chart_rendered = True
     deliveries.insert(0, chart_entry)
-    return formatted["markdown"], deliveries
+    # When a Retina visual chart card is attached, deliver the concise executive summary
+    # text right above the image so busy leaders grasp the core numbers in 5 seconds;
+    # fall back to the full styled Markdown when no chart is rendered.
+    chosen_markdown = formatted["conciseMarkdown"] if chart_rendered else formatted["markdown"]
+    return chosen_markdown, deliveries
 
 
 def _step_authorized(
