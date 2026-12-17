@@ -286,7 +286,7 @@ def _dispatch(request, path=""):
         parts = path.strip("/").split("/")
         root = parts[0]
         payload = (
-            body(request)
+            body(request, max_bytes=16 * 1024 * 1024 if root in {"skill-packages", "projects", "knowledge-base"} else 1024 * 1024)
             if request.method not in {"GET", "DELETE"} or request.body
             else {}
         )
@@ -302,7 +302,7 @@ def _dispatch(request, path=""):
         # Cost summary aggregates chat receipts and Pi dispatch ledgers, which
         # only the writer role may read (the reader role is deliberately
         # denied those tables), so it is routed like the model admin GET.
-        model_admin_read = root in {"models", "model-costs", "network-settings", "customer-service-auto-analysis-settings", "skill-packages"} and request.method == "GET"
+        model_admin_read = root in {"models", "model-costs", "network-settings", "customer-service-auto-analysis-settings"} and request.method == "GET"
         chat_status_read = path == "chat" and request.method == "GET" and "clientRequestId" in request.GET
         report_detail_shape = (request.method == "GET" and
             re.fullmatch(r"reports/[A-Za-z0-9_-]{1,160}", endpoint) is not None)

@@ -6,6 +6,8 @@ import base64
 import math
 from typing import Any
 
+from django.conf import settings
+
 from . import models as m, transport
 from .configuration import endpoint
 from .policy import AiError
@@ -13,9 +15,32 @@ from .secrets import decrypt
 
 EMBEDDING_BATCH_SIZE = 24
 MAX_EMBEDDING_DIM = 4096
+_READER_SAFE_MODEL_FIELDS = ("id", "name", "model_name", "model_type", "status", "updated_at")
+
+
+def get_active_embedding_model_summary() -> dict[str, str] | None:
+    row = (
+        m.AiModels.objects.only(*_READER_SAFE_MODEL_FIELDS)
+        .filter(status="enabled", model_type="embedding")
+        .order_by("-updated_at")
+        .first()
+    )
+    return {"id": row.id, "name": row.name, "modelName": row.model_name} if row else None
+
+
+def get_active_rerank_model_summary() -> dict[str, str] | None:
+    row = (
+        m.AiModels.objects.only(*_READER_SAFE_MODEL_FIELDS)
+        .filter(status="enabled", model_type="rerank")
+        .order_by("-updated_at")
+        .first()
+    )
+    return {"id": row.id, "name": row.name, "modelName": row.model_name} if row else None
 
 
 def get_active_embedding_model() -> m.AiModels | None:
+    if getattr(settings, "DJANGO_PROCESS_ROLE", "") == "ai_reader":
+        return None
     return (
         m.AiModels.objects.filter(status="enabled", model_type="embedding")
         .order_by("-updated_at")
@@ -24,6 +49,8 @@ def get_active_embedding_model() -> m.AiModels | None:
 
 
 def get_active_rerank_model() -> m.AiModels | None:
+    if getattr(settings, "DJANGO_PROCESS_ROLE", "") == "ai_reader":
+        return None
     return (
         m.AiModels.objects.filter(status="enabled", model_type="rerank")
         .order_by("-updated_at")

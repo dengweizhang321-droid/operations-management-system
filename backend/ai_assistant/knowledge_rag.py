@@ -720,13 +720,11 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
     if params.get("docKind"):
         qs = qs.filter(doc_kind=choice(params["docKind"], list(DOC_KINDS), "docKind"))
     rows = list(qs.order_by("-updated_at")[:200])
-    emb = embedding_client.get_active_embedding_model()
-    rr = embedding_client.get_active_rerank_model()
     return {
         "items": [document_record(r) for r in rows],
         "total": len(rows),
-        "embeddingModel": {"id": emb.id, "name": emb.name, "modelName": emb.model_name} if emb else None,
-        "rerankModel": {"id": rr.id, "name": rr.name, "modelName": rr.model_name} if rr else None,
+        "embeddingModel": embedding_client.get_active_embedding_model_summary(),
+        "rerankModel": embedding_client.get_active_rerank_model_summary(),
     }
 
 

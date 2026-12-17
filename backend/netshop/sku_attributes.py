@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from django.db import DatabaseError, transaction
 from django.db.models import Q
 
 from erp_reference.revisions import revision_value as erp_revision_value
@@ -207,19 +208,35 @@ def _select_batches(
     return batches
 
 
+def _safe_erp_revision() -> int | None:
+    try:
+        with transaction.atomic():
+            return erp_revision_value()
+    except DatabaseError:
+        return None
+
+
 def _resolve_erp(master_row: NetshopRow, asset_row: NetshopRow | None) -> dict[str, Any]:
     merchant_code = _merchant_code(master_row.raw_json)
     if merchant_code is None and asset_row is not None:
         merchant_code = _merchant_code(asset_row.raw_json)
     if merchant_code is None:
         return {"status": "no_merchant_code", "merchantCode": None, "note": ERP_NOTES["no_merchant_code"]}
-    goods = _goods_result(merchant_code)
-    if goods is not None:
-        payload, _ = goods
-        return {**payload, "note": ERP_NOTES["goods"]}
-    combo = _combo_result(merchant_code)
-    if combo is not None:
-        return {**combo, "note": ERP_NOTES["combo"]}
+    try:
+        with transaction.atomic():
+            goods = _goods_result(merchant_code)
+            if goods is not None:
+                payload, _ = goods
+                return {**payload, "note": ERP_NOTES["goods"]}
+            combo = _combo_result(merchant_code)
+            if combo is not None:
+                return {**combo, "note": ERP_NOTES["combo"]}
+    except DatabaseError:
+        return {
+            "status": "erp_domain_isolated",
+            "merchantCode": merchant_code,
+            "note": "网店只读库与ERP主数据域物理隔离；已返回准确商家编码，如需ERP成本/BOM请配合产品或ERP工具查询。",
+        }
     return {"status": "not_found_in_erp", "merchantCode": merchant_code, "note": ERP_NOTES["not_found_in_erp"]}
 
 
@@ -234,7 +251,7 @@ def _read_once(spec: dict[str, Any], allowed_platforms: list[str]) -> dict[str, 
         return {
             "schemaVersion": SCHEMA_VERSION,
             "sourceRevision": revision_value(),
-            "erpSourceRevision": erp_revision_value(),
+            "erpSourceRevision": _safe_erp_revision(),
             "status": "no_master_snapshot",
             "searchedShops": [],
             "items": [],
@@ -297,7 +314,7 @@ def _read_once(spec: dict[str, Any], allowed_platforms: list[str]) -> dict[str, 
     return {
         "schemaVersion": SCHEMA_VERSION,
         "sourceRevision": revision_value(),
-        "erpSourceRevision": erp_revision_value(),
+        "erpSourceRevision": _safe_erp_revision(),
         "status": "complete",
         "searchedShops": searched_shops,
         "items": items,
@@ -309,9 +326,9 @@ def _read_once(spec: dict[str, Any], allowed_platforms: list[str]) -> dict[str, 
 
 def read_sku_attributes(spec: dict[str, Any], allowed_platforms: list[str]) -> dict[str, Any]:
     for _attempt in range(2):
-        before = (revision_value(), erp_revision_value())
+        before = (revision_value(), _safe_erp_revision())
         payload = _read_once(spec, allowed_platforms)
-        after = (revision_value(), erp_revision_value())
+        after = (revision_value(), _safe_erp_revision())
         if before == after:
             return payload
     raise NetshopApiError(
