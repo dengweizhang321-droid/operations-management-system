@@ -67,6 +67,7 @@ type BridgeStatus = {
 };
 
 const KIND_LABELS: Record<string, string> = {
+  dingtalk_calendar_draft: "钉钉日程草稿",
   dingtalk_todo_draft: "钉钉待办草稿",
   dingtalk_doc_draft: "钉钉文档草稿",
   dingtalk_reminder_draft: "钉钉提醒草稿",

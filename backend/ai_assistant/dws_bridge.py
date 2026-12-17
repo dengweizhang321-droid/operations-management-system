@@ -24,11 +24,14 @@ from .policy import AiError, canonical
 READONLY_COMMANDS = frozenset({
     "calendar.list",
     "todo.list",
+    "doc.recent",
+    "doc.search",
     "doc.read",
     "minutes.read",
 })
 
 WRITE_CONFIRM_COMMANDS = frozenset({
+    "calendar.create",
     "todo.create",
     "doc.draft",
     "reminder.send",
@@ -109,7 +112,7 @@ def _dispatch(command: str, params: dict[str, Any], *, actor_email: str, confirm
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             raw = resp.read(2 * 1024 * 1024)
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as err:

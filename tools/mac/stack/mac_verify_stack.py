@@ -55,6 +55,9 @@ WORKER_READY_SECONDS = 90
 
 ROLES_SECRET_PATH = PG_ROOT / "service_roles.secret.json"
 DJANGO_SECRET_KEY_PATH = PG_ROOT / "django_secret_key.secret"
+DWS_BRIDGE_SECRET_PATH = PG_ROOT / "dws_bridge.secret"
+DWS_BRIDGE_PORT = 5792
+DWS_BRIDGE_SCRIPT = REPO / "tools/mac/dws_local_bridge.py"
 
 OPENER = build_opener(ProxyHandler({}))
 
@@ -119,6 +122,18 @@ def ensure_django_secret_key() -> str:
             return val
     val = secrets.token_hex(48)
     DJANGO_SECRET_KEY_PATH.write_text(val + "\n", encoding="utf-8")
+    return val
+
+
+def ensure_dws_bridge_secret() -> str:
+    if DWS_BRIDGE_SECRET_PATH.is_file():
+        val = DWS_BRIDGE_SECRET_PATH.read_text(encoding="utf-8").strip()
+        if len(val) >= 32:
+            return val
+    val = secrets.token_hex(32)
+    fd = os.open(DWS_BRIDGE_SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(val + "\n")
     return val
 
 
@@ -221,6 +236,7 @@ def stack_context() -> dict:
         raise RuntimeError(".dev.vars 缺少必需的内部签名密钥或 AI 加密密钥")
     return {"internal_secret": internal_secret, "ai_encryption_key": ai_encryption_key,
             "django_secret": ensure_django_secret_key(),
+            "dws_bridge_secret": ensure_dws_bridge_secret(),
             "role_passwords": json.loads(ROLES_SECRET_PATH.read_text(encoding="utf-8")),
             "authorities": load_authorities()}
 
@@ -387,6 +403,8 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
     if process_role in {"ai_reader", "ai_writer"}:
         env["TERUISI_DJANGO_AI_EDGE_BASE_URL"] = f"http://127.0.0.1:{FRONTEND_PORT}"
         env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key if process_role == "ai_writer" else ""
+        env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
+        env["TERUISI_DWS_BRIDGE_SECRET"] = ctx["dws_bridge_secret"]
     if process_role in {"ai_reader", "ai_writer"}:
         env.update(ai_env(process_role))
     return env
@@ -468,10 +486,87 @@ def start_stack() -> None:
         failed_summary = {item[0]: last_reasons.get(item[0], "unknown") for item in pending}
         raise RuntimeError(f"以下 Django 服务未通过 /health/ready：{failed_summary}")
     print("All 23/23 Django services are READY!", flush=True)
+    # Start host loopback DingTalk DWS bridge (127.0.0.1:5792) before Worker / AI sessions.
+    ensure_dws_bridge(records, ctx)
     # Start the :3000 Worker before Pi worker so internal edge calls succeed immediately.
     start_worker(records)
     # A restarted AI writer means new backend code: the Pi worker must restart with it.
     ensure_ai_runtime(ctx, restart_worker=ai_writer_started)
+
+
+def probe_dws_bridge() -> tuple[bool, dict]:
+    req = Request(f"http://127.0.0.1:{DWS_BRIDGE_PORT}/health", headers={"Accept": "application/json"})
+    with OPENER.open(req, timeout=3) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return resp.status == 200 and data.get("ok") is True, data
+
+
+def stop_dws_bridge(records: dict) -> None:
+    rec = records.pop("dwsBridge", None)
+    pid = int((rec or {}).get("pid") or 0)
+    if pid > 1 and pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and pid_alive(pid):
+            time.sleep(0.1)
+
+
+def ensure_dws_bridge(records: dict, ctx: dict) -> None:
+    if not DWS_BRIDGE_SCRIPT.is_file():
+        return
+    rec = records.get("dwsBridge") or {}
+    rec_pid = int(rec.get("pid") or 0)
+    if rec_pid > 1 and pid_alive(rec_pid) and is_port_listening(DWS_BRIDGE_PORT):
+        try:
+            ok, data = probe_dws_bridge()
+            if ok and int(data.get("pid") or 0) == rec_pid:
+                return
+        except Exception:
+            pass
+    stop_dws_bridge(records)
+    if is_port_listening(DWS_BRIDGE_PORT):
+        print(f"Warning: port {DWS_BRIDGE_PORT} already in use by external DWS bridge process", flush=True)
+        return
+    bridge_env = {
+        "PATH": f"{LAYOUT.home / '.local/bin'}:{NODE_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(LAYOUT.home),
+        "LANG": "en_US.UTF-8",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUTF8": "1",
+        "TERUISI_DWS_BRIDGE_PORT": str(DWS_BRIDGE_PORT),
+        "TERUISI_DWS_BRIDGE_SECRET": ctx["dws_bridge_secret"],
+    }
+    out_path = LOGS_DIR / "dws.bridge.stdout.log"
+    err_path = LOGS_DIR / "dws.bridge.stderr.log"
+    with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
+        proc = subprocess.Popen(
+            [str(VENV_PYTHON), str(DWS_BRIDGE_SCRIPT)],
+            cwd=str(REPO),
+            env=bridge_env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=True,
+        )
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            print(f"Warning: DWS loopback bridge exited early ({proc.returncode})", flush=True)
+            return
+        try:
+            ok, data = probe_dws_bridge()
+            if ok:
+                records["dwsBridge"] = {"pid": proc.pid, "port": DWS_BRIDGE_PORT, "dwsFound": bool(data.get("dwsFound"))}
+                save_pids(records)
+                print(f"DWS loopback bridge READY on 127.0.0.1:{DWS_BRIDGE_PORT} (dwsFound={data.get('dwsFound')})", flush=True)
+                return
+        except Exception:
+            pass
+        time.sleep(0.2)
 
 
 def start_worker(records: dict) -> None:
@@ -533,6 +628,7 @@ def stop_stack(with_postgres: bool = False) -> None:
     except Exception as exc:
         print(f"Pi worker 停止结果未知（保留 AI writer 与 Runner 状态）：{type(exc).__name__}: {exc}", flush=True)
     records = load_pids()
+    stop_dws_bridge(records)
     worker_error = None
     try:
         print(f"Stopped Worker {WORKER.stop(recorded_worker_pid(records)) or '(not running)'}", flush=True)
@@ -590,6 +686,11 @@ def status_stack() -> None:
     else:
         print(f"Worker (127.0.0.1:{FRONTEND_PORT}): not listening")
     try:
+        ok, dws_info = probe_dws_bridge()
+        print(f"DWS bridge (127.0.0.1:{DWS_BRIDGE_PORT}):", f"ready (dwsFound={dws_info.get('dwsFound')})" if ok else "degraded")
+    except Exception:
+        print(f"DWS bridge (127.0.0.1:{DWS_BRIDGE_PORT}): not listening")
+    try:
         rt = load_ai_runtime()
         print("AI runtime:", json.dumps(rt.status(rt.Lima()), ensure_ascii=False))
     except Exception as exc:
@@ -597,7 +698,14 @@ def status_stack() -> None:
 
 
 def stop_ai_worker_only() -> None:
-    """Gracefully stop Pi worker and Codex preview validator before Django backend restarts."""
+    """Gracefully stop Pi worker, Codex preview validator and host DWS bridge before Django backend restarts."""
+    try:
+        records = load_pids()
+        if "dwsBridge" in records:
+            stop_dws_bridge(records)
+            save_pids(records)
+    except Exception:
+        pass
     try:
         rt = load_ai_runtime()
         if rt.pi_configured():

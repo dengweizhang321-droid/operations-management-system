@@ -213,6 +213,74 @@ class Phase4ProjectsActionsSpaceTests(TestCase):
             self.assertEqual(done["item"]["status"], "executed")
             mock_exec.assert_called_once()
 
+        # Calendar schedule draft + GET dws_readonly + local bridge v1.0.72 CLI arg mapping
+        cal_draft = action_drafts.handle_post(
+            {
+                "action": "create",
+                "actionKind": "dingtalk_calendar_draft",
+                "title": "志高商用厨电月度复盘会",
+                "payload": {
+                    "title": "志高商用厨电月度复盘会",
+                    "start": "2026-12-18T15:00:00+08:00",
+                    "end": "2026-12-18T16:00:00+08:00",
+                    "location": "二楼会议室",
+                    "description": "复盘12月主图与推广ROI",
+                },
+            },
+            self.owner,
+        )["item"]
+        self.assertEqual(cal_draft["actionKind"], "dingtalk_calendar_draft")
+        with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True, "eventId": "evt-101"}) as mock_cal:
+            cal_done = action_drafts.handle_post(
+                {"action": "confirm", "id": cal_draft["id"], "expectedDigest": cal_draft["payloadDigest"]},
+                self.owner,
+            )
+            self.assertEqual(cal_done["item"]["status"], "executed")
+            self.assertEqual(mock_cal.call_args.args[0], "calendar.create")
+
+        with patch.object(dws_bridge, "call_readonly", return_value={"ok": True, "command": "doc.recent", "result": {"items": []}}) as mock_ro:
+            ro_res = action_drafts.handle_get(
+                {"action": "dws_readonly", "command": "doc.recent", "params": '{"limit":10}'},
+                self.owner,
+            )
+            self.assertTrue(ro_res["ok"])
+            mock_ro.assert_called_once_with("doc.recent", {"limit": 10}, self.owner)
+
+        import importlib.util
+        from pathlib import Path
+        bridge_path = Path(__file__).resolve().parents[2] / "tools/mac/dws_local_bridge.py"
+        spec = importlib.util.spec_from_file_location("dws_local_bridge_test", bridge_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(
+            mod.build_command_invocation("doc.recent", {"limit": 8, "operateType": "1"}),
+            (["drive", "+recent", "--limit", "8", "--operate-type", "1", "--format", "json"], None),
+        )
+        self.assertEqual(
+            mod.build_command_invocation("doc.search", {"query": "周报", "limit": 5}),
+            (["doc", "+search", "--query", "周报", "--limit", "5", "--format", "json"], None),
+        )
+        self.assertEqual(
+            mod.build_command_invocation("doc.read", {"nodeId": "node-abc", "scope": "outline"}),
+            (["doc", "+fetch", "--node", "node-abc", "--scope", "outline", "--format", "json"], None),
+        )
+        self.assertEqual(
+            mod.build_command_invocation("calendar.list", {"preset": "today"}),
+            (["calendar", "+today", "--format", "json"], None),
+        )
+        self.assertEqual(
+            mod.build_command_invocation("calendar.create", {"title": "周会", "start": "2026-12-18T15:00:00+08:00", "end": "2026-12-18T16:00:00+08:00"}),
+            (["calendar", "+create", "--title", "周会", "--start", "2026-12-18T15:00:00+08:00", "--end", "2026-12-18T16:00:00+08:00", "--yes", "--format", "json"], None),
+        )
+        self.assertEqual(
+            mod.build_command_invocation("todo.create", {"title": "核对推广预算", "dueAt": "2026-12-18T18:00:00+08:00"}),
+            (["todo", "+remind", "--task", "核对推广预算", "--at", "2026-12-18T18:00:00+08:00", "--yes", "--format", "json"], None),
+        )
+        self.assertEqual(
+            mod.build_command_invocation("doc.draft", {"title": "月度总结", "content": "# 月度总结\n正文"}),
+            (["doc", "+create", "--name", "月度总结", "--content", "-", "--doc-format", "markdown", "--format", "json"], "# 月度总结\n正文"),
+        )
+
     def test_4c_ai_space_v2_five_scenes_and_reference_images(self):
         # Seed own SKU image row & market competitor image cache
         NetshopRow.objects.create(

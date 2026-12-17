@@ -68,6 +68,16 @@ import {
   SALES_SUBDIVISION_MAX_CHARACTERS,
   SALES_SUBDIVISION_TIMEOUT_MS,
 } from "@/lib/ai/sales-subdivision-tools";
+import {
+  DINGTALK_DWS_MAX_CHARACTERS,
+  DINGTALK_DWS_TIMEOUT_MS,
+  PREPARE_DINGTALK_ACTION_DRAFT_TOOL_NAME,
+  prepareDingtalkActionDraftForAi,
+  prepareDingtalkActionDraftInputSchema,
+  QUERY_DINGTALK_WORKSPACE_TOOL_NAME,
+  queryDingtalkWorkspaceForAi,
+  queryDingtalkWorkspaceInputSchema,
+} from "@/lib/ai/dingtalk-dws-tools";
 import { getJdPromotionDiagnosticForChat } from "@/lib/ai/promotion-diagnostic-tool";
 import { getNetshopAnalysisRecords } from "@/lib/netshop/analysis-tool";
 import { getSalesAnalysisRecords } from "@/lib/sales/analysis-tool";
@@ -2013,6 +2023,42 @@ export const aiToolRegistry = [
       maxCallsPerRequest: 4,
     },
     handler: getNetshopSkuAttributesForAi,
+  },
+  {
+    name: QUERY_DINGTALK_WORKSPACE_TOOL_NAME,
+    title: "查询钉钉工作区（文档/日程/待办/听记）",
+    shortDescription: "只读检索当前管理员已登录钉钉的最近文档、搜索文档、读取文档正文、日程安排、待办与听记。",
+    description: "通过宿主机 127.0.0.1 HMAC DWS 桥只读访问当前本机已授权的钉钉工作区：doc.recent（最近访问/编辑文档列表）、doc.search（按标题或关键词搜钉钉在线文档取 nodeId）、doc.read（按 nodeId/URL 或精确标题读取钉钉文档 Markdown 正文或大纲）、calendar.list（查询今天 today / 本周 week / 指定 ISO8601 时间段日程）、todo.list（查询我的未完成/已完成待办或按关键词搜待办）、minutes.read（按 minuteId 读取 AI 听记）。只读无副作用。",
+    inputSchema: queryDingtalkWorkspaceInputSchema,
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: ["admin"],
+    scopePolicy: "unscoped_only",
+    execution: {
+      ...piReadOnly(synchronousReadOnlyExecution),
+      timeoutMs: DINGTALK_DWS_TIMEOUT_MS,
+      maxResultCharacters: DINGTALK_DWS_MAX_CHARACTERS,
+      maxCallsPerRequest: 6,
+    },
+    handler: queryDingtalkWorkspaceForAi,
+  },
+  {
+    name: PREPARE_DINGTALK_ACTION_DRAFT_TOOL_NAME,
+    title: "生成钉钉日程/待办/文档待确认草稿卡",
+    shortDescription: "生成钉钉新建日程、待办、提醒或在线文档的待确认卡片，由用户在对话页点击确认后执行。",
+    description: "当用户要求在钉钉新建日程/约会议（dingtalk_calendar_draft）、新建待办（dingtalk_todo_draft）、新建在线文档（dingtalk_doc_draft）或新建提醒（dingtalk_reminder_draft）时调用。本工具不会直接修改钉钉，仅生成绑定 SHA-256 摘要的待确认草稿卡显示在对话界面上方；调用后请明确提示用户点击【确认执行】完成钉钉写入。日程起止时间必须带时区（如 2026-12-18T15:00:00+08:00）。",
+    inputSchema: prepareDingtalkActionDraftInputSchema,
+    annotations: { ...readOnlyAnnotations, idempotentHint: false },
+    risk: "read_only",
+    allowedRoles: ["admin"],
+    scopePolicy: "unscoped_only",
+    execution: {
+      ...piReadOnly(synchronousReadOnlyExecution),
+      timeoutMs: 15_000,
+      maxResultCharacters: 20_000,
+      maxCallsPerRequest: 4,
+    },
+    handler: prepareDingtalkActionDraftForAi,
   },
 ] satisfies readonly AiToolEntry[];
 

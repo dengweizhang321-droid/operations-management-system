@@ -2,6 +2,7 @@
 
 import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { AiConversationShell } from "./ai-conversation-shell";
+import { AiPendingDraftsBar } from "./ai-pending-drafts-bar";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 
 const Chat = lazy(() => import("./ai-assistant-view"));
@@ -59,7 +60,9 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
     <button type="button" aria-pressed={mode === "chat"} onClick={() => changeMode("chat")}>对话</button>
     <button type="button" aria-pressed={mode === "agent"} onClick={() => changeMode("agent")}>智能体</button>
   </div>;
+  const canUseDwsDrafts = props.currentUser?.role === "admin" && !props.currentUser?.scopeRestricted;
   return <div className="ai-conversation-workspace"><AiConversationShell key={storageKey} mode={mode} onMode={changeMode} currentUser={props.currentUser} onModuleViewChange={onModuleViewChange}>
+    <AiPendingDraftsBar enabled={Boolean(canUseDwsDrafts)} />
     <div className="ai-conversation-surface" hidden={mode !== "chat"}>
       <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} onHandoffToAgent={handoffToAgent} /></Suspense></ModeBoundary>
     </div>

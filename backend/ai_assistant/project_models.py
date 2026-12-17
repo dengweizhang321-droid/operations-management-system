@@ -92,6 +92,7 @@ class AiProjectThread(models.Model):
 
 
 ACTION_DRAFT_KINDS = (
+    "dingtalk_calendar_draft",
     "dingtalk_todo_draft",
     "dingtalk_doc_draft",
     "dingtalk_reminder_draft",

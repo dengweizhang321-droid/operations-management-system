@@ -23,12 +23,14 @@ from .policy import (
 from .project_models import ACTION_DRAFT_KINDS, AiConfirmedActionDraft
 
 DWS_KIND_TO_COMMAND = {
+    "dingtalk_calendar_draft": "calendar.create",
     "dingtalk_todo_draft": "todo.create",
     "dingtalk_doc_draft": "doc.draft",
     "dingtalk_reminder_draft": "reminder.send",
 }
 
 RISK_BY_KIND = {
+    "dingtalk_calendar_draft": "medium",
     "dingtalk_todo_draft": "low",
     "dingtalk_doc_draft": "low",
     "dingtalk_reminder_draft": "medium",
@@ -96,6 +98,38 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
             "adjustments": normalized,
             "executionMode": "manual_export_receipt",
         }
+    if action_kind == "dingtalk_calendar_draft":
+        title = text(str(payload.get("title") or ""), "title", 200)
+        start = text(str(payload.get("start") or ""), "start", 64)
+        end = text(str(payload.get("end") or ""), "end", 64)
+        out: dict[str, Any] = {"title": title, "start": start, "end": end}
+        if payload.get("description"):
+            out["description"] = text(str(payload["description"]), "description", 2000, empty=True)
+        if payload.get("location"):
+            out["location"] = text(str(payload["location"]), "location", 200, empty=True)
+        if payload.get("with"):
+            out["with"] = text(str(payload["with"]), "with", 300, empty=True)
+        return out
+    if action_kind == "dingtalk_todo_draft":
+        title = text(str(payload.get("title") or ""), "title", 200)
+        out = {"title": title}
+        if payload.get("description"):
+            out["description"] = text(str(payload["description"]), "description", 1000, empty=True)
+        if payload.get("dueAt"):
+            out["dueAt"] = text(str(payload["dueAt"]), "dueAt", 64, empty=True)
+        if payload.get("assignTo"):
+            out["assignTo"] = text(str(payload["assignTo"]), "assignTo", 100, empty=True)
+        return out
+    if action_kind == "dingtalk_doc_draft":
+        title = text(str(payload.get("title") or ""), "title", 200)
+        out = {"title": title}
+        if payload.get("content") is not None:
+            out["content"] = text(str(payload.get("content") or ""), "content", 20000, empty=True)
+        if payload.get("folder"):
+            out["folder"] = text(str(payload["folder"]), "folder", 160, empty=True)
+        elif payload.get("workspace"):
+            out["workspace"] = text(str(payload["workspace"]), "workspace", 160, empty=True)
+        return out
     if action_kind in DWS_KIND_TO_COMMAND:
         title = text(str(payload.get("title") or ""), "title", 200)
         out = dict(payload)
@@ -205,6 +239,16 @@ def reject_draft(body: dict[str, Any], principal) -> dict[str, Any]:
 
 def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
     current_principal(principal, write=False)
+    if params.get("action") == "dws_readonly":
+        fields(params, {"action", "command", "params"}, {"action", "command"})
+        raw_params = params.get("params") or "{}"
+        try:
+            parsed_params = json.loads(raw_params) if isinstance(raw_params, str) else raw_params
+        except ValueError as err:
+            raise AiError("DWS 查询参数必须为有效 JSON 对象", "invalid_request", 400) from err
+        if not isinstance(parsed_params, dict):
+            raise AiError("DWS 查询参数必须为 JSON 对象", "invalid_request", 400)
+        return dws_bridge.call_readonly(str(params["command"]), parsed_params, principal)
     fields(params, {"status", "projectId"})
     qs = owned(AiConfirmedActionDraft.objects.all(), principal)
     if params.get("status"):
