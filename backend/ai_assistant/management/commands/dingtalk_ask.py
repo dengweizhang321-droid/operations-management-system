@@ -140,6 +140,9 @@ class Command(BaseCommand):
                         media_sender=lambda session, raw, file_name, kind: platform.send_media(
                             reader, session, raw, file_name, kind
                         ),
+                        markdown_sender=lambda session, title, md, image_bytes=None: platform.send_markdown(
+                            reader, session, title, md, image_bytes=image_bytes
+                        ),
                     )
                 )
             except AdmissionClosed:

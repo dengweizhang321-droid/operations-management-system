@@ -373,6 +373,82 @@ def send(config_reader, session, content, *, before_send=None):
     return _send_message(config_reader, config, session, token, "sampleText", {"content": content}, before_send, attempt)
 
 
+def send_markdown(
+    config_reader,
+    session,
+    title,
+    markdown_text,
+    *,
+    image_bytes=None,
+    image_name="executive-chart.png",
+    before_send=None,
+):
+    """Send one executive-formatted sampleMarkdown card, optionally embedding a server-rendered PNG chart."""
+    if not isinstance(title, str) or not title.strip():
+        title = "志高助手经营汇报"
+    safe_title = re.sub(r"[\r\n#*_`<>]", "", title).strip()[:100] or "志高助手经营汇报"
+    if not isinstance(markdown_text, str) or not markdown_text.strip():
+        raise AiError("钉钉 Markdown 内容无效", "invalid_request", 400)
+    # Never allow external URLs in markdown images; only internal @media_id uploaded below.
+    if re.search(r"!\[[^\]]*\]\(\s*https?://", markdown_text, re.IGNORECASE):
+        raise AiError("禁止在钉钉 Markdown 中嵌入外部图片链接", "access_denied", 403)
+    body_text = markdown_text.strip()
+    if len(body_text) > 4800 or len(body_text.encode("utf-8")) > 19000:
+        raise AiError("钉钉 Markdown 内容过长", "payload_too_large", 413)
+    if image_bytes is not None:
+        if (
+            not isinstance(image_bytes, bytes)
+            or not 0 < len(image_bytes) <= 6 * 1024 * 1024
+            or not image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        ):
+            raise AiError("钉钉内嵌图表 PNG 无效", "invalid_request", 400)
+
+    attempt = _DeliveryAttempt()
+    config, token = _prepare_delivery(config_reader, session, attempt)
+
+    if image_bytes is not None:
+        boundary = secrets.token_hex(16)
+        safe_img_name = re.sub(r'[\\/:*?"<>|\r\n]', "_", str(image_name or "executive-chart.png"))[:80]
+        if not safe_img_name.lower().endswith(".png"):
+            safe_img_name += ".png"
+        multipart = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="media"; filename="'.encode()
+            + safe_img_name.encode("utf-8")
+            + b'"\r\nContent-Type: application/octet-stream\r\n\r\n'
+            + image_bytes
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        upload_url = UPLOAD_API + "?access_token=" + token + "&type=image"
+        with attempt.phase("upload"):
+            try:
+                uploaded = _request_json(
+                    upload_url,
+                    multipart,
+                    headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+                    timeout=30,
+                    maximum=4096,
+                )
+            except Exception as error:
+                if _is_token_auth_error(error=error):
+                    clear_token_cache()
+                raise
+            if _is_token_auth_error(reply=uploaded):
+                clear_token_cache()
+            media_id = uploaded.get("media_id")
+            if (
+                type(uploaded.get("errcode")) is not int
+                or uploaded["errcode"] != 0
+                or not isinstance(media_id, str)
+                or not re.fullmatch(r"@[A-Za-z0-9._~=-]{1,4095}", media_id)
+            ):
+                attempt.platform = _platform_summary(uploaded)
+                raise AiError("钉钉图表上传未确认", "channel_unavailable", 503)
+        body_text = body_text + f"\n\n![经营数据图表]({media_id})"
+
+    params = {"title": safe_title, "text": body_text}
+    return _send_message(config_reader, config, session, token, "sampleMarkdown", params, before_send, attempt)
+
+
 def _prepare_delivery(config_reader, session, attempt):
     with attempt.phase("identity"):
         config = config_reader()
