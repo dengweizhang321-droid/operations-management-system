@@ -58,9 +58,10 @@ def public_plan(item):
 
 
 class RawResponsesStream:
-    def __init__(self, operation, request_id, echo_live_text=True, native_plan=False):
+    def __init__(self, operation, request_id, echo_live_text=True, native_plan=False, *, message_id_prefix=None):
         self.operation = operation
         self.request_id = request_id
+        self.message_id_prefix = message_id_prefix or request_id
         # Batch 2 item 2 (pi_codex.model_relay's own comment at its call
         # site has the real-container evidence): False for a request this
         # module's caller has identified as a spawned Codex collaborator
@@ -191,7 +192,7 @@ class RawResponsesStream:
             # out-of-order/malformed shape in this collector is treated:
             # unknown, not a guess at which of the two items should win.
             raise _invalid("responses_duplicate_output_item")
-        message_id = self.request_id + ":" + str(index)
+        message_id = self.message_id_prefix + ":" + str(index)
         self.public[index] = PublicText(self.operation, message_id)
         if "phase" in item:
             self.public[index].phase = public_phase(item["phase"])
@@ -232,7 +233,7 @@ class RawResponsesStream:
             # provider_text_end to bind against later -- contract 4.2a never
             # says deltas are mandatory, only that *added* creates the
             # PublicText.
-            message_id = self.request_id + ":" + str(index)
+            message_id = self.message_id_prefix + ":" + str(index)
             self.public[index] = PublicText(self.operation, message_id)
             self._fragments[index] = []
         final = "".join(self._fragments.pop(index, []))

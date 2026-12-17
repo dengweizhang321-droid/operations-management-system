@@ -764,6 +764,97 @@ class CodexModelRelayTests(runtime_fixture.PiRuntimeTests):
         self.assertEqual(PiDispatch.objects.get(operation=op, kind="codex_model").status, "unknown")
         self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "unknown")
 
+    def test_transient_upstream_http2_stream_error_retries_same_model_only_and_isolates_live_text(self):
+        # Even if a fallbackModelId is present on the model row, Codex high-intensity mode
+        # must strictly stay on the designated model and retry transient upstream SSE errors
+        # in-place with an isolated messageId prefix to prevent live-text collision.
+        op, token = self.running_codex()
+        self.model.generation_options_json = canonical({
+            "openaiApiMode": "responses",
+            "retryMaxAttempts": 2,
+            "fallbackModelId": "other-fallback-model",
+        })
+        self.model.save(update_fields=["generation_options_json"])
+        payload = self.codex_request(op, token, requestId="req-http2-retry")
+        seen_models = []
+
+        def flaky_stream(url, body, headers, *, timeout, collector):
+            seen_models.append(body["model"])
+            if len(seen_models) == 1:
+                collector.feed(sse({"type": "response.output_item.added", "output_index": 0,
+                                    "item": {"type": "message", "phase": "final_answer"}}))
+                collector.feed(sse({"type": "response.output_text.delta", "output_index": 0, "delta": "半截草稿"}))
+                collector.feed(sse({"type": "error", "code": "upstream_http2_stream_error",
+                                    "message": "stream reset by upstream"}))
+                return collector.finish()
+            collector.feed(sse({"type": "response.output_item.added", "output_index": 0,
+                                "item": {"type": "message", "phase": "final_answer"}}))
+            collector.feed(sse({"type": "response.output_text.delta", "output_index": 0, "delta": "完整最终回答"}))
+            collector.feed(sse({"type": "response.output_item.done", "output_index": 0,
+                                "item": {"type": "message", "phase": "final_answer"}}))
+            collector.feed(sse({"type": "response.completed",
+                                "response": {"id": "r-recovered", "status": "completed",
+                                             "usage": {"input_tokens": 200, "output_tokens": 80}}}))
+            return collector.finish()
+
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex, "_cancellable_backoff") as backoff, \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=flaky_stream) as send:
+            reply = gateway.execute(payload, secrets.token_hex(16))
+
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(seen_models, [self.model.model_name, self.model.model_name])
+        backoff.assert_called_once()
+        self.assertEqual(reply["status"], 200)
+        self.assertEqual(reply["events"][-1]["event"], "response.completed")
+        dispatch = PiDispatch.objects.get(operation=op, kind="codex_model")
+        self.assertEqual(dispatch.status, "completed")
+        self.assertEqual(dispatch.provider_request_id, "r-recovered")
+        usage = json.loads(dispatch.usage_json)
+        self.assertEqual(usage["codexTransientRetries"], 1)
+        self.assertEqual(usage["inputTokens"], 200)
+        ends = [json.loads(e.data_json) for e in pi_codex.PiEvent.objects.filter(operation=op, event_type="provider_text_end").order_by("event_seq")]
+        self.assertEqual([e["messageId"] for e in ends], ["req-http2-retry:0", "req-http2-retry#r1:0"])
+
+    def test_transient_http_502_retries_same_model_and_non_retryable_4xx_does_not(self):
+        op, token = self.running_codex()
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses", "retryMaxAttempts": 2})
+        self.model.save(update_fields=["generation_options_json"])
+        payload = self.codex_request(op, token, requestId="req-502-retry")
+        calls = {"n": 0}
+
+        def http_502_then_ok(url, body, headers, *, timeout, collector):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise pi_codex.transport.ProviderHttpError(502)
+            collector.feed(sse({"type": "response.completed", "response": {"id": "r-502-ok", "status": "completed"}}))
+            return collector.finish()
+
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex, "_cancellable_backoff") as backoff, \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=http_502_then_ok):
+            reply = gateway.execute(payload, secrets.token_hex(16))
+
+        self.assertEqual(calls["n"], 2)
+        backoff.assert_called_once()
+        self.assertEqual(reply["events"][-1]["event"], "response.completed")
+
+        # Deterministic non-retryable error (e.g. context_length_exceeded) must NOT retry
+        op2, token2 = self.running_codex()
+        self.model.generation_options_json = canonical({"openaiApiMode": "responses", "retryMaxAttempts": 2})
+        self.model.save(update_fields=["generation_options_json"])
+        payload2 = self.codex_request(op2, token2, requestId="req-non-retryable")
+        def ctx_error(url, body, headers, *, timeout, collector):
+            collector.feed(sse({"type": "error", "code": "context_length_exceeded", "message": "too long"}))
+            return collector.finish()
+        with patch("ai_assistant.secrets.decrypt", return_value="test-only-key"), \
+                patch.object(pi_codex, "_cancellable_backoff") as backoff2, \
+                patch.object(pi_codex.transport, "bounded_sse", side_effect=ctx_error) as send2:
+            reply2 = gateway.execute(payload2, secrets.token_hex(16))
+        self.assertEqual(send2.call_count, 1)
+        backoff2.assert_not_called()
+        self.assertEqual(reply2["events"][-1]["event"], "error")
+
     def test_same_request_id_replay_against_a_still_live_operation_returns_409(self):
         # Contract 4.4's own "同一 requestId 再次到来 -> 返回缓存；digest 不同
         # 则 409" row, isolated from freeze: a dispatch can be "unknown" while

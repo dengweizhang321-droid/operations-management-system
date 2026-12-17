@@ -178,3 +178,24 @@ class GuidanceTests(TestCase):
         self.assertEqual(degraded_trace["included"], [])
         self.assertIn("body 超出剩余预算", degraded_trace["excluded"])
         self.assertEqual(exhausted_req["instructions"], "base")
+
+        # Cross-operation follow-up prompt in the SAME Codex session (e.g. user asks "生成EXCEL文件"
+        # after an earlier multi-tool analysis turn) must also calibrate against the prior operation's
+        # real token usage and gracefully skip optional guidance instead of aborting with 409.
+        op.status = "succeeded"
+        op.save(update_fields=["status"])
+        followup_op = PiOperation.objects.create(
+            id="pi-op-guidance-followup", session=sess, client_request_id="op-g2", request_digest="d",
+            kind="prompt", status="running", epoch=1, generation=1, seq=2, actor_role="admin",
+            payload_json=op.payload_json,
+        )
+        followup_req = {"instructions": "base", "input": "X" * 120000}
+        followup_cal = rules.apply(followup_op, big_out_model, followup_req, subagent=False)
+        self.assertIn("body", followup_cal["included"])
+        self.assertEqual(followup_cal["budget"], 2000)
+
+        followup_exhausted = {"instructions": "base", "input": "X" * 300000}
+        followup_degraded = rules.apply(followup_op, big_out_model, followup_exhausted, subagent=False)
+        self.assertEqual(followup_degraded["tokens"], 0)
+        self.assertIn("body 超出剩余预算", followup_degraded["excluded"])
+        self.assertEqual(followup_exhausted["instructions"], "base")

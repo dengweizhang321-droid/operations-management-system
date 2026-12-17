@@ -19,6 +19,8 @@ namespace-catalog argument to that same real catalog instead of 4a's
 _placeholder_mcp_catalog (removed); plus engine_for() (contract 4.5).
 """
 import json
+import re
+import time
 
 from . import configuration, pi_gateway, transport
 from . import pi_selection
@@ -381,6 +383,90 @@ def _strip_network_tools(tools):
     return result
 
 
+_NON_RETRYABLE_ERROR_RE = re.compile(
+    r"(?:invalid_request|context_length|maximum\s+context|authentication|invalid_api_key|"
+    r"permission|forbidden|content_policy|insufficient_quota|billing|model_not_found|unsupported)",
+    re.I,
+)
+_TRANSIENT_CODE_RE = re.compile(
+    r"^(?:upstream_|server_error|internal_error|bad_gateway|service_unavailable|"
+    r"gateway_timeout|overloaded|rate_limit|too_many_requests|temporarily_unavailable|"
+    r"stream_error|connection_reset)",
+    re.I,
+)
+_TRANSIENT_MESSAGE_TOKENS = (
+    "upstream_http2_stream_error", "http2", "stream error", "stream closed",
+    "bad gateway", "service unavailable", "gateway timeout", "overloaded",
+    "rate limit", "temporarily unavailable", "internal server error", "upstream",
+)
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_CODEX_RETRY_BACKOFF_SECONDS = (1.5, 3.0, 5.0)
+
+
+def _is_transient_codex_result(result):
+    """Identify known, terminal upstream/relay transient errors inside an HTTP 200 SSE stream.
+
+    Never treats unknown transport drops, client/auth/context 4xx errors, or completed/cancelled
+    responses as retryable. Designed strictly for same-model retries without ever switching models.
+    """
+    events = result.get("events") if isinstance(result, dict) else None
+    if not isinstance(events, list) or not events:
+        return False, ""
+    last = events[-1]
+    if not isinstance(last, dict):
+        return False, ""
+    event_type = last.get("event")
+    data = last.get("data") if isinstance(last.get("data"), dict) else {}
+    if event_type == "error":
+        err = data.get("error") if isinstance(data.get("error"), dict) else data
+        code = str(err.get("code") or err.get("type") or "").strip()
+        msg = str(err.get("message") or data.get("message") or "").strip()
+    elif event_type == "response.failed":
+        resp = data.get("response") if isinstance(data.get("response"), dict) else {}
+        err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
+        code = str(err.get("code") or err.get("type") or "").strip()
+        msg = str(err.get("message") or "").strip()
+    else:
+        return False, ""
+    combined = f"{code} {msg}".strip()
+    if not combined or _NON_RETRYABLE_ERROR_RE.search(combined):
+        return False, ""
+    if code and _TRANSIENT_CODE_RE.search(code):
+        return True, code
+    lower_msg = msg.lower()
+    if any(token in lower_msg for token in _TRANSIENT_MESSAGE_TOKENS):
+        return True, code or "transient_stream_error"
+    return False, ""
+
+
+def _transient_http_retry_info(error):
+    if not isinstance(error, transport.ProviderHttpError):
+        return False, None, None
+    status = getattr(error, "http_status", None) or getattr(error, "diagnostics", {}).get("httpStatus")
+    if status not in _TRANSIENT_HTTP_STATUSES:
+        return False, None, None
+    retry_after = getattr(error, "retry_after_seconds", None)
+    return True, status, retry_after
+
+
+def _cancellable_backoff(seconds, cancellation):
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if cancellation:
+            cancellation()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
+
+
+def _merge_usage(accumulated, current):
+    for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
+        val = current.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            accumulated[key] = (accumulated.get(key) or 0) + val
+
+
 def model_relay(payload, op, principal):
     """Contract 4.2's model_relay. Called only from pi_gateway._codex_model,
     itself only reached through pi_gateway.execute()'s existing capability
@@ -544,15 +630,58 @@ def model_relay(payload, op, principal):
     # own commentary/final_answer multi-messageId case (4.2a) is unaffected:
     # this only ever suppresses a request this check identifies as a
     # collaborator's, never the main thread's.
-    stream = RawResponsesStream(op, payload["requestId"], echo_live_text=not is_subagent, native_plan=native_plan)
-
     from .pi_cancellation import model_checks
     parent_cancel = transport._cancel_check.get()
     cancellation, watcher_scope = model_checks(op, parent_cancel)
-    with transport.request_cancellation(cancellation, watcher_scope=watcher_scope), \
-            transport.request_budget(min(pi_gateway.remaining_seconds(op), options(model)["taskTimeoutMs"] / 1000)):
-        result = transport.bounded_sse(base + "/responses", relayed, {"Authorization": "Bearer " + key},
-                                        timeout=options(model)["taskTimeoutMs"] / 1000, collector=stream)
+    model_opts = options(model)
+    timeout_seconds = model_opts["taskTimeoutMs"] / 1000
+    # Same-model transient retry ONLY (never switches to a fallback model, preserving the
+    # user's designated high-intensity model and reasoning parameters across retries).
+    max_retries = max(0, min(3, int(model_opts.get("retryMaxAttempts") or 0)))
+    transient_retries = 0
+    prior_usage = {}
+    result = None
+    for attempt in range(max_retries + 1):
+        msg_prefix = payload["requestId"] if attempt == 0 else f"{payload['requestId']}#r{attempt}"
+        stream = RawResponsesStream(
+            op, payload["requestId"],
+            echo_live_text=not is_subagent,
+            native_plan=native_plan,
+            message_id_prefix=msg_prefix,
+        )
+        try:
+            with transport.request_cancellation(cancellation, watcher_scope=watcher_scope), \
+                    transport.request_budget(min(pi_gateway.remaining_seconds(op), timeout_seconds)):
+                result = transport.bounded_sse(
+                    base + "/responses", relayed, {"Authorization": "Bearer " + key},
+                    timeout=timeout_seconds, collector=stream,
+                )
+        except transport.ProviderHttpError as http_error:
+            retryable, _status, retry_after = _transient_http_retry_info(http_error)
+            if not retryable or attempt >= max_retries:
+                raise
+            wait_seconds = (
+                retry_after
+                if isinstance(retry_after, (int, float)) and 1 <= retry_after <= 15
+                else _CODEX_RETRY_BACKOFF_SECONDS[min(attempt, len(_CODEX_RETRY_BACKOFF_SECONDS) - 1)]
+            )
+            if min(pi_gateway.remaining_seconds(op), timeout_seconds) < wait_seconds + 15:
+                raise
+            _cancellable_backoff(wait_seconds, cancellation)
+            service.principal_for_work(op)
+            transient_retries += 1
+            continue
+
+        retryable_stream, _reason = _is_transient_codex_result(result)
+        if retryable_stream and attempt < max_retries:
+            wait_seconds = _CODEX_RETRY_BACKOFF_SECONDS[min(attempt, len(_CODEX_RETRY_BACKOFF_SECONDS) - 1)]
+            if min(pi_gateway.remaining_seconds(op), timeout_seconds) >= wait_seconds + 15:
+                _merge_usage(prior_usage, usage_numbers(result.get("usage")))
+                _cancellable_backoff(wait_seconds, cancellation)
+                service.principal_for_work(op)
+                transient_retries += 1
+                continue
+        break
     service.principal_for(PiOperation.objects.get(pk=op.pk))
 
     # result["usage"] is a real usage dict for response.completed/
@@ -565,16 +694,22 @@ def model_relay(payload, op, principal):
     # usable usage still produces a normal completed dispatch with an empty
     # usage_json, never a crash.
     usage = usage_numbers(result.get("usage"))
+    if prior_usage:
+        merged = dict(prior_usage)
+        _merge_usage(merged, usage)
+        usage = {**usage, **merged}
     usage_payload = dict(result.get("usage") or {})
     for key in ("inputTokens", "outputTokens", "cachedInputTokens"):
         if usage.get(key) is not None:
             usage_payload[key] = usage[key]
+    if transient_retries > 0:
+        usage_payload["codexTransientRetries"] = transient_retries
     if guidance_trace:
         usage_payload["codexGuidance"] = guidance_trace
     exact_cost = cost_exact_cents(model, usage)
     if exact_cost is not None:
         usage_payload["costExactCents"] = round(exact_cost, 4)
-        usage_payload["priceVersion"] = price_version(options(model)["pricing"])
+        usage_payload["priceVersion"] = price_version(model_opts["pricing"])
 
     return {"status": 200, "contentType": "text/event-stream", "events": result["events"]}, usage_payload, result.get("id", "")
 
