@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
-"""Host-side Mac loopback HMAC-SHA256 bridge for allowlisted DingTalk DWS CLI (v1.0+) commands.
+"""Host-side Mac loopback HMAC-SHA256 bridge for allowlisted DingTalk DWS CLI (v1.0.72+) commands.
 
 Security guarantees:
 - Binds strictly to 127.0.0.1 (never 0.0.0.0 or LAN).
 - Verifies X-Teruisi-Timestamp (<= 120s skew) and X-Teruisi-Signature (HMAC-SHA256).
 - Uses subprocess.run([...], shell=False) with an explicit Shortcut allowlist and --format json.
-- Write commands require a verified confirmationDigest (>= 16 chars) from user UI confirmation.
-- Never exposes credentials or raw shell access to containers or remote callers.
+- Never exposes personal chat outbound messaging (`chat +dm` / `chat +send-to-group`); all outbound
+  chat replies strictly use the enterprise 「志高助手」 robot channel.
+- Write commands require a verified confirmationDigest (>= 16 chars) from user confirmation.
+- Supports smart 6-format document reading (adoc, axls, able, dlink, and Drive files .xlsx/.xls/
+  .docx/.pdf/.csv/.md via isolated temporary download + built-in document_parser).
 """
 from __future__ import annotations
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone, timedelta
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -24,6 +33,14 @@ from typing import Any
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("TERUISI_DWS_BRIDGE_PORT", "5792"))
 SECRET = os.environ.get("TERUISI_DWS_BRIDGE_SECRET", "").strip()
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+MAX_DRIVE_DOWNLOAD_BYTES = 16 * 1024 * 1024
+PARSEABLE_FILE_EXTS = frozenset({"xlsx", "xls", "docx", "pdf", "csv", "tsv", "md", "markdown", "txt", "json", "yaml", "yml"})
+
+# Allow importing backend/ai_assistant/document_parser.py without full Django startup.
+_BACKEND_DIR = str(Path(__file__).resolve().parents[2] / "backend")
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
 
 
 def resolve_dws_bin() -> str:
@@ -56,7 +73,536 @@ def _clean_str(val: Any, max_len: int = 2000) -> str:
     return s[:max_len]
 
 
+def _ms_to_iso(ts_ms: Any) -> str | None:
+    try:
+        n = int(ts_ms)
+        if n <= 0:
+            return None
+        if n > 10**11:
+            return datetime.fromtimestamp(n / 1000.0, tz=SHANGHAI_TZ).isoformat()
+        return datetime.fromtimestamp(n, tz=SHANGHAI_TZ).isoformat()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _run_dws(cli_args: list[str], *, stdin_text: str | None = None, cwd: str | None = None, timeout: int = 28) -> tuple[int, Any, str]:
+    dws_bin = resolve_dws_bin()
+    proc = subprocess.run(
+        [dws_bin, *cli_args],
+        input=stdin_text,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        shell=False,
+    )
+    parsed: Any = None
+    if proc.stdout.strip():
+        try:
+            parsed = json.loads(proc.stdout)
+        except ValueError:
+            parsed = {"rawOutput": proc.stdout[:12000]}
+    err_text = (proc.stderr or proc.stdout or "")[:1000]
+    return proc.returncode, parsed, err_text
+
+
+def _parse_local_document(raw_bytes: bytes, file_name: str) -> dict[str, Any]:
+    # Lightweight standalone load of document_parser without Django ORM dependency.
+    import importlib.util
+    if "ai_assistant.policy" not in sys.modules:
+        import types
+        pkg = types.ModuleType("ai_assistant")
+        pkg.__path__ = [os.path.join(_BACKEND_DIR, "ai_assistant")]
+        sys.modules.setdefault("ai_assistant", pkg)
+        pol = types.ModuleType("ai_assistant.policy")
+
+        class AiError(Exception):
+            def __init__(self, message, code="invalid_request", status=400):
+                super().__init__(message)
+                self.code = code
+                self.status = status
+
+        pol.AiError = AiError
+        sys.modules["ai_assistant.policy"] = pol
+    from ai_assistant.document_parser import parse_document
+    return parse_document(raw_bytes, file_name=file_name, max_bytes=MAX_DRIVE_DOWNLOAD_BYTES, max_chars=28000, max_rows_per_sheet=80)
+
+
+def _extract_node_meta(inspect_payload: Any) -> dict[str, Any]:
+    if not isinstance(inspect_payload, dict):
+        return {}
+    d1 = inspect_payload.get("data")
+    if isinstance(d1, dict):
+        d2 = d1.get("data")
+        if isinstance(d2, dict) and isinstance(d2.get("file"), dict):
+            return d2["file"]
+        if isinstance(d1.get("file"), dict):
+            return d1["file"]
+    if isinstance(inspect_payload.get("file"), dict):
+        return inspect_payload["file"]
+    return {}
+
+
+def _inspect_node(node_id: str) -> dict[str, Any]:
+    rc, parsed, _ = _run_dws(["drive", "+inspect", "--node", node_id, "--format", "json"], timeout=12)
+    if rc != 0:
+        return {}
+    return _extract_node_meta(parsed)
+
+
+def _resolve_dlink(node_id: str, max_hops: int = 3) -> tuple[str, dict[str, Any]]:
+    visited: set[str] = set()
+    cur = node_id
+    meta: dict[str, Any] = {}
+    for _ in range(max_hops):
+        if not cur or cur in visited:
+            break
+        visited.add(cur)
+        meta = _inspect_node(cur)
+        ext = str(meta.get("extension") or "").lower()
+        if ext != "dlink":
+            return cur, meta
+        rc, info, _ = _run_dws(["doc", "info", "--node", cur, "--format", "json"], timeout=12)
+        if rc != 0 or not isinstance(info, dict):
+            break
+        src = (info.get("result") or info.get("data") or info).get("linkSourceInfo")
+        target = src.get("nodeId") if isinstance(src, dict) else None
+        if not isinstance(target, str) or not target.strip():
+            break
+        cur = target.strip()
+    return cur, meta
+
+
+def _enrich_search_results(payload: Any, max_inspect: int = 8) -> Any:
+    if not isinstance(payload, dict):
+        return payload
+    candidates = None
+    for key in ("documents", "items", "files"):
+        if isinstance(payload.get(key), list):
+            candidates = payload[key]
+            break
+    if candidates is None and isinstance(payload.get("data"), dict):
+        inner = payload["data"]
+        for key in ("documents", "items", "files"):
+            if isinstance(inner.get(key), list):
+                candidates = inner[key]
+                break
+        if candidates is None and isinstance(inner.get("data"), dict):
+            for key in ("documents", "items", "files"):
+                if isinstance(inner["data"].get(key), list):
+                    candidates = inner["data"][key]
+                    break
+    if not candidates:
+        return payload
+
+    targets = [
+        item for item in candidates[:max_inspect]
+        if isinstance(item, dict) and item.get("nodeId") and not item.get("modifyTime")
+    ]
+    if not targets:
+        return payload
+
+    def fetch_one(nid: str) -> tuple[str, dict[str, Any]]:
+        return nid, _inspect_node(nid)
+
+    enriched: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for nid, meta in pool.map(lambda it: fetch_one(str(it["nodeId"])), targets):
+            if meta:
+                enriched[nid] = meta
+
+    for item in targets:
+        meta = enriched.get(str(item["nodeId"]))
+        if not meta:
+            continue
+        if meta.get("modifyTime"):
+            item["modifyTime"] = meta["modifyTime"]
+            item["modifyTimeIso"] = _ms_to_iso(meta["modifyTime"])
+        if meta.get("createTime"):
+            item["createTimeIso"] = _ms_to_iso(meta["createTime"])
+        if meta.get("extension"):
+            item["extension"] = meta["extension"]
+        if meta.get("type"):
+            item["fileType"] = meta["type"]
+        if meta.get("fileSize") is not None:
+            item["fileSize"] = meta["fileSize"]
+        if meta.get("docUrl"):
+            item["docUrl"] = meta["docUrl"]
+    return payload
+
+
+def _read_sheet_node(node_id: str, meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    rc, listed, err = _run_dws(["sheet", "list", "--node", node_id, "--format", "json"], timeout=15)
+    if rc != 0:
+        return 422, {"ok": False, "nonRetryable": True, "error": "sheet_list_failed", "message": err[:400]}
+    raw_sheets = []
+    if isinstance(listed, dict):
+        raw_sheets = listed.get("sheets") or (listed.get("data") or {}).get("sheets") or listed.get("result") or []
+    if not isinstance(raw_sheets, list):
+        raw_sheets = []
+    parts: list[str] = []
+    sheet_summaries: list[dict[str, Any]] = []
+    for sheet in raw_sheets[:4]:
+        if not isinstance(sheet, dict):
+            continue
+        sid = str(sheet.get("id") or sheet.get("sheetId") or "").strip()
+        sname = str(sheet.get("name") or sheet.get("title") or sid or "Sheet")
+        if not sid:
+            continue
+        r_rc, r_data, _ = _run_dws(
+            ["sheet", "range", "read", "--node", node_id, "--sheet-id", sid, "--range", "A1:Z60", "--format", "json"],
+            timeout=18,
+        )
+        if r_rc != 0 or not isinstance(r_data, dict):
+            sheet_summaries.append({"name": sname, "sheetId": sid, "error": "range_read_failed"})
+            continue
+        cells = r_data.get("cells") or (r_data.get("data") or {}).get("cells") or []
+        rows_txt: list[list[str]] = []
+        for row in cells[:60]:
+            if not isinstance(row, list):
+                continue
+            vals = [str((c.get("value") if isinstance(c, dict) else c) or "").replace("\n", " ").replace("|", "\\|").strip()[:80] for c in row[:24]]
+            if any(vals):
+                rows_txt.append(vals)
+        sheet_summaries.append({"name": sname, "sheetId": sid, "rowsRead": len(rows_txt), "hasMore": bool(r_data.get("hasMore"))})
+        if rows_txt:
+            col_n = max(len(r) for r in rows_txt)
+            head = [rows_txt[0][i] if i < len(rows_txt[0]) else f"列{i+1}" for i in range(col_n)]
+            lines = [f"| {' | '.join(head)} |", f"| {' | '.join(['---'] * col_n)} |"]
+            for body_r in rows_txt[1:]:
+                padded = [body_r[i] if i < len(body_r) else "" for i in range(col_n)]
+                lines.append(f"| {' | '.join(padded)} |")
+            parts.append(f"### 工作表：{sname}\n" + "\n".join(lines))
+    return 200, {
+        "ok": True,
+        "command": "doc.read",
+        "result": {
+            "nodeId": node_id,
+            "name": meta.get("name") or node_id,
+            "docFormat": "axls",
+            "modifyTimeIso": _ms_to_iso(meta.get("modifyTime")),
+            "sheets": sheet_summaries,
+            "text": "\n\n".join(parts)[:28000] or "（在线电子表格暂无可读单元格内容）",
+        },
+    }
+
+
+def _read_aitable_node(node_id: str, meta: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    rc, tables_res, err = _run_dws(["aitable", "+table-list", "--base-id", node_id, "--format", "json"], timeout=18)
+    if rc != 0:
+        return 422, {"ok": False, "nonRetryable": True, "error": "aitable_read_failed", "message": err[:400]}
+    tables = []
+    if isinstance(tables_res, dict):
+        d = tables_res.get("data") if isinstance(tables_res.get("data"), dict) else tables_res
+        tables = d.get("tables") or d.get("items") or []
+    out_tables: list[dict[str, Any]] = []
+    for tbl in (tables if isinstance(tables, list) else [])[:3]:
+        if not isinstance(tbl, dict):
+            continue
+        tid = str(tbl.get("id") or tbl.get("tableId") or "").strip()
+        tname = str(tbl.get("name") or tid)
+        if not tid:
+            continue
+        q_rc, q_res, _ = _run_dws(
+            ["aitable", "+record-query", "--base-id", node_id, "--table-id", tid, "--limit", "30", "--format", "json"],
+            timeout=18,
+        )
+        out_tables.append({
+            "tableId": tid,
+            "name": tname,
+            "queryOk": q_rc == 0,
+            "data": q_res if q_rc == 0 else None,
+        })
+    return 200, {
+        "ok": True,
+        "command": "doc.read",
+        "result": {
+            "nodeId": node_id,
+            "name": meta.get("name") or node_id,
+            "docFormat": "able",
+            "modifyTimeIso": _ms_to_iso(meta.get("modifyTime")),
+            "tables": out_tables,
+        },
+    }
+
+
+def _read_drive_file_node(node_id: str, meta: dict[str, Any], ext: str) -> tuple[int, dict[str, Any]]:
+    file_size = int(meta.get("fileSize") or 0)
+    if file_size > MAX_DRIVE_DOWNLOAD_BYTES:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "file_too_large",
+            "message": f"钉盘文件 {meta.get('name')} 大小超过 16 MB 直读上限（{file_size} bytes）",
+        }
+    orig_name = str(meta.get("name") or f"file.{ext}")
+    if not orig_name.lower().endswith(f".{ext}"):
+        orig_name = f"{orig_name}.{ext}"
+    safe_local_name = f"downloaded.{ext}"
+    with tempfile.TemporaryDirectory(prefix="teruisi-dws-read-") as tmpdir:
+        rc, _, err = _run_dws(
+            ["drive", "+download", "--node", node_id, "--output", safe_local_name, "--format", "json"],
+            cwd=tmpdir,
+            timeout=30,
+        )
+        local_path = os.path.join(tmpdir, safe_local_name)
+        if rc != 0 or not os.path.isfile(local_path):
+            return 422, {
+                "ok": False,
+                "nonRetryable": True,
+                "error": "drive_download_failed",
+                "message": f"下载钉盘文件失败：{err[:300]}",
+            }
+        raw = Path(local_path).read_bytes()
+    try:
+        parsed = _parse_local_document(raw, orig_name)
+    except Exception as parse_err:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "document_parse_failed",
+            "message": f"解析钉盘文件 {orig_name} 失败：{parse_err}",
+        }
+    return 200, {
+        "ok": True,
+        "command": "doc.read",
+        "result": {
+            "nodeId": node_id,
+            "name": orig_name,
+            "docFormat": ext,
+            "fileSize": len(raw),
+            "modifyTimeIso": _ms_to_iso(meta.get("modifyTime")),
+            "docUrl": meta.get("docUrl") or "",
+            "summary": parsed.get("summary"),
+            "sheetCount": parsed.get("sheetCount"),
+            "rowCount": parsed.get("rowCount"),
+            "truncated": parsed.get("truncated"),
+            "warnings": parsed.get("warnings"),
+            "text": parsed.get("text"),
+        },
+    }
+
+
+def _handle_smart_doc_read(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    node = _clean_str(p.get("nodeId") or p.get("node"), 500)
+    query = _clean_str(p.get("query"), 200)
+    scope = _clean_str(p.get("scope"), 20)
+    kw = _clean_str(p.get("keyword"), 120)
+    if not node and not query:
+        return 422, {"ok": False, "nonRetryable": True, "error": "missing_target", "message": "doc.read 必须提供 nodeId 或 query"}
+
+    # If user passed only a query title, attempt doc +fetch --query first, or inspect resolved node
+    if not node:
+        args = ["doc", "+fetch", "--query", query]
+        if scope in ("full", "outline", "keyword"):
+            args += ["--scope", scope]
+        if scope == "keyword" and kw:
+            args += ["--keyword", kw]
+        args += ["--format", "json"]
+        rc, parsed, err = _run_dws(args, timeout=24)
+        if rc == 0:
+            return 200, {"ok": True, "command": "doc.read", "result": parsed}
+        return 422, {"ok": False, "nonRetryable": True, "error": "doc_fetch_failed", "message": f"按标题读取失败（可能为钉盘 Excel/Word/PDF 或多候选，请先 doc.search 获取 nodeId）：{err[:300]}"}
+
+    resolved_id, meta = _resolve_dlink(node)
+    ext = str(meta.get("extension") or "").lower()
+    node_type = str(meta.get("type") or "").upper()
+
+    if ext == "axls":
+        return _read_sheet_node(resolved_id, meta)
+    if ext == "able":
+        return _read_aitable_node(resolved_id, meta)
+    if node_type == "FILE" and ext in PARSEABLE_FILE_EXTS:
+        return _read_drive_file_node(resolved_id, meta, ext)
+    if node_type == "FILE" and ext and ext != "adoc":
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "unsupported_file_extension",
+            "message": f"节点 {meta.get('name') or resolved_id} 类型为 .{ext}，暂不支持直接解析正文。",
+            "file": meta,
+        }
+
+    args = ["doc", "+fetch", "--node", resolved_id]
+    if scope in ("full", "outline", "keyword"):
+        args += ["--scope", scope]
+    if scope == "keyword" and kw:
+        args += ["--keyword", kw]
+    args += ["--format", "json"]
+    rc, parsed, err = _run_dws(args, timeout=24)
+    if rc == 0:
+        return 200, {"ok": True, "command": "doc.read", "result": parsed}
+    return 422, {
+        "ok": False,
+        "nonRetryable": True,
+        "error": "doc_read_failed",
+        "message": f"读取文档节点失败（type={node_type or 'unknown'}, ext={ext or 'unknown'}）：{err[:360]}",
+    }
+
+
+def _handle_drive_archive_file(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    file_name = _clean_str(p.get("fileName"), 180)
+    content_b64 = _clean_str(p.get("contentBase64"), 24 * 1024 * 1024)
+    folder_name = _clean_str(p.get("folderName"), 80) or f"AI生成归档-{datetime.now(SHANGHAI_TZ).strftime('%Y-%m')}"
+    target_folder = _clean_str(p.get("folderId"), 160)
+    if not file_name or not content_b64:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_params", "message": "drive.archive_file 必须提供 fileName 和 contentBase64"}
+    try:
+        raw = base64.b64decode(content_b64, validate=True)
+    except ValueError:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_base64", "message": "contentBase64 解码失败"}
+    if not 0 < len(raw) <= MAX_DRIVE_DOWNLOAD_BYTES:
+        return 422, {"ok": False, "nonRetryable": True, "error": "file_too_large", "message": "归档文件必须小于 16 MB"}
+
+    safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", file_name).strip(". ") or "report.bin"
+    if not target_folder:
+        # Look for existing archive folder or create it in root
+        rc_s, s_res, _ = _run_dws(["drive", "+search", "--query", folder_name, "--limit", "5", "--format", "json"], timeout=15)
+        if rc_s == 0 and isinstance(s_res, dict):
+            d = s_res.get("data") if isinstance(s_res.get("data"), dict) else s_res
+            items = d.get("items") or (d.get("data") or {}).get("items") or []
+            for it in items:
+                if isinstance(it, dict) and str(it.get("type") or "").upper() == "FOLDER" and it.get("name") == folder_name:
+                    target_folder = str(it.get("nodeId") or "")
+                    break
+        if not target_folder:
+            rc_c, c_res, _ = _run_dws(["drive", "+create-folder", "--name", folder_name, "--format", "json"], timeout=15)
+            if rc_c == 0 and isinstance(c_res, dict):
+                d = c_res.get("data") if isinstance(c_res.get("data"), dict) else c_res
+                folder_obj = d.get("folder") or d.get("data") or d
+                if isinstance(folder_obj, dict):
+                    target_folder = str(folder_obj.get("nodeId") or folder_obj.get("fileId") or "")
+
+    with tempfile.TemporaryDirectory(prefix="teruisi-dws-upload-") as tmpdir:
+        local_path = os.path.join(tmpdir, safe_name)
+        Path(local_path).write_bytes(raw)
+        up_args = ["drive", "+upload", "--file", safe_name, "--file-name", safe_name]
+        if target_folder:
+            up_args += ["--folder", target_folder]
+        up_args += ["--yes", "--format", "json"]
+        rc_u, u_res, err = _run_dws(up_args, cwd=tmpdir, timeout=40)
+    if rc_u != 0:
+        return 502, {"ok": False, "error": "drive_upload_failed", "message": err[:400]}
+    return 200, {"ok": True, "command": "drive.archive_file", "result": {"folderName": folder_name, "folderId": target_folder, "upload": u_res}}
+
+
 def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str], str | None]:
+    # --- Docs / Drive / Wiki ---
+    if command == "doc.recent":
+        limit = _clamp_int(p.get("limit"), 15, 1, 20)
+        args = ["drive", "+recent", "--limit", str(limit)]
+        op_type = _clean_str(p.get("operateType"), 4)
+        if op_type in ("0", "1"):
+            args += ["--operate-type", op_type]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "doc.search":
+        query = _clean_str(p.get("query"), 200)
+        limit = _clamp_int(p.get("limit"), 10, 1, 30)
+        args = ["doc", "+search"]
+        if query:
+            args += ["--query", query]
+        cursor = _clean_str(p.get("cursor"), 400)
+        if cursor:
+            args += ["--cursor", cursor]
+        args += ["--limit", str(limit), "--format", "json"]
+        return args, None
+
+    if command == "drive.search":
+        query = _clean_str(p.get("query"), 200)
+        if not query:
+            raise ValueError("drive.search requires query")
+        limit = _clamp_int(p.get("limit"), 15, 1, 30)
+        args = ["drive", "+search", "--query", query, "--limit", str(limit)]
+        cursor = _clean_str(p.get("cursor"), 400)
+        if cursor:
+            args += ["--cursor", cursor]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "drive.list":
+        limit = _clamp_int(p.get("limit"), 20, 1, 50)
+        args = ["drive", "+list", "--limit", str(limit)]
+        folder = _clean_str(p.get("folder"), 200)
+        if folder:
+            args += ["--folder", folder]
+        cursor = _clean_str(p.get("cursor"), 400)
+        if cursor:
+            args += ["--cursor", cursor]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "wiki.list":
+        space_type = _clean_str(p.get("spaceType") or "orgSpace", 20)
+        if space_type not in ("orgSpace", "mySpace"):
+            space_type = "orgSpace"
+        limit = _clamp_int(p.get("limit"), 20, 1, 50)
+        return ["wiki", "space", "list", "--type", space_type, "--limit", str(limit), "--format", "json"], None
+
+    # --- Chat / Group history (READ-ONLY) ---
+    if command == "chat.recent":
+        limit = _clamp_int(p.get("limit"), 15, 1, 50)
+        args = ["chat", "+recent-conversations", "--limit", str(limit)]
+        start = _clean_str(p.get("start"), 64)
+        if start:
+            args += ["--start", start]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "chat.messages":
+        group = _clean_str(p.get("group") or p.get("conversationId"), 256)
+        chat_query = _clean_str(p.get("chatQuery") or p.get("query"), 200)
+        if not group and not chat_query:
+            raise ValueError("chat.messages requires group (conversationId/name) or chatQuery")
+        limit = _clamp_int(p.get("limit"), 30, 1, 100)
+        args = ["chat", "+chat-messages", "--no-reactions", "--limit", str(limit)]
+        if group:
+            args += ["--group", group]
+        else:
+            args += ["--chat-query", chat_query]
+        start = _clean_str(p.get("start"), 64)
+        end = _clean_str(p.get("end"), 64)
+        if start:
+            args += ["--start", start]
+        if end:
+            args += ["--end", end]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "chat.search":
+        query = _clean_str(p.get("query"), 200)
+        limit = _clamp_int(p.get("limit"), 20, 1, 50)
+        args = ["chat", "+search-msg", "--limit", str(limit)]
+        if query:
+            args += ["--query", query]
+        group = _clean_str(p.get("group"), 256)
+        if group:
+            args += ["--chat-query", group]
+        start = _clean_str(p.get("start"), 64)
+        end = _clean_str(p.get("end"), 64)
+        if start:
+            args += ["--start", start]
+        if end:
+            args += ["--end", end]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "chat.at_me":
+        days = _clamp_int(p.get("days"), 7, 1, 30)
+        limit = _clamp_int(p.get("limit"), 20, 1, 50)
+        args = ["chat", "+at-me", "--days", str(days), "--limit", str(limit), "--no-reactions"]
+        group = _clean_str(p.get("group"), 256)
+        if group:
+            args += ["--group", group]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "chat.unread":
+        count = _clamp_int(p.get("limit") or p.get("count"), 20, 1, 50)
+        return ["chat", "+unread-chats", "--count", str(count), "--format", "json"], None
+
+    # --- Calendar / Todo / Minutes ---
     if command == "calendar.list":
         preset = _clean_str(p.get("preset"), 20).lower()
         if preset == "today":
@@ -74,6 +620,22 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         args += ["--limit", str(limit), "--format", "json"]
         return args, None
 
+    if command == "calendar.free_slots":
+        in_days = _clamp_int(p.get("inDays"), 0, 0, 30)
+        args = ["calendar", "+free-slots", "--in-days", str(in_days)]
+        fr = _clean_str(p.get("fromHour"), 10)
+        to = _clean_str(p.get("toHour"), 10)
+        if fr:
+            args += ["--from", fr]
+        if to:
+            args += ["--to", to]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "calendar.conflicts":
+        in_days = _clamp_int(p.get("inDays"), 0, 0, 30)
+        return ["calendar", "+conflicts", "--in-days", str(in_days), "--format", "json"], None
+
     if command == "todo.list":
         query = _clean_str(p.get("query"), 200)
         if query:
@@ -86,49 +648,124 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         args += ["--size", str(size), "--format", "json"]
         return args, None
 
-    if command == "doc.recent":
-        limit = _clamp_int(p.get("limit"), 15, 1, 20)
-        args = ["drive", "+recent", "--limit", str(limit)]
-        op_type = _clean_str(p.get("operateType"), 4)
-        if op_type in ("0", "1"):
-            args += ["--operate-type", op_type]
-        args += ["--format", "json"]
-        return args, None
-
-    if command == "doc.search":
-        query = _clean_str(p.get("query"), 200)
-        limit = _clamp_int(p.get("limit"), 10, 1, 30)
-        args = ["doc", "+search"]
-        if query:
-            args += ["--query", query]
-        args += ["--limit", str(limit), "--format", "json"]
-        return args, None
-
-    if command == "doc.read":
-        node = _clean_str(p.get("nodeId") or p.get("node"), 500)
-        query = _clean_str(p.get("query"), 200)
-        if not node and not query:
-            raise ValueError("doc.read requires nodeId (node ID/URL) or query (exact document title)")
-        args = ["doc", "+fetch"]
-        if node:
-            args += ["--node", node]
-        else:
-            args += ["--query", query]
-        scope = _clean_str(p.get("scope"), 20)
-        if scope in ("full", "outline", "keyword"):
-            args += ["--scope", scope]
-        kw = _clean_str(p.get("keyword"), 120)
-        if scope == "keyword" and kw:
+    if command == "minutes.latest":
+        args = ["minutes", "+latest"]
+        kw = _clean_str(p.get("query") or p.get("keyword"), 120)
+        if kw:
             args += ["--keyword", kw]
         args += ["--format", "json"]
         return args, None
 
+    if command == "minutes.search":
+        query = _clean_str(p.get("query"), 200)
+        limit = _clamp_int(p.get("limit"), 15, 1, 50)
+        args = ["minutes", "+search", "--limit", str(limit)]
+        if query:
+            args += ["--query", query]
+        args += ["--format", "json"]
+        return args, None
+
     if command == "minutes.read":
-        minute_id = _clean_str(p.get("minuteId"), 200)
+        minute_id = _clean_str(p.get("minuteId") or p.get("id"), 200)
         if not minute_id:
             raise ValueError("minutes.read requires minuteId")
-        return ["minutes", "get", minute_id, "--format", "json"], None
+        return ["minutes", "+detail", "--id", minute_id, "--format", "json"], None
 
+    # --- OA Approvals & Work Reports ---
+    if command == "oa.list":
+        scope = _clean_str(p.get("oaScope") or "pending", 20).lower()
+        sub = {
+            "pending": "+list-pending",
+            "submitted": "+list-submitted",
+            "cc": "+list-cc",
+            "executed": "+list-executed",
+        }.get(scope, "+list-pending")
+        limit = _clamp_int(p.get("limit"), 20, 1, 50)
+        now = datetime.now(SHANGHAI_TZ)
+        start = _clean_str(p.get("start"), 64)
+        end = _clean_str(p.get("end"), 64)
+        args = ["oa", sub, "--limit", str(limit)]
+        if sub == "+list-pending":
+            start_ms = start if start.isdigit() else str(int((now - timedelta(days=90)).timestamp() * 1000))
+            end_ms = end if end.isdigit() else str(int(now.timestamp() * 1000))
+            args += ["--start", start_ms, "--end", end_ms]
+        else:
+            if start:
+                args += ["--create-time-from", start]
+            if end:
+                args += ["--create-time-to", end]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "oa.detail":
+        inst_id = _clean_str(p.get("instanceId"), 200)
+        if not inst_id:
+            raise ValueError("oa.detail requires instanceId")
+        return ["oa", "approval", "detail", "--instance-id", inst_id, "--format", "json"], None
+
+    if command == "report.list":
+        box = _clean_str(p.get("box") or "inbox", 20).lower()
+        sub = "+outbox-list" if box == "outbox" else "+inbox-list"
+        size = _clamp_int(p.get("limit") or p.get("size"), 20, 1, 50)
+        now = datetime.now(SHANGHAI_TZ)
+        start = _clean_str(p.get("start"), 64) or (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00+08:00")
+        end = _clean_str(p.get("end"), 64) or now.strftime("%Y-%m-%dT23:59:59+08:00")
+        args = ["report", sub, "--size", str(size), "--start", start, "--end", end, "--format", "json"]
+        return args, None
+
+    if command == "report.latest":
+        args = ["report", "+report-latest"]
+        kw = _clean_str(p.get("query") or p.get("keyword"), 120)
+        if kw:
+            args += ["--keyword", kw]
+        args += ["--format", "json"]
+        return args, None
+
+    # --- Mail & Contacts ---
+    if command == "mail.list":
+        unread_only = str(p.get("unreadOnly") or "").lower() in ("true", "1")
+        limit = _clamp_int(p.get("limit"), 15, 1, 30)
+        if unread_only:
+            return ["mail", "+unread-mail", "--size", str(limit), "--format", "json"], None
+        return ["mail", "+recent-mail", "--limit", str(limit), "--format", "json"], None
+
+    if command == "mail.search":
+        query = _clean_str(p.get("query"), 200)
+        if not query:
+            raise ValueError("mail.search requires query")
+        size = _clamp_int(p.get("limit") or p.get("size"), 15, 1, 30)
+        return ["mail", "+search-mail", "--query", query, "--size", str(size), "--format", "json"], None
+
+    if command == "mail.read":
+        msg_id = _clean_str(p.get("messageId") or p.get("id"), 200)
+        if not msg_id:
+            raise ValueError("mail.read requires messageId")
+        args = ["mail", "+message", "--id", msg_id]
+        email = _clean_str(p.get("email"), 200)
+        if email:
+            args += ["--email", email]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "contact.search_person":
+        query = _clean_str(p.get("query"), 120)
+        if not query:
+            raise ValueError("contact.search_person requires query")
+        return ["aisearch", "+search-person", "--query", query, "--format", "json"], None
+
+    if command == "contact.dept_members":
+        dept = _clean_str(p.get("dept") or p.get("query"), 120)
+        if not dept:
+            raise ValueError("contact.dept_members requires dept")
+        return ["contact", "+dept-members", "--dept", dept, "--format", "json"], None
+
+    if command == "contact.by_mobile":
+        mobile = _clean_str(p.get("mobile"), 30)
+        if not mobile:
+            raise ValueError("contact.by_mobile requires mobile")
+        return ["contact", "+by-mobile", "--mobile", mobile, "--format", "json"], None
+
+    # --- Confirmed WRITE commands ---
     if command == "calendar.create":
         title = _clean_str(p.get("title"), 200)
         start = _clean_str(p.get("start"), 64)
@@ -145,12 +782,7 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
                 "--with", with_names,
                 "--yes", "--format", "json",
             ], None
-        args = [
-            "calendar", "+create",
-            "--title", title,
-            "--start", start,
-            "--end", end,
-        ]
+        args = ["calendar", "+create", "--title", title, "--start", start, "--end", end]
         desc = _clean_str(p.get("description"), 2000)
         loc = _clean_str(p.get("location"), 200)
         if desc:
@@ -160,6 +792,20 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         args += ["--yes", "--format", "json"]
         return args, None
 
+    if command == "calendar.reschedule":
+        event_id = _clean_str(p.get("eventId") or p.get("event"), 200)
+        start = _clean_str(p.get("start"), 64)
+        end = _clean_str(p.get("end"), 64)
+        if not event_id or not start or not end:
+            raise ValueError("calendar.reschedule requires eventId, start, end")
+        return ["calendar", "+reschedule", "--event", event_id, "--start", start, "--end", end, "--yes", "--format", "json"], None
+
+    if command == "calendar.cancel":
+        event_id = _clean_str(p.get("eventId") or p.get("event"), 200)
+        if not event_id:
+            raise ValueError("calendar.cancel requires eventId")
+        return ["calendar", "+cancel-event", "--event", event_id, "--yes", "--format", "json"], None
+
     if command == "todo.create":
         title = _clean_str(p.get("title"), 200)
         if not title:
@@ -168,18 +814,19 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         task_text = f"{title}（{desc}）" if desc else title
         assign_to = _clean_str(p.get("assignTo"), 100)
         if assign_to:
-            return [
-                "todo", "+assign",
-                "--to", assign_to,
-                "--task", task_text,
-                "--yes", "--format", "json",
-            ], None
+            return ["todo", "+assign", "--to", assign_to, "--task", task_text, "--yes", "--format", "json"], None
         args = ["todo", "+remind", "--task", task_text]
         due_at = _clean_str(p.get("dueAt"), 64)
         if due_at:
             args += ["--at", due_at]
         args += ["--yes", "--format", "json"]
         return args, None
+
+    if command == "todo.complete":
+        task_id = _clean_str(p.get("taskId"), 200)
+        if not task_id:
+            raise ValueError("todo.complete requires taskId")
+        return ["todo", "+complete", "--task-id", task_id, "--yes", "--format", "json"], None
 
     if command == "doc.draft":
         title = _clean_str(p.get("title"), 200)
@@ -196,6 +843,37 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         args += ["--format", "json"]
         return args, content
 
+    if command == "sheet.create":
+        name = _clean_str(p.get("title") or p.get("name"), 200)
+        if not name:
+            raise ValueError("sheet.create requires title")
+        values = p.get("values")
+        if not isinstance(values, list) or not values:
+            raise ValueError("sheet.create requires non-empty 2D values array")
+        args = ["sheet", "create-with-data", "--name", name, "--values", json.dumps(values, ensure_ascii=False)]
+        folder = _clean_str(p.get("folder"), 160)
+        workspace = _clean_str(p.get("workspace"), 160)
+        if folder:
+            args += ["--folder", folder]
+        elif workspace:
+            args += ["--workspace", workspace]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "aitable.upsert":
+        base_id = _clean_str(p.get("baseId"), 160)
+        table_id = _clean_str(p.get("tableId"), 160)
+        records = p.get("records")
+        if not base_id or not table_id or not isinstance(records, list) or not records:
+            raise ValueError("aitable.upsert requires baseId, tableId, and records array")
+        return [
+            "aitable", "+record-upsert",
+            "--base-id", base_id,
+            "--table-id", table_id,
+            "--records", json.dumps(records, ensure_ascii=False),
+            "--yes", "--format", "json",
+        ], None
+
     if command == "reminder.send":
         title = _clean_str(p.get("title"), 200)
         if not title:
@@ -209,23 +887,75 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         args += ["--yes", "--format", "json"]
         return args, None
 
+    if command in ("oa.approve", "oa.reject"):
+        inst_id = _clean_str(p.get("instanceId"), 200)
+        task_id = _clean_str(p.get("taskId"), 200)
+        if not inst_id or not task_id:
+            raise ValueError(f"{command} requires instanceId and taskId")
+        verb = "approve" if command == "oa.approve" else "reject"
+        args = ["oa", "approval", verb, "--instance-id", inst_id, "--task-id", task_id]
+        remark = _clean_str(p.get("remark"), 500)
+        if remark:
+            args += ["--remark", remark]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "doc.read":
+        node_id = _clean_str(p.get("nodeId") or p.get("docId") or p.get("url"), 500)
+        title = _clean_str(p.get("title") or p.get("query"), 200)
+        scope = _clean_str(p.get("scope") or "full", 20).lower()
+        if scope not in ("full", "outline", "keyword"):
+            scope = "full"
+        if node_id:
+            args = ["doc", "+fetch", "--node", node_id, "--scope", scope]
+        elif title:
+            args = ["doc", "+fetch", "--title", title, "--scope", scope]
+        else:
+            raise ValueError("doc.read requires nodeId/url or title")
+        if scope == "keyword":
+            kw = _clean_str(p.get("keyword") or p.get("query"), 120)
+            if kw:
+                args += ["--keyword", kw]
+        args += ["--format", "json"]
+        return args, None
+
+    if command == "mail.send":
+        to = _clean_str(p.get("to"), 500)
+        subject = _clean_str(p.get("subject") or p.get("title"), 200)
+        content = _clean_str(p.get("content"), 12000)
+        if not to or not subject or not content:
+            raise ValueError("mail.send requires to, subject, and content")
+        args = ["mail", "message", "send", "--to", to, "--subject", subject, "--content", content]
+        cc = _clean_str(p.get("cc"), 500)
+        if cc:
+            args += ["--cc", cc]
+        args += ["--format", "json"]
+        return args, None
+
     raise KeyError(command)
 
 
 ALLOWLISTED_COMMANDS = frozenset({
-    "calendar.list",
+    "doc.recent", "doc.search", "drive.search", "drive.list", "doc.read", "wiki.list",
+    "chat.recent", "chat.messages", "chat.search", "chat.at_me", "chat.unread",
+    "calendar.list", "calendar.free_slots", "calendar.conflicts",
     "todo.list",
-    "doc.recent",
-    "doc.search",
-    "doc.read",
-    "minutes.read",
-    "calendar.create",
-    "todo.create",
-    "doc.draft",
-    "reminder.send",
+    "minutes.latest", "minutes.search", "minutes.read",
+    "oa.list", "oa.detail", "report.list", "report.latest",
+    "mail.list", "mail.search", "mail.read",
+    "contact.search_person", "contact.dept_members", "contact.by_mobile",
+    "calendar.create", "calendar.reschedule", "calendar.cancel",
+    "todo.create", "todo.complete",
+    "doc.draft", "sheet.create", "aitable.upsert", "drive.archive_file",
+    "reminder.send", "oa.approve", "oa.reject", "mail.send",
 })
 
-WRITE_COMMANDS = frozenset({"calendar.create", "todo.create", "doc.draft", "reminder.send"})
+WRITE_COMMANDS = frozenset({
+    "calendar.create", "calendar.reschedule", "calendar.cancel",
+    "todo.create", "todo.complete",
+    "doc.draft", "sheet.create", "aitable.upsert", "drive.archive_file",
+    "reminder.send", "oa.approve", "oa.reject", "mail.send",
+})
 
 
 def _verify(ts: str, body: bytes, sig: str) -> bool:
@@ -266,7 +996,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not_found"})
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0 or length > 512 * 1024:
+        if length <= 0 or length > 24 * 1024 * 1024:
             self._send(413, {"error": "invalid_payload_size"})
             return
         body = self.rfile.read(length)
@@ -288,38 +1018,36 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if command in WRITE_COMMANDS and len(str(req.get("confirmationDigest") or "")) < 16:
             self._send(409, {"error": "confirmation_digest_required"})
             return
+
+        if command == "doc.read":
+            status, payload = _handle_smart_doc_read(params)
+            self._send(status, payload)
+            return
+        if command == "drive.archive_file":
+            status, payload = _handle_drive_archive_file(params)
+            self._send(status, payload)
+            return
+
         try:
             cli_args, stdin_text = build_command_invocation(command, params)
         except ValueError as err:
-            self._send(400, {"error": str(err)})
+            self._send(422, {"ok": False, "nonRetryable": True, "error": "invalid_params", "message": str(err)})
             return
-        dws_bin = resolve_dws_bin()
         try:
-            proc = subprocess.run(
-                [dws_bin, *cli_args],
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                timeout=24,
-                shell=False,
-            )
+            rc, parsed, err_text = _run_dws(cli_args, stdin_text=stdin_text, timeout=30)
         except Exception as err:
             self._send(502, {"error": f"exec_failed: {err}"})
             return
-        if proc.returncode != 0:
-            self._send(
-                502,
-                {
-                    "error": "dws_nonzero_exit",
-                    "stderr": (proc.stderr or proc.stdout or "")[:800],
-                    "returncode": proc.returncode,
-                },
-            )
+        if rc != 0:
+            # Distinguish deterministic validation/permission errors (422) from transient faults (502)
+            err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+            cat = str(err_obj.get("category") or err_obj.get("type") or "").lower()
+            http_status = 422 if cat in ("validation", "permission", "not_found", "auth") else 502
+            msg = str(err_obj.get("message") or err_text[:400])
+            self._send(http_status, {"ok": False, "error": "dws_nonzero_exit", "message": msg, "returncode": rc})
             return
-        try:
-            parsed = json.loads(proc.stdout)
-        except ValueError:
-            parsed = {"rawOutput": proc.stdout[:8000]}
+        if command in ("doc.search", "drive.search"):
+            parsed = _enrich_search_results(parsed, max_inspect=8)
         self._send(200, {"ok": True, "command": command, "result": parsed})
 
 

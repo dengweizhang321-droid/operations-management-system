@@ -1,14 +1,33 @@
-"""Trusted Stream ingress and durable, at-most-once external delivery."""
-import json
-import re
+"""Trusted Stream ingress, 3-tier RBAC, multimodal parsing, in-DingTalk confirm loop & durable delivery."""
+from __future__ import annotations
+
+import base64
 from datetime import timedelta, datetime, UTC
+import hashlib
+import json
 from pathlib import Path
+import re
 from django.utils import timezone
 from sales.auth import Principal
 from . import models as m, chat, transport
-from .policy import AiError, canonical, current_principal, digest, fields, mutation, text, valid_scope
+from .policy import (
+    AiError,
+    EMPTY_BUSINESS_SCOPE,
+    canonical,
+    current_principal,
+    digest,
+    dingtalk_colleague_scope,
+    fields,
+    is_dingtalk_colleague_principal,
+    mutation,
+    text,
+    valid_scope,
+)
 
 ACTIVE = ("queued", "running", "ready", "sending")
+_SUPPORTED_MSGTYPES = frozenset({"text", "audio", "picture", "file", "richText"})
+_CONFIRM_CMD_RE = re.compile(r"^(?:确认|同意|执行)\s*#?([23456789A-HJ-NP-Z]{4,6})$", re.I)
+_CANCEL_CMD_RE = re.compile(r"^(?:取消|驳回|拒绝)\s*#?([23456789A-HJ-NP-Z]{4,6})$", re.I)
 
 
 def opaque(value, name, maximum=160):
@@ -35,9 +54,11 @@ def load_config(path):
 
 def validate_config(config):
     required = {"version", "enabled", "profile", "corpId", "unifiedAppId", "robotCode", "robotName", "groups", "bindings"}
-    fields(config, required | {"policyVersion"}, required)
+    fields(config, required | {"policyVersion", "allowAllColleagues"}, required)
     if type(config["version"]) is not int or config["version"] not in (1, 2) or type(config["enabled"]) is not bool or config["robotName"] != "志高助手":
         raise AiError("钉钉问数配置版本或机器人名称无效")
+    if "allowAllColleagues" in config and type(config["allowAllColleagues"]) is not bool:
+        raise AiError("全员同事问答开关无效")
     if config["version"] == 2 and (type(config.get("policyVersion")) is not int or config["policyVersion"] < 1):
         raise AiError("AI 群配置版本无效")
     for key in ("profile", "corpId", "unifiedAppId", "robotCode"):
@@ -74,10 +95,80 @@ def principal_for(config, sender):
     if not config["enabled"]:
         raise AiError("钉钉问数未启用", "access_denied", 403)
     binding = next((b for b in config["bindings"] if b["senderId"] == sender), None)
-    if not binding:
-        raise AiError("钉钉用户尚未绑定", "dingtalk_sender_unbound", 403)
-    principal = Principal(binding["ownerEmail"], binding["ownerEmail"], binding["role"], binding["scope"])
-    return current_principal(principal, write=True, background=True)
+    if binding:
+        principal = Principal(binding["ownerEmail"], binding["ownerEmail"], binding["role"], binding["scope"])
+        return current_principal(principal, write=True, background=True)
+    if config.get("allowAllColleagues") is True:
+        safe_sender = re.sub(r"[^a-z0-9._-]", "_", sender.lower())[:64] or "user"
+        colleague = Principal(
+            f"colleague-{safe_sender}@dingtalk.local",
+            f"钉钉同事({sender[-4:]})",
+            "viewer",
+            dict(EMPTY_BUSINESS_SCOPE),
+        )
+        return current_principal(colleague, write=True, background=True)
+    raise AiError("钉钉用户尚未绑定", "dingtalk_sender_unbound", 403)
+
+
+def _extract_inbound_message(data: dict) -> tuple[str, list[dict]]:
+    """Extract normalized prompt and multimodal attachment descriptors from DingTalk Stream payload."""
+    msgtype = data.get("msgtype")
+    if msgtype not in _SUPPORTED_MSGTYPES:
+        raise AiError("仅支持文本、语音、图片、文件和图文混排消息", "dingtalk_unsupported_message")
+    attachments: list[dict] = []
+    if msgtype == "text":
+        if not isinstance(data.get("text"), dict):
+            raise AiError("文本消息正文无效", "dingtalk_invalid_text")
+        prompt = text(data["text"].get("content"), "消息", 4000)
+        return prompt, attachments
+
+    content = data.get("content")
+    if not isinstance(content, dict):
+        raise AiError("消息内容格式无效", "dingtalk_invalid_text")
+
+    if msgtype == "audio":
+        recognition = str(content.get("recognition") or "").strip()
+        if not recognition:
+            raise AiError("语音消息未包含可识别文字", "dingtalk_invalid_text")
+        return text(recognition, "语音内容", 4000), attachments
+
+    if msgtype == "picture":
+        code = str(content.get("downloadCode") or "").strip()
+        if not code:
+            raise AiError("图片消息缺少 downloadCode", "dingtalk_invalid_text")
+        attachments.append({"kind": "picture", "downloadCode": code, "fileName": "dingtalk-picture.png"})
+        return "请查看并分析这张图片", attachments
+
+    if msgtype == "file":
+        code = str(content.get("downloadCode") or "").strip()
+        file_name = str(content.get("fileName") or "attachment.bin").strip()[:120]
+        if not code:
+            raise AiError("文件消息缺少 downloadCode", "dingtalk_invalid_text")
+        attachments.append({"kind": "file", "downloadCode": code, "fileName": file_name})
+        return f"请阅读并分析附带文件：{file_name}", attachments
+
+    # richText
+    parts = content.get("richText")
+    if not isinstance(parts, list) or not parts:
+        raise AiError("图文消息内容为空", "dingtalk_invalid_text")
+    texts = []
+    for idx, part in enumerate(parts[:20]):
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("text"), str) and part["text"].strip():
+            texts.append(part["text"].strip())
+        elif part.get("downloadCode"):
+            attachments.append({
+                "kind": "picture",
+                "downloadCode": str(part["downloadCode"]).strip(),
+                "fileName": f"richtext-{idx + 1}.png",
+            })
+    prompt_str = "\n".join(texts).strip()
+    if not prompt_str and attachments:
+        prompt_str = "请查看并分析附带的图片"
+    if not prompt_str:
+        raise AiError("图文消息正文无效", "dingtalk_invalid_text")
+    return text(prompt_str, "消息", 4000), attachments[:4]
 
 
 def accept(config, data):
@@ -91,19 +182,17 @@ def accept(config, data):
     principal = principal_for(config, sender)
     kind = data.get("conversationType")
     external = opaque(data.get("conversationId"), "conversationId", 256)
-    if kind not in ("1", "2") or data.get("msgtype") != "text":
-        raise AiError("首批仅支持文本单聊和群内 @ 提问", "dingtalk_unsupported_message")
+    if kind not in ("1", "2"):
+        raise AiError("仅支持单聊和群内 @ 提问", "dingtalk_unsupported_message")
     if kind == "2" and (data.get("isInAtList") is not True or external not in {g["id"] for g in config["groups"]}):
         raise AiError("只接收指定群内 @ 机器人的提问", "dingtalk_group_not_allowed", 403)
     message_id = opaque(data.get("msgId"), "msgId", 256)
-    if not isinstance(data.get("text"), dict):
-        raise AiError("文本消息正文无效", "dingtalk_invalid_text")
-    prompt = text(data["text"].get("content"), "消息", 4000)
+    prompt, attachments = _extract_inbound_message(data)
     config_sha = digest(config)
     session_key = digest([config_sha, sender, kind, external, principal.email, principal.scope])
     receipt_key = digest([config["corpId"], config["robotCode"], message_id])
-    payload_sha = digest([session_key, prompt])
-    with mutation(principal):
+    payload_sha = digest([session_key, prompt, attachments]) if attachments else digest([session_key, prompt])
+    with dingtalk_colleague_scope(), mutation(principal):
         previous = m.AiDingTalkReceipt.objects.filter(pk=receipt_key).first()
         if previous:
             if previous.payload_digest != payload_sha:
@@ -121,8 +210,14 @@ def accept(config, data):
             "sender_id": sender, "conversation_type": kind, "external_conversation_id": external,
             "owner_email": principal.email, "scope_json": canonical(principal.scope),
         })
-        m.AiDingTalkReceipt.objects.create(id=receipt_key, session=session, payload_digest=payload_sha, prompt=prompt,
-            created_at=datetime.fromtimestamp(created / 1000, UTC))
+        m.AiDingTalkReceipt.objects.create(
+            id=receipt_key,
+            session=session,
+            payload_digest=payload_sha,
+            prompt=prompt,
+            attachments_json=canonical(attachments) if attachments else "[]",
+            created_at=datetime.fromtimestamp(created / 1000, UTC),
+        )
     return receipt_key
 
 
@@ -167,7 +262,220 @@ def recover_interrupted():
         m.AiDingTalkReceipt.objects.filter(ack_status="sending").update(ack_status="unknown")
 
 
-def step(config_reader, sender):
+def _detect_image_mime(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/png"
+
+
+def _load_inbound_attachments(config, attachments_json: str, media_downloader) -> tuple[list[dict], list[dict]]:
+    try:
+        items = json.loads(attachments_json or "[]")
+    except ValueError:
+        return [], []
+    if not isinstance(items, list) or not items:
+        return [], []
+    from . import dingtalk_transport
+    downloader = media_downloader or (lambda cfg, code: dingtalk_transport.download_robot_media(cfg, code))
+    images: list[dict] = []
+    documents: list[dict] = []
+    for item in items[:4]:
+        if not isinstance(item, dict) or not item.get("downloadCode"):
+            continue
+        raw = downloader(config, str(item["downloadCode"]))
+        kind = item.get("kind")
+        file_name = str(item.get("fileName") or "attachment")
+        if kind == "picture":
+            mime = _detect_image_mime(raw)
+            images.append({
+                "name": file_name,
+                "mimeType": mime,
+                "dataUrl": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
+            })
+        elif kind == "file":
+            documents.append({
+                "name": file_name,
+                "dataBase64": base64.b64encode(raw).decode("ascii"),
+            })
+    return images, documents
+
+
+def _handle_confirm_shortcut(prompt: str, principal, config_reader) -> tuple[str, list[dict]] | None:
+    """Handle in-DingTalk `确认 XXXX` / `取消 XXXX` commands directly for L1 unscoped admin."""
+    stripped = (prompt or "").strip()
+    m_confirm = _CONFIRM_CMD_RE.match(stripped)
+    m_cancel = _CANCEL_CMD_RE.match(stripped)
+    if not m_confirm and not m_cancel:
+        return None
+    if principal.role != "admin" or principal.scope is not None:
+        return "仅 L1 超级管理员可在钉钉内确认或取消系统与写操作草稿。", []
+
+    from . import action_drafts
+    if m_confirm:
+        code = m_confirm.group(1).upper()
+        try:
+            res = action_drafts.confirm_by_code(code, principal, config_reader=config_reader)
+            item = res["item"]
+            deliveries = []
+            if res.get("delivery"):
+                dlv = res["delivery"]
+                raw_dlv = base64.b64decode(dlv["contentBase64"])
+                stored = action_drafts.save_generated_file(
+                    {
+                        "fileName": dlv["fileName"],
+                        "format": "png" if dlv.get("kind") == "image" else dlv["fileName"].rsplit(".", 1)[-1].lower(),
+                        "mimeType": dlv.get("mimeType", "image/png"),
+                        "contentBase64": dlv["contentBase64"],
+                        "sha256": hashlib.sha256(raw_dlv).hexdigest(),
+                    },
+                    principal.email,
+                )
+                deliveries.append({
+                    "source": "generated_file",
+                    "fileId": stored["fileId"],
+                    "fileName": stored["fileName"],
+                    "kind": stored["kind"],
+                })
+            status_note = "（已执行过，幂等返回原回执）" if res.get("replayed") else ""
+            reply = f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n动作类型：{item['actionKind']}；执行状态：{item['status']}。"
+            return reply, deliveries
+        except AiError as err:
+            return f"确认码 {code} 执行未完成：{err}", []
+
+    code = m_cancel.group(1).upper()
+    try:
+        res = action_drafts.reject_by_code(code, principal, reason="管理员在钉钉内回复取消")
+        item = res["item"]
+        return f"已取消待确认草稿【{item['title']}】（确认码 {code}），未执行任何外部或系统写入。", []
+    except AiError as err:
+        return f"取消确认码 {code} 失败：{err}", []
+
+
+def _pending_drafts_footer(owner_email: str, since_dt) -> str:
+    from .project_models import AiConfirmedActionDraft
+    drafts = list(
+        AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email.lower(),
+            status="draft",
+            created_at__gte=since_dt,
+        ).order_by("created_at")[:5]
+    )
+    if not drafts:
+        return ""
+    lines = ["", "【待确认动作（15 分钟内有效）】"]
+    for d in drafts:
+        code = d.confirm_code or d.id[-6:]
+        lines.append(f"- {d.title}（确认码：{code}）")
+        lines.append(f"  回复「确认 {code}」立即执行，回复「取消 {code}」驳回。")
+    return "\n".join(lines)
+
+
+def _deliver_queued_attachments(session, deliveries_json: str, principal, media_sender) -> None:
+    if not media_sender:
+        return
+    try:
+        items = json.loads(deliveries_json or "[]")
+    except ValueError:
+        return
+    if not isinstance(items, list) or not items:
+        return
+    from . import action_drafts
+    for item in items[:5]:
+        if not isinstance(item, dict) or not item.get("fileId"):
+            continue
+        meta, raw = action_drafts.load_generated_file(str(item["fileId"]), principal)
+        kind = "image" if meta.get("kind") == "image" else "file"
+        media_sender(session, raw, meta["fileName"], kind)
+
+
+def _step_authorized(row, session, config, principal, config_reader, sender, media_sender, media_downloader):
+    if row.status == "running":
+        shortcut_res = _handle_confirm_shortcut(row.prompt, principal, config_reader)
+        if shortcut_res is not None:
+            reply_text, deliveries = shortcut_res
+            with mutation(principal):
+                row.reply = plain_reply(reply_text)
+                row.prompt = ""
+                row.deliveries_json = canonical(deliveries) if deliveries else "[]"
+                row.status = "ready"
+                row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
+            return True
+
+        if row.ack_status == "pending":
+            with mutation(principal):
+                row.ack_status = "sending"
+                row.save(update_fields=["ack_status"])
+            try:
+                ack_msg = (
+                    "收到，正在查询产品知识库；结果将在本群回复。"
+                    if is_dingtalk_colleague_principal(principal) and session.conversation_type == "2"
+                    else "收到，正在查询产品知识库；结果将在当前私聊回复。"
+                    if is_dingtalk_colleague_principal(principal)
+                    else "收到，正在查询系统数据；结果将在本群回复。"
+                    if session.conversation_type == "2"
+                    else "收到，正在查询系统数据；结果将在当前私聊回复。"
+                )
+                sender(session, ack_msg)
+            except Exception:
+                with mutation():
+                    row.ack_status = "unknown"
+                    row.save(update_fields=["ack_status"])
+                raise AiError("钉钉发送通道不可用", "delivery_unknown", 503)
+            with mutation(principal):
+                row.ack_status = "sent"
+                row.save(update_fields=["ack_status"])
+
+        images, documents = _load_inbound_attachments(config, getattr(row, "attachments_json", "[]"), media_downloader)
+        turn_started = timezone.now()
+        check = lambda: guard(session, config_reader())
+        chat_body = {
+            "clientRequestId": "ding-" + row.id,
+            "message": row.prompt,
+            "conversationId": session.conversation_id,
+            "workspaceModule": "ai",
+            "title": "志高助手 · 钉钉问数",
+        }
+        if images:
+            chat_body["images"] = images
+        if documents:
+            chat_body["documents"] = documents
+        with transport.request_budget(260):
+            answer = chat.answer(
+                chat_body,
+                principal,
+                "ding-" + row.id,
+                dingtalk_session=session,
+                dingtalk_unbounded_total=True,
+                channel_guard=check,
+                channel_time=row.created_at,
+            )
+        check()
+        reply_full = answer["reply"]
+        if principal.role == "admin" and principal.scope is None:
+            reply_full += _pending_drafts_footer(principal.email, turn_started)
+        deliveries = answer.get("deliveries") or []
+        with mutation(principal):
+            row.reply = plain_reply(reply_full)
+            row.prompt = ""  # Canonical user message is now in the AI conversation.
+            row.deliveries_json = canonical(deliveries) if deliveries else "[]"
+            row.status = "ready"
+            row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
+        return True
+    # Sending was durably reserved before the external effect. No retry on ambiguity.
+    sender(session, row.reply)
+    _deliver_queued_attachments(session, getattr(row, "deliveries_json", "[]"), principal, media_sender)
+    guard(session, config_reader())
+    mark(row, "sent")
+    return True
+
+
+def step(config_reader, sender, *, media_sender=None, media_downloader=None):
     """One durable work item. Sender receives a trusted session and plain text."""
     with mutation():
         row = m.AiDingTalkReceipt.objects.filter(status="ready").order_by("created_at").first()
@@ -183,40 +491,10 @@ def step(config_reader, sender):
         row.save(update_fields=["status", "updated_at"])
     session = row.session
     try:
-        principal = guard(session, config_reader())
-        if row.status == "running":
-            if row.ack_status == "pending":
-                with mutation(principal):
-                    row.ack_status = "sending"
-                    row.save(update_fields=["ack_status"])
-                try:
-                    sender(session, "收到，正在查询系统数据；结果将在本群回复。" if session.conversation_type == "2" else "收到，正在查询系统数据；结果将在当前私聊回复。")
-                except Exception:
-                    with mutation():
-                        row.ack_status = "unknown"
-                        row.save(update_fields=["ack_status"])
-                    raise AiError("钉钉发送通道不可用", "delivery_unknown", 503)
-                with mutation(principal):
-                    row.ack_status = "sent"
-                    row.save(update_fields=["ack_status"])
-            check = lambda: guard(session, config_reader())
-            with transport.request_budget(260):
-                answer = chat.answer({
-                    "clientRequestId": "ding-" + row.id, "message": row.prompt,
-                    "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 钉钉问数",
-                }, principal, "ding-" + row.id, dingtalk_session=session, dingtalk_unbounded_total=True,
-                    channel_guard=check, channel_time=row.created_at)
-            check()
-            with mutation(principal):
-                row.reply = plain_reply(answer["reply"])
-                row.prompt = ""  # Canonical user message is now in the AI conversation.
-                row.status = "ready"
-                row.save(update_fields=["reply", "prompt", "status"])
-            return True
-        # Sending was durably reserved before the external effect. No retry on ambiguity.
-        sender(session, row.reply)
-        guard(session, config_reader())
-        mark(row, "sent")
+        config = config_reader()
+        principal = guard(session, config)
+        with dingtalk_colleague_scope():
+            return _step_authorized(row, session, config, principal, config_reader, sender, media_sender, media_downloader)
     except AiError as error:
         if row.status == "running" and error.status != 403 and error.code != "delivery_unknown":
             with mutation():

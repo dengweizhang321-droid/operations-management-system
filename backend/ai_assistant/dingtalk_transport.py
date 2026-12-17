@@ -19,6 +19,7 @@ TOKEN_API = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
 GROUP_MEDIA_API = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
 PERSON_MEDIA_API = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
 GROUP_BOTS_API = "https://api.dingtalk.com/v1.0/robot/groups/robots/query"
+ROBOT_DOWNLOAD_API = "https://api.dingtalk.com/v1.0/robot/messageFiles/download"
 UPLOAD_API = "https://oapi.dingtalk.com/media/upload"
 
 # All other platform codes are correlated by digest. Even a syntactically
@@ -131,6 +132,7 @@ def media_addresses(url, *, exclude=frozenset()):
                 ("api.dingtalk.com", "/v1.0/robot/groupMessages/send"),
                 ("api.dingtalk.com", "/v1.0/robot/oToMessages/batchSend"),
                 ("api.dingtalk.com", "/v1.0/robot/groups/robots/query"),
+                ("api.dingtalk.com", "/v1.0/robot/messageFiles/download"),
                 ("oapi.dingtalk.com", "/media/upload"),
             } or (parts.query and parts.path != "/media/upload")):
         raise AiError("钉钉媒体地址不在固定官方入口", "access_denied", 403)
@@ -174,15 +176,30 @@ def send_media(config_reader, session, raw, file_name, kind, caption="", *, befo
     caption = caption.strip()
     if caption:
         image_markdown(caption, "@media")  # Reject oversize literal text before any network call.
-    if kind not in {"image", "file"} or not isinstance(raw, bytes) or not 0 < len(raw) <= 2 * 1024 * 1024:
+    if kind not in {"image", "file"} or not isinstance(raw, bytes) or not 0 < len(raw) <= 10 * 1024 * 1024:
         raise AiError("钉钉媒体内容无效", "payload_too_large", 413)
     if not isinstance(file_name, str) or not 0 < len(file_name) <= 120 or any(c in file_name for c in "\\/:*?\"<>|\r\n"):
         raise AiError("钉钉文件名无效")
-    extension = file_name.rsplit(".", 1)[-1].lower()
-    if (kind == "image" and (extension != "png" or not raw.startswith(b"\x89PNG\r\n\x1a\n"))
-            or kind == "file" and (extension not in {"xlsx", "pdf"}
-                                   or extension == "xlsx" and not raw.startswith(b"PK\x03\x04")
-                                   or extension == "pdf" and not raw.startswith(b"%PDF-"))):
+    extension = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
+    valid_file = False
+    if kind == "image":
+        valid_file = extension == "png" and raw.startswith(b"\x89PNG\r\n\x1a\n")
+    elif kind == "file":
+        if extension in {"xlsx", "docx"}:
+            valid_file = raw.startswith(b"PK\x03\x04")
+        elif extension == "pdf":
+            valid_file = raw.startswith(b"%PDF-")
+        elif extension == "html":
+            head = raw.lstrip()[:64].lower()
+            valid_file = head.startswith((b"<!doctype html", b"<html"))
+        elif extension in {"csv", "md"}:
+            if b"\x00" not in raw[:4096]:
+                try:
+                    raw.decode("utf-8")
+                    valid_file = True
+                except UnicodeDecodeError:
+                    valid_file = False
+    if not valid_file:
         raise AiError("钉钉媒体格式无效")
     attempt = _DeliveryAttempt()
     config, token = _prepare_delivery(config_reader, session, attempt)
@@ -425,3 +442,86 @@ def validate_receipt(reply, *, staff_id=None):
         raise AiError("钉钉发送回执未确认", "delivery_unknown", 503)
     # Raw provider identifiers remain outside business records and logs.
     return {"platform": "dingtalk", "state": "accepted", "receiptSha256": digest(key)}
+
+
+def download_robot_media(config, download_code: str, *, max_bytes: int = 16 * 1024 * 1024) -> bytes:
+    """Download an inbound picture/file sent to 「志高助手」 using its temporary downloadCode."""
+    import urllib.request
+    from . import transport
+    if not isinstance(download_code, str) or not 4 <= len(download_code.strip()) <= 512:
+        raise AiError("钉钉附件下载码无效", "invalid_request", 400)
+    token = access_token(config)
+    reply = _request_json(
+        ROBOT_DOWNLOAD_API,
+        {"robotCode": config["robotCode"], "downloadCode": download_code.strip()},
+        headers={"x-acs-dingtalk-access-token": token},
+        timeout=20,
+        maximum=8192,
+    )
+    download_url = reply.get("downloadUrl")
+    if not isinstance(download_url, str) or not download_url.startswith("https://"):
+        raise AiError("钉钉附件下载链接获取失败", "channel_unavailable", 503)
+    parts = urlsplit(download_url)
+    if not parts.hostname or parts.username or parts.password or parts.port not in (None, 443):
+        raise AiError("钉钉附件下载地址不安全", "access_denied", 403)
+    # Verify resolved host is public before downloading signed media
+    addresses = transport.resolve_addresses(parts.hostname, 443, 5)
+    if not addresses or any(
+        not ipaddress.ip_address(a[4][0]).is_global or ipaddress.ip_address(a[4][0]).is_multicast
+        for a in addresses
+    ):
+        raise AiError("钉钉附件下载地址未解析到公网", "access_denied", 403)
+    req = urllib.request.Request(download_url, headers={"User-Agent": "teruisi-dingtalk/1"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read(max_bytes + 1)
+    if not data or len(data) > max_bytes:
+        raise AiError("钉钉附件为空或超过 16MB 大小上限", "payload_too_large", 413)
+    return data
+
+
+def send_proactive_bot_message(config_reader, *, target_kind: str, target_id: str, content: str) -> dict:
+    """Send a confirmed proactive notification strictly as 「志高助手」 Enterprise Robot (never personal DM)."""
+    if target_kind not in {"staff", "group"}:
+        raise AiError("通知目标类型必须为 staff 或 group", "invalid_request", 400)
+    if not isinstance(target_id, str) or not 1 <= len(target_id.strip()) <= 256:
+        raise AiError("通知目标 ID 无效", "invalid_request", 400)
+    if not isinstance(content, str) or not content.strip() or len(content.encode("utf-8")) > 20000:
+        raise AiError("通知内容无效或过长", "payload_too_large", 413)
+
+    attempt = _DeliveryAttempt()
+    with attempt.phase("identity"):
+        config = config_reader()
+        if not config.get("enabled"):
+            raise AiError("钉钉机器人当前未启用", "access_denied", 403)
+        if target_kind == "group":
+            group = next((g for g in config.get("groups", []) if g.get("id") == target_id.strip()), None)
+            if not group:
+                raise AiError("目标群聊不在已授权群列表中，无法主动推送", "access_denied", 403)
+    with attempt.phase("credentials"):
+        key, secret = credentials(config)
+    with attempt.phase("token"):
+        token = _fetch_token(key, secret, attempt)
+
+    if target_kind == "group":
+        verify_group(config, group, token)
+        endpoint, target = GROUP_MEDIA_API, {"openConversationId": target_id.strip()}
+    else:
+        endpoint, target = PERSON_MEDIA_API, {"userIds": [target_id.strip()]}
+
+    body = {
+        "robotCode": config["robotCode"],
+        "msgKey": "sampleText",
+        "msgParam": json.dumps({"content": content.strip()}, ensure_ascii=False, separators=(",", ":")),
+        **target,
+    }
+    with attempt.phase("send_request"):
+        reply = _request_json(endpoint, body, headers={"x-acs-dingtalk-access-token": token}, timeout=30, maximum=8192)
+    with attempt.phase("receipt"):
+        attempt.platform = _platform_summary(reply)
+        receipt = validate_receipt(reply, staff_id=target_id.strip() if target_kind == "staff" else None)
+    return {
+        **receipt,
+        "botName": config.get("robotName", "志高助手"),
+        "targetKind": target_kind,
+        "delivery": attempt.details("receipt", "accepted", **attempt.platform),
+    }

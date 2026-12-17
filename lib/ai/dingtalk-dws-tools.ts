@@ -9,7 +9,10 @@ import {
 
 export const QUERY_DINGTALK_WORKSPACE_TOOL_NAME = "query_dingtalk_workspace";
 export const PREPARE_DINGTALK_ACTION_DRAFT_TOOL_NAME = "prepare_dingtalk_action_draft";
-export const DINGTALK_DWS_TIMEOUT_MS = 28_000;
+export const GENERATE_BUSINESS_FILE_TOOL_NAME = "generate_business_file";
+export const GET_SYSTEM_AUTOIMPORT_STATUS_TOOL_NAME = "get_system_autoimport_status";
+
+export const DINGTALK_DWS_TIMEOUT_MS = 30_000;
 export const DINGTALK_DWS_MAX_CHARACTERS = 38_000;
 
 export const queryDingtalkWorkspaceInputSchema = {
@@ -17,21 +20,61 @@ export const queryDingtalkWorkspaceInputSchema = {
   properties: {
     command: {
       type: "string",
-      enum: ["doc.recent", "doc.search", "doc.read", "calendar.list", "todo.list", "minutes.read"],
+      enum: [
+        // Docs / Drive / Sheets / AITable / Wiki
+        "doc.recent",
+        "doc.search",
+        "drive.search",
+        "drive.list",
+        "doc.read",
+        "wiki.list",
+        // Chat / Group history (read-only)
+        "chat.recent",
+        "chat.messages",
+        "chat.search",
+        "chat.at_me",
+        "chat.unread",
+        // Calendar / Todo / Minutes
+        "calendar.list",
+        "calendar.free_slots",
+        "calendar.conflicts",
+        "todo.list",
+        "minutes.latest",
+        "minutes.search",
+        "minutes.read",
+        // OA & Work Reports
+        "oa.list",
+        "oa.detail",
+        "report.list",
+        "report.latest",
+        // Mail & Contacts
+        "mail.list",
+        "mail.search",
+        "mail.read",
+        "contact.search_person",
+        "contact.dept_members",
+        "contact.by_mobile",
+      ],
       description:
-        "只读操作类型：doc.recent=最近访问/编辑文档列表；doc.search=按标题关键词搜索在线文档；doc.read=按 nodeId/URL 或精确标题读取文档内容；calendar.list=查询日程；todo.list=查询待办；minutes.read=读取 AI 听记。",
+        "钉钉全工作区只读命令：文档/云盘/表格/AI表格/知识库（doc.recent/doc.search/drive.search/drive.list/doc.read/wiki.list，doc.read 支持 adoc/axls/able/xlsx/xls/docx/pdf/csv/md）；群聊只读（chat.recent/chat.messages/chat.search/chat.at_me/chat.unread）；日程待办听记（calendar.list/calendar.free_slots/calendar.conflicts/todo.list/minutes.latest/minutes.search/minutes.read）；OA审批与工作日志（oa.list/oa.detail/report.list/report.latest）；钉钉邮箱与通讯录（mail.list/mail.search/mail.read/contact.search_person/contact.dept_members/contact.by_mobile）。",
     },
     query: {
       type: "string",
       minLength: 1,
       maxLength: 200,
-      description: "搜索关键词（用于 doc.search、todo.list 关键词搜索，或 doc.read 未传 nodeId 时的精确文档标题）。",
+      description: "搜索关键词（用于 doc.search/drive.search/chat.search/todo.list/minutes.search/mail.search/contact.search_person，或 doc.read 精确标题）。",
     },
     nodeId: {
       type: "string",
       minLength: 1,
       maxLength: 500,
-      description: "钉钉文档 nodeId 或 alidocs 完整 URL（用于 doc.read，优先于 query）。",
+      description: "钉钉文档/云盘节点 ID 或 alidocs 完整 URL（用于 doc.read 或 drive.list）。",
+    },
+    folderId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 200,
+      description: "drive.list 指定目录节点 ID。",
     },
     scope: {
       type: "string",
@@ -49,33 +92,92 @@ export const queryDingtalkWorkspaceInputSchema = {
       enum: ["0", "1"],
       description: "doc.recent 类型：0=最近访问（默认），1=最近编辑。",
     },
+    cid: {
+      type: "string",
+      minLength: 1,
+      maxLength: 256,
+      description: "chat.messages 的会话/群 cid。",
+    },
+    groupName: {
+      type: "string",
+      minLength: 1,
+      maxLength: 120,
+      description: "chat.messages 可选按群名查询。",
+    },
     preset: {
       type: "string",
       enum: ["today", "week", "custom"],
-      description: "calendar.list 时间快捷预设：today=今天日程，week=本周日程，custom=按 start/end 查询。",
+      description: "calendar.list 时间快捷预设：today=今天，week=本周，custom=按 start/end。",
+    },
+    date: {
+      type: "string",
+      minLength: 8,
+      maxLength: 32,
+      description: "calendar.free_slots 目标日期（YYYY-MM-DD）。",
+    },
+    duration: {
+      type: "integer",
+      minimum: 15,
+      maximum: 480,
+      description: "calendar.free_slots 会议时长（分钟，默认 30）。",
+    },
+    users: {
+      type: "string",
+      minLength: 1,
+      maxLength: 300,
+      description: "calendar.free_slots 参会人（逗号分隔姓名或 userId）。",
     },
     start: {
       type: "string",
-      minLength: 10,
+      minLength: 8,
       maxLength: 64,
-      description: "calendar.list 开始时间（ISO-8601 带时区，如 2026-12-18T00:00:00+08:00）。",
+      description: "开始时间（ISO-8601 带时区，或用于 oa.list/report.list）。",
     },
     end: {
       type: "string",
-      minLength: 10,
+      minLength: 8,
       maxLength: 64,
-      description: "calendar.list 结束时间（ISO-8601 带时区，晚于 start）。",
+      description: "结束时间（ISO-8601 带时区）。",
     },
     status: {
       type: "string",
       enum: ["false", "true"],
-      description: "todo.list 状态过滤：false=未完成（常用于查当前待办），true=已完成。",
+      description: "todo.list 状态过滤：false=未完成，true=已完成。",
     },
     minuteId: {
       type: "string",
       minLength: 1,
       maxLength: 200,
       description: "minutes.read 的 AI 听记 ID。",
+    },
+    box: {
+      type: "string",
+      enum: ["pending", "submitted", "cc", "executed", "inbox", "outbox", "recent", "unread"],
+      description: "oa.list（pending/submitted/cc/executed）、report.list（inbox/outbox）、mail.list（recent/unread）列表类型。",
+    },
+    instanceId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 200,
+      description: "oa.detail 的审批实例 ID。",
+    },
+    messageId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 200,
+      description: "mail.read 的邮件 ID。",
+    },
+    deptId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 64,
+      description: "contact.dept_members 的部门 ID（默认 1 为根部门）。",
+    },
+    mobile: {
+      type: "string",
+      minLength: 6,
+      maxLength: 32,
+      description: "contact.by_mobile 的完整手机号。",
     },
     limit: {
       type: "integer",
@@ -96,89 +198,175 @@ export const prepareDingtalkActionDraftInputSchema = {
       type: "string",
       enum: [
         "dingtalk_calendar_draft",
+        "dingtalk_calendar_reschedule_draft",
+        "dingtalk_calendar_cancel_draft",
         "dingtalk_todo_draft",
+        "dingtalk_todo_complete_draft",
         "dingtalk_doc_draft",
+        "dingtalk_sheet_draft",
+        "dingtalk_aitable_upsert_draft",
         "dingtalk_reminder_draft",
+        "dingtalk_bot_notify_draft",
+        "dingtalk_oa_approve_draft",
+        "dingtalk_oa_reject_draft",
+        "dingtalk_mail_draft",
+        "system_autoimport_trigger_draft",
+        "system_space_image_draft",
+        "system_knowledge_ingest_draft",
+        "system_config_update_draft",
       ],
       description:
-        "待确认草稿类型：dingtalk_calendar_draft=新建钉钉日程/会议；dingtalk_todo_draft=新建钉钉待办；dingtalk_doc_draft=新建钉钉在线文档；dingtalk_reminder_draft=新建钉钉提醒。",
+        "受控待确认写操作类型：钉钉日程（新建/改期/取消）、待办（新建/标记完成）、文档/在线表格/AI表格写入、提醒、以「志高助手」机器人身份主动通知同事或授权群（dingtalk_bot_notify_draft）、OA审批同意/拒绝、发邮件，以及系统动作（重新排队5791自动导入、AI空间生图、产品知识库入库、系统配置/开关变更）。严禁发个人身份聊天消息。",
     },
     title: {
       type: "string",
       minLength: 1,
       maxLength: 200,
-      description: "日程主题、待办标题或在线文档名称（必填）。",
+      description: "确认卡片标题（必填）。",
     },
     summary: {
       type: "string",
       maxLength: 600,
-      description: "展示在确认卡片上的人工核对摘要（如起止时间、截止时间、指派对象或文档用途）。",
+      description: "人工核对摘要（如目标对象、起止时间、审批意见或系统变更内容）。",
     },
-    start: {
-      type: "string",
-      minLength: 10,
-      maxLength: 64,
-      description: "新建日程必填：开始时间（ISO-8601 带东八区时区，如 2026-12-18T15:00:00+08:00）。",
+    payload: {
+      type: "object",
+      description: "可选的结构化载荷对象（适合 sheet/aitable/system_* 等复杂草稿，与下方扁平字段自动合并）。",
     },
-    end: {
+    start: { type: "string", minLength: 10, maxLength: 64, description: "日程开始时间（ISO-8601 带东八区时区）。" },
+    end: { type: "string", minLength: 10, maxLength: 64, description: "日程结束时间（ISO-8601 带东八区时区）。" },
+    eventId: { type: "string", minLength: 1, maxLength: 200, description: "改期/取消日程的 eventId。" },
+    taskId: { type: "string", minLength: 1, maxLength: 200, description: "完成待办或 OA 审批的 taskId。" },
+    instanceId: { type: "string", minLength: 1, maxLength: 200, description: "OA 审批实例 instanceId。" },
+    remark: { type: "string", maxLength: 500, description: "OA 审批意见备注。" },
+    location: { type: "string", maxLength: 200, description: "日程地点。" },
+    with: { type: "string", maxLength: 300, description: "参会人姓名（逗号分隔）。" },
+    dueAt: { type: "string", minLength: 10, maxLength: 64, description: "待办/提醒截止时间（ISO-8601）。" },
+    assignTo: { type: "string", maxLength: 100, description: "待办指派同事姓名。" },
+    description: { type: "string", maxLength: 2000, description: "日程或待办描述。" },
+    content: { type: "string", maxLength: 30000, description: "文档/邮件/机器人通知/知识库正文内容。" },
+    message: { type: "string", maxLength: 800, description: "提醒正文。" },
+    to: { type: "string", maxLength: 300, description: "邮件收件人邮箱（逗号分隔）。" },
+    cc: { type: "string", maxLength: 300, description: "邮件抄送邮箱。" },
+    subject: { type: "string", maxLength: 200, description: "邮件主题。" },
+    targetKind: { type: "string", enum: ["staff", "group"], description: "dingtalk_bot_notify_draft 目标类型：staff=同事单聊，group=已授权群。" },
+    targetId: { type: "string", maxLength: 256, description: "dingtalk_bot_notify_draft 目标 staffId 或群 openConversationId。" },
+    targetLabel: { type: "string", maxLength: 120, description: "通知目标名称（便于确认核对）。" },
+    logicalRunId: { type: "string", maxLength: 64, description: "system_autoimport_trigger_draft 待重新排队的任务 UUID。" },
+    ruleKey: { type: "string", maxLength: 120, description: "system_autoimport_trigger_draft 规则键名。" },
+    scene: { type: "string", enum: ["product_main", "detail_selling_point", "campaign_visual", "buyer_show_draft"], description: "AI 空间生图场景。" },
+    productName: { type: "string", maxLength: 200, description: "AI 空间生图商品名称。" },
+    brand: { type: "string", maxLength: 100, description: "品牌名。" },
+    sku: { type: "string", maxLength: 120, description: "SKU 编码。" },
+    sellingPoints: { type: "string", maxLength: 800, description: "商品卖点。" },
+    additionalInstructions: { type: "string", maxLength: 800, description: "补充画面要求。" },
+    category: { type: "string", maxLength: 80, description: "产品知识库分类。" },
+    fileName: { type: "string", maxLength: 160, description: "知识库文件名。" },
+    target: {
       type: "string",
-      minLength: 10,
-      maxLength: 64,
-      description: "新建日程必填：结束时间（ISO-8601 带东八区时区，如 2026-12-18T16:00:00+08:00）。",
-    },
-    location: {
-      type: "string",
-      maxLength: 200,
-      description: "新建日程可选：地点说明。",
-    },
-    with: {
-      type: "string",
-      maxLength: 300,
-      description: "新建日程可选：参会人姓名（多人用英文逗号分隔，不填则仅创建本人日程）。",
-    },
-    dueAt: {
-      type: "string",
-      minLength: 10,
-      maxLength: 64,
-      description: "新建待办或提醒可选：截止时间（ISO-8601 带时区，如 2026-12-18T18:00:00+08:00）。",
-    },
-    assignTo: {
-      type: "string",
-      maxLength: 100,
-      description: "新建待办可选：指派给某位同事的姓名；省略则默认创建给当前本人。",
-    },
-    description: {
-      type: "string",
-      maxLength: 2000,
-      description: "日程详细描述或待办补充说明。",
-    },
-    content: {
-      type: "string",
-      maxLength: 15000,
-      description: "新建钉钉在线文档（dingtalk_doc_draft）的 Markdown 正文内容。",
-    },
-    message: {
-      type: "string",
-      maxLength: 800,
-      description: "新建钉钉提醒（dingtalk_reminder_draft）的提醒内容。",
+      enum: ["dingtalk_colleagues", "dingtalk_schedule", "default_model", "replenishment_plan_note", "subdivision_mapping_note"],
+      description: "system_config_update_draft 目标配置项。",
     },
   },
   required: ["actionKind", "title"],
   additionalProperties: false,
 } satisfies JsonSchema;
 
+export const generateBusinessFileInputSchema = {
+  type: "object",
+  properties: {
+    format: {
+      type: "string",
+      enum: ["xlsx", "docx", "pdf", "html", "csv", "md"],
+      description: "要生成的文件格式：xlsx=多Sheet Excel工作簿，docx=Word文档，pdf=PDF报告，html=独立交互网页报告，csv=UTF-8表格，md=Markdown文档。",
+    },
+    title: {
+      type: "string",
+      minLength: 1,
+      maxLength: 180,
+      description: "报告或文件主标题。",
+    },
+    fileName: {
+      type: "string",
+      maxLength: 120,
+      description: "可选自定义文件名（如 2026年12月销售汇总.xlsx）。",
+    },
+    sheets: {
+      type: "array",
+      maxItems: 12,
+      description: "用于 xlsx / csv 的结构化工作表数组：[{name, headers: string[], rows: (string|number)[][]}]。",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string", maxLength: 40 },
+          headers: { type: "array", items: { type: "string", maxLength: 120 } },
+          rows: { type: "array", items: { type: "array", items: { type: ["string", "number", "boolean", "null"] } } },
+        },
+      },
+    },
+    sections: {
+      type: "array",
+      maxItems: 40,
+      description: "用于 docx / pdf / html / md 的结构化章节数组：[{heading, paragraphs?: string[], bullets?: string[], table?: {headers, rows}}]。",
+      items: {
+        type: "object",
+        properties: {
+          heading: { type: "string", maxLength: 160 },
+          paragraphs: { type: "array", items: { type: "string", maxLength: 4000 } },
+          bullets: { type: "array", items: { type: "string", maxLength: 1000 } },
+          table: {
+            type: "object",
+            properties: {
+              headers: { type: "array", items: { type: "string", maxLength: 120 } },
+              rows: { type: "array", items: { type: "array", items: { type: ["string", "number", "boolean", "null"] } } },
+            },
+          },
+        },
+      },
+    },
+    markdown: {
+      type: "string",
+      maxLength: 80000,
+      description: "可选 Markdown 正文（用于 md 或自动转为 pdf/docx/html）。",
+    },
+    html: {
+      type: "string",
+      maxLength: 120000,
+      description: "可选完整 HTML 内容（用于 html 或 pdf 渲染）。",
+    },
+    autoArchive: {
+      type: "boolean",
+      default: false,
+      description: "是否同步归档上传到钉盘 /AI生成归档-YYYY-MM/ 目录（默认 false；用户要求存到钉盘时传 true）。",
+    },
+    folderName: {
+      type: "string",
+      maxLength: 120,
+      description: "可选指定钉盘归档目录名（默认 AI生成归档-YYYY-MM）。",
+    },
+  },
+  required: ["format", "title"],
+  additionalProperties: false,
+} satisfies JsonSchema;
+
+export const getSystemAutoimportStatusInputSchema = {
+  type: "object",
+  properties: {},
+  additionalProperties: false,
+} satisfies JsonSchema;
+
 function requireNotCancelled(signal?: AbortSignal) {
   if (!signal?.aborted) return;
   if (signal.reason instanceof RegistryToolError) throw signal.reason;
-  throw new RegistryToolError("tool_cancelled", "钉钉工作区工具调用已取消");
+  throw new RegistryToolError("tool_cancelled", "钉钉与系统工具调用已取消");
 }
 
 function mapDwsError(error: unknown, fallback: string): never {
   if (error instanceof RegistryToolError) throw error;
   if (error instanceof PublicApiError) {
-    if (error.status === 403) throw new RegistryToolError("forbidden", error.message || "当前账号无权调用钉钉工作区工具");
+    if (error.status === 403) throw new RegistryToolError("forbidden", error.message || "当前账号无权调用该工具");
     if (error.status === 400 || error.status === 422) throw new RegistryToolError("invalid_arguments", error.message || fallback);
-    if (error.status === 409) throw new RegistryToolError("version_conflict", error.message || "草稿状态冲突");
+    if (error.status === 409) throw new RegistryToolError("version_conflict", error.message || "状态冲突");
     throw new RegistryToolError("service_unavailable", error.message || fallback);
   }
   throw new RegistryToolError("service_unavailable", fallback);
@@ -193,7 +381,7 @@ function compactPayload(value: Record<string, unknown>, maxChars = 34_000): Reco
     truncated: true,
     totalCharacters: serialized.length,
     preview: serialized.slice(0, maxChars - 400),
-    hint: "文档内容较长已按安全上限截断，可改用 scope='outline' 查看章节大纲或 scope='keyword' 精准检索段落。",
+    hint: "返回内容较长已按安全上限截断，可缩小筛选或使用 scope='outline'/'keyword' 精准检索。",
   };
 }
 
@@ -210,8 +398,19 @@ export async function queryDingtalkWorkspaceForAi(
   if (command === "minutes.read" && !args.minuteId) {
     throw new RegistryToolError("invalid_arguments", "minutes.read 必须提供 minuteId");
   }
+  if (command === "oa.detail" && !args.instanceId) {
+    throw new RegistryToolError("invalid_arguments", "oa.detail 必须提供 instanceId");
+  }
+  if (command === "mail.read" && !args.messageId) {
+    throw new RegistryToolError("invalid_arguments", "mail.read 必须提供 messageId");
+  }
   const params: Record<string, unknown> = {};
-  for (const key of ["query", "nodeId", "scope", "keyword", "operateType", "preset", "start", "end", "status", "minuteId", "limit"] as const) {
+  for (const key of [
+    "query", "nodeId", "folderId", "scope", "keyword", "operateType",
+    "cid", "groupName", "preset", "date", "duration", "users",
+    "start", "end", "status", "minuteId", "box", "instanceId",
+    "messageId", "deptId", "mobile", "limit",
+  ] as const) {
     if (args[key] !== undefined) params[key] = args[key];
   }
   const query = new URLSearchParams({
@@ -242,24 +441,29 @@ export async function prepareDingtalkActionDraftForAi(
   const actionKind = String(args.actionKind);
   const title = String(args.title).trim();
   if (actionKind === "dingtalk_calendar_draft" && (!args.start || !args.end)) {
-    throw new RegistryToolError("invalid_arguments", "新建钉钉日程草稿（dingtalk_calendar_draft）必须提供带时区的 start 和 end（如 2026-12-18T15:00:00+08:00）");
+    throw new RegistryToolError("invalid_arguments", "新建钉钉日程草稿必须提供带时区的 start 和 end");
   }
-  const payload: Record<string, unknown> = { title };
-  for (const key of ["start", "end", "location", "with", "dueAt", "assignTo", "description", "content", "message"] as const) {
+  const basePayload: Record<string, unknown> =
+    args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)
+      ? { ...(args.payload as Record<string, unknown>) }
+      : {};
+  if (!basePayload.title) basePayload.title = title;
+  for (const key of [
+    "start", "end", "eventId", "taskId", "instanceId", "remark",
+    "location", "with", "dueAt", "assignTo", "description", "content", "message",
+    "to", "cc", "subject", "targetKind", "targetId", "targetLabel",
+    "logicalRunId", "ruleKey", "scene", "productName", "brand", "sku",
+    "sellingPoints", "additionalInstructions", "category", "fileName", "target",
+  ] as const) {
     if (typeof args[key] === "string" && args[key].trim()) {
-      payload[key] = args[key].trim();
+      basePayload[key] = args[key].trim();
     }
   }
   const autoSummary =
     typeof args.summary === "string" && args.summary.trim()
       ? args.summary.trim()
-      : actionKind === "dingtalk_calendar_draft"
-        ? `日程时间：${String(args.start)} 至 ${String(args.end)}${args.with ? ` · 参会人：${String(args.with)}` : ""}${args.location ? ` · 地点：${String(args.location)}` : ""}`
-        : actionKind === "dingtalk_todo_draft"
-          ? `${args.assignTo ? `指派给：${String(args.assignTo)}` : "个人待办"}${args.dueAt ? ` · 截止：${String(args.dueAt)}` : ""}${args.description ? ` · ${String(args.description).slice(0, 120)}` : ""}`
-          : actionKind === "dingtalk_doc_draft"
-            ? `新建钉钉在线文档（正文长度 ${typeof args.content === "string" ? args.content.length : 0} 字）`
-            : `提醒内容：${typeof args.message === "string" ? args.message : title}`;
+      : `${actionKind} · ${title}`;
+  const sourceChannel = context.surface === "dingtalk_chat" ? "dingtalk" : "web";
 
   try {
     const res = await requestDjangoAi<{ item: Record<string, unknown> }>(
@@ -273,21 +477,81 @@ export async function prepareDingtalkActionDraftForAi(
           actionKind,
           title,
           summary: autoSummary,
-          payload,
+          sourceChannel,
+          payload: basePayload,
         },
       },
       { signal: context.signal, requestId: `dws-draft-${crypto.randomUUID()}` },
     );
     requireNotCancelled(context.signal);
+    const confirmCode = String(res.data.item?.confirmCode ?? "");
     return {
       status: "pending_user_confirmation",
       executedExternally: false,
+      confirmCode,
       draft: res.data.item,
       instructionForAssistant:
-        "已成功生成待确认卡片（尚未向钉钉写入）。请明确告知用户：确认卡片已显示在当前对话界面上方，核对时间/标题无误后点击【确认执行】即可正式写入钉钉。",
+        sourceChannel === "dingtalk"
+          ? `已生成待确认动作草稿（确认码 ${confirmCode}，15 分钟内有效，尚未执行写入）。请告知管理员核对摘要后直接回复「确认 ${confirmCode}」执行或「取消 ${confirmCode}」驳回。`
+          : `已成功生成待确认卡片（确认码 ${confirmCode}，尚未向钉钉或系统写入）。请告知用户核对摘要无误后，在对话上方点击【确认执行】即可生效。`,
     };
   } catch (error) {
     requireNotCancelled(context.signal);
-    mapDwsError(error, "生成钉钉待确认草稿失败");
+    mapDwsError(error, "生成待确认动作草稿失败");
+  }
+}
+
+export async function generateBusinessFileForAi(
+  args: Record<string, unknown>,
+  context: AiToolExecutionContext,
+): Promise<Record<string, unknown>> {
+  requireNotCancelled(context.signal);
+  validateToolArguments(args, generateBusinessFileInputSchema);
+  const payload: Record<string, unknown> = {
+    action: "generate_file",
+    format: String(args.format),
+    title: String(args.title).trim(),
+    autoArchive: args.autoArchive === true,
+  };
+  for (const key of ["fileName", "sheets", "sections", "markdown", "html", "folderName"] as const) {
+    if (args[key] !== undefined) payload[key] = args[key];
+  }
+  try {
+    const res = await requestDjangoAi<Record<string, unknown>>(
+      context.principal,
+      {
+        path: "/api/ai/action-drafts",
+        method: "POST",
+        service: "writer",
+        payload,
+      },
+      { signal: context.signal, requestId: `ai-file-${crypto.randomUUID()}` },
+    );
+    requireNotCancelled(context.signal);
+    return res.data;
+  } catch (error) {
+    requireNotCancelled(context.signal);
+    mapDwsError(error, "生成业务文件失败");
+  }
+}
+
+export async function getSystemAutoimportStatusForAi(
+  args: Record<string, unknown>,
+  context: AiToolExecutionContext,
+): Promise<Record<string, unknown>> {
+  requireNotCancelled(context.signal);
+  validateToolArguments(args, getSystemAutoimportStatusInputSchema);
+  const query = new URLSearchParams({ action: "autoimport_status" });
+  try {
+    const res = await requestDjangoAi<Record<string, unknown>>(
+      context.principal,
+      { path: "/api/ai/action-drafts", method: "GET", query, service: "reader" },
+      { signal: context.signal, requestId: `sys-autoimport-${crypto.randomUUID()}` },
+    );
+    requireNotCancelled(context.signal);
+    return compactPayload(res.data, 24_000);
+  } catch (error) {
+    requireNotCancelled(context.signal);
+    mapDwsError(error, "读取 5791 自动导入与抓数队列状态失败");
   }
 }

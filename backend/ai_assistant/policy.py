@@ -183,12 +183,36 @@ def scope_covers(current, snapshot):
 
 
 _MCP_SERVICE_EMAIL_RE = re.compile(r"^mcp-[0-9a-f]{24}@service\.teruisi\.local$")
+_DINGTALK_COLLEAGUE_EMAIL_RE = re.compile(r"^colleague-[a-z0-9._-]{1,80}@dingtalk\.local$")
+EMPTY_BUSINESS_SCOPE = {"warehouses": [], "channels": [], "platforms": []}
+_dingtalk_colleague_context = ContextVar("ai_dingtalk_colleague_context", default=False)
+
+
+@contextmanager
+def dingtalk_colleague_scope():
+    token = _dingtalk_colleague_context.set(True)
+    try:
+        yield
+    finally:
+        _dingtalk_colleague_context.reset(token)
+
+
+def is_dingtalk_colleague_principal(principal) -> bool:
+    email_lower = (getattr(principal, "email", "") or "").lower()
+    return (
+        bool(_DINGTALK_COLLEAGUE_EMAIL_RE.fullmatch(email_lower))
+        and getattr(principal, "role", None) == "viewer"
+        and getattr(principal, "scope", None) == EMPTY_BUSINESS_SCOPE
+    )
 
 
 def current_principal(principal, *, write=False, admin=False, background=False):
     # The reserved local actor is only issued by the edge's build + exact-loopback gate.
     # The MCP service principal is only issued by /mcp after verifying CODEX_MCP_TOKEN
     # and is strictly limited to read-only queries and tool-audit writes (write=False).
+    # The L3 DingTalk colleague principal is only issued by the trusted Stream ingress
+    # when allowAllColleagues=True, and is restricted to public product knowledge RAG
+    # inside the background DingTalk worker (never admin, never web HTTP, never business tools).
     email_lower = principal.email.lower()
     if email_lower == "local-admin@teruisi.local":
         if principal.role != "admin" or principal.scope is not None:
@@ -211,6 +235,10 @@ def current_principal(principal, *, write=False, admin=False, background=False):
         if write or background or principal.role != "admin" or principal.scope is not None:
             raise AiError("MCP 服务身份仅允许受控只读查询与工具审计", "access_denied", 403)
         current = principal
+    elif _DINGTALK_COLLEAGUE_EMAIL_RE.fullmatch(email_lower):
+        if admin or not (background or _dingtalk_colleague_context.get()) or not is_dingtalk_colleague_principal(principal):
+            raise AiError("钉钉普通同事仅允许在受控钉钉通道访问公开产品知识库", "access_denied", 403)
+        return principal
     else:
         from access_control.models import AppUser
 

@@ -140,7 +140,14 @@ def build_django_env(process_role: str) -> dict[str, str]:
         env["TERUISI_DJANGO_AI_AUTHORITY_EPOCH"] = epoch
         env["TERUISI_DJANGO_AI_CUTOVER_ID"] = cutover
         env["TERUISI_DJANGO_AI_EDGE_BASE_URL"] = "http://127.0.0.1:3000"
+        env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
+        env["TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL"] = "http://127.0.0.1:8062"
+        env["TERUISI_DINGTALK_CONFIG_PATH"] = str(DINGTALK_CONFIG_PATH)
         env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key
+        dws_secret_path = PG_ROOT / "dws_bridge.secret"
+        if dws_secret_path.is_file():
+            env["TERUISI_DWS_BRIDGE_URL"] = "http://127.0.0.1:5792"
+            env["TERUISI_DWS_BRIDGE_SECRET"] = dws_secret_path.read_text(encoding="utf-8").strip()
         try:
             mac_tools = str(REPO / "tools/mac")
             if mac_tools not in sys.path:

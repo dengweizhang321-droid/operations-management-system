@@ -10,6 +10,9 @@ type PendingDraft = {
   summary: string;
   payload: Record<string, unknown>;
   payloadDigest: string;
+  confirmCode?: string;
+  sourceChannel?: string;
+  expiresAt?: string | null;
   riskLevel: string;
   status: string;
   errorMessage: string;
@@ -18,9 +21,23 @@ type PendingDraft = {
 
 const KIND_LABELS: Record<string, string> = {
   dingtalk_calendar_draft: "钉钉日程草稿",
+  dingtalk_calendar_reschedule_draft: "钉钉日程改期",
+  dingtalk_calendar_cancel_draft: "取消钉钉日程",
   dingtalk_todo_draft: "钉钉待办草稿",
+  dingtalk_todo_complete_draft: "完成钉钉待办",
   dingtalk_doc_draft: "钉钉文档草稿",
+  dingtalk_sheet_draft: "钉钉在线表格",
+  dingtalk_aitable_upsert_draft: "钉钉 AI 表格写入",
+  dingtalk_drive_archive_draft: "钉盘文件归档",
   dingtalk_reminder_draft: "钉钉提醒草稿",
+  dingtalk_bot_notify_draft: "志高助手机器人通知",
+  dingtalk_oa_approve_draft: "OA 审批同意",
+  dingtalk_oa_reject_draft: "OA 审批拒绝",
+  dingtalk_mail_draft: "钉钉发送邮件",
+  system_autoimport_trigger_draft: "重新排队自动导入",
+  system_space_image_draft: "AI 空间生成图片",
+  system_knowledge_ingest_draft: "产品知识库入库",
+  system_config_update_draft: "系统配置更新",
   jd_promotion_adjustment_draft: "京准通推广调整建议草稿",
   replenishment_draft: "备货建议草稿",
 };
@@ -174,6 +191,7 @@ export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span className="report-badge">{KIND_LABELS[d.actionKind] || d.actionKind}</span>
               <strong style={{ fontSize: 14 }}>{d.title}</strong>
+              {d.confirmCode && <code style={{ fontSize: 11, fontWeight: 600, color: "#1d4ed8" }}>确认码:{d.confirmCode}</code>}
               <code style={{ fontSize: 11, opacity: 0.7 }}>SHA:{d.payloadDigest.slice(0, 10)}</code>
             </div>
             {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>{d.summary}</div>}

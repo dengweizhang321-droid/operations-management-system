@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html
 import io
 import json
 import re
+import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -37,6 +39,7 @@ _EXTENSION_KIND = {
     ".pdf": ("pdf", "application/pdf"),
     ".docx": ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     ".xlsx": ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ".xls": ("xls", "application/vnd.ms-excel"),
     ".csv": ("csv", "text/csv"),
     ".tsv": ("csv", "text/tab-separated-values"),
     ".txt": ("text", "text/plain"),
@@ -52,6 +55,7 @@ _MIME_KIND = {
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.ms-excel": "xls",
     "text/csv": "csv",
     "application/csv": "csv",
     "text/tab-separated-values": "csv",
@@ -581,6 +585,367 @@ def _parse_plain_text(raw: bytes, *, file_name: str, max_chars: int) -> dict[str
     }
 
 
+def _parse_html_table_xls(decoded: str, *, max_chars: int, max_rows_per_sheet: int) -> dict[str, Any]:
+    tables = re.findall(r"<table\b[^>]*>(.*?)</table>", decoded, flags=re.IGNORECASE | re.DOTALL)
+    sections: list[dict[str, Any]] = []
+    parts: list[str] = []
+    total_rows = 0
+    truncated = False
+    for idx, tbl_html in enumerate(tables[:MAX_SHEETS], 1):
+        tr_list = re.findall(r"<tr\b[^>]*>(.*?)</tr>", tbl_html, flags=re.IGNORECASE | re.DOTALL)
+        parsed_rows: list[list[str]] = []
+        for tr in tr_list:
+            cells = re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", tr, flags=re.IGNORECASE | re.DOTALL)
+            row = [
+                _clean_text(html.unescape(re.sub(r"<[^>]+>", "", c))).strip()
+                for c in cells[:DEFAULT_MAX_COLS]
+            ]
+            if any(row):
+                parsed_rows.append(row)
+        if not parsed_rows:
+            continue
+        total_rows += len(parsed_rows)
+        if len(parsed_rows) > max_rows_per_sheet + 1:
+            truncated = True
+        head = parsed_rows[0]
+        body = parsed_rows[1 : max_rows_per_sheet + 1]
+        md = _md_table(head, body)
+        title = f"工作表 {idx}"
+        sections.append({"heading": title, "page": None, "text": md})
+        parts.append(f"### {title}（共 {len(parsed_rows)} 行）\n{md}")
+    full_text = "\n\n".join(parts).strip()
+    if len(full_text) > max_chars:
+        full_text = full_text[:max_chars].rstrip() + "\n…（表格内容较长，已截断）"
+        truncated = True
+    return {
+        "sections": sections,
+        "text": full_text,
+        "truncated": truncated,
+        "pageCount": None,
+        "sheetCount": len(sections),
+        "rowCount": total_rows,
+        "summary": f"{len(sections)}个工作表 · 共{total_rows}行（HTML-XLS）",
+        "warnings": ["文件为 HTML 格式导出 .xls，已按表格解析。"],
+    }
+
+
+def _parse_spreadsheetml_xls(raw: bytes, *, max_chars: int, max_rows_per_sheet: int) -> dict[str, Any]:
+    root = _parse_safe_xml(raw)
+    ns_strip = lambda tag: tag.split("}", 1)[-1]
+    sections: list[dict[str, Any]] = []
+    parts: list[str] = []
+    total_rows = 0
+    truncated = False
+    for elem in root.iter():
+        if ns_strip(elem.tag) != "Worksheet":
+            continue
+        if len(sections) >= MAX_SHEETS:
+            truncated = True
+            break
+        name = next((v for k, v in elem.attrib.items() if ns_strip(k) == "Name"), f"Sheet{len(sections) + 1}")
+        rows_out: list[list[str]] = []
+        for child in elem.iter():
+            if ns_strip(child.tag) == "Row":
+                row: list[str] = []
+                for cell in child:
+                    if ns_strip(cell.tag) != "Cell":
+                        continue
+                    idx_attr = next((v for k, v in cell.attrib.items() if ns_strip(k) == "Index"), None)
+                    if idx_attr and idx_attr.isdigit():
+                        target = int(idx_attr) - 1
+                        while len(row) < target and len(row) < DEFAULT_MAX_COLS:
+                            row.append("")
+                    val = "".join(t.text or "" for t in cell.iter() if ns_strip(t.tag) == "Data")
+                    if len(row) < DEFAULT_MAX_COLS:
+                        row.append(_clean_text(val).strip())
+                if any(row):
+                    rows_out.append(row)
+        if not rows_out:
+            continue
+        total_rows += len(rows_out)
+        if len(rows_out) > max_rows_per_sheet + 1:
+            truncated = True
+        md = _md_table(rows_out[0], rows_out[1 : max_rows_per_sheet + 1])
+        sections.append({"heading": name, "page": None, "text": md})
+        parts.append(f"### {name}（共 {len(rows_out)} 行）\n{md}")
+    full_text = "\n\n".join(parts).strip()
+    if len(full_text) > max_chars:
+        full_text = full_text[:max_chars].rstrip() + "\n…（表格内容较长，已截断）"
+        truncated = True
+    return {
+        "sections": sections,
+        "text": full_text,
+        "truncated": truncated,
+        "pageCount": None,
+        "sheetCount": len(sections),
+        "rowCount": total_rows,
+        "summary": f"{len(sections)}个工作表 · 共{total_rows}行（XML-XLS）",
+        "warnings": [],
+    }
+
+
+def _ole2_extract_workbook_stream(raw: bytes) -> bytes | None:
+    if len(raw) < 512 or not raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return None
+    sec_shift = struct.unpack_from("<H", raw, 30)[0]
+    if sec_shift not in (9, 12):
+        return None
+    sec_size = 1 << sec_shift
+    first_dir_sec = struct.unpack_from("<i", raw, 48)[0]
+    difat = list(struct.unpack_from("<109i", raw, 76))
+    fat: list[int] = []
+    for sec_id in difat:
+        if sec_id < 0:
+            continue
+        off = 512 + sec_id * sec_size
+        if off + sec_size > len(raw):
+            break
+        fat.extend(struct.unpack_from(f"<{sec_size // 4}i", raw, off))
+
+    def read_chain(start_sec: int, max_bytes: int = MAX_XML_MEMBER_BYTES) -> bytes:
+        out = bytearray()
+        cur = start_sec
+        seen: set[int] = set()
+        while 0 <= cur < len(fat) and cur not in seen and len(out) < max_bytes:
+            seen.add(cur)
+            off = 512 + cur * sec_size
+            if off + sec_size > len(raw):
+                break
+            out.extend(raw[off : off + sec_size])
+            cur = fat[cur]
+        return bytes(out)
+
+    dir_bytes = read_chain(first_dir_sec, 512 * 1024)
+    for pos in range(0, len(dir_bytes) - 127, 128):
+        entry = dir_bytes[pos : pos + 128]
+        name_len = struct.unpack_from("<H", entry, 64)[0]
+        if not 2 <= name_len <= 64:
+            continue
+        name = entry[: name_len - 2].decode("utf-16le", errors="ignore").lower()
+        if name in ("workbook", "book"):
+            start_sec = struct.unpack_from("<i", entry, 116)[0]
+            size = struct.unpack_from("<I", entry, 120)[0]
+            if start_sec >= 0 and size > 0:
+                return read_chain(start_sec, min(size + sec_size, MAX_XML_MEMBER_BYTES))[:size]
+    return None
+
+
+def _decode_biff_rk(rk: int) -> str:
+    is_div100 = bool(rk & 0x01)
+    is_int = bool(rk & 0x02)
+    if is_int:
+        val = float(rk >> 2 if rk < 0x80000000 else -((0x100000000 - rk) >> 2))
+    else:
+        val = struct.unpack("<d", b"\x00\x00\x00\x00" + struct.pack("<I", rk & 0xFFFFFFFC))[0]
+    if is_div100:
+        val /= 100.0
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return f"{val:.4f}".rstrip("0").rstrip(".")
+
+
+def _parse_biff8_xls(raw: bytes, *, max_chars: int, max_rows_per_sheet: int) -> dict[str, Any]:
+    stream = _ole2_extract_workbook_stream(raw)
+    if not stream:
+        raise AiError("无法从旧版 .xls 文件中定位工作簿数据流", "invalid_document", 400)
+
+    def iter_records(buf: bytes, start: int = 0):
+        pos = start
+        n = len(buf)
+        while pos + 4 <= n:
+            rec_id, rec_len = struct.unpack_from("<HH", buf, pos)
+            pos += 4
+            if pos + rec_len > n:
+                break
+            yield rec_id, buf[pos : pos + rec_len], pos - 4
+            pos += rec_len
+
+    sst: list[str] = []
+    sheets_meta: list[tuple[str, int]] = []
+    pos = 0
+    n = len(stream)
+    while pos + 4 <= n:
+        rec_id, rec_len = struct.unpack_from("<HH", stream, pos)
+        pos += 4
+        if pos + rec_len > n:
+            break
+        rec_data = stream[pos : pos + rec_len]
+        pos += rec_len
+        if rec_id == 0x0085 and len(rec_data) >= 8:  # BOUNDSHEET
+            bof_off = struct.unpack_from("<I", rec_data, 0)[0]
+            slen = rec_data[6]
+            flags = rec_data[7]
+            if flags & 0x01:
+                sname = rec_data[8 : 8 + slen * 2].decode("utf-16le", errors="replace")
+            else:
+                sname = rec_data[8 : 8 + slen].decode("latin1", errors="replace")
+            sheets_meta.append((sname.strip() or f"Sheet{len(sheets_meta) + 1}", bof_off))
+        elif rec_id == 0x00FC and len(rec_data) >= 8:  # SST (+ CONTINUE)
+            chunks = [rec_data]
+            while pos + 4 <= n:
+                nid, nlen = struct.unpack_from("<HH", stream, pos)
+                if nid != 0x003C or pos + 4 + nlen > n:
+                    break
+                chunks.append(stream[pos + 4 : pos + 4 + nlen])
+                pos += 4 + nlen
+            total_unique = struct.unpack_from("<I", chunks[0], 4)[0]
+            ci, co = 0, 8
+
+            def read_bytes_raw(cnt: int) -> bytes:
+                nonlocal ci, co
+                out = bytearray()
+                while len(out) < cnt and ci < len(chunks):
+                    avail = len(chunks[ci]) - co
+                    take = min(cnt - len(out), avail)
+                    out.extend(chunks[ci][co : co + take])
+                    co += take
+                    if co >= len(chunks[ci]):
+                        ci += 1
+                        co = 0
+                return bytes(out)
+
+            for _ in range(min(total_unique, 50_000)):
+                hdr = read_bytes_raw(3)
+                if len(hdr) < 3:
+                    break
+                cch, flags = struct.unpack("<HB", hdr)
+                is_utf16 = bool(flags & 0x01)
+                rt_runs = struct.unpack("<H", read_bytes_raw(2))[0] if (flags & 0x08) else 0
+                ext_len = struct.unpack("<I", read_bytes_raw(4))[0] if (flags & 0x04) else 0
+                chars: list[str] = []
+                rem = cch
+                while rem > 0 and ci < len(chunks):
+                    if co >= len(chunks[ci]):
+                        ci += 1
+                        co = 0
+                        if ci >= len(chunks):
+                            break
+                        # CONTINUE boundary carries a 1-byte encoding flag
+                        is_utf16 = bool(chunks[ci][0] & 0x01)
+                        co = 1
+                    bpc = 2 if is_utf16 else 1
+                    avail_chars = (len(chunks[ci]) - co) // bpc
+                    take = min(rem, avail_chars)
+                    seg = chunks[ci][co : co + take * bpc]
+                    co += take * bpc
+                    chars.append(seg.decode("utf-16le" if is_utf16 else "latin1", errors="replace"))
+                    rem -= take
+                if rt_runs:
+                    read_bytes_raw(rt_runs * 4)
+                if ext_len:
+                    read_bytes_raw(ext_len)
+                sst.append(_clean_text("".join(chars)).strip())
+        elif rec_id == 0x000A:  # EOF of workbook globals
+            break
+
+    sections: list[dict[str, Any]] = []
+    parts: list[str] = []
+    total_rows = 0
+    truncated = False
+    for sname, bof_off in sheets_meta[:MAX_SHEETS]:
+        grid: dict[int, dict[int, str]] = {}
+        last_formula_rc: tuple[int, int] | None = None
+        for rec_id, data, _ in iter_records(stream, bof_off):
+            if rec_id == 0x000A:  # EOF
+                break
+            if rec_id == 0x00FD and len(data) >= 10:  # LABELSST
+                r, c, _, idx = struct.unpack_from("<HHHI", data, 0)
+                if c < DEFAULT_MAX_COLS and idx < len(sst):
+                    grid.setdefault(r, {})[c] = sst[idx]
+            elif rec_id == 0x0204 and len(data) >= 8:  # LABEL
+                r, c, _, slen = struct.unpack_from("<HHHH", data, 0)
+                if c < DEFAULT_MAX_COLS:
+                    flags = data[8] if len(data) > 8 else 0
+                    val = (
+                        data[9 : 9 + slen * 2].decode("utf-16le", errors="replace")
+                        if (flags & 0x01)
+                        else data[9 : 9 + slen].decode("latin1", errors="replace")
+                    )
+                    grid.setdefault(r, {})[c] = _clean_text(val).strip()
+            elif rec_id == 0x0203 and len(data) >= 14:  # NUMBER
+                r, c, _, num = struct.unpack_from("<HHHd", data, 0)
+                if c < DEFAULT_MAX_COLS:
+                    sval = str(int(round(num))) if abs(num - round(num)) < 1e-9 else f"{num:.4f}".rstrip("0").rstrip(".")
+                    grid.setdefault(r, {})[c] = sval
+            elif rec_id == 0x027E and len(data) >= 10:  # RK
+                r, c, _, rk = struct.unpack_from("<HHHI", data, 0)
+                if c < DEFAULT_MAX_COLS:
+                    grid.setdefault(r, {})[c] = _decode_biff_rk(rk)
+            elif rec_id == 0x00BD and len(data) >= 6:  # MULRK
+                r, c_first = struct.unpack_from("<HH", data, 0)
+                c_last = struct.unpack_from("<H", data, len(data) - 2)[0]
+                offset = 4
+                for c in range(c_first, min(c_last + 1, DEFAULT_MAX_COLS)):
+                    if offset + 6 > len(data) - 2:
+                        break
+                    _, rk = struct.unpack_from("<HI", data, offset)
+                    grid.setdefault(r, {})[c] = _decode_biff_rk(rk)
+                    offset += 6
+            elif rec_id == 0x0006 and len(data) >= 14:  # FORMULA cached value
+                r, c = struct.unpack_from("<HH", data, 0)
+                if data[12:14] == b"\xff\xff":
+                    if data[6] == 0:
+                        last_formula_rc = (r, c)
+                else:
+                    num = struct.unpack_from("<d", data, 6)[0]
+                    if c < DEFAULT_MAX_COLS:
+                        sval = str(int(round(num))) if abs(num - round(num)) < 1e-9 else f"{num:.4f}".rstrip("0").rstrip(".")
+                        grid.setdefault(r, {})[c] = sval
+            elif rec_id == 0x0207 and last_formula_rc and len(data) >= 3:  # STRING (formula result)
+                slen, flags = struct.unpack_from("<HB", data, 0)
+                r, c = last_formula_rc
+                last_formula_rc = None
+                if c < DEFAULT_MAX_COLS:
+                    val = (
+                        data[3 : 3 + slen * 2].decode("utf-16le", errors="replace")
+                        if (flags & 0x01)
+                        else data[3 : 3 + slen].decode("latin1", errors="replace")
+                    )
+                    grid.setdefault(r, {})[c] = _clean_text(val).strip()
+        if not grid:
+            continue
+        sorted_r = sorted(grid.keys())
+        max_col = max((max(row.keys()) for row in grid.values() if row), default=0)
+        rows_out = [[grid[r].get(c, "") for c in range(max_col + 1)] for r in sorted_r]
+        rows_out = [row for row in rows_out if any(row)]
+        if not rows_out:
+            continue
+        total_rows += len(rows_out)
+        if len(rows_out) > max_rows_per_sheet + 1:
+            truncated = True
+        md = _md_table(rows_out[0], rows_out[1 : max_rows_per_sheet + 1])
+        sections.append({"heading": sname, "page": None, "text": md})
+        parts.append(f"### {sname}（共 {len(rows_out)} 行）\n{md}")
+
+    full_text = "\n\n".join(parts).strip()
+    if len(full_text) > max_chars:
+        full_text = full_text[:max_chars].rstrip() + "\n…（表格内容较长，已截断）"
+        truncated = True
+    return {
+        "sections": sections,
+        "text": full_text,
+        "truncated": truncated,
+        "pageCount": None,
+        "sheetCount": len(sections),
+        "rowCount": total_rows,
+        "summary": f"{len(sections)}个工作表 · 共{total_rows}行（BIFF8-XLS）",
+        "warnings": [],
+    }
+
+
+def _parse_xls(raw: bytes, *, max_chars: int, max_rows_per_sheet: int) -> dict[str, Any]:
+    if raw.startswith(b"PK\x03\x04"):
+        return _parse_xlsx(raw, max_chars=max_chars, max_rows_per_sheet=max_rows_per_sheet)
+    if raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return _parse_biff8_xls(raw, max_chars=max_chars, max_rows_per_sheet=max_rows_per_sheet)
+    head_sample = _decode_text_bytes(raw[:4096]).lstrip()
+    if "<Workbook" in head_sample or "schemas-microsoft-com:office:spreadsheet" in head_sample:
+        return _parse_spreadsheetml_xls(raw, max_chars=max_chars, max_rows_per_sheet=max_rows_per_sheet)
+    if re.search(r"<(?:html|table|tr)\b", head_sample, re.IGNORECASE):
+        return _parse_html_table_xls(_decode_text_bytes(raw), max_chars=max_chars, max_rows_per_sheet=max_rows_per_sheet)
+    raise AiError("不支持的旧版 .xls 文件格式或已加密", "invalid_document", 400)
+
+
 def detect_document_kind(file_name: str, mime_type: str = "") -> tuple[str, str]:
     ext = Path(file_name or "").suffix.lower()
     if ext in _EXTENSION_KIND:
@@ -589,7 +954,7 @@ def detect_document_kind(file_name: str, mime_type: str = "") -> tuple[str, str]
     if norm_mime in _MIME_KIND:
         return _MIME_KIND[norm_mime], norm_mime
     raise AiError(
-        "暂不支持该文档格式；Chat 直读支持 PDF、DOCX、XLSX、CSV/TSV、TXT/MD/JSON/YAML。",
+        "暂不支持该文档格式；Chat 直读支持 PDF、DOCX、XLSX/XLS、CSV/TSV、TXT/MD/JSON/YAML。",
         "unsupported_document_type",
         400,
     )
@@ -618,6 +983,8 @@ def parse_document(
         parsed = _parse_docx(raw, max_chars=max_chars)
     elif kind == "xlsx":
         parsed = _parse_xlsx(raw, max_chars=max_chars, max_rows_per_sheet=max_rows_per_sheet)
+    elif kind == "xls":
+        parsed = _parse_xls(raw, max_chars=max_chars, max_rows_per_sheet=max_rows_per_sheet)
     elif kind == "csv":
         parsed = _parse_csv(raw, file_name=safe_name, max_chars=max_chars, max_rows=max_rows_per_sheet)
     elif kind == "pdf":

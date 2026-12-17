@@ -54,6 +54,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         os.environ["TERUISI_DINGTALK_BOT_CREDENTIALS"] = options["bot_credentials"]
+        os.environ["TERUISI_DINGTALK_CONFIG_PATH"] = options["config"]
         reader = lambda: dingtalk_settings.effective(service.load_config(options["config"]))
         try:
             base = service.load_config(options["config"])
@@ -132,7 +133,15 @@ class Command(BaseCommand):
                 return db_call(fn)
         def admitted_step():
             try:
-                return admitted_call(lambda: service.step(reader, lambda session, content: platform.send(reader, session, content)))
+                return admitted_call(
+                    lambda: service.step(
+                        reader,
+                        lambda session, content: platform.send(reader, session, content),
+                        media_sender=lambda session, raw, file_name, kind: platform.send_media(
+                            reader, session, raw, file_name, kind
+                        ),
+                    )
+                )
             except AdmissionClosed:
                 return False  # Durable original queue is unchanged; no send claimed.
         command = self

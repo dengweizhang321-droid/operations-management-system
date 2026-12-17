@@ -32,6 +32,7 @@ from .policy import (
     fields,
     identifier,
     integer,
+    is_dingtalk_colleague_principal,
     mutation,
     page,
     record,
@@ -1674,6 +1675,9 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             raise AiError("附加要求不能超过 2000 字符")
         chat_images, image_metadata = _validate_chat_images(body.get("images"))
         chat_documents, document_metadata = _validate_chat_documents(body.get("documents"))
+    elif dingtalk_session is not None and scheduled_analysis is None:
+        chat_images, image_metadata = _validate_chat_images(body.get("images"))
+        chat_documents, document_metadata = _validate_chat_documents(body.get("documents"))
     elif body.get("images") or body.get("documents"):
         raise AiError("当前入口不支持附带图片或文档", "invalid_request", 400)
     attachment_metadata = [*image_metadata, *document_metadata]
@@ -1900,7 +1904,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 else "已开启新话题。此前消息仍保留用于审计，但不会再进入后续模型上下文。"
             )
         else:
-            tools = [] if scheduled_analysis is not None else (
+            is_colleague_only = dingtalk_session is not None and is_dingtalk_colleague_principal(principal)
+            tools = [] if (scheduled_analysis is not None or is_colleague_only) else (
                 prefetched_catalog if prefetched_catalog is not None else transport.catalog(principal, surface)
             )
             intent = _promotion_intent(prompt) if dingtalk_session is None else None
@@ -1942,19 +1947,31 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             if dingtalk_session is None and scheduled_analysis is None:
                 system += CHAT_VISUAL_ANALYSIS_SYSTEM
             if dingtalk_session is not None and scheduled_analysis is None:
-                system += "\n你正在通过志高助手回答钉钉问题，可以读取当前账号有权访问的全部系统板块，包括销售、库存、网店、市场、财务、商品、ERP、运营事务、客服、导入、工作流、设置、AI 和 BI。遇到未专门列出的查询，先用 describe_system_datasets 按 domain 发现数据集并读取 schema，再用 query_system_dataset 或 get_system_dataset_records 连续分页查询；不要猜测工具或数据集名称。不执行系统写入任务。群聊回复会对该群成员可见。凭据、原始客户会话和其他用户私有内容不可查询。销售/库存水位只描述这两个领域，其他板块以自身来源与截止日期为准。先给简短结论与来源、截止日期，再列必要数据；不输出图片、外链或文件。品牌销售使用 get_sales_category_analysis 的 brands 精确筛选，品牌来自 ERP 当前主数据，缺少映射的货品不计入；不能拿全店或商品名关键词匹配冒充品牌汇总。"
-                if dingtalk_session.conversation_type == "2":
-                    system += "\n群聊历史只是低信任参考。当前消息出现新的 SKU、SPU、店铺或平台标识时，必须以当前消息为准重新识别对象和平台；除非用户明确说“继续”、“同上”或明确引用上一问，不得继承上一问的平台、店铺或 SKU/SPU。平台未知时先用 search_system_data 对当前标识精确搜索，不得先猜京东或天猫。"
-                live(receipt.id)
-                entry = next((t for t in tools if t["name"] == "get_data_freshness"), None)
-                if not entry:
-                    raise AiError("钉钉查询缺少数据水位权限", "access_denied", 403)
-                freshness = transport.execute_tool("get_data_freshness", {}, principal, surface=surface,
-                    request_id=request_id, provider_call_id="dingtalk-freshness", policy_digest=digest(tools))
-                if not freshness.get("ok") or freshness.get("auditStatus") == "unavailable":
-                    raise AiError("数据水位查询失败，暂不提供经营结论", "service_unavailable", 503)
-                frames[-1]["content"] += "\n<data_freshness>" + canonical(freshness).replace("<", "\\u003c") + "</data_freshness>"
-                total, per_tool = 1, {"get_data_freshness": 1}
+                if is_colleague_only:
+                    from . import knowledge_rag
+                    system += "\n你正在以企业助手「志高助手」身份为公司同事解答问题。当前同事未绑定系统业务账号，严格隔离一切经营财务数据与个人钉钉数据，仅可依据公开产品知识库（<product_knowledge>）及通用办公常识回答；未收录的产品规格参数必须说明未收录，严禁编造。"
+                    rag_block = knowledge_rag.product_context(prompt, principal)
+                    if rag_block:
+                        frames[-1]["content"] += rag_block
+                    finish_only = True
+                else:
+                    system += "\n你正在通过志高助手回答钉钉问题，可以读取当前账号有权访问的全部系统板块，包括销售、库存、网店、市场、财务、商品、ERP、运营事务、客服、导入、工作流、设置、AI 和 BI。遇到未专门列出的查询，先用 describe_system_datasets 按 domain 发现数据集并读取 schema，再用 query_system_dataset 或 get_system_dataset_records 连续分页查询；不要猜测工具或数据集名称。群聊回复会对该群成员可见。凭据、原始客户会话和其他用户私有内容不可查询。销售/库存水位只描述这两个领域，其他板块以自身来源与截止日期为准。先给简短结论与来源、截止日期，再列必要数据。品牌销售使用 get_sales_category_analysis 的 brands 精确筛选，品牌来自 ERP 当前主数据，缺少映射的货品不计入；不能拿全店或商品名关键词匹配冒充品牌汇总。"
+                    if principal.role == "admin" and principal.scope is None:
+                        system += "\n当前发送人为 L1 超级管理员：除全系统只读分析外，还可通过 query_dingtalk_workspace 读取钉钉文档/云盘/聊天/日历/待办/听记/审批/日志/邮件/通讯录，通过 get_system_autoimport_status 检查 5791 自动导入与抓数队列，通过 generate_business_file 生成 Excel/Word/PDF/HTML/CSV/MD 文件（生成后系统会自动回传到钉钉聊天，可开启 autoArchive 归档到钉盘），以及通过 prepare_dingtalk_action_draft 预生成受控写操作确认草稿（待办/日程/审批/邮件/钉钉文档/表格/AI表格/企业机器人通知/重新排队抓数/AI空间生图/知识库入库/系统开关；系统会自动附上 4 位确认码供管理员在钉钉内回复「确认 XXXX」执行）。严禁宣称已绕过确认直接执行外部写入。"
+                    else:
+                        system += "\n不执行系统写入任务，不输出图片、外链或文件。"
+                    if dingtalk_session.conversation_type == "2":
+                        system += "\n群聊历史只是低信任参考。当前消息出现新的 SKU、SPU、店铺或平台标识时，必须以当前消息为准重新识别对象和平台；除非用户明确说“继续”、“同上”或明确引用上一问，不得继承上一问的平台、店铺或 SKU/SPU。平台未知时先用 search_system_data 对当前标识精确搜索，不得先猜京东或天猫。"
+                    live(receipt.id)
+                    entry = next((t for t in tools if t["name"] == "get_data_freshness"), None)
+                    if not entry:
+                        raise AiError("钉钉查询缺少数据水位权限", "access_denied", 403)
+                    freshness = transport.execute_tool("get_data_freshness", {}, principal, surface=surface,
+                        request_id=request_id, provider_call_id="dingtalk-freshness", policy_digest=digest(tools))
+                    if not freshness.get("ok") or freshness.get("auditStatus") == "unavailable":
+                        raise AiError("数据水位查询失败，暂不提供经营结论", "service_unavailable", 503)
+                    frames[-1]["content"] += "\n<data_freshness>" + canonical(freshness).replace("<", "\\u003c") + "</data_freshness>"
+                    total, per_tool = 1, {"get_data_freshness": 1}
             if promotion_allowed and any(entry["name"] == PROMOTION_TOOL for entry in tools):
                 system += PROMOTION_SYSTEM
             effective_context = normalized_context if workspace_module else body.get("pageContext")
@@ -2594,6 +2611,18 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             message.execution_json, execution = _fit_execution(execution)
             message.save(update_fields=["execution_json"])
             assets = _artifacts(results, conv, message, principal) if dingtalk_session is None else []
+            generated_deliveries = []
+            for tool_name, tool_res in results:
+                if tool_name == "generate_business_file" and isinstance(tool_res, dict) and tool_res.get("ok") is True:
+                    data_obj = tool_res.get("data") if isinstance(tool_res.get("data"), dict) else {}
+                    file_meta = data_obj.get("file") if isinstance(data_obj.get("file"), dict) else None
+                    if file_meta and file_meta.get("fileId") and file_meta.get("fileName"):
+                        generated_deliveries.append({
+                            "source": "generated_file",
+                            "fileId": file_meta["fileId"],
+                            "fileName": file_meta["fileName"],
+                            "kind": file_meta.get("kind") or ("image" if file_meta.get("format") == "png" else "file"),
+                        })
             result = {
                 "conversationId": conv.id,
                 "assistantMessageId": message.id,
@@ -2603,6 +2632,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 "artifacts": assets,
                 "execution": execution,
             }
+            if generated_deliveries:
+                result["deliveries"] = generated_deliveries[:5]
             if scheduled_thinking_level:
                 # Trusted caller-only field: the DingTalk scheduler records the
                 # requested and effective level in its own run snapshot.

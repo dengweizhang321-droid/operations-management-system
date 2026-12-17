@@ -47,6 +47,7 @@ def effective(config):
     approved = groups(json.loads(row.groups_json))
     return {**config, "version": 2, "policyVersion": row.version,
         "enabled": config["enabled"] and row.enabled,
+        "allowAllColleagues": bool(getattr(row, "allow_all_colleagues", False)),
         "groups": [{"id": g["id"], "name": g["name"]} for g in approved if g["enabled"]]}
 
 
@@ -54,19 +55,23 @@ def read(principal):
     current_principal(principal, admin=True)
     row = m.AiDingTalkSettings.objects.filter(pk=1).first()
     if not row:
-        return {"config": {"configured": False, "enabled": False, "groups": [], "version": 0,
+        return {"config": {"configured": False, "enabled": False, "allowAllColleagues": False, "groups": [], "version": 0,
             "robotName": "志高助手", "replyMode": "source", "canWrite": True}}
-    return {"config": {"configured": True, "enabled": row.enabled, "groups": groups(json.loads(row.groups_json)),
+    return {"config": {"configured": True, "enabled": row.enabled,
+        "allowAllColleagues": bool(getattr(row, "allow_all_colleagues", False)),
+        "groups": groups(json.loads(row.groups_json)),
         "version": row.version, "robotName": json.loads(row.identity_json)["robotName"],
         "replyMode": "source", "canWrite": True}}
 
 
 def save(body, principal):
     current_principal(principal, admin=True)
-    fields(body, {"enabled", "groups", "expectedVersion"}, {"enabled", "groups", "expectedVersion"})
+    fields(body, {"enabled", "groups", "expectedVersion", "allowAllColleagues"}, {"enabled", "groups", "expectedVersion"})
     approved = groups(body["groups"])
     if type(body["enabled"]) is not bool or type(body["expectedVersion"]) is not int:
         raise AiError("开关或版本无效")
+    if "allowAllColleagues" in body and type(body["allowAllColleagues"]) is not bool:
+        raise AiError("全员同事问答开关无效")
     with mutation(principal):
         row = m.AiDingTalkSettings.objects.select_for_update().filter(pk=1).first()
         if not row:
@@ -74,7 +79,11 @@ def save(body, principal):
         if row.version != body["expectedVersion"]:
             raise AiError("配置已被修改，请重新加载后保存", "version_conflict", 409)
         row.enabled, row.groups_json = body["enabled"], canonical(approved)
+        update_cols = ["enabled", "groups_json", "version", "updated_by", "updated_at"]
+        if "allowAllColleagues" in body:
+            row.allow_all_colleagues = body["allowAllColleagues"]
+            update_cols.append("allow_all_colleagues")
         row.version += 1
         row.updated_by, row.updated_at = principal.email, timezone.now()
-        row.save(update_fields=["enabled", "groups_json", "version", "updated_by", "updated_at"])
+        row.save(update_fields=update_cols)
     return read(principal)

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { requestJson } from "@/lib/http/api-client";
 
 type Group = { id: string; name: string; enabled: boolean };
-type Config = { configured: boolean; enabled: boolean; robotName: string; version: number; groups: Group[]; canWrite: boolean };
+type Config = { configured: boolean; enabled: boolean; allowAllColleagues?: boolean; robotName: string; version: number; groups: Group[]; canWrite: boolean };
 const endpoint = "/api/ai/dingtalk-settings";
 
 export default function DingTalkAiSettings() {
@@ -49,7 +49,13 @@ export default function DingTalkAiSettings() {
     setNotice("");
     try {
       const { config } = await requestJson<{ config: Config }>(endpoint, {
-        method: "PATCH", body: { enabled: draft.enabled, groups: draft.groups, expectedVersion: draft.version },
+        method: "PATCH",
+        body: {
+          enabled: draft.enabled,
+          allowAllColleagues: Boolean(draft.allowAllColleagues),
+          groups: draft.groups,
+          expectedVersion: draft.version,
+        },
       });
       setDraft(config);
       setNotice("AI 对话设置已保存。接收器运行时会即时采用；已排队的旧配置请求将停止。");
@@ -71,6 +77,7 @@ export default function DingTalkAiSettings() {
       <fieldset disabled={busy || !draft.configured || !draft.canWrite}>
         <legend>对话群设置（仅管理员可修改）</legend>
         <label className="workflow-checkbox-field"><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用 AI 双向对话</span></label>
+        <label className="workflow-checkbox-field"><input type="checkbox" checked={Boolean(draft.allowAllColleagues)} onChange={e => setDraft({ ...draft, allowAllColleagues: e.target.checked })} /><span>允许未绑定账号的同企业同事向「志高助手」提问（L3 权限：仅开放公开产品知识库与通用办公问答，严格隔离经营财务与个人钉钉数据）</span></label>
         {draft.groups.map((group, index) => <div className="launch-followup-robot-grid" key={index}>
           <label><span>群名称 {index + 1}</span><input maxLength={100} value={group.name} onChange={e => update(index, { name: e.target.value })} /></label>
           <label><span>群 ID（openConversationId）</span><input maxLength={256} value={group.id} onChange={e => update(index, { id: e.target.value })} /><small>使用钉钉查询返回的精确群 ID；回复前核验群名称、ID 与机器人入群关系。</small></label>

@@ -401,10 +401,20 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
         env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
     if process_role in {"ai_reader", "ai_writer"}:
+        env["TERUISI_MAC_RUNTIME"] = str(RUNTIME_DIR)
         env["TERUISI_DJANGO_AI_EDGE_BASE_URL"] = f"http://127.0.0.1:{FRONTEND_PORT}"
+        env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
         env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key if process_role == "ai_writer" else ""
         env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
         env["TERUISI_DWS_BRIDGE_SECRET"] = ctx["dws_bridge_secret"]
+        if process_role == "ai_writer":
+            env["TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL"] = "http://127.0.0.1:8062"
+            dt_cfg = PG_ROOT / "dingtalk-ask.json"
+            dt_creds = PG_ROOT / "dingtalk-bot.mac.json"
+            if dt_cfg.is_file():
+                env["TERUISI_DINGTALK_CONFIG_PATH"] = str(dt_cfg)
+            if dt_creds.is_file():
+                env["TERUISI_DINGTALK_BOT_CREDENTIALS"] = str(dt_creds)
     if process_role in {"ai_reader", "ai_writer"}:
         env.update(ai_env(process_role))
     return env

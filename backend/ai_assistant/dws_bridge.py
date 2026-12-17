@@ -1,11 +1,11 @@
-"""Phase 4-B: Host-side 127.0.0.1 loopback HMAC-SHA256 DingTalk DWS bridge client.
+"""Phase 4-B & Full DingTalk Integration: Host-side 127.0.0.1 loopback HMAC-SHA256 DWS bridge client.
 
 Security boundaries:
 - Refuses any non-loopback target URL (only 127.0.0.1 / localhost allowed).
 - Signs every request with HMAC-SHA256 over `timestamp + "\\n" + canonical_body`.
-- Strict tiered allowlist:
-  - READONLY_COMMANDS: direct read-only calls (`calendar.list`, `todo.list`, `doc.read`, `minutes.read`).
-  - WRITE_CONFIRM_COMMANDS: strictly gated behind a verified user confirmation digest (`todo.create`, `doc.draft`, `reminder.send`).
+- Strictly restricted to L1 unscoped admin principal (never callable by L2/L3 colleagues).
+- Never exposes personal chat send (`dws chat +dm` / `+send-to-group`); all outbound chat replies
+  strictly use the enterprise 「志高助手」 robot identity.
 """
 from __future__ import annotations
 
@@ -22,22 +22,63 @@ from urllib.parse import urlparse
 from .policy import AiError, canonical
 
 READONLY_COMMANDS = frozenset({
-    "calendar.list",
-    "todo.list",
+    # Docs / Drive / Sheets / AITable / Wiki
     "doc.recent",
     "doc.search",
+    "drive.search",
+    "drive.list",
     "doc.read",
+    "wiki.list",
+    # Chat / Group history (read-only)
+    "chat.recent",
+    "chat.messages",
+    "chat.search",
+    "chat.at_me",
+    "chat.unread",
+    # Calendar / Todo / Minutes
+    "calendar.list",
+    "calendar.free_slots",
+    "calendar.conflicts",
+    "todo.list",
+    "minutes.latest",
+    "minutes.search",
     "minutes.read",
+    # OA approvals & Work Reports
+    "oa.list",
+    "oa.detail",
+    "report.list",
+    "report.latest",
+    # Mail & Contacts
+    "mail.list",
+    "mail.search",
+    "mail.read",
+    "contact.search_person",
+    "contact.dept_members",
+    "contact.by_mobile",
 })
 
 WRITE_CONFIRM_COMMANDS = frozenset({
     "calendar.create",
+    "calendar.reschedule",
+    "calendar.cancel",
     "todo.create",
+    "todo.complete",
     "doc.draft",
+    "sheet.create",
+    "aitable.upsert",
+    "drive.archive_file",
     "reminder.send",
+    "oa.approve",
+    "oa.reject",
+    "mail.send",
 })
 
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def require_l1_admin(principal) -> None:
+    if getattr(principal, "role", None) != "admin" or getattr(principal, "scope", None) is not None:
+        raise AiError("仅无数据范围限制的超级管理员可访问宿主机钉钉 DWS 桥", "forbidden", 403)
 
 
 def validate_loopback_url(url: str) -> str:
@@ -112,23 +153,32 @@ def _dispatch(command: str, params: dict[str, Any], *, actor_email: str, confirm
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw = resp.read(2 * 1024 * 1024)
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = resp.read(4 * 1024 * 1024)
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as err:
         detail = err.read(4096).decode("utf-8", errors="replace")
-        raise AiError(f"宿主机 DWS 桥返回错误 ({err.code}): {detail[:200]}", "dws_bridge_error", 502) from err
+        try:
+            parsed_err = json.loads(detail)
+            err_msg = str(parsed_err.get("message") or parsed_err.get("error") or detail[:240])
+        except ValueError:
+            err_msg = detail[:240]
+        if err.code in (400, 403, 404, 409, 413, 422):
+            raise AiError(f"钉钉指令未执行（{err.code}）：{err_msg}", "dws_request_rejected", err.code) from err
+        raise AiError(f"宿主机 DWS 桥返回错误 ({err.code}): {err_msg}", "dws_bridge_error", 502) from err
     except (urllib.error.URLError, TimeoutError, ValueError) as err:
         raise AiError(f"无法连接宿主机 DWS 桥：{err}", "dws_bridge_unreachable", 503) from err
 
 
 def call_readonly(command: str, params: dict[str, Any], principal) -> dict[str, Any]:
+    require_l1_admin(principal)
     if command not in READONLY_COMMANDS:
         raise AiError(f"命令 {command} 不在只读白名单中", "forbidden_command", 403)
     return _dispatch(command, params, actor_email=principal.email.lower())
 
 
 def execute_confirmed_write(command: str, params: dict[str, Any], confirmation_digest: str, principal) -> dict[str, Any]:
+    require_l1_admin(principal)
     if command not in WRITE_CONFIRM_COMMANDS:
         raise AiError(f"命令 {command} 不在受控写操作白名单中", "forbidden_command", 403)
     if not confirmation_digest or len(confirmation_digest) < 16:

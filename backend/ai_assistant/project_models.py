@@ -93,9 +93,23 @@ class AiProjectThread(models.Model):
 
 ACTION_DRAFT_KINDS = (
     "dingtalk_calendar_draft",
+    "dingtalk_calendar_reschedule_draft",
+    "dingtalk_calendar_cancel_draft",
     "dingtalk_todo_draft",
+    "dingtalk_todo_complete_draft",
     "dingtalk_doc_draft",
+    "dingtalk_sheet_draft",
+    "dingtalk_aitable_upsert_draft",
+    "dingtalk_drive_archive_draft",
     "dingtalk_reminder_draft",
+    "dingtalk_oa_approve_draft",
+    "dingtalk_oa_reject_draft",
+    "dingtalk_mail_draft",
+    "dingtalk_bot_notify_draft",
+    "system_autoimport_trigger_draft",
+    "system_space_image_draft",
+    "system_knowledge_ingest_draft",
+    "system_config_update_draft",
     "jd_promotion_adjustment_draft",
     "replenishment_draft",
 )
@@ -110,6 +124,9 @@ class AiConfirmedActionDraft(models.Model):
     summary = models.TextField(default="")
     payload_json = models.TextField(default="{}")
     payload_digest = models.TextField()
+    confirm_code = models.TextField(default="", db_index=True)
+    source_channel = models.TextField(default="web")
+    expires_at = models.DateTimeField(null=True, blank=True)
     risk_level = models.TextField(default="medium")
     status = models.TextField(default="draft")
     receipt_json = models.TextField(default="{}")

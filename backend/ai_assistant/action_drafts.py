@@ -1,12 +1,28 @@
-"""Phase 4-B: Confirmed Business & DWS Action Draft Cards (preview -> SHA-256 digest bind -> confirm -> idempotent receipt)."""
+"""Phase 4-B & Full DingTalk Integration: Confirmed Business, DWS & System Action Drafts.
+
+Supports:
+- SHA-256 payload digest binding + 4-char unambiguous `confirm_code` (for direct in-DingTalk `确认 XXXX` / `取消 XXXX`)
+- 15-minute expiry (`expires_at`) on pending drafts
+- Strict L1 unscoped admin enforcement on all DWS writes, proactive bot notifications, and system operations
+- Stage C file generation (`generate_file`) with optional DingTalk Drive `/AI生成归档-YYYY-MM/` auto-archive
+- Stage D 5791 autoimport status inspection (`autoimport_status`)
+"""
 from __future__ import annotations
 
+import base64
+from datetime import timedelta
+import hashlib
 import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import time
 from typing import Any
 
 from django.utils import timezone
 
-from . import dws_bridge
+from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
     authorize_owner,
@@ -24,19 +40,80 @@ from .project_models import ACTION_DRAFT_KINDS, AiConfirmedActionDraft
 
 DWS_KIND_TO_COMMAND = {
     "dingtalk_calendar_draft": "calendar.create",
+    "dingtalk_calendar_reschedule_draft": "calendar.reschedule",
+    "dingtalk_calendar_cancel_draft": "calendar.cancel",
     "dingtalk_todo_draft": "todo.create",
+    "dingtalk_todo_complete_draft": "todo.complete",
     "dingtalk_doc_draft": "doc.draft",
+    "dingtalk_sheet_draft": "sheet.create",
+    "dingtalk_aitable_upsert_draft": "aitable.upsert",
+    "dingtalk_drive_archive_draft": "drive.archive_file",
     "dingtalk_reminder_draft": "reminder.send",
+    "dingtalk_oa_approve_draft": "oa.approve",
+    "dingtalk_oa_reject_draft": "oa.reject",
+    "dingtalk_mail_draft": "mail.send",
 }
+
+L1_ADMIN_ONLY_KINDS = frozenset(DWS_KIND_TO_COMMAND.keys()) | frozenset({
+    "dingtalk_bot_notify_draft",
+    "system_autoimport_trigger_draft",
+    "system_space_image_draft",
+    "system_knowledge_ingest_draft",
+    "system_config_update_draft",
+})
 
 RISK_BY_KIND = {
     "dingtalk_calendar_draft": "medium",
+    "dingtalk_calendar_reschedule_draft": "medium",
+    "dingtalk_calendar_cancel_draft": "high",
     "dingtalk_todo_draft": "low",
+    "dingtalk_todo_complete_draft": "low",
     "dingtalk_doc_draft": "low",
+    "dingtalk_sheet_draft": "low",
+    "dingtalk_aitable_upsert_draft": "medium",
+    "dingtalk_drive_archive_draft": "low",
     "dingtalk_reminder_draft": "medium",
+    "dingtalk_bot_notify_draft": "medium",
+    "dingtalk_oa_approve_draft": "high",
+    "dingtalk_oa_reject_draft": "high",
+    "dingtalk_mail_draft": "high",
+    "system_autoimport_trigger_draft": "medium",
+    "system_space_image_draft": "low",
+    "system_knowledge_ingest_draft": "low",
+    "system_config_update_draft": "high",
     "jd_promotion_adjustment_draft": "high",
     "replenishment_draft": "high",
 }
+
+_CONFIRM_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+DRAFT_TTL_MINUTES = 15
+
+
+def _generate_confirm_code(owner_email: str) -> str:
+    active_codes = set(
+        AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email.lower(),
+            status="draft",
+        ).values_list("confirm_code", flat=True)
+    )
+    for _ in range(30):
+        code = "".join(secrets.choice(_CONFIRM_ALPHABET) for _ in range(4))
+        if code not in active_codes:
+            return code
+    return "".join(secrets.choice(_CONFIRM_ALPHABET) for _ in range(6))
+
+
+def _default_dingtalk_config_reader():
+    config_path = os.environ.get("TERUISI_DINGTALK_CONFIG_PATH")
+    if not config_path:
+        runtime_dir = os.environ.get("TERUISI_MAC_RUNTIME")
+        if runtime_dir:
+            candidate = Path(runtime_dir).parent / "pg" / "dingtalk-ask.json"
+            if candidate.is_file():
+                config_path = str(candidate)
+    if not config_path:
+        raise AiError("当前进程未配置钉钉机器人配置文件路径（TERUISI_DINGTALK_CONFIG_PATH）", "not_configured", 503)
+    return lambda: dingtalk_settings.effective(dingtalk.load_config(config_path))
 
 
 def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
@@ -57,6 +134,9 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
         "summary": row.summary,
         "payload": payload,
         "payloadDigest": row.payload_digest,
+        "confirmCode": row.confirm_code or "",
+        "sourceChannel": row.source_channel or "web",
+        "expiresAt": row.expires_at.isoformat() if row.expires_at else None,
         "riskLevel": row.risk_level,
         "status": row.status,
         "receipt": receipt,
@@ -99,36 +179,129 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
             "executionMode": "manual_export_receipt",
         }
     if action_kind == "dingtalk_calendar_draft":
-        title = text(str(payload.get("title") or ""), "title", 200)
-        start = text(str(payload.get("start") or ""), "start", 64)
-        end = text(str(payload.get("end") or ""), "end", 64)
-        out: dict[str, Any] = {"title": title, "start": start, "end": end}
-        if payload.get("description"):
-            out["description"] = text(str(payload["description"]), "description", 2000, empty=True)
-        if payload.get("location"):
-            out["location"] = text(str(payload["location"]), "location", 200, empty=True)
-        if payload.get("with"):
-            out["with"] = text(str(payload["with"]), "with", 300, empty=True)
+        out: dict[str, Any] = {
+            "title": text(str(payload.get("title") or ""), "title", 200),
+            "start": text(str(payload.get("start") or ""), "start", 64),
+            "end": text(str(payload.get("end") or ""), "end", 64),
+        }
+        for k, limit in (("description", 2000), ("location", 200), ("with", 300)):
+            if payload.get(k):
+                out[k] = text(str(payload[k]), k, limit, empty=True)
         return out
+    if action_kind == "dingtalk_calendar_reschedule_draft":
+        out = {
+            "eventId": text(str(payload.get("eventId") or ""), "eventId", 200),
+            "start": text(str(payload.get("start") or ""), "start", 64),
+            "end": text(str(payload.get("end") or ""), "end", 64),
+        }
+        if payload.get("title"):
+            out["title"] = text(str(payload["title"]), "title", 200, empty=True)
+        return out
+    if action_kind == "dingtalk_calendar_cancel_draft":
+        return {"eventId": text(str(payload.get("eventId") or ""), "eventId", 200)}
     if action_kind == "dingtalk_todo_draft":
-        title = text(str(payload.get("title") or ""), "title", 200)
-        out = {"title": title}
-        if payload.get("description"):
-            out["description"] = text(str(payload["description"]), "description", 1000, empty=True)
-        if payload.get("dueAt"):
-            out["dueAt"] = text(str(payload["dueAt"]), "dueAt", 64, empty=True)
-        if payload.get("assignTo"):
-            out["assignTo"] = text(str(payload["assignTo"]), "assignTo", 100, empty=True)
+        out = {"title": text(str(payload.get("title") or ""), "title", 200)}
+        for k, limit in (("description", 1000), ("dueAt", 64), ("assignTo", 100)):
+            if payload.get(k):
+                out[k] = text(str(payload[k]), k, limit, empty=True)
         return out
+    if action_kind == "dingtalk_todo_complete_draft":
+        return {"taskId": text(str(payload.get("taskId") or ""), "taskId", 200)}
     if action_kind == "dingtalk_doc_draft":
-        title = text(str(payload.get("title") or ""), "title", 200)
-        out = {"title": title}
+        out = {"title": text(str(payload.get("title") or ""), "title", 200)}
         if payload.get("content") is not None:
             out["content"] = text(str(payload.get("content") or ""), "content", 20000, empty=True)
         if payload.get("folder"):
             out["folder"] = text(str(payload["folder"]), "folder", 160, empty=True)
         elif payload.get("workspace"):
             out["workspace"] = text(str(payload["workspace"]), "workspace", 160, empty=True)
+        return out
+    if action_kind == "dingtalk_sheet_draft":
+        out = {"title": text(str(payload.get("title") or ""), "title", 200)}
+        if payload.get("sheetName"):
+            out["sheetName"] = text(str(payload["sheetName"]), "sheetName", 60, empty=True)
+        headers = payload.get("headers") or []
+        rows = payload.get("rows") or []
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            raise AiError("在线表格草稿的 headers 和 rows 必须为数组", "invalid_request", 400)
+        out["headers"] = [str(h)[:120] for h in headers[:60]]
+        out["rows"] = [[str(c)[:500] for c in r[:60]] for r in rows[:500] if isinstance(r, list)]
+        return out
+    if action_kind == "dingtalk_aitable_upsert_draft":
+        base_id = text(str(payload.get("baseId") or ""), "baseId", 160)
+        table_id = text(str(payload.get("tableId") or ""), "tableId", 160)
+        records = payload.get("records")
+        if not isinstance(records, list) or not records or len(records) > 100:
+            raise AiError("AI 表格写入草稿必须包含 1-100 条 records", "invalid_request", 400)
+        out = {"baseId": base_id, "tableId": table_id, "records": records}
+        if payload.get("keyField"):
+            out["keyField"] = text(str(payload["keyField"]), "keyField", 120, empty=True)
+        return out
+    if action_kind == "dingtalk_drive_archive_draft":
+        file_name = text(str(payload.get("fileName") or ""), "fileName", 120)
+        content_b64 = text(str(payload.get("contentBase64") or ""), "contentBase64", 12_000_000)
+        out = {"fileName": file_name, "contentBase64": content_b64}
+        if payload.get("folderName"):
+            out["folderName"] = text(str(payload["folderName"]), "folderName", 120, empty=True)
+        return out
+    if action_kind == "dingtalk_oa_approve_draft" or action_kind == "dingtalk_oa_reject_draft":
+        out = {
+            "instanceId": text(str(payload.get("instanceId") or ""), "instanceId", 200),
+            "taskId": text(str(payload.get("taskId") or ""), "taskId", 200),
+        }
+        if payload.get("remark"):
+            out["remark"] = text(str(payload["remark"]), "remark", 500, empty=True)
+        return out
+    if action_kind == "dingtalk_mail_draft":
+        out = {
+            "to": text(str(payload.get("to") or ""), "to", 300),
+            "subject": text(str(payload.get("subject") or ""), "subject", 200),
+            "content": text(str(payload.get("content") or ""), "content", 20000),
+        }
+        if payload.get("cc"):
+            out["cc"] = text(str(payload["cc"]), "cc", 300, empty=True)
+        return out
+    if action_kind == "dingtalk_bot_notify_draft":
+        target_kind = choice(str(payload.get("targetKind") or ""), ["staff", "group"], "targetKind")
+        return {
+            "targetKind": target_kind,
+            "targetId": text(str(payload.get("targetId") or ""), "targetId", 256),
+            "targetLabel": text(str(payload.get("targetLabel") or ""), "targetLabel", 120, empty=True),
+            "content": text(str(payload.get("content") or ""), "content", 6000),
+        }
+    if action_kind == "system_autoimport_trigger_draft":
+        out = {}
+        if payload.get("logicalRunId"):
+            out["logicalRunId"] = text(str(payload["logicalRunId"]), "logicalRunId", 64)
+        if payload.get("ruleKey"):
+            out["ruleKey"] = text(str(payload["ruleKey"]), "ruleKey", 120)
+        if not out:
+            raise AiError("重新排队自动导入草稿必须提供 logicalRunId 或 ruleKey", "invalid_request", 400)
+        return out
+    if action_kind == "system_space_image_draft":
+        return {
+            "scene": choice(str(payload.get("scene") or "product_main"), ["product_main", "detail_selling_point", "campaign_visual", "buyer_show_draft"], "scene"),
+            "productName": text(str(payload.get("productName") or payload.get("title") or ""), "productName", 200),
+            "brand": text(str(payload.get("brand") or ""), "brand", 100, empty=True),
+            "sku": text(str(payload.get("sku") or ""), "sku", 120, empty=True),
+            "sellingPoints": text(str(payload.get("sellingPoints") or ""), "sellingPoints", 800, empty=True),
+            "additionalInstructions": text(str(payload.get("additionalInstructions") or ""), "additionalInstructions", 800, empty=True),
+        }
+    if action_kind == "system_knowledge_ingest_draft":
+        return {
+            "title": text(str(payload.get("title") or ""), "title", 180),
+            "category": text(str(payload.get("category") or "产品知识"), "category", 80, empty=True),
+            "fileName": text(str(payload.get("fileName") or f"{payload.get('title') or '知识文档'}.md"), "fileName", 160),
+            "content": text(str(payload.get("content") or ""), "content", 120000),
+        }
+    if action_kind == "system_config_update_draft":
+        target = choice(
+            str(payload.get("target") or ""),
+            ["dingtalk_colleagues", "dingtalk_schedule", "default_model", "replenishment_plan_note", "subdivision_mapping_note"],
+            "target",
+        )
+        out = dict(payload)
+        out["target"] = target
         return out
     if action_kind in DWS_KIND_TO_COMMAND:
         title = text(str(payload.get("title") or ""), "title", 200)
@@ -140,15 +313,23 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
 
 def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     current_principal(principal, write=True)
-    fields(body, {"action", "actionKind", "title", "summary", "payload", "projectId"}, {"actionKind", "title", "payload"})
+    fields(
+        body,
+        {"action", "actionKind", "title", "summary", "payload", "projectId", "sourceChannel"},
+        {"actionKind", "title", "payload"},
+    )
     action_kind = choice(body["actionKind"], list(ACTION_DRAFT_KINDS), "actionKind")
+    if action_kind in L1_ADMIN_ONLY_KINDS:
+        dws_bridge.require_l1_admin(principal)
     title = text(body["title"], "title", 200)
     summary = text(body.get("summary", ""), "summary", 800, empty=True)
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
+    source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
     clean_payload = _validate_kind_payload(action_kind, body["payload"])
     payload_json = canonical(clean_payload)
     payload_digest = digest({"actionKind": action_kind, "title": title, "payload": clean_payload})
     now = timezone.now()
+    confirm_code = _generate_confirm_code(principal.email)
     row = AiConfirmedActionDraft.objects.create(
         id=uid("ai-act-draft"),
         owner_email=principal.email.lower(),
@@ -158,6 +339,9 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
         summary=summary,
         payload_json=payload_json,
         payload_digest=payload_digest,
+        confirm_code=confirm_code,
+        source_channel=source_channel,
+        expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
         risk_level=RISK_BY_KIND[action_kind],
         status="draft",
         created_at=now,
@@ -166,32 +350,59 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     return {"item": draft_record(row)}
 
 
-def confirm_and_execute(body: dict[str, Any], principal) -> dict[str, Any]:
+def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) -> dict[str, Any]:
     current_principal(principal, write=True)
     fields(body, {"action", "id", "expectedDigest"}, {"action", "id", "expectedDigest"})
     row = AiConfirmedActionDraft.objects.filter(id=identifier(body["id"], "id")).first()
     if not row:
         raise AiError("确认草稿不存在", "not_found", 404)
     authorize_owner(row, principal)
+    if row.action_kind in L1_ADMIN_ONLY_KINDS:
+        dws_bridge.require_l1_admin(principal)
     if row.status == "executed":
         return {"item": draft_record(row), "replayed": True}
     if row.status != "draft":
         raise AiError(f"当前状态 {row.status} 不允许再次确认执行", "conflict", 409)
+    now = timezone.now()
+    if row.expires_at and now > row.expires_at:
+        raise AiError("该确认草稿已超过 15 分钟有效期，请重新发起后再确认", "draft_expired", 410)
     if str(body["expectedDigest"]) != row.payload_digest:
         raise AiError("草稿内容摘要不匹配，请刷新核对后再确认", "digest_mismatch", 409)
 
-    now = timezone.now()
     row.status = "confirmed"
     row.confirmed_at = now
     row.updated_at = now
     row.save(update_fields=["status", "confirmed_at", "updated_at"])
 
     payload = json.loads(row.payload_json or "{}")
+    delivery_attachment = None
     try:
         if row.action_kind in DWS_KIND_TO_COMMAND:
             cmd = DWS_KIND_TO_COMMAND[row.action_kind]
             bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, row.payload_digest, principal)
             receipt = {"channel": "dws_loopback_bridge", "command": cmd, "bridgeResult": bridge_res}
+        elif row.action_kind == "dingtalk_bot_notify_draft":
+            reader = config_reader or _default_dingtalk_config_reader()
+            notify_res = dingtalk_transport.send_proactive_bot_message(
+                reader,
+                target_kind=payload["targetKind"],
+                target_id=payload["targetId"],
+                content=payload["content"],
+            )
+            receipt = {"channel": "dingtalk_enterprise_bot", "botResult": notify_res}
+        elif row.action_kind == "system_autoimport_trigger_draft":
+            res = system_actions.trigger_autoimport(payload, principal)
+            receipt = {"channel": "system_autoimport_requeue", "result": res}
+        elif row.action_kind == "system_space_image_draft":
+            res = system_actions.run_space_image_generation(payload, principal)
+            delivery_attachment = res.pop("delivery", None)
+            receipt = {"channel": "system_ai_space", "result": res}
+        elif row.action_kind == "system_knowledge_ingest_draft":
+            res = system_actions.ingest_knowledge_document(payload, principal)
+            receipt = {"channel": "system_knowledge_rag", "result": res}
+        elif row.action_kind == "system_config_update_draft":
+            res = system_actions.apply_system_config_update(payload, principal)
+            receipt = {"channel": "system_config_update", "result": res}
         elif row.action_kind == "jd_promotion_adjustment_draft":
             receipt = {
                 "channel": "jd_promotion_confirmed_export",
@@ -218,7 +429,33 @@ def confirm_and_execute(body: dict[str, Any], principal) -> dict[str, Any]:
         row.updated_at = timezone.now()
         row.save(update_fields=["status", "error_message", "updated_at"])
         raise
-    return {"item": draft_record(row), "replayed": False}
+    out: dict[str, Any] = {"item": draft_record(row), "replayed": False}
+    if delivery_attachment:
+        out["delivery"] = delivery_attachment
+    return out
+
+
+def confirm_by_code(code: str, principal, *, config_reader=None) -> dict[str, Any]:
+    """Confirm and execute a pending action draft using its short 4-char confirmation code (in-DingTalk loop)."""
+    current_principal(principal, write=True)
+    norm_code = (code or "").strip().upper()
+    if not norm_code or len(norm_code) > 12:
+        raise AiError("确认码格式无效", "invalid_request", 400)
+    row = (
+        AiConfirmedActionDraft.objects.filter(
+            owner_email=principal.email.lower(),
+            confirm_code=norm_code,
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if not row:
+        raise AiError(f"未找到确认码 {norm_code} 对应的待确认草稿", "not_found", 404)
+    return confirm_and_execute(
+        {"action": "confirm", "id": row.id, "expectedDigest": row.payload_digest},
+        principal,
+        config_reader=config_reader,
+    )
 
 
 def reject_draft(body: dict[str, Any], principal) -> dict[str, Any]:
@@ -237,6 +474,126 @@ def reject_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     return {"item": draft_record(row)}
 
 
+def reject_by_code(code: str, principal, reason: str = "钉钉对话内取消") -> dict[str, Any]:
+    current_principal(principal, write=True)
+    norm_code = (code or "").strip().upper()
+    if not norm_code or len(norm_code) > 12:
+        raise AiError("确认码格式无效", "invalid_request", 400)
+    row = (
+        AiConfirmedActionDraft.objects.filter(
+            owner_email=principal.email.lower(),
+            confirm_code=norm_code,
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if not row:
+        raise AiError(f"未找到确认码 {norm_code} 对应的草稿", "not_found", 404)
+    return reject_draft({"action": "reject", "id": row.id, "reason": reason}, principal)
+
+
+def _generated_file_dir() -> Path:
+    runtime_dir = os.environ.get("TERUISI_MAC_RUNTIME")
+    base = Path(runtime_dir) / "ai-generated" if runtime_dir else Path(tempfile.gettempdir()) / "teruisi-ai-generated"
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
+def _prune_generated_files(directory: Path, *, max_age_seconds: int = 7200) -> None:
+    cutoff = time.time() - max_age_seconds
+    try:
+        for entry in directory.iterdir():
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def save_generated_file(generated: dict[str, Any], owner_email: str) -> dict[str, Any]:
+    """Persist generated file bytes safely outside PostgreSQL/LLM context and return lightweight metadata."""
+    directory = _generated_file_dir()
+    _prune_generated_files(directory)
+    file_id = uid("ai-file")
+    raw = base64.b64decode(generated["contentBase64"])
+    meta = {
+        "fileId": file_id,
+        "ownerEmail": owner_email.lower(),
+        "fileName": generated["fileName"],
+        "format": generated["format"],
+        "mimeType": generated["mimeType"],
+        "sizeBytes": len(raw),
+        "sha256": generated["sha256"],
+        "kind": "image" if generated["format"] == "png" else "file",
+        "createdAt": timezone.now().isoformat(),
+    }
+    (directory / f"{file_id}.bin").write_bytes(raw)
+    (directory / f"{file_id}.json").write_text(canonical(meta), encoding="utf-8")
+    return meta
+
+
+def load_generated_file(file_id: str, principal) -> tuple[dict[str, Any], bytes]:
+    fid = identifier(file_id, "fileId")
+    directory = _generated_file_dir()
+    meta_path = directory / f"{fid}.json"
+    bin_path = directory / f"{fid}.bin"
+    if not meta_path.is_file() or not bin_path.is_file():
+        raise AiError("生成的文件不存在或已过期，请重新生成", "not_found", 404)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("ownerEmail", "").lower() != principal.email.lower():
+        raise AiError("无权读取他人生成的文件", "forbidden", 403)
+    raw = bin_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != meta.get("sha256"):
+        raise AiError("文件完整性校验失败", "integrity_error", 500)
+    return meta, raw
+
+
+def generate_file_action(payload: dict[str, Any], principal) -> dict[str, Any]:
+    """Stage C: L1-admin business file generation (.xlsx/.docx/.pdf/.html/.csv/.md) + optional Drive archive."""
+    current_principal(principal, write=True)
+    dws_bridge.require_l1_admin(principal)
+    fields(
+        payload,
+        {"action", "format", "title", "fileName", "sheets", "sections", "markdown", "html", "autoArchive", "folderName"},
+        {"format", "title"},
+    )
+    generated = file_generator.generate_business_file(
+        fmt=str(payload["format"]),
+        title=text(str(payload["title"]), "title", 180),
+        file_name=str(payload.get("fileName") or ""),
+        sheets=payload.get("sheets"),
+        sections=payload.get("sections"),
+        markdown=str(payload.get("markdown") or ""),
+        html_content=str(payload.get("html") or ""),
+    )
+    stored_meta = save_generated_file(generated, principal.email)
+    archive_result = None
+    if payload.get("autoArchive") is True:
+        archive_params: dict[str, Any] = {
+            "fileName": generated["fileName"],
+            "contentBase64": generated["contentBase64"],
+        }
+        if payload.get("folderName"):
+            archive_params["folderName"] = text(str(payload["folderName"]), "folderName", 120, empty=True)
+        try:
+            archive_result = dws_bridge.execute_confirmed_write(
+                "drive.archive_file",
+                archive_params,
+                generated["sha256"],
+                principal,
+            )
+        except AiError as err:
+            archive_result = {"ok": False, "error": str(err)}
+    return {
+        "ok": True,
+        "file": stored_meta,
+        "archive": archive_result,
+    }
+
+
 def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
     current_principal(principal, write=False)
     if params.get("action") == "dws_readonly":
@@ -249,6 +606,16 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
         if not isinstance(parsed_params, dict):
             raise AiError("DWS 查询参数必须为 JSON 对象", "invalid_request", 400)
         return dws_bridge.call_readonly(str(params["command"]), parsed_params, principal)
+    if params.get("action") == "autoimport_status":
+        fields(params, {"action"}, {"action"})
+        return system_actions.read_autoimport_status(principal)
+    if params.get("action") == "download_file":
+        fields(params, {"action", "fileId"}, {"action", "fileId"})
+        meta, raw = load_generated_file(str(params["fileId"]), principal)
+        return {
+            "ok": True,
+            "file": {**meta, "contentBase64": base64.b64encode(raw).decode("ascii")},
+        }
     fields(params, {"status", "projectId"})
     qs = owned(AiConfirmedActionDraft.objects.all(), principal)
     if params.get("status"):
@@ -270,6 +637,8 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
         return confirm_and_execute(payload, principal)
     if action == "reject":
         return reject_draft(payload, principal)
+    if action == "generate_file":
+        return generate_file_action(payload, principal)
     if action == "dws_readonly":
         current_principal(principal, write=False)
         fields(payload, {"action", "command", "params"}, {"action", "command"})
