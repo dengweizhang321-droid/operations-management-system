@@ -33,7 +33,7 @@ import {
   type JdSelfOperatedTaskManifest,
 } from "../lib/jd/self-operated-export-policy";
 import { getJdSelfOperatedAccount, type JdSelfOperatedAccount } from "../lib/jd/self-operated-registry";
-import { ensureJdStoreAuthenticatedSession } from "./jd-saved-login";
+import { ensureJdStoreAuthenticatedSession, isJdLoginSurface, JdLoginGateError } from "./jd-saved-login";
 
 const defaultProjectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -112,33 +112,46 @@ async function saveFailureScreenshot(page: Page, artifactDir: string, label: str
   await page.screenshot({ path: path.join(artifactDir, `${label}-${Date.now()}.png`), fullPage: false }).catch(() => undefined);
 }
 
-async function readAndAssertHeaderIdentity(page: Page, account: Pick<JdSelfOperatedAccount, "accountName">) {
-  const deadline = Date.now() + 20_000;
+async function readAndAssertHeaderIdentity(
+  page: Page,
+  account: Pick<JdSelfOperatedAccount, "accountName">,
+  allowReload = false,
+) {
+  const maxPasses = allowReload ? 2 : 1;
   let lastCandidates: JdSelfOperatedHeaderIdentity[] = [];
-  while (Date.now() < deadline) {
-    lastCandidates = await page.evaluate(() => {
-      const nodes = Array.from(document.querySelectorAll(".page-top-header-right .user-info .shop-name"));
-      const out: Array<{ accountName: string; roleText: string }> = [];
-      for (const node of nodes) {
-        const rect = node.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) continue;
-        const nameNode = node.querySelector(".user-name");
-        const accountName = (nameNode?.textContent || "").replace(/\s+/g, " ").trim();
-        const roleText = (node.textContent || "").replace(/\s+/g, " ").trim();
-        if (accountName) out.push({ accountName, roleText });
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    if (pass > 0) {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => undefined);
+    }
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline) {
+      lastCandidates = await page.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll(".page-top-header-right .user-info .shop-name"));
+        const out: Array<{ accountName: string; roleText: string }> = [];
+        for (const node of nodes) {
+          const rect = node.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) continue;
+          const nameNode = node.querySelector(".user-name");
+          const accountName = (nameNode?.textContent || "").replace(/\s+/g, " ").trim();
+          const roleText = (node.textContent || "").replace(/\s+/g, " ").trim();
+          if (accountName) out.push({ accountName, roleText });
+        }
+        return out;
+      }).catch(() => []);
+      if (lastCandidates.length > 0) {
+        return assertSelfOperatedHeaderIdentity(lastCandidates, account);
       }
-      return out;
-    }).catch(() => []);
-    if (lastCandidates.length > 0) {
-      return assertSelfOperatedHeaderIdentity(lastCandidates, account);
+      const bodyText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+      if (hasJdInteractivePageGate(bodyText)) {
+        throw new JdLoginGateError("waiting_login：京东自营商智出现验证码或安全验证，需要人工处理", "challenge_present");
+      }
+      if (await isJdLoginSurface(page)) {
+        throw new JdLoginGateError("waiting_login：京东自营商智登录态已失效，需要人工处理", "session_absent");
+      }
+      await page.waitForTimeout(400);
     }
-    const bodyText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
-    if (hasJdInteractivePageGate(bodyText)) {
-      throw new Error("waiting_login：京东自营商智出现验证码或安全验证，需要人工处理");
-    }
-    await page.waitForTimeout(400);
   }
-  return assertSelfOperatedHeaderIdentity(lastCandidates, account);
+  throw new Error("JD_SELF_OPERATED_PAGE_TIMEOUT: 商智页面加载超时，页头账号区域尚未渲染完成");
 }
 
 async function readMyReportRows(page: Page): Promise<JdMyReportRow[]> {
@@ -210,7 +223,7 @@ async function configureReportAndSubmit(
   now: () => Date,
 ): Promise<{ manifest: JdSelfOperatedTaskManifest; sourceAsOf: string }> {
   await page.goto(JD_SELF_OPERATED_DETAIL_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-  await readAndAssertHeaderIdentity(page, account);
+  await readAndAssertHeaderIdentity(page, account, true);
 
   // Wait for report preview filter bar & download button
   await page.locator(".jmtd-form-group-form-item-field-isRdc").first().waitFor({ state: "visible", timeout: 30_000 });
@@ -607,6 +620,9 @@ export async function runJdSelfOperatedExport(options: JdSelfOperatedExportOptio
         targetUrlPattern: /jdsz\.jd\.com/i,
       });
       activePage = page;
+      if (!interactiveLogin) {
+        await page.setViewportSize({ width: 1440, height: 900 }).catch(() => undefined);
+      }
 
       await ensureJdStoreAuthenticatedSession(page, {
         storeKey: account.accountKey,
@@ -630,8 +646,10 @@ export async function runJdSelfOperatedExport(options: JdSelfOperatedExportOptio
         taskReused = true;
         sourceAsOf = manifest.sourceAsOf ?? "";
       } else {
-        await page.goto(JD_SELF_OPERATED_MY_REPORT_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-        await readAndAssertHeaderIdentity(page, account);
+        if (!page.url().includes("my-report-temp.html")) {
+          await page.goto(JD_SELF_OPERATED_MY_REPORT_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        }
+        await readAndAssertHeaderIdentity(page, account, true);
         const baselineRows = await waitForStableMyReportBaseline(page);
         const baselineFingerprints = baselineRows.map(buildMyReportRowFingerprint);
         const submitted = await configureReportAndSubmit(page, account, manifestPath, planDate, baselineFingerprints, now);

@@ -60,6 +60,9 @@ test("error classifier separates needs_human login/identity gates from retryable
   const transient = classifyJdSelfOperatedError(new Error("fetch failed: ECONNRESET"));
   assert.equal(transient.needsHuman, false);
   assert.equal(transient.errorClass, "JD_SELF_OPERATED_RUN_NETWORK_FAILED");
+  const pageTimeout = classifyJdSelfOperatedError(new Error("JD_SELF_OPERATED_PAGE_TIMEOUT: 商智页面加载超时，页头账号区域尚未渲染完成"));
+  assert.equal(pageTimeout.needsHuman, false);
+  assert.equal(pageTimeout.errorClass, "JD_SELF_OPERATED_PAGE_TIMEOUT");
 });
 
 test("runner reports verified source and finished outcome on success", async () => {
