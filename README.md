@@ -19,6 +19,7 @@
 | 运营事务 | 工作计划、巡店、评价、新品上架、上新跟进和变量配置；[上新跟进与周报](docs/使用手册/运营协同/new-product-weekly-followup.md) |
 | 客服与数据导入 | 客服资料解析与分析、文件导入、运行记录及链路规则；[导入监控](docs/使用手册/数据导入/import-monitor.md)、[客服工作流](docs/自动化/京东/jd-customer-service-workflow.md) |
 | AI 助理 | 对话、Agent 工作流、全局记忆、分析沙箱、AI 空间与管理；[配置说明](docs/使用手册/AI助手/ai-assistant-setup.md)、[能力与限制](docs/技术专题/AI助手/ai-platform-architecture.md) |
+| 开发管理 | 系统设置下的[开发看板](docs/规范/开发看板.md)，按施工方案跟踪阶段、问题、合并、上线和管理员验收 |
 | 系统管理 | 用户权限、机器人配置和数据库备份；[备份与恢复](docs/运维/备份与存储/backup-retention.md) |
 
 ## 页面导航

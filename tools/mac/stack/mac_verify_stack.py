@@ -386,6 +386,7 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_AUTHORITY_EPOCH"] = op_epoch
         env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_CUTOVER_ID"] = op_cutover
     if process_role in {"access_control_reader", "access_control_writer"}:
+        env["TERUISI_DEV_BOARD_REPO"] = str(LAYOUT.source_repo)
         env["TERUISI_MAC_SUPPORT_DIR"] = str(LAYOUT.support_dir)
         if os.getenv(stack_layout.CONFIG_ENV):
             env[stack_layout.CONFIG_ENV] = os.environ[stack_layout.CONFIG_ENV]

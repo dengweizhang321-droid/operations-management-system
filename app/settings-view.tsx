@@ -29,6 +29,7 @@ const { Component: LazyProductSubdivisionSettings } = createReloadableLazy("sett
 const { Component: LazyDingTalkRobotSettings } = createReloadableLazy<{ canWrite: boolean }>("settings", () => import("./dingtalk-robot-settings"));
 const { Component: LazyAccessControlManagement } = createReloadableLazy<{ canManage: boolean }>("settings", () => import("./access-control-management"));
 
+const { Component: LazyDevelopmentBoard } = createReloadableLazy<{ canManage: boolean }>("settings", () => import("./development-board"));
 const { Component: LazyDatabaseBackups } = createReloadableLazy<{ canManage: boolean }>("settings", () => import("./database-backups"));
 
 export type SettingsTab = ModuleViewKey<"settings">;
@@ -65,7 +66,7 @@ type NumericSettingKey = "targetDays" | "criticalDays" | "slowDays" | "stagnantD
 type BooleanSettingKey = "autoReplenishment" | "inventoryAlert" | "allowNegativeInventory";
 export type MarketSettingsPane = "master-data" | "imports" | "annotation";
 
-const settingsTabs = ["parameters", "master", "warehouses", "subdivisions", "dingtalk", "backups", "permissions"] as const satisfies readonly SettingsTab[];
+const settingsTabs = ["parameters", "master", "warehouses", "subdivisions", "dingtalk", "backups", "dev-board", "permissions"] as const satisfies readonly SettingsTab[];
 const marketSettingsPanes = ["master-data", "imports", "annotation"] as const satisfies readonly MarketSettingsPane[];
 
 const settingsTabLabels: Record<SettingsTab, string> = {
@@ -76,6 +77,7 @@ const settingsTabLabels: Record<SettingsTab, string> = {
   dingtalk: "钉钉机器人",
   permissions: "权限管理",
   backups: "数据库备份",
+  "dev-board": "开发管理",
 };
 
 export function nextSettingsTab(current: SettingsTab, key: string): SettingsTab | null {
@@ -610,6 +612,12 @@ export default function SettingsView({
     >
       <Suspense fallback={<LoadingState>正在加载钉钉机器人设置</LoadingState>}>
         <LazyDingTalkRobotSettings canWrite={canEditDingTalk} />
+      </Suspense>
+    </section>}
+
+    {activeTab === "dev-board" && <section id="settings-panel-dev-board" role="tabpanel" aria-labelledby="settings-tab-dev-board" tabIndex={0}>
+      <Suspense fallback={<LoadingState>正在加载开发管理</LoadingState>}>
+        <LazyDevelopmentBoard canManage={currentUser?.role === "admin" && !currentUser.scopeRestricted} />
       </Suspense>
     </section>}
 

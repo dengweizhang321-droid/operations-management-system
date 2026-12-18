@@ -57,6 +57,7 @@ REQUIRED_BI_COLUMNS = {
     },
 }
 REQUIRED_ACCESS_CONTROL_COLUMNS = {
+    "access_control_development_acceptances": {"version", "plan", "task", "commit", "release", "actor_email", "accepted_at"},
     "access_control_roles": {"code", "label", "rank", "permissions", "version"},
     "access_control_users": {
         "email", "display_name", "role", "status", "scope", "version",
@@ -100,6 +101,7 @@ ACCESS_CONTROL_READER_TABLE_PRIVILEGES = {
     table: ("SELECT",) for table in REQUIRED_ACCESS_CONTROL_COLUMNS
 }
 ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES = {
+    "access_control_development_acceptances": ("SELECT", "INSERT"),
     "access_control_roles": ("SELECT",),
     "access_control_users": ("SELECT", "INSERT", "UPDATE"),
     "access_control_permission_audits": ("SELECT", "INSERT"),

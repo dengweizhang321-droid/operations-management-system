@@ -1,5 +1,7 @@
 # 任务记录目录
 
+[开发看板自动开卡](../dev-board/dev-board/plan.md)
+
 [Codex 第九、十批对话交付](../codex-experience-20261215/README.md)
 
 [Codex 第七、八批对话修复与交付验收](../codex-closeout-20261215/README.md)

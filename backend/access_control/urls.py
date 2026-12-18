@@ -2,10 +2,12 @@ from django.conf import settings
 from django.urls import path
 
 from . import views
+from .board import development_board
 from system_backups.views import backups
 
 
 reader_patterns = [
+    path("dev-board", development_board, name="development-board-read"),
     path("backups", backups, name="system-backup-read"),
     path("principal/resolve", views.principal_resolve, name="access-principal-resolve"),
     path("principal/authorize-background", views.background_authorize, name="access-background-authorize"),
@@ -14,6 +16,7 @@ reader_patterns = [
     path("audits", views.audits, name="access-audits"),
 ]
 writer_patterns = [
+    path("dev-board", development_board, name="development-board-write"),
     path("backups", backups, name="system-backup-write"),
     path("users", views.users, name="access-users-write"),
 ]

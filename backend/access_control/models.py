@@ -125,3 +125,17 @@ class AccessControlMigrationRun(models.Model):
 
     class Meta:
         db_table = "access_control_migration_runs"
+
+
+class DevelopmentAcceptance(models.Model):
+    """Append-only approval of one exact published development card revision."""
+    version = models.CharField(primary_key=True, max_length=64)
+    plan = models.CharField(max_length=60)
+    task = models.CharField(max_length=66)
+    commit = models.CharField(max_length=40)
+    release = models.CharField(max_length=40)
+    actor_email = models.CharField(max_length=320)
+    accepted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "access_control_development_acceptances"

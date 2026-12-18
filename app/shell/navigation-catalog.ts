@@ -34,7 +34,7 @@ export const moduleViewCatalog = {
   product: { defaultView: "overview", views: ["overview", "calculator"] },
   workflow: { defaultView: "plan", views: ["plan", "inspection", "reviews", "launch", "launch-followup", "variables"] },
   import: { defaultView: "files", views: ["files", "history"] },
-  settings: { defaultView: "parameters", views: ["parameters", "master", "warehouses", "subdivisions", "dingtalk", "backups", "permissions"] },
+  settings: { defaultView: "parameters", views: ["parameters", "master", "warehouses", "subdivisions", "dingtalk", "backups", "dev-board", "permissions"] },
   ai: { defaultView: "assistant", views: ["assistant", "agents", "memory", "space", "management", "scheduled", "configuration", "reports", "skills", "pipelines"] },
 } as const satisfies Record<ModuleKey, { defaultView: string; views: readonly string[] }>;
 
@@ -163,6 +163,7 @@ export const moduleSubNavCatalog: {
     { view: "subdivisions", label: "货品细分映射" },
     { view: "dingtalk", label: "钉钉机器人" },
     { view: "backups", label: "数据库备份" },
+    { view: "dev-board", label: "开发管理" },
     { view: "permissions", label: "权限管理" },
   ],
   ai: [
