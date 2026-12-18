@@ -40,6 +40,10 @@ const titles: Record<string, string> = {
   web_search: "搜索公开资料", web_fetch: "读取网页", image_generate: "生成图片",
   run_pandas_analysis: "计算数据", get_data_freshness: "核对数据截止日", get_sales_summary: "查询销售汇总", get_inventory_health: "查询库存健康",
   get_sales_category_analysis: "查看品类分析", query_system_dataset: "读取业务数据", describe_system_datasets: "核对可用字段",
+  get_system_dataset_records: "读取逐行记录", get_sales_analysis_records: "读取销售明细", get_sales_shop_detail: "查询店铺销售",
+  get_product_performance: "查询商品经营表现", get_netshop_performance: "查询网店表现", get_netshop_promotion_insights: "查询推广表现",
+  get_netshop_erp_comparison: "核对网店与 ERP", get_inventory_page_data: "查询库存明细", get_bi_cockpit: "查询经营驾驶舱",
+  search_system_knowledge: "检索系统知识", search_personal_memory: "查询个人记忆", request_codex_domain_dataset: "申请跨业务数据集",
 };
 const protectedTools = new Set(["request_codex_erp_dataset", "request_codex_dataset", "check_codex_dataset", "get_pi_netshop_performance_page"]);
 function label(event: PiEvent) {
@@ -50,10 +54,13 @@ function label(event: PiEvent) {
   if (event.type === "usage") return "用量";
   if (event.type === "error") return "执行异常";
   if (event.type === "subagent") return "子任务";
-  if (data.name === "system_tool") {
-    const name = Object.hasOwn(titles, String(data.tool)) ? titles[String(data.tool)] : "查询系统数据";
-    return `来源 #${event.eventSeq} · ${name}`;
-  }
+  if (data.name === "system_tool") return `来源 #${event.eventSeq} · ${actionName(event)}`;
+  return actionName(event);
+}
+function actionName(event: PiEvent) {
+  const data = event.data;
+  if (event.type === "subagent") return "子任务";
+  if (data.name === "system_tool") return Object.hasOwn(titles, String(data.tool)) ? titles[String(data.tool)] : "查询系统数据";
   if (data.name === "file_change") return "修改文件";
   if (data.name === "exec_command") {
     const command = String(data.command ?? "");
@@ -198,15 +205,40 @@ function readPlan(event?: PiEvent): PlanStep[] {
     && s.step.trim() && s.step.length <= 240 && ["completed","in_progress","pending"].includes(s.status)) ? steps : [];
 }
 
-function Progress({entries, Entry, links, pending, stopped, settled, duration, plan, complete, failed}: {
-  entries: ReturnType<typeof timeline>; Entry: Entry; links: CodexLinks; pending: boolean; stopped: boolean; settled: boolean;
+type ChainNode = {label: string; state: string; note?: string};
+const chainIcons: Record<string, string> = {"已完成": "✓", "进行中": "◉", "异常": "!"};
+
+// What this turn actually did, in order of first use. Repeated calls to one tool
+// share a node; unsuccessful attempts stay counted even when a later one worked.
+function workChain(entries: ReturnType<typeof timeline>, pending: boolean): ChainNode[] {
+  const groups = new Map<string, string[]>();
+  for (const {event, end} of entries) {
+    if (!["tool_start", "tool_end", "subagent"].includes(event.type)) continue;
+    const item = end ?? event;
+    const running = pending && (event.type === "subagent" ? item.data.status === "in_progress" : !end && event.type === "tool_start" && !!event.data.toolCallId);
+    const name = actionName(event);
+    groups.set(name, [...groups.get(name) ?? [], running ? "进行中" : stepState(item)]);
+  }
+  return Array.from(groups, ([label, states]) => {
+    const count = (state: string) => states.filter(value => value === state).length;
+    const state = count("进行中") ? "进行中" : count("已结束") ? "已完成" : count("待确认") ? "待确认" : count("异常") ? "异常" : "已停止";
+    const notes = [states.length > 1 && `共 ${states.length} 次`,
+      state !== "异常" && count("异常") && `${count("异常")} 次未成功`,
+      state !== "待确认" && count("待确认") && `${count("待确认")} 次待确认`,
+      state !== "已停止" && count("已停止") && `${count("已停止")} 次已停止`].filter(Boolean);
+    return {label, state, note: notes.join("，")};
+  });
+}
+
+function Progress({entries, result, Entry, links, pending, stopped, settled, duration, plan, complete, failed}: {
+  entries: ReturnType<typeof timeline>; result: ChainNode[]; Entry: Entry; links: CodexLinks; pending: boolean; stopped: boolean; settled: boolean;
   duration: string; plan: PlanStep[]; complete: number; failed: number;
 }) {
   const [manual, setManual] = useState<{phase: string; open: boolean}>();
   // A later turn loading its history must not reset the user's selection.
   const hasSummary = entries.some(({event,end}) => (end ?? event).data.categorySnapshot);
   const phase = pending ? "live" : stopped && !hasSummary ? "stopped" : "done";
-  const open = manual?.phase === phase ? manual.open : phase !== "done";
+  const open = manual?.phase === phase && manual.open;
   const current = plan.findIndex(s => s.status === "in_progress");
   const done = plan.filter(s => s.status === "completed").length;
   const actions = entries.filter(({event}) => event.type !== "task_plan");
@@ -215,20 +247,23 @@ function Progress({entries, Entry, links, pending, stopped, settled, duration, p
     : settled && done === plan.length ? "已完成 " + done + " 个步骤"
     : pending && current >= 0 ? "执行中 · " + (current+1) + " / " + plan.length
     : state + " · 已完成 " + done + " / " + plan.length + (settled ? " · 其余待确认" : "");
+  // The public plan is the work itself when there is one; otherwise use the recorded operations.
+  const work: ChainNode[] = plan.length ? plan.map(({step,status}) => ({label: step,
+    state: status === "completed" ? "已完成" : status === "in_progress" && pending ? "进行中" :
+      stopped ? "未完成" : settled ? "待确认" : "待执行"})) : workChain(actions, pending);
   return <section className="cx-progress" aria-label="本轮执行过程">
-    <button type="button" aria-expanded={open} onClick={() => setManual({phase, open: !open})}>
+    <div className="cx-progress-title" aria-live="polite">{title}{failed > 0 && " · 异常 " + failed + " 项"}{duration}</div>
+    {!!work.length && <ol className="cx-chain" data-plan={plan.length ? "" : undefined} aria-label={plan.length ? "任务计划" : "工作完成链路"}>
+      {[...work, ...result].map(({label,state,note}, i) => <li key={i} data-state={state} aria-current={state === "进行中" ? "step" : undefined}>
+        <span role="img" aria-label={state} title={state}>{chainIcons[state] ?? "○"}</span>
+        <div>{label}{note && <small>（{note}）</small>}</div>
+      </li>)}
+    </ol>}
+    {!!actions.length && <button type="button" aria-expanded={open} onClick={() => setManual({phase, open: !open})}>
       <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-      <span aria-live="polite">{title}{failed > 0 && " · 异常 " + failed + " 项"}{duration}</span>
-    </button>
+      <span>思考与执行明细 · {actions.length} 条</span>
+    </button>}
     <div hidden={!open}>
-      {!!plan.length && <ol aria-label="任务计划">{plan.map(({step,status}, i) => {
-        const active = status === "in_progress" && pending;
-        const label = status === "completed" ? "已完成" : active ? "进行中" :
-          stopped ? "未完成" : settled ? "待确认" : "待执行";
-        return <li key={i} data-state={label} aria-current={active ? "step" : undefined}>
-          <span role="img" aria-label={label} title={label}>{status === "completed" ? "✓" : active ? "◉" : "○"}</span>{step}
-        </li>;
-      })}</ol>}
       {actions.map(({event,end}) => {
           if (event.type === "assistant_message") return <div className="cx-comment" key={event.eventSeq}>
             <AiMarkdown codex={links} content={text(event)}/>
@@ -361,6 +396,12 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const outcome = delivery === "file_failed" ? "文件校验失败，交付未完成" :
     delivery === "file_pending" ? "正在校验文件" : "已完成";
   const latestError = entries.filter(({event}) => event.type === "error" || (event.type === "status" && event.data.code && event.data.status === status)).at(-1)?.event;
+  // The last links of the work chain: files and the reply itself.
+  const result: ChainNode[] = [];
+  if (outputs.length) result.push({label: "生成文件", note: `${ready}/${outputs.length} 个可下载`,
+    state: delivery === "file_failed" ? "异常" : ready === outputs.length ? "已完成" : pending ? "进行中" : "待确认"});
+  // A public plan already ends with its own concluding step.
+  if (!plan.length) result.push({label: "给出答复", state: target ? "已完成" : pending ? (preview ? "进行中" : "待执行") : stopped ? "未完成" : "待确认"});
   const error = operation?.errorCode || String(latestError?.data.code ?? latestError?.data.errorCode ?? "");
   const explanation = providerFailure(error, latestError?.data.responseDiagnostics) ?? (error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : ""));
   const notices = entries.filter(({event}) =>
@@ -407,7 +448,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
             </div>;
           }
           if (event.type === "notice") return <div key={key} className="cx-comment"><Entry item={event} isCodex/></div>;
-          return event === firstAction ? <Progress key="progress" entries={process} Entry={Entry} links={links}
+          return event === firstAction ? <Progress key="progress" entries={process} result={result} Entry={Entry} links={links}
             pending={pending} settled={settled} stopped={stopped} duration={duration} plan={plan}
             complete={complete} failed={failedSteps} /> : null;
         })}
