@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { aiConsumer, isPublicAiPath, requestDjangoAi } from "../lib/django/ai-service";
 import { validateToolArguments, validateToolRegistry } from "../lib/ai/tool-registry-contract";
 
@@ -95,6 +96,15 @@ test("dataset tools share provider schemas, principal filtering and strict input
     { dataset: "../consumer", queryJson: "{}" }, { dataset: "sales_summary", queryJson: "x".repeat(16001) }]) {
     assert.throws(() => validateToolArguments(args, entry.inputSchema));
   }
+});
+
+test("dataset discovery names every real domain so the model does not guess one", () => {
+  const source = readFileSync(new URL("../backend/system_datasets/catalog.py", import.meta.url), "utf8");
+  const domains = Array.from(source.match(/^DOMAINS = \{([\s\S]*?)^\}/m)![1].matchAll(/^ {4}"([a-z_]+)":/gm), m => m[1]);
+  const entry = aiToolRegistry.find(v => v.name === "describe_system_datasets")!;
+  const { description } = (entry.inputSchema.properties as Record<string, { description: string }>).domain;
+  assert.equal(domains.length, 12);
+  assert.deepEqual(Array.from(description.split("。")[0].matchAll(/[a-z_]+(?= )/g), m => m[0]).sort(), domains.sort());
 });
 
 test("DingTalk registry preserves roles, scopes, provider schemas and private tool exclusions", async () => {

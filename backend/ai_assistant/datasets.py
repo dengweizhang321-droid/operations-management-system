@@ -138,7 +138,8 @@ def describe(principal, dataset_id=None, *, page=1, page_size=20, domain=None, s
                  if allowed(key, principal, selected))
     if domain is not None:
         if not isinstance(domain, str) or domain not in record_catalog.DOMAINS:
-            raise AiError("domain 无效")
+            raise AiError("domain 无效，可选领域：" + "、".join(record_catalog.DOMAINS)
+                          + "；没有对应领域时省略 domain 分页浏览全部目录")
         items = [item for item in items if item["domain"] == domain]
     if type(page) is not int or not 1 <= page <= 100 or type(page_size) is not int or not 1 <= page_size <= 50:
         raise AiError("目录分页参数无效")

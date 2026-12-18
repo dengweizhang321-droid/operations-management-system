@@ -126,6 +126,15 @@ class DatasetContractTests(SimpleTestCase):
         self.assertEqual(item["fixedFilters"], {"view": "age"})
         self.execute.assert_not_called()
 
+    def test_invalid_domain_lists_the_domains_to_choose_from(self):
+        from system_datasets.catalog import DOMAINS
+        with self.assertRaises(AiError) as raised:
+            datasets.describe(ADMIN, domain="purchase")
+        self.assertEqual(raised.exception.code, "invalid_request")
+        for name in DOMAINS:
+            self.assertIn(name, str(raised.exception))
+        self.execute.assert_not_called()
+
     def test_role_scope_and_disabled_capabilities_filtered(self):
         scoped = Principal("scoped@example.invalid", "Scoped", "viewer",
                            {"warehouses": [], "channels": ["京东-测试店"], "platforms": ["京东"]})

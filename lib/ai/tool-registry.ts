@@ -759,7 +759,7 @@ export const aiToolRegistry = [
       type: "object",
       properties: {
         dataset: { type: "string", pattern: "^[a-z][a-z0-9_]{0,63}$", maxLength: 64 },
-        domain: { type: "string", maxLength: 32 },
+        domain: { type: "string", maxLength: 32, description: "只接受以下领域名：sales 销售、erp_reference ERP 商品主档与组合装、finance 财务、netshop 网店与推广、market 市场、products 商品、inventory 库存、workflow 运营事务、customer_service 客服、access_control 权限、ai_assistant AI、bi 驾驶舱。没有对应领域时不要自拟，省略 domain 分页浏览全部目录。" },
         page: { type: "integer", minimum: 1, maximum: 100, default: 1 },
         pageSize: { type: "integer", minimum: 1, maximum: 50, default: 20 },
       },

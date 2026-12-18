@@ -102,6 +102,31 @@ test("completed turn folds commentary, keeps one set of cards, chart and origina
   assert.doesNotMatch(replay(block.slice(0,-3)),/cx-metrics/);
 });
 
+function chainOf(status: string, finish: boolean) {
+  const data: [string, Record<string, unknown>][] = [["reasoning_summary",{message:"先查目录"}]];
+  const call = (tool: string, id: string, result?: string) => {
+    data.push(["tool_start",{name:"system_tool",tool,toolCallId:id}]);
+    if (result) data.push(["tool_end",{name:"system_tool",tool,toolCallId:id,status:result}]);
+  };
+  call("get_data_freshness","a","completed");
+  call("describe_system_datasets","b","failed");
+  call("describe_system_datasets","c","completed");
+  call("get_sales_summary","d",finish ? "completed" : undefined);
+  if (finish) data.push(["assistant_message",{phase:"final_answer",text:"答复"}]);
+  const events = data.map(([type,d],i) => ({type,data:d,operationId:"demo",eventSeq:i+1,createdAt:"2026-12-15T01:00:00Z"}));
+  const html = renderToStaticMarkup(createElement(CodexTurns, {
+    events,operations:[{id:"demo",kind:"message",status}],caughtUp:true,Entry:()=>null,stateLabel:s=>s,failure:()=>undefined,
+  }));
+  assert.match(html,/aria-expanded="false"[\s\S]*?思考与执行明细 · 5 条[\s\S]*?<div hidden="">[\s\S]*?公开思考摘要/);
+  return Array.from(html.matchAll(/<li data-state="([^"]+)".*?<div>(.*?)<\/div><\/li>/g),m => m[1]+" "+m[2].replace(/<[^>]+>/g,""));
+}
+
+test("the work chain merges repeated tools, keeps failed attempts visible and stays folded in every phase", () => {
+  assert.deepEqual(chainOf("succeeded",true),["已完成 核对数据截止日","已完成 核对可用字段（共 2 次，1 次未成功）","已完成 查询销售汇总","已完成 给出答复"]);
+  assert.deepEqual(chainOf("running",false).slice(2),["进行中 查询销售汇总","待执行 给出答复"]);
+  assert.deepEqual(chainOf("failed",false).slice(2),["待确认 查询销售汇总","未完成 给出答复"]);
+});
+
 test("a valid supplied chart prevents a second automatic chart", () => {
   const chart = {title:"示例",type:"rank",unit:"元",points:[{label:"甲",value:10},{label:"乙",value:12}]};
   const html = replay(categories+"\n\n~~~analysis\n"+JSON.stringify({chart})+"\n~~~");
