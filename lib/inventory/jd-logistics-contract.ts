@@ -21,7 +21,7 @@ export type JdLogisticsRow = Record<string, string | number | boolean | null | R
 export type JdLogisticsItem = Record<string, unknown>;
 export type JdLogisticsList = { items: JdLogisticsItem[]; total: number; page: number; pageSize: number; truncated?: boolean };
 export type JdLogisticsTab = "flows" | "transfers" | "mappings" | "batches";
-export type JdInboundTab = "monitor" | "mappings" | "flows" | "transfers";
+export type JdInboundTab = "monitor" | "self_operated" | "mappings" | "flows" | "transfers";
 export const jdInventoryHealthStates = ["stockout", "replenish", "insufficient_evidence", "in_transit_cover", "slow_turnover", "no_sales", "healthy"] as const;
 export type JdInventoryHealthState = typeof jdInventoryHealthStates[number];
 export type JdInventoryHealthFilter = "all" | JdInventoryHealthState;
@@ -43,7 +43,7 @@ export function readJdLogisticsLocation(input: string) {
     healthState: inventoryHealthFilter(params.get("jdHealth")),
     workspace: imported ? "import" as const : "inventory" as const,
     importView: params.get("view") === "history" ? "history" as const : "files" as const,
-    tab: (imported ? "batches" : jdTab === "monitor" ? "mappings" : jdTab) as JdLogisticsTab,
+    tab: (imported ? "batches" : jdTab === "monitor" || jdTab === "self_operated" ? "mappings" : jdTab) as JdLogisticsTab,
     filters: { departmentId: params.get("jdDepartment") ?? "", warehouseCode: params.get("jdWarehouse") ?? "",
       startDate: locationDate(params.get("jdStart")), endDate: locationDate(params.get("jdEnd")), q: (params.get("jdQuery") ?? "").slice(0, 100),
       page: /^[1-9]\d{0,5}$/.test(params.get("jdPage") ?? "") ? Number(params.get("jdPage")) : 1 },
@@ -51,7 +51,7 @@ export function readJdLogisticsLocation(input: string) {
 }
 
 function inboundTab(value: string | null): JdInboundTab | undefined {
-  return value === "monitor" || value === "mappings" || value === "flows" || value === "transfers" ? value : undefined;
+  return value === "monitor" || value === "self_operated" || value === "mappings" || value === "flows" || value === "transfers" ? value : undefined;
 }
 
 /** Legacy source links are normalized before any child data view is mounted. */

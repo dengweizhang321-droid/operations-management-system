@@ -1,0 +1,221 @@
+"use client";
+
+import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { requestJson, type RequestJsonInit } from "@/lib/http/api-client";
+import { jdInventoryHealthLabels, jdInventoryHealthStates, type JdInventoryHealthFilter } from "@/lib/inventory/jd-logistics-contract";
+import {
+  JD_SELF_OPERATED_PATH, JD_SELF_OPERATED_REPORT_URL, jdSelfOperatedQuantityLabels, jdSelfOperatedSorts,
+  type JdSelfOperatedBatch, type JdSelfOperatedItem, type JdSelfOperatedMetrics, type JdSelfOperatedMonitor, type JdSelfOperatedSort, type JdSelfOperatedTrend, type JdSelfOperatedView as ViewMode,
+} from "@/lib/inventory/jd-self-operated-contract";
+import { InventoryKpiCard } from "./module-view-business-ui";
+import { addIsoDays, shanghaiIsoToday, type CurrentUser } from "./module-view-shared";
+import { AnimatedBarTrendChart } from "./ui/charts/AnimatedBarTrendChart";
+import Dialog from "./ui/dialog";
+import { HintBadge } from "./ui/hover-tip";
+import { SearchableSelect } from "./ui/searchable-select";
+import "./jd-logistics.css";
+import "./jd-self-operated.css";
+
+type Filters = { departmentId: string; shopName: string; warehouseName: string; category: string; networkType: string; q: string; healthState: JdInventoryHealthFilter; view: ViewMode; sort: JdSelfOperatedSort; page: number };
+const initialFilters: Filters = { departmentId: "", shopName: "", warehouseName: "", category: "", networkType: "", q: "", healthState: "all", view: "product", sort: "risk", page: 1 };
+const PAGE_SIZE = 25;
+
+const count = (value: number | null | undefined) => value == null ? "—" : value.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
+const days = (value: number | null | undefined) => value == null ? "—" : `${count(value)} 天`;
+const rate = (value: number | null) => value == null ? "—" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
+const trendClass = (value: number | null) => value == null || value === 0 ? "" : value > 0 ? "jd-selfop-up" : "jd-selfop-down";
+const timeFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+const moment = (value: string) => Number.isFinite(Date.parse(value)) ? timeFormat.format(new Date(value)) : "—";
+/** datetime-local 固定按北京时间填写，与电脑时区无关。 */
+const shanghaiInput = (time: number) => new Date(time + 8 * 3_600_000).toISOString().slice(0, 16);
+
+async function selfOperatedJson<T>(query: URLSearchParams | null, init?: RequestJsonInit): Promise<T> {
+  const envelope = await requestJson<{ success: boolean; data: T }>(query ? `${JD_SELF_OPERATED_PATH}?${query}` : JD_SELF_OPERATED_PATH, { ...init, cache: "no-store" });
+  if (envelope?.success !== true || !envelope.data || typeof envelope.data !== "object") throw new Error("京东自营入仓响应格式不完整");
+  return envelope.data;
+}
+const message = (reason: unknown, fallback: string) => reason instanceof Error ? reason.message : fallback;
+
+function Health({ metrics }: { metrics: JdSelfOperatedMetrics }) {
+  const state = metrics.inventoryHealthState;
+  const tone = state === "stockout" ? "status-danger" : state === "healthy" || state === "in_transit_cover" ? "status-success" : "status-warning";
+  return <span className={`status ${tone}`}>{jdInventoryHealthLabels[state]}</span>;
+}
+
+function TrendPanel({ departmentId, goodsCode, shopName, refresh, compact = false }: { departmentId: string; goodsCode?: string; shopName?: string; refresh: number; compact?: boolean }) {
+  const [trend, setTrend] = useState<JdSelfOperatedTrend | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController(), query = new URLSearchParams({ operation: "trend", departmentId });
+    if (goodsCode) query.set("goodsCode", goodsCode);
+    if (shopName) query.set("shopName", shopName);
+    selfOperatedJson<JdSelfOperatedTrend>(query, { signal: controller.signal }).then(value => { if (!controller.signal.aborted) { setTrend(value); setError(""); } })
+      .catch(reason => { if (!controller.signal.aborted) setError(message(reason, "趋势读取失败")); });
+    return () => controller.abort();
+  }, [departmentId, goodsCode, shopName, refresh]);
+  if (error) return <p className="jd-selfop-note" role="alert">{error}</p>;
+  if (!trend) return <p className="jd-selfop-note" role="status">正在读取趋势…</p>;
+  if (trend.points.length < 2) return <p className="jd-selfop-note">每天导入一次报表后形成趋势，目前有 {trend.points.length} 天数据。</p>;
+  const chart = (key: "outbound1dQuantity" | "availableQuantity", label: string) => {
+    const known = trend.points.filter(point => point[key] != null), step = Math.max(1, Math.ceil(known.length / 8)), lastTick = Math.floor((known.length - 1) / step) * step;
+    // 末日标签总会显示；与它相邻的刻度标签留空，避免重叠。
+    const items = known.flatMap((point, index) => point[key] == null ? [] : [{ key: point.date, label: index === lastTick && index !== known.length - 1 ? "" : point.date.slice(5), value: point[key], tooltipTitle: point.date, tooltipValue: `${count(point[key])} 件` }]);
+    return <figure><figcaption>{label}</figcaption>{items.length ? <AnimatedBarTrendChart items={items} ariaLabel={`${label}，${trend.points[0].date} 至 ${trend.points.at(-1)!.date}`} seriesLabel={label} height={compact ? 130 : 170} formatAxisValue={value => count(Math.round(value))} /> : <p className="jd-selfop-note">报表未提供该指标</p>}</figure>;
+  };
+  return <div className="jd-selfop-trends">{chart("outbound1dQuantity", "每日出库（件）")}{chart("availableQuantity", "可用库存（件）")}</div>;
+}
+
+function ProductDetail({ item, departmentId, refresh }: { item: JdSelfOperatedItem; departmentId: string; refresh: number }) {
+  return <div className="jd-cwarehouse-expanded jd-selfop-detail">
+    <TrendPanel departmentId={departmentId} goodsCode={item.goodsCode} shopName={item.shopName} refresh={refresh} compact />
+    <div className="data-table-wrap"><table className="data-table"><thead><tr>
+      <th>仓</th><th>状态</th><th>现货</th><th>可用</th><th>采购未到货</th><th>内配在途</th><th>昨日出库</th><th>近7日</th><th>环比前7日</th><th>近30日</th><th>30日有货</th><th>30天周转</th><th>补货后库存</th><th>建议补货</th>
+    </tr></thead><tbody>{item.warehouses?.map(row => <tr key={row.warehouseName}>
+      <td>{row.warehouseName}{row.regionName && row.regionName !== row.warehouseName && <small className="cell-note">{row.regionName}</small>}</td><td><Health metrics={row} /></td>
+      <td>{count(row.spotQuantity)}</td><td><strong>{count(row.availableQuantity)}</strong></td><td>{count(row.purchaseInTransitQuantity)}</td><td>{count(row.transferInTransitQuantity)}</td>
+      <td>{count(row.outbound1dQuantity)}</td><td>{count(row.outbound7dQuantity)}</td><td className={trendClass(row.change7dRate)}>{rate(row.change7dRate)}</td><td>{count(row.outbound30dQuantity)}</td>
+      <td>{days(row.inStockDays30)}</td><td>{days(row.availableDays)}</td><td>{count(row.postReplenishmentQuantity)}</td><td><strong>{count(row.suggestedReplenishmentQuantity)}</strong></td>
+    </tr>)}</tbody></table></div>
+  </div>;
+}
+
+function ImportDialog({ open, canImport, departmentId, onClose, onImported }: { open: boolean; canImport: boolean; departmentId: string; onClose: () => void; onImported: (departmentId: string) => void }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [collectedAt, setCollectedAt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null);
+  const [records, setRecords] = useState<JdSelfOperatedBatch[] | null>(null);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController(), query = new URLSearchParams({ operation: "batches", pageSize: "10" });
+    if (departmentId) query.set("departmentId", departmentId);
+    selfOperatedJson<{ items: JdSelfOperatedBatch[] }>(query, { signal: controller.signal }).then(value => { if (!controller.signal.aborted) setRecords(value.items); })
+      .catch(reason => { if (!controller.signal.aborted) setFeedback({ text: message(reason, "导入记录读取失败"), error: true }); });
+    return () => controller.abort();
+  }, [open, departmentId, version]);
+  const choose = (next: File | null) => { setFile(next); setFeedback(null); setCollectedAt(next ? shanghaiInput(next.lastModified) : ""); };
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!file || !collectedAt || busy || !canImport) return;
+    setBusy(true); setFeedback(null);
+    try {
+      const form = new FormData(); form.append("file", file); form.append("collectedAt", `${collectedAt}:00+08:00`);
+      const result = await selfOperatedJson<JdSelfOperatedBatch>(null, { method: "POST", body: form });
+      const missing = result.missingColumns.length ? `；报表没有这些列，页面显示为 —：${result.missingColumns.join("、")}` : "";
+      const mismatch = result.nationalMismatches.length ? `。与报表“全国”行不一致，请核对：${result.nationalMismatches.join("；")}` : "";
+      setFeedback({ error: Boolean(mismatch), text: result.status === "duplicate" ? `${result.businessDate} 的相同内容已导入过，未重复写入。` : `已导入 ${result.businessDate}：${count(result.productCount)} 个商品、${count(result.warehouseCount)} 个仓，共 ${count(result.rowCount)} 条明细（未计入汇总行 ${count(result.summaryRowCount)} 条、无库存无出库行 ${count(result.emptyRowCount)} 条）${missing}${mismatch}。` });
+      setFile(null); setCollectedAt(""); setVersion(value => value + 1); onImported(result.departmentId);
+    } catch (reason) { setFeedback({ text: message(reason, "导入失败，请查看导入记录后再试"), error: true }); }
+    finally { setBusy(false); }
+  };
+  return <Dialog open={open} dialogId="jd-self-operated-import" ariaLabel="导入商智自营库存报表" className="panel jd-logistics-dialog jd-selfop-dialog" onClose={() => { if (!busy) onClose(); }}>
+    <form onSubmit={submit}><header><h2>导入商智自营库存报表</h2><button type="button" className="row-action" disabled={busy} onClick={onClose}>关闭</button></header>
+      <ol><li>打开<a href={JD_SELF_OPERATED_REPORT_URL} target="_blank" rel="noreferrer">商智 · 供应链库存商品明细日报表</a>，品牌、类目和上下柜状态保持“全部”。</li><li>“中小件数据粒度”可选配送中心或 RDC 汇总，建议每天保持同一种。</li><li>“下载数据”选<strong>全部纵版</strong>，生成后下载原始 XLSX。</li></ol>
+      {!canImport && <p role="note">仅管理员可导入，当前账号可查看监控和导入记录。</p>}
+      <div className="jd-logistics-fields"><label><span>原始 Excel</span><input type="file" accept=".xlsx" disabled={busy || !canImport} key={version} onChange={event => choose(event.target.files?.[0] ?? null)} /></label>
+        <label><span>下载时间（北京时间）</span><input type="datetime-local" required value={collectedAt} disabled={busy || !canImport || !file} onChange={event => setCollectedAt(event.target.value)} /></label></div>
+      {feedback && <p role={feedback.error ? "alert" : "status"} className={feedback.error ? "jd-logistics-error" : ""}>{feedback.text}</p>}
+      <footer><small>同一天重复导入会替换当天数据，其他日期不受影响。</small><button type="submit" className="primary-button" disabled={busy || !canImport || !file || !collectedAt}>{busy ? "导入中…" : "校验并导入"}</button></footer>
+    </form>
+    <h3>最近导入</h3>
+    {records?.length ? <div className="data-table-wrap"><table className="data-table"><thead><tr><th>数据日</th><th>下载时间</th><th>文件</th><th>明细</th><th>结果</th></tr></thead><tbody>{records.map(row => <tr key={row.batchId}><td>{row.businessDate}</td><td>{moment(row.collectedAt)}</td><td>{row.fileName}</td><td>{count(row.rowCount)}</td><td>{row.status === "duplicate" ? "内容重复" : "已导入"}</td></tr>)}</tbody></table></div> : <p>{records ? "还没有导入记录。" : "正在读取…"}</p>}
+  </Dialog>;
+}
+
+export default function JdSelfOperatedView({ currentUser }: { currentUser: CurrentUser | null }) {
+  const [filters, setFilters] = useState(initialFilters);
+  const [search, setSearch] = useState("");
+  const [data, setData] = useState<JdSelfOperatedMonitor | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const [importing, setImporting] = useState(false);
+  const [cycleDraft, setCycleDraft] = useState<string | null>(null);
+  const [cycleError, setCycleError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const generation = useRef(0);
+  const canManage = currentUser?.role === "admin";
+  useEffect(() => {
+    const controller = new AbortController(), id = ++generation.current;
+    const query = new URLSearchParams({ operation: "monitor", pageSize: String(PAGE_SIZE) });
+    for (const [key, value] of Object.entries(filters)) if (value) query.set(key, String(value));
+    setLoading(true); setError("");
+    selfOperatedJson<JdSelfOperatedMonitor>(query, { signal: controller.signal }).then(value => {
+      if (controller.signal.aborted || id !== generation.current) return;
+      if (!Array.isArray(value.items) || !Number.isSafeInteger(value.total) || !value.totals || !value.options) throw new Error("京东自营入仓响应格式不完整");
+      setData(value);
+    }).catch(reason => { if (!controller.signal.aborted && id === generation.current) setError(message(reason, "自营库存读取失败")); })
+      .finally(() => { if (!controller.signal.aborted && id === generation.current) setLoading(false); });
+    return () => controller.abort();
+  }, [filters, refresh]);
+  const update = (patch: Partial<Filters>) => { setFilters(current => ({ ...current, page: 1, ...patch })); setExpanded(new Set()); };
+  const toggle = (key: string) => setExpanded(current => { const next = new Set(current); if (!next.delete(key)) next.add(key); return next; });
+  const department = data?.departments.find(row => row.id === data.departmentId);
+  const saveCycle = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!department || cycleDraft == null || saving) return;
+    setSaving(true); setCycleError("");
+    try {
+      await selfOperatedJson(null, { method: "PATCH", body: { departmentId: department.id, expectedRevision: department.revision, replenishmentCycleDays: Number(cycleDraft) } });
+      setCycleDraft(null); setRefresh(value => value + 1);
+    } catch (reason) { setCycleError(message(reason, "补货周期保存失败")); }
+    finally { setSaving(false); }
+  };
+  const totals = data?.totals, snapshot = data?.snapshot;
+  const stale = snapshot && snapshot.businessDate < addIsoDays(shanghaiIsoToday(), -1);
+  const partial = (key: string) => totals?.partialMetrics.includes(key) ? " · 部分明细缺值" : "";
+  const choices = (values: string[], all: string) => [{ value: "", label: all }, ...values.map(value => ({ value, label: value }))];
+  const importButton = <button type="button" className="primary-button" onClick={() => setImporting(true)}>导入商智报表</button>;
+  const metricCells = (item: JdSelfOperatedItem) => <>
+    <td><Health metrics={item} />{item.stockoutCount > 0 && <small className="cell-note">{filters.view === "product" ? `${item.stockoutCount} 个仓缺货` : `${item.stockoutCount} 个商品缺货`}</small>}</td>
+    <td>{count(item.spotQuantity)}</td><td><strong>{count(item.availableQuantity)}</strong></td><td>{count(item.purchaseInTransitQuantity)}</td><td>{count(item.transferInTransitQuantity)}</td>
+    <td>{count(item.outbound1dQuantity)}</td><td>{count(item.outbound7dQuantity)}</td><td className={trendClass(item.change7dRate)}>{rate(item.change7dRate)}</td><td>{count(item.outbound30dQuantity)}</td>
+    <td>{days(item.availableDays)}</td><td><strong>{count(item.suggestedReplenishmentQuantity)}</strong></td></>;
+  return <div className="jd-logistics-module jd-selfop">
+    <section className="panel jd-logistics-heading"><div><div className="title-with-hint"><h2>自营入仓监控</h2>{data && <HintBadge label="自营入仓口径" content={data.notes.join(" ")} />}</div>
+      {snapshot && <p>销量截至 {snapshot.businessDate} · 库存为 {snapshot.realtime ? `${moment(snapshot.collectedAt)} 下载时点` : `${snapshot.businessDate} 日末`} · {snapshot.granularity === "RDC" ? "RDC 粒度" : "配送中心粒度"} · {snapshot.supplierName}</p>}</div>
+      <div className="jd-logistics-heading-actions">{department && <button type="button" className="secondary-button" disabled={!canManage} title={canManage ? "设置建议补货的目标覆盖天数" : "仅管理员可调整"} onClick={() => { setCycleError(""); setCycleDraft(String(department.replenishmentCycleDays)); }}>补货周期 {department.replenishmentCycleDays} 天</button>}<button type="button" className="secondary-button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>刷新</button>{importButton}</div></section>
+    {stale && <section className="inventory-feedback inventory-feedback-warning" role="status"><div><strong>数据不是最新</strong><p>当前数据日为 {snapshot.businessDate}，请导入最新报表后再安排补货。</p></div></section>}
+    {error && <section className="inventory-feedback inventory-feedback-error" role="alert"><div><strong>读取失败</strong><p>{error}</p></div><button type="button" className="secondary-button" onClick={() => setRefresh(value => value + 1)}>重试</button></section>}
+    {!data && loading && <section className="panel data-state" role="status">正在读取自营库存…</section>}
+    {data && !data.hasData && <section className="panel data-state"><strong>还没有自营库存数据</strong><p>从商智下载“供应链库存-商品明细日报表”（全部纵版），导入后即可查看库存与销量。</p>{importButton}</section>}
+    {data?.hasData && totals && <>
+      <section className="panel jd-logistics-filters jd-selfop-filters" aria-label="自营入仓筛选">
+        {data.departments.length > 1 && <label><span>供应商</span><SearchableSelect ariaLabel="供应商" value={data.departmentId} options={data.departments.map(row => ({ value: row.id, label: row.name }))} onChange={departmentId => update({ ...initialFilters, departmentId, view: filters.view, sort: filters.sort })} /></label>}
+        {data.options.shops.length > 1 && <label><span>店铺</span><SearchableSelect ariaLabel="店铺" value={filters.shopName} options={choices(data.options.shops, "全部店铺")} onChange={shopName => update({ shopName })} /></label>}
+        {data.options.networkTypes.length > 1 && <label><span>仓网类型</span><SearchableSelect ariaLabel="仓网类型" value={filters.networkType} options={choices(data.options.networkTypes, "全部类型")} onChange={networkType => update({ networkType, warehouseName: "" })} /></label>}
+        <label><span>仓</span><SearchableSelect ariaLabel="仓" value={filters.warehouseName} options={choices(data.options.warehouses, "全部仓")} onChange={warehouseName => update({ warehouseName })} /></label>
+        <label><span>三级类目</span><SearchableSelect ariaLabel="三级类目" value={filters.category} options={choices(data.options.categories, "全部类目")} onChange={category => update({ category })} /></label>
+        <form onSubmit={event => { event.preventDefault(); update({ q: search.trim() }); }}><label><span>商品搜索，Enter 确认</span><input type="search" maxLength={100} placeholder="SKU 或商品名称" value={search} onChange={event => setSearch(event.target.value)} /></label></form>
+      </section>
+      <section className="panel jd-cwarehouse-health-filter"><div className="jd-cwarehouse-health-tabs" role="tablist" aria-label="库存健康筛选">{(["all", ...jdInventoryHealthStates] as const).map(state => <button type="button" role="tab" key={state} aria-selected={filters.healthState === state} className={filters.healthState === state ? "active" : ""} onClick={() => update({ healthState: state })}><span>{jdInventoryHealthLabels[state]}</span><strong>{count(data.healthCounts[state])}</strong></button>)}</div></section>
+      <section className="inventory-kpi-grid jd-selfop-kpis" aria-busy={loading}>
+        <InventoryKpiCard label="可用库存" value={count(totals.availableQuantity)} note={`现货 ${count(totals.spotQuantity)} 件，30天周转 ${days(totals.availableDays)}${partial("availableQuantity")}`} tone="green" icon="仓" />
+        <InventoryKpiCard label="采购未到货" value={count(totals.purchaseInTransitQuantity)} note={`内配在途 ${count(totals.transferInTransitQuantity)} 件${partial("purchaseInTransitQuantity")}`} tone="purple" icon="途" />
+        <InventoryKpiCard label="昨日出库" value={count(totals.outbound1dQuantity)} note={`月至今 ${count(totals.outboundMtdQuantity)} 件${partial("outbound1dQuantity")}`} tone="blue" icon="昨" />
+        <InventoryKpiCard label="近7日出库" value={count(totals.outbound7dQuantity)} note={`前7日 ${count(totals.previous7dQuantity)} 件，环比 ${rate(totals.change7dRate)}`} tone="blue" icon="周" />
+        <InventoryKpiCard label="近30日出库" value={count(totals.outbound30dQuantity)} note={`${count(data.productCount)} 个商品 · ${count(data.warehouseCount)} 个仓`} tone="blue" icon="月" />
+        <InventoryKpiCard label="建议补货" value={count(totals.suggestedReplenishmentQuantity)} note={`${count(totals.stockoutCount)} 个商品仓缺货，${count(totals.replenishCount)} 个需补${partial("suggestedReplenishmentQuantity")}`} tone="orange" icon="补" />
+      </section>
+      <section className="panel jd-selfop-trend-panel"><div className="title-with-hint"><h2>近30日走势</h2><HintBadge label="走势说明" content="取每个数据日最后一次有效导入，为当前供应商全部商品的合计，不随上方筛选变化。没有导入的日期不补值。" /></div><TrendPanel departmentId={data.departmentId} refresh={refresh} /></section>
+      <section className="panel table-panel" aria-busy={loading}><div className="table-toolbar"><div className="jd-cwarehouse-window jd-selfop-switch"><div role="group" aria-label="汇总方式">{([["product", "按商品"], ["warehouse", "按仓"]] as const).map(([view, label]) => <button type="button" key={view} aria-pressed={filters.view === view} className={filters.view === view ? "active" : ""} onClick={() => update({ view })}>{label}</button>)}</div></div>
+        <label className="jd-selfop-sort">排序<select value={filters.sort} onChange={event => update({ sort: event.target.value as JdSelfOperatedSort })}>{Object.entries(jdSelfOperatedSorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
+        <div className="data-table-wrap jd-cwarehouse-matrix-wrap"><table className="data-table jd-logistics-table jd-selfop-table" data-column-filter-scope="none"><thead><tr><th>{data.view === "product" ? "商品" : "仓"}</th><th>状态</th><th>现货</th><th>{jdSelfOperatedQuantityLabels.availableQuantity}</th><th>{jdSelfOperatedQuantityLabels.purchaseInTransitQuantity}</th><th>{jdSelfOperatedQuantityLabels.transferInTransitQuantity}</th><th>昨日出库</th><th>近7日出库</th><th>环比前7日</th><th>近30日出库</th><th>30天周转</th><th>建议补货</th></tr></thead>
+          <tbody>{data.items.map(item => data.view === "product" ? <Fragment key={item.key}><tr>
+            <td><div className="jd-cwarehouse-product-identity"><button type="button" className="jd-cwarehouse-expand" aria-expanded={expanded.has(item.key)} aria-label={`${expanded.has(item.key) ? "收起" : "展开"} ${item.goodsName || item.goodsCode} 的分仓明细`} onClick={() => toggle(item.key)}>{expanded.has(item.key) ? "−" : "+"}</button><div><strong className="jd-cwarehouse-short-title" title={item.goodsName}>{item.goodsName || item.goodsCode}</strong><small title={item.category}>{item.goodsCode}{item.sellOutOnly ? " · 售完即止" : ""}{item.listingStatus === "下柜" ? " · 已下柜" : ""} · {item.warehouseCount} 个仓{item.category ? ` · ${item.category}` : ""}</small></div></div></td>{metricCells(item)}</tr>
+            {expanded.has(item.key) && <tr className="jd-cwarehouse-details-row"><td colSpan={12}><ProductDetail item={item} departmentId={data.departmentId} refresh={refresh} /></td></tr>}</Fragment>
+            : <tr key={item.key}><td><button type="button" className="row-action" title="查看该仓的商品" onClick={() => update({ warehouseName: item.warehouseName ?? "", view: "product" })}>{item.warehouseName}</button><small className="cell-note">{item.productCount} 个商品{item.regionName && item.regionName !== item.warehouseName ? ` · ${item.regionName}` : ""}</small></td>{metricCells(item)}</tr>)}</tbody></table></div>
+        {!data.items.length && <div className="table-state">当前条件下没有商品，可调整筛选。</div>}
+        <footer className="jd-sku-pagination"><span>共 {count(data.total)} 个{data.view === "product" ? "商品" : "仓"} · 第 {data.page} / {Math.max(1, Math.ceil(data.total / data.pageSize))} 页</span><div><button type="button" className="row-action" disabled={loading || data.page <= 1} onClick={() => update({ page: filters.page - 1 })}>上一页</button><button type="button" className="row-action" disabled={loading || data.page * data.pageSize >= data.total} onClick={() => update({ page: filters.page + 1 })}>下一页</button></div></footer>
+      </section>
+    </>}
+    <ImportDialog open={importing} canImport={canManage} departmentId={data?.departmentId ?? ""} onClose={() => setImporting(false)} onImported={departmentId => { update({ ...initialFilters, departmentId, view: filters.view, sort: filters.sort }); setSearch(""); setRefresh(value => value + 1); }} />
+    <Dialog open={cycleDraft != null} dialogId="jd-self-operated-cycle" ariaLabel="补货周期设置" className="panel jd-logistics-dialog" onClose={() => { if (!saving) setCycleDraft(null); }}>
+      <form onSubmit={saveCycle}><header><h2>补货周期设置</h2><button type="button" className="row-action" disabled={saving} onClick={() => setCycleDraft(null)}>关闭</button></header>
+        <p>建议补货按此天数备足库存，默认 30 天，只影响当前供应商。</p><div className="jd-logistics-fields"><label><span>目标覆盖天数</span><input type="number" min="1" max="3650" step="1" required disabled={saving} value={cycleDraft ?? ""} onChange={event => setCycleDraft(event.target.value)} /></label></div>
+        {cycleError && <p role="alert" className="jd-logistics-error">{cycleError}</p>}<footer><span /><button type="submit" className="primary-button" disabled={saving}>{saving ? "保存中…" : "保存"}</button></footer></form>
+    </Dialog>
+  </div>;
+}

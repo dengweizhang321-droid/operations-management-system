@@ -1,0 +1,23 @@
+.jd-selfop .jd-selfop-filters { grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); }
+.jd-selfop .jd-selfop-kpis { grid-template-columns: repeat(3,minmax(0,1fr)); margin-bottom: 0; }
+.jd-selfop-trend-panel { padding: 16px 18px; }
+.jd-selfop-trend-panel h2 { margin: 0; font-size: 16px; }
+.jd-selfop .jd-sku-pagination { padding: 12px 16px; }
+.jd-selfop-trends { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 24px; }
+.jd-selfop-trends figure { min-width: 0; margin: 10px 0 0; }
+.jd-selfop-trends figcaption,.jd-selfop-note { color: var(--color-text-secondary); font-size: var(--font-size-caption); }
+.jd-selfop-note { margin: 10px 0 0; }
+.jd-selfop-switch button { min-width: 96px; }
+.jd-selfop-sort { display: flex; align-items: center; gap: 8px; color: var(--color-text-secondary); }
+.jd-selfop-sort select { min-height: 36px; padding: 6px 10px; border: 1px solid var(--color-border-default); border-radius: 8px; background: var(--surface); color: var(--color-text-primary); }
+.jd-selfop-table :is(th,td):not(:first-child),.jd-selfop-detail :is(th,td):not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.jd-selfop-table :is(th,td):nth-child(2),.jd-selfop-detail :is(th,td):nth-child(2) { text-align: left; }
+.jd-selfop-table>tbody>tr>td { vertical-align: middle; }
+.jd-selfop-table .jd-cwarehouse-product-identity { width: 360px; }
+.jd-selfop-detail { display: grid; gap: 14px; }
+.app-shell .jd-selfop td.jd-selfop-up { color: var(--color-metric-up); }
+.app-shell .jd-selfop td.jd-selfop-down { color: var(--color-metric-down); }
+.jd-selfop-dialog { width: min(860px,calc(100vw - 32px)); }
+.jd-selfop-dialog ol { margin: 14px 0; padding-left: 20px; line-height: 1.9; color: var(--color-text-secondary); }
+.jd-selfop-dialog h3 { margin: 22px 0 10px; font-size: 14px; }
+@media (max-width: 900px) { .jd-selfop .jd-selfop-kpis { grid-template-columns: repeat(2,minmax(0,1fr)); } .jd-selfop-trends { grid-template-columns: 1fr; } }

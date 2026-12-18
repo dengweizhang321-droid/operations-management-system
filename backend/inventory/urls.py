@@ -5,12 +5,14 @@ from . import views
 from . import guangdong_views as gd
 from . import bi_projection
 from . import jd_logistics_views
+from . import jd_self_operated_views
 from . import tmall_warehouse_views
 from . import pi_business
 
 read_patterns = [
     path("tmall-warehouse", tmall_warehouse_views.endpoint, name="inventory-tmall-warehouse"),
     path("jd-logistics", jd_logistics_views.endpoint, name="inventory-jd-logistics"),
+    path("jd-self-operated", jd_self_operated_views.endpoint, name="inventory-jd-self-operated"),
     path("bi-cockpit", bi_projection.cockpit, name="inventory-bi-cockpit"),
     path("guangdong-monitor", gd.monitor),
     path("guangdong-monitor/watchlist", gd.watchlist),
@@ -31,6 +33,7 @@ write_patterns = [
     path("pi-business", pi_business.endpoint, name="inventory-pi-business"),
     path("tmall-warehouse", tmall_warehouse_views.endpoint, name="inventory-tmall-warehouse-write"),
     path("jd-logistics", jd_logistics_views.endpoint, name="inventory-jd-logistics-write"),
+    path("jd-self-operated", jd_self_operated_views.endpoint, name="inventory-jd-self-operated-write"),
     path("imports/recovery", views.import_recovery, name="inventory-import-recovery"),
     path("guangdong-monitor/import", gd.imports),
     path("guangdong-monitor/items", gd.items),
