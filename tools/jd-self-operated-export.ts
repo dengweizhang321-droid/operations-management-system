@@ -139,7 +139,14 @@ async function readAndAssertHeaderIdentity(
         return out;
       }).catch(() => []);
       if (lastCandidates.length > 0) {
-        return assertSelfOperatedHeaderIdentity(lastCandidates, account);
+        const expectedName = account.accountName.replace(/\s+/g, " ").trim();
+        const hasDifferentAccount = lastCandidates.some((item) => item.accountName !== expectedName);
+        const hasSupplierBadge = lastCandidates.some((item) => item.roleText.includes("供应商"));
+        // JDSZ header renders `.user-name` before the async `供应商` tag mounts;
+        // fail fast on a different account name, otherwise keep polling until the role tag appears.
+        if (hasDifferentAccount || hasSupplierBadge) {
+          return assertSelfOperatedHeaderIdentity(lastCandidates, account);
+        }
       }
       const bodyText = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
       if (hasJdInteractivePageGate(bodyText)) {
@@ -150,6 +157,9 @@ async function readAndAssertHeaderIdentity(
       }
       await page.waitForTimeout(400);
     }
+  }
+  if (lastCandidates.length > 0) {
+    return assertSelfOperatedHeaderIdentity(lastCandidates, account);
   }
   throw new Error("JD_SELF_OPERATED_PAGE_TIMEOUT: 商智页面加载超时，页头账号区域尚未渲染完成");
 }
@@ -225,14 +235,16 @@ async function configureReportAndSubmit(
   await page.goto(JD_SELF_OPERATED_DETAIL_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
   await readAndAssertHeaderIdentity(page, account, true);
 
-  // Wait for report preview filter bar & download button
+  // Wait for report preview filter bar, time selector & download button to finish async mount
+  const targetEventContent = account.timeMode === "realtime" ? "realtime" : "day";
+  const timeTag = page.locator(`.jmtd-date-picker-combo-tag[data-event-content="${targetEventContent}"]`).filter({ visible: true }).first();
   await page.locator(".jmtd-form-group-form-item-field-isRdc").first().waitFor({ state: "visible", timeout: 30_000 });
+  await page.locator(".jmtd-form-group-form-item-field-brandId").first().waitFor({ state: "visible", timeout: 30_000 });
+  await timeTag.waitFor({ state: "visible", timeout: 30_000 });
   await page.locator("button.download-dropdown").first().waitFor({ state: "visible", timeout: 30_000 });
   await dismissSafeSurveyIfPresent(page);
 
   // 1. Time mode: realtime vs day
-  const targetEventContent = account.timeMode === "realtime" ? "realtime" : "day";
-  const timeTag = page.locator(`.jmtd-date-picker-combo-tag[data-event-content="${targetEventContent}"]`).filter({ visible: true }).first();
   if (await timeTag.count() !== 1) {
     throw new Error(`JD_SELF_OPERATED_PAGE_CHANGED: 未找到时间维度标签（${account.timeMode}）`);
   }
