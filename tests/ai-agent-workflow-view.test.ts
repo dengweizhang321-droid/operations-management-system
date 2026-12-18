@@ -101,7 +101,7 @@ test("当前页面上下文只在空白 Agent 创建表单中预填且不会自�
     readFile(sourceUrl, "utf8"),
     readFile(moduleViewUrl, "utf8"),
   ]);
-  assert.match(moduleView, /<AiAgentWorkflowView[\s\S]*?initialContextPrompt=\{initialContextPrompt\}[\s\S]*?initialPageContext=\{initialPageContext\}/);
+  assert.doesNotMatch(moduleView, /<AiAgentWorkflowView/);
   assert.match(source, /请确认任务与输入后再创建，不会自动提交/);
   const prefillEffect = source.match(/useEffect\(\(\) => \{[\s\S]*?const prompt = Array\.from\(initialContextPrompt\.trim\(\)\)[\s\S]*?\}, \[agentInput, agentTask, initialContextPrompt, initialPageContext\]\);/)?.[0];
   assert.ok(prefillEffect);

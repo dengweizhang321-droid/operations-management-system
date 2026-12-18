@@ -182,7 +182,6 @@ test("page keeps the AI workspace and customer service behind direct lazy bounda
   assert.match(aiModule, /import \{ lazy, Suspense, type KeyboardEvent \} from "react"/);
   for (const [component, modulePath] of [
     ["AiAssistantView", "ai-assistant-view"],
-    ["AiAgentWorkflowView", "ai-agent-workflow-view"],
     ["AiMemoryView", "ai-memory-view"],
     ["AiDingTalkSchedulesView", "ai-dingtalk-schedules-view"],
     ["AiSpaceView", "ai-space-view"],
@@ -193,7 +192,7 @@ test("page keeps the AI workspace and customer service behind direct lazy bounda
   }
   assert.ok((aiModule.match(/<Suspense fallback=/g) ?? []).length >= 6);
   assert.match(aiModule, /<AiAssistantView[^>]+workspace="chat"/);
-  assert.match(aiModule, /<AiAgentWorkflowView[\s\S]*?currentUser=\{currentUser\}/);
+  assert.doesNotMatch(aiModule, /<AiAgentWorkflowView/);
   assert.match(aiModule, /<AiMemoryView currentUser={currentUser}/);
   assert.doesNotMatch(aiModule, /AiSandboxView|ai-sandbox-view/);
   assert.match(aiModule, /<AiDingTalkSchedulesView/);

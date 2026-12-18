@@ -42,6 +42,23 @@ def principal_key(principal):
     return digest(["business-workbench", principal.email.lower()])
 
 
+_DELETED_EVIDENCE_PREFIX = "deleted:evidence:"
+
+
+def _deleted_evidence_ids():
+    prefix_len = len(_DELETED_EVIDENCE_PREFIX)
+    return {
+        entity_id[prefix_len:]
+        for entity_id in m.AiExecutionGuidance.objects.filter(
+            entity_id__startswith=_DELETED_EVIDENCE_PREFIX
+        ).values_list("entity_id", flat=True)
+    }
+
+
+def _is_evidence_deleted(run_id):
+    return m.AiExecutionGuidance.objects.filter(pk=f"{_DELETED_EVIDENCE_PREFIX}{run_id}").exists()
+
+
 def listing(params, principal):
     current_principal(principal, admin=True)
     fields(params, {"page", "pageSize", "clientRequestId"})
@@ -53,6 +70,9 @@ def listing(params, principal):
     page, size = number("page", 1, 10000), number("pageSize", 10, 20)
     rows = m.AiBusinessEvidenceRun.objects.filter(owner_email=principal.email.lower(),
         scope_json=canonical(principal.scope)).exclude(plan_json__contains='"schemaVersion":"business-evidence-v3"')
+    deleted = _deleted_evidence_ids()
+    if deleted:
+        rows = rows.exclude(id__in=deleted)
     if "clientRequestId" in params:
         rows = rows.filter(client_request_id=identifier(params["clientRequestId"]))
     total = rows.count()
@@ -75,11 +95,16 @@ def listing(params, principal):
 
 
 def detail(run_id, principal):
+    from . import reports as reports_mod
     row = get_run(run_id, principal)
-    related = list(m.AiReportRun.objects.filter(owner_email=principal.email.lower(), scope_json=canonical(principal.scope)).annotate(
+    related_qs = m.AiReportRun.objects.filter(owner_email=principal.email.lower(), scope_json=canonical(principal.scope)).annotate(
         evidence_id=KeyTextTransform("evidenceRunId", Cast("snapshot_json", JSONField())),
         report_schema=KeyTextTransform("schemaVersion", Cast("snapshot_json", JSONField())),
-    ).filter(evidence_id=row.id, report_schema="business-report-v1").order_by("-created_at", "-id").values(
+    ).filter(evidence_id=row.id, report_schema="business-report-v1")
+    deleted_reports = reports_mod.deleted_report_ids()
+    if deleted_reports:
+        related_qs = related_qs.exclude(id__in=deleted_reports)
+    related = list(related_qs.order_by("-created_at", "-id").values(
         "id", "workflow_id", "workflow__status", "created_at")[:11])
     return {"item": mapping(row), "principalKey": principal_key(principal),
         "reportsPagination": {"limit": 10, "hasMore": len(related) > 10},
@@ -89,12 +114,51 @@ def detail(run_id, principal):
 
 def get_run(run_id, principal):
     current_principal(principal, admin=True)
-    row = m.AiBusinessEvidenceRun.objects.filter(pk=identifier(run_id)).first()
+    rid = identifier(run_id)
+    if _is_evidence_deleted(rid):
+        raise AiError("证据任务不存在", "not_found", 404)
+    row = m.AiBusinessEvidenceRun.objects.filter(pk=rid).first()
     if not row:
         raise AiError("证据任务不存在", "not_found", 404)
     if json.loads(row.plan_json).get("schemaVersion") == "business-evidence-v3":
         raise AiError("证据任务不存在", "not_found", 404)
     return authorize_owner(row, principal)
+
+
+def delete(run_id, principal):
+    current_principal(principal, admin=True, write=True)
+    rid = identifier(run_id)
+    row = m.AiBusinessEvidenceRun.objects.filter(pk=rid).first()
+    if not row or json.loads(row.plan_json).get("schemaVersion") == "business-evidence-v3":
+        raise AiError("证据任务不存在", "not_found", 404)
+    authorize_owner(row, principal)
+    if _is_evidence_deleted(row.id):
+        return {"deleted": True, "id": row.id}
+    if row.status == "collecting":
+        raise AiError("正在采集中的证据任务不能删除，请先取消采集后再删除", "conflict", 409)
+    with mutation(principal):
+        current_principal(principal, admin=True, write=True)
+        live = m.AiBusinessEvidenceRun.objects.filter(pk=row.id).first()
+        if not live:
+            raise AiError("证据任务不存在", "not_found", 404)
+        authorize_owner(live, principal)
+        if live.status == "collecting":
+            raise AiError("正在采集中的证据任务不能删除，请先取消采集后再删除", "conflict", 409)
+        m.AiExecutionGuidance.objects.get_or_create(
+            entity_id=f"{_DELETED_EVIDENCE_PREFIX}{live.id}",
+            defaults={
+                "snapshot_json": canonical({
+                    "deleted": True,
+                    "kind": "evidence",
+                    "targetId": live.id,
+                    "ownerEmail": live.owner_email,
+                    "actorEmail": principal.email.lower(),
+                    "status": live.status,
+                    "deletedAt": timezone.now().isoformat(),
+                })
+            },
+        )
+    return {"deleted": True, "id": row.id}
 
 
 def _restore(state):

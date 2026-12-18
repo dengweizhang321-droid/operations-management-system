@@ -189,9 +189,6 @@ export default function AiAgentWorkflowView({
   const [workflowInput, setWorkflowInput] = useState("{}");
   const [dryRun, setDryRun] = useState(true);
   const [reviewComment, setReviewComment] = useState("");
-  const [createDrawer, setCreateDrawer] = useState<"" | "agent" | "workflow">(
-    () => (initialContextPrompt.trim() || initialPageContext ? "agent" : ""),
-  );
   const listControllerRef = useRef<AbortController | null>(null);
   const detailControllerRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
@@ -274,7 +271,6 @@ export default function AiAgentWorkflowView({
     if (!draft) return;
     setAgentTask(draft.task);
     setAgentInput(draft.structuredInput);
-    setCreateDrawer("agent");
     setNotice(initialPageContext
       ? `已带入“${initialPageContext.moduleLabel} / ${initialPageContext.view}”页面上下文；请确认任务与输入后再创建，不会自动提交。`
       : "已带入页面问题草稿；请确认任务与输入后再创建，不会自动提交。");
@@ -400,63 +396,45 @@ export default function AiAgentWorkflowView({
 
   return <section className="ai-sandbox-workspace">
     <article className="panel ai-sandbox-hero">
-      <div><span className="eyebrow">DURABLE AGENT ORCHESTRATION</span><h2>后台 Agent 任务与多节点 DAG 工作流</h2><p>正式 Agent 以一次模型调用或一次只读工具调用为一个持久微步；多 Agent DAG 支持依赖传递和人工复核。运行中任务列表优先展示，点击右上角按钮按需创建新任务。</p></div>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        <div className="ai-sandbox-badges"><span>逐轮派发账本</span><span>持久任务状态</span><span>最多 24 节点</span><span>支持 dry-run</span></div>
-        {canMutate && (
-          <>
-            <button type="button" className={createDrawer === "agent" ? "primary-button" : "secondary-button"} onClick={() => setCreateDrawer((cur) => cur === "agent" ? "" : "agent")}>
-              {createDrawer === "agent" ? "收起单任务创建" : "＋ 创建单 Agent 任务"}
-            </button>
-            <button type="button" className={createDrawer === "workflow" ? "primary-button" : "secondary-button"} onClick={() => setCreateDrawer((cur) => cur === "workflow" ? "" : "workflow")}>
-              {createDrawer === "workflow" ? "收起 DAG 编排" : "＋ 创建 DAG 工作流"}
-            </button>
-          </>
-        )}
-      </div>
+      <div><span className="eyebrow">DURABLE AGENT ORCHESTRATION</span><h2>Agent 与多 Agent 工作流</h2><p>正式 Agent 以一次模型调用或一次只读工具调用为一个持久微步；多 Agent DAG 支持依赖传递和人工复核。</p></div>
+      <div className="ai-sandbox-badges"><span>逐轮派发账本</span><span>持久任务状态</span><span>最多 24 节点</span><span>支持 dry-run</span></div>
     </article>
 
     <div className="inventory-feedback inventory-feedback-warning" role="note"><span>i</span><div><strong>当前执行边界</strong><p>正式 Agent 只使用中央注册表中的有界只读工具；每轮都会重验账号、数据范围、模型版本和工具策略。任一外部调用结果未知时会失败关闭且不自动重试。JSON 分析沙箱继续保留；pandas 临时分析需要独立容器服务就绪，只能使用当前账号获准的数据，不修改业务记录。</p></div></div>
     {!canMutate && <section className="panel ai-permission-card" role="status"><h3>当前为只读模式</h3><p>viewer 可以查看和刷新自己的任务与工作流；创建、取消、恢复和人工复核需要 analyst、operator 或 admin。</p></section>}
     {(error || notice) && <div className={`inventory-feedback ${error ? "inventory-feedback-error" : "inventory-feedback-success"}`} role={error ? "alert" : "status"}><span>{error ? "!" : "✓"}</span><div><strong>{error ? "Agent 平台操作失败" : "Agent 平台已更新"}</strong><p>{error || notice}</p></div></div>}
 
-    {createDrawer !== "" && (
-      <div className="ai-sandbox-grid">
-        {createDrawer === "agent" && (
-          <article className="panel ai-admin-card" style={{ gridColumn: "1 / -1" }}>
-            <div className="section-header"><div><h3>创建单 Agent 任务</h3><p>任务绑定创建时的模型版本和只读工具白名单，并在后台逐微步推进。</p></div><button type="button" className="text-button" onClick={() => setCreateDrawer("")}>收起</button></div>
-            <form className="ai-config-form" onSubmit={(event) => void createAgent(event)}>
-              <label className="ai-form-wide"><span>任务说明</span><textarea required maxLength={8000} rows={5} disabled={!canMutate} value={agentTask} onChange={(event) => setAgentTask(event.target.value)} placeholder="例如：查询本月网店、库存和推广数据，给出有来源的异常清单。" /></label>
-              <label className="ai-form-wide"><span>结构化输入（JSON）</span><textarea required rows={5} spellCheck={false} disabled={!canMutate} value={agentInput} onChange={(event) => setAgentInput(event.target.value)} /><small>输入作为低信任数据进入任务；模型只能调用当前账号范围内的只读工具。</small></label>
-              <div className="ai-form-actions"><button className="primary-button" type="submit" disabled={!canMutate || busyKey === "create-agent"}>{busyKey === "create-agent" ? "创建中…" : "创建正式 Agent"}</button></div>
-            </form>
-          </article>
-        )}
+    <div className="ai-sandbox-grid">
+      <article className="panel ai-admin-card">
+        <div className="section-header"><div><h3>创建单 Agent 任务</h3><p>任务绑定创建时的模型版本和只读工具白名单，并在后台逐微步推进。</p></div></div>
+        <form className="ai-config-form" onSubmit={(event) => void createAgent(event)}>
+          <label className="ai-form-wide"><span>任务说明</span><textarea required maxLength={8000} rows={6} disabled={!canMutate} value={agentTask} onChange={(event) => setAgentTask(event.target.value)} placeholder="例如：查询本月网店、库存和推广数据，给出有来源的异常清单。" /></label>
+          <label className="ai-form-wide"><span>结构化输入（JSON）</span><textarea required rows={7} spellCheck={false} disabled={!canMutate} value={agentInput} onChange={(event) => setAgentInput(event.target.value)} /><small>输入作为低信任数据进入任务；模型只能调用当前账号范围内的只读工具。</small></label>
+          <div className="ai-form-actions"><button className="primary-button" type="submit" disabled={!canMutate || busyKey === "create-agent"}>{busyKey === "create-agent" ? "创建中…" : "创建正式 Agent"}</button></div>
+        </form>
+      </article>
 
-        {createDrawer === "workflow" && (
-          <article className="panel ai-admin-card" style={{ gridColumn: "1 / -1" }}>
-            <div className="section-header"><div><h3>创建有界 DAG 工作流</h3><p>节点仅允许 agent / human_review；服务端校验无环、依赖、深度与节点数。</p></div><button type="button" className="text-button" onClick={() => setCreateDrawer("")}>收起</button></div>
-            <form className="ai-config-form" onSubmit={(event) => void createWorkflow(event)}>
-              <label><span>工作流名称</span><input required maxLength={120} disabled={!canMutate} value={workflowName} onChange={(event) => setWorkflowName(event.target.value)} placeholder="例如：周报事实复核" /></label>
-              <label className="ai-check-field"><input type="checkbox" checked={dryRun} disabled={!canMutate} onChange={(event) => setDryRun(event.target.checked)} /><span>{dryRun ? "dry-run（不调用模型）" : "正式编排（Agent 节点会调用模型）"}</span></label>
-              <label className="ai-form-wide"><span>DAG 定义（JSON）</span><textarea required rows={9} spellCheck={false} disabled={!canMutate} value={workflowGraph} onChange={(event) => setWorkflowGraph(event.target.value)} /></label>
-              <label className="ai-form-wide"><span>工作流输入（JSON）</span><textarea required rows={4} spellCheck={false} disabled={!canMutate} value={workflowInput} onChange={(event) => setWorkflowInput(event.target.value)} /></label>
-              <div className="ai-form-actions"><button className="primary-button" type="submit" disabled={!canMutate || busyKey === "create-workflow"}>{busyKey === "create-workflow" ? "创建中…" : dryRun ? "创建 dry-run" : "创建正式工作流"}</button></div>
-            </form>
-          </article>
-        )}
-      </div>
-    )}
+      <article className="panel ai-admin-card">
+        <div className="section-header"><div><h3>创建有界 DAG 工作流</h3><p>节点仅允许 agent / human_review；服务端校验无环、依赖、深度与节点数。</p></div></div>
+        <form className="ai-config-form" onSubmit={(event) => void createWorkflow(event)}>
+          <label><span>工作流名称</span><input required maxLength={120} disabled={!canMutate} value={workflowName} onChange={(event) => setWorkflowName(event.target.value)} placeholder="例如：周报事实复核" /></label>
+          <label className="ai-check-field"><input type="checkbox" checked={dryRun} disabled={!canMutate} onChange={(event) => setDryRun(event.target.checked)} /><span>{dryRun ? "dry-run（不调用模型）" : "正式编排（Agent 节点会调用模型）"}</span></label>
+          <label className="ai-form-wide"><span>DAG 定义（JSON）</span><textarea required rows={12} spellCheck={false} disabled={!canMutate} value={workflowGraph} onChange={(event) => setWorkflowGraph(event.target.value)} /></label>
+          <label className="ai-form-wide"><span>工作流输入（JSON）</span><textarea required rows={5} spellCheck={false} disabled={!canMutate} value={workflowInput} onChange={(event) => setWorkflowInput(event.target.value)} /></label>
+          <div className="ai-form-actions"><button className="primary-button" type="submit" disabled={!canMutate || busyKey === "create-workflow"}>{busyKey === "create-workflow" ? "创建中…" : dryRun ? "创建 dry-run" : "创建正式工作流"}</button></div>
+        </form>
+      </article>
+    </div>
 
     <div className="ai-sandbox-grid">
       <article className="panel ai-admin-card data-refresh-region" aria-busy={loading}>
-        <div className="section-header"><div><h3>我的 Agent 任务（{jobs.length}）</h3><p>包括独立任务和工作流子任务；工作流子任务只能从所属工作流变更。</p></div><button className="secondary-button" type="button" disabled={loading} onClick={() => void load()}>{loading ? "刷新中…" : "刷新"}</button></div>
-        <div className="ai-config-list">{!loading && jobs.length === 0 && <div className="empty-state"><strong>暂无 Agent 任务</strong><p>点击上方「＋ 创建单 Agent 任务」启动后台持久分析。</p></div>}{jobs.map((job) => <div className="ai-config-card" key={job.id}><div><strong>{job.task}</strong><small>{job.id} · step {job.stepIndex} · v{job.version} · 尝试 {job.attemptCount}</small><small>{job.modelId ? `${job.modelId} · profile v${job.modelVersion} · ${job.allowedTools.length} 工具` : "确定性任务（无供应商派发）"} · provider {job.providerRoundCount} 轮 / tool {job.toolCallCount} 次</small><small title={compactJson(job.output ?? job.input)}>{job.errorMessage || compactJson(job.output ?? job.input)}</small></div><span className={`status ${statusClass(job.status)}`}>{statusLabels[job.status]}</span><div className="ai-card-actions">{canMutate && !job.workflowRunId && (job.status === "queued" || job.status === "running" || job.status === "paused") && <button type="button" className="row-action danger" disabled={Boolean(busyKey)} onClick={() => { if (window.confirm("确认取消这个 Agent 任务吗？")) void mutate(`cancel-${job.id}`, `/api/ai/agent-jobs/${encodeURIComponent(job.id)}/cancel`, { expectedVersion: job.version }, "Agent 任务已取消。"); }}>取消</button>}{canMutate && !job.workflowRunId && job.retryable && (job.status === "paused" || job.status === "failed") && <button type="button" className="row-action" disabled={Boolean(busyKey)} onClick={() => void mutate(`resume-${job.id}`, `/api/ai/agent-jobs/${encodeURIComponent(job.id)}/resume`, { expectedVersion: job.version }, "Agent 任务已安全恢复到队列。")}>恢复</button>}</div></div>)}</div>
+        <div className="section-header"><div><h3>我的 Agent 任务</h3><p>包括独立任务和工作流子任务；工作流子任务只能从所属工作流变更。</p></div><button className="secondary-button" type="button" disabled={loading} onClick={() => void load()}>{loading ? "刷新中…" : "刷新"}</button></div>
+        <div className="ai-config-list">{!loading && jobs.length === 0 && <div className="empty-state"><strong>暂无 Agent 任务</strong><p>创建后会在这里显示真实持久状态。</p></div>}{jobs.map((job) => <div className="ai-config-card" key={job.id}><div><strong>{job.task}</strong><small>{job.id} · step {job.stepIndex} · v{job.version} · 尝试 {job.attemptCount}</small><small>{job.modelId ? `${job.modelId} · profile v${job.modelVersion} · ${job.allowedTools.length} 工具` : "确定性任务（无供应商派发）"} · provider {job.providerRoundCount} 轮 / tool {job.toolCallCount} 次</small><small title={compactJson(job.output ?? job.input)}>{job.errorMessage || compactJson(job.output ?? job.input)}</small></div><span className={`status ${statusClass(job.status)}`}>{statusLabels[job.status]}</span><div className="ai-card-actions">{canMutate && !job.workflowRunId && (job.status === "queued" || job.status === "running" || job.status === "paused") && <button type="button" className="row-action danger" disabled={Boolean(busyKey)} onClick={() => { if (window.confirm("确认取消这个 Agent 任务吗？")) void mutate(`cancel-${job.id}`, `/api/ai/agent-jobs/${encodeURIComponent(job.id)}/cancel`, { expectedVersion: job.version }, "Agent 任务已取消。"); }}>取消</button>}{canMutate && !job.workflowRunId && job.retryable && (job.status === "paused" || job.status === "failed") && <button type="button" className="row-action" disabled={Boolean(busyKey)} onClick={() => void mutate(`resume-${job.id}`, `/api/ai/agent-jobs/${encodeURIComponent(job.id)}/resume`, { expectedVersion: job.version }, "Agent 任务已安全恢复到队列。")}>恢复</button>}</div></div>)}</div>
       </article>
 
       <article className="panel ai-admin-card data-refresh-region" aria-busy={loading}>
-        <div className="section-header"><div><h3>我的多 Agent 工作流（{runs.length}）</h3><p>选择一项查看 DAG 节点和人工复核门禁。</p></div><span className="status status-gray">{runs.length} 条</span></div>
-        <div className="ai-config-list">{!loading && runs.length === 0 && <div className="empty-state"><strong>暂无工作流</strong><p>点击上方「＋ 创建 DAG 工作流」，建议先用 dry-run 验证拓扑。</p></div>}{runs.map((run) => <div className="ai-config-card" key={run.id}><div><strong>{run.name}</strong><small>{run.graph.nodes.length} 节点 · {run.dryRun ? "dry-run" : "正式编排"} · v{run.version}</small><small>{run.modelId ? `${run.modelId} · profile v${run.modelVersion} · ${run.allowedTools.length} 工具` : "dry-run（无供应商派发）"} · provider {run.providerRoundCount} 轮 / tool {run.toolCallCount} 次</small><small>{run.currentNodeKey ? `当前节点 ${run.currentNodeKey}` : run.errorMessage || run.updatedAt}</small></div><span className={`status ${statusClass(run.status)}`}>{statusLabels[run.status]}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => { setSelectedRunId(run.id); setReviewComment(""); void loadRunDetail(run.id); }}>详情</button>{canMutate && (run.status === "queued" || run.status === "running" || run.status === "waiting_review" || run.status === "paused") && <button type="button" className="row-action danger" disabled={Boolean(busyKey)} onClick={() => { if (window.confirm("确认取消整个工作流吗？运行中的子任务也会被取消。")) void mutate(`cancel-${run.id}`, `/api/ai/workflow-runs/${encodeURIComponent(run.id)}/cancel`, { expectedVersion: run.version }, "工作流已取消。"); }}>取消</button>}{canMutate && run.retryable && (run.status === "paused" || run.status === "failed") && <button type="button" className="row-action" disabled={Boolean(busyKey)} onClick={() => void mutate(`resume-${run.id}`, `/api/ai/workflow-runs/${encodeURIComponent(run.id)}/resume`, { expectedVersion: run.version }, "工作流及其当前子任务已安全恢复。")}>恢复</button>}</div></div>)}</div>
+        <div className="section-header"><div><h3>我的多 Agent 工作流</h3><p>选择一项查看 DAG 节点和人工复核门禁。</p></div><span className="status status-gray">{runs.length} 条</span></div>
+        <div className="ai-config-list">{!loading && runs.length === 0 && <div className="empty-state"><strong>暂无工作流</strong><p>建议先用 dry-run 验证 DAG 拓扑。</p></div>}{runs.map((run) => <div className="ai-config-card" key={run.id}><div><strong>{run.name}</strong><small>{run.graph.nodes.length} 节点 · {run.dryRun ? "dry-run" : "正式编排"} · v{run.version}</small><small>{run.modelId ? `${run.modelId} · profile v${run.modelVersion} · ${run.allowedTools.length} 工具` : "dry-run（无供应商派发）"} · provider {run.providerRoundCount} 轮 / tool {run.toolCallCount} 次</small><small>{run.currentNodeKey ? `当前节点 ${run.currentNodeKey}` : run.errorMessage || run.updatedAt}</small></div><span className={`status ${statusClass(run.status)}`}>{statusLabels[run.status]}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => { setSelectedRunId(run.id); setReviewComment(""); void loadRunDetail(run.id); }}>详情</button>{canMutate && (run.status === "queued" || run.status === "running" || run.status === "waiting_review" || run.status === "paused") && <button type="button" className="row-action danger" disabled={Boolean(busyKey)} onClick={() => { if (window.confirm("确认取消整个工作流吗？运行中的子任务也会被取消。")) void mutate(`cancel-${run.id}`, `/api/ai/workflow-runs/${encodeURIComponent(run.id)}/cancel`, { expectedVersion: run.version }, "工作流已取消。"); }}>取消</button>}{canMutate && run.retryable && (run.status === "paused" || run.status === "failed") && <button type="button" className="row-action" disabled={Boolean(busyKey)} onClick={() => void mutate(`resume-${run.id}`, `/api/ai/workflow-runs/${encodeURIComponent(run.id)}/resume`, { expectedVersion: run.version }, "工作流及其当前子任务已安全恢复。")}>恢复</button>}</div></div>)}</div>
       </article>
     </div>
 

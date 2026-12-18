@@ -222,7 +222,7 @@ def _dispatch(request, path=""):
             r"reports/[A-Za-z0-9_-]{1,160}/market-source-qualification": {"POST"},
             r"reports/[A-Za-z0-9_-]{1,160}/budget-preview": {"POST"},
             r"business-evidence": {"GET", "POST"},
-            r"business-evidence/[A-Za-z0-9_-]{1,160}": {"GET"},
+            r"business-evidence/[A-Za-z0-9_-]{1,160}": {"GET", "DELETE"},
             r"business-evidence/[A-Za-z0-9_-]{1,160}/mapping": {"GET"},
             r"business-evidence/[A-Za-z0-9_-]{1,160}/mapping-v2": {"GET"},
             r"business-evidence/[A-Za-z0-9_-]{1,160}/analysis": {"GET"},
@@ -239,7 +239,8 @@ def _dispatch(request, path=""):
             r"action-drafts": {"GET", "POST"},
             r"knowledge-base": {"GET", "POST", "DELETE"},
             r"reports": {"GET", "POST"},
-            r"reports/[A-Za-z0-9_-]{1,160}(?:/content)?": {"GET"},
+            r"reports/[A-Za-z0-9_-]{1,160}": {"GET", "DELETE"},
+            r"reports/[A-Za-z0-9_-]{1,160}/content": {"GET"},
             r"reports/[A-Za-z0-9_-]{1,160}/send": {"POST"},
             r"codex-guidance": {"GET", "POST"},
             r"prompt-settings": {"GET", "POST"},
@@ -578,6 +579,8 @@ def _dispatch(request, path=""):
                 fields(params, set())
                 return response(business_evidence.detail(parts[1], principal))
             fields(params, set())
+            if request.method == "DELETE" and len(parts) == 2:
+                return write(request, principal, lambda: (business_evidence.delete(parts[1], principal), 200))
             if len(parts) == 1:
                 return write(request, principal, lambda: (business_evidence.create(payload, principal), 200))
             if parts[-1] == "collect":
@@ -590,6 +593,8 @@ def _dispatch(request, path=""):
             if request.method == "GET":
                 return response(report_library.read(principal, params))
             fields(params, set())
+            if payload.get("action") == "delete":
+                return write(request, principal, lambda: (report_library.remove(payload, principal), 200))
             return write(request, principal, lambda: (report_library.save(payload, principal), 200))
         if root == "reports":
             if request.method == "GET":
@@ -600,6 +605,8 @@ def _dispatch(request, path=""):
                 fields(params, set())
                 return response(reports.detail(parts[1], principal))
             fields(params, set())
+            if request.method == "DELETE" and len(parts) == 2:
+                return write(request, principal, lambda: (reports.delete(parts[1], principal), 200))
             if len(parts) == 1:
                 return write(request, principal, lambda: (reports.create(payload, principal), 200), external=True)
             return write(request, principal, lambda: (reports.send(parts[1], payload, principal), 200), external=True)

@@ -9,6 +9,22 @@ from .policy import AiError, authorize_owner, canonical, current_principal, dige
 
 _ALIAS_STATUS = "report_alias"
 _ALIAS_PATH = "/internal/ai/report-create-alias/v1"
+_DELETED_REPORT_PREFIX = "deleted:report:"
+_ACTIVE_REPORT_STATUSES = {"queued", "running", "waiting_review"}
+
+
+def deleted_report_ids():
+    prefix_len = len(_DELETED_REPORT_PREFIX)
+    return {
+        entity_id[prefix_len:]
+        for entity_id in m.AiExecutionGuidance.objects.filter(
+            entity_id__startswith=_DELETED_REPORT_PREFIX
+        ).values_list("entity_id", flat=True)
+    }
+
+
+def _is_report_deleted(report_id):
+    return m.AiExecutionGuidance.objects.filter(pk=f"{_DELETED_REPORT_PREFIX}{report_id}").exists()
 
 
 def run_snapshot(row):
@@ -33,7 +49,10 @@ def mapping(row):
 
 def get(report_id, principal):
     current_principal(principal)
-    row = m.AiReportRun.objects.select_related("workflow").filter(pk=identifier(report_id)).first()
+    rid = identifier(report_id)
+    if _is_report_deleted(rid):
+        raise AiError("报告不存在", "not_found", 404)
+    row = m.AiReportRun.objects.select_related("workflow").filter(pk=rid).first()
     if not row:
         raise AiError("报告不存在", "not_found", 404)
     authorize_owner(row, principal)
@@ -43,7 +62,49 @@ def get(report_id, principal):
 
 def listing(params, principal):
     fields(params, {"page", "pageSize"})
-    return page(owned(m.AiReportRun.objects.select_related("workflow").all(), principal).order_by("-created_at", "id"), params, mapper=mapping)
+    qs = owned(m.AiReportRun.objects.select_related("workflow").all(), principal)
+    deleted = deleted_report_ids()
+    if deleted:
+        qs = qs.exclude(id__in=deleted)
+    return page(qs.order_by("-created_at", "id"), params, mapper=mapping)
+
+
+def delete(report_id, principal):
+    current_principal(principal, admin=True, write=True)
+    rid = identifier(report_id)
+    row = m.AiReportRun.objects.select_related("workflow").filter(pk=rid).first()
+    if not row:
+        raise AiError("报告不存在", "not_found", 404)
+    authorize_owner(row, principal)
+    authorize_owner(row.workflow, principal)
+    if _is_report_deleted(row.id):
+        return {"deleted": True, "id": row.id}
+    if row.workflow.status in _ACTIVE_REPORT_STATUSES:
+        raise AiError("运行中或待人工复核的报告不能删除，请先取消任务或完成复核后再删除", "conflict", 409)
+    with mutation(principal):
+        current_principal(principal, admin=True, write=True)
+        live = m.AiReportRun.objects.select_related("workflow").filter(pk=row.id).first()
+        if not live:
+            raise AiError("报告不存在", "not_found", 404)
+        authorize_owner(live, principal)
+        authorize_owner(live.workflow, principal)
+        if live.workflow.status in _ACTIVE_REPORT_STATUSES:
+            raise AiError("运行中或待人工复核的报告不能删除，请先取消任务或完成复核后再删除", "conflict", 409)
+        m.AiExecutionGuidance.objects.get_or_create(
+            entity_id=f"{_DELETED_REPORT_PREFIX}{live.id}",
+            defaults={
+                "snapshot_json": canonical({
+                    "deleted": True,
+                    "kind": "report",
+                    "targetId": live.id,
+                    "ownerEmail": live.owner_email,
+                    "actorEmail": principal.email.lower(),
+                    "status": live.workflow.status,
+                    "deletedAt": timezone.now().isoformat(),
+                })
+            },
+        )
+    return {"deleted": True, "id": row.id}
 
 
 def scope(value):

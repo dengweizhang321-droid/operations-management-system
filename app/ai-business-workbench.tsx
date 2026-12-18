@@ -73,9 +73,10 @@ function validatePreview(value: Preview) {
 function TextInput({ label, value, onChange, type = "text", maxLength = 100 }: { label: string; value: string; onChange: (value: string) => void; type?: string; maxLength?: number }) {
   return <label>{label}<input aria-label={label} required value={value} maxLength={maxLength} type={type} onChange={event => onChange(event.target.value)} /></label>;
 }
-async function api<T>(url: string, signal: AbortSignal, bodyJson?: string): Promise<T> {
+async function api<T>(url: string, signal: AbortSignal, bodyJson?: string, method?: "GET" | "POST" | "DELETE"): Promise<T> {
+  const resolvedMethod = method ?? (bodyJson === undefined ? "GET" : "POST");
   const { response, data } = await fetchBoundedJson({ url, signal, timeoutMs: 30000, maxBytes: 2*1024*1024,
-    init: { method: bodyJson === undefined ? "GET" : "POST", cache: "no-store", ...(bodyJson === undefined ? {} : { headers: { "content-type": "application/json" }, body: bodyJson }) } });
+    init: { method: resolvedMethod, cache: "no-store", ...(bodyJson === undefined ? {} : { headers: { "content-type": "application/json" }, body: bodyJson }) } });
   if (!response.ok) throw Object.assign(new Error(data && typeof data === "object" && "error" in data ? String(data.error) : `请求失败（${response.status}）`), { status: response.status });
   if (!data || typeof data !== "object") throw new Error("服务端回执无效，请核验同一次请求。");
   return data as T;
@@ -356,6 +357,36 @@ export default function AiBusinessWorkbench({ onReportCreated }: { onReportCreat
     } catch (error) { if (current()) setWriteError(message(error)+" 请刷新任务状态后再操作，控制请求不会自动重放。"); }
     finally { if (writeController.current === ctl) { writeController.current = null; if (live.current) setBusy(false); } }
   }
+  async function deleteEvidence(item: Pick<Item, "id" | "status" | "question">) {
+    if (item.status === "collecting" || writeController.current || pendingRef.current) return;
+    const label = item.question?.trim() || item.id;
+    if (!window.confirm(`确定删除历史证据任务「${label}」吗？\n删除后将从列表隐藏且不可恢复。`)) return;
+    const key = actor.current, ctl = new AbortController(); writeController.current = ctl; setBusy(true); setWriteError(""); setNotice("");
+    const current = () => live.current && writeController.current === ctl && actor.current === key && !ctl.signal.aborted;
+    try {
+      const identity = await api<{ principalKey: string }>("/api/ai/business-evidence?page=1&pageSize=1", ctl.signal);
+      if (!current()) return;
+      if (identity.principalKey !== key) { principal(identity.principalKey); return; }
+      await api<{ ok: boolean }>(`/api/ai/business-evidence/${encodeURIComponent(item.id)}`, ctl.signal, undefined, "DELETE");
+      if (current()) {
+        if (selectedRef.current === item.id) {
+          detailController.current?.abort();
+          selectedRef.current = "";
+          detailRef.current = null;
+          detailFailed.current = false;
+          setSelected("");
+          setDetail(null);
+          setReports([]);
+          setMoreReports(false);
+          setDetailError("");
+          updateMapping(emptyMapping());
+        }
+        void loadList(true);
+        setNotice("已删除历史证据任务。");
+      }
+    } catch (error) { if (current()) setWriteError(message(error)); }
+    finally { if (writeController.current === ctl) { writeController.current = null; if (live.current) setBusy(false); } }
+  }
   const locked = busy || Boolean(pending) || !ready;
   useLayoutEffect(() => { scopeLocked.current = locked; }, [locked]);
   function addScope(selection: NetshopOptionSelection) {
@@ -459,10 +490,10 @@ export default function AiBusinessWorkbench({ onReportCreated }: { onReportCreat
       <label className="bw-confirm"><input type="checkbox" checked={confirmed} disabled={locked || !preview.canCollect} onChange={event => setConfirmed(event.target.checked)} />我已核对精确范围与限制，确认采集以上全部来源</label><button disabled={locked || !confirmed || !preview.canCollect || preview.principalKey !== principalKey} onClick={() => create("evidence", preview.evidenceRequest, preview.request.question)}>确认范围并开始后台采集</button>
     </section>}
     <section aria-label="已有证据任务"><div className="bw-actions"><h4>已有证据任务</h4><button onClick={() => void loadList(true)}>刷新任务列表</button></div>{listError && <p role="alert" className="bw-error">{listError}</p>}
-      {visibleItems.map(item => <button className={`bw-task ${selected === item.id ? "bw-selected" : ""}`} key={item.id} onClick={() => choose(item.id)}><strong>{item.question || "未附分析问题"}</strong><span>{names[item.collection.status] ?? names[item.status] ?? item.status} · 来源 {item.completedSources ?? 0}/{item.sourceCount ?? 0} · {item.rowCount ?? 0} 行 · {(item.storedBytes/1024).toFixed(1)} KiB</span><small>{item.createdAt}</small></button>)}
+      {visibleItems.map(item => <div className={`bw-task-row ${selected === item.id ? "bw-selected" : ""}`} key={item.id}><button type="button" className="bw-task" onClick={() => choose(item.id)}><strong>{item.question || "未附分析问题"}</strong><span>{names[item.collection.status] ?? names[item.status] ?? item.status} · 来源 {item.completedSources ?? 0}/{item.sourceCount ?? 0} · {item.rowCount ?? 0} 行 · {(item.storedBytes/1024).toFixed(1)} KiB</span><small>{item.createdAt}</small></button><button type="button" className="bw-danger-btn" disabled={locked || item.status === "collecting"} title={item.status === "collecting" ? "采集中的任务受保护不可删除，请先取消采集" : "删除该历史证据任务"} onClick={() => void deleteEvidence(item)}>删除</button></div>)}
       {!visibleItems.length && !listError && <p>{listedPage === page ? "当前页暂无任务。" : "正在读取任务列表…"}</p>}<div className="bw-actions"><button disabled={page <= 1} onClick={() => setPage(p => p-1)}>上一页</button><span>第 {page} 页 · 共 {total} 项</span><button disabled={page*10 >= total} onClick={() => setPage(p => p+1)}>下一页</button></div>
     </section>
-    {selected && <section className="bw-card" aria-label="选中任务详情"><div className="bw-actions"><h4>任务详情</h4><button onClick={() => void loadDetail(selected, true)}>刷新选中任务</button></div>{detailError && <p role="alert" className="bw-error">{detailError}</p>}
+    {selected && <section className="bw-card" aria-label="选中任务详情"><div className="bw-actions"><h4>任务详情</h4><button type="button" onClick={() => void loadDetail(selected, true)}>刷新选中任务</button>{detail && detail.status !== "collecting" && <button type="button" className="bw-danger-btn" disabled={locked} onClick={() => void deleteEvidence(detail)}>删除历史任务</button>}</div>{detailError && <p role="alert" className="bw-error">{detailError}</p>}
       {!detail && !detailError && <p role="status">正在读取任务…</p>}{detail && <><p className="bw-question">{detail.plan.analysisRequest?.question || "此历史证据任务未保存分析问题。"}</p><p>{names[detail.collection.status] ?? detail.collection.status} · 版本 {detail.version} · {(detail.storedBytes/1024).toFixed(1)} KiB</p>{detail.collection.errorCode && <p role="alert">采集错误：{detail.collection.errorCode}；连续失败 {detail.collection.consecutiveFailures ?? 0} 次。请核验来源后恢复。</p>}
         <p>下列窗口是已安排的查询范围。分页采集完成不等于业务日期齐全，缺日期与缺字段仍须在分析中核验。</p>{detailV2 ? <><p>来源总数 {detail.plan.sourceCount} · 分页采集完成 {Object.values(detail.sources).filter(source => source.complete).length} · 已保存 {Object.values(detail.sources).reduce((sum, source) => sum+source.pageCount, 0)} 页 / {Object.values(detail.sources).reduce((sum, source) => sum+source.rowCount, 0)} 行</p><SourceDirectory key={`${principalKey}:${detail.id}:${detail.version}:${detail.plan.catalogDigest}`} detail={detail} /></> : <div className="bw-scroll"><table><thead><tr><th>来源</th><th>条件</th><th>已保存页数</th><th>行数</th><th>采集完整性</th></tr></thead><tbody>{detail.plan.sources!.map(source => { const progress = detail.sources[source.key]; return <tr key={source.key}><td>{source.domain}</td><td>{summary(source.query)}</td><td>{progress?.pageCount ?? 0}</td><td>{progress?.rowCount ?? 0}</td><td>{progress?.complete ? "分页采集完成" : "未完成核验"}</td></tr>; })}</tbody></table></div>}
         {detail.status === "collecting" && !detail.plan.collector && <p>此历史任务使用手动采集模式，不提供后台暂停或恢复。</p>}<div className="bw-actions">{detail.status === "collecting" && <>{detail.plan.collector && <button disabled={locked} onClick={() => void control(detail.collection.status === "paused" ? "resume" : "pause")}>{detail.collection.status === "paused" ? "恢复后台采集" : "暂停后台采集"}</button>}<button disabled={locked} onClick={() => void control("cancel")}>取消采集任务</button></>}</div>

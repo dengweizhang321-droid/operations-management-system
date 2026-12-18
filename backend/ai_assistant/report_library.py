@@ -204,6 +204,38 @@ def save(body, principal, *, candidate_publication=False):
     return {"item": snapshot(expected+1)}
 
 
+def remove(body, principal):
+    current_principal(principal, admin=True)
+    fields(body, {"action", "kind", "id", "expectedVersion"}, {"action", "kind", "id", "expectedVersion"})
+    if body["action"] != "delete" or body["kind"] not in DEFAULTS:
+        raise AiError("删除参数无效")
+    kind = body["kind"]
+    target_id = slug(body["id"])
+    expected = integer(body["expectedVersion"], "版本", 0)
+    with mutation(principal):
+        current_principal(principal, admin=True)
+        old = snapshot()
+        if old["version"] != expected:
+            raise AiError("资源库已更新，请重新加载后再删除", "version_conflict", 409)
+        config = old["config"]
+        items = config[kind]
+        index = next((i for i, value in enumerate(items) if value["id"] == target_id), None)
+        if index is None:
+            raise AiError("目标项不存在或已删除", "not_found", 404)
+        if kind == "templates":
+            ref = next((p for p in config["pipelines"] if p["templateId"] == target_id), None)
+            if ref:
+                raise AiError(f"该模板仍被流水线「{ref['name']}」引用，请先修改或删除对应流水线", "conflict", 409)
+        elif kind == "skills":
+            ref = next((p for p in config["pipelines"] if target_id in p["skillIds"]), None)
+            if ref:
+                raise AiError(f"该技能仍被流水线「{ref['name']}」引用，请先在对应流水线取消勾选", "conflict", 409)
+        items.pop(index)
+        config = validate(config)
+        m.AiLibraryRevision.objects.create(version=expected+1, config_json=canonical(config), created_by=principal.email.lower())
+    return {"item": snapshot(expected+1), "deletedId": target_id}
+
+
 def _allowed_domains(tools):
     allowed = prompt_settings.tool_domains(tools)
     if any(t["name"] in {"query_system_dataset", "describe_system_datasets", "get_system_dataset_records"} for t in tools):

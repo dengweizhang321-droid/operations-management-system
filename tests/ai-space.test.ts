@@ -681,7 +681,7 @@ test("AI Space routes and UI preserve role, private-object, and six-workspace co
   assert.match(gate, /"x-ai-generated": "true"/);
   assert.match(gate, /"x-ai-review-required": "true"/);
   assert.doesNotMatch(contentRoute, /object_key|objectKey/);
-  assert.match(moduleView, /\["agents", "space", "pipelines", "reports", "skills", "scheduled", "memory", "configuration", "management"\]/);
+  assert.match(moduleView, /\["agents", "space", "pipelines", "scheduled", "skills", "memory", "configuration", "management"\]/);
   assert.match(catalog, /ai: \{ defaultView: "assistant", views: \["assistant", "agents", "memory", "space", "management", "scheduled", "configuration", "reports", "skills", "pipelines"\] \}/);
   assert.match(worker, /wakeAiQueue\("space"\)/);
   assert.match(worker, /return \{ aiFiles: await aiFilesPending, aiEvidence, aiWorkflow, aiAgent, netshopProjection, imageCache, annotations, aiSpace, customerServiceAnalysis: await customerServiceAnalysisPending \}/);

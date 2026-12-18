@@ -51,12 +51,11 @@ test("navigation catalog preserves the twelve modules and task-oriented group or
   assert.deepEqual(
     getModuleSubNavItems("ai", { canManageAi: true }).map((item) => [item.view, item.label]),
     [
-      ["agents", "项目与任务"],
+      ["agents", "项目与确认卡"],
       ["space", "AI 空间"],
-      ["pipelines", "分析流水线"],
-      ["reports", "报告模板"],
-      ["skills", "技能库"],
+      ["pipelines", "经营报告"],
       ["scheduled", "定时任务"],
+      ["skills", "技能库"],
       ["memory", "个人记忆"],
       ["configuration", "口径与知识"],
       ["management", "AI 管理"],
