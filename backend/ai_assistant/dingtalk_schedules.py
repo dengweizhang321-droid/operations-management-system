@@ -283,7 +283,7 @@ def _admit_due_schedules(now):
     return admitted_denied
 
 
-def step(config_reader, sender, media_sender=None):
+def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seconds=0):
     """Called by the singleton Stream receiver; a slot is never replayed after dispatch."""
     if not config_reader()["enabled"]:
         return False
@@ -305,6 +305,23 @@ def step(config_reader, sender, media_sender=None):
                 for phase in DEFAULT_PHASES:
                     stage(run, phase, "not_required", "missed_window")
                 return True
+            if min_dispatch_interval_seconds > 0:
+                recent = (
+                    m.AiDingTalkScheduleRun.objects.filter(
+                        status__in=("sent", "failed", "unknown"),
+                        completed_at__isnull=False,
+                    )
+                    .order_by("-completed_at")
+                    .first()
+                )
+                if recent is not None:
+                    elapsed = (now - recent.completed_at).total_seconds()
+                    remaining_window = (run.scheduled_at + window - now).total_seconds()
+                    # Space back-to-back same-minute schedules politely so they do not
+                    # hit DingTalk API or the default model within the same second,
+                    # while never risking a missed-window cutoff.
+                    if 0 <= elapsed < min_dispatch_interval_seconds and remaining_window > min_dispatch_interval_seconds + 60:
+                        return False
             run.status = "running"
             run.save(update_fields=["status"])
         else:
@@ -385,7 +402,7 @@ def step(config_reader, sender, media_sender=None):
                 "modelId": bound_model.id,
                 "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
                 principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
-                scheduled_thinking_level=row.thinking_level, **analysis_args)
+                scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
             if row.thinking_level:
                 # Record requested + effective alongside the existing model
                 # config fingerprint; channel_guard keeps comparing against

@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from django.db import connection
 from django.utils import timezone
 from sales.auth import Principal
 from . import models as m, chat, dingtalk_format, transport
@@ -25,9 +26,16 @@ from .policy import (
 )
 
 ACTIVE = ("queued", "running", "ready", "sending")
+DINGTALK_REQUEST_BUDGET_SECONDS = 360
+DINGTALK_MAX_ACTIVE_QUEUE = 48
 _SUPPORTED_MSGTYPES = frozenset({"text", "audio", "picture", "file", "richText"})
 _CONFIRM_CMD_RE = re.compile(r"^(?:确认|同意|执行)\s*#?([23456789A-HJ-NP-Z]{4,6})$", re.I)
 _CANCEL_CMD_RE = re.compile(r"^(?:取消|驳回|拒绝)\s*#?([23456789A-HJ-NP-Z]{4,6})$", re.I)
+
+
+def _is_confirm_shortcut(prompt: str) -> bool:
+    stripped = (prompt or "").strip()
+    return bool(_CONFIRM_CMD_RE.match(stripped) or _CANCEL_CMD_RE.match(stripped))
 
 
 def opaque(value, name, maximum=160):
@@ -202,7 +210,7 @@ def accept(config, data):
         now_ms = int(timezone.now().timestamp() * 1000)
         if type(created) is not int or not now_ms - 600000 <= created <= now_ms + 60000:
             raise AiError("消息已过期或时间无效", "dingtalk_message_expired")
-        if (m.AiDingTalkReceipt.objects.filter(status__in=ACTIVE).count() >= 24 or
+        if (m.AiDingTalkReceipt.objects.filter(status__in=ACTIVE).count() >= DINGTALK_MAX_ACTIVE_QUEUE or
                 m.AiDingTalkReceipt.objects.filter(session__sender_id=sender, updated_at__gte=timezone.now()-timedelta(minutes=1)).count() >= 6):
             raise AiError("问数队列繁忙", "ai_chat_quota_exceeded", 429)
         session, _ = m.AiDingTalkSession.objects.get_or_create(pk=session_key, defaults={
@@ -510,7 +518,7 @@ def _step_authorized(
             chat_body["images"] = images
         if documents:
             chat_body["documents"] = documents
-        with transport.request_budget(260):
+        with transport.request_budget(DINGTALK_REQUEST_BUDGET_SECONDS):
             answer = chat.answer(
                 chat_body,
                 principal,
@@ -545,20 +553,56 @@ def _step_authorized(
     return True
 
 
-def step(config_reader, sender, *, media_sender=None, media_downloader=None, markdown_sender=None):
-    """One durable work item. Sender receives a trusted session and plain text."""
+def _claim_receipt(mode: str = "any"):
+    """Atomically claim one receipt under the AI mutation lock.
+
+    Modes:
+    - 'delivery': fast lane — prioritizes 'ready' replies, and also handles instant
+      `确认/取消 XXXX` shortcuts so they never wait behind slow AI analysis.
+    - 'work': AI analysis pool — claims one 'queued' receipt from a non-busy session
+      so different users/groups execute in parallel while each session stays serial.
+    - 'any': backward-compatible default ('ready' first, else 'queued').
+    """
+    if mode not in ("any", "delivery", "work"):
+        raise ValueError(f"Unsupported step mode: {mode}")
     with mutation():
-        row = m.AiDingTalkReceipt.objects.filter(status="ready").order_by("created_at").first()
-        if row is None:
-            busy = m.AiDingTalkReceipt.objects.filter(status__in=["running", "sending"]).values("session_id")
-            row = m.AiDingTalkReceipt.objects.filter(status="queued").exclude(session_id__in=busy).order_by("created_at").first()
+        qs = m.AiDingTalkReceipt.objects
+        if connection.vendor == "postgresql":
+            qs = qs.select_for_update(skip_locked=True)
+        row = None
+        if mode in ("any", "delivery"):
+            row = qs.filter(status="ready").order_by("created_at").first()
+            if row is not None:
+                row.status = "sending"
+                row.updated_at = timezone.now()
+                row.save(update_fields=["status", "updated_at"])
+                return row
+        busy = m.AiDingTalkReceipt.objects.filter(status__in=["running", "ready", "sending"]).values("session_id")
+        if mode == "delivery":
+            candidates = qs.filter(status="queued").exclude(session_id__in=busy).order_by("created_at")[:12]
+            row = next((item for item in candidates if _is_confirm_shortcut(item.prompt)), None)
             if row is None:
-                return False
+                return None
             row.status = "running"
-        else:
-            row.status = "sending"
-        row.updated_at = timezone.now()
-        row.save(update_fields=["status", "updated_at"])
+            row.updated_at = timezone.now()
+            row.save(update_fields=["status", "updated_at"])
+            return row
+        if mode in ("any", "work"):
+            row = qs.filter(status="queued").exclude(session_id__in=busy).order_by("created_at").first()
+            if row is None:
+                return None
+            row.status = "running"
+            row.updated_at = timezone.now()
+            row.save(update_fields=["status", "updated_at"])
+            return row
+        return None
+
+
+def step(config_reader, sender, *, media_sender=None, media_downloader=None, markdown_sender=None, mode="any"):
+    """One durable work item. Sender receives a trusted session and plain text."""
+    row = _claim_receipt(mode=mode)
+    if row is None:
+        return False
     session = row.session
     try:
         config = config_reader()

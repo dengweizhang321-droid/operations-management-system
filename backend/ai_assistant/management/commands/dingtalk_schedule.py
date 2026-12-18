@@ -24,7 +24,8 @@ class Command(BaseCommand):
                     dingtalk_schedules.step(reader,
                         lambda session, content, before_send=None: platform.send(reader, session, content, before_send=before_send),
                         lambda session, raw, name, kind, caption="", before_send=None:
-                            platform.send_media(reader, session, raw, name, kind, caption, before_send=before_send))
+                            platform.send_media(reader, session, raw, name, kind, caption, before_send=before_send),
+                        min_dispatch_interval_seconds=45)
             except AdmissionClosed:
                 pass  # Keep the original scheduled slot; no delivery was claimed.
             except (OperationalError, InterfaceError):

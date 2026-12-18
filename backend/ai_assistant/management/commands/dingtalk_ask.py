@@ -14,6 +14,9 @@ from ai_assistant import dingtalk as service, dingtalk_transport as platform, di
 from ai_assistant.policy import AiError, authority
 
 
+DINGTALK_AI_WORKERS = 4
+
+
 class Command(BaseCommand):
     help = "运行志高助手只读问数 Stream 接收器；--check 仅核验配置与现有身份"
 
@@ -119,8 +122,21 @@ class Command(BaseCommand):
             if stopping.is_set():
                 raise AiError("接收器正在停止", "access_denied", 403)
             return original_reader()
-        ingress = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ding-ingress")
-        worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ding-ai")
+        ingress = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ding-ingress")
+        fast_lane = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ding-deliver")
+        worker = ThreadPoolExecutor(max_workers=DINGTALK_AI_WORKERS, thread_name_prefix="ding-ai")
+        work_ready = asyncio.Event()
+        delivery_ready = asyncio.Event()
+        work_epoch = 0
+        delivery_epoch = 0
+        def signal_work():
+            nonlocal work_epoch
+            work_epoch += 1
+            work_ready.set()
+        def signal_delivery():
+            nonlocal delivery_epoch
+            delivery_epoch += 1
+            delivery_ready.set()
         def db_call(fn):
             close_old_connections()
             try:
@@ -131,7 +147,7 @@ class Command(BaseCommand):
         def admitted_call(fn):
             with protected_activity(background=True):
                 return db_call(fn)
-        def admitted_step():
+        def admitted_step(mode):
             try:
                 return admitted_call(
                     lambda: service.step(
@@ -143,6 +159,7 @@ class Command(BaseCommand):
                         markdown_sender=lambda session, title, md, image_bytes=None: platform.send_markdown(
                             reader, session, title, md, image_bytes=image_bytes
                         ),
+                        mode=mode,
                     )
                 )
             except AdmissionClosed:
@@ -152,16 +169,47 @@ class Command(BaseCommand):
             async def process(self, message):
                 command.ingress_event("callback_received")
                 try:
-                    return await loop.run_in_executor(ingress,
+                    status, label = await loop.run_in_executor(ingress,
                         lambda: admitted_call(lambda: command.accept_message(reader, message.data)))
+                    if status == 200 and label == "accepted":
+                        signal_work()
+                        signal_delivery()
+                    return status, label
                 except Exception:
                     command.ingress_event("callback_unavailable", stage="database_context",
                         reason="internal_error", retryable=True)
                     return 503, "unavailable"
-        async def work():
-            while True:
-                await loop.run_in_executor(worker, admitted_step)
-                await asyncio.sleep(0.5)
+        async def deliver_loop():
+            while not stopping.is_set():
+                seen = delivery_epoch
+                did_work = await loop.run_in_executor(fast_lane, admitted_step, "delivery")
+                if did_work:
+                    signal_work()
+                    await asyncio.sleep(0.05)
+                    continue
+                if delivery_epoch != seen:
+                    continue
+                delivery_ready.clear()
+                try:
+                    await asyncio.wait_for(delivery_ready.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+        async def work_slot(slot_index: int):
+            idle_timeout = 0.75 if slot_index == 0 else 1.5
+            while not stopping.is_set():
+                seen = work_epoch
+                did_work = await loop.run_in_executor(worker, admitted_step, "work")
+                if did_work:
+                    signal_delivery()
+                    await asyncio.sleep(0.05)
+                    continue
+                if work_epoch != seen:
+                    continue
+                work_ready.clear()
+                try:
+                    await asyncio.wait_for(work_ready.wait(), timeout=idle_timeout)
+                except asyncio.TimeoutError:
+                    pass
         async def listen():
             failures = 0
             while True:
@@ -203,17 +251,24 @@ class Command(BaseCommand):
                 # Preserve the existing inbound reconnect policy. Each attempt
                 # re-reads the bound enterprise credentials; schedules run elsewhere.
                 await asyncio.sleep(min(300, 2 ** min(failures, 8)))
-        tasks = [asyncio.create_task(work()), asyncio.create_task(listen())]
+        tasks = [
+            asyncio.create_task(deliver_loop()),
+            *(asyncio.create_task(work_slot(i)) for i in range(DINGTALK_AI_WORKERS)),
+            asyncio.create_task(listen()),
+        ]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
             stopping.set()
+            work_ready.set()
+            delivery_ready.set()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             # Hold the PostgreSQL singleton until all synchronous work is gone.
             # Cancelling an asyncio Future alone cannot stop its worker thread.
             ingress.shutdown(wait=True, cancel_futures=True)
+            fast_lane.shutdown(wait=True, cancel_futures=True)
             worker.shutdown(wait=True, cancel_futures=True)

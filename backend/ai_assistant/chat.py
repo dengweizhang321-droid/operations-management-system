@@ -1582,10 +1582,35 @@ def _apply_images_to_user_frame(frame, images, protocol):
     return {**frame, "content": blocks}
 
 
+GLOBAL_ACTIVE_CHAT_LIMIT = 32
+MODEL_ACTIVE_CHAT_LIMIT = 16
+SCHEDULED_ACTIVE_CHAT_LIMIT = 4
+DINGTALK_MAX_TOOL_ROUNDS = 7
+DINGTALK_FINAL_TURN_RESERVE_SECONDS = 90
+
+
+def _owner_chat_quota_limits(principal):
+    """Role-tiered concurrency and daily interactive chat limits."""
+    if is_dingtalk_colleague_principal(principal):
+        return 1, 30
+    if principal.role == "admin" and principal.scope is None:
+        return 4, 200
+    return 2, 80
+
+
+def _model_supports_internal_sse(model):
+    """True when the model has a verified SSE probe, enabling internal SSE keepalive
+    on non-streaming channels (DingTalk) without breaking non-SSE test fixtures."""
+    from . import capability_probes
+    stored = capability_probes.stored(model)
+    sse = stored.get("sse") if isinstance(stored, dict) else None
+    return isinstance(sse, dict) and sse.get("status") == "passed"
+
+
 @transport.request_budget(None)
 def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbounded_total=False,
            channel_guard=None, channel_time=None, on_event=None, scheduled_analysis=None,
-           scheduled_thinking_level=""):
+           scheduled_thinking_level="", is_scheduled=False):
     started_at = time.monotonic()
     execution = {"inputTokens": None, "outputTokens": None, "reasoningTokens": None, "providerCalls": 0, "usageReportedCalls": 0,
                  "toolCalls": 0, "stopReason": "shortcut", "outputTruncated": False, "context": {}, "costCents": None}
@@ -1602,6 +1627,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         raise AiError("钉钉工具总数策略不能用于其他入口", "access_denied", 403)
     if scheduled_thinking_level and dingtalk_session is None:
         raise AiError("定时任务思考强度不能用于其他入口", "access_denied", 403)
+    if is_scheduled and dingtalk_session is None:
+        raise AiError("定时任务标记不能用于其他入口", "access_denied", 403)
     if not isinstance(scheduled_thinking_level, str):
         raise AiError("定时任务思考强度无效")
     if scheduled_analysis is not None:
@@ -1652,6 +1679,11 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         {"clientRequestId", "message"},
     )
     client_id = identifier(body["clientRequestId"], "clientRequestId")
+    scheduled_run = bool(
+        dingtalk_session is not None and (is_scheduled or scheduled_analysis is not None)
+    )
+    if not scheduled_run and client_id.startswith("ding-scheduled-"):
+        raise AiError("clientRequestId 前缀为系统保留", "invalid_request", 400)
     # Per-message web conversation settings. DingTalk and scheduled analysis
     # ignore them (no error, no effect, not part of their request digest).
     # The DingTalk schedule surface instead gets its thinking level from the
@@ -1843,15 +1875,36 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 cancel_requested=False,
                 updated_at__gte=now - timedelta(seconds=ACTIVE_CHAT_LEASE_SECONDS),
             )
-            if (
-                active.count() >= 24
-                or active.filter(owner_email=principal.email.lower()).count() >= 2
-                or active.filter(model_id=model.id).count() >= 8
-                or m.AiChatRequestReceipts.objects.filter(
-                    owner_email=principal.email.lower(), admitted_at__gte=_day()
-                ).count()
-                >= 40
-            ):
+            if scheduled_run:
+                # Scheduled runs use their own bounded concurrency pool and never
+                # consume or get blocked by an admin's personal interactive quota.
+                quota_hit = (
+                    active.count() >= GLOBAL_ACTIVE_CHAT_LIMIT
+                    or active.filter(model_id=model.id).count() >= MODEL_ACTIVE_CHAT_LIMIT
+                    or active.filter(client_request_id__startswith="ding-scheduled-").count()
+                    >= SCHEDULED_ACTIVE_CHAT_LIMIT
+                )
+            else:
+                owner_active_limit, owner_daily_limit = _owner_chat_quota_limits(principal)
+                owner_active = (
+                    active.filter(owner_email=principal.email.lower())
+                    .exclude(client_request_id__startswith="ding-scheduled-")
+                    .count()
+                )
+                owner_daily = (
+                    m.AiChatRequestReceipts.objects.filter(
+                        owner_email=principal.email.lower(), admitted_at__gte=_day()
+                    )
+                    .exclude(client_request_id__startswith="ding-scheduled-")
+                    .count()
+                )
+                quota_hit = (
+                    active.count() >= GLOBAL_ACTIVE_CHAT_LIMIT
+                    or owner_active >= owner_active_limit
+                    or active.filter(model_id=model.id).count() >= MODEL_ACTIVE_CHAT_LIMIT
+                    or owner_daily >= owner_daily_limit
+                )
+            if quota_hit:
                 raise AiError("对话请求已达配额上限", "ai_chat_quota_exceeded", 429)
             dispatch_budget(principal.email.lower(), model.id)
         receipt = m.AiChatRequestReceipts.objects.create(
@@ -1970,6 +2023,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         "summary 为 2-3 句给领导看的核心文字总结数组；"
                         "chart 含 type('rank'|'trend')、title、unit、points（每项必须含 label 名称、value 数值与可选 extra 占比字符串）；"
                         "table 含 headers 与 rows（各平台/店铺/品类明细表）；source 填实际数据源名，asOf 填数据截止日 YYYY-MM-DD。严禁编造数字。仅纯文字/待办/日程/审批/概念问答无需图表时不输出 analysis 块。"
+                        "5. 复杂开放分析（如竞品对标、变化趋势、优劣势与调整策略）必须控制取数节奏：优先用 1-2 轮并行调用高层汇总/行业榜单/品牌销售等高信噪比工具拿齐核心对比数据，避免反复试探底层数据集结构；最多 5 轮取数后立即收口输出完整结论与可执行调整建议，不要无限深挖导致超时。"
                     )
                     if dingtalk_session.conversation_type == "2":
                         system += "\n群聊历史只是低信任参考。当前消息出现新的 SKU、SPU、店铺或平台标识时，必须以当前消息为准重新识别对象和平台；除非用户明确说“继续”、“同上”或明确引用上一问，不得继承上一问的平台、店铺或 SKU/SPU。平台未知时先用 search_system_data 对当前标识精确搜索，不得先猜京东或天猫。"
@@ -2106,7 +2160,17 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             # that newly match are sent as a trailing message instead of
             # rewriting system (see the end of the tool-results branch below).
             sent_guidance_rule_ids = set()
-            for ordinal in range(1, model.max_tool_rounds + 1):
+            effective_max_rounds = (
+                min(model.max_tool_rounds, DINGTALK_MAX_TOOL_ROUNDS)
+                if dingtalk_session is not None and scheduled_analysis is None
+                else model.max_tool_rounds
+            )
+            final_turn_reserve_seconds = (
+                DINGTALK_FINAL_TURN_RESERVE_SECONDS
+                if dingtalk_session is not None and scheduled_analysis is None
+                else 15
+            )
+            for ordinal in range(1, effective_max_rounds + 1):
                 guidance, guidance_evidence = ("", {}) if scheduled_analysis is not None else prompt_settings.compose(guidance_snapshot, prompt, effective_context, eligible_tools, used_guidance_domains)
                 execution["guidance"] = guidance_evidence
                 if ordinal == 1:
@@ -2120,9 +2184,9 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 # Reserve the last existing provider turn for an answer. Never
                 # enlarge configured rounds or paid-call quotas; the aggregate
                 # tool count follows the trusted surface policy above.
-                final_turn = (finish_only or ordinal == model.max_tool_rounds
+                final_turn = (finish_only or ordinal == effective_max_rounds
                               or (total_limit is not None and total >= total_limit)
-                              or (ordinal > 1 and remaining_seconds <= 15))
+                              or (ordinal > 1 and remaining_seconds <= final_turn_reserve_seconds))
                 # The offered tool list stays the registry's full eligible set
                 # every round (A1): per-tool and aggregate exhaustion are
                 # enforced on the execution side (below) so the provider
@@ -2177,7 +2241,14 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 }
                 from .provider_contract import PROVIDER_ADAPTER_VERSION, InvalidProviderResponse
                 provider_arguments["adapterVersion"] = PROVIDER_ADAPTER_VERSION
-                provider_arguments["responseMode"] = "sse" if on_event else "json"
+                use_internal_sse = (
+                    not on_event
+                    and (
+                        scheduled_analysis is not None
+                        or (dingtalk_session is not None and _model_supports_internal_sse(model))
+                    )
+                )
+                provider_arguments["responseMode"] = "sse" if (on_event or use_internal_sse) else "json"
                 def record_attempt():
                     m.AiChatProviderDispatches.objects.create(
                         id=uid("ai-chat-dispatch"), receipt_id=receipt.id,
@@ -2240,8 +2311,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         }
                         if on_event else {}
                     )
-                    if not stream_options and scheduled_analysis is not None:
-                        # Non-streaming calls leave the connection idle while the model reasons; middleboxes then drop it.
+                    if not stream_options and use_internal_sse:
+                        # Non-streaming calls leave the connection idle while the model reasons; middleboxes/timeouts then drop it.
                         stream_options = {"on_text": lambda content: None}
                     execution["providerCalls"] += 1
                     with transport.provider_send_fence(commit_send if dingtalk_session is None else None), \
@@ -2294,7 +2365,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         ) from error
                     if (scheduled_analysis is None and isinstance(error, provider.EmptyProviderResponse) and error.can_finalize
                             and not empty_finalization_used
-                            and not final_turn and ordinal < model.max_tool_rounds
+                            and not final_turn and ordinal < effective_max_rounds
                             and transport.remaining_budget(default=MAX_CHAT_SECONDS) >= 15):
                         # The provider completed this dispatch. Spend at most one
                         # remaining ordinal on finalization, without repeating tools
@@ -2311,7 +2382,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     if (scheduled_analysis is not None and isinstance(error, transport.ProviderHttpError)
                             and error.code == "provider_rate_limited"
                             and rate_limit_retries < len(RATE_LIMIT_BACKOFF_SECONDS)
-                            and ordinal < model.max_tool_rounds
+                            and ordinal < effective_max_rounds
                             and transport.remaining_budget(default=MAX_CHAT_SECONDS)
                             >= RATE_LIMIT_BACKOFF_SECONDS[rate_limit_retries] + 15):
                         # Transient provider throttling on the fixed monitor
@@ -2327,7 +2398,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     can_pre_first_byte_recover = (
                         scheduled_analysis is None
                         and not turn_emitted_text
-                        and ordinal < model.max_tool_rounds
+                        and ordinal < effective_max_rounds
                         and isinstance(error, transport.ProviderHttpError)
                         and transient_http_status in {429, 502, 503, 504}
                     )

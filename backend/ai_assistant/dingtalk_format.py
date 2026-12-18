@@ -19,6 +19,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import threading
 from typing import Any
 import zlib
 
@@ -28,6 +29,9 @@ MAC_CHROME_BIN = os.environ.get(
     "TERUISI_DINGTALK_CHROME",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 )
+_CHROME_RENDER_MAX_CONCURRENCY = 2
+_CHROME_RENDER_SEMAPHORE = threading.BoundedSemaphore(_CHROME_RENDER_MAX_CONCURRENCY)
+_CHROME_RENDER_ACQUIRE_TIMEOUT_SECONDS = 25.0
 
 _ANALYSIS_FENCE_RE = re.compile(r"```analysis\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
@@ -1367,28 +1371,33 @@ def render_executive_chart_png(title: str, analysis: dict[str, Any] | None) -> b
     # Render onto a generous tall viewport so wrapped titles/tables NEVER clip,
     # then auto-crop tightly from top-left (0,0) to exact card bottom + 20px margin (40px @ 2x).
     canvas_h = max(est_h + 600, 2200)
-    with tempfile.TemporaryDirectory(prefix="teruisi-dt-chart-") as tmpdir:
-        html_path = Path(tmpdir) / "card.html"
-        png_path = Path(tmpdir) / "card.png"
-        html_path.write_text(html_str, encoding="utf-8")
-        proc = subprocess.run(
-            [
-                MAC_CHROME_BIN,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--hide-scrollbars",
-                "--force-device-scale-factor=2",
-                f"--window-size=960,{canvas_h}",
-                f"--screenshot={png_path}",
-                html_path.as_uri(),
-            ],
-            capture_output=True,
-            timeout=18,
-            check=False,
-        )
-        if proc.returncode == 0 and png_path.is_file():
-            raw = _crop_png_bottom_bytes(png_path.read_bytes(), pad_px=40)
-            if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) <= 6 * 1024 * 1024:
-                return raw
+    if not _CHROME_RENDER_SEMAPHORE.acquire(timeout=_CHROME_RENDER_ACQUIRE_TIMEOUT_SECONDS):
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="teruisi-dt-chart-") as tmpdir:
+            html_path = Path(tmpdir) / "card.html"
+            png_path = Path(tmpdir) / "card.png"
+            html_path.write_text(html_str, encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    MAC_CHROME_BIN,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--hide-scrollbars",
+                    "--force-device-scale-factor=2",
+                    f"--window-size=960,{canvas_h}",
+                    f"--screenshot={png_path}",
+                    html_path.as_uri(),
+                ],
+                capture_output=True,
+                timeout=18,
+                check=False,
+            )
+            if proc.returncode == 0 and png_path.is_file():
+                raw = _crop_png_bottom_bytes(png_path.read_bytes(), pad_px=40)
+                if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) <= 6 * 1024 * 1024:
+                    return raw
+    finally:
+        _CHROME_RENDER_SEMAPHORE.release()
     return None
