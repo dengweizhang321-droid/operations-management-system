@@ -537,6 +537,8 @@ REQUIRED_BI_INVENTORY_COLUMNS = {
         "auto_replenishment", "inventory_alert", "allow_negative_inventory",
         "warehouse_mapping_json", "warehouse_mapping_updated_by",
         "warehouse_mapping_updated_at",
+        "guangdong_category_rules_json", "guangdong_category_rules_updated_by",
+        "guangdong_category_rules_updated_at",
     },
 }
 REQUIRED_INVENTORY_COLUMNS = {

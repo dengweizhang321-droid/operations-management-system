@@ -105,6 +105,21 @@ def suppliers(request):
         return _error(error, "供应商周期操作失败")
 
 
+@require_http_methods(["GET", "PATCH"])
+def category_rules(request):
+    try:
+        principal = _principal(request, READ_ROLES if request.method == "GET" else WRITE_ROLES)
+        _unknown(request, set(), "补充品类规则")
+        if request.method == "GET":
+            return _read(service.list_category_rules)
+        payload = _body(request)
+        if payload.get("action") != "category_rules":
+            raise InventoryApiError("品类规则操作无效")
+        return _replay_write(request, principal, lambda: (service.mutate(payload, principal.email), 200))
+    except Exception as error:
+        return _error(error, "补充品类规则操作失败")
+
+
 @require_http_methods(["PATCH"])
 def items(request):
     try:

@@ -405,3 +405,110 @@ class GuangdongTests(TestCase):
         item = gd.monitor(self.principal, {})["items"][0]
         self.assertEqual(item["outbound30dQuantity"], 30)
         self.assertEqual(item["turnoverDays"], 100)
+
+    def test_watchlist_accepts_jackyun_name_and_blocks_ambiguous_duplicates(self):
+        ErpProductMaster.objects.create(product_code="LX-001", product_name="通用滤芯A", specification="20寸", brand="", category="滤芯", supplier="供应商甲", source_row_number=2, last_import_batch_id="test", created_at="", updated_at="")
+        ErpProductMaster.objects.create(product_code="DUP-1", product_name="重名配件", specification="规格1", brand="", category="配件", supplier="供应商甲", source_row_number=3, last_import_batch_id="test", created_at="", updated_at="")
+        ErpProductMaster.objects.create(product_code="DUP-2", product_name="重名配件", specification="规格2", brand="", category="配件", supplier="供应商甲", source_row_number=4, last_import_batch_id="test", created_at="", updated_at="")
+
+        # Preview by productName, productInput (code + name), and code fallback to name
+        by_name = gd.preview([{"productName": "通用滤芯A", "active": True, "notes": "按名录入"}])
+        self.assertTrue(by_name["valid"], by_name["errors"])
+        self.assertEqual(by_name["items"][0]["productCode"], "LX-001")
+        self.assertEqual(by_name["items"][0]["matchedBy"], "productName")
+        self.assertEqual(by_name["items"][0]["productName"], "通用滤芯A")
+
+        # Committing with resolved productCode matches the exact same contentHash
+        committed = gd.mutate({
+            "action": "import",
+            "rows": [{"productCode": "LX-001", "active": True, "notes": "按名录入"}],
+            "version": by_name["version"],
+            "contentHash": by_name["contentHash"],
+            "source": "test",
+        }, self.principal.email)
+        self.assertEqual(committed["status"], "saved")
+        self.assertTrue(GuangdongMonitorItem.objects.filter(product_code="LX-001").exists())
+
+        mixed = gd.preview([
+            {"productInput": "00123", "active": True, "notes": ""},
+            {"productInput": "通用滤芯A", "active": True, "notes": "按名录入"},
+        ])
+        self.assertTrue(mixed["valid"], mixed["errors"])
+        self.assertEqual({item["productCode"]: item["matchedBy"] for item in mixed["items"]}, {"00123": "productCode", "LX-001": "productName"})
+
+        # Ambiguous duplicate Jackyun name fails closed with candidate codes
+        ambiguous = gd.preview([{"productInput": "重名配件", "active": True, "notes": ""}])
+        self.assertFalse(ambiguous["valid"])
+        self.assertEqual(len(ambiguous["errors"]), 1)
+        self.assertIn("DUP-1", ambiguous["errors"][0]["error"])
+        self.assertIn("DUP-2", ambiguous["errors"][0]["error"])
+        self.assertEqual([c["productCode"] for c in ambiguous["errors"][0]["candidates"]], ["DUP-1", "DUP-2"])
+
+        # Mismatched code + name in 4-column input fails closed
+        mismatch = gd.preview([{"productCode": "LX-001", "productName": "测试产品00123", "active": True, "notes": ""}])
+        self.assertFalse(mismatch["valid"])
+        self.assertIn("不一致", mismatch["errors"][0]["error"])
+
+    def test_category_rules_keep_configured_categories_under_brand_filter(self):
+        ErpProductMaster.objects.filter(product_code="00123").update(brand="志高", category="直饮机")
+        ErpProductMaster.objects.create(product_code="LX-001", product_name="20寸滤芯", specification="20寸", brand="", category="滤芯", supplier="供应商甲", source_row_number=2, last_import_batch_id="test", created_at="", updated_at="")
+        ErpProductMaster.objects.create(product_code="PJ-001", product_name="接头配件", specification="通用", brand="通用品牌", category="配件", supplier="供应商甲", source_row_number=3, last_import_batch_id="test", created_at="", updated_at="")
+        ErpProductMaster.objects.create(product_code="OT-001", product_name="他牌机器", specification="10L", brand="其他品牌", category="开水器", supplier="供应商甲", source_row_number=4, last_import_batch_id="test", created_at="", updated_at="")
+        self.save_rows([{"productCode": code} for code in ("00123", "LX-001", "PJ-001", "OT-001")])
+
+        with patch.object(gd, "_sales_query", return_value=self.sales()):
+            before = gd.monitor(self.principal, {"brands": ["志高"]})
+        self.assertEqual([row["productCode"] for row in before["items"]], ["00123"])
+        self.assertEqual(before["categoryRules"]["supplementCategories"], [])
+        self.assertEqual(before["categoryRules"]["appliedCount"], 0)
+
+        rules_before = gd.list_category_rules()
+        self.assertIn("滤芯", rules_before["availableCategories"])
+        self.assertIn("配件", rules_before["availableCategories"])
+
+        saved = gd.mutate({
+            "action": "category_rules",
+            "supplementCategories": ["配件", "滤芯", "配件"],
+            "version": rules_before["version"],
+        }, self.principal.email)
+        self.assertEqual(saved["status"], "saved")
+        self.assertEqual(saved["summary"]["supplementCategories"], ["滤芯", "配件"])
+        # Idempotent replay
+        unchanged = gd.mutate({
+            "action": "category_rules",
+            "supplementCategories": ["滤芯", "配件"],
+            "version": saved["version"],
+        }, self.principal.email)
+        self.assertEqual(unchanged["status"], "unchanged")
+        # Version conflict
+        with self.assertRaises(InventoryApiError) as caught:
+            gd.mutate({"action": "category_rules", "supplementCategories": ["滤芯"], "version": rules_before["version"]}, self.principal.email)
+        self.assertEqual(caught.exception.status, 409)
+
+        with patch.object(gd, "_sales_query", return_value=self.sales()):
+            after = gd.monitor(self.principal, {"brands": ["志高"]})
+            only_filter = gd.monitor(self.principal, {"brands": ["志高"], "categories": ["滤芯"]})
+        self.assertEqual({row["productCode"] for row in after["items"]}, {"00123", "LX-001", "PJ-001"})
+        self.assertEqual(after["categoryRules"]["supplementCategories"], ["滤芯", "配件"])
+        self.assertEqual(after["categoryRules"]["appliedCount"], 2)
+        self.assertTrue(any("补充品类规则已启用" in text for text in after["disclosures"]))
+        self.assertEqual([row["productCode"] for row in only_filter["items"]], ["LX-001"])
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_signed_http_category_rules_and_permissions(self):
+        base = "/api/inventory/guangdong-monitor/category-rules"
+        res = self.client.get(base, headers=signed_headers(base))
+        self.assertEqual(res.status_code, 200, res.content)
+        version = res.json()["version"]
+        body = json.dumps({"action": "category_rules", "supplementCategories": ["滤芯"], "version": version})
+        headers = signed_headers(base, method="PATCH", body=body, request_id="gd-cat-rule-1")
+        first = self.client.patch(base, data=body, content_type="application/json", headers=headers)
+        self.assertEqual(first.status_code, 200, first.content)
+        self.assertEqual(first.json()["summary"]["supplementCategories"], ["滤芯"])
+        replay = self.client.patch(base, data=body, content_type="application/json", headers=headers)
+        self.assertEqual(replay.status_code, 200, replay.content)
+        self.assertEqual(replay["X-Teruisi-Write-Replay"], "1")
+        factory = RequestFactory()
+        viewer = Principal(email="viewer@example.invalid", display_name="Test", role="viewer", scope=None)
+        with patch("inventory.views.verify_principal", return_value=viewer):
+            self.assertEqual(views.category_rules(factory.patch(base, data=body, content_type="application/json")).status_code, 403)

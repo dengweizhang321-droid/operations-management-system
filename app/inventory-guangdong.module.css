@@ -43,6 +43,20 @@ p.warning { padding: 12px 16px; background: #fff7ed; color: #9a3412; }
 .root textarea { display: block; width: 100%; margin-top: 8px; resize: vertical; }
 .root input[type="number"] { width: 115px; }
 .preview { border: 1px solid var(--color-brand-border); padding: 18px; border-radius: 10px; background: var(--color-brand-soft); }
+.previewError { display: grid; gap: 6px; margin-bottom: 8px; }
+.previewError p { margin: 0; color: #b91c1c; }
+.candidateList { display: flex; flex-wrap: wrap; gap: 6px; }
+.ruleBanner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border: 1px solid var(--color-brand-border); border-radius: 10px; background: var(--color-brand-soft); color: var(--color-text-secondary); font-size: 13px; }
+.ruleBanner strong { color: var(--color-text-primary); }
+.ruleSection { display: grid; gap: 10px; }
+.ruleChipList { display: flex; flex-wrap: wrap; gap: 8px; }
+.ruleChip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--color-brand-border); background: var(--color-brand-soft); color: var(--color-text-primary); font-size: 13px; }
+.ruleChip button { border: none; background: transparent; color: var(--color-text-secondary); cursor: pointer; padding: 0 2px; font-size: 15px; line-height: 1; }
+.ruleChip button:hover { color: #b91c1c; }
+.ruleOptionGrid { display: flex; flex-wrap: wrap; gap: 8px; max-height: 220px; overflow: auto; padding: 2px; }
+.ruleOption { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--color-border-default); background: var(--color-bg-surface); color: var(--color-text-secondary); font-size: 13px; cursor: pointer; }
+.ruleOption:hover:not(:disabled) { border-color: var(--color-brand-border); color: var(--color-text-primary); }
+.ruleOptionSelected { border-color: var(--color-brand-border); background: var(--color-brand-soft); color: var(--color-text-primary); font-weight: 600; }
 .searchResults { display: grid; gap: 8px; max-height: 220px; overflow: auto; margin: 12px 0; }
 @media (max-width: 900px) { .distribution { grid-template-columns: repeat(2, minmax(0, 1fr)); } .editorGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .reasonField { grid-column: span 1; } }
 @media (max-width: 540px) { .distribution, .editorGrid { grid-template-columns: 1fr; } }
