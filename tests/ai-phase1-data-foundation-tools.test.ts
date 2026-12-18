@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import type { AppPrincipal } from "../lib/auth/authorization";
@@ -11,7 +12,7 @@ registerHooks({
   },
 });
 
-const { getToolsForPrincipal } = await import("../lib/ai/tool-registry");
+const { aiToolRegistry, getToolsForPrincipal } = await import("../lib/ai/tool-registry");
 
 const admin: AppPrincipal = {
   email: "admin@example.invalid",
@@ -51,4 +52,21 @@ test("request_codex_domain_dataset is restricted to unscoped admin on pi_agent o
   assert.equal(piAnalyst.has("request_codex_domain_dataset"), false);
   const chatAdmin = new Set(getToolsForPrincipal(admin, "ai_chat").map((e) => e.name));
   assert.equal(chatAdmin.has("request_codex_domain_dataset"), false);
+});
+
+test("every dataset request_codex_domain_dataset offers is readable on pi_agent by the admin it is offered to", () => {
+  const read = (name: string) => readFileSync(new URL(`../backend/ai_assistant/${name}`, import.meta.url), "utf8");
+  const entry = aiToolRegistry.find((e) => e.name === "request_codex_domain_dataset")!;
+  const offered = (entry.inputSchema.properties as Record<string, { enum?: string[] }>).dataset.enum!;
+  const accepted = [...read("codex_domain_datasets.py").matchAll(/^ {4}"([a-z_]+)": \{"domain"/gm)].map((m) => m[1]);
+  assert.deepEqual([...offered].sort(), accepted.sort());
+  const sources = new Map([...read("datasets.py").matchAll(/^ {4}"([a-z_]+)": \("([a-z_]+)", /gm)].map((m) => [m[1], m[2]]));
+  const visible = new Set(getToolsForPrincipal(admin, "pi_agent").map((e) => e.name));
+  assert.equal(visible.has("get_data_freshness"), true);
+  for (const dataset of offered) {
+    const tool = sources.get(dataset);
+    assert.ok(tool && visible.has(tool), `${dataset} is offered but its source ${tool} is not open on pi_agent`);
+  }
+  const scoped: AppPrincipal = { ...admin, scope: { warehouses: [], channels: [], platforms: ["京东"] } };
+  assert.ok(!getToolsForPrincipal(scoped, "pi_agent").some((e) => ["request_codex_domain_dataset", "get_finance_page_data"].includes(e.name)));
 });

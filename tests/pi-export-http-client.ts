@@ -6,13 +6,17 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier === "cloudflare:workers") return { url: "data:text/javascript,export const env={};", shortCircuit: true };
   return nextResolve(specifier, context);
 } });
-const { aiToolRegistry, executeRegisteredToolCall } = await import("../lib/ai/tool-registry");
+const { aiToolRegistry, executeRegisteredToolCall, getToolsForPrincipal } = await import("../lib/ai/tool-registry");
 const { requestDjangoAi } = await import("../lib/django/ai-service");
 
 for await (const line of createInterface({ input: process.stdin })) {
   try {
     const command = JSON.parse(line);
-    if (command.mode === "consumer") {
+    if (command.mode === "catalog") {
+      // Same projection as the signed edge: no handler, no shortDescription.
+      const entries = getToolsForPrincipal(command.principal, command.surface).map(entry => ({ ...entry, handler: undefined, shortDescription: undefined }));
+      process.stdout.write(JSON.stringify({ ok: true, entries }) + "\n");
+    } else if (command.mode === "consumer") {
       const result = await requestDjangoAi(command.principal, {
         path: "/api/ai/consumer", method: "POST", service: command.service ?? "writer", payload: command.payload,
       }, { requestId: command.requestId, fetchImpl: command.tamperSignature ? async (url, init) => {

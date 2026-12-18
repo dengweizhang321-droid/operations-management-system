@@ -1075,7 +1075,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: chatDataRoles,
     scopePolicy: "unscoped_only",
-    execution: dingTalkReadOnlyExecution,
+    execution: piReadOnly(dingTalkReadOnlyExecution),
     handler: (args, context) => callOperationsTool("list_replenishment_plans", args, context.principal, { signal: context.signal }),
   },
   {
@@ -1178,7 +1178,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: chatDataRoles,
     scopePolicy: "unscoped_only",
-    execution: dingTalkReadOnlyExecution,
+    execution: piReadOnly(dingTalkReadOnlyExecution),
     handler: (args, context) => callMarketTool("get_market_overview", args, context.principal, { signal: context.signal }),
   },
   {
@@ -1201,7 +1201,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: chatDataRoles,
     scopePolicy: "unscoped_only",
-    execution: dingTalkReadOnlyExecution,
+    execution: piReadOnly(dingTalkReadOnlyExecution),
     handler: (args, context) => callMarketTool("get_market_sku_trend", args, context.principal, { signal: context.signal }),
   },
   {
@@ -1226,7 +1226,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: chatDataRoles,
     scopePolicy: "unscoped_only",
-    execution: dingTalkReadOnlyExecution,
+    execution: piReadOnly(dingTalkReadOnlyExecution),
     handler: (args, context) => callMarketTool("get_market_brand_analysis", args, context.principal, { signal: context.signal }),
   },
   {
@@ -1251,7 +1251,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: chatDataRoles,
     scopePolicy: "unscoped_only",
-    execution: dingTalkReadOnlyExecution,
+    execution: piReadOnly(dingTalkReadOnlyExecution),
     handler: (args, context) => callMarketTool("get_market_price_band_analysis", args, context.principal, { signal: context.signal }),
   },
   {
@@ -1638,7 +1638,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "unscoped_only",
-    execution: { ...dingTalkReadOnlyExecution, maxCallsPerRequest: 2 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, maxCallsPerRequest: 2 }),
     handler: (args, context) => args.view === "targets"
       ? listFinanceTargetsPageData(pageToolArguments(args), context)
       : getFinanceAnalysisPageData(pageToolArguments(args), context),
