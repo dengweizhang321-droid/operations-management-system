@@ -36,8 +36,11 @@ export default function JdLogisticsCwarehouseView({ currentUser, fileSnapshot = 
     if (next === tab) return;
     writeJdLogisticsLocation({ jdTab: next }); setTab(next);
   };
-  return <><div className="subnav outlet-subnav" role="tablist" aria-label="京东入仓监控工作区">{([ ["monitor", "库存监控"], ...(fileSnapshot ? [] : [["self_operated", "自营入仓"]] as const), ["mappings", "商品对照"], ["flows", "库存流水"], ["transfers", "调拨核对"] ] as const).map(([key, label]) => <button type="button" key={key} role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => select(key)}>{label}</button>)}</div>
-    {tab === "monitor" ? <CwarehouseMonitor currentUser={currentUser} fileSnapshot={fileSnapshot} fileCycleDays={fileCycleDays} fileCycleOptions={fileCycleOptions} onFileCycleChange={onFileCycleChange} /> : tab === "self_operated" ? <JdSelfOperatedView key={JSON.stringify(currentUser)} currentUser={currentUser} /> : <JdLogisticsView key={`${JSON.stringify(currentUser)}:${tab}`} currentUser={currentUser} fixedTab={tab} fileSnapshot={fileSnapshot} />}</>;
+  // POP 与自营来源互不相干，各自成一个子版块；离线快照只含 POP。
+  const sections = !fileSnapshot && <div className="subnav outlet-subnav" role="tablist" aria-label="京东入仓监控板块"><button type="button" role="tab" aria-selected={tab !== "self_operated"} className={tab !== "self_operated" ? "active" : ""} onClick={() => { if (tab === "self_operated") select("monitor"); }}>POP入仓</button><button type="button" role="tab" aria-selected={tab === "self_operated"} className={tab === "self_operated" ? "active" : ""} onClick={() => select("self_operated")}>自营入仓</button></div>;
+  if (tab === "self_operated" && !fileSnapshot) return <>{sections}<JdSelfOperatedView key={JSON.stringify(currentUser)} currentUser={currentUser} /></>;
+  return <>{sections}<div className="subnav outlet-subnav" role="tablist" aria-label="京东入仓监控工作区">{([ ["monitor", "库存监控"], ["mappings", "商品对照"], ["flows", "库存流水"], ["transfers", "调拨核对"] ] as const).map(([key, label]) => <button type="button" key={key} role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => select(key)}>{label}</button>)}</div>
+    {tab === "monitor" || tab === "self_operated" ? <CwarehouseMonitor currentUser={currentUser} fileSnapshot={fileSnapshot} fileCycleDays={fileCycleDays} fileCycleOptions={fileCycleOptions} onFileCycleChange={onFileCycleChange} /> : <JdLogisticsView key={`${JSON.stringify(currentUser)}:${tab}`} currentUser={currentUser} fixedTab={tab} fileSnapshot={fileSnapshot} />}</>;
 }
 
 function CwarehouseMonitor({ currentUser, fileSnapshot = false, fileCycleDays, fileCycleOptions, onFileCycleChange }: { currentUser: CurrentUser | null } & JdInventoryFileCycleProps) {
