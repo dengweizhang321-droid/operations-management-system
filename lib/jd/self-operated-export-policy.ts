@@ -8,21 +8,54 @@ export const JD_SELF_OPERATED_DETAIL_URL =
 export const JD_SELF_OPERATED_MY_REPORT_URL =
   "https://jdsz.jd.com/szweb/view/reports-center/my-report-temp.html?brand=%2Fbrand%2FreportCenter%2FmyReport.html";
 
-export type JdSelfOperatedHeaderIdentity = {
-  accountName: string;
-  roleText: string;
+export const JD_SELF_OPERATED_GLOBAL_INFO_API =
+  "https://jdsz.jd.com/brand/common/newGetGlobalInfo.ajax?curMenuCode=myReport";
+export const JD_SELF_OPERATED_MY_REPORT_LIST_API =
+  "https://jdsz.jd.com/brand/reportCenter/myReport/getReportList.ajax";
+export const JD_SELF_OPERATED_USER_TYPE_API =
+  "https://zhgateway.jd.com/inventoryajax/api/inventorySummay/userType.ajax";
+export const JD_SELF_OPERATED_TEMPLATE_LIST_API =
+  "https://zhgateway.jd.com/inventoryajax/template/list.ajax";
+export const JD_SELF_OPERATED_STOCK_REALTIME_API =
+  "https://zhgateway.jd.com/inventoryajax/reportCenter/recommendReport/getStockRealTime.ajax";
+export const JD_SELF_OPERATED_DOWNLOAD_ERP_API =
+  "https://zhgateway.jd.com/inventoryajax/reportCenter/recommendReport/downloadERPSupplyChainProData.ajax";
+export const JD_SELF_OPERATED_DOWNLOAD_LOGIC_API =
+  "https://zhgateway.jd.com/inventoryajax/reportCenter/recommendReport/downloadSupplyChainProData.ajax";
+
+export const JD_SELF_OPERATED_PROTOCOL_VERSION = "jd-self-operated-direct-v2" as const;
+
+export type JdSelfOperatedSessionIdentity = {
+  vendor: string;
+  vendorCode: string;
+  vendorName: string;
+  partbType: number;
 };
 
-export type JdMyReportRow = {
-  reportName: string;
+export type JdSupplyChainTemplate = {
+  id: number | string;
+  name: string;
+  type: string;
+  direction: string;
+};
+
+export type JdStockRealTimeInfo = {
+  stockRealTime: string;
+  queryDate: string;
+};
+
+export type JdMyReportApiItem = {
+  reportId: string;
   reportType: string;
-  createdAt: string;
-  status: string;
-  hasDownloadAction: boolean;
+  reportName: string;
+  createTime: string;
+  statusCode: number; // 1 = 生成中, 2 = 已生成, 3 = 失败
+  downloadLink: string | null;
+  origin: string;
 };
 
 export type JdSelfOperatedTaskManifest = {
-  protocolVersion: "jd-self-operated-v1";
+  protocolVersion: typeof JD_SELF_OPERATED_PROTOCOL_VERSION;
   accountKey: string;
   accountName: string;
   supplierCode: string;
@@ -34,46 +67,184 @@ export type JdSelfOperatedTaskManifest = {
   updatedAt: string;
   sourceAsOf?: string;
   expectedReportName?: string;
-  baselineFingerprints: string[];
-  matchedRowFingerprint?: string;
+  baselineReportIds: string[];
+  matchedReportId?: string;
   downloadedFileName?: string;
+  downloadedFilePath?: string;
+  collectedAt?: string;
   rawFileSha256?: string;
   batchId?: string;
 };
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
 
 export function normalizeText(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
-export function assertSelfOperatedHeaderIdentity(
-  candidates: readonly JdSelfOperatedHeaderIdentity[],
-  expected: Pick<JdSelfOperatedAccount, "accountName">,
-): JdSelfOperatedHeaderIdentity {
-  const unique = new Map<string, JdSelfOperatedHeaderIdentity>();
-  for (const item of candidates) {
-    const accountName = normalizeText(item.accountName);
-    const roleText = normalizeText(item.roleText);
-    if (!accountName) continue;
-    unique.set(`${accountName}::${roleText}`, { accountName, roleText });
+export function safeReportFilenameSegment(value: string): string {
+  const cleaned = normalizeText(value)
+    .replace(/\.xlsx$/i, "")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    .slice(0, 120);
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    throw new Error("JD_SELF_OPERATED_DOWNLOAD_FILE_INVALID: 报表文件名无效");
   }
-  const values = [...unique.values()];
-  if (values.length !== 1) {
-    throw new Error("JD_SELF_OPERATED_IDENTITY_MISMATCH: 页头供应商账号身份不唯一或未显示");
-  }
-  const current = values[0]!;
-  if (current.accountName !== normalizeText(expected.accountName) || !current.roleText.includes("供应商")) {
-    throw new Error(`JD_SELF_OPERATED_IDENTITY_MISMATCH: 当前账号“${current.accountName}（${current.roleText}）”与受控自营账号不一致`);
-  }
-  return current;
+  return cleaned;
 }
 
-export function extractGeneratedReportName(modalText: string): string | null {
-  const match = modalText.match(/报表【(全部纵版-[^】\s]+)】已生成/);
-  return match ? match[1]!.trim() : null;
+export function isApiStatusOk(payload: Record<string, unknown> | null): boolean {
+  if (!payload) return false;
+  if (payload.status === undefined || payload.status === null) return false;
+  return Number(payload.status) === 0;
 }
 
-export function buildMyReportRowFingerprint(row: Pick<JdMyReportRow, "reportName" | "reportType" | "createdAt">): string {
-  return `${normalizeText(row.reportName)}|${normalizeText(row.reportType)}|${normalizeText(row.createdAt)}`;
+export function parseAndAssertSelfOperatedGlobalInfo(
+  raw: unknown,
+  expected: Pick<JdSelfOperatedAccount, "accountName" | "supplierCode" | "supplierName">,
+): JdSelfOperatedSessionIdentity {
+  const payload = asRecord(raw);
+  if (!isApiStatusOk(payload)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 商智会话用户信息接口返回异常");
+  }
+  const content = asRecord(payload?.content);
+  const globalInfo = asRecord(content?.globalInfo);
+  const user = asRecord(globalInfo?.user);
+  const userInfo = asRecord(user?.userInfo);
+  if (!globalInfo || !userInfo) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 商智会话用户信息缺少 globalInfo/userInfo");
+  }
+  const partbType = Number(globalInfo.partbType);
+  const vendor = normalizeText(String(userInfo.vendor ?? ""));
+  const vendorCode = normalizeText(String(userInfo.vendorCode ?? ""));
+  const vendorName = normalizeText(String(userInfo.vendorName ?? ""));
+  if (partbType !== 1 || !vendor || !vendorCode) {
+    throw new Error(
+      `JD_SELF_OPERATED_IDENTITY_MISMATCH: 当前账号并非自营供应商身份（partbType=${partbType}，vendor=${vendor || "空"}，vendorCode=${vendorCode || "空"}）`,
+    );
+  }
+  if (
+    vendor !== normalizeText(expected.accountName)
+    || vendorCode !== normalizeText(expected.supplierCode)
+    || (vendorName && vendorName !== normalizeText(expected.supplierName))
+  ) {
+    throw new Error(
+      `JD_SELF_OPERATED_IDENTITY_MISMATCH: 当前自营账号（${vendor}/${vendorCode}/${vendorName}）与受控配置不一致`,
+    );
+  }
+  return { vendor, vendorCode, vendorName, partbType };
+}
+
+export function parseUserTypePayload(raw: unknown): number {
+  const payload = asRecord(raw);
+  if (!isApiStatusOk(payload)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 商智 userType 接口返回异常");
+  }
+  const userType = Number(asRecord(payload?.content)?.userType);
+  if (!Number.isInteger(userType) || (userType !== 0 && userType !== 1)) {
+    throw new Error(`JD_SELF_OPERATED_EXPORT_API_FAILED: 商智 userType 值无效（${String(userType)}）`);
+  }
+  return userType;
+}
+
+export function selectAllVerticalTemplate(raw: unknown): JdSupplyChainTemplate {
+  const payload = asRecord(raw);
+  if (!isApiStatusOk(payload)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 商智下载模板列表接口返回异常");
+  }
+  const infos = asRecord(payload?.content)?.templateInfos;
+  if (!Array.isArray(infos)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_TEMPLATE_AMBIGUOUS: 商智下载模板列表结构无效");
+  }
+  const matches = infos
+    .map((item) => asRecord(item))
+    .filter((item): item is Record<string, unknown> => Boolean(item))
+    .filter((item) => normalizeText(String(item.name ?? "")) === "全部纵版");
+  if (matches.length !== 1) {
+    throw new Error(`JD_SELF_OPERATED_EXPORT_TEMPLATE_AMBIGUOUS: 模板“全部纵版”命中 ${matches.length} 条，预期唯一`);
+  }
+  const selected = matches[0]!;
+  const id = selected.id;
+  const direction = normalizeText(String(selected.direction ?? ""));
+  const type = normalizeText(String(selected.type ?? ""));
+  if ((typeof id !== "number" && typeof id !== "string") || String(id).trim() === "" || direction !== "vertical") {
+    throw new Error("JD_SELF_OPERATED_EXPORT_TEMPLATE_AMBIGUOUS: 模板“全部纵版”ID 或导出方向无效");
+  }
+  return {
+    id,
+    name: "全部纵版",
+    type,
+    direction,
+  };
+}
+
+export function parseStockRealTimePayload(raw: unknown): JdStockRealTimeInfo {
+  const payload = asRecord(raw);
+  if (!isApiStatusOk(payload)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 商智实时时钟接口返回异常");
+  }
+  const content = asRecord(payload?.content);
+  const stockRealTime = normalizeText(String(content?.stockRealTime ?? ""));
+  const queryDate = normalizeText(String(content?.queryDate ?? ""));
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(stockRealTime) || !/^\d{4}-\d{2}-\d{2}$/.test(queryDate)) {
+    throw new Error(`JD_SELF_OPERATED_EXPORT_API_FAILED: 商智实时时钟字段格式无效（${stockRealTime} / ${queryDate}）`);
+  }
+  return { stockRealTime, queryDate };
+}
+
+export function buildSupplyChainProExportBody(options: {
+  granularity: JdSelfOperatedGranularity;
+  timeMode: JdSelfOperatedTimeMode;
+  planDate: string;
+  queryDate: string;
+  templateId: number | string;
+}): Record<string, string | number> {
+  const yesterday = addIsoDays(options.planDate, -1);
+  const targetDate = options.timeMode === "realtime" ? options.queryDate : yesterday;
+  if (options.timeMode === "realtime") {
+    if (targetDate !== options.planDate && targetDate !== yesterday) {
+      throw new Error(
+        `JD_SELF_OPERATED_DOWNLOAD_SOURCE_DATE_MISMATCH: 商智实时时钟数据日 ${targetDate} 不在 ${yesterday}..${options.planDate} 范围内`,
+      );
+    }
+  }
+  return {
+    isRdc: options.granularity === "配送中心" ? "1" : "0",
+    brandId: "all",
+    firstCategoryId: "",
+    secondCategoryId: "",
+    thirdCategoryId: "all",
+    date: targetDate,
+    startDate: targetDate,
+    endDate: targetDate,
+    skuId: "",
+    skuStatusCd: "",
+    dataType: options.timeMode === "realtime" ? "realtime" : "offline",
+    id: options.templateId,
+    excludeEmpty: "0",
+  };
+}
+
+export function parseExportSubmissionResponse(
+  raw: unknown,
+  options: { granularity: JdSelfOperatedGranularity; timeMode: JdSelfOperatedTimeMode },
+): { taskName: string } {
+  const payload = asRecord(raw);
+  if (!payload) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_SUBMISSION_UNCONFIRMED: 导出提交接口未返回有效 JSON");
+  }
+  if (payload.status !== undefined && payload.status !== null && Number(payload.status) !== 0) {
+    const msg = normalizeText(String(payload.msg ?? payload.message ?? ""));
+    throw new Error(`JD_SELF_OPERATED_EXPORT_SUBMISSION_UNCONFIRMED: 导出提交被商智拒绝（status=${String(payload.status)} ${msg}）`);
+  }
+  const content = asRecord(payload.content);
+  const taskName = normalizeText(String(content?.taskName ?? payload.taskName ?? ""));
+  if (!taskName || !expectedReportNameMatches(taskName, options)) {
+    throw new Error(`JD_SELF_OPERATED_EXPORT_SUBMISSION_UNCONFIRMED: 导出提交未返回匹配的 taskName（${taskName || "空"}）`);
+  }
+  return { taskName };
 }
 
 export function parseShanghaiTimestampMs(value: string): number | null {
@@ -101,58 +272,110 @@ export function expectedReportNameMatches(
   return new RegExp(`^全部纵版-\\d{8}-全部-全部-${granularityToken}.*-纵版-${timeToken}$`).test(clean);
 }
 
-export type MyReportRowSelection =
-  | { kind: "ready"; row: JdMyReportRow; fingerprint: string }
-  | { kind: "pending"; row: JdMyReportRow; fingerprint: string }
-  | { kind: "failed"; row: JdMyReportRow; fingerprint: string }
+export function assertJdSelfOperatedDownloadUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    throw new Error("JD_SELF_OPERATED_DOWNLOAD_URL_INVALID: 报表下载链接为空");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("JD_SELF_OPERATED_DOWNLOAD_URL_INVALID: 报表下载链接不是有效 URL");
+  }
+  if (
+    parsed.protocol !== "https:"
+    || parsed.username
+    || parsed.password
+    || !/(^|\.)(?:jd\.com|jdcloud-oss\.com)$/i.test(parsed.hostname)
+  ) {
+    throw new Error(`JD_SELF_OPERATED_DOWNLOAD_URL_INVALID: 报表下载域名不在受控白名单内（${parsed.hostname}）`);
+  }
+  return parsed.toString();
+}
+
+export function parseMyReportApiList(raw: unknown): JdMyReportApiItem[] {
+  const payload = asRecord(raw);
+  if (!isApiStatusOk(payload)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 我的报表列表接口返回异常");
+  }
+  const list = asRecord(payload?.content)?.data;
+  if (!Array.isArray(list)) {
+    throw new Error("JD_SELF_OPERATED_EXPORT_API_FAILED: 我的报表列表缺少 data 数组");
+  }
+  const items: JdMyReportApiItem[] = [];
+  for (const entry of list) {
+    const row = asRecord(entry);
+    if (!row) continue;
+    const reportId = normalizeText(String(row.reportId ?? ""));
+    const reportType = normalizeText(String(row.reportType ?? ""));
+    const reportName = normalizeText(String(row.reportName ?? ""));
+    const createTime = normalizeText(String(row.createTime ?? ""));
+    const statusCode = Number(row.status);
+    const origin = normalizeText(String(row.origin ?? ""));
+    const rawLink = typeof row.downloadLink === "string" && row.downloadLink.trim() ? row.downloadLink.trim() : null;
+    if (!reportId || !reportName || !Number.isInteger(statusCode)) continue;
+    items.push({
+      reportId,
+      reportType,
+      reportName,
+      createTime,
+      statusCode,
+      downloadLink: rawLink,
+      origin,
+    });
+  }
+  return items;
+}
+
+export type MyReportApiSelection =
+  | { kind: "ready"; item: JdMyReportApiItem }
+  | { kind: "pending"; item: JdMyReportApiItem }
+  | { kind: "failed"; item: JdMyReportApiItem }
   | { kind: "missing" }
   | { kind: "ambiguous"; count: number };
 
-export function selectMyReportTaskRow(
-  rows: readonly JdMyReportRow[],
+function classifyReportItem(item: JdMyReportApiItem): MyReportApiSelection {
+  if (item.statusCode === 3) return { kind: "failed", item };
+  if (item.statusCode === 2 && item.downloadLink) return { kind: "ready", item };
+  return { kind: "pending", item };
+}
+
+export function selectMyReportApiTask(
+  items: readonly JdMyReportApiItem[],
   options: {
     expectedReportName?: string;
     granularity: JdSelfOperatedGranularity;
     timeMode: JdSelfOperatedTimeMode;
-    baselineFingerprints: readonly string[];
+    baselineReportIds: readonly string[];
     submittedAtIso: string;
-    matchedRowFingerprint?: string;
+    matchedReportId?: string;
   },
-): MyReportRowSelection {
-  if (options.matchedRowFingerprint) {
-    const exact = rows.filter((row) => buildMyReportRowFingerprint(row) === options.matchedRowFingerprint);
+): MyReportApiSelection {
+  if (options.matchedReportId) {
+    const exact = items.filter((item) => item.reportId === options.matchedReportId);
     if (exact.length > 1) return { kind: "ambiguous", count: exact.length };
-    if (exact.length === 1) {
-      const row = exact[0]!;
-      const fingerprint = buildMyReportRowFingerprint(row);
-      if (/失败/.test(row.status)) return { kind: "failed", row, fingerprint };
-      if (/已生成/.test(row.status) && row.hasDownloadAction) return { kind: "ready", row, fingerprint };
-      return { kind: "pending", row, fingerprint };
-    }
+    if (exact.length === 1) return classifyReportItem(exact[0]!);
     return { kind: "missing" };
   }
 
-  const baseline = new Set(options.baselineFingerprints);
+  const baseline = new Set(options.baselineReportIds);
   const submittedMs = Date.parse(options.submittedAtIso);
-  const candidates = rows.filter((row) => {
-    if (!/供应链库存/.test(row.reportType)) return false;
-    if (!expectedReportNameMatches(row.reportName, options)) return false;
-    const fp = buildMyReportRowFingerprint(row);
-    if (baseline.has(fp)) return false;
-    const createdMs = parseShanghaiTimestampMs(row.createdAt);
-    if (Number.isFinite(submittedMs) && createdMs !== null && createdMs < submittedMs - 120_000) {
-      return false;
+  const candidates = items.filter((item) => {
+    if (item.reportType !== "supplyChainPro") return false;
+    if (baseline.has(item.reportId)) return false;
+    if (!expectedReportNameMatches(item.reportName, options)) return false;
+    const createdMs = parseShanghaiTimestampMs(item.createTime);
+    if (Number.isFinite(submittedMs) && createdMs !== null) {
+      if (createdMs < submittedMs - 120_000 || createdMs > submittedMs + 60 * 60_000) {
+        return false;
+      }
     }
     return true;
   });
 
   if (candidates.length === 0) return { kind: "missing" };
   if (candidates.length > 1) return { kind: "ambiguous", count: candidates.length };
-  const row = candidates[0]!;
-  const fingerprint = buildMyReportRowFingerprint(row);
-  if (/失败/.test(row.status)) return { kind: "failed", row, fingerprint };
-  if (/已生成/.test(row.status) && row.hasDownloadAction) return { kind: "ready", row, fingerprint };
-  return { kind: "pending", row, fingerprint };
+  return classifyReportItem(candidates[0]!);
 }
 
 export function assertSelfOperatedTaskManifest(
@@ -160,16 +383,16 @@ export function assertSelfOperatedTaskManifest(
   expected: Pick<JdSelfOperatedAccount, "accountKey" | "accountName" | "supplierCode" | "granularity" | "timeMode"> & { planDate: string },
 ): void {
   if (
-    manifest.protocolVersion !== "jd-self-operated-v1"
+    manifest.protocolVersion !== JD_SELF_OPERATED_PROTOCOL_VERSION
     || manifest.accountKey !== expected.accountKey
     || manifest.accountName !== expected.accountName
     || manifest.supplierCode !== expected.supplierCode
     || manifest.granularity !== expected.granularity
     || manifest.timeMode !== expected.timeMode
     || manifest.planDate !== expected.planDate
-    || !Array.isArray(manifest.baselineFingerprints)
+    || !Array.isArray(manifest.baselineReportIds)
   ) {
-    throw new Error("JD_SELF_OPERATED_MANIFEST_MISMATCH: 恢复清单与受控自营账号或计划日期不一致");
+    throw new Error("JD_SELF_OPERATED_EXPORT_MANIFEST_MISMATCH: 恢复清单协议版本、受控自营账号或计划日期不一致");
   }
 }
 
@@ -201,28 +424,24 @@ export function validateSelfOperatedDownloadedWorkbook(
   planDate: string,
 ): void {
   if (parsed.supplierCode !== account.supplierCode) {
-    throw new Error(`JD_SELF_OPERATED_SUPPLIER_MISMATCH: 报表供应商简码 ${parsed.supplierCode} 与配置 ${account.supplierCode} 不一致`);
+    throw new Error(`JD_SELF_OPERATED_DOWNLOAD_SUPPLIER_MISMATCH: 报表供应商简码 ${parsed.supplierCode} 与配置 ${account.supplierCode} 不一致`);
   }
   if (parsed.granularity !== account.granularity) {
-    throw new Error(`JD_SELF_OPERATED_GRANULARITY_MISMATCH: 报表粒度为 ${parsed.granularity}，期望 ${account.granularity}`);
+    throw new Error(`JD_SELF_OPERATED_DOWNLOAD_GRANULARITY_MISMATCH: 报表粒度为 ${parsed.granularity}，期望 ${account.granularity}`);
   }
   const expectedRealtime = account.timeMode === "realtime";
   if (parsed.realtime !== expectedRealtime) {
-    throw new Error(`JD_SELF_OPERATED_TIME_MODE_MISMATCH: 报表时间维度不匹配（期望 ${account.timeMode}）`);
+    throw new Error(`JD_SELF_OPERATED_DOWNLOAD_TIME_MODE_MISMATCH: 报表时间维度不匹配（期望 ${account.timeMode}）`);
   }
   if (!parsed.rows.length) {
-    throw new Error("JD_SELF_OPERATED_WORKBOOK_EMPTY: 报表没有有效库存或出库明细");
+    throw new Error("JD_SELF_OPERATED_DOWNLOAD_WORKBOOK_EMPTY: 报表没有有效库存或出库明细");
   }
   const yesterday = addIsoDays(planDate, -1);
   if (expectedRealtime) {
     if (parsed.businessDate !== planDate && parsed.businessDate !== yesterday) {
-      throw new Error(`JD_SELF_OPERATED_SOURCE_DATE_MISMATCH: 实时报表数据日 ${parsed.businessDate} 不在 ${yesterday}..${planDate} 范围内`);
+      throw new Error(`JD_SELF_OPERATED_DOWNLOAD_SOURCE_DATE_MISMATCH: 实时报表数据日 ${parsed.businessDate} 不在 ${yesterday}..${planDate} 范围内`);
     }
   } else if (parsed.businessDate !== yesterday) {
-    throw new Error(`JD_SELF_OPERATED_SOURCE_DATE_MISMATCH: 离线日维度报表数据日 ${parsed.businessDate} 不等于昨日 ${yesterday}`);
+    throw new Error(`JD_SELF_OPERATED_DOWNLOAD_SOURCE_DATE_MISMATCH: 离线日维度报表数据日 ${parsed.businessDate} 不等于昨日 ${yesterday}`);
   }
-}
-
-export function granularityOptionLabel(granularity: JdSelfOperatedGranularity): string {
-  return granularity === "配送中心" ? "配送中心" : "RDC汇总";
 }

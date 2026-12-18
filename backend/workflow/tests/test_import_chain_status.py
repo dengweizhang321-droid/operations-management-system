@@ -515,10 +515,11 @@ class AutoimportTodayStatusTests(TestCase):
             started_at=started_at or django_timezone.now(), finished_at=finished_at,
         )
 
-    def test_works_without_n8n_database_and_projects_all_19_rules(self):
+    def test_works_without_n8n_database_and_projects_all_rules(self):
         result = read_today_status(now=self.now)
         self.assertEqual(result["source"], "autoimport_task_queue")
-        self.assertEqual(len(result["items"]), 19)
+        self.assertEqual(len(result["items"]), 21)
+        self.assertIn("jd-self-operated-daily", {i["ruleKey"] for i in result["items"]})
         self.assertTrue(all(i["origin"] == "autoimport" for i in result["items"]))
 
     def test_no_run_today_is_no_record(self):

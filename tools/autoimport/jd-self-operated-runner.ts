@@ -115,11 +115,14 @@ export function classifyJdSelfOperatedError(error: unknown): { needsHuman: boole
     return { needsHuman: true, errorClass: "JD_SELF_OPERATED_LOGIN_MANUAL_ACTION" };
   }
   const message = error instanceof Error ? error.message : String(error);
-  if (/JD_SELF_OPERATED_IDENTITY_MISMATCH|JD_SELF_OPERATED_SUPPLIER_MISMATCH/.test(message)) {
+  if (/JD_SELF_OPERATED_IDENTITY_MISMATCH|JD_SELF_OPERATED_DOWNLOAD_SUPPLIER_MISMATCH/.test(message)) {
     return { needsHuman: true, errorClass: "JD_SELF_OPERATED_IDENTITY_MISMATCH" };
   }
-  if (/JD_SELF_OPERATED_DOWNLOAD_TASK_UNCLEAR|JD_SELF_OPERATED_MANIFEST_MISMATCH/.test(message)) {
-    return { needsHuman: true, errorClass: "JD_SELF_OPERATED_DOWNLOAD_TASK_UNCLEAR" };
+  if (/JD_SELF_OPERATED_EXPORT_MANIFEST_MISMATCH/.test(message)) {
+    return { needsHuman: true, errorClass: "JD_SELF_OPERATED_EXPORT_MANIFEST_MISMATCH" };
+  }
+  if (/JD_SELF_OPERATED_EXPORT_TASK_UNCLEAR/.test(message)) {
+    return { needsHuman: true, errorClass: "JD_SELF_OPERATED_EXPORT_TASK_UNCLEAR" };
   }
   if (isJdInteractiveBrowserFailure(error)) {
     return { needsHuman: true, errorClass: "JD_SELF_OPERATED_LOGIN_MANUAL_ACTION" };
