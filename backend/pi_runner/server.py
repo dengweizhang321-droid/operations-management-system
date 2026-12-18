@@ -567,6 +567,12 @@ class Session:
             'pendingGatewayRequests':[p['request'] for p in self.gateway_pending.values()] if not self.revoked else []}
 
 
+APPROVED_CONTAINER_RESOURCES = frozenset({
+    (1073741824, 1073741824, 1000000000, 128),  # Legacy 1 vCPU / 1 GiB / 128 PIDs (pre-existing stopped shells)
+    (2147483648, 2147483648, 2000000000, 512),  # Current 2 vCPU / 2 GiB / 512 PIDs
+})
+
+
 class Broker:
     def __init__(self, config):
         if os.name!='posix' or os.getuid()==0:
@@ -597,9 +603,9 @@ class Broker:
         empty.mkdir(mode=0o700,exist_ok=True)
         self.env={'PATH':'/usr/bin:/bin','DOCKER_HOST':'unix://'+str(socket),'DOCKER_CONFIG':str(empty)}
         self.sessions,self.lock={},threading.RLock()
-        self.limits=config.get('limits',{'workspaceBytes':268435456,'workspaceFiles':5000,'idleSeconds':1800,'maxSessions':16})
+        self.limits=config.get('limits',{'workspaceBytes':1073741824,'workspaceFiles':5000,'idleSeconds':3600,'maxSessions':16})
         if (not isinstance(self.limits,dict) or set(self.limits)!={'workspaceBytes','workspaceFiles','idleSeconds','maxSessions'}
-                or any(type(v) is not int for v in self.limits.values()) or not 8388608<=self.limits['workspaceBytes']<=1073741824
+                or any(type(v) is not int for v in self.limits.values()) or not 8388608<=self.limits['workspaceBytes']<=2147483648
                 or not 100<=self.limits['workspaceFiles']<=20000 or not 1<=self.limits['idleSeconds']<=86400 or not 1<=self.limits['maxSessions']<=16):
             raise ValueError('invalid_resource_limits')
         self.ledger=Ledger(self.state/'ledger.sqlite3')
@@ -952,7 +958,7 @@ print(json.dumps(result))
                 or container.get('Image')!=session.image or container['Config'].get('User')!='65532:65532' or host.get('NetworkMode')!='none' or not host.get('ReadonlyRootfs')
                 or host.get('Privileged') or host.get('Binds') or host.get('Devices') or set(host.get('CapDrop') or [])!={'ALL'} or host.get('SecurityOpt')!=['no-new-privileges:true']
                 or host.get('IpcMode')!='private' or host.get('CgroupnsMode')!='private' or host.get('LogConfig',{}).get('Type')!='none'
-                or host.get('Memory')!=1073741824 or host.get('MemorySwap')!=1073741824 or host.get('NanoCpus')!=1000000000 or host.get('PidsLimit')!=128
+                or (host.get('Memory'),host.get('MemorySwap'),host.get('NanoCpus'),host.get('PidsLimit')) not in APPROVED_CONTAINER_RESOURCES
                 or len(volumes)!=1 or volumes[0].get('Name')!=session.volume or volumes[0].get('Destination')!='/workspace'
                 or any(m.get('Type') not in {'volume','tmpfs'} for m in mounts)
                 or container['Config'].get('Labels',{}).get('teruisi.pi.workspace')!=session.key
@@ -1000,8 +1006,8 @@ print(json.dumps(result))
     def container_args(self,session):
         labels=['--label','teruisi.pi.namespace='+self.namespace,'--label','teruisi.pi.workspace='+session.key]
         return ['create','--pull=never','--name',session.container,*labels,'--network=none','--read-only','--user=65532:65532','--cap-drop=ALL','--security-opt=no-new-privileges:true',
-                '--cpus=1','--memory=1g','--memory-swap=1g','--pids-limit=128','--ulimit=nofile=256:256','--ulimit=core=0:0','--ulimit=fsize=67108864:67108864',
-                '--restart=no','--log-driver=none','--ipc=private','--cgroupns=private','--shm-size=16m','--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777',
+                '--cpus=2','--memory=2g','--memory-swap=2g','--pids-limit=512','--ulimit=nofile=256:256','--ulimit=core=0:0','--ulimit=fsize=268435456:268435456',
+                '--restart=no','--log-driver=none','--ipc=private','--cgroupns=private','--shm-size=16m','--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=512m,mode=1777',
                 '--mount','type=volume,src='+session.volume+',dst=/workspace','--workdir=/workspace','--interactive',session.image]
 
     def reclaim_stopped(self,session,control_id,expected,require_local=False):

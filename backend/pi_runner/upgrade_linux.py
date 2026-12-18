@@ -241,9 +241,9 @@ def _apply(session, plan_id, control_id, admission, local_model):
         try:
             labels = ['--label', 'teruisi.pi.namespace=' + broker.namespace, '--label', 'teruisi.pi.workspace=' + session.key]
             args = ['create', '--pull=never', '--name', original_name, *labels, '--network=none', '--read-only', '--user=65532:65532',
-                    '--cap-drop=ALL', '--security-opt=no-new-privileges:true', '--cpus=1', '--memory=1g', '--memory-swap=1g', '--pids-limit=128',
-                    '--ulimit=nofile=256:256', '--ulimit=core=0:0', '--ulimit=fsize=67108864:67108864', '--restart=no', '--log-driver=none',
-                    '--ipc=private', '--cgroupns=private', '--shm-size=16m', '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777',
+                    '--cap-drop=ALL', '--security-opt=no-new-privileges:true', '--cpus=2', '--memory=2g', '--memory-swap=2g', '--pids-limit=512',
+                    '--ulimit=nofile=256:256', '--ulimit=core=0:0', '--ulimit=fsize=268435456:268435456', '--restart=no', '--log-driver=none',
+                    '--ipc=private', '--cgroupns=private', '--shm-size=16m', '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=512m,mode=1777',
                     '--mount', 'type=volume,src=' + new_volume + ',dst=/workspace', '--workdir=/workspace', '--interactive', plan['toImage']]
             broker.docker_command(args)
             created = True

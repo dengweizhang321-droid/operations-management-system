@@ -1387,5 +1387,148 @@ class HealthReportsOpenCodexSessionCountTests(CodexTestCase):
         self.assertEqual(result['codexOpenSessionCount'], 1)
 
 
+class CodexResumeStartAndQuotaProfileTests(CodexTestCase):
+    def _labels(self):
+        return {'teruisi.pi.native-capabilities': '1', 'teruisi.pi.codex': '1', 'teruisi.pi.workspace': '2'}
+
+    def test_restart_after_idle_stop_waits_for_fresh_host_ready_before_process_inventory(self):
+        events = []
+
+        class PipeProc:
+            def __init__(self, delay_s):
+                self._delay_s = delay_s
+                self._ready = threading.Event()
+                self._closed = threading.Event()
+                self._emitted = False
+                self.stdin = SimpleNamespace(
+                    write=lambda data: self._ready.set(),
+                    flush=lambda: None,
+                    close=lambda: self._closed.set(),
+                )
+                self.stderr = io.BytesIO(b'')
+                self.stdout = self
+
+            def readline(self, limit=-1):
+                if not self._emitted:
+                    self._ready.wait(2)
+                    if self._delay_s:
+                        time.sleep(self._delay_s)
+                    self._emitted = True
+                    events.append('host_ready_emitted')
+                    return encode({'t': 'host_ready', 'version': 'codex-bridge-v1', 'codex': '0.172.0'}) + b'\n'
+                self._closed.wait(2)
+                return b''
+
+            def close(self):
+                self._closed.set()
+
+        procs = [PipeProc(0.0), PipeProc(0.08)]
+        broker = self.make_broker()
+        broker.popen = lambda args: procs.pop(0)
+
+        def fake_inventory(sess):
+            events.append('process_inventory')
+            return ['1:100']
+
+        broker.process_inventory = fake_inventory
+        session = self.make_session(broker=broker)
+
+        # First start sets host_ready.
+        session.start(self._labels())
+        self.assertTrue(session.host_ready.is_set())
+        first_proc = session.proc
+        first_proc.close()
+        session.proc = None
+        session.phase = 'stopped'
+        events.clear()
+
+        # Second start (simulating start_stopped after idle stop) must wait for
+        # the new process's host_ready before calling process_inventory.
+        session.start(self._labels())
+        self.assertEqual(events, ['host_ready_emitted', 'process_inventory'])
+        self.assertTrue(session.host_ready.is_set())
+        session.proc.close()
+
+    def test_restart_early_process_eof_fails_immediately_without_waiting_full_timeout(self):
+        class DeadProc:
+            def __init__(self):
+                self.stdin = SimpleNamespace(write=lambda data: None, flush=lambda: None, close=lambda: None)
+                self.stdout = io.BytesIO(b'')
+                self.stderr = io.BytesIO(b'')
+
+        broker = self.make_broker()
+        broker.popen = lambda args: DeadProc()
+        broker.process_inventory = lambda sess: ['1:100']
+        session = self.make_session(broker=broker)
+        # Simulate stale True left over from an earlier boot.
+        session.host_ready.set()
+
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(ValueError, '^codex_startup_failed$'):
+            session.start(self._labels())
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+
+    def test_container_args_and_inspect_accept_both_legacy_and_expanded_resource_profiles(self):
+        broker = object.__new__(Broker)
+        broker.namespace = 'pi-agent-v1'
+        broker.image = 'sha256:' + 'a' * 64
+        ident = identity()
+        key = workspace_key(ident)
+        container_name = broker.namespace + '-' + key[:32]
+        volume_name = container_name + '-workspace'
+        session = SimpleNamespace(key=key, container=container_name, volume=volume_name,
+                                  image=broker.image, container_id=None)
+
+        args = broker.container_args(session)
+        for expected_flag in ('--cpus=2', '--memory=2g', '--memory-swap=2g', '--pids-limit=512',
+                              '--ulimit=fsize=268435456:268435456',
+                              '--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=512m,mode=1777'):
+            self.assertIn(expected_flag, args)
+
+        def make_inspect_payload(mem, swap, cpus, pids):
+            return [{
+                'Id': 'c' * 64,
+                'Name': '/' + container_name,
+                'Image': broker.image,
+                'Config': {'User': '65532:65532', 'Labels': {'teruisi.pi.workspace': key, 'teruisi.pi.namespace': broker.namespace}},
+                'Mounts': [{'Type': 'volume', 'Name': volume_name, 'Destination': '/workspace'},
+                           {'Type': 'tmpfs', 'Destination': '/tmp'}],
+                'HostConfig': {
+                    'NetworkMode': 'none', 'ReadonlyRootfs': True, 'Privileged': False,
+                    'Binds': None, 'Devices': None, 'CapDrop': ['ALL'],
+                    'SecurityOpt': ['no-new-privileges:true'], 'IpcMode': 'private',
+                    'CgroupnsMode': 'private', 'LogConfig': {'Type': 'none'},
+                    'Memory': mem, 'MemorySwap': swap, 'NanoCpus': cpus, 'PidsLimit': pids,
+                },
+            }]
+
+        vol_payload = [{'Name': volume_name, 'Driver': 'local', 'Options': None,
+                        'Labels': {'teruisi.pi.workspace': key, 'teruisi.pi.namespace': broker.namespace}}]
+
+        for mem, swap, cpus, pids in (
+            (1073741824, 1073741824, 1000000000, 128),  # pre-existing stopped container
+            (2147483648, 2147483648, 2000000000, 512),  # newly created container
+        ):
+            session.container_id = None
+            broker.docker_command = lambda cmd, maximum=0, m=mem, s=swap, c=cpus, p=pids: (
+                encode(vol_payload) if cmd[0] == 'volume' else encode(make_inspect_payload(m, s, c, p))
+            )
+            inspected = broker.inspect(session)
+            self.assertEqual(inspected['Id'], 'c' * 64)
+
+        for bad in (
+            (2147483648, 1073741824, 2000000000, 512),
+            (4294967296, 4294967296, 4000000000, 512),
+            (1073741824, 1073741824, 1000000000, 1024),
+        ):
+            session.container_id = None
+            broker.docker_command = lambda cmd, maximum=0, b=bad: (
+                encode(vol_payload) if cmd[0] == 'volume' else encode(make_inspect_payload(*b))
+            )
+            with self.assertRaisesRegex(ValueError, '^container_contract_mismatch$'):
+                broker.inspect(session)
+
+
 if __name__ == '__main__':
     unittest.main()

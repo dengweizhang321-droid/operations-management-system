@@ -233,7 +233,19 @@ def require_image(lima, image, entrypoint):
     return inspected
 
 
-# ---------------------------------------------------------------- prepare
+# ---------------------------------------------------------------- prepare & upgrade
+
+def _pi_source_archive():
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.GNU_FORMAT) as bundle:
+        for file in sorted((BACKEND / "pi_runner").rglob("*")):
+            if not file.is_file() or "__pycache__" in file.parts or file.name.startswith("test_"):
+                continue
+            if file.is_symlink() or file.stat().st_nlink != 1:
+                raise ValueError("unsafe_runner_source")
+            bundle.add(file, arcname=file.relative_to(BACKEND).as_posix(), recursive=False)
+    return archive.getvalue()
+
 
 def prepare_pi(lima, image, skill_version, authority_epoch, cutover_id):
     """macOS port of tools/pi_agent_prepare_runtime.py; same Linux half."""
@@ -256,16 +268,9 @@ def prepare_pi(lima, image, skill_version, authority_epoch, cutover_id):
                              "sourceSha256": digest, "image": image})
     key = os.urandom(32)
     publish(PI_KEY, key)
-    archive = io.BytesIO()
-    with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.GNU_FORMAT) as bundle:
-        for file in sorted((BACKEND / "pi_runner").rglob("*")):
-            if not file.is_file() or "__pycache__" in file.parts or file.name.startswith("test_"):
-                continue
-            if file.is_symlink() or file.stat().st_nlink != 1:
-                raise ValueError("unsafe_runner_source")
-            bundle.add(file, arcname=file.relative_to(BACKEND).as_posix(), recursive=False)
+    raw_archive = _pi_source_archive()
     payload = {"operationId": operation, "namespace": lima_control.PI_NAMESPACE, "image": image, "sourceSha256": digest,
-               "key": base64.b64encode(key).decode(), "archive": base64.b64encode(archive.getvalue()).decode()}
+               "key": base64.b64encode(key).decode(), "archive": base64.b64encode(raw_archive).decode()}
     try:
         raw = lima.user(["/usr/bin/python3", "-I", "-B", "-c", LINUX_PREPARE],
                         stdin=json.dumps(payload).encode(), timeout=180)
@@ -283,6 +288,287 @@ def prepare_pi(lima, image, skill_version, authority_epoch, cutover_id):
     publish_json(CONFIG / "pi-agent-prepared.json", {"operationId": operation, **report,
                  "configSha256": hashlib.sha256(PI_CONFIG.read_bytes()).hexdigest()})
     return {"prepared": True, "started": False, "sourceSha256": digest, "image": image, "operationId": operation}
+
+
+def _invoke_pi_upgrade(lima, value):
+    sys.path.insert(0, str(REPO / "tools"))
+    from pi_agent_upgrade_runtime import LINUX, UPGRADE_ACTIONS, linux_failure
+    action = value.get("action")
+    if not isinstance(action, str) or action not in UPGRADE_ACTIONS:
+        raise ValueError("invalid_pi_upgrade_action")
+    argv = lima.user_argv(["/usr/bin/python3", "-I", "-B", "-c", LINUX])
+    completed = lima._run(argv, input=json.dumps(value).encode(), capture_output=True, timeout=180, env=lima.host_env())
+    stderr = getattr(completed, "stderr", b"") or b""
+    if completed.returncode:
+        diag = linux_failure(stderr, action)
+        reason = diag["reason"] if diag else "linux_failure_unknown"
+        raise ValueError(f"pi_upgrade_{action}_failed:{reason}")
+    records = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
+    if len(records) != 1 or not isinstance(records[0], dict) or linux_failure(stderr, action) is not None:
+        raise ValueError("pi_source_upgrade_response_unknown")
+    return records[0]
+
+
+def upgrade_pi(lima, *, image=None, skill_version=None):
+    """Controlled Mac Runner source/image upgrade via pi_runner.runtime_upgrade."""
+    from pi_runner.install_linux import source_digest
+    from pi_runner.skills import build
+    if not PI_CONFIG.exists() or not PI_KEY.exists():
+        raise ValueError("pi_not_configured")
+    old_raw = private_file(PI_CONFIG).read_bytes()
+    old_config, _ = lima_control.read_pi_config(PI_CONFIG, private_file(PI_KEY))
+    target_image = image or old_config["runnerImage"]
+    target_skill_version = skill_version or old_config["skillVersion"]
+    if (not re.fullmatch(r"sha256:[a-f0-9]{64}", target_image)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", target_skill_version)):
+        raise ValueError("exact_reviewed_runtime_identity_required")
+    if pi_worker_owned():
+        raise ValueError("stop_pi_worker_first")
+    new_sha = source_digest()
+    old_sha = old_config["runnerSourceSha256"]
+    if (new_sha == old_sha and target_image == old_config["runnerImage"]
+            and target_skill_version == old_config["skillVersion"]):
+        lima_control.pi_control("probe", PI_CONFIG, PI_KEY, lima)
+        return {"upgraded": False, "alreadyCurrent": True, "sourceSha256": new_sha, "image": target_image}
+    build(BACKEND / "pi_runner/bundled_skills" / target_skill_version)
+    ensure_private_tree()
+    preflight(lima)
+    require_image(lima, target_image, ["node", "/opt/pi/entrypoint.mjs"])
+    upgrades_root = CONFIG / "pi-agent-upgrades"
+    upgrades_root.mkdir(mode=0o700, exist_ok=True)
+    if upgrades_root.is_symlink():
+        raise ValueError("runtime_links_forbidden")
+    os.chmod(upgrades_root, 0o700)
+    plan_dir = upgrades_root / new_sha
+    plan_dir.mkdir(mode=0o700, exist_ok=True)
+    if plan_dir.is_symlink():
+        raise ValueError("runtime_links_forbidden")
+    os.chmod(plan_dir, 0o700)
+    prepared_path = plan_dir / "prepared.json"
+    intent_path = plan_dir / "intent.json"
+    result_path = plan_dir / "result.json"
+    if intent_path.exists() and not result_path.exists():
+        raise ValueError("previous_pi_upgrade_incomplete")
+    base_ctx = {
+        "namespace": lima_control.PI_NAMESPACE,
+        "unitName": lima_control.PI_UNIT,
+        "unitPath": "/home/teruisi-pandas/.config/systemd/user/" + lima_control.PI_UNIT,
+        "releaseParent": lima_control.PI_RELEASES.rstrip("/"),
+        "port": lima_control.PI_PORT,
+        "oldSourceSha256": old_sha,
+        "newSourceSha256": new_sha,
+        "oldImage": old_config["runnerImage"],
+        "newImage": target_image,
+        "channelKeySha256": old_config["channelKeySha256"],
+        "windowsConfigSha256": hashlib.sha256(old_raw).hexdigest(),
+        "windowsKeyFileSha256": old_config["keyFileSha256"],
+    }
+    if prepared_path.exists():
+        saved = json.loads(private_file(prepared_path).read_bytes())
+        operation = saved["operationId"]
+        plan_sha = saved["planSha256"]
+        checked = _invoke_pi_upgrade(lima, {"action": "check", "operationId": operation, "planSha256": plan_sha, **base_ctx})
+        if checked.get("planSha256") != plan_sha:
+            raise ValueError("prepared_upgrade_binding_changed")
+    else:
+        operation = uuid.uuid4().hex
+        prepared = _invoke_pi_upgrade(lima, {
+            "action": "prepare", "operationId": operation, **base_ctx,
+            "archive": base64.b64encode(_pi_source_archive()).decode(),
+        })
+        plan_sha = prepared["planSha256"]
+        publish_json(prepared_path, {"operationId": operation, "planSha256": plan_sha, "plan": prepared["plan"],
+                                     "at": datetime.now(timezone.utc).isoformat()})
+    publish_json(intent_path, {"operationId": operation, "planSha256": plan_sha,
+                               "at": datetime.now(timezone.utc).isoformat()})
+    lima_control.pi_control("stop", PI_CONFIG, PI_KEY, lima)
+    applied = _invoke_pi_upgrade(lima, {"action": "apply", "operationId": operation, "planSha256": plan_sha, **base_ctx})
+    if not applied.get("upgraded") or applied.get("sourceSha256") != new_sha or applied.get("image") != target_image:
+        raise ValueError("pi_upgrade_apply_result_unknown")
+    new_config = {**old_config, "skillVersion": target_skill_version,
+                  "runnerImage": target_image, "runnerSourceSha256": new_sha}
+    replace_json(PI_CONFIG, new_config)
+    probe = lima_control.pi_control("probe", PI_CONFIG, PI_KEY, lima)
+    publish_json(result_path, {**applied, "configSha256": hashlib.sha256(PI_CONFIG.read_bytes()).hexdigest(),
+                               "completedAt": datetime.now(timezone.utc).isoformat()})
+    return {"upgraded": True, "operationId": operation, "oldSourceSha256": old_sha,
+            "sourceSha256": new_sha, "image": target_image, "skillVersion": target_skill_version, "probe": probe}
+
+
+LINUX_RECONCILE_FROZEN_HOLDS = r'''
+import fcntl, json, os, pathlib, re, sqlite3, stat, subprocess, sys
+v = json.load(sys.stdin)
+if os.getuid() != 1000 or v.get('namespace') != 'pi-agent-v1':
+    raise ValueError('fixed_reconcile_owner_required')
+root = pathlib.Path(v['releaseRoot'])
+ledger = root / 'state/ledger.sqlite3'
+info = ledger.lstat()
+if not stat.S_ISREG(info.st_mode) or info.st_uid != 1000 or info.st_mode & 0o077 or info.st_nlink != 1:
+    raise ValueError('private_ledger_required')
+def enc(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+if not v.get('apply'):
+    db = sqlite3.connect(f'file:{ledger}?mode=ro', uri=True)
+    try:
+        rows = db.execute(
+            "SELECT s.workspace, s.identity, s.container, s.volume, s.status, s.seq, s.container_id, w.value "
+            "FROM sessions s JOIN workspace_values w ON w.workspace = s.workspace "
+            "WHERE w.name = 'resumeHold' ORDER BY s.workspace"
+        ).fetchall()
+    finally:
+        db.close()
+    items = []
+    for ws, raw_ident, container, volume, status, seq, cid, raw_hold in rows:
+        ident = json.loads(raw_ident)
+        hold = json.loads(raw_hold)
+        items.append({
+            'conversationId': ident['conversationId'],
+            'workspacePrefix': ws[:12],
+            'container': container,
+            'volume': volume,
+            'status': status,
+            'seq': seq,
+            'hasContainerId': bool(cid),
+            'reason': hold.get('reason'),
+        })
+    print(json.dumps({'mode': 'observe', 'candidateCount': len(items), 'candidates': items}, sort_keys=True))
+    raise SystemExit(0)
+
+env_user = {
+    'HOME': '/home/teruisi-pandas', 'PATH': '/usr/bin:/bin',
+    'XDG_RUNTIME_DIR': '/run/user/1000', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1000/bus',
+}
+active = subprocess.run(['/usr/bin/systemctl', '--user', 'show', 'teruisi-pi-runner.service', '--property=ActiveState', '--value'],
+                        env=env_user, capture_output=True, check=True, timeout=20).stdout.decode().strip()
+pid = subprocess.run(['/usr/bin/systemctl', '--user', 'show', 'teruisi-pi-runner.service', '--property=MainPID', '--value'],
+                     env=env_user, capture_output=True, check=True, timeout=20).stdout.decode().strip()
+if active != 'inactive' or pid != '0':
+    raise ValueError('runner_must_be_stopped')
+for proc in pathlib.Path('/proc').iterdir():
+    if not proc.name.isdigit():
+        continue
+    try:
+        cmd = (proc / 'cmdline').read_bytes().split(b'\0')
+    except OSError:
+        continue
+    if b'pi_runner.server' in cmd:
+        raise ValueError('runner_process_still_present')
+
+lock_file = open(root / 'state/broker.lock', 'a+b')
+fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+cfg = json.loads((root / 'config.json').read_bytes())
+docker = cfg['docker']
+docker_env = {'PATH': '/usr/bin:/bin', 'DOCKER_HOST': 'unix://' + cfg['socket'],
+              'DOCKER_CONFIG': str(root / 'state/empty-docker-config')}
+def dcmd(args):
+    return subprocess.run([docker, *args], env=docker_env, capture_output=True, check=True, timeout=20).stdout
+
+db = sqlite3.connect(ledger)
+try:
+    rows = db.execute(
+        "SELECT s.workspace, s.identity, s.container, s.volume, s.status, s.seq, s.container_id, w.value "
+        "FROM sessions s JOIN workspace_values w ON w.workspace = s.workspace "
+        "WHERE w.name = 'resumeHold' ORDER BY s.workspace"
+    ).fetchall()
+    if len(rows) != v['confirmCount']:
+        raise ValueError('confirm_count_mismatch')
+    parsed = []
+    seen_ids = set()
+    for ws, raw_ident, container, volume, status, seq, cid, raw_hold in rows:
+        if status != 'unknown':
+            raise ValueError('unexpected_resume_hold_status')
+        ident = json.loads(raw_ident)
+        hold = json.loads(raw_hold)
+        conv_id = ident['conversationId']
+        seen_ids.add(conv_id)
+        vol_meta = json.loads(dcmd(['volume', 'inspect', volume]))[0]
+        vol_labels = vol_meta.get('Labels') or {}
+        if vol_labels.get('teruisi.pi.workspace') != ws or vol_labels.get('teruisi.pi.namespace') != 'pi-agent-v1':
+            raise ValueError('volume_owner_mismatch')
+        present_id = None
+        if cid and dcmd(['ps', '-aq', '--no-trunc', '--filter', 'id=' + cid]).strip():
+            present_id = cid
+        else:
+            by_name = dcmd(['ps', '-aq', '--no-trunc', '--filter', 'name=^/' + container + '$']).decode().strip()
+            if by_name:
+                present_id = by_name
+        if present_id:
+            c_meta = json.loads(dcmd(['inspect', present_id]))[0]
+            c_labels = (c_meta.get('Config') or {}).get('Labels') or {}
+            if c_labels.get('teruisi.pi.workspace') != ws or c_labels.get('teruisi.pi.namespace') != 'pi-agent-v1':
+                raise ValueError('container_owner_mismatch')
+            if (c_meta.get('State') or {}).get('Running') is not False:
+                raise ValueError('held_container_still_running')
+        parsed.append((ws, ident, container, volume, cid, hold, present_id))
+    if seen_ids != set(v['frozenSessionIds']):
+        raise ValueError('frozen_session_set_mismatch')
+
+    removed_count = 0
+    removed_flags = {}
+    for ws, ident, container, volume, cid, hold, present_id in parsed:
+        removed = False
+        if present_id:
+            dcmd(['rm', present_id])
+            if (dcmd(['ps', '-aq', '--filter', 'id=' + present_id]).strip()
+                    or dcmd(['ps', '-aq', '--filter', 'name=^/' + container + '$']).strip()):
+                raise ValueError('container_remove_unverified')
+            removed = True
+            removed_count += 1
+        json.loads(dcmd(['volume', 'inspect', volume]))
+        removed_flags[ws] = removed
+
+    with db:
+        for ws, ident, container, volume, cid, hold, present_id in parsed:
+            removed = removed_flags[ws]
+            next_seq = db.execute('SELECT COALESCE(MAX(event_seq),0)+1 FROM events WHERE workspace=?', (ws,)).fetchone()[0]
+            event_item = {
+                'type': 'resume_hold_reconciled_frozen',
+                'reason': hold.get('reason'),
+                'requestId': v['requestId'],
+                'containerRemoved': removed,
+                'volumePreserved': True,
+                **{k: ident[k] for k in ('operationId', 'ownerId', 'conversationId', 'epoch', 'generation', 'seq')},
+                'eventSeq': next_seq,
+            }
+            db.execute('INSERT INTO events VALUES (?,?,?,?)', (ws, next_seq, ident['operationId'], enc(event_item)))
+            archived = {**hold, 'reconciledRequestId': v['requestId'], 'containerRemoved': removed}
+            db.execute('INSERT OR REPLACE INTO workspace_values VALUES (?,?,?)', (ws, 'reconciledResumeHold', enc(archived)))
+            db.execute("DELETE FROM workspace_values WHERE workspace=? AND name='resumeHold'", (ws,))
+            db.execute("UPDATE sessions SET status='frozen', container_id=NULL WHERE workspace=? AND status='unknown'", (ws,))
+    chk = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+    if chk and int(chk[0]) != 0:
+        raise ValueError('ledger_checkpoint_busy')
+finally:
+    db.close()
+    lock_file.close()
+print(json.dumps({
+    'mode': 'apply', 'reconciled': len(parsed), 'requestId': v['requestId'],
+    'containersRemoved': removed_count, 'volumesPreserved': len(parsed),
+}, sort_keys=True))
+'''
+
+
+def reconcile_frozen_holds(lima, *, apply=False, confirm_count=None, frozen_session_ids=None, request_id=None):
+    """Observe or reconcile stopped resumeHold shells whose Django sessions are already frozen."""
+    config = pi_configured()
+    if not config:
+        raise ValueError("pi_not_configured")
+    root = lima_control.PI_RELEASES + config["runnerSourceSha256"]
+    payload = {"releaseRoot": root, "namespace": lima_control.PI_NAMESPACE, "apply": bool(apply)}
+    if apply:
+        if pi_worker_owned():
+            raise ValueError("stop_pi_worker_first")
+        if not isinstance(confirm_count, int) or confirm_count < 1:
+            raise ValueError("positive_confirm_count_required")
+        ids = sorted(set(frozen_session_ids or ()))
+        if len(ids) != confirm_count or any(not isinstance(x, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", x) for x in ids):
+            raise ValueError("exact_frozen_session_ids_required")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+            raise ValueError("valid_request_id_required")
+        payload.update({"confirmCount": confirm_count, "frozenSessionIds": ids, "requestId": request_id})
+    raw = lima.user(["/usr/bin/python3", "-I", "-B", "-c", LINUX_RECONCILE_FROZEN_HOLDS],
+                    stdin=json.dumps(payload).encode(), timeout=120)
+    return json.loads(raw.decode().splitlines()[-1])
 
 
 PANDAS_INSTALL = r'''
@@ -652,6 +938,14 @@ def main(argv=None):
     pi.add_argument("--skill-version", default="1.0.0")
     pi.add_argument("--authority-epoch", required=True)
     pi.add_argument("--cutover-id", required=True)
+    up_pi = sub.add_parser("upgrade-pi")
+    up_pi.add_argument("--image")
+    up_pi.add_argument("--skill-version")
+    holds = sub.add_parser("reconcile-frozen-holds")
+    holds.add_argument("--apply", action="store_true")
+    holds.add_argument("--confirm-count", type=int)
+    holds.add_argument("--frozen-session-id", action="append", default=[])
+    holds.add_argument("--request-id")
     pandas = sub.add_parser("prepare-pandas")
     pandas.add_argument("--image", required=True)
     origins = sub.add_parser("set-model-origins")
@@ -665,6 +959,10 @@ def main(argv=None):
         "start": lambda: start(lima), "stop": lambda: stop(lima), "status": lambda: status(lima),
         "tunnel-check": lambda: tunnel_check(lima),
         "prepare-pi": lambda: prepare_pi(lima, args.image, args.skill_version, args.authority_epoch, args.cutover_id),
+        "upgrade-pi": lambda: upgrade_pi(lima, image=args.image, skill_version=args.skill_version),
+        "reconcile-frozen-holds": lambda: reconcile_frozen_holds(
+            lima, apply=args.apply, confirm_count=args.confirm_count,
+            frozen_session_ids=args.frozen_session_id, request_id=args.request_id),
         "prepare-pandas": lambda: prepare_pandas(lima, args.image),
         "set-model-origins": lambda: set_model_origins(args.origin),
         "django-env": lambda: django_env(args.role),

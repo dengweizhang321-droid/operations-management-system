@@ -1440,4 +1440,13 @@ class PiAutoReclaimTests(TestCase):
         self.assertNotEqual(ws.status, "unknown")
         self.assertIn(("dispose", None, None), commands_seen)
 
+    def test_on_demand_reclaim_idle_seconds_matches_3600s_runner_stop_window(self):
+        self.assertEqual(pi_worker.on_demand_reclaim_idle_seconds(), 3600)
+        with patch.dict("os.environ", {"PI_ON_DEMAND_RECLAIM_IDLE_SECONDS": "7200"}):
+            self.assertEqual(pi_worker.on_demand_reclaim_idle_seconds(), 7200)
+        for invalid in ("30", "90000"):
+            with patch.dict("os.environ", {"PI_ON_DEMAND_RECLAIM_IDLE_SECONDS": invalid}):
+                with self.assertRaisesRegex(ValueError, "PI_ON_DEMAND_RECLAIM_IDLE_SECONDS out of bounds"):
+                    pi_worker.on_demand_reclaim_idle_seconds()
+
 

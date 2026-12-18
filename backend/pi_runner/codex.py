@@ -290,8 +290,18 @@ class CodexSession(Session):
         self.saw_turn_completed = False
         self.thread_id = None
         self.host_ready = threading.Event()
+        self._startup_wakeup = None
         self.turn_waiters = {}  # turnId -> queue.Queue(maxsize=1) for turn_accepted
         self.turn_exit_waiters = {}  # turnId -> queue.Queue(maxsize=1) for turn_exit
+
+    def read(self, proc=None):
+        proc = proc or self.proc
+        try:
+            super().read(proc)
+        finally:
+            with self.lock:
+                if self.proc is proc and self._startup_wakeup is not None:
+                    self._startup_wakeup.set()
 
     # -----------------------------------------------------------------
     # 3.2 start
@@ -313,12 +323,17 @@ class CodexSession(Session):
         self.skill_version = getattr(self, 'skill_version', '1.0.0')
         self.commands = []
         proc = self.broker.popen(['start', '--attach', '--interactive', self.container])
+        ready = threading.Event()
+        wakeup = threading.Event()
         with self.lock:
             self.proc = proc
+            self.host_ready = ready
+            self._startup_wakeup = wakeup
         threading.Thread(target=self.read, args=(proc,), daemon=True).start()
         threading.Thread(target=self.drain_stderr, args=(proc,), daemon=True).start()
-        self.write({'type': 'runner_init', 'engine': 'codex', 'sessionId': 'conversation', 'skillIds': [], 'skillVersion': '1.0.0'})
-        if not self.host_ready.wait(HOST_READY_TIMEOUT_S):
+        self.write({'type': 'runner_init', 'engine': 'codex', 'sessionId': 'conversation', 'skillIds': [], 'skillVersion': '1.0.0'}, expected_proc=proc)
+        wakeup.wait(HOST_READY_TIMEOUT_S)
+        if not ready.is_set():
             raise ValueError('codex_startup_failed')
         self.baseline_processes = set(self.broker.process_inventory(self))
         from .workspace import value_set
@@ -538,7 +553,10 @@ class CodexSession(Session):
             raise ValueError('invalid_rpc_record')
         kind = record['t']
         if kind == 'host_ready':
-            self.host_ready.set()
+            if proc is None or self.proc is proc:
+                self.host_ready.set()
+                if self._startup_wakeup is not None:
+                    self._startup_wakeup.set()
             return
         if kind == 'turn_accepted':
             waiter = self.turn_waiters.get(record.get('turnId'))

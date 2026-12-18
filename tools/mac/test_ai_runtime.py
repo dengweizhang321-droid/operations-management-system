@@ -277,5 +277,230 @@ class StopOrderTests(RuntimeTestCase):
         self.assertIsNone(self.rt.tunnel_owned())
 
 
+class UpgradeAndReconcileTests(RuntimeTestCase):
+    def configure(self, source_sha="b" * 64):
+        self.rt.ensure_private_tree()
+        key = os.urandom(32)
+        self.rt.publish(self.rt.PI_KEY, key)
+        config = {"version": 1, "enabled": True, "keyFileSha256": hashlib.sha256(key).hexdigest(),
+                  "channelKeySha256": hashlib.sha256(key).hexdigest(), "skillVersion": "1.3.0",
+                  "authorityEpoch": "7", "cutoverId": "c", "runnerImage": "sha256:" + "a" * 64,
+                  "runnerSourceSha256": source_sha}
+        self.rt.publish_json(self.rt.PI_CONFIG, config)
+        return config
+
+    def test_upgrade_pi_refuses_while_pi_worker_is_running(self):
+        self.configure()
+        lima, _ = self.lima([])
+        with patch.object(self.rt, "pi_worker_owned", return_value={"pid": 99}):
+            with self.assertRaisesRegex(ValueError, "^stop_pi_worker_first$"):
+                self.rt.upgrade_pi(lima)
+
+    def test_upgrade_pi_prepares_stops_applies_updates_config_and_probes(self):
+        import time
+        from pi_runner.install_linux import source_digest
+        old_cfg = self.configure(source_sha="0" * 64)
+        new_sha = source_digest()
+        image = old_cfg["runnerImage"]
+        plan_sha = "e" * 64
+
+        def upgrade_handler(argv, kwargs):
+            req = json.loads(kwargs["input"].decode())
+            if req["action"] == "prepare":
+                self.assertIn("archive", req)
+                return FakeCompleted(json.dumps({
+                    "prepared": True, "started": False, "planSha256": plan_sha,
+                    "plan": {"operationId": req["operationId"], "newSourceSha256": new_sha, "newImage": image},
+                }).encode())
+            if req["action"] == "apply":
+                self.assertEqual(req["planSha256"], plan_sha)
+                return FakeCompleted(json.dumps({
+                    "upgraded": True, "sourceSha256": new_sha, "image": image,
+                    "operationId": req["operationId"], "planSha256": plan_sha, "oldReleaseRetained": True,
+                }).encode())
+            raise AssertionError("unexpected upgrade action: " + str(req))
+
+        old_root = self.lima_control.PI_RELEASES + "0" * 64
+        rules = [
+            ("list --json", json.dumps({"name": "teruisi-ai", "status": "Running"}).encode()),
+            ("docker info", json.dumps(DOCKER_INFO).encode()),
+            ("/usr/bin/date +%s.%N", lambda a, k: FakeCompleted(str(time.time()).encode())),
+            ("docker image inspect", json.dumps([{"Id": image, "Os": "linux",
+                                                  "Config": {"Entrypoint": ["node", "/opt/pi/entrypoint.mjs"]}}]).encode()),
+            ("SAFE_FAILURE_REASONS", upgrade_handler),
+            ("WorkingDirectory", (old_root + "/backend").encode()),
+            ("ExecStart", ("{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -B -m pi_runner.server --config "
+                           + old_root + "/config.json ; }").encode()),
+            ("ActiveState", b"inactive"),
+        ]
+        lima, _ = self.lima(rules)
+        probe_reply = {"image": image, "sourceSha256": new_sha, "namespace": "pi-agent-v1",
+                       "activeCount": 0, "unresolvedCount": 0, "unsafeUnknownCount": 0, "unknownStoppedVerifiedCount": 0}
+        with patch.object(self.rt, "pi_worker_owned", return_value=None), \
+                patch("pi_runner.client.command", return_value=probe_reply):
+            res = self.rt.upgrade_pi(lima)
+        self.assertTrue(res["upgraded"])
+        self.assertEqual(res["sourceSha256"], new_sha)
+        updated = json.loads(self.rt.PI_CONFIG.read_bytes())
+        self.assertEqual(updated["runnerSourceSha256"], new_sha)
+        self.assertTrue((self.rt.CONFIG / "pi-agent-upgrades" / new_sha / "result.json").is_file())
+
+    def test_upgrade_pi_surfaces_safe_linux_failure_reason_without_mutating_config(self):
+        import time
+        old_cfg = self.configure(source_sha="0" * 64)
+        image = old_cfg["runnerImage"]
+
+        class FailedWithStderr:
+            def __init__(self, stderr):
+                self.stdout = b""
+                self.stderr = stderr
+                self.returncode = 1
+
+        err_payload = json.dumps({
+            "piUpgradeFailure": 1, "stage": "linux_prepare",
+            "reason": "codex_session_blocks_upgrade", "causeReasons": [],
+        }, separators=(",", ":")).encode()
+        rules = [
+            ("list --json", json.dumps({"name": "teruisi-ai", "status": "Running"}).encode()),
+            ("docker info", json.dumps(DOCKER_INFO).encode()),
+            ("/usr/bin/date +%s.%N", lambda a, k: FakeCompleted(str(time.time()).encode())),
+            ("docker image inspect", json.dumps([{"Id": image, "Os": "linux",
+                                                  "Config": {"Entrypoint": ["node", "/opt/pi/entrypoint.mjs"]}}]).encode()),
+            ("SAFE_FAILURE_REASONS", lambda a, k: FailedWithStderr(err_payload)),
+        ]
+        lima, _ = self.lima(rules)
+        with patch.object(self.rt, "pi_worker_owned", return_value=None):
+            with self.assertRaisesRegex(ValueError, "^pi_upgrade_prepare_failed:codex_session_blocks_upgrade$"):
+                self.rt.upgrade_pi(lima)
+        self.assertEqual(json.loads(self.rt.PI_CONFIG.read_bytes())["runnerSourceSha256"], "0" * 64)
+
+    def test_reconcile_frozen_holds_observe_and_apply_validation(self):
+        self.configure()
+        seen = []
+
+        def handler(argv, kwargs):
+            req = json.loads(kwargs["input"].decode())
+            seen.append(req)
+            if not req["apply"]:
+                return FakeCompleted(json.dumps({"mode": "observe", "candidateCount": 2, "candidates": []}).encode())
+            return FakeCompleted(json.dumps({"mode": "apply", "reconciled": 2, "requestId": req["requestId"],
+                                             "containersRemoved": 2, "volumesPreserved": 2}).encode())
+
+        lima, _ = self.lima([("resume_hold_reconciled_frozen", handler)])
+        obs = self.rt.reconcile_frozen_holds(lima)
+        self.assertEqual(obs["mode"], "observe")
+        self.assertFalse(seen[-1]["apply"])
+
+        with patch.object(self.rt, "pi_worker_owned", return_value={"pid": 1}):
+            with self.assertRaisesRegex(ValueError, "^stop_pi_worker_first$"):
+                self.rt.reconcile_frozen_holds(lima, apply=True, confirm_count=2,
+                                               frozen_session_ids=["s1", "s2"], request_id="req-1")
+
+        with patch.object(self.rt, "pi_worker_owned", return_value=None):
+            with self.assertRaisesRegex(ValueError, "^exact_frozen_session_ids_required$"):
+                self.rt.reconcile_frozen_holds(lima, apply=True, confirm_count=2,
+                                               frozen_session_ids=["s1"], request_id="req-1")
+            with self.assertRaisesRegex(ValueError, "^valid_request_id_required$"):
+                self.rt.reconcile_frozen_holds(lima, apply=True, confirm_count=2,
+                                               frozen_session_ids=["s1", "s2"], request_id="bad id!")
+            applied = self.rt.reconcile_frozen_holds(lima, apply=True, confirm_count=2,
+                                                     frozen_session_ids=["s2", "s1"], request_id="req-20261218")
+        self.assertEqual(applied["reconciled"], 2)
+        self.assertEqual(seen[-1]["frozenSessionIds"], ["s1", "s2"])
+
+    def test_embedded_reconcile_script_updates_sqlite_ledger_and_preserves_audit(self):
+        import sqlite3
+        root = Path(self.temp.name) / "release"
+        state = root / "state"
+        state.mkdir(parents=True, mode=0o700)
+        (state / "empty-docker-config").mkdir(mode=0o700)
+        (root / "config.json").write_text(json.dumps({"docker": "/usr/bin/docker", "socket": "/run/user/1000/docker.sock"}))
+        ledger_path = state / "ledger.sqlite3"
+        db = sqlite3.connect(ledger_path)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+            CREATE TABLE sessions (workspace TEXT PRIMARY KEY, identity BLOB, container TEXT, volume TEXT,
+                                   status TEXT, seq INTEGER, container_id TEXT, image TEXT);
+            CREATE TABLE workspace_values (workspace TEXT, name TEXT, value BLOB, PRIMARY KEY(workspace, name));
+            CREATE TABLE events (workspace TEXT, event_seq INTEGER, operation TEXT, record BLOB,
+                                 PRIMARY KEY(workspace, event_seq));
+        """)
+        ident = {"operationId": "op-1", "ownerId": "u@example.com", "conversationId": "pi-session-frozen-1",
+                 "epoch": 1, "generation": 1, "seq": 2}
+        ws = "f" * 64
+        cname = "pi-agent-v1-" + "f" * 32
+        vname = cname + "-workspace"
+        cid = "c" * 64
+        hold = {"reason": "workspace_resume_unknown", "workspaceId": ws, "containerId": cid,
+                "image": "sha256:" + "a" * 64, "volume": vname, "lastSeq": 2}
+        db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?)",
+                   (ws, json.dumps(ident).encode(), cname, vname, "unknown", 2, cid, "sha256:" + "a" * 64))
+        db.execute("INSERT INTO workspace_values VALUES (?,?,?)", (ws, "resumeHold", json.dumps(hold).encode()))
+        db.execute("INSERT INTO workspace_values VALUES (?,?,?)", (ws, "engine", json.dumps("codex").encode()))
+        db.commit()
+        db.close()
+        os.chmod(ledger_path, 0o600)
+
+        removed = []
+
+        def fake_subproc(argv, **kwargs):
+            joined = " ".join(argv)
+            if "ActiveState" in joined:
+                return FakeCompleted(b"inactive\n")
+            if "MainPID" in joined:
+                return FakeCompleted(b"0\n")
+            if argv[:3] == ["/usr/bin/docker", "volume", "inspect"]:
+                return FakeCompleted(json.dumps([{"Name": vname, "Labels": {
+                    "teruisi.pi.workspace": ws, "teruisi.pi.namespace": "pi-agent-v1"}}]).encode())
+            if argv[:3] == ["/usr/bin/docker", "ps", "-aq"]:
+                return FakeCompleted(b"" if removed else (cid.encode() + b"\n"))
+            if argv[:2] == ["/usr/bin/docker", "inspect"]:
+                return FakeCompleted(json.dumps([{"Id": cid, "State": {"Running": False}, "Config": {"Labels": {
+                    "teruisi.pi.workspace": ws, "teruisi.pi.namespace": "pi-agent-v1"}}}]).encode())
+            if argv[:2] == ["/usr/bin/docker", "rm"]:
+                removed.append(argv[2])
+                return FakeCompleted(b"")
+            raise AssertionError("unexpected subprocess: " + joined)
+
+        def run_embedded(payload):
+            import io as _io
+            out = _io.StringIO()
+            fake_stat = os.stat_result((0o100600, 1, 1, 1, 1000, 1000, 100, 0, 0, 0))
+            with patch("os.getuid", return_value=1000), \
+                    patch("pathlib.Path.lstat", return_value=fake_stat), \
+                    patch("pathlib.Path.iterdir", return_value=[]), \
+                    patch("subprocess.run", side_effect=fake_subproc), \
+                    patch("sys.stdin", _io.StringIO(json.dumps(payload))), \
+                    patch("sys.stdout", out):
+                try:
+                    exec(compile(self.rt.LINUX_RECONCILE_FROZEN_HOLDS, "<reconcile>", "exec"), {})
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 0)
+            return json.loads(out.getvalue().strip())
+
+        obs = run_embedded({"releaseRoot": str(root), "namespace": "pi-agent-v1", "apply": False})
+        self.assertEqual(obs["candidateCount"], 1)
+        self.assertEqual(obs["candidates"][0]["conversationId"], "pi-session-frozen-1")
+
+        res = run_embedded({"releaseRoot": str(root), "namespace": "pi-agent-v1", "apply": True,
+                            "confirmCount": 1, "frozenSessionIds": ["pi-session-frozen-1"], "requestId": "req-ok"})
+        self.assertEqual(res, {"mode": "apply", "reconciled": 1, "requestId": "req-ok",
+                               "containersRemoved": 1, "volumesPreserved": 1})
+        self.assertEqual(removed, [cid])
+
+        check_db = sqlite3.connect(ledger_path)
+        self.addCleanup(check_db.close)
+        status, new_cid = check_db.execute("SELECT status, container_id FROM sessions WHERE workspace=?", (ws,)).fetchone()
+        self.assertEqual((status, new_cid), ("frozen", None))
+        self.assertIsNone(check_db.execute("SELECT 1 FROM workspace_values WHERE workspace=? AND name='resumeHold'", (ws,)).fetchone())
+        archived = json.loads(check_db.execute(
+            "SELECT value FROM workspace_values WHERE workspace=? AND name='reconciledResumeHold'", (ws,)).fetchone()[0])
+        self.assertEqual(archived["reconciledRequestId"], "req-ok")
+        event_raw = check_db.execute("SELECT record FROM events WHERE workspace=?", (ws,)).fetchone()[0]
+        self.assertEqual(json.loads(event_raw)["type"], "resume_hold_reconciled_frozen")
+        from pi_runner import runtime_upgrade
+        runtime_upgrade.blocked_codex_sessions(ledger_path)  # must not raise once reconciled to frozen!
+
+
 if __name__ == "__main__":
     unittest.main()

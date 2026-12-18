@@ -1783,6 +1783,16 @@ def finish_unstarted_compact(operation):
         return True
 
 
+ON_DEMAND_RECLAIM_IDLE_SECONDS = 3600
+
+
+def on_demand_reclaim_idle_seconds():
+    seconds = int(os.getenv("PI_ON_DEMAND_RECLAIM_IDLE_SECONDS", str(ON_DEMAND_RECLAIM_IDLE_SECONDS)))
+    if not 60 <= seconds <= 86400:
+        raise ValueError("PI_ON_DEMAND_RECLAIM_IDLE_SECONDS out of bounds")
+    return seconds
+
+
 def _create_with_reclaim_retry(op, payload):
     """Dispatch create; on a signed, side-effect-free session_limit rejection,
     try candidate idle shells in oldest-first order -- skipping any that are
@@ -1811,7 +1821,7 @@ def _create_with_reclaim_retry(op, payload):
     except pi_transport.SessionLimitRejected as rejection:
         from . import pi_workspace
         from .policy import AiError
-        idle_since = timezone.now() - timedelta(seconds=1800)  # Runner's own idleSeconds stop timeout.
+        idle_since = timezone.now() - timedelta(seconds=on_demand_reclaim_idle_seconds())  # Runner's own idleSeconds stop timeout.
         candidates = pi_workspace.idle_reclaim_candidates(idle_since=idle_since,
             scan_limit=pi_workspace.RECLAIM_SCAN_BOUND, exclude_session_id=op.session_id)
         reclaimed = False
