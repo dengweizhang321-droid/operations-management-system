@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  getModuleEntryView,
+  getModuleSubNavItems,
   importSourceKeys,
   isImportSourceKey,
   isModuleKey,
@@ -45,6 +47,25 @@ test("navigation catalog preserves the twelve modules and task-oriented group or
   assert.deepEqual(new Set(navItems.map((item) => item.key)), new Set(moduleKeys));
   assert.equal(isModuleKey("inventory"), true);
   assert.equal(isModuleKey("unknown"), false);
+  assert.equal(getModuleEntryView("ai"), "agents");
+  assert.deepEqual(
+    getModuleSubNavItems("ai", { canManageAi: true }).map((item) => [item.view, item.label]),
+    [
+      ["agents", "项目与任务"],
+      ["space", "AI 空间"],
+      ["pipelines", "分析流水线"],
+      ["reports", "报告模板"],
+      ["skills", "技能库"],
+      ["scheduled", "定时任务"],
+      ["memory", "个人记忆"],
+      ["configuration", "口径与知识"],
+      ["management", "AI 管理"],
+    ],
+  );
+  assert.deepEqual(
+    getModuleSubNavItems("ai", { canManageAi: false }).map((item) => item.view),
+    ["agents", "space", "memory"],
+  );
 });
 
 test("import source catalog exposes every current legal value", () => {

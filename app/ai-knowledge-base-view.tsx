@@ -89,6 +89,7 @@ export default function AiKnowledgeBaseView() {
   const [hits, setHits] = useState<KbSearchHit[]>([]);
   const [searchMeta, setSearchMeta] = useState<{ matchMode: string; degradedToLexical: boolean; reranked: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ingestOpen, setIngestOpen] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -245,11 +246,11 @@ export default function AiKnowledgeBaseView() {
   };
 
   return (
-    <section className="panel" aria-label="产品知识库与混合向量 RAG" style={{ marginTop: 16 }}>
+    <section aria-label="产品知识库与混合向量 RAG">
       <div className="section-header">
         <div>
-          <span className="eyebrow">PRODUCT KNOWLEDGE RAG · PHASE 5</span>
-          <h3>产品知识库（双轨切块 + 混合向量 RRF 检索 + Chat 自动出处溯源）</h3>
+          <span className="eyebrow">PRODUCT KNOWLEDGE RAG</span>
+          <h3>产品知识库（已入库 {docs.length} 份 · 双轨切块 + 混合向量 RRF 检索）</h3>
           <p className="report-muted">
             结构化 Excel/CSV 参数表按「1 行 1 完整型号卡片」入库，说明书 PDF/DOCX/MD 按章节树滑窗切块；Chat 问答自动召回并强制标注出处。
           </p>
@@ -261,8 +262,11 @@ export default function AiKnowledgeBaseView() {
           <span className="report-badge">
             Rerank：{rerankModel ? rerankModel.name : "未启用（RRF 直出）"}
           </span>
-          <button className="secondary-button" onClick={() => void load()} disabled={busy}>
+          <button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>
             刷新
+          </button>
+          <button type="button" className={ingestOpen || docs.length === 0 ? "secondary-button" : "primary-button"} onClick={() => setIngestOpen((v) => !v)} disabled={busy}>
+            {ingestOpen ? "收起导入" : "＋ 导入产品资料"}
           </button>
         </div>
       </div>
@@ -270,9 +274,9 @@ export default function AiKnowledgeBaseView() {
       {error && <div role="alert" className="report-error">{error}</div>}
       {notice && <div role="status" className="report-note">{notice}</div>}
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 12 }}>
-        <div className="panel">
-          <h4>1. 导入产品资料（参数表 / 说明书 / 售后问答）</h4>
+      {(ingestOpen || docs.length === 0) && (
+        <div className="panel" style={{ marginTop: 12, padding: 16, background: "var(--color-bg-subtle)" }}>
+          <h4 style={{ marginTop: 0 }}>导入产品资料（参数表 / 说明书 / 售后问答）</h4>
           <div style={{ display: "grid", gap: 8 }}>
             <input placeholder="文档标题（如：2026志高直饮机参数总表）" value={title} onChange={(e) => setTitle(e.target.value)} />
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
@@ -284,7 +288,7 @@ export default function AiKnowledgeBaseView() {
               <input placeholder="品类（如：直饮机）" value={category} onChange={(e) => setCategory(e.target.value)} />
               <input placeholder="品牌（如：志高）" value={brand} onChange={(e) => setBrand(e.target.value)} />
             </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               <input style={{ width: 90 }} placeholder="版本" value={version} onChange={(e) => setVersion(e.target.value)} />
               <label className="report-import">
                 上传文件（.xlsx / .csv / .pdf / .docx / .md）
@@ -305,32 +309,36 @@ export default function AiKnowledgeBaseView() {
               value={textContent}
               onChange={(e) => setTextContent(e.target.value)}
             />
-            <button className="primary-button" disabled={busy || !title.trim() || !textContent.trim()} onClick={() => void handleTextIngest()}>
-              录入粘贴正文
-            </button>
+            <div>
+              <button type="button" className="primary-button" disabled={busy || !title.trim() || !textContent.trim()} onClick={() => void handleTextIngest()}>
+                录入粘贴正文
+              </button>
+            </div>
           </div>
         </div>
+      )}
 
-        <div className="panel">
-          <h4>2. 混合检索效果测试（Chat 同款召回引擎）</h4>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input
-              style={{ flex: 1 }}
-              placeholder="例如：ZG-70L 功率多大？或者 商用开水器怎么清洗水垢？"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") void handleSearch(); }}
-            />
-            <button className="primary-button" disabled={busy || !query.trim()} onClick={() => void handleSearch()}>
-              测试召回
-            </button>
-          </div>
-          {searchMeta && (
-            <p className="report-muted" style={{ fontSize: 12, marginTop: 6 }}>
-              模式：<code>{searchMeta.matchMode}</code> · Rerank：{searchMeta.reranked ? "已精排" : "未启用"}
-              {searchMeta.degradedToLexical ? " · 已自动降级为精确型号 + BM25 检索" : ""}
-            </p>
-          )}
+      <div className="panel" style={{ marginTop: 14, padding: 16 }}>
+        <h4 style={{ marginTop: 0 }}>混合检索效果实测（Chat 同款召回引擎）</h4>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            style={{ flex: 1 }}
+            placeholder="输入型号或问题验证召回，例如：ZG-70L 功率多大？或 商用开水器怎么清洗水垢？"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") void handleSearch(); }}
+          />
+          <button type="button" className="primary-button" disabled={busy || !query.trim()} onClick={() => void handleSearch()}>
+            测试召回
+          </button>
+        </div>
+        {searchMeta && (
+          <p className="report-muted" style={{ fontSize: 12, marginTop: 6 }}>
+            模式：<code>{searchMeta.matchMode}</code> · Rerank：{searchMeta.reranked ? "已精排" : "未启用"}
+            {searchMeta.degradedToLexical ? " · 已自动降级为精确型号 + BM25 检索" : ""}
+          </p>
+        )}
+        {hits.length > 0 && (
           <div style={{ display: "grid", gap: 8, marginTop: 8, maxHeight: 260, overflow: "auto" }}>
             {hits.map((h) => (
               <div key={h.id} style={{ border: "1px solid var(--border, #e5e7eb)", borderRadius: 6, padding: 8 }}>
@@ -346,10 +354,10 @@ export default function AiKnowledgeBaseView() {
               </div>
             ))}
           </div>
-        </div>
+        )}
       </div>
 
-      <div style={{ marginTop: 12 }}>
+      <div style={{ marginTop: 14 }}>
         <h4>已入库产品知识文档（{docs.length}）</h4>
         {docs.length === 0 ? (
           <p className="report-muted">尚未导入产品知识文档。上传商品参数 Excel 或说明书后，Chat 将自动启用精确型号+语义混合召回。</p>
@@ -366,10 +374,10 @@ export default function AiKnowledgeBaseView() {
                   {doc.brand || "未标品牌"} · {doc.category || "未标品类"} · 共 {doc.chunkCount} 切块（已向量化 {doc.indexedChunkCount}）
                 </p>
                 <div className="report-actions">
-                  <button className="secondary-button" disabled={busy} onClick={() => void handleReindex(doc)}>
+                  <button type="button" className="secondary-button" disabled={busy} onClick={() => void handleReindex(doc)}>
                     增量重算向量
                   </button>
-                  <button className="secondary-button" disabled={busy} onClick={() => void handleDelete(doc)}>
+                  <button type="button" className="secondary-button" disabled={busy} onClick={() => void handleDelete(doc)}>
                     删除
                   </button>
                 </div>

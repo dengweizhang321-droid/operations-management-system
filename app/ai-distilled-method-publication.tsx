@@ -25,10 +25,10 @@ const publicationLabels: Record<Publication["state"], string> = {
   unpublished: "待发布", enabled: "已发布 · 已启用", disabled: "已发布 · 已停用", unavailable: "发布状态待核实",
 };
 
-type LibraryProps = { libraryVersion?: number; onLibraryChange: () => void };
+type LibraryProps = { libraryVersion?: number; onLibraryChange: () => void; defaultOpen?: boolean };
 
-export default function AiDistilledMethodPublication({ libraryVersion, onLibraryChange }: LibraryProps) {
-  const [opened, setOpened] = useState(false);
+export default function AiDistilledMethodPublication({ libraryVersion, onLibraryChange, defaultOpen = false }: LibraryProps) {
+  const [opened, setOpened] = useState(defaultOpen);
   return <section className="panel" aria-label="已批准的文字方法候选">
     <div className="section-header"><h3>文字方法发布</h3><button type="button" className="secondary-button" aria-expanded={opened} onClick={() => setOpened(value => !value)}>{opened ? "收起发布台" : "查看已批准候选"}</button></div>
     <p>在 Agent 已完成任务中生成草稿并人工审核。批准后由管理员选择领域和触发词，发布到此资源库。</p>

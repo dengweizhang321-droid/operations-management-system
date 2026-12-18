@@ -22,7 +22,7 @@ type Run = { id: string; name: string; status: string; dryRun: boolean; workflow
 type Node = { id: string; key: string; type: string; status: string; version: number; output?: { answer?: string }; instruction: string; errorCode?: string };
 type ReportModel = { id: string; name: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type Detail = { item: Run; snapshot?: { schemaVersion?: string; question?: string; evidenceProtocol?: string; executionProfile?: string }; screeningPreparation?: unknown; screening?: unknown; professionalAnalyses?: unknown; budget?: BudgetResult; sections?: { title: string; body: string }[]; contentError?: string; delivery: { status: string; channelId: string } | null; workflow: { id: string; status: string; version: number; retryable: boolean; nodes: Node[] } };
-const labels = { templates: "报告模板", skills: "Skill 管理", pipelines: "AI 流水线" };
+const labels = { templates: "报告模板", skills: "技能库", pipelines: "分析流水线" };
 const statuses: Record<string, string> = { queued: "排队中", running: "运行中", waiting_review: "待人工复核", completed: "已完成", failed: "失败", paused: "暂停", cancelled: "已取消", rejected: "已拒绝", pending: "等待前序", skipped: "空跑通过" };
 const scenes: Record<string, string> = { weekly: "网店经营周报", inventory: "库存健康报告", promotion: "推广复盘" };
 const domains: Record<string, string> = { sales: "销售", inventory: "库存", netshop: "网店", market: "市场", customer_service: "客服", finance: "财务" };
@@ -46,7 +46,26 @@ function exportSkill(item: Item) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export default function AiReportWorkbenchView({ kind }: { kind: Kind }) {
+export default function AiReportWorkbenchView({
+  kind,
+  requestedSubTab = null,
+}: {
+  kind: Kind;
+  requestedSubTab?: { tab: string; nonce: number } | null;
+}) {
+  const [pipelineTab, setPipelineTab] = useState<"standard" | "workbench">("standard");
+  const [skillTab, setSkillTab] = useState<"packages" | "methods" | "candidates">("packages");
+  const lastNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!requestedSubTab || lastNonceRef.current === requestedSubTab.nonce) return;
+    lastNonceRef.current = requestedSubTab.nonce;
+    if (kind === "pipelines" && (requestedSubTab.tab === "standard" || requestedSubTab.tab === "workbench")) {
+      setPipelineTab(requestedSubTab.tab);
+    }
+    if (kind === "skills" && (requestedSubTab.tab === "packages" || requestedSubTab.tab === "methods" || requestedSubTab.tab === "candidates")) {
+      setSkillTab(requestedSubTab.tab);
+    }
+  }, [kind, requestedSubTab]);
   const [library, setLibrary] = useState<Library | null>(null);
   const [runs, setRuns] = useState<Run[]>([]);
   const [page, setPage] = useState(1);
@@ -199,20 +218,71 @@ export default function AiReportWorkbenchView({ kind }: { kind: Kind }) {
     try { promotionContentReady = projectPromotionReport(detail).scan === "verified"; }
     catch { promotionContentReady = false; }
   }
+  const showLibrarySection = kind === "templates"
+    || (kind === "pipelines" && pipelineTab === "standard")
+    || (kind === "skills" && skillTab === "methods");
+
   return <div className="ai-report-workbench">
-    <section className="panel report-intro"><div><span className="eyebrow">{kind === "templates" ? "REPORT LIBRARY" : kind === "skills" ? "METHOD LIBRARY" : "REPEATABLE ANALYSIS"}</span><h2>{labels[kind]}</h2><p>{kind === "templates" ? "固定章节与写作要求，让每次交付都有一致结构和可核查来源。" : kind === "skills" ? "沉淀文字分析方法。聊天按触发词匹配，报告流水线可指定方法；任务固定资源库版本。" : "选择场景和范围，自动取数与分析，人工复核后交付报告。"}</p></div><div className="report-actions"><button className="secondary-button" onClick={() => void load()} disabled={loading}>刷新</button><button className="secondary-button" onClick={() => setHistoryOpen(!historyOpen)}>版本记录</button><button className="primary-button" onClick={add} disabled={!library || busy}>新增{kind === "skills" ? "技能" : kind === "templates" ? "模板" : "流水线"}</button></div></section>
-    {kind === "pipelines" && <AiBusinessWorkbench onReportCreated={id => { void openDetail(id); void load(); }} />}
-    {kind === "skills" && <AiSkillPackagesPanel />}
-    {kind === "skills" && <AiDistilledMethodPublication libraryVersion={library?.version} onLibraryChange={() => { void load(); }} />}
+    {kind === "pipelines" && (
+      <div className="ai-subview-bar">
+        <div className="ai-subview-pills" role="tablist" aria-label="分析流水线工作模式">
+          <button type="button" role="tab" aria-selected={pipelineTab === "standard"} className={pipelineTab === "standard" ? "active" : ""} onClick={() => setPipelineTab("standard")}>
+            标准流水线与我的报告
+          </button>
+          <button type="button" role="tab" aria-selected={pipelineTab === "workbench"} className={pipelineTab === "workbench" ? "active" : ""} onClick={() => setPipelineTab("workbench")}>
+            深度取数与专项筛查（经营分析工作台）
+          </button>
+        </div>
+      </div>
+    )}
+
+    {kind === "skills" && (
+      <div className="ai-subview-bar">
+        <div className="ai-subview-pills" role="tablist" aria-label="技能库分类">
+          <button type="button" role="tab" aria-selected={skillTab === "packages"} className={skillTab === "packages" ? "active" : ""} onClick={() => setSkillTab("packages")}>
+            核心 Skill 技能包（本地同步 / ZIP）
+          </button>
+          <button type="button" role="tab" aria-selected={skillTab === "methods"} className={skillTab === "methods" ? "active" : ""} onClick={() => setSkillTab("methods")}>
+            轻量文字方法（触发词匹配）
+          </button>
+          <button type="button" role="tab" aria-selected={skillTab === "candidates"} className={skillTab === "candidates" ? "active" : ""} onClick={() => setSkillTab("candidates")}>
+            提炼候选审核发布
+          </button>
+        </div>
+      </div>
+    )}
+
+    {kind === "pipelines" && pipelineTab === "workbench" && (
+      <AiBusinessWorkbench onReportCreated={id => { setPipelineTab("standard"); void openDetail(id); void load(); }} />
+    )}
+    {kind === "skills" && skillTab === "packages" && <AiSkillPackagesPanel />}
+    {kind === "skills" && skillTab === "candidates" && (
+      <AiDistilledMethodPublication defaultOpen libraryVersion={library?.version} onLibraryChange={() => { void load(); }} />
+    )}
+
+    {showLibrarySection && (
+      <section className="panel report-intro">
+        <div>
+          <span className="eyebrow">{kind === "templates" ? "REPORT LIBRARY" : kind === "skills" ? "METHOD LIBRARY" : "REPEATABLE ANALYSIS"}</span>
+          <h2>{kind === "skills" ? "轻量文字分析方法" : labels[kind]}</h2>
+          <p>{kind === "templates" ? "固定章节与写作要求，让每次交付都有一致结构和可核查来源。" : kind === "skills" ? "沉淀按触发词匹配的轻量 Markdown 分析方法；对话最多自动匹配 3 条，报告流水线也可固定引用。" : "选择固定经营场景与日期范围，自动取数与分析，人工复核后交付 HTML / Excel 报告。"}</p>
+        </div>
+        <div className="report-actions">
+          <button className="secondary-button" onClick={() => void load()} disabled={loading}>刷新</button>
+          <button className="secondary-button" onClick={() => setHistoryOpen(!historyOpen)}>版本记录</button>
+          {kind === "skills" && <label className="report-import">导入 .md<input type="file" accept=".md" onChange={e => { void importSkill(e.target.files?.[0]); e.target.value = ""; }} /></label>}
+          <button className="primary-button" onClick={add} disabled={!library || busy}>＋ 新增{kind === "skills" ? "文字方法" : kind === "templates" ? "模板" : "流水线"}</button>
+        </div>
+      </section>
+    )}
     {readError && <div role="alert" className="report-error">读取失败：{readError}</div>}
     {writeError && <div role="alert" className="report-error">操作未完成：{writeError}</div>}
     {notice && <div role="status" className="report-note">{notice}</div>}
-    {loading && !library && <section className="panel" role="status">正在读取资源库…</section>}
-    {historyOpen && <section className="panel"><h3>版本记录</h3><p>恢复单项时，先查看旧版本并点“编辑”，保存会追加到当前版本；旧报告保留原快照。</p><div className="report-actions"><button onClick={() => setHistorical(null)}>当前 v{library?.version}</button>{history.map(h => <button key={h.version} onClick={() => void mutate(async () => { const value = await api<{ item: Library }>("/api/ai/report-library?version=" + h.version); if (mounted.current) setHistorical(value.item); }, "正在查看历史版本 v" + h.version)}>v{h.version} · {h.created_by}</button>)}<button disabled={historyPage === 1} onClick={() => setHistoryPage(v => v-1)}>上一页</button><button disabled={!historyMore} onClick={() => setHistoryPage(v => v+1)}>下一页</button></div></section>}
-    {kind === "skills" && <div className="report-note">首版支持文字技能，最多按触发词匹配3条；领域需与实际工具目录关联。<label className="report-import">导入 .md<input type="file" accept=".md" onChange={e => { void importSkill(e.target.files?.[0]); e.target.value = ""; }} /></label></div>}
-    {historical && <div className="report-note">正在查看 v{historical.version}，启动任务须返回当前版本。<button onClick={() => setHistorical(null)}>返回当前</button></div>}
-    <div className="report-grid">{(historical ?? library)?.config[kind].map(item => <article key={item.id} className="panel report-card"><div className="report-card-top"><span className="report-badge">{kind === "skills" ? "分析方法" : scenes[item.scene ?? ""]}</span><span>{item.enabled ? "已启用" : "已停用"}</span></div><h3>{item.name}</h3><p>{item.description || String(item.sections?.length) + " 个章节 · " + (item.format === "xlsx" ? "Excel 工作簿" : "HTML 报告")}</p>{kind === "templates" && <ol>{item.sections?.map(title => <li key={title}>{title}</li>)}</ol>}{kind === "skills" && <p className="report-muted">触发词：{item.keywords?.join("、")}</p>}{kind === "pipelines" && <div className="report-flow" aria-label="流水线步骤"><span>核验取数</span><b>→</b><span>分析报告</span><b>→</b><span>人工复核</span><b>→</b><span>交付</span></div>}<div className="report-actions">{kind === "skills" && isDistilled(item) ? <button className="secondary-button" onClick={() => void toggleDistilled(item)} disabled={busy || loading || !!historical}>{item.enabled ? "停用文字方法" : "启用文字方法"}</button> : <button className="secondary-button" onClick={() => edit(item)} disabled={busy}>编辑</button>}{kind === "skills" && <button className="secondary-button" onClick={() => exportSkill(item)}>导出 .md</button>}{kind === "pipelines" && <button className="primary-button" disabled={!item.enabled || !!historical || busy} onClick={() => { setSelected(item); setWriteError(""); }}>配置并运行</button>}</div></article>)}</div>
-    {kind === "pipelines" && <section className="panel"><div className="section-header"><h3>我的报告任务</h3><span>第 {page} 页</span></div><div className="report-table"><table><thead><tr><th>报告</th><th>范围</th><th>版本</th><th>状态</th><th>操作</th></tr></thead><tbody>{runs.map(run => <tr key={run.id}><td>{run.name}<small>{run.dryRun ? "空跑" : "正式分析"} · {new Date(run.createdAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}</small>{modelLabel(run) && <small>{modelLabel(run)}</small>}</td><td>{run.scope.platform} · {run.scope.shop}<small>{run.scope.startDate} 至 {run.scope.endDate}</small></td><td>v{run.version}</td><td>{statuses[run.status] || run.status}</td><td><button className="row-action" onClick={() => void openDetail(run.id)}>查看与复核</button></td></tr>)}</tbody></table></div>{!runs.length && <p className="report-muted">还没有报告任务。先选择一个场景，空跑验证流程后再启动分析。</p>}<div className="report-actions"><button disabled={page === 1 || loading} onClick={() => setPage(p => p-1)}>上一页</button><button disabled={!more || loading} onClick={() => setPage(p => p+1)}>下一页</button></div></section>}
+    {showLibrarySection && loading && !library && <section className="panel" role="status">正在读取资源库…</section>}
+    {showLibrarySection && historyOpen && <section className="panel"><h3>版本记录</h3><p>恢复单项时，先查看旧版本并点“编辑”，保存会追加到当前版本；旧报告保留原快照。</p><div className="report-actions"><button onClick={() => setHistorical(null)}>当前 v{library?.version}</button>{history.map(h => <button key={h.version} onClick={() => void mutate(async () => { const value = await api<{ item: Library }>("/api/ai/report-library?version=" + h.version); if (mounted.current) setHistorical(value.item); }, "正在查看历史版本 v" + h.version)}>v{h.version} · {h.created_by}</button>)}<button disabled={historyPage === 1} onClick={() => setHistoryPage(v => v-1)}>上一页</button><button disabled={!historyMore} onClick={() => setHistoryPage(v => v+1)}>下一页</button></div></section>}
+    {showLibrarySection && historical && <div className="report-note">正在查看 v{historical.version}，启动任务须返回当前版本。<button onClick={() => setHistorical(null)}>返回当前</button></div>}
+    {showLibrarySection && <div className="report-grid">{(historical ?? library)?.config[kind].map(item => <article key={item.id} className="panel report-card"><div className="report-card-top"><span className="report-badge">{kind === "skills" ? "分析方法" : scenes[item.scene ?? ""]}</span><span>{item.enabled ? "已启用" : "已停用"}</span></div><h3>{item.name}</h3><p>{item.description || String(item.sections?.length) + " 个章节 · " + (item.format === "xlsx" ? "Excel 工作簿" : "HTML 报告")}</p>{kind === "templates" && <ol>{item.sections?.map(title => <li key={title}>{title}</li>)}</ol>}{kind === "skills" && <p className="report-muted">触发词：{item.keywords?.join("、")}</p>}{kind === "pipelines" && <div className="report-flow" aria-label="流水线步骤"><span>核验取数</span><b>→</b><span>分析报告</span><b>→</b><span>人工复核</span><b>→</b><span>交付</span></div>}<div className="report-actions">{kind === "skills" && isDistilled(item) ? <button className="secondary-button" onClick={() => void toggleDistilled(item)} disabled={busy || loading || !!historical}>{item.enabled ? "停用文字方法" : "启用文字方法"}</button> : <button className="secondary-button" onClick={() => edit(item)} disabled={busy}>编辑</button>}{kind === "skills" && <button className="secondary-button" onClick={() => exportSkill(item)}>导出 .md</button>}{kind === "pipelines" && <button className="primary-button" disabled={!item.enabled || !!historical || busy} onClick={() => { setSelected(item); setWriteError(""); }}>配置并运行</button>}</div></article>)}</div>}
+    {kind === "pipelines" && pipelineTab === "standard" && <section className="panel"><div className="section-header"><h3>我的报告任务</h3><span>第 {page} 页</span></div><div className="report-table"><table><thead><tr><th>报告</th><th>范围</th><th>版本</th><th>状态</th><th>操作</th></tr></thead><tbody>{runs.map(run => <tr key={run.id}><td>{run.name}<small>{run.dryRun ? "空跑" : "正式分析"} · {new Date(run.createdAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}</small>{modelLabel(run) && <small>{modelLabel(run)}</small>}</td><td>{run.scope.platform} · {run.scope.shop}<small>{run.scope.startDate} 至 {run.scope.endDate}</small></td><td>v{run.version}</td><td>{statuses[run.status] || run.status}</td><td><button className="row-action" onClick={() => void openDetail(run.id)}>查看与复核</button></td></tr>)}</tbody></table></div>{!runs.length && <p className="report-muted">还没有报告任务。先选择一个上方场景，空跑验证流程后再启动分析。</p>}<div className="report-actions"><button disabled={page === 1 || loading} onClick={() => setPage(p => p-1)}>上一页</button><button disabled={!more || loading} onClick={() => setPage(p => p+1)}>下一页</button></div></section>}
     {draft && <section className="panel report-editor" aria-label="资源编辑器"><div className="section-header"><h3>编辑{labels[kind]}</h3><button onClick={() => setDraft(null)} disabled={busy}>关闭</button></div><form onSubmit={e => { e.preventDefault(); void save(); }}><div className="report-fields"><label>名称<input required maxLength={80} value={draft.name} onChange={e => change({ name: e.target.value })} /></label><label>标识<input required pattern="[a-z0-9]+(-[a-z0-9]+)*" maxLength={64} value={draft.id} onChange={e => change({ id: e.target.value })} /><small>同标识保存会追加新版本；更改标识会新增一项。</small></label></div><label className="report-checkbox"><input type="checkbox" checked={draft.enabled} onChange={e => change({ enabled: e.target.checked })} />启用</label>
       {kind !== "skills" && <label>场景<select value={draft.scene} onChange={e => change({ scene: e.target.value, ...(kind === "pipelines" ? { templateId: library?.config.templates.find(t => t.scene === e.target.value)?.id ?? "" } : {}) })}>{Object.entries(scenes).map(([id,name]) => <option key={id} value={id}>{name}</option>)}</select></label>}
       {kind === "templates" && <><label>主交付格式<select value={draft.format} onChange={e => change({ format: e.target.value })}><option value="html">HTML 报告 + Excel 明细</option><option value="xlsx">Excel 工作簿 + HTML 报告</option></select></label><label>章节骨架（每行一章，最多8章）<textarea required rows={6} value={draft.sections?.join("\n")} onChange={e => change({ sections: e.target.value.split("\n") })} /></label><label>取数步骤<textarea required rows={4} maxLength={800} value={draft.dataSteps} onChange={e => change({ dataSteps: e.target.value })} /></label><label>写作规范<textarea required rows={4} maxLength={800} value={draft.writingRules} onChange={e => change({ writingRules: e.target.value })} /></label></>}

@@ -555,6 +555,7 @@ function AiAssistantView({
   contextError = "",
   composerModeControl,
   onHandoffToAgent,
+  managementSection = "all",
 }: {
   currentUser: CurrentUser | null;
   initialContextPrompt?: string;
@@ -570,6 +571,7 @@ function AiAssistantView({
    * supplies this; it is absent (and the card's button hidden) everywhere else
    * AiAssistantView is mounted standalone. */
   onHandoffToAgent?: (payload: { task: string; reason: string; preferredEngine?: "codex"; files?: File[] }) => void;
+  managementSection?: "all" | "models" | "channels";
 }) {
   const showChat = workspace === "chat";
   const showManagement = workspace === "management";
@@ -597,7 +599,9 @@ function AiAssistantView({
   const [chatSettings, setChatSettings] = useState<ChatComposerSettings>(DEFAULT_CHAT_SETTINGS);
   const [modelDraft, setModelDraft] = useState<AiModelDraft>(() => newAiModelDraft());
   const [modelBaseUrlDirty, setModelBaseUrlDirty] = useState(false);
+  const [modelFormOpen, setModelFormOpen] = useState(false);
   const [channelDraft, setChannelDraft] = useState<AiChannelDraft>(() => newAiChannelDraft());
+  const [channelFormOpen, setChannelFormOpen] = useState(false);
   const [chatLoading, setChatLoading] = useState(showChat);
   const [configurationState, setConfigurationState] = useState<AiConfigurationState>("idle");
   const [configurationLoaded, setConfigurationLoaded] = useState(false);
@@ -1715,6 +1719,7 @@ function AiAssistantView({
       setConfigurationNotice(`模型“${payload.item.name}”已保存。`);
       setModelDraft(newAiModelDraft());
       setModelBaseUrlDirty(false);
+      setModelFormOpen(false);
       await loadConfiguration();
     } catch (reason) { setConfigurationError(reason instanceof Error ? reason.message : "保存模型失败"); }
     finally { setSavingModel(false); }
@@ -1729,6 +1734,7 @@ function AiAssistantView({
       if (!response.ok || !payload?.item) throw new Error(payload?.error || "保存渠道失败");
       setConfigurationNotice(`渠道“${payload.item.name}”已保存。`);
       setChannelDraft(newAiChannelDraft());
+      setChannelFormOpen(false);
       await loadConfiguration();
     } catch (reason) { setConfigurationError(reason instanceof Error ? reason.message : "保存渠道失败"); }
     finally { setSavingChannel(false); }
@@ -1802,6 +1808,7 @@ function AiAssistantView({
 
   const editModel = (item: AiModelRecord) => {
     setModelBaseUrlDirty(false);
+    setModelFormOpen(true);
     setModelDraft({
       id: item.id,
       expectedVersion: item.version,
@@ -1821,7 +1828,7 @@ function AiAssistantView({
       maxTotalToolCalls: item.maxTotalToolCalls,
     });
   };
-  const editChannel = (item: AiChannelRecord) => setChannelDraft({ id: item.id, name: item.name, kind: item.kind, status: item.status, sendEnabled: item.sendEnabled, callbackEnabled: item.callbackEnabled, webhookUrl: "", callbackToken: "", aesKey: "", receiverId: item.receiverId });
+  const editChannel = (item: AiChannelRecord) => { setChannelFormOpen(true); setChannelDraft({ id: item.id, name: item.name, kind: item.kind, status: item.status, sendEnabled: item.sendEnabled, callbackEnabled: item.callbackEnabled, webhookUrl: "", callbackToken: "", aesKey: "", receiverId: item.receiverId }); };
 
   const isEditingModel = Boolean(modelDraft.id);
   const isEditingChannel = Boolean(channelDraft.id);
@@ -1871,30 +1878,68 @@ function AiAssistantView({
     />}
     {showManagement && (isAdmin ? <>
       <article className="panel ai-permission-card">
-        <div className="section-header"><div><h2>AI 管理</h2><p>集中维护对话模型与聊天渠道；密钥始终加密保存，列表仅显示脱敏信息。</p></div><button type="button" className="secondary-button" onClick={() => void loadConfiguration()} disabled={configurationState === "loading"}>{configurationState === "loading" ? "刷新中…" : "刷新配置"}</button></div>
+        <div className="section-header">
+          <div>
+            <h2>{managementSection === "models" ? "对话 / 视觉 / 向量模型与费用" : managementSection === "channels" ? "外部通知与回调渠道" : "AI 管理"}</h2>
+            <p>{managementSection === "channels" ? "管理钉钉与企业微信群机器人及应用回调；密钥始终加密保存，列表仅显示脱敏信息。" : "集中维护对话、视觉识别、向量 Embedding 与重排模型；已配置模型状态与近 7 天费用优先展示，密钥仅显示脱敏尾号。"}</p>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="button" className="secondary-button" onClick={() => void loadConfiguration()} disabled={configurationState === "loading"}>{configurationState === "loading" ? "刷新中…" : "刷新配置"}</button>
+            {managementSection !== "channels" && (
+              <button
+                type="button"
+                className={modelFormOpen || isEditingModel ? "secondary-button" : "primary-button"}
+                onClick={() => {
+                  if (modelFormOpen || isEditingModel) { setModelDraft(newAiModelDraft()); setModelBaseUrlDirty(false); setModelFormOpen(false); }
+                  else { setModelDraft(newAiModelDraft()); setModelBaseUrlDirty(false); setModelFormOpen(true); }
+                }}
+              >
+                {modelFormOpen || isEditingModel ? "收起模型表单" : "＋ 新增模型配置"}
+              </button>
+            )}
+            {managementSection !== "models" && (
+              <button
+                type="button"
+                className={channelFormOpen || isEditingChannel ? "secondary-button" : "primary-button"}
+                onClick={() => {
+                  if (channelFormOpen || isEditingChannel) { setChannelDraft(newAiChannelDraft()); setChannelFormOpen(false); }
+                  else { setChannelDraft(newAiChannelDraft()); setChannelFormOpen(true); }
+                }}
+              >
+                {channelFormOpen || isEditingChannel ? "收起渠道表单" : "＋ 新增聊天渠道"}
+              </button>
+            )}
+          </div>
+        </div>
       </article>
       {!configurationLoaded && (configurationState === "idle" || configurationState === "loading") && <section className="panel data-state" role="status"><span className="state-spinner" /><strong>正在读取模型与渠道配置</strong><p>正在加载脱敏后的管理配置…</p></section>}
       {!configurationLoaded && configurationState === "error" && <section className="panel data-state data-state-error" role="alert"><span className="state-symbol">!</span><strong>配置管理暂时不可用</strong><p>{configurationError}</p><button type="button" className="secondary-button" onClick={() => void loadConfiguration()}>重新加载配置</button></section>}
       {(configurationState === "ready" || configurationLoaded) && <>
+      {managementSection !== "channels" && <>
       <article className="panel ai-admin-card data-refresh-region" aria-busy={configurationState === "loading"}>
         {(configurationError || configurationNotice) && <div className={`inventory-feedback ${configurationError ? "inventory-feedback-error" : "inventory-feedback-success"}`} role={configurationError ? "alert" : "status"}><span>{configurationError ? "!" : "✓"}</span><div><strong>{configurationError ? "配置操作失败" : "配置操作成功"}</strong><p>{configurationError || configurationNotice}</p></div></div>}
-        <div className="section-header"><div><h3>{isEditingModel ? "编辑模型配置" : "新增模型配置"}</h3><p>支持 OpenAI 兼容接口和 Anthropic Messages 接口。密钥加密保存，列表只显示末四位。</p></div>{isEditingModel && <button type="button" className="text-button" onClick={() => { setModelDraft(newAiModelDraft()); setModelBaseUrlDirty(false); }}>取消编辑</button>}</div>
-        <form className="ai-config-form" onSubmit={(event) => void saveModel(event)}>
-          <label><span>配置名称</span><input value={modelDraft.name} required maxLength={100} onChange={(event) => setModelDraft((current) => ({ ...current, name: event.target.value }))} placeholder="例如：生产文本模型" /></label>
-          <label><span>协议</span><SearchableSelect value={modelDraft.protocol} onChange={(value) => setModelDraft((current) => ({ ...current, protocol: value as AiModelProtocol, generationOptions: { ...current.generationOptions, openaiApiMode: value === "anthropic" ? undefined : current.generationOptions.openaiApiMode }, reasoningMode: value === "openai_compatible" ? current.reasoningMode : "auto" }))} ariaLabel="模型协议" searchPlaceholder="搜索模型协议" options={[{ value: "openai_compatible", label: "OpenAI 兼容" }, { value: "anthropic", label: "Anthropic" }]} /></label>
-          <label><span>能力类型</span><SearchableSelect value={modelDraft.modelType} onChange={(value) => setModelDraft((current) => ({ ...current, modelType: value as AiModelType }))} ariaLabel="模型能力类型" searchPlaceholder="搜索模型能力" options={[{ value: "text", label: "文本对话（不读取图片）" }, { value: "vision", label: "视觉识别（读取图片）" }, { value: "embedding", label: "向量 Embedding（产品知识库 RAG）" }, { value: "rerank", label: "重排 Rerank（知识检索精排）" }]} /><small>市场主图价格识别选择“视觉识别”；产品知识库向量化选择“向量 Embedding”（不会进入对话模型下拉）。</small></label>
-          <label><span>模型标识</span><input value={modelDraft.modelName} required maxLength={100} onChange={(event) => setModelDraft((current) => ({ ...current, modelName: event.target.value }))} placeholder="例如：gpt-4.1-mini" /></label>
-          <label className="ai-form-wide"><span>API 地址</span><input value={modelDraft.baseUrl} required type="url" onChange={(event) => { setModelBaseUrlDirty(true); setModelDraft((current) => ({ ...current, baseUrl: event.target.value })); }} placeholder="https://api.example.com/v1" /><small>生产环境仅接受 HTTPS，且地址查询参数不能携带 API Key 或 Token；编辑时未修改地址会保留原配置。OpenCode Go 可填 https://opencode.ai/zen/go，系统自动补全 /v1；其他自定义来源须由管理员加入来源白名单。</small></label>
-          <label><span>API Key</span><input value={modelDraft.apiKey} type="password" autoComplete="new-password" onChange={(event) => setModelDraft((current) => ({ ...current, apiKey: event.target.value }))} placeholder={isEditingModel ? "同一协议与 origin 可留空保留" : "输入模型密钥"} /><small>{isEditingModel ? "更换协议或服务 origin 时必须同时填写新密钥；原密钥不会转发。" : "保存后仅显示掩码。"}</small></label>
-          <label><span>状态</span><SearchableSelect value={modelDraft.status} onChange={(value) => setModelDraft((current) => ({ ...current, status: value as AiModelStatus, isDefaultTextModel: value === "enabled" && current.isDefaultTextModel }))} ariaLabel="模型状态" searchPlaceholder="搜索模型状态" options={[{ value: "enabled", label: "启用" }, { value: "disabled", label: "停用" }]} /></label>
-          <label><span>最大输出 Token</span><input type="number" min={1} step={1} value={modelDraft.maxTokens} onChange={(event) => setModelDraft((current) => ({ ...current, maxTokens: Number(event.target.value) }))} /><small>可自由填写，按供应商端点的输出能力配置。</small></label>
-          <label><span>推理开关</span><SearchableSelect value={modelDraft.reasoningMode} onChange={(value) => setModelDraft((current) => ({ ...current, reasoningMode: value as AiModelReasoningMode }))} ariaLabel="文本推理模式" searchPlaceholder="搜索推理模式" disabled={modelDraft.protocol !== "openai_compatible"} options={[{ value: "auto", label: "跟随供应商默认" }, { value: "disabled", label: "关闭推理（端点须支持）" }]} /><small>仅在端点明确支持时关闭；需要更多思考空间可调整输出额度与下方推理参数。</small></label>
-          <AiModelGenerationFields key={modelDraft.id || "new"} value={modelDraft.generationOptions} protocol={modelDraft.protocol} maxTokens={modelDraft.maxTokens} onMaxTokensChange={maxTokens => setModelDraft(current => ({ ...current, maxTokens }))} temperatureMilli={modelDraft.temperatureMilli} onTemperatureChange={temperatureMilli => setModelDraft(current => ({ ...current, temperatureMilli }))} onChange={generationOptions => setModelDraft(current => ({ ...current, generationOptions }))} onPricingValidityChange={setPricingValid} fallbackCandidates={modelItems.filter(m => m.status === "enabled" && m.id !== modelDraft.id).map(m => ({ id: m.id, name: m.name }))} />
-          <label><span>最大工具轮数</span><input type="number" min={1} step={1} value={modelDraft.maxToolRounds} onChange={(event) => setModelDraft((current) => ({ ...current, maxToolRounds: Number(event.target.value) }))} /><small>按复杂推理需要自由填写，不设固定轮数上限。</small></label>
-          <label><span>工具调用总数</span><input type="number" min={1} step={1} value={modelDraft.maxTotalToolCalls} onChange={(event) => setModelDraft((current) => ({ ...current, maxTotalToolCalls: Number(event.target.value) }))} /><small>按填写值执行，不设固定总数上限；每项工具仍遵守权限、取消和自身资源保护。</small></label>
-          <label className="ai-check-field"><input type="checkbox" checked={modelDraft.isDefaultTextModel} disabled={modelDraft.status !== "enabled"} onChange={(event) => setModelDraft((current) => ({ ...current, isDefaultTextModel: event.target.checked }))} /><span>设为默认对话模型</span></label>
-          <div className="ai-form-actions"><button type="submit" className="primary-button" disabled={savingModel || !pricingValid} title={!pricingValid ? "输入单价和输出单价必须同时填写，不能只填一项" : undefined}>{savingModel ? "保存中…" : isEditingModel ? "保存修改" : "新增模型"}</button></div>
-        </form>
+        {(modelFormOpen || isEditingModel || modelItems.length === 0) && (
+          <div style={{ marginBottom: modelItems.length > 0 ? 18 : 0, paddingBottom: modelItems.length > 0 ? 18 : 0, borderBottom: modelItems.length > 0 ? "1px dashed var(--color-border-strong)" : undefined }}>
+            <div className="section-header"><div><h3>{isEditingModel ? "编辑模型配置" : "新增模型配置"}</h3><p>支持 OpenAI 兼容接口和 Anthropic Messages 接口。密钥加密保存，列表只显示末四位。</p></div>{(isEditingModel || modelItems.length > 0) && <button type="button" className="text-button" onClick={() => { setModelDraft(newAiModelDraft()); setModelBaseUrlDirty(false); setModelFormOpen(false); }}>{isEditingModel ? "取消编辑" : "收起"}</button>}</div>
+            <form className="ai-config-form" onSubmit={(event) => void saveModel(event)}>
+              <label><span>配置名称</span><input value={modelDraft.name} required maxLength={100} onChange={(event) => setModelDraft((current) => ({ ...current, name: event.target.value }))} placeholder="例如：生产文本模型" /></label>
+              <label><span>协议</span><SearchableSelect value={modelDraft.protocol} onChange={(value) => setModelDraft((current) => ({ ...current, protocol: value as AiModelProtocol, generationOptions: { ...current.generationOptions, openaiApiMode: value === "anthropic" ? undefined : current.generationOptions.openaiApiMode }, reasoningMode: value === "openai_compatible" ? current.reasoningMode : "auto" }))} ariaLabel="模型协议" searchPlaceholder="搜索模型协议" options={[{ value: "openai_compatible", label: "OpenAI 兼容" }, { value: "anthropic", label: "Anthropic" }]} /></label>
+              <label><span>能力类型</span><SearchableSelect value={modelDraft.modelType} onChange={(value) => setModelDraft((current) => ({ ...current, modelType: value as AiModelType }))} ariaLabel="模型能力类型" searchPlaceholder="搜索模型能力" options={[{ value: "text", label: "文本对话（不读取图片）" }, { value: "vision", label: "视觉识别（读取图片）" }, { value: "embedding", label: "向量 Embedding（产品知识库 RAG）" }, { value: "rerank", label: "重排 Rerank（知识检索精排）" }]} /><small>市场主图价格识别选择“视觉识别”；产品知识库向量化选择“向量 Embedding”（不会进入对话模型下拉）。</small></label>
+              <label><span>模型标识</span><input value={modelDraft.modelName} required maxLength={100} onChange={(event) => setModelDraft((current) => ({ ...current, modelName: event.target.value }))} placeholder="例如：gpt-4.1-mini" /></label>
+              <label className="ai-form-wide"><span>API 地址</span><input value={modelDraft.baseUrl} required type="url" onChange={(event) => { setModelBaseUrlDirty(true); setModelDraft((current) => ({ ...current, baseUrl: event.target.value })); }} placeholder="https://api.example.com/v1" /><small>生产环境仅接受 HTTPS，且地址查询参数不能携带 API Key 或 Token；编辑时未修改地址会保留原配置。OpenCode Go 可填 https://opencode.ai/zen/go，系统自动补全 /v1；其他自定义来源须由管理员加入来源白名单。</small></label>
+              <label><span>API Key</span><input value={modelDraft.apiKey} type="password" autoComplete="new-password" onChange={(event) => setModelDraft((current) => ({ ...current, apiKey: event.target.value }))} placeholder={isEditingModel ? "同一协议与 origin 可留空保留" : "输入模型密钥"} /><small>{isEditingModel ? "更换协议或服务 origin 时必须同时填写新密钥；原密钥不会转发。" : "保存后仅显示掩码。"}</small></label>
+              <label><span>状态</span><SearchableSelect value={modelDraft.status} onChange={(value) => setModelDraft((current) => ({ ...current, status: value as AiModelStatus, isDefaultTextModel: value === "enabled" && current.isDefaultTextModel }))} ariaLabel="模型状态" searchPlaceholder="搜索模型状态" options={[{ value: "enabled", label: "启用" }, { value: "disabled", label: "停用" }]} /></label>
+              <label><span>最大输出 Token</span><input type="number" min={1} step={1} value={modelDraft.maxTokens} onChange={(event) => setModelDraft((current) => ({ ...current, maxTokens: Number(event.target.value) }))} /><small>可自由填写，按供应商端点的输出能力配置。</small></label>
+              <label><span>推理开关</span><SearchableSelect value={modelDraft.reasoningMode} onChange={(value) => setModelDraft((current) => ({ ...current, reasoningMode: value as AiModelReasoningMode }))} ariaLabel="文本推理模式" searchPlaceholder="搜索推理模式" disabled={modelDraft.protocol !== "openai_compatible"} options={[{ value: "auto", label: "跟随供应商默认" }, { value: "disabled", label: "关闭推理（端点须支持）" }]} /><small>仅在端点明确支持时关闭；需要更多思考空间可调整输出额度与下方推理参数。</small></label>
+              <AiModelGenerationFields key={modelDraft.id || "new"} value={modelDraft.generationOptions} protocol={modelDraft.protocol} maxTokens={modelDraft.maxTokens} onMaxTokensChange={maxTokens => setModelDraft(current => ({ ...current, maxTokens }))} temperatureMilli={modelDraft.temperatureMilli} onTemperatureChange={temperatureMilli => setModelDraft(current => ({ ...current, temperatureMilli }))} onChange={generationOptions => setModelDraft(current => ({ ...current, generationOptions }))} onPricingValidityChange={setPricingValid} fallbackCandidates={modelItems.filter(m => m.status === "enabled" && m.id !== modelDraft.id).map(m => ({ id: m.id, name: m.name }))} />
+              <label><span>最大工具轮数</span><input type="number" min={1} step={1} value={modelDraft.maxToolRounds} onChange={(event) => setModelDraft((current) => ({ ...current, maxToolRounds: Number(event.target.value) }))} /><small>按复杂推理需要自由填写，不设固定轮数上限。</small></label>
+              <label><span>工具调用总数</span><input type="number" min={1} step={1} value={modelDraft.maxTotalToolCalls} onChange={(event) => setModelDraft((current) => ({ ...current, maxTotalToolCalls: Number(event.target.value) }))} /><small>按填写值执行，不设固定总数上限；每项工具仍遵守权限、取消和自身资源保护。</small></label>
+              <label className="ai-check-field"><input type="checkbox" checked={modelDraft.isDefaultTextModel} disabled={modelDraft.status !== "enabled"} onChange={(event) => setModelDraft((current) => ({ ...current, isDefaultTextModel: event.target.checked }))} /><span>设为默认对话模型</span></label>
+              <div className="ai-form-actions"><button type="submit" className="primary-button" disabled={savingModel || !pricingValid} title={!pricingValid ? "输入单价和输出单价必须同时填写，不能只填一项" : undefined}>{savingModel ? "保存中…" : isEditingModel ? "保存修改" : "新增模型"}</button></div>
+            </form>
+          </div>
+        )}
+        <div className="section-header"><div><h3>已配置模型列表（{modelItems.length}）</h3><p>直接查看各模型协议、默认对话标记、工具闭环与思考档位探针状态。</p></div><span className="status status-success">启用 {modelItems.filter((m) => m.status === "enabled").length} 个</span></div>
         <div className="ai-config-list">{modelItems.length === 0 && <p className="soft-text">暂无模型配置。新增并测试成功后，小特才能对话。</p>}{modelItems.map((item) => <div key={item.id} className="ai-config-card"><div><strong>{item.name}</strong><small>{aiModelTypeLabel(item.modelType)} · {item.protocol === "anthropic" ? "Anthropic" : item.generationOptions?.openaiApiMode === "responses" ? "OpenAI Responses" : "OpenAI 兼容"} · {item.modelName} · 密钥 {item.apiKeySuffix || "未配置"}</small>{<small>输出 {item.maxTokens} · 上下文 {(item.generationOptions?.contextWindowTokens ?? DEFAULT_AI_GENERATION.contextWindowTokens).toLocaleString()} · 推理 {item.reasoningMode === "disabled" ? "关闭" : item.generationOptions?.reasoningFormat && item.generationOptions.reasoningFormat !== "default" ? "自定义" : "供应商默认"} · 温度 {item.generationOptions?.temperatureMode === "default" ? "供应商默认" : (item.temperatureMilli / 1000).toFixed(2)} · 工具 {item.maxToolRounds} 轮/{item.maxTotalToolCalls} 次</small>}<small>{item.isDefaultTextModel ? "默认对话模型 · " : ""}{item.lastTestedAt ? `最近测试：${formatDateTime(item.lastTestedAt)} · ${item.lastTestResult || "完成"}` : "尚未测试"}</small><small>非流式工具闭环：{capabilityProbeLabel(item.capabilityProbe?.nonStreaming.status)} · SSE 工具闭环：{capabilityProbeLabel(item.capabilityProbe?.sse.status)}。</small><small>Skill 原生 JSON Schema：{capabilityProbeLabel(item.capabilityProbe?.structuredOutput?.status)}</small>{item.thinkingLevelsProbe && <small className={item.thinkingLevelsProbe.suspectedIgnored ? "ai-thinking-levels-warning" : undefined}>逐档思考实测（{formatDateTime(item.thinkingLevelsProbe.testedAt)}）：{item.thinkingLevelsProbe.levels.map(entry => `${entry.level}=${entry.status === "ok" ? (entry.reasoningTokens ?? "—") : entry.status === "truncated" ? "输出上限截断" : entry.status === "rejected" ? "拒绝" : "未知"}`).join("、")}{item.thinkingLevelsProbe.stoppedEarly && "（已在未知结果处停止）"}{item.thinkingLevelsProbe.suspectedIgnored && `；疑似未生效：${item.thinkingLevelsProbe.suspectedIgnoredReason ?? ""}`}</small>}</div><span className={`status ${item.status === "enabled" ? "status-success" : "status-warning"}`}>{item.status === "enabled" ? "启用" : "停用"}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => editModel(item)}>编辑</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.isDefaultTextModel} onClick={() => void setDefaultModel(item)}>{item.isDefaultTextModel ? "当前默认" : "设为默认"}</button><button type="button" className="row-action" disabled={busyConfigId === `model:${item.id}`} onClick={() => void testConfiguration("model", item.id)}>{busyConfigId === `model:${item.id}` ? "测试中…" : item.modelType === "vision" ? "测试图片识别" : "测试普通连接"}</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_json")}>测试非流式工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_sse")}>测试 SSE 工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.generationOptions?.structuredOutputSupport !== "json_schema"} onClick={() => void testConfiguration("model", item.id, "structured_output", item.version)}>测试 Skill 原生 JSON Schema</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled"} title="会对每个档位各发一次请求，产生真实供应商费用" onClick={() => void testConfiguration("model", item.id, "thinking_levels")}>{busyConfigId === `model:${item.id}` ? "测试中…" : "测思考档"}</button><button type="button" className="row-action danger" disabled={busyConfigId === `model:${item.id}`} onClick={() => void deleteConfiguration("model", item.id, item.name, item.version)}>删除</button></div></div>)}</div>
       </article>
       <article className="panel ai-admin-card data-refresh-region" aria-busy={costSummaryState === "loading"}>
@@ -1921,23 +1966,30 @@ function AiAssistantView({
         )}
         {costSummary?.truncated && <p className="soft-text">数据量较大，仅统计最近 {costSummary.rowCap.toLocaleString()} 条调用记录（{costSummary.timezone}）。</p>}
       </article>
-      <article className="panel ai-admin-card data-refresh-region" aria-busy={configurationState === "loading"}>
-        <div className="section-header"><div><h3>{isEditingChannel ? "编辑聊天渠道" : "新增聊天渠道"}</h3><p>钉钉和企业微信群机器人可主动发送测试消息；企业微信应用回调会验签、解密并只记录去重凭据，不会自动执行消息内容。</p></div>{isEditingChannel && <button type="button" className="text-button" onClick={() => setChannelDraft(newAiChannelDraft())}>取消编辑</button>}</div>
-        <form className="ai-config-form" onSubmit={(event) => void saveChannel(event)}>
-          <label><span>渠道名称</span><input value={channelDraft.name} required maxLength={100} onChange={(event) => setChannelDraft((current) => ({ ...current, name: event.target.value }))} placeholder="例如：运营群通知" /></label>
-          <label><span>渠道类型</span><SearchableSelect value={channelDraft.kind} onChange={(value) => { const kind = value as AiChannelKind; setChannelDraft((current) => ({ ...current, kind, sendEnabled: kind === "dingtalk_group_bot" || kind === "wechat_work_group_bot" ? current.sendEnabled : false, callbackEnabled: kind === "wechat_work_app" ? current.callbackEnabled : false })); }} ariaLabel="渠道类型" searchPlaceholder="搜索渠道类型" options={[{ value: "dingtalk_group_bot", label: "钉钉群机器人" }, { value: "wechat_work_group_bot", label: "企业微信群机器人" }, { value: "wechat_work_app", label: "企业微信应用回调" }]} /></label>
-          <label><span>状态</span><SearchableSelect value={channelDraft.status} onChange={(value) => setChannelDraft((current) => ({ ...current, status: value as "enabled" | "disabled" }))} ariaLabel="渠道状态" searchPlaceholder="搜索渠道状态" options={[{ value: "enabled", label: "启用" }, { value: "disabled", label: "停用" }]} /></label>
-          <label className="ai-check-field"><input type="checkbox" checked={channelDraft.sendEnabled} disabled={!channelSupportsOutbound} onChange={(event) => setChannelDraft((current) => ({ ...current, sendEnabled: event.target.checked }))} /><span>{channelSupportsOutbound ? "允许主动发送" : "应用回调不支持主动发送"}</span></label>
-          <label className="ai-check-field"><input type="checkbox" checked={channelDraft.callbackEnabled} disabled={channelDraft.kind !== "wechat_work_app"} onChange={(event) => setChannelDraft((current) => ({ ...current, callbackEnabled: event.target.checked }))} /><span>{channelDraft.kind === "wechat_work_app" ? "启用企业微信签名回调" : "企业微信应用可启用回调"}</span></label>
-          <label className="ai-form-wide"><span>Webhook 地址{channelNeedsWebhook ? "（必填）" : "（可选）"}</span><input value={channelDraft.webhookUrl} required={channelNeedsWebhook && !isEditingChannel} type="url" onChange={(event) => setChannelDraft((current) => ({ ...current, webhookUrl: event.target.value }))} placeholder={isEditingChannel ? "留空保留现有 Webhook" : "https://..."} /><small>{isEditingChannel ? "当前地址已掩码保存；留空不会覆盖。" : "仅接受 HTTPS，群机器人或启用主动发送时必须配置。"}</small></label>
-          <label><span>签名密钥 / 回调 Token</span><input value={channelDraft.callbackToken} type="password" autoComplete="new-password" onChange={(event) => setChannelDraft((current) => ({ ...current, callbackToken: event.target.value }))} placeholder={isEditingChannel ? "留空保留现有密钥" : "按平台填写"} /></label>
-          <label><span>企业微信 EncodingAESKey</span><input value={channelDraft.aesKey} type="password" autoComplete="new-password" onChange={(event) => setChannelDraft((current) => ({ ...current, aesKey: event.target.value }))} placeholder={isEditingChannel ? "留空保留现有密钥" : "企业微信回调时填写"} /></label>
-          <label><span>接收方 ID</span><input value={channelDraft.receiverId} maxLength={160} onChange={(event) => setChannelDraft((current) => ({ ...current, receiverId: event.target.value }))} placeholder="企业微信 CorpID / SuiteID" /></label>
-          {channelDraft.callbackEnabled && channelDraft.id && <div className="ai-callback-path"><strong>回调地址</strong><code>/api/ai/webhooks/{channelDraft.id}</code><small>将完整站点域名与该路径填入聊天平台；回调需使用同一渠道的 Token/AESKey。</small></div>}
-          <div className="ai-form-actions"><button type="submit" className="primary-button" disabled={savingChannel}>{savingChannel ? "保存中…" : isEditingChannel ? "保存修改" : "新增渠道"}</button></div>
-        </form>
+      </>}
+      {managementSection !== "models" && <article className="panel ai-admin-card data-refresh-region" aria-busy={configurationState === "loading"}>
+        {managementSection === "channels" && (configurationError || configurationNotice) && <div className={`inventory-feedback ${configurationError ? "inventory-feedback-error" : "inventory-feedback-success"}`} role={configurationError ? "alert" : "status"}><span>{configurationError ? "!" : "✓"}</span><div><strong>{configurationError ? "配置操作失败" : "配置操作成功"}</strong><p>{configurationError || configurationNotice}</p></div></div>}
+        {(channelFormOpen || isEditingChannel || channelItems.length === 0) && (
+          <div style={{ marginBottom: channelItems.length > 0 ? 18 : 0, paddingBottom: channelItems.length > 0 ? 18 : 0, borderBottom: channelItems.length > 0 ? "1px dashed var(--color-border-strong)" : undefined }}>
+            <div className="section-header"><div><h3>{isEditingChannel ? "编辑聊天渠道" : "新增聊天渠道"}</h3><p>钉钉和企业微信群机器人可主动发送测试消息；企业微信应用回调会验签、解密并只记录去重凭据，不会自动执行消息内容。</p></div>{(isEditingChannel || channelItems.length > 0) && <button type="button" className="text-button" onClick={() => { setChannelDraft(newAiChannelDraft()); setChannelFormOpen(false); }}>{isEditingChannel ? "取消编辑" : "收起"}</button>}</div>
+            <form className="ai-config-form" onSubmit={(event) => void saveChannel(event)}>
+              <label><span>渠道名称</span><input value={channelDraft.name} required maxLength={100} onChange={(event) => setChannelDraft((current) => ({ ...current, name: event.target.value }))} placeholder="例如：运营群通知" /></label>
+              <label><span>渠道类型</span><SearchableSelect value={channelDraft.kind} onChange={(value) => { const kind = value as AiChannelKind; setChannelDraft((current) => ({ ...current, kind, sendEnabled: kind === "dingtalk_group_bot" || kind === "wechat_work_group_bot" ? current.sendEnabled : false, callbackEnabled: kind === "wechat_work_app" ? current.callbackEnabled : false })); }} ariaLabel="渠道类型" searchPlaceholder="搜索渠道类型" options={[{ value: "dingtalk_group_bot", label: "钉钉群机器人" }, { value: "wechat_work_group_bot", label: "企业微信群机器人" }, { value: "wechat_work_app", label: "企业微信应用回调" }]} /></label>
+              <label><span>状态</span><SearchableSelect value={channelDraft.status} onChange={(value) => setChannelDraft((current) => ({ ...current, status: value as "enabled" | "disabled" }))} ariaLabel="渠道状态" searchPlaceholder="搜索渠道状态" options={[{ value: "enabled", label: "启用" }, { value: "disabled", label: "停用" }]} /></label>
+              <label className="ai-check-field"><input type="checkbox" checked={channelDraft.sendEnabled} disabled={!channelSupportsOutbound} onChange={(event) => setChannelDraft((current) => ({ ...current, sendEnabled: event.target.checked }))} /><span>{channelSupportsOutbound ? "允许主动发送" : "应用回调不支持主动发送"}</span></label>
+              <label className="ai-check-field"><input type="checkbox" checked={channelDraft.callbackEnabled} disabled={channelDraft.kind !== "wechat_work_app"} onChange={(event) => setChannelDraft((current) => ({ ...current, callbackEnabled: event.target.checked }))} /><span>{channelDraft.kind === "wechat_work_app" ? "启用企业微信签名回调" : "企业微信应用可启用回调"}</span></label>
+              <label className="ai-form-wide"><span>Webhook 地址{channelNeedsWebhook ? "（必填）" : "（可选）"}</span><input value={channelDraft.webhookUrl} required={channelNeedsWebhook && !isEditingChannel} type="url" onChange={(event) => setChannelDraft((current) => ({ ...current, webhookUrl: event.target.value }))} placeholder={isEditingChannel ? "留空保留现有 Webhook" : "https://..."} /><small>{isEditingChannel ? "当前地址已掩码保存；留空不会覆盖。" : "仅接受 HTTPS，群机器人或启用主动发送时必须配置。"}</small></label>
+              <label><span>签名密钥 / 回调 Token</span><input value={channelDraft.callbackToken} type="password" autoComplete="new-password" onChange={(event) => setChannelDraft((current) => ({ ...current, callbackToken: event.target.value }))} placeholder={isEditingChannel ? "留空保留现有密钥" : "按平台填写"} /></label>
+              <label><span>企业微信 EncodingAESKey</span><input value={channelDraft.aesKey} type="password" autoComplete="new-password" onChange={(event) => setChannelDraft((current) => ({ ...current, aesKey: event.target.value }))} placeholder={isEditingChannel ? "留空保留现有密钥" : "企业微信回调时填写"} /></label>
+              <label><span>接收方 ID</span><input value={channelDraft.receiverId} maxLength={160} onChange={(event) => setChannelDraft((current) => ({ ...current, receiverId: event.target.value }))} placeholder="企业微信 CorpID / SuiteID" /></label>
+              {channelDraft.callbackEnabled && channelDraft.id && <div className="ai-callback-path"><strong>回调地址</strong><code>/api/ai/webhooks/{channelDraft.id}</code><small>将完整站点域名与该路径填入聊天平台；回调需使用同一渠道的 Token/AESKey。</small></div>}
+              <div className="ai-form-actions"><button type="submit" className="primary-button" disabled={savingChannel}>{savingChannel ? "保存中…" : isEditingChannel ? "保存修改" : "新增渠道"}</button></div>
+            </form>
+          </div>
+        )}
+        <div className="section-header"><div><h3>已配置聊天渠道（{channelItems.length}）</h3><p>用于经营报告交付通知、机器人告警及企业微信应用签名回调。</p></div></div>
         <div className="ai-config-list">{channelItems.length === 0 && <p className="soft-text">暂无聊天渠道配置。</p>}{channelItems.map((item) => <div key={item.id} className="ai-config-card"><div><strong>{item.name}</strong><small>{channelKindLabel(item.kind)} · {item.webhookUrlMasked} · {item.sendEnabled ? "允许发送" : "仅回调"}</small><small>{item.callbackEnabled ? `回调：/api/ai/webhooks/${item.id}` : "未启用回调"}{item.lastTestedAt ? ` · 最近测试：${formatDateTime(item.lastTestedAt)} · ${item.lastTestResult || "完成"}` : ""}</small></div><span className={`status ${item.status === "enabled" ? "status-success" : "status-warning"}`}>{item.status === "enabled" ? "启用" : "停用"}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => editChannel(item)}>编辑</button><button type="button" className="row-action" disabled={!item.sendEnabled || busyConfigId === `channel:${item.id}`} onClick={() => void testConfiguration("channel", item.id)}>{busyConfigId === `channel:${item.id}` ? "测试中…" : "测试发送"}</button><button type="button" className="row-action danger" disabled={busyConfigId === `channel:${item.id}`} onClick={() => void deleteConfiguration("channel", item.id, item.name)}>删除</button></div></div>)}</div>
-      </article>
+      </article>}
       </>}
     </> : <article className="panel ai-permission-card"><h2>AI 管理</h2><p>仅无数据范围限制的管理员可查看和维护模型密钥、Webhook 及聊天平台回调。</p></article>)}
   </section>;

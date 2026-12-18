@@ -77,7 +77,7 @@ export const navItems = [
   { key: "inventory", label: "库存管理", short: "库", description: "库存健康与备货" },
   { key: "workflow", label: "运营事务", short: "务", description: "计划、巡店与新品" },
   { key: "n8n_workflows", label: "自动化中心", short: "流", description: "流程运行、核验与恢复" },
-  { key: "ai", label: "AI 助理", short: "AI", description: "对话、Agent、记忆、分析沙箱与模型治理" },
+  { key: "ai", label: "AI 助理", short: "AI", description: "工作台、报告自动化、口径知识与底座治理" },
   { key: "import", label: "数据导入", short: "入", description: "批次导入与校验" },
   { key: "settings", label: "系统设置", short: "设", description: "参数、映射与权限" },
 ] as const satisfies readonly NavItem[];
@@ -166,15 +166,15 @@ export const moduleSubNavCatalog: {
     { view: "permissions", label: "权限管理" },
   ],
   ai: [
-    { view: "reports", label: "报告模板", requiresAiAdmin: true },
-    { view: "skills", label: "Skill 管理", requiresAiAdmin: true },
-    { view: "pipelines", label: "AI 流水线", requiresAiAdmin: true },
-    { view: "agents", label: "Agent 工作流" },
-    { view: "memory", label: "个人记忆" },
+    { view: "agents", label: "项目与任务" },
     { view: "space", label: "AI 空间" },
+    { view: "pipelines", label: "分析流水线", requiresAiAdmin: true },
+    { view: "reports", label: "报告模板", requiresAiAdmin: true },
+    { view: "skills", label: "技能库", requiresAiAdmin: true },
+    { view: "scheduled", label: "定时任务", requiresAiAdmin: true },
+    { view: "memory", label: "个人记忆" },
+    { view: "configuration", label: "口径与知识", requiresAiAdmin: true },
     { view: "management", label: "AI 管理", requiresAiAdmin: true },
-    { view: "scheduled", label: "AI定时任务", requiresAiAdmin: true },
-    { view: "configuration", label: "配置设置", requiresAiAdmin: true },
   ],
 };
 

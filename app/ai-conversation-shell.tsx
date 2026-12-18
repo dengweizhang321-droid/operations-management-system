@@ -51,12 +51,15 @@ const NavContext = createContext<NavContextValue>({ canManage: false });
 export function useConversationNav() { return useContext(NavContext); }
 
 const featureItems: { view: AiView; label: string; admin?: boolean; path: string }[] = [
+  { view: "agents", label: "项目与任务", path: "M6 3v6m0 6v6M18 3v18M6 9h12M6 15h12" },
   { view: "space", label: "AI 空间", path: "M3 7h18v13H3zM3 7l3-4h12l3 4" },
-  { view: "agents", label: "Agent 工作流", path: "M6 3v6m0 6v6M18 3v18M6 9h12M6 15h12" },
   { view: "memory", label: "个人记忆", path: "M12 3a7 7 0 0 0-4 12.7V20h8v-4.3A7 7 0 0 0 12 3Z" },
+  { view: "pipelines", label: "分析流水线", admin: true, path: "M4 6h16M4 12h10M4 18h7m8-6 3 3-3 3" },
   { view: "reports", label: "报告模板", admin: true, path: "M6 2h9l5 5v15H6zM14 2v6h6" },
   { view: "skills", label: "技能库", admin: true, path: "m12 2 3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z" },
   { view: "scheduled", label: "定时任务", admin: true, path: "M12 5a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM12 9v4l2.5 2M9 2h6" },
+  { view: "configuration", label: "口径与知识", admin: true, path: "M4 4h16v16H4zM8 8h8M8 12h8M8 16h5" },
+  { view: "management", label: "AI 管理", admin: true, path: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm0-5v2m0 14v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M3 12h2m14 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4" },
 ];
 const groupOrder = ["置顶", "今天", "昨天", "近 7 天", "更早"] as const;
 function timeGroup(updatedAt: string | undefined, now: Date): (typeof groupOrder)[number] {
@@ -220,12 +223,13 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
               <button type="button" className="ai-workbench-text" aria-expanded={!featuresCollapsed} onClick={toggleFeatures}>{featuresCollapsed ? "展开" : "收起"}</button>
             </div>
             {!featuresCollapsed && <div className="ai-workbench-feature-list">
+              <div className="ai-workbench-feature-divider">日常与记忆</div>
               {regularFeatures.map(item => <button key={item.view} type="button" onClick={() => onModuleViewChange?.(item.view)}>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.path} /></svg>
                 <span>{item.label}</span>
               </button>)}
               {!!adminFeatures.length && <>
-                <div className="ai-workbench-feature-divider">管理配置</div>
+                <div className="ai-workbench-feature-divider">报告·口径·治理</div>
                 {adminFeatures.map(item => <button key={item.view} type="button" onClick={() => onModuleViewChange?.(item.view)}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.path} /></svg>
                   <span>{item.label}</span>
@@ -309,7 +313,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
         <div className="ai-workbench-history-foot ai-workbench-account">
           <span className="ai-workbench-user-avatar" aria-hidden="true">{(currentUser?.displayName || currentUser?.email || "我").slice(0, 1)}</span>
           <div><strong>{currentUser?.displayName || currentUser?.email || "未登录"}</strong>{(currentUser?.roleLabel || currentUser?.scopeRestricted !== undefined) && <small>{[currentUser?.roleLabel, currentUser?.scopeRestricted === true ? "限定范围" : currentUser?.scopeRestricted === false ? "全店范围" : ""].filter(Boolean).join(" · ")}</small>}</div>
-          {canManage && onModuleViewChange && <button type="button" className="ai-workbench-icon" aria-label="AI 配置设置" title="配置设置" onClick={() => onModuleViewChange("configuration")}><Icon name="gear" /></button>}
+          {canManage && onModuleViewChange && <button type="button" className="ai-workbench-icon" aria-label="AI 配置设置" title="口径与知识" onClick={() => onModuleViewChange("configuration")}><Icon name="gear" /></button>}
         </div>
       </aside>
       <div className="ai-unified-main">

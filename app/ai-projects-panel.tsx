@@ -89,6 +89,14 @@ const KIND_LABELS: Record<string, string> = {
   replenishment_draft: "备货建议草稿",
 };
 
+const STATUS_LABELS: Record<ActionDraft["status"], string> = {
+  draft: "待人工确认",
+  confirmed: "已确认",
+  executed: "已执行",
+  rejected: "已驳回",
+  failed: "执行失败",
+};
+
 async function jsonApi<T>(url: string, init: RequestInit = {}): Promise<T> {
   const { response, data } = await fetchBoundedJson({
     url,
@@ -119,10 +127,18 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-export default function AiProjectsPanel() {
+export default function AiProjectsPanel({
+  section = "all",
+  onPendingDraftCountChange,
+}: {
+  section?: "all" | "projects" | "drafts";
+  onPendingDraftCountChange?: (count: number) => void;
+} = {}) {
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [selected, setSelected] = useState<ProjectItem | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
   const [drafts, setDrafts] = useState<ActionDraft[]>([]);
+  const [draftFilter, setDraftFilter] = useState<"pending" | "done" | "all">("pending");
   const [bridge, setBridge] = useState<BridgeStatus | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -139,14 +155,16 @@ export default function AiProjectsPanel() {
         jsonApi<{ items: ProjectItem[] }>("/api/ai/projects"),
         jsonApi<{ items: ActionDraft[]; bridgeStatus: BridgeStatus }>("/api/ai/action-drafts"),
       ]);
+      const nextDrafts = draftRes.items || [];
       setProjects(projRes.items || []);
-      setDrafts(draftRes.items || []);
+      setDrafts(nextDrafts);
       setBridge(draftRes.bridgeStatus || null);
+      onPendingDraftCountChange?.(nextDrafts.filter((item) => item.status === "draft").length);
       setError("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [onPendingDraftCountChange]);
 
   useEffect(() => {
     void loadAll();
@@ -178,6 +196,7 @@ export default function AiProjectsPanel() {
       setName("");
       setDescription("");
       setInstructions("");
+      setCreatingProject(false);
       setSelected(res.item);
       setNotice(`已创建专题项目「${res.item.name}」。`);
       await loadAll();
@@ -281,172 +300,231 @@ export default function AiProjectsPanel() {
     }
   };
 
+  const pendingDrafts = drafts.filter((d) => d.status === "draft");
+  const filteredDrafts = draftFilter === "pending"
+    ? pendingDrafts
+    : draftFilter === "done"
+      ? drafts.filter((d) => d.status !== "draft")
+      : drafts;
+
+  const showProjects = section === "all" || section === "projects";
+  const showDrafts = section === "all" || section === "drafts";
+
   return (
     <div style={{ display: "grid", gap: 16, marginBottom: 16 }}>
-      <section className="panel" aria-label="专题项目空间">
-        <div className="section-header">
-          <div>
-            <span className="eyebrow">PROJECT SPACES · PHASE 4</span>
-            <h3>专题项目空间（共享资料 + 专属指令 + 多线程汇总）</h3>
-            <p className="report-muted">
-              把大型长期专项（如「双11大促备战」「Q4 净水器新品规划」）的参考文件、置顶备忘、多个 Chat / Agent 子线程统一归档。
-            </p>
-          </div>
-          <button className="secondary-button" onClick={() => void loadAll()} disabled={busy}>
-            刷新项目与草稿
-          </button>
-        </div>
+      {error && <div role="alert" className="report-error">{error}</div>}
+      {notice && <div role="status" className="report-note">{notice}</div>}
 
-        {error && <div role="alert" className="report-error">{error}</div>}
-        {notice && <div role="status" className="report-note">{notice}</div>}
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 12 }}>
-          <div className="panel">
-            <h4>新建专题项目</h4>
-            <div style={{ display: "grid", gap: 8 }}>
-              <input placeholder="项目名称（如：双11志高大促作战室）" value={name} onChange={(e) => setName(e.target.value)} />
-              <input placeholder="项目目标简述" value={description} onChange={(e) => setDescription(e.target.value)} />
-              <textarea rows={3} placeholder="项目专属指令（自动注入所有关联 Chat 对话）" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
-              <button className="primary-button" disabled={busy || !name.trim()} onClick={() => void createProject()}>
-                创建项目空间
+      {showProjects && (
+        <section className="panel ai-admin-card" aria-label="专题项目空间">
+          <div className="section-header">
+            <div>
+              <span className="eyebrow">PROJECT SPACES</span>
+              <h3>专题项目空间（{projects.length} 个专项）</h3>
+              <p className="report-muted">
+                把长期专项（如「大促备战」「季度新品规划」）的参考文件、置顶口径备忘与多个 Chat / Agent 子线程统一归档。
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="secondary-button" onClick={() => void loadAll()} disabled={busy}>
+                刷新
+              </button>
+              <button
+                type="button"
+                className={creatingProject ? "secondary-button" : "primary-button"}
+                onClick={() => setCreatingProject((v) => !v)}
+                disabled={busy}
+              >
+                {creatingProject ? "收起新建" : "＋ 新建专题项目"}
               </button>
             </div>
           </div>
 
-          <div className="panel">
-            <h4>我的项目列表（{projects.length}）</h4>
-            {projects.length === 0 ? (
-              <p className="report-muted">暂无专题项目，可在左侧快速创建。</p>
-            ) : (
-              <div style={{ display: "grid", gap: 8 }}>
-                {projects.map((p) => (
-                  <div key={p.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--border, #e5e7eb)", paddingBottom: 6 }}>
-                    <div>
-                      <strong>{p.name}</strong>
-                      <div className="report-muted" style={{ fontSize: 12 }}>
-                        {p.fileCount} 份资料 · {p.noteCount} 条备忘 · {p.threadCount} 个线程
-                      </div>
-                    </div>
-                    <button className="secondary-button" onClick={() => void openProject(p.id)} disabled={busy}>
-                      打开
-                    </button>
-                  </div>
-                ))}
+          {creatingProject && (
+            <div className="panel ai-inline-drawer" style={{ padding: 16, marginBottom: 14, background: "var(--color-bg-subtle)" }}>
+              <h4 style={{ marginTop: 0 }}>新建专题项目</h4>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <input placeholder="项目名称（如：双11志高大促作战室）" value={name} onChange={(e) => setName(e.target.value)} />
+                <input placeholder="项目目标简述" value={description} onChange={(e) => setDescription(e.target.value)} />
+                <textarea style={{ gridColumn: "1 / -1" }} rows={3} placeholder="项目专属指令（自动注入所有关联 Chat 对话）" value={instructions} onChange={(e) => setInstructions(e.target.value)} />
               </div>
-            )}
-          </div>
-        </div>
-
-        {selected && (
-          <div className="panel" style={{ marginTop: 12 }}>
-            <div className="section-header">
-              <div>
-                <h4>{selected.name}</h4>
-                <p className="report-muted">{selected.description || "无描述"}</p>
-              </div>
-              <div className="report-actions">
-                <label className="report-import">
-                  上传项目资料（PDF/DOCX/XLSX/MD）
-                  <input type="file" accept=".pdf,.docx,.xlsx,.csv,.md,.txt,.json" disabled={busy} onChange={(e) => { void uploadProjectFile(e.target.files?.[0]); e.target.value = ""; }} />
-                </label>
-                <button onClick={() => setSelected(null)}>收起</button>
+              <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                <button type="button" className="primary-button" disabled={busy || !name.trim()} onClick={() => void createProject()}>
+                  创建项目空间
+                </button>
+                <button type="button" className="secondary-button" onClick={() => setCreatingProject(false)}>
+                  取消
+                </button>
               </div>
             </div>
-            {selected.instructions && (
-              <p className="report-note">
-                <strong>专属指令：</strong>{selected.instructions}
-              </p>
-            )}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-              <div>
-                <h5>项目资料（{selected.files?.length ?? 0}）</h5>
-                <ul>
-                  {(selected.files ?? []).map((f) => (
-                    <li key={f.id}>
-                      <strong>{f.fileName}</strong>（{f.fileKind} · {(f.sizeBytes / 1024).toFixed(1)} KB）
-                      <div className="report-muted" style={{ fontSize: 12 }}>{f.parsedSummary}</div>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-              <div>
-                <h5>置顶备忘与子线程汇总</h5>
-                <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
-                  <input placeholder="备忘标题" value={noteTitle} onChange={(e) => setNoteTitle(e.target.value)} />
-                  <input placeholder="核心口径/决策结论" value={noteContent} onChange={(e) => setNoteContent(e.target.value)} />
-                  <button className="secondary-button" disabled={busy || !noteTitle.trim()} onClick={() => void addNote()}>
-                    添加
-                  </button>
+          )}
+
+          {projects.length === 0 ? (
+            <div className="empty-state" style={{ marginTop: 12 }}>
+              <strong>暂无专题项目</strong>
+              <p>点击右上角「＋ 新建专题项目」即可建立共享资料与专属指令空间。</p>
+            </div>
+          ) : (
+            <div className="report-grid" style={{ marginTop: 12 }}>
+              {projects.map((p) => (
+                <article key={p.id} className="panel report-card" style={{ borderColor: selected?.id === p.id ? "var(--color-brand)" : undefined }}>
+                  <div className="report-card-top">
+                    <span className="report-badge">{p.status === "active" ? "进行中" : "已归档"}</span>
+                    <span>{p.fileCount} 份资料 · {p.noteCount} 条备忘 · {p.threadCount} 个线程</span>
+                  </div>
+                  <h4>{p.name}</h4>
+                  <p className="report-muted">{p.description || "未填写目标简述"}</p>
+                  <div className="report-actions">
+                    <button
+                      type="button"
+                      className={selected?.id === p.id ? "primary-button" : "secondary-button"}
+                      onClick={() => (selected?.id === p.id ? setSelected(null) : void openProject(p.id))}
+                      disabled={busy}
+                    >
+                      {selected?.id === p.id ? "当前已展开" : "打开项目工作台"}
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {selected && (
+            <div className="panel" style={{ marginTop: 14, padding: 18, borderColor: "var(--color-brand-border)" }}>
+              <div className="section-header">
+                <div>
+                  <h4>当前专项：{selected.name}</h4>
+                  <p className="report-muted">{selected.description || "无描述"}</p>
                 </div>
-                <ul>
-                  {(selected.notes ?? []).map((n) => (
-                    <li key={n.id}>
-                      <strong>{n.pinned ? "📌 " : ""}{n.title}</strong>：{n.content}
-                    </li>
-                  ))}
-                </ul>
-                {(selected.threads ?? []).length > 0 && (
+                <div className="report-actions">
+                  <label className="report-import">
+                    ＋ 上传项目资料（PDF/DOCX/XLSX/MD）
+                    <input type="file" accept=".pdf,.docx,.xlsx,.csv,.md,.txt,.json" disabled={busy} onChange={(e) => { void uploadProjectFile(e.target.files?.[0]); e.target.value = ""; }} />
+                  </label>
+                  <button type="button" className="secondary-button" onClick={() => setSelected(null)}>收起详情</button>
+                </div>
+              </div>
+              {selected.instructions && (
+                <p className="report-note">
+                  <strong>专属指令：</strong>{selected.instructions}
+                </p>
+              )}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, marginTop: 10 }}>
+                <div>
+                  <h5>项目资料（{selected.files?.length ?? 0}）</h5>
+                  {(selected.files ?? []).length === 0 ? (
+                    <p className="report-muted">尚未上传参考资料。</p>
+                  ) : (
+                    <ul>
+                      {(selected.files ?? []).map((f) => (
+                        <li key={f.id}>
+                          <strong>{f.fileName}</strong>（{f.fileKind} · {(f.sizeBytes / 1024).toFixed(1)} KB）
+                          <div className="report-muted" style={{ fontSize: 12 }}>{f.parsedSummary}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div>
+                  <h5>置顶备忘与子线程汇总</h5>
+                  <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+                    <input placeholder="备忘标题" value={noteTitle} onChange={(e) => setNoteTitle(e.target.value)} />
+                    <input placeholder="核心口径/决策结论" value={noteContent} onChange={(e) => setNoteContent(e.target.value)} />
+                    <button type="button" className="secondary-button" disabled={busy || !noteTitle.trim()} onClick={() => void addNote()}>
+                      添加
+                    </button>
+                  </div>
                   <ul>
-                    {(selected.threads ?? []).map((t) => (
-                      <li key={t.id}>
-                        <code>{t.threadKind}</code> · {t.roleLabel || t.liveTitle || t.threadId}（{t.liveStatus || "已关联"}）
+                    {(selected.notes ?? []).map((n) => (
+                      <li key={n.id}>
+                        <strong>{n.pinned ? "📌 " : ""}{n.title}</strong>：{n.content}
                       </li>
                     ))}
                   </ul>
-                )}
+                  {(selected.threads ?? []).length > 0 && (
+                    <ul>
+                      {(selected.threads ?? []).map((t) => (
+                        <li key={t.id}>
+                          <code>{t.threadKind}</code> · {t.roleLabel || t.liveTitle || t.threadId}（{t.liveStatus || "已关联"}）
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        )}
-      </section>
+          )}
+        </section>
+      )}
 
-      <section className="panel" aria-label="受控业务动作与 DWS 确认卡">
-        <div className="section-header">
-          <div>
-            <span className="eyebrow">DWS LOOPBACK BRIDGE &amp; ACTION DRAFTS</span>
-            <h3>业务执行确认卡（钉钉 DWS / 京准通推广建议草稿）</h3>
-            <p className="report-muted">
-              所有外部写入（钉钉建待办/文档、京准通调价调预算清单）均强制先生成摘要绑定草稿，经人工点击确认后再执行并落审计回执。
+      {showDrafts && (
+        <section className="panel ai-admin-card" aria-label="受控业务动作与 DWS 确认卡">
+          <div className="section-header">
+            <div>
+              <span className="eyebrow">ACTION DRAFTS &amp; DWS BRIDGE</span>
+              <h3>待确认业务执行卡（钉钉 DWS / 推广建议 / 受控写动作）</h3>
+              <p className="report-muted">
+                所有外部写入均先生成摘要绑定草稿，经人工核对确认后执行并落审计回执。
+              </p>
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <span className="report-badge">
+                本机 DWS 桥：{bridge?.configured ? "已就绪" : "待本机启动"}
+              </span>
+              <button type="button" className="secondary-button" onClick={() => void loadAll()} disabled={busy}>
+                刷新草稿
+              </button>
+            </div>
+          </div>
+
+          <div className="ai-subview-pills" style={{ marginTop: 10 }}>
+            <button type="button" className={draftFilter === "pending" ? "active" : ""} onClick={() => setDraftFilter("pending")}>
+              待确认 ({pendingDrafts.length})
+            </button>
+            <button type="button" className={draftFilter === "done" ? "active" : ""} onClick={() => setDraftFilter("done")}>
+              已处理 ({drafts.length - pendingDrafts.length})
+            </button>
+            <button type="button" className={draftFilter === "all" ? "active" : ""} onClick={() => setDraftFilter("all")}>
+              全部记录 ({drafts.length})
+            </button>
+          </div>
+
+          {filteredDrafts.length === 0 ? (
+            <p className="report-muted" style={{ marginTop: 12 }}>
+              {draftFilter === "pending"
+                ? "当前没有待人工确认的业务动作草稿。在 AI 对话或智能体中发起钉钉日程/待办/文档写入或推广调整草稿后，将集中在此确认。"
+                : "暂无对应状态的动作草稿记录。"}
             </p>
-          </div>
-          <span className="report-badge">
-            宿主机 127.0.0.1 DWS 桥：{bridge?.configured ? "已就绪" : "待本机启动"}
-          </span>
-        </div>
-
-        {drafts.length === 0 ? (
-          <p className="report-muted" style={{ marginTop: 8 }}>
-            暂无待确认的业务动作草稿。Chat 或 Agent 生成钉钉待办/京准通推广调整建议草稿后将集中呈现在此确认。
-          </p>
-        ) : (
-          <div className="report-grid" style={{ marginTop: 12 }}>
-            {drafts.map((d) => (
-              <article key={d.id} className="panel report-card">
-                <div className="report-card-top">
-                  <span className="report-badge">{KIND_LABELS[d.actionKind] || d.actionKind}</span>
-                  <span>风险：{d.riskLevel} · 状态：{d.status}</span>
-                </div>
-                <h4>{d.title}</h4>
-                <p>{d.summary || "待人工核对具体调整项后确认。"}</p>
-                <p className="report-muted" style={{ fontSize: 12 }}>
-                  摘要绑定：<code>{d.payloadDigest.slice(0, 14)}</code>
-                </p>
-                {d.errorMessage && <p className="report-error">{d.errorMessage}</p>}
-                {d.status === "draft" && (
-                  <div className="report-actions">
-                    <button className="primary-button" disabled={busy} onClick={() => void confirmDraft(d)}>
-                      确认执行
-                    </button>
-                    <button className="secondary-button" disabled={busy} onClick={() => void rejectDraft(d)}>
-                      驳回
-                    </button>
+          ) : (
+            <div className="report-grid" style={{ marginTop: 12 }}>
+              {filteredDrafts.map((d) => (
+                <article key={d.id} className="panel report-card">
+                  <div className="report-card-top">
+                    <span className="report-badge">{KIND_LABELS[d.actionKind] || d.actionKind}</span>
+                    <span>风险：{d.riskLevel} · {STATUS_LABELS[d.status] || d.status}</span>
                   </div>
-                )}
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
+                  <h4>{d.title}</h4>
+                  <p>{d.summary || "待人工核对具体调整项后确认。"}</p>
+                  <p className="report-muted" style={{ fontSize: 12 }}>
+                    摘要绑定：<code>{d.payloadDigest.slice(0, 14)}</code>
+                  </p>
+                  {d.errorMessage && <p className="report-error">{d.errorMessage}</p>}
+                  {d.status === "draft" && (
+                    <div className="report-actions">
+                      <button type="button" className="primary-button" disabled={busy} onClick={() => void confirmDraft(d)}>
+                        确认执行
+                      </button>
+                      <button type="button" className="secondary-button" disabled={busy} onClick={() => void rejectDraft(d)}>
+                        驳回
+                      </button>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }
