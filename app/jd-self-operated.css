@@ -21,3 +21,23 @@
 .jd-selfop-dialog ol { margin: 14px 0; padding-left: 20px; line-height: 1.9; color: var(--color-text-secondary); }
 .jd-selfop-dialog h3 { margin: 22px 0 10px; font-size: 14px; }
 @media (max-width: 900px) { .jd-selfop .jd-selfop-kpis { grid-template-columns: repeat(2,minmax(0,1fr)); } .jd-selfop-trends { grid-template-columns: 1fr; } }
+.jd-selfop-scope { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; color: var(--color-text-secondary); }
+.jd-selfop-scope strong { color: var(--color-brand); }
+.jd-selfop-matrix-wrap { padding: 4px 16px 0; }
+.jd-selfop-network { margin-top: 16px; }
+.jd-selfop-network>header { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; color: var(--color-text-secondary); font-size: var(--font-size-caption); }
+.jd-selfop-network h3 { margin: 0; color: var(--color-text-primary); font-size: 15px; }
+.jd-selfop-network .data-table-wrap { overflow-x: auto; border: 1px solid var(--color-border-default); border-radius: 8px; }
+.app-shell .jd-selfop-matrix { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
+.app-shell .jd-selfop-matrix :is(th,td) { padding: 8px 10px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.app-shell .jd-selfop-matrix thead tr:first-child th { text-align: center; }
+.app-shell .jd-selfop-matrix :is(thead tr:first-child th:first-child,td:first-child) { min-width: 260px; max-width: 260px; text-align: left; }
+.jd-selfop-matrix td:first-child strong { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 600; }
+.app-shell .jd-selfop-matrix thead tr:nth-child(2) th:first-child { position: static; box-shadow: none; border-right: 0; }
+.jd-selfop-matrix thead button { padding: 0; border: 0; background: none; color: var(--color-text-link); font: inherit; cursor: pointer; }
+.jd-selfop-matrix thead button:hover { text-decoration: underline; }
+.app-shell .jd-selfop-matrix .jd-selfop-block { border-left: 1px solid var(--color-border-strong); }
+.app-shell .jd-selfop-matrix .jd-selfop-total { background: var(--color-bg-subtle); font-weight: 600; }
+.app-shell .jd-selfop-matrix .jd-selfop-sum td { background: var(--color-bg-subtle); font-weight: 600; }
+.app-shell .jd-selfop-matrix td.jd-selfop-zero { color: var(--color-text-muted); }
+.app-shell .jd-selfop-matrix td.jd-selfop-alert { background: var(--color-danger-soft); color: var(--color-danger); font-weight: 600; }

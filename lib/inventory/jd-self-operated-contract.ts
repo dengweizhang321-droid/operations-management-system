@@ -12,7 +12,13 @@ export type JdSelfOperatedQuantity = keyof typeof jdSelfOperatedQuantityLabels;
 export const jdSelfOperatedQuantityKeys = Object.keys(jdSelfOperatedQuantityLabels) as JdSelfOperatedQuantity[];
 export const jdSelfOperatedSorts = { risk: "风险优先", sales7d: "近7日出库", sales30d: "近30日出库", available: "可用库存", suggested: "建议补货" } as const;
 export type JdSelfOperatedSort = keyof typeof jdSelfOperatedSorts;
-export type JdSelfOperatedView = "product" | "warehouse";
+export type JdSelfOperatedView = "matrix" | "warehouse" | "product";
+/** 分仓总表的指标块，前七块与业务库存通报表的名称和顺序一致。 */
+export const jdSelfOperatedMatrixMetrics = {
+  spotQuantity: "现有库存", availableQuantity: "可用库存", outbound30dQuantity: "30天销量", availableDays: "30天周转天数", outbound7dQuantity: "7天销量",
+  purchaseInTransitQuantity: "在途库存", postReplenishmentQuantity: "补货后总库存", suggestedReplenishmentQuantity: "建议补货",
+} as const;
+export type JdSelfOperatedMatrixMetric = keyof typeof jdSelfOperatedMatrixMetrics;
 
 type Quantities = Record<JdSelfOperatedQuantity, number | null>;
 export type JdSelfOperatedMetrics = Quantities & {
@@ -29,6 +35,7 @@ export type JdSelfOperatedItem = JdSelfOperatedSummary & {
   key: string; goodsCode?: string; goodsName?: string; shopName?: string; brand?: string; category?: string; networkType?: string; sellOutOnly?: boolean; listingStatus?: string; warehouseCount?: number; warehouses?: JdSelfOperatedDetail[];
   warehouseName?: string; regionName?: string; productCount?: number;
 };
+export type JdSelfOperatedNetwork = { networkType: string; warehouses: Array<JdSelfOperatedItem & { warehouseName: string }>; totals: JdSelfOperatedSummary };
 export type JdSelfOperatedDepartment = { id: string; name: string; supplierCode: string; replenishmentCycleDays: number; revision: number };
 export type JdSelfOperatedBatch = {
   batchId: string; departmentId: string; supplierName: string; businessDate: string; fileName: string; rowCount: number; status: "imported" | "duplicate"; realtime: boolean;
@@ -38,6 +45,6 @@ export type JdSelfOperatedBatch = {
 export type JdSelfOperatedMonitor = {
   departments: JdSelfOperatedDepartment[]; departmentId: string; hasData: boolean; view: JdSelfOperatedView; snapshot: JdSelfOperatedBatch | null;
   options: { shops: string[]; warehouses: string[]; categories: string[]; networkTypes: string[] }; healthCounts: Record<JdInventoryHealthFilter, number>;
-  totals: JdSelfOperatedSummary; productCount: number; warehouseCount: number; items: JdSelfOperatedItem[]; total: number; page: number; pageSize: number; notes: string[];
+  totals: JdSelfOperatedSummary; productCount: number; warehouseCount: number; networks: JdSelfOperatedNetwork[]; items: JdSelfOperatedItem[]; total: number; page: number; pageSize: number; notes: string[];
 };
 export type JdSelfOperatedTrend = { goodsCode: string; points: Array<{ date: string; availableQuantity: number | null; outbound1dQuantity: number | null }> };

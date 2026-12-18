@@ -4,8 +4,8 @@ import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { requestJson, type RequestJsonInit } from "@/lib/http/api-client";
 import { jdInventoryHealthLabels, jdInventoryHealthStates, type JdInventoryHealthFilter } from "@/lib/inventory/jd-logistics-contract";
 import {
-  JD_SELF_OPERATED_PATH, JD_SELF_OPERATED_REPORT_URL, jdSelfOperatedQuantityLabels, jdSelfOperatedSorts,
-  type JdSelfOperatedBatch, type JdSelfOperatedItem, type JdSelfOperatedMetrics, type JdSelfOperatedMonitor, type JdSelfOperatedSort, type JdSelfOperatedTrend, type JdSelfOperatedView as ViewMode,
+  JD_SELF_OPERATED_PATH, JD_SELF_OPERATED_REPORT_URL, jdSelfOperatedMatrixMetrics, jdSelfOperatedQuantityLabels, jdSelfOperatedSorts,
+  type JdSelfOperatedBatch, type JdSelfOperatedItem, type JdSelfOperatedMatrixMetric, type JdSelfOperatedMetrics, type JdSelfOperatedNetwork, type JdSelfOperatedMonitor, type JdSelfOperatedSort, type JdSelfOperatedTrend, type JdSelfOperatedView as ViewMode,
 } from "@/lib/inventory/jd-self-operated-contract";
 import { InventoryKpiCard } from "./module-view-business-ui";
 import { addIsoDays, shanghaiIsoToday, type CurrentUser } from "./module-view-shared";
@@ -17,8 +17,11 @@ import "./jd-logistics.css";
 import "./jd-self-operated.css";
 
 type Filters = { departmentId: string; shopName: string; warehouseName: string; category: string; networkType: string; q: string; healthState: JdInventoryHealthFilter; view: ViewMode; sort: JdSelfOperatedSort; page: number };
-const initialFilters: Filters = { departmentId: "", shopName: "", warehouseName: "", category: "", networkType: "", q: "", healthState: "all", view: "product", sort: "risk", page: 1 };
-const PAGE_SIZE = 25;
+const initialFilters: Filters = { departmentId: "", shopName: "", warehouseName: "", category: "", networkType: "", q: "", healthState: "all", view: "matrix", sort: "risk", page: 1 };
+const PAGE_SIZE = 50;
+const views: ReadonlyArray<readonly [ViewMode, string]> = [["matrix", "分仓总表"], ["warehouse", "按仓"], ["product", "按商品"]];
+const matrixKeys = Object.keys(jdSelfOperatedMatrixMetrics) as JdSelfOperatedMatrixMetric[];
+const networkLabel = (value: string) => value.replace(/^自营/, "") || "未标明类型";
 
 const count = (value: number | null | undefined) => value == null ? "—" : value.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
 const days = (value: number | null | undefined) => value == null ? "—" : `${count(value)} 天`;
@@ -42,17 +45,19 @@ function Health({ metrics }: { metrics: JdSelfOperatedMetrics }) {
   return <span className={`status ${tone}`}>{jdInventoryHealthLabels[state]}</span>;
 }
 
-function TrendPanel({ departmentId, goodsCode, shopName, refresh, compact = false }: { departmentId: string; goodsCode?: string; shopName?: string; refresh: number; compact?: boolean }) {
+function TrendPanel({ departmentId, goodsCode, shopName, networkType, warehouseName, refresh, compact = false }: { departmentId: string; goodsCode?: string; shopName?: string; networkType?: string; warehouseName?: string; refresh: number; compact?: boolean }) {
   const [trend, setTrend] = useState<JdSelfOperatedTrend | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
     const controller = new AbortController(), query = new URLSearchParams({ operation: "trend", departmentId });
     if (goodsCode) query.set("goodsCode", goodsCode);
     if (shopName) query.set("shopName", shopName);
+    if (networkType) query.set("networkType", networkType);
+    if (warehouseName) query.set("warehouseName", warehouseName);
     selfOperatedJson<JdSelfOperatedTrend>(query, { signal: controller.signal }).then(value => { if (!controller.signal.aborted) { setTrend(value); setError(""); } })
       .catch(reason => { if (!controller.signal.aborted) setError(message(reason, "趋势读取失败")); });
     return () => controller.abort();
-  }, [departmentId, goodsCode, shopName, refresh]);
+  }, [departmentId, goodsCode, shopName, networkType, warehouseName, refresh]);
   if (error) return <p className="jd-selfop-note" role="alert">{error}</p>;
   if (!trend) return <p className="jd-selfop-note" role="status">正在读取趋势…</p>;
   if (trend.points.length < 2) return <p className="jd-selfop-note">每天导入一次报表后形成趋势，目前有 {trend.points.length} 天数据。</p>;
@@ -63,6 +68,24 @@ function TrendPanel({ departmentId, goodsCode, shopName, refresh, compact = fals
     return <figure><figcaption>{label}</figcaption>{items.length ? <AnimatedBarTrendChart items={items} ariaLabel={`${label}，${trend.points[0].date} 至 ${trend.points.at(-1)!.date}`} seriesLabel={label} height={compact ? 130 : 170} formatAxisValue={value => count(Math.round(value))} /> : <p className="jd-selfop-note">报表未提供该指标</p>}</figure>;
   };
   return <div className="jd-selfop-trends">{chart("outbound1dQuantity", "每日出库（件）")}{chart("availableQuantity", "可用库存（件）")}</div>;
+}
+
+/** 商品为行、仓为列，按仓网类型分表；合计行取完整筛选范围，不是当前页。 */
+function WarehouseMatrix({ network, items, metrics, onWarehouse }: { network: JdSelfOperatedNetwork; items: JdSelfOperatedItem[]; metrics: JdSelfOperatedMatrixMetric[]; onWarehouse: (networkType: string, warehouseName: string) => void }) {
+  const cells = (metric: JdSelfOperatedMatrixMetric, rows: Map<string, JdSelfOperatedMetrics>, total: JdSelfOperatedMetrics, flag = false) => <Fragment key={metric}>
+    {network.warehouses.map((warehouse, index) => {
+      const row = rows.get(warehouse.warehouseName), value = row ? row[metric] : metric === "availableDays" ? null : 0;
+      const alert = flag && metric === "availableQuantity" && row?.hasStockout;
+      return <td key={warehouse.key} className={`${index ? "" : "jd-selfop-block"}${alert ? " jd-selfop-alert" : ""}${value ? "" : " jd-selfop-zero"}`} title={alert ? `${warehouse.warehouseName}缺货：近30日出库 ${count(row?.outbound30dQuantity)} 件` : undefined}>{count(value)}</td>;
+    })}<td className="jd-selfop-total">{count(total[metric])}</td></Fragment>;
+  return <section className="jd-selfop-network"><header><h3>{networkLabel(network.networkType)}</h3><span>{network.warehouses.length} 个仓 · {items.length} 个商品</span></header>
+    <div className="data-table-wrap"><table className="data-table jd-logistics-table jd-selfop-matrix" data-column-filter-scope="none"><thead>
+      <tr><th rowSpan={2}>商品</th>{metrics.map(metric => <th key={metric} className="jd-selfop-block" colSpan={network.warehouses.length + 1}>{jdSelfOperatedMatrixMetrics[metric]}</th>)}</tr>
+      <tr>{metrics.map(metric => <Fragment key={metric}>{network.warehouses.map((warehouse, index) => <th key={warehouse.key} className={index ? "" : "jd-selfop-block"}><button type="button" title={`查看${warehouse.warehouseName}仓的完整监控`} onClick={() => onWarehouse(network.networkType, warehouse.warehouseName)}>{warehouse.warehouseName}</button></th>)}<th className="jd-selfop-total">合计</th></Fragment>)}</tr>
+    </thead><tbody>
+      <tr className="jd-selfop-sum"><td>全部商品合计</td>{metrics.map(metric => cells(metric, new Map(network.warehouses.map(row => [row.warehouseName, row])), network.totals))}</tr>
+      {items.map(item => { const rows = new Map((item.warehouses ?? []).map(row => [row.warehouseName, row])); return <tr key={item.key}><td><strong title={item.goodsName}>{item.goodsName || item.goodsCode}</strong><small className="cell-note">{item.goodsCode}{item.sellOutOnly ? " · 售完即止" : ""}{item.listingStatus === "下柜" ? " · 已下柜" : ""}</small></td>{metrics.map(metric => cells(metric, rows, item, true))}</tr>; })}
+    </tbody></table></div></section>;
 }
 
 function ProductDetail({ item, departmentId, refresh }: { item: JdSelfOperatedItem; departmentId: string; refresh: number }) {
@@ -131,6 +154,7 @@ export default function JdSelfOperatedView({ currentUser }: { currentUser: Curre
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const [metric, setMetric] = useState<JdSelfOperatedMatrixMetric | "all">("all");
   const [importing, setImporting] = useState(false);
   const [cycleDraft, setCycleDraft] = useState<string | null>(null);
   const [cycleError, setCycleError] = useState("");
@@ -167,9 +191,10 @@ export default function JdSelfOperatedView({ currentUser }: { currentUser: Curre
   const stale = snapshot && snapshot.businessDate < addIsoDays(shanghaiIsoToday(), -1);
   const partial = (key: string) => totals?.partialMetrics.includes(key) ? " · 部分明细缺值" : "";
   const choices = (values: string[], all: string) => [{ value: "", label: all }, ...values.map(value => ({ value, label: value }))];
+  const openWarehouse = (networkType: string, warehouseName: string) => update({ networkType, warehouseName, view: "product" });
   const importButton = <button type="button" className="primary-button" onClick={() => setImporting(true)}>导入商智报表</button>;
   const metricCells = (item: JdSelfOperatedItem) => <>
-    <td><Health metrics={item} />{item.stockoutCount > 0 && <small className="cell-note">{filters.view === "product" ? `${item.stockoutCount} 个仓缺货` : `${item.stockoutCount} 个商品缺货`}</small>}</td>
+    <td><Health metrics={item} />{item.stockoutCount > 0 && <small className="cell-note">{data?.view !== "warehouse" ? `${item.stockoutCount} 个仓缺货` : `${item.stockoutCount} 个商品缺货`}</small>}</td>
     <td>{count(item.spotQuantity)}</td><td><strong>{count(item.availableQuantity)}</strong></td><td>{count(item.purchaseInTransitQuantity)}</td><td>{count(item.transferInTransitQuantity)}</td>
     <td>{count(item.outbound1dQuantity)}</td><td>{count(item.outbound7dQuantity)}</td><td className={trendClass(item.change7dRate)}>{rate(item.change7dRate)}</td><td>{count(item.outbound30dQuantity)}</td>
     <td>{days(item.availableDays)}</td><td><strong>{count(item.suggestedReplenishmentQuantity)}</strong></td></>;
@@ -190,6 +215,7 @@ export default function JdSelfOperatedView({ currentUser }: { currentUser: Curre
         <label><span>三级类目</span><SearchableSelect ariaLabel="三级类目" value={filters.category} options={choices(data.options.categories, "全部类目")} onChange={category => update({ category })} /></label>
         <form onSubmit={event => { event.preventDefault(); update({ q: search.trim() }); }}><label><span>商品搜索，Enter 确认</span><input type="search" maxLength={100} placeholder="SKU 或商品名称" value={search} onChange={event => setSearch(event.target.value)} /></label></form>
       </section>
+      {filters.warehouseName && <section className="panel jd-selfop-scope"><span>正在查看 <strong>{filters.networkType ? `${networkLabel(filters.networkType)} · ` : ""}{filters.warehouseName}仓</strong> 的库存监控</span><button type="button" className="row-action" onClick={() => update({ networkType: "", warehouseName: "", view: "matrix" })}>返回全部仓</button></section>}
       <section className="panel jd-cwarehouse-health-filter"><div className="jd-cwarehouse-health-tabs" role="tablist" aria-label="库存健康筛选">{(["all", ...jdInventoryHealthStates] as const).map(state => <button type="button" role="tab" key={state} aria-selected={filters.healthState === state} className={filters.healthState === state ? "active" : ""} onClick={() => update({ healthState: state })}><span>{jdInventoryHealthLabels[state]}</span><strong>{count(data.healthCounts[state])}</strong></button>)}</div></section>
       <section className="inventory-kpi-grid jd-selfop-kpis" aria-busy={loading}>
         <InventoryKpiCard label="可用库存" value={count(totals.availableQuantity)} note={`现货 ${count(totals.spotQuantity)} 件，30天周转 ${days(totals.availableDays)}${partial("availableQuantity")}`} tone="green" icon="仓" />
@@ -199,16 +225,19 @@ export default function JdSelfOperatedView({ currentUser }: { currentUser: Curre
         <InventoryKpiCard label="近30日出库" value={count(totals.outbound30dQuantity)} note={`${count(data.productCount)} 个商品 · ${count(data.warehouseCount)} 个仓`} tone="blue" icon="月" />
         <InventoryKpiCard label="建议补货" value={count(totals.suggestedReplenishmentQuantity)} note={`${count(totals.stockoutCount)} 个商品仓缺货，${count(totals.replenishCount)} 个需补${partial("suggestedReplenishmentQuantity")}`} tone="orange" icon="补" />
       </section>
-      <section className="panel jd-selfop-trend-panel"><div className="title-with-hint"><h2>近30日走势</h2><HintBadge label="走势说明" content="取每个数据日最后一次有效导入，为当前供应商全部商品的合计，不随上方筛选变化。没有导入的日期不补值。" /></div><TrendPanel departmentId={data.departmentId} refresh={refresh} /></section>
-      <section className="panel table-panel" aria-busy={loading}><div className="table-toolbar"><div className="jd-cwarehouse-window jd-selfop-switch"><div role="group" aria-label="汇总方式">{([["product", "按商品"], ["warehouse", "按仓"]] as const).map(([view, label]) => <button type="button" key={view} aria-pressed={filters.view === view} className={filters.view === view ? "active" : ""} onClick={() => update({ view })}>{label}</button>)}</div></div>
+      <section className="panel jd-selfop-trend-panel"><div className="title-with-hint"><h2>近30日走势{filters.warehouseName ? ` · ${filters.networkType ? `${networkLabel(filters.networkType)} ` : ""}${filters.warehouseName}仓` : filters.networkType ? ` · ${networkLabel(filters.networkType)}` : ""}</h2><HintBadge label="走势说明" content="取每个数据日最后一次有效导入，随仓网类型、仓和店铺筛选变化，不随类目、搜索和库存状态变化。没有导入的日期不补值。" /></div><TrendPanel departmentId={data.departmentId} shopName={filters.shopName} networkType={filters.networkType} warehouseName={filters.warehouseName} refresh={refresh} /></section>
+      <section className="panel table-panel" aria-busy={loading}><div className="table-toolbar"><div className="jd-cwarehouse-window jd-selfop-switch"><div role="group" aria-label="汇总方式">{views.map(([view, label]) => <button type="button" key={view} aria-pressed={filters.view === view} className={filters.view === view ? "active" : ""} onClick={() => update({ view })}>{label}</button>)}</div></div>
         <label className="jd-selfop-sort">排序<select value={filters.sort} onChange={event => update({ sort: event.target.value as JdSelfOperatedSort })}>{Object.entries(jdSelfOperatedSorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label></div>
-        <div className="data-table-wrap jd-cwarehouse-matrix-wrap"><table className="data-table jd-logistics-table jd-selfop-table" data-column-filter-scope="none"><thead><tr><th>{data.view === "product" ? "商品" : "仓"}</th><th>状态</th><th>现货</th><th>{jdSelfOperatedQuantityLabels.availableQuantity}</th><th>{jdSelfOperatedQuantityLabels.purchaseInTransitQuantity}</th><th>{jdSelfOperatedQuantityLabels.transferInTransitQuantity}</th><th>昨日出库</th><th>近7日出库</th><th>环比前7日</th><th>近30日出库</th><th>30天周转</th><th>建议补货</th></tr></thead>
+        {data.view === "matrix" ? <div className="jd-selfop-matrix-wrap"><div className="jd-cwarehouse-health-tabs" role="group" aria-label="分仓总表指标">{(["all", ...matrixKeys] as const).map(key => <button type="button" key={key} aria-pressed={metric === key} className={metric === key ? "active" : ""} onClick={() => setMetric(key)}>{key === "all" ? "全部指标" : jdSelfOperatedMatrixMetrics[key]}</button>)}</div>
+          <p className="jd-selfop-note">红底表示该商品在该仓缺货：可用库存为 0，但近30日有出库。点仓名可查看该仓的完整监控。</p>
+          {data.networks.map(network => <WarehouseMatrix key={network.networkType} network={network} items={data.items.filter(item => item.networkType === network.networkType)} metrics={metric === "all" ? matrixKeys : [metric]} onWarehouse={openWarehouse} />)}</div>
+        : <div className="data-table-wrap jd-cwarehouse-matrix-wrap"><table className="data-table jd-logistics-table jd-selfop-table" data-column-filter-scope="none"><thead><tr><th>{data.view === "product" ? "商品" : "仓"}</th><th>状态</th><th>现货</th><th>{jdSelfOperatedQuantityLabels.availableQuantity}</th><th>{jdSelfOperatedQuantityLabels.purchaseInTransitQuantity}</th><th>{jdSelfOperatedQuantityLabels.transferInTransitQuantity}</th><th>昨日出库</th><th>近7日出库</th><th>环比前7日</th><th>近30日出库</th><th>30天周转</th><th>建议补货</th></tr></thead>
           <tbody>{data.items.map(item => data.view === "product" ? <Fragment key={item.key}><tr>
             <td><div className="jd-cwarehouse-product-identity"><button type="button" className="jd-cwarehouse-expand" aria-expanded={expanded.has(item.key)} aria-label={`${expanded.has(item.key) ? "收起" : "展开"} ${item.goodsName || item.goodsCode} 的分仓明细`} onClick={() => toggle(item.key)}>{expanded.has(item.key) ? "−" : "+"}</button><div><strong className="jd-cwarehouse-short-title" title={item.goodsName}>{item.goodsName || item.goodsCode}</strong><small title={item.category}>{item.goodsCode}{item.sellOutOnly ? " · 售完即止" : ""}{item.listingStatus === "下柜" ? " · 已下柜" : ""} · {item.warehouseCount} 个仓{item.category ? ` · ${item.category}` : ""}</small></div></div></td>{metricCells(item)}</tr>
             {expanded.has(item.key) && <tr className="jd-cwarehouse-details-row"><td colSpan={12}><ProductDetail item={item} departmentId={data.departmentId} refresh={refresh} /></td></tr>}</Fragment>
-            : <tr key={item.key}><td><button type="button" className="row-action" title="查看该仓的商品" onClick={() => update({ warehouseName: item.warehouseName ?? "", view: "product" })}>{item.warehouseName}</button><small className="cell-note">{item.productCount} 个商品{item.regionName && item.regionName !== item.warehouseName ? ` · ${item.regionName}` : ""}</small></td>{metricCells(item)}</tr>)}</tbody></table></div>
-        {!data.items.length && <div className="table-state">当前条件下没有商品，可调整筛选。</div>}
-        <footer className="jd-sku-pagination"><span>共 {count(data.total)} 个{data.view === "product" ? "商品" : "仓"} · 第 {data.page} / {Math.max(1, Math.ceil(data.total / data.pageSize))} 页</span><div><button type="button" className="row-action" disabled={loading || data.page <= 1} onClick={() => update({ page: filters.page - 1 })}>上一页</button><button type="button" className="row-action" disabled={loading || data.page * data.pageSize >= data.total} onClick={() => update({ page: filters.page + 1 })}>下一页</button></div></footer>
+            : <tr key={item.key}><td><button type="button" className="row-action" title="查看该仓的商品" onClick={() => openWarehouse(item.networkType ?? "", item.warehouseName ?? "")}>{item.warehouseName}</button><small className="cell-note">{networkLabel(item.networkType ?? "")} · {item.productCount} 个商品{item.regionName && item.regionName !== item.warehouseName ? ` · ${item.regionName}` : ""}</small></td>{metricCells(item)}</tr>)}</tbody></table></div>}
+        {!data.items.length && <div className="table-state">{filters.warehouseName && !filters.q && !filters.category && filters.healthState === "all" ? "该仓当日没有库存、在途和出库。" : "当前条件下没有商品，可调整筛选。"}</div>}
+        <footer className="jd-sku-pagination"><span>共 {count(data.total)} 个{data.view === "warehouse" ? "仓" : "商品"} · 第 {data.page} / {Math.max(1, Math.ceil(data.total / data.pageSize))} 页</span><div><button type="button" className="row-action" disabled={loading || data.page <= 1} onClick={() => update({ page: filters.page - 1 })}>上一页</button><button type="button" className="row-action" disabled={loading || data.page * data.pageSize >= data.total} onClick={() => update({ page: filters.page + 1 })}>下一页</button></div></footer>
       </section>
     </>}
     <ImportDialog open={importing} canImport={canManage} departmentId={data?.departmentId ?? ""} onClose={() => setImporting(false)} onImported={departmentId => { update({ ...initialFilters, departmentId, view: filters.view, sort: filters.sort }); setSearch(""); setRefresh(value => value + 1); }} />

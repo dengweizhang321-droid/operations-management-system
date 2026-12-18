@@ -11,9 +11,11 @@ type Native = "inStockDays7" | "inStockDays30" | "sellableDaysHundredths" | "pvI
 type TextKey = "goodsCode" | "goodsName" | "businessDate" | "warehouseName" | "regionName" | "shopName" | "supplierCode" | "supplierName"
   | "brand" | "category1" | "category2" | "category3" | "listingStatus" | "networkType" | "sellOutOnly";
 export type JdSelfOperatedRow = Partial<Record<JdSelfOperatedQuantity | Native, number>> & Partial<Record<TextKey, string>>;
+/** 报表出现过的全部仓，包含当日没有库存和出库的仓。 */
+export type JdSelfOperatedWarehouseEntry = { networkType: string; warehouseName: string; regionName: string };
 export type JdSelfOperatedWorkbook = {
   supplierCode: string; supplierName: string; businessDate: string; realtime: boolean; rows: JdSelfOperatedRow[];
-  granularity: "RDC" | "配送中心"; nationalMismatches: string[];
+  granularity: "RDC" | "配送中心"; nationalMismatches: string[]; warehouses: JdSelfOperatedWarehouseEntry[];
   sourceRowCount: number; summaryRowCount: number; emptyRowCount: number; missingColumns: string[]; unmappedColumns: string[];
 };
 
@@ -107,6 +109,7 @@ export function parseJdSelfOperatedGrid(grid: unknown[][], fileName: string): Jd
 
   const rows: JdSelfOperatedRow[] = [], days = new Set<string>(), suppliers = new Map<string, string>(), identities = new Set<string>();
   const national = new Map<JdSelfOperatedQuantity, number>(), detail = new Map<JdSelfOperatedQuantity, number>();
+  const warehouses = new Map<string, JdSelfOperatedWarehouseEntry>();
   let sourceRowCount = 0, summaryRowCount = 0, emptyRowCount = 0;
   // RDC 粒度的“配送中心”列为 None，以 RDC 为仓；配送中心粒度若同时带 RDC 小计行，小计行不重复计入。
   const place = (source: unknown[], key: "warehouseName" | "regionName") => { const value = texts[key] < 0 ? "" : clean(source[texts[key]]); return blank.has(value) ? "" : value; };
@@ -135,6 +138,8 @@ export function parseJdSelfOperatedGrid(grid: unknown[][], fileName: string): Jd
       if (isNational) for (const key of nationalKeys) national.set(key, (national.get(key) ?? 0) + (row[key] ?? 0));
       continue;
     }
+    const networkType = texts.networkType < 0 ? "" : clean(source[texts.networkType]);
+    warehouses.set(JSON.stringify([networkType, warehouse]), { networkType, warehouseName: warehouse, regionName: region });
     for (const key of nationalKeys) detail.set(key, (detail.get(key) ?? 0) + (row[key] ?? 0));
     if (stockKeys.every(key => !row[key])) { emptyRowCount += 1; continue; }
     for (const key of ["goodsName", "regionName", "shopName", "brand", "category1", "category2", "category3", "listingStatus", "networkType", "sellOutOnly"] as const) {
@@ -154,6 +159,7 @@ export function parseJdSelfOperatedGrid(grid: unknown[][], fileName: string): Jd
   const [supplierCode, supplierName] = [...suppliers][0];
   return {
     supplierCode, supplierName, businessDate: [...days][0], realtime, rows, sourceRowCount, summaryRowCount, emptyRowCount,
+    warehouses: [...warehouses.values()],
     granularity: detailed.size ? "配送中心" : "RDC",
     nationalMismatches: nationalKeys.filter(key => national.has(key) && national.get(key) !== (detail.get(key) ?? 0)).map(key => `${jdSelfOperatedQuantityLabels[key]}：全国行 ${national.get(key)}，分仓合计 ${detail.get(key) ?? 0}`),
     missingColumns: [...jdSelfOperatedQuantityKeys.filter(key => quantities[key] < 0).map(key => jdSelfOperatedQuantityLabels[key]), ...(natives.inStockDays7 < 0 ? ["7日有货天数"] : []), ...(natives.inStockDays30 < 0 ? ["30日有货天数"] : [])],

@@ -27,7 +27,10 @@ MAX_ROWS = 40_000
 MAX_WAREHOUSES = 300
 TREND_DAYS = 30
 SORTS = ("risk", "sales7d", "sales30d", "available", "suggested")
-VIEWS = ("product", "warehouse")
+VIEWS = ("matrix", "warehouse", "product")
+# 与业务库存通报表的仓库列顺序一致；未列出的仓排在其后。
+WAREHOUSE_ORDER = ("广州", "中山", "北京", "上海", "南京", "沈阳", "西安", "咸阳", "武汉", "成都", "天府", "德州", "济南", "深圳", "郑州")
+NETWORK_ORDER = ("自营中小件", "自营大件")
 
 QUANTITIES = (
     "onHandQuantity", "spotQuantity", "availableQuantity", "lockedQuantity", "reservedQuantity",
@@ -55,7 +58,8 @@ COVERAGE_NOTES = (
     "30天周转 = 可用库存 ÷ 近30日出库 × 30，与库存通报表一致；在途为采购未到货。",
     "建议补货沿用京东入仓口径：近7日日均与近30日有货日均按0.6/0.4加权（近7日有断货的仓只用30日有货日均）× 补货周期 − 可用库存 − 采购未到货 − 内配在途，逐仓取非负缺口后求和；已售完即止的商品会标注，是否补货由人工判断。",
     "有货天数直接采用报表数值；报表未提供时按整段天数计算。",
-    "报表中全部数量均为0或空的明细不入库；空值显示为 —，不按0计算。",
+    "中小件与大件的同名仓（如北京）是不同的仓，分开统计；没有库存也没有出库的仓同样列出，数量为 0。",
+    "报表中库存、在途和出库均为0或空的商品仓明细不入库，分仓总表显示为 0；其余空值显示为 —。",
 )
 
 
@@ -75,6 +79,21 @@ def _names(value, label):
     if not isinstance(value, list) or len(value) > 300:
         _error(f"{label}无效")
     return [base._text(item, label, 200) for item in value]
+
+
+def _warehouses(values, rows):
+    """报表列出的全部仓；中小件与大件的同名仓是不同的仓，按仓网类型区分。"""
+    if not isinstance(values, list) or len(values) > MAX_WAREHOUSES:
+        _error("仓库清单无效或超过上限")
+    result = {}
+    for value in values:
+        if not isinstance(value, dict) or set(value) != {"networkType", "warehouseName", "regionName"}:
+            _error("仓库清单字段无效")
+        entry = {"networkType": base._text(value["networkType"], "仓网类型", 40, required=False), "warehouseName": base._text(value["warehouseName"], "仓库名称", 200), "regionName": base._text(value["regionName"], "RDC", 200, required=False)}
+        result[(entry["networkType"], entry["warehouseName"])] = entry
+    if {(row["networkType"], row["warehouseName"]) for row in rows} - set(result):
+        _error("仓库清单没有覆盖全部明细")
+    return list(result.values())
 
 
 def _rows(values):
@@ -104,7 +123,7 @@ def _rows(values):
 
 
 def _import(payload, actor):
-    required = {"supplierCode", "supplierName", "businessDate", "fileName", "rawFileHash", "rows", "realtime"}
+    required = {"supplierCode", "supplierName", "businessDate", "fileName", "rawFileHash", "rows", "realtime", "warehouses"}
     base._keys(payload, required | {"operation", "collectedAt", "sourceRowCount", "summaryRowCount", "emptyRowCount", "missingColumns", "unmappedColumns", "granularity", "nationalMismatches"}, required)
     supplier = base._text(payload["supplierCode"], "供应商简码", 60)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", supplier):
@@ -131,13 +150,14 @@ def _import(payload, actor):
             _error(f"报表数据日为{day.isoformat()}，下载时间应在当天或次日，请核对", "source_date_mismatch")
     rows = _rows(payload["rows"])
     totals = {key: sum(known) if (known := [row[key] for row in rows if row[key] is not None]) else None for key in TOTAL_KEYS}
+    warehouses = _warehouses(payload["warehouses"], rows)
     granularity = payload.get("granularity", "RDC")
     if granularity not in {"RDC", "配送中心"}:
         _error("报表粒度无效")
     evidence = {
         "granularity": granularity, "nationalMismatches": _names(payload.get("nationalMismatches", []), "全国行核对"),
         "supplierName": name, "realtime": payload["realtime"], "totals": totals,
-        "productCount": len({row["goodsCode"] for row in rows}), "warehouseCount": len({row["warehouseName"] for row in rows}),
+        "productCount": len({row["goodsCode"] for row in rows}), "warehouseCount": len(warehouses), "warehouses": warehouses,
         "sourceRowCount": _count(payload.get("sourceRowCount", len(rows)), "来源行数"),
         "summaryRowCount": _count(payload.get("summaryRowCount", 0), "汇总行数"),
         "emptyRowCount": _count(payload.get("emptyRowCount", 0), "空明细行数"),
@@ -291,6 +311,35 @@ def _detail(row):
     return {**{key: row[key] for key in keys}, "warehouseName": row["warehouseName"], "regionName": row["regionName"]}
 
 
+def _warehouse_rank(entry):
+    place = entry["regionName"] or entry["warehouseName"]
+    return (
+        NETWORK_ORDER.index(entry["networkType"]) if entry["networkType"] in NETWORK_ORDER else len(NETWORK_ORDER), entry["networkType"],
+        WAREHOUSE_ORDER.index(place) if place in WAREHOUSE_ORDER else len(WAREHOUSE_ORDER), place, entry["warehouseName"],
+    )
+
+
+def _networks(catalog, rows, cycle):
+    """每个仓的汇总；清单内没有明细的仓按0列出，保证每个仓都有监控行。"""
+    zero = _metrics({key: 0 for key in QUANTITIES}, cycle)
+    members = defaultdict(list)
+    for row in rows:
+        members[(row["networkType"], row["warehouseName"])].append(row)
+    networks = {}
+    for entry in sorted(catalog, key=_warehouse_rank):
+        own = members.get((entry["networkType"], entry["warehouseName"]), [])
+        network = networks.setdefault(entry["networkType"], {"networkType": entry["networkType"], "warehouses": [], "_rows": []})
+        network["_rows"].extend(own)
+        summary = _aggregate(own or [zero])
+        if summary["inventoryHealthState"] == "no_sales" and summary["outbound30dQuantity"]:
+            # 仓内只是部分商品无销量，整仓仍有出库，不标为无销量。
+            summary["inventoryHealthState"] = next(state for state in base.HEALTH_STATES if state != "no_sales" and any(row["inventoryHealthState"] == state for row in own))
+        network["warehouses"].append({
+            "key": f"{entry['networkType']}\x1f{entry['warehouseName']}", **entry,
+            "productCount": len({(row["shopName"], row["goodsCode"]) for row in own}), **summary})
+    return [{**network, "totals": _aggregate(network.pop("_rows") or [zero])} for network in networks.values()]
+
+
 def _selected_department(filters):
     departments = list(JdLogisticsDepartment.objects.filter(id__startswith=PREFIX).order_by("name", "id")[:100])
     wanted = filters.get("departmentId")
@@ -315,7 +364,7 @@ def _sort_key(sort):
 
 
 def monitor(filters):
-    view, sort, state = filters.get("view", "product"), filters.get("sort", "risk"), filters.get("healthState", "all")
+    view, sort, state = filters.get("view", "matrix"), filters.get("sort", "risk"), filters.get("healthState", "all")
     if view not in VIEWS or sort not in SORTS or state not in base.HEALTH_FILTER_STATES:
         _error("视图、排序或库存健康筛选无效")
     departments, department = _selected_department(filters)
@@ -324,10 +373,14 @@ def monitor(filters):
     day = facts.aggregate(day=Max("business_date"))["day"]
     if day is None:
         empty = {"shops": [], "warehouses": [], "categories": [], "networkTypes": []}
-        return {**result, "hasData": False, "snapshot": None, "options": empty, "healthCounts": base._health_counts(), "totals": _aggregate([]), "productCount": 0, "warehouseCount": 0, "items": [], "total": 0, "page": 1, "pageSize": filters.get("pageSize", 25)}
+        return {**result, "hasData": False, "snapshot": None, "options": empty, "healthCounts": base._health_counts(), "totals": _aggregate([]), "productCount": 0, "warehouseCount": 0, "networks": [], "items": [], "total": 0, "page": 1, "pageSize": filters.get("pageSize", 25)}
     data = list(facts.filter(business_date=day).values_list("data", flat=True)[:MAX_ROWS + 1])
     batch = JdLogisticsBatch.objects.filter(department=department, source_kind=KIND, range_start=day, status="imported").order_by("-scope_revision").first()
-    options = {name: sorted({row[key] for row in data if row[key]}) for name, key in (("shops", "shopName"), ("warehouses", "warehouseName"), ("categories", "category3"), ("networkTypes", "networkType"))}
+    options = {name: sorted({row[key] for row in data if row[key]}) for name, key in (("shops", "shopName"), ("categories", "category3"), ("networkTypes", "networkType"))}
+    catalog = sorted((entry for entry in (batch.identity_evidence["warehouses"] if batch else [])
+                      if not filters.get("networkType") or entry["networkType"] == filters["networkType"]), key=_warehouse_rank)
+    options["warehouses"] = list(dict.fromkeys(entry["warehouseName"] for entry in catalog))
+    catalog = [entry for entry in catalog if not filters.get("warehouseName") or entry["warehouseName"] == filters["warehouseName"]]
     term = (filters.get("q") or "").casefold()
     rows = [
         {**{key: row[key] for key in TEXTS}, **_metrics(row, department.replenishment_cycle_days)} for row in data
@@ -344,20 +397,18 @@ def monitor(filters):
     counts, selected = _health_map(by_product, state)
     by_product = {key: members for key, members in by_product.items() if key in selected}
     rows = [row for members in by_product.values() for row in members]
+    networks = _networks(catalog, rows, department.replenishment_cycle_days)
     items = []
-    if view == "product":
+    if view != "warehouse":
         for (shop, goods), members in by_product.items():
             first = members[0]
             items.append({"key": f"{shop}\x1f{goods}", "goodsCode": goods, "goodsName": first["goodsName"], "shopName": shop, "brand": first["brand"], "category": first["category3"], "networkType": first["networkType"], "sellOutOnly": first["sellOutOnly"] == "是", "listingStatus": first["listingStatus"], "warehouseCount": len(members), **_aggregate(members), "_members": members})
     else:
-        groups = defaultdict(list)
-        for row in rows:
-            groups[row["warehouseName"]].append(row)
-        if len(groups) > MAX_WAREHOUSES:
-            _error("配送中心数量超过页面上限", "query_too_large", 413)
-        for warehouse, members in groups.items():
-            items.append({"key": warehouse, "warehouseName": warehouse, "regionName": members[0]["regionName"], "productCount": len({(row["shopName"], row["goodsCode"]) for row in members}), **_aggregate(members)})
+        items = [warehouse for network in networks for warehouse in network["warehouses"]]
     items.sort(key=_sort_key(sort))
+    if view == "matrix":
+        networks_rank = {network["networkType"]: index for index, network in enumerate(networks)}
+        items.sort(key=lambda item: networks_rank.get(item["networkType"], len(networks_rank)))
     page = base._page(items, filters)
     for item in page["items"]:
         members = item.pop("_members", None)
@@ -366,7 +417,7 @@ def monitor(filters):
             item["warehouses"] = [_detail(row) for row in members]
     return {
         **result, "hasData": True, "snapshot": _batch(batch) if batch else None, "options": options, "healthCounts": counts,
-        "totals": _aggregate(rows), "productCount": len(by_product), "warehouseCount": len({row["warehouseName"] for row in rows}), **page,
+        "totals": _aggregate(rows or [_metrics({key: 0 for key in QUANTITIES}, department.replenishment_cycle_days)]), "productCount": len(by_product), "warehouseCount": len(catalog), "networks": networks if view == "matrix" else [], **page,
     }
 
 
@@ -382,11 +433,17 @@ def trend(filters):
     start = latest - timedelta(days=TREND_DAYS - 1)
     keys = ("availableQuantity", "outbound1dQuantity")
     goods = filters.get("goodsCode") or ""
+    scoped = {key: filters[key] for key in ("shopName", "networkType") if filters.get(key)}
     days = {}
-    if goods:
+    if goods or scoped or filters.get("warehouseName"):
+        facts = JdLogisticsFact.objects.filter(department=department, source_kind=KIND, business_date__gte=start)
+        if goods:
+            facts = facts.filter(goods_code=goods)
+        if filters.get("warehouseName"):
+            facts = facts.filter(warehouse_key="name:" + filters["warehouseName"])
         members = defaultdict(list)
-        for day, data in JdLogisticsFact.objects.filter(department=department, source_kind=KIND, goods_code=goods, business_date__gte=start).values_list("business_date", "data"):
-            if not filters.get("shopName") or data["shopName"] == filters["shopName"]:
+        for day, data in facts.values_list("business_date", "data")[:MAX_ROWS * 5]:
+            if all(data[key] == value for key, value in scoped.items()):
                 members[day].append(data)
         for day, rows in members.items():
             days[day] = {key: sum(known) if (known := [row[key] for row in rows if row[key] is not None]) else None for key in keys}
