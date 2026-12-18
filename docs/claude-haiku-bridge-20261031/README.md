@@ -1,4 +1,8 @@
-# Claude Lead、Haiku 与 Codex 的 Windows 对接
+# Claude Lead、Haiku 与 Codex 的 Windows 对接（已停用）
+
+> 2026-12-18 归档。以下内容仅记录旧环境，所有命令、路径和授权流程均已停用。该桥接器依赖 Windows Job Object 和 `codex.exe`，不能在 Mac 上使用。代理定义、命令钩子和脚本原文已作为纯文本移出项目的 `.claude/`。当前从 [CLAUDE.md](../../CLAUDE.md) 进入，遵守 [AGENTS.md](../../AGENTS.md) 和用户的共享记忆协议。
+
+## 原方案（历史记录）
 
 本方案将同事的 `codex-dev.md` 适配到本机 Windows 和 TERUISI 项目。Claude 主会话负责拆解与判断，Haiku 包装子代理转交派工单，独立 Codex CLI 会话在另一棵 `codex/*` worktree 开发。它不连接现有桌面聊天，不继承该聊天上下文。
 
@@ -6,9 +10,9 @@
 
 ## 适配文件
 
-- [Haiku 代理定义](../../.claude/agents/codex-dev.md)：Claude 按项目级 agent 发现规则加载。
-- [桥接器](../../.claude/scripts/codex_teammate.py)：Python 标准库实现，原生 Windows，`start/status/wait/verify/resume/stop`。
-- [命令限制 hook](../../.claude/hooks/guard_codex_wrapper.py)：只允许本定义对应桥接器的固定参数形式，正常 Claude 权限判断继续生效。
+- [Haiku 代理定义](archive/codex-dev.md.txt)：Claude 按项目级 agent 发现规则加载。
+- [桥接器](archive/codex_teammate.py.txt)：Python 标准库实现，原生 Windows，`start/status/wait/verify/resume/stop`。
+- [命令限制 hook](archive/guard_codex_wrapper.py.txt)：只允许本定义对应桥接器的固定参数形式，正常 Claude 权限判断继续生效。
 
 同事的原文件保持原样。删除 Mac 路径、`python3`、其他后端、`board.py`、守卫绕过参数、`allow-main`、600秒长等及未经本机确认的消息投递假设。Haiku 也读取本项目规定的记忆与规范，不沿用“不读规范”。
 
@@ -31,7 +35,7 @@ Lead 把 UTF-8 派工单写入桥接根目录 `.runtime/codex-bridge/inbox/`，�
 python "D:/运营管理系统/.claude/scripts/codex_teammate.py" doctor
 ```
 
-然后让 Claude Lead 使用项目代理 `codex-dev`，把 SCRIPT、WT、TASK 三个绝对路径交给它。具体命令模板见 [代理定义](../../.claude/agents/codex-dev.md)。输入路径须使用正斜杠，不得包含 shell 展开符；不支持带引号等特殊符号的路径。
+然后让 Claude Lead 使用项目代理 `codex-dev`，把 SCRIPT、WT、TASK 三个绝对路径交给它。具体命令模板见 [代理定义](archive/codex-dev.md.txt)。输入路径须使用正斜杠，不得包含 shell 展开符；不支持带引号等特殊符号的路径。
 
 Git 共用管理目录中的 `codex-bridge-locks` 持有同一目标工作树互斥；它只能协调本桥接的运行，不能阻止人或其他未接入程序同时改文件。Lead 仍须保证工作树归属独占。
 

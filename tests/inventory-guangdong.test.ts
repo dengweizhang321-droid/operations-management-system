@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as XLSX from "xlsx";
-import { monitorWorkbook, parseWatchGrid, parseWatchPaste, parseWatchWorkbook, watchWorkbook, workbookBytes } from "../lib/inventory/guangdong-workbook";
+import { monitorWorkbook, parseWatchGrid, parseWatchPaste, parseWatchWorkbook, watchTemplateWorkbook, watchWorkbook, workbookBytes } from "../lib/inventory/guangdong-workbook";
 import { createDjangoInventoryService, INVENTORY_GUANGDONG_PATH } from "../lib/django/inventory-service";
 
 test("广东清单保留前导零、状态、备注及公式文本，导出可回导", () => {
@@ -64,4 +64,24 @@ test("广东网关允许有界reader读取，拒绝向reader提交清单写入",
   await service.requestJson(principal, { method: "GET", path: INVENTORY_GUANGDONG_PATH, service: "reader" }, { fetchImpl });
   await assert.rejects(() => service.requestJson(principal, { method: "POST", path: INVENTORY_GUANGDONG_PATH + "/import", service: "reader", payload: {} }, { fetchImpl }));
   assert.equal(requests, 1);
+});
+
+test("广东清单新模板与粘贴支持吉客云名称、混合编码名称及四列导入", () => {
+  const tpl = XLSX.read(watchTemplateWorkbook(), { type: "array", cellNF: true });
+  const tplSheet = tpl.Sheets["广东监控清单"];
+  assert.equal(tplSheet.A1.v, "货品编码或名称");
+  assert.equal(tplSheet.A2.z, "@");
+  assert.deepEqual(
+    parseWatchGrid([["货品编码或名称", "监控状态", "备注"], ["00123", "启用", "编码"], ["通用20寸滤芯", "", "按名"]]),
+    [{ productInput: "00123", active: true, notes: "编码" }, { productInput: "通用20寸滤芯", active: true, notes: "按名" }],
+  );
+  assert.deepEqual(
+    parseWatchPaste("货品名称\t监控状态\t备注\n通用20寸滤芯\t暂停\t配件"),
+    [{ productName: "通用20寸滤芯", active: false, notes: "配件" }],
+  );
+  assert.deepEqual(
+    parseWatchGrid([["货品编码", "货品名称", "监控状态", "备注"], ["", "通用20寸滤芯", "启用", "仅填名称"], ["00123", "志高直饮机", "启用", "双填校验"]]),
+    [{ productName: "通用20寸滤芯", active: true, notes: "仅填名称" }, { productCode: "00123", productName: "志高直饮机", active: true, notes: "双填校验" }],
+  );
+  assert.throws(() => parseWatchGrid([["货品编码", "货品名称", "监控状态", "备注"], ["", "", "启用", ""]]), /不能同时为空/);
 });

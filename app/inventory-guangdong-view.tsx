@@ -5,7 +5,7 @@ import { useAiPageDetails } from "./ai-page-context-provider";
 import { useCallback, useEffect, useRef, useState } from "react";
 import InventoryFilterBar, { type InventorySharedFilters } from "./inventory-filter-bar";
 import { formatCount, formatRate, useDebouncedValue } from "./module-view-shared";
-import type { GuangdongIdentity, GuangdongItem, GuangdongMonitor, GuangdongPreview, GuangdongWatchRow } from "@/lib/inventory/guangdong-contract";
+import type { GuangdongCategoryRules, GuangdongIdentity, GuangdongItem, GuangdongMonitor, GuangdongPreview, GuangdongWatchInputRow, GuangdongWatchRow } from "@/lib/inventory/guangdong-contract";
 import styles from "./inventory-guangdong.module.css";
 
 import { StableReadContent } from "./ui/stable-read-content";
@@ -42,9 +42,13 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
   const [refresh, setRefresh] = useState(0);
   const [risk, setRisk] = useState(() => typeof window === "undefined" ? "" : new URL(window.location.href).searchParams.get("inventoryGuangdongRisk") || "");
   const [pageState, setPageState] = useState({ scope: "", page: 1 });
-  const [panel, setPanel] = useState<"watchlist" | "suppliers" | null>(null);
+  const [panel, setPanel] = useState<"watchlist" | "suppliers" | "category_rules" | null>(null);
   const [list, setList] = useState<Watchlist | null>(null);
   const [cycles, setCycles] = useState<Cycles | null>(null);
+  const [categoryRules, setCategoryRules] = useState<GuangdongCategoryRules | null>(null);
+  const [ruleDraft, setRuleDraft] = useState<string[]>([]);
+  const [ruleSearch, setRuleSearch] = useState("");
+  const [customCategory, setCustomCategory] = useState("");
   const [paste, setPaste] = useState("");
   const [preview, setPreview] = useState<GuangdongPreview | null>(null);
   const [source, setSource] = useState({ name: "页面维护", rawHash: "" });
@@ -107,25 +111,53 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
     try { await operation(); } catch (err) { setError(err instanceof Error ? err.message : "操作失败"); }
     finally { setBusy(false); }
   };
-  const loadManagement = useCallback(async (next: "watchlist" | "suppliers") => {
+  const loadManagement = useCallback(async (next: "watchlist" | "suppliers" | "category_rules") => {
     const id = ++managementGeneration.current;
     if (next === "watchlist") {
       const result = await jsonRequest<Watchlist>("/watchlist");
       if (id === managementGeneration.current) setList(result);
-    } else {
+    } else if (next === "suppliers") {
       const result = await jsonRequest<Cycles>("/suppliers");
       if (id === managementGeneration.current) setCycles(result);
+    } else {
+      const result = await jsonRequest<GuangdongCategoryRules>("/category-rules");
+      if (id === managementGeneration.current) {
+        setCategoryRules(result);
+        setRuleDraft(result.supplementCategories);
+      }
     }
   }, []);
-  const openPanel = (next: "watchlist" | "suppliers") => {
+  const openPanel = (next: "watchlist" | "suppliers" | "category_rules") => {
     setPanel(next); setPreview(null);
     void run(() => loadManagement(next));
   };
-  const prepare = async (rows: GuangdongWatchRow[], name = "页面维护", rawHash = "") => {
+  const prepare = async (rows: GuangdongWatchInputRow[], name = "页面维护", rawHash = "") => {
     setPreview(null);
     setPreview(await jsonRequest<GuangdongPreview>("/preview", jsonBody({ rows })));
     setSource({ name, rawHash });
   };
+  const toggleDraftCategory = (category: string) => {
+    setRuleDraft((current) => current.includes(category) ? current.filter((item) => item !== category) : [...current, category].sort());
+  };
+  const addCustomCategory = () => {
+    const value = customCategory.trim();
+    if (!value) return;
+    if (value.length > 120) { setError("品类名称不能超过120字"); return; }
+    setRuleDraft((current) => current.includes(value) ? current : [...current, value].sort());
+    setCustomCategory("");
+  };
+  const saveCategoryRules = () => void run(async () => {
+    if (!categoryRules) return;
+    const result = await jsonRequest<{ status: string }>("/category-rules", jsonBody({
+      action: "category_rules",
+      supplementCategories: ruleDraft,
+      version: categoryRules.version,
+    }, "PATCH"));
+    setNotice(result.status === "unchanged" ? "补充品类规则未变化，已核验一致。" : "补充品类规则已保存并回查。");
+    await loadManagement("category_rules");
+    setRetrySection(undefined);
+    setRefresh((value) => value + 1);
+  });
   const commit = () => void run(async () => {
     if (!preview?.valid) return;
     const result = await jsonRequest<{ status: string }>("/import", jsonBody({ action: "import", rows: preview.items.map(({ productCode, active, notes }) => ({ productCode, active, notes })), version: preview.version, contentHash: preview.contentHash, source: source.name, rawHash: source.rawHash }));
@@ -148,6 +180,9 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
     link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   const visibleList = (list?.items ?? []).filter((row) => `${row.productCode} ${row.productName}`.toLowerCase().includes(listQuery.toLowerCase()));
+  const ruleOptions = Array.from(new Set([...(categoryRules?.availableCategories ?? []), ...ruleDraft])).sort();
+  const visibleRuleOptions = ruleOptions.filter((value) => !ruleSearch.trim() || value.toLowerCase().includes(ruleSearch.trim().toLowerCase()));
+  const activeSupplementCategories = data?.categoryRules?.supplementCategories ?? [];
   const saveItem = (form: HTMLFormElement) => void run(async () => {
     if (!editing || !editingVersion) return;
     const values = new FormData(form);
@@ -170,8 +205,11 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
   return <div className={styles.root}>
     <section className="inventory-sync-bar"><div><h2>广东入仓库存监控</h2><p>库存快照 {data?.sync.inventoryAsOf ?? "—"} · 库龄快照 {data?.sync.inventoryAgeAsOf ?? "—"} · 销售截至 {data?.sync.salesThrough ?? "—"} · 固定仓库：广东仓</p></div><div className={styles.actions}>
       <button className="row-action" disabled={busy || loading} onClick={() => { setRetrySection(undefined); setRefresh((value) => value + 1); }}>刷新</button>
-      <HoverTip content="维护纳入广东仓监控的货品编码清单，支持搜索添加、Excel 导入及批量粘贴">
+      <HoverTip content="维护纳入广东仓监控的货品清单，支持搜索添加、Excel 导入及批量粘贴（支持吉客云编码或吉客云名称）">
         <button className="secondary-button" disabled={busy} onClick={() => openPanel("watchlist")}>监控清单</button>
+      </HoverTip>
+      <HoverTip content="配置补充品类规则：顶部按品牌筛选（如志高）时，监控清单中属于所配置品类的型号（如滤芯、配件）即使品牌为空或非所选品牌，也会一并展示">
+        <button className="secondary-button" disabled={busy} onClick={() => openPanel("category_rules")}>品类规则{activeSupplementCategories.length > 0 ? ` (${activeSupplementCategories.length})` : ""}</button>
       </HoverTip>
       <HoverTip content="填写从下单到可用入库的完整生产周期；同一供应商共用设置，安全天数默认 7 天">
         <button className="secondary-button" disabled={busy} onClick={() => openPanel("suppliers")}>供应商备货周期</button>
@@ -184,15 +222,22 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
     {error && <div className="inventory-feedback inventory-feedback-error" role="alert">{error}<button className="row-action" onClick={() => { setRetrySection(undefined); setRefresh((value) => value + 1); }}>重新读取</button></div>}
     {notice && <p role="status">{notice}</p>}
     <InventoryFilterBar activeTab="guangdong" filters={filters} onChange={onFiltersChange} updating={loading} options={{ warehouses: ["广东仓"], brands: data?.filters.brands ?? [], categories: data?.filters.categories ?? [], suppliers: data?.filters.suppliers ?? [], ageBuckets: [] }} />
+    {filters.brands.length > 0 && activeSupplementCategories.length > 0 && (
+      <div className={styles.ruleBanner} role="status">
+        <span>已启用补充品类规则：<strong>{activeSupplementCategories.join("、")}</strong>（当前按品牌筛选时额外纳入 <strong>{data?.categoryRules?.appliedCount ?? 0}</strong> 个非所选品牌/无品牌型号）</span>
+        <button type="button" className="row-action" disabled={busy} onClick={() => openPanel("category_rules")}>调整品类规则</button>
+      </div>
+    )}
     <StableReadContent notice={false} preserveViewport={false} owner="guangdong" identity={identity} pending={loading || !data || !dataState?.summary || !dataState?.detail} complete={Boolean(data && dataState?.summary && dataState?.detail)} error={Boolean(error || Object.values(regionErrors).some(Boolean))}>
     <InventoryRegionNotice summary={Boolean(data && dataState?.summary)} detail={Boolean(data && dataState?.detail)} errors={regionErrors} onRetry={section => { setRetrySection({ query, section }); setRefresh(v => v + 1); }} />
     {data?.sync.inventoryStale && <p className={styles.warning}>库存快照待更新：风险与建议下单日期是基于所示快照的估算。</p>}
     {!data && !error && <section className="panel data-state" role="status">正在读取广东仓监控数据…</section>}
     </StableReadContent>
-    {panel && <section className={`panel ${styles.management}`} aria-label={panel === "watchlist" ? "监控清单管理" : "供应商周期管理"}>
-      <div className={styles.heading}><h3>{panel === "watchlist" ? "监控清单管理" : "供应商备货周期"}</h3><button className="row-action" onClick={() => { setPanel(null); managementGeneration.current++; }}>收起</button></div>
+    {panel && <section className={`panel ${styles.management}`} aria-label={panel === "watchlist" ? "监控清单管理" : panel === "category_rules" ? "补充品类规则配置" : "供应商周期管理"}>
+      <div className={styles.heading}><h3>{panel === "watchlist" ? "监控清单管理" : panel === "category_rules" ? "补充品类规则配置" : "供应商备货周期"}</h3><button className="row-action" onClick={() => { setPanel(null); managementGeneration.current++; }}>收起</button></div>
       {panel === "watchlist" ? <>
         <div className={styles.actions}><button className="row-action" disabled={busy} onClick={() => download("template")}>下载Excel模板</button><button className="row-action" disabled={busy} onClick={() => download("watchlist")}>导出完整清单</button>{canManage && <button className="primary-button" disabled={busy} onClick={() => fileRef.current?.click()}>导入Excel</button>}</div>
+        <p className={styles.note}>导入和粘贴均同时支持吉客云货品编码或吉客云货品名称（精确匹配唯一编码自动转换；重名多编码会在预览列出候选编码由人工确认）。兼容新模板「货品编码或名称」、原「货品编码」、单独「货品名称」及四列「货品编码+货品名称」表头。</p>
         <input ref={fileRef} type="file" accept=".xlsx" hidden onChange={(event) => { const file = event.target.files?.[0]; event.target.value = ""; if (!file) return; void run(async () => {
           setPreview(null); if (file.size > 4 * 1024 * 1024) throw new Error("Excel文件不能超过4MiB");
           const result = await jsonRequest<GuangdongPreview & { rawHash: string }>("/file-preview", { method: "POST", body: file });
@@ -201,21 +246,68 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
         {canManage && <>
           <form className={styles.actions} onSubmit={(event) => { event.preventDefault(); const id = ++searchGeneration.current; void run(async () => { const result = await jsonRequest<{ items: GuangdongIdentity[] }>(`/products?q=${encodeURIComponent(productQuery)}`); if (id === searchGeneration.current) setProducts(result.items); }); }}><input aria-label="添加货品搜索" value={productQuery} maxLength={100} placeholder="搜索编码或品名，选定后添加" onChange={(event) => { setProductQuery(event.target.value); searchGeneration.current++; setProducts([]); }} /><button className="secondary-button" disabled={busy || !productQuery.trim()}>搜索</button></form>
           {products.length > 0 && <div className={styles.searchResults}>{products.map((item) => <button className="row-action" key={item.productCode} disabled={busy} onClick={() => void run(() => prepare([{ productCode: item.productCode, active: true, notes: list?.items.find((row) => row.productCode === item.productCode)?.notes ?? "" }]))}>{item.productCode} · {item.productName} · 添加到预览</button>)}</div>}
-          <label>从Excel粘贴多行（编码、启用/暂停、备注；也可只粘贴一列编码）<textarea aria-label="批量粘贴监控型号" rows={4} value={paste} onChange={(event) => { setPaste(event.target.value); setPreview(null); }} placeholder={"001234\t启用\t重点关注\n005678\t暂停\t季节型号"} /></label>
+          <label>从Excel粘贴多行（支持吉客云编码或吉客云名称、启用/暂停、备注；也可只粘贴一列编码或名称）<textarea aria-label="批量粘贴监控型号" rows={4} value={paste} onChange={(event) => { setPaste(event.target.value); setPreview(null); }} placeholder={"001234\t启用\t重点关注\n通用20寸滤芯\t启用\t配件按名称录入\n005678\t暂停\t季节型号"} /></label>
           <button className="secondary-button" disabled={busy || !paste.trim()} onClick={() => void run(async () => {
             const { parseWatchPaste } = await import("@/lib/inventory/guangdong-workbook");
             const bytes = new TextEncoder().encode(paste); const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((v) => v.toString(16).padStart(2, "0")).join("");
             await prepare(parseWatchPaste(paste), "粘贴多行", hash);
           })}>预览批量变更</button>
         </>}
-        {preview && <div className={styles.preview}><h4>导入预览：新增 {preview.counts.added} · 更新 {preview.counts.updated} · 未变化 {preview.counts.unchanged}</h4><p>只更新本次提供的编码；清单中其他型号保持原状。</p>{preview.errors.slice(0, 50).map((item, index) => <p role="alert" key={index}>{item.row ? `第${item.row}行` : item.productCode}：{item.error}</p>)}<div className={styles.searchResults}>{preview.items.slice(0, 50).map((item) => <span key={item.productCode}>{item.productCode} · {item.active ? "启用" : "暂停"} · {item.notes}</span>)}</div><p>预览前50条，共{preview.items.length}条；错误{preview.errors.length}条。</p><button className="primary-button" disabled={!preview.valid || busy || !canManage} onClick={commit}>确认保存清单</button><button className="row-action" onClick={() => setPreview(null)}>取消预览</button></div>}
+        {preview && <div className={styles.preview}><h4>导入预览：新增 {preview.counts.added} · 更新 {preview.counts.updated} · 未变化 {preview.counts.unchanged}</h4><p>只更新本次提供的型号；清单中其他型号保持原状。</p>{preview.errors.slice(0, 50).map((item, index) => <div className={styles.previewError} key={index}><p role="alert">{item.row ? `第${item.row}行` : item.productCode}：{item.error}</p>{item.candidates && item.candidates.length > 0 && <div className={styles.candidateList}>{item.candidates.map((candidate) => <button type="button" className="row-action" key={candidate.productCode} disabled={busy || !canManage} onClick={() => void run(() => prepare([{ productCode: candidate.productCode, active: true, notes: list?.items.find((row) => row.productCode === candidate.productCode)?.notes ?? "" }]))}>选用 {candidate.productCode} · {candidate.productName}{candidate.specification ? `（${candidate.specification}）` : ""}</button>)}</div>}</div>)}<div className={styles.searchResults}>{preview.items.slice(0, 50).map((item) => <span key={item.productCode}>{item.productCode}{item.productName && item.productName !== item.productCode ? ` · ${item.productName}` : ""}{item.matchedBy === "productName" ? " [按名称匹配]" : ""} · {item.active ? "启用" : "暂停"}{item.notes ? ` · ${item.notes}` : ""}</span>)}</div><p>预览前50条，共{preview.items.length}条；错误{preview.errors.length}条。</p><button className="primary-button" disabled={!preview.valid || busy || !canManage} onClick={commit}>确认保存清单</button><button className="row-action" onClick={() => setPreview(null)}>取消预览</button></div>}
         <input aria-label="筛选监控清单" placeholder="筛选已添加编码或品名" value={listQuery} onChange={(event) => { setListQuery(event.target.value); setListPage(1); }} />
         <div className="data-table-wrap"><table className="data-table"><thead><tr><th>编码 / 品名</th><th>状态</th><th>备注</th><th>操作</th></tr></thead><tbody>{visibleList.slice((listPage - 1) * 50, listPage * 50).map((row) => <tr key={`${row.productCode}:${list?.version}`}><td>{row.productCode}<small className="cell-note">{row.productName}</small></td><td>{row.active ? "启用" : "暂停"}</td><td colSpan={2}><form className={styles.actions} onSubmit={(event) => { event.preventDefault(); const form = new FormData(event.currentTarget); void run(() => prepare([{ productCode: row.productCode, active: row.active, notes: String(form.get("notes") ?? "") }])); }}><input name="notes" aria-label={`${row.productCode}备注`} defaultValue={row.notes} maxLength={1000} disabled={!canManage || busy} />{canManage && <><button className="row-action" disabled={busy}>预览备注</button><button type="button" className="row-action" disabled={busy} onClick={() => void run(() => prepare([{ productCode: row.productCode, active: !row.active, notes: row.notes }]))}>{row.active ? "暂停" : "恢复"}</button></>}</form></td></tr>)}</tbody></table></div><div className={styles.actions}><span>共 {visibleList.length} 个型号</span><button className="row-action" disabled={listPage <= 1} onClick={() => setListPage((v) => v - 1)}>上一页</button><button className="row-action" disabled={listPage * 50 >= visibleList.length} onClick={() => setListPage((v) => v + 1)}>下一页</button></div>
+      </> : panel === "category_rules" ? <>
+        <p>当顶部按品牌筛选（例如「志高」）时，广东入仓监控清单中属于以下补充品类的型号即使品牌为空或非所选品牌，也会一并保留在风险分布、明细和导出中；未筛选品牌时全部监控清单型号均正常展示。</p>
+        <div className={styles.ruleSection}>
+          <strong>当前已配置补充品类（{ruleDraft.length} 项）</strong>
+          {ruleDraft.length === 0 ? <p className={styles.note}>暂未配置补充品类；可从下方已知品类中点选，或手动输入品类名称添加。</p> : (
+            <div className={styles.ruleChipList}>
+              {ruleDraft.map((category) => (
+                <span key={category} className={styles.ruleChip}>
+                  {category}
+                  {canManage && <button type="button" aria-label={`移除补充品类${category}`} disabled={busy} onClick={() => toggleDraftCategory(category)}>×</button>}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        {canManage && (
+          <form className={styles.actions} onSubmit={(event) => { event.preventDefault(); addCustomCategory(); }}>
+            <input aria-label="手动添加补充品类" value={customCategory} maxLength={120} placeholder="输入品类名称（如：滤芯、配件）" onChange={(event) => setCustomCategory(event.target.value)} disabled={busy} />
+            <button type="submit" className="secondary-button" disabled={busy || !customCategory.trim()}>添加品类</button>
+          </form>
+        )}
+        <div className={styles.ruleSection}>
+          <div className={styles.actions}>
+            <strong>可选系统品类（来自监控清单、广东仓库存与 ERP 档案）</strong>
+            <input aria-label="筛选系统品类" value={ruleSearch} maxLength={80} placeholder="搜索品类名称" onChange={(event) => setRuleSearch(event.target.value)} />
+          </div>
+          {visibleRuleOptions.length === 0 ? <p className={styles.note}>没有匹配的系统品类。</p> : (
+            <div className={styles.ruleOptionGrid}>
+              {visibleRuleOptions.map((category) => {
+                const selected = ruleDraft.includes(category);
+                return (
+                  <button key={category} type="button" aria-pressed={selected} className={`${styles.ruleOption} ${selected ? styles.ruleOptionSelected : ""}`} disabled={!canManage || busy} onClick={() => toggleDraftCategory(category)}>
+                    <span>{selected ? "✓" : "+"}</span>
+                    <span>{category}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <div className={styles.actions}>
+          {canManage && <>
+            <button type="button" className="primary-button" disabled={busy || !categoryRules} onClick={saveCategoryRules}>保存品类规则</button>
+            <button type="button" className="row-action" disabled={busy || ruleDraft.length === 0} onClick={() => setRuleDraft([])}>清空全部</button>
+          </>}
+          {categoryRules?.updatedAt && <small className={styles.note}>最近更新：{categoryRules.updatedBy || "系统"} · {categoryRules.updatedAt.slice(0, 19).replace("T", " ")}</small>}
+        </div>
       </> : <><p>填写从下单到可用入库的完整生产周期。同一供应商共用设置，安全天数默认7天。</p>{cycles?.items.length === 0 && <p>清单暂无已映射供应商，请先添加型号并补齐ERP供应商。</p>}<div className="data-table-wrap"><table className="data-table"><thead><tr><th>供应商</th><th>生产周期 / 安全天数</th></tr></thead><tbody>{cycles?.items.map((item) => <tr key={`${item.supplier}:${cycles.version}`}><td>{item.supplier}</td><td><form className={styles.actions} onSubmit={(event) => { event.preventDefault(); const form = new FormData(event.currentTarget); void run(async () => { await jsonRequest("/suppliers", jsonBody({ action: "supplier", supplier: item.supplier, leadDays: Number(form.get("lead")), bufferDays: Number(form.get("buffer")), version: cycles.version }, "PATCH")); setNotice("供应商周期已保存并回查。"); await loadManagement("suppliers"); setRetrySection(undefined); setRefresh((value) => value + 1); }); }}><input name="lead" aria-label={`${item.supplier}生产周期`} type="number" min={1} max={365} step={1} required defaultValue={item.leadDays ?? ""} placeholder="待设置" disabled={!canManage || busy} /><input name="buffer" aria-label={`${item.supplier}安全天数`} type="number" min={0} max={365} step={1} required defaultValue={item.bufferDays} disabled={!canManage || busy} />{canManage && <button className="primary-button" disabled={busy}>保存</button>}</form></td></tr>)}</tbody></table></div></>}
     </section>}
     <StableReadContent owner="guangdong" identity={identity} pending={loading || !data || !dataState?.summary || !dataState?.detail} complete={Boolean(data && dataState?.summary && dataState?.detail)} error={Boolean(error || Object.values(regionErrors).some(Boolean))}>
     {data && <>
-      {data.watchCount === 0 ? <section className="panel data-state"><h3>还没有启用的监控型号</h3><p>添加吉客云货品编码后，将自动关联广东仓库存、出库和供应商。</p><button className="primary-button" onClick={() => openPanel("watchlist")}>{canManage ? "添加或导入监控型号" : "查看监控清单"}</button></section> : <>
+      {data.watchCount === 0 ? <section className="panel data-state"><h3>还没有启用的监控型号</h3><p>添加吉客云货品编码或名称后，将自动关联广东仓库存、出库和供应商。</p><button className="primary-button" onClick={() => openPanel("watchlist")}>{canManage ? "添加或导入监控型号" : "查看监控清单"}</button></section> : <>
         <section hidden={!dataState?.summary} style={dataState?.summary ? undefined : { display: "none" }} className={`panel ${styles.healthPanel}`}><div className={styles.heading}><div className="title-with-hint"><h3>风险库存健康分布</h3><HintBadge content={`按搜索、品牌、品类及供应商统计；点击分类卡片筛选明细。生产周期包含下单至可用入库，安全天数默认 7 天。库龄取最新吉客云库龄表；当前缺库存记录 ${data.metrics.missingStockCount} 个型号。`} label="风险库存健康分布说明" /></div><HoverTip content="清空当前风险分类筛选，展示全部监控型号"><button className="row-action" onClick={() => changeRisk("")}>全部风险</button></HoverTip></div>
           <div className={styles.distribution}>{data.distribution.map((item) => <button key={item.risk} aria-pressed={risk === item.risk} className={`${styles.riskCard} ${styles[item.risk]}`} onClick={() => changeRisk(risk === item.risk ? "" : item.risk)}><strong>{item.label}</strong><b>{item.itemCount} <small>个型号 · {formatRate(item.itemRate)}</small></b><progress aria-label={`${item.label}型号占比`} max={1} value={item.itemRate} /></button>)}</div>
         </section>

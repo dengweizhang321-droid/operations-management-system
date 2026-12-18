@@ -14693,6 +14693,16 @@
           "column": "warehouse_mapping_updated_at",
           "unit": null
         },
+        "guangdong_category_rules_updated_by": {
+          "type": "CharField",
+          "column": "guangdong_category_rules_updated_by",
+          "unit": null
+        },
+        "guangdong_category_rules_updated_at": {
+          "type": "DateTimeField",
+          "column": "guangdong_category_rules_updated_at",
+          "unit": null
+        },
         "updated_by": {
           "type": "CharField",
           "column": "updated_by",
@@ -14705,7 +14715,8 @@
         }
       },
       "excludedFields": {
-        "warehouse_mapping_json": "仓库映射由系统设置专用接口受控维护，不作为通用 AI 原始字段开放"
+        "warehouse_mapping_json": "仓库映射由系统设置专用接口受控维护，不作为通用 AI 原始字段开放",
+        "guangdong_category_rules_json": "广东监控补充品类规则由广东入仓监控专用接口受控维护，不作为通用 AI 原始字段开放"
       },
       "keys": [
         "id"

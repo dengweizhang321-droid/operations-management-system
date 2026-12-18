@@ -480,6 +480,9 @@ class InventoryOperatingSettings(models.Model):
     warehouse_mapping_json = models.JSONField(default=dict)
     warehouse_mapping_updated_by = models.CharField(max_length=320, default="")
     warehouse_mapping_updated_at = models.DateTimeField(null=True, blank=True)
+    guangdong_category_rules_json = models.JSONField(default=dict)
+    guangdong_category_rules_updated_by = models.CharField(max_length=320, default="")
+    guangdong_category_rules_updated_at = models.DateTimeField(null=True, blank=True)
     updated_by = models.CharField(max_length=320, default="")
     updated_at = models.DateTimeField(auto_now=True)
 

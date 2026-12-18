@@ -20,6 +20,7 @@ from .models import (
     GuangdongMonitorItem,
     GuangdongSupplierCycle,
     InventoryAgeLine,
+    InventoryOperatingSettings,
     InventoryStockLine,
     ReplenishmentPlanItem,
 )
@@ -32,6 +33,9 @@ from .replenishment_health import waiting_for_stock
 from .guangdong_replenishment import add_remaining_quantities
 
 MAX_ITEMS = 5000
+MAX_SUPPLEMENT_CATEGORIES = 100
+MAX_AVAILABLE_CATEGORIES = 500
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 # 天猫仓=映射分类菜鸟仓(cainiao)，京东仓=jd；仅用于展示，不参与广东仓风险判定。
 CHANNEL_CATEGORIES = {"tmall": "cainiao", "jd": "jd"}
 RISK_LABELS = {"no_stock": "无库存可用", "urgent": "紧急补货", "warning": "补货预警", "stale": "低周转", "unknown": "积压风险", "healthy": "库存健康"}
@@ -179,32 +183,199 @@ def search_products(query):
     return {"items": list(_identity(codes[:20], {}).values()), "truncated": len(codes) > 20}
 
 
+def _normalize_category_rules(categories):
+    if not isinstance(categories, list) or len(categories) > MAX_SUPPLEMENT_CATEGORIES:
+        raise InventoryApiError(f"补充品类规则须为不超过{MAX_SUPPLEMENT_CATEGORIES}项的列表")
+    cleaned = set()
+    for raw in categories:
+        if not isinstance(raw, str):
+            raise InventoryApiError("品类名称必须为文本")
+        value = raw.strip()
+        if not value or len(value) > 120 or CONTROL_CHARS_RE.search(value):
+            raise InventoryApiError("品类名称须为1–120字有效文本")
+        cleaned.add(value)
+    return sorted(cleaned)
+
+
+def get_category_rules(settings=None):
+    row = settings if settings is not None else InventoryOperatingSettings.objects.filter(id=1).first()
+    raw = row.guangdong_category_rules_json if row and isinstance(row.guangdong_category_rules_json, dict) else {}
+    raw_list = raw.get("supplementCategories") if isinstance(raw.get("supplementCategories"), list) else []
+    cleaned = sorted({
+        value.strip()
+        for value in raw_list
+        if isinstance(value, str) and 1 <= len(value.strip()) <= 120 and not CONTROL_CHARS_RE.search(value)
+    })
+    return {
+        "supplementCategories": cleaned,
+        "updatedAt": row.guangdong_category_rules_updated_at.isoformat() if row and row.guangdong_category_rules_updated_at else None,
+        "updatedBy": (row.guangdong_category_rules_updated_by or None) if row else None,
+    }
+
+
+def list_category_rules():
+    rules = get_category_rules()
+    candidates = set(rules["supplementCategories"])
+    for item in list_items()["items"]:
+        category = str(item.get("category") or "").strip()
+        if category:
+            candidates.add(category)
+    latest = _latest_batch("stock")
+    if latest is not None:
+        for category in (
+            InventoryStockLine.objects.filter(batch_id=latest.id, warehouse="广东仓")
+            .exclude(category="")
+            .values_list("category", flat=True)
+            .distinct()[:MAX_AVAILABLE_CATEGORIES]
+        ):
+            text = str(category or "").strip()
+            if text:
+                candidates.add(text)
+    for category in (
+        ErpProductMaster.objects.exclude(category="")
+        .values_list("category", flat=True)
+        .distinct()[:MAX_AVAILABLE_CATEGORIES]
+    ):
+        text = str(category or "").strip()
+        if text:
+            candidates.add(text)
+    selected = set(rules["supplementCategories"])
+    others = sorted(candidates - selected)[: max(0, MAX_AVAILABLE_CATEGORIES - len(selected))]
+    available = sorted(selected | set(others))
+    return {"version": version(), **rules, "availableCategories": available}
+
+
 def _normalize(rows):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ITEMS:
         raise InventoryApiError("每次提交必须包含1–5000行")
-    unique, errors = {}, []
+    allowed_fields = {"productCode", "productName", "productInput", "active", "notes"}
+    parsed, errors = [], []
     for index, row in enumerate(rows, 2):
-        if not isinstance(row, dict) or set(row) - {"productCode", "active", "notes"}:
+        if not isinstance(row, dict) or set(row) - allowed_fields:
             errors.append({"row": index, "error": "包含非法字段"}); continue
-        code, active, notes = row.get("productCode"), row.get("active", True), row.get("notes", "")
-        if not isinstance(code, str) or not code.strip() or len(code.strip()) > 200 or re.search(r"[\x00-\x1f]", code):
-            errors.append({"row": index, "error": "货品编码必须为1–200字文本"}); continue
+        active, notes = row.get("active", True), row.get("notes", "")
         if not isinstance(active, bool) or not isinstance(notes, str) or len(notes) > 1000:
             errors.append({"row": index, "error": "监控状态或备注无效"}); continue
-        code = code.strip()
-        value = {"productCode": code, "active": active, "notes": notes.strip()}
-        if code in unique and value != unique[code]:
-            errors.append({"row": index, "error": "同一编码有冲突内容"})
-        unique[code] = value
-    codes = set(unique)
-    known = set(ErpProductMaster.objects.filter(product_code__in=codes).values_list("product_code", flat=True))
-    for code in sorted(codes - known):
-        errors.append({"productCode": code, "error": "ERP档案中不存在该编码"})
-    return [unique[code] for code in sorted(unique)], errors
+        raw_code = row.get("productCode")
+        raw_name = row.get("productName")
+        raw_input = row.get("productInput")
+        invalid_text = False
+        for key, raw_value, label in (
+            ("productCode", raw_code, "货品编码"),
+            ("productName", raw_name, "货品名称"),
+            ("productInput", raw_input, "货品编码或名称"),
+        ):
+            if key in row and raw_value is not None:
+                if not isinstance(raw_value, str) or len(raw_value.strip()) > 200 or re.search(r"[\x00-\x1f]", raw_value):
+                    errors.append({"row": index, "error": f"{label}必须为1–200字文本"})
+                    invalid_text = True
+                    break
+        if invalid_text:
+            continue
+        code_text = raw_code.strip() if isinstance(raw_code, str) else ""
+        name_text = raw_name.strip() if isinstance(raw_name, str) else ""
+        input_text = raw_input.strip() if isinstance(raw_input, str) else ""
+        if input_text and (code_text or name_text):
+            errors.append({"row": index, "error": "同一行不能同时传入编码/名称与混合输入"}); continue
+        if not (code_text or name_text or input_text):
+            errors.append({"row": index, "error": "货品编码或名称必须为1–200字文本"}); continue
+        parsed.append({
+            "row": index,
+            "code": code_text,
+            "name": name_text,
+            "input": input_text,
+            "active": active,
+            "notes": notes.strip(),
+        })
+    code_queries = {entry["code"] for entry in parsed if entry["code"]} | {entry["input"] for entry in parsed if entry["input"]}
+    by_code = {
+        master.product_code: master
+        for master in ErpProductMaster.objects.filter(product_code__in=code_queries)
+    } if code_queries else {}
+    name_queries = {entry["name"] for entry in parsed if entry["name"]}
+    for entry in parsed:
+        if entry["input"] and entry["input"] not in by_code:
+            name_queries.add(entry["input"])
+        elif entry["code"] and not entry["name"] and entry["code"] not in by_code:
+            name_queries.add(entry["code"])
+    by_name = {}
+    if name_queries:
+        for master in ErpProductMaster.objects.filter(product_name__in=name_queries).order_by("product_code"):
+            by_name.setdefault(master.product_name.strip(), []).append(master)
+
+    unique, meta = {}, {}
+    for entry in parsed:
+        code_text, name_text, input_text = entry["code"], entry["name"], entry["input"]
+        master = None
+        matched_by = "productCode"
+        raw_token = input_text or code_text or name_text
+        if code_text and name_text:
+            master = by_code.get(code_text)
+            if master is None:
+                errors.append({"row": entry["row"], "productCode": code_text, "input": code_text, "error": "ERP档案中不存在该编码"})
+                continue
+            if master.product_name.strip() != name_text:
+                errors.append({"row": entry["row"], "productCode": code_text, "input": name_text, "error": f"货品编码「{code_text}」对应名称为「{master.product_name}」，与填写名称不一致"})
+                continue
+        elif name_text:
+            matches = by_name.get(name_text, [])
+            if not matches:
+                errors.append({"row": entry["row"], "productCode": name_text, "input": name_text, "error": f"ERP档案中不存在吉客云名称「{name_text}」"})
+                continue
+            if len(matches) > 1:
+                sample = "、".join(item.product_code for item in matches[:10]) + ("等" if len(matches) > 10 else "")
+                errors.append({
+                    "row": entry["row"],
+                    "productCode": name_text,
+                    "input": name_text,
+                    "error": f"吉客云名称「{name_text}」对应{len(matches)}个编码（{sample}），请改用具体货品编码确认",
+                    "candidates": [
+                        {"productCode": item.product_code, "productName": item.product_name, "specification": item.specification, "brand": item.brand, "category": item.category}
+                        for item in matches[:20]
+                    ],
+                })
+                continue
+            master = matches[0]
+            matched_by = "productName"
+        else:
+            token = input_text or code_text
+            master = by_code.get(token)
+            if master is None:
+                matches = by_name.get(token, [])
+                if len(matches) == 1:
+                    master = matches[0]
+                    matched_by = "productName"
+                elif len(matches) > 1:
+                    sample = "、".join(item.product_code for item in matches[:10]) + ("等" if len(matches) > 10 else "")
+                    errors.append({
+                        "row": entry["row"],
+                        "productCode": token,
+                        "input": token,
+                        "error": f"吉客云名称「{token}」对应{len(matches)}个编码（{sample}），请改用具体货品编码确认",
+                        "candidates": [
+                            {"productCode": item.product_code, "productName": item.product_name, "specification": item.specification, "brand": item.brand, "category": item.category}
+                            for item in matches[:20]
+                        ],
+                    })
+                    continue
+                else:
+                    errors.append({"row": entry["row"], "productCode": token, "input": token, "error": "ERP档案中不存在该编码或名称"})
+                    continue
+        resolved_code = master.product_code
+        value = {"productCode": resolved_code, "active": entry["active"], "notes": entry["notes"]}
+        if resolved_code in unique and value != unique[resolved_code]:
+            errors.append({"row": entry["row"], "productCode": resolved_code, "error": "同一编码有冲突内容"})
+        unique[resolved_code] = value
+        meta.setdefault(resolved_code, {
+            "productName": master.product_name or resolved_code,
+            "matchedBy": matched_by,
+            "inputText": raw_token,
+        })
+    return [unique[code] for code in sorted(unique)], meta, errors
 
 
 def preview(rows):
-    normalized, errors = _normalize(rows)
+    normalized, meta, errors = _normalize(rows)
     existing = {row.product_code: row for row in _bounded_items()}
     counts = {"added": 0, "updated": 0, "unchanged": 0}
     items = []
@@ -212,7 +383,15 @@ def preview(rows):
         old = existing.get(row["productCode"])
         action = "added" if old is None else "unchanged" if old.active == row["active"] and old.notes == row["notes"] else "updated"
         counts[action] += 1
-        items.append({**row, "change": action, "before": {"active": old.active, "notes": old.notes} if old else None})
+        info = meta.get(row["productCode"], {})
+        items.append({
+            **row,
+            "productName": info.get("productName", row["productCode"]),
+            "matchedBy": info.get("matchedBy", "productCode"),
+            "inputText": info.get("inputText", row["productCode"]),
+            "change": action,
+            "before": {"active": old.active, "notes": old.notes} if old else None,
+        })
     if len(existing) + counts["added"] > MAX_ITEMS:
         errors.append({"error": "监控清单总数不能超过5000个型号"})
     return {"version": version(), "contentHash": _digest(normalized), "counts": counts, "errors": errors, "items": items, "valid": not errors}
@@ -222,14 +401,14 @@ def mutate(payload, actor):
     if not isinstance(payload, dict):
         raise InventoryApiError("请求必须为对象")
     action = payload.get("action")
-    allowed = {"action", "rows", "version", "contentHash", "source", "rawHash", "supplier", "productCode", "leadDays", "bufferDays", "operatorName", "buyer", "risk", "riskReason", "error"}
+    allowed = {"action", "rows", "version", "contentHash", "source", "rawHash", "supplier", "productCode", "leadDays", "bufferDays", "operatorName", "buyer", "risk", "riskReason", "supplementCategories", "error"}
     source = str(payload.get("source", "页面维护"))[:255]
     raw_hash = payload.get("rawHash", "")
     if not isinstance(raw_hash, str) or (raw_hash and not re.fullmatch("[0-9a-f]{64}", raw_hash)):
         raise InventoryApiError("原始内容摘要无效")
     content_hash = ""
     try:
-        if set(payload) - allowed or action not in {"import", "supplier", "item", "reject"}:
+        if set(payload) - allowed or action not in {"import", "supplier", "item", "category_rules", "reject"}:
             raise InventoryApiError("维护操作或字段无效")
         with transaction.atomic():
             lock_active_authority()
@@ -273,6 +452,28 @@ def mutate(payload, actor):
                     raise InventoryApiError("供应商设置回查失败", status=503)
                 summary = {"supplier": supplier, "leadDays": lead, "bufferDays": buffer}
                 audit_details = {"before": {"leadDays": old.lead_days, "bufferDays": old.buffer_days} if old else None, "after": summary}
+                content_hash = _digest(summary)
+            elif action == "category_rules":
+                categories = _normalize_category_rules(payload.get("supplementCategories"))
+                settings_row = InventoryOperatingSettings.objects.select_for_update().get(id=1)
+                before = get_category_rules(settings_row)["supplementCategories"]
+                unchanged = before == categories
+                if not unchanged and payload.get("version") != version():
+                    _conflict()
+                if not unchanged:
+                    settings_row.guangdong_category_rules_json = {"supplementCategories": categories}
+                    settings_row.guangdong_category_rules_updated_by = actor[:320]
+                    settings_row.guangdong_category_rules_updated_at = timezone.now()
+                    settings_row.save(update_fields=[
+                        "guangdong_category_rules_json",
+                        "guangdong_category_rules_updated_by",
+                        "guangdong_category_rules_updated_at",
+                    ])
+                saved = get_category_rules(InventoryOperatingSettings.objects.get(id=1))
+                if saved["supplementCategories"] != categories:
+                    raise InventoryApiError("补充品类规则回查失败", status=503)
+                summary = {"supplementCategories": categories}
+                audit_details = {"before": {"supplementCategories": before}, "after": summary}
                 content_hash = _digest(summary)
             else:
                 product_code = payload.get("productCode")
@@ -518,10 +719,33 @@ def monitor(principal, options, *, export=False):
     source_snapshot = snapshot()
     before = version()
     watched = [row for row in _bounded_items() if row.active]
+    category_rules = get_category_rules()
+    supplement_categories = set(category_rules["supplementCategories"])
     items, latest, age_latest, sales, stale = _project_items(principal, watched)
     facets = {key: sorted({row[field] for row in items if row[field]}) for key, field in (("brands", "brand"), ("categories", "category"), ("suppliers", "supplier"))}
     keywords = list(dict.fromkeys(re.split(r"[\s,，;；]+", str(options.get("query") or "").strip().lower())))[:8]
-    filtered = [row for row in items if (not any(keywords) or any(keyword in str(row[key]).lower() for keyword in keywords if keyword for key in ("productCode", "productName", "specification", "supplier", "brand", "category"))) and all(not options.get(key) or row[field] in options[key] for key, field in (("brands", "brand"), ("categories", "category"), ("suppliers", "supplier")))]
+    selected_brands = set(options.get("brands") or [])
+    selected_categories = set(options.get("categories") or [])
+    selected_suppliers = set(options.get("suppliers") or [])
+    def matches_scope(row):
+        if any(keywords) and not any(
+            keyword in str(row[key]).lower()
+            for keyword in keywords if keyword
+            for key in ("productCode", "productName", "specification", "supplier", "brand", "category")
+        ):
+            return False
+        if selected_brands and row["brand"] not in selected_brands and row["category"] not in supplement_categories:
+            return False
+        if selected_categories and row["category"] not in selected_categories:
+            return False
+        if selected_suppliers and row["supplier"] not in selected_suppliers:
+            return False
+        return True
+    filtered = [row for row in items if matches_scope(row)]
+    supplement_applied_count = sum(
+        1 for row in filtered
+        if selected_brands and row["brand"] not in selected_brands and row["category"] in supplement_categories
+    )
     total_quantity = sum(max(0, row["availableQuantity"] or 0) for row in filtered)
     total_value = sum(row["knownStockValueCents"] for row in filtered)
     distribution = []
@@ -535,13 +759,30 @@ def monitor(principal, options, *, export=False):
     page, size = options.get("page", 1), options.get("pageSize", 50)
     displayed = filtered if export else filtered[(page - 1) * size:page * size]
     add_remaining_quantities(displayed, latest)
+    disclosures = [
+        "仅人工清单内启用型号，仓库精确限定广东仓。",
+        "销售周转=当前可用库存÷广东仓近30日平均正向出库；在途不抵减预警。",
+        "库龄只取最新吉客云库龄表格中仓名精确为广东仓的记录。",
+        "备货数量与最新下单日期取备货计划中同货品、同广东仓的最新非取消计划。",
+        "下单剩余库存=备货数量−下单日期之后广东仓实物库存逐日正向增量之和；下降不抵扣，结果可为负。下单当日为基线，缺失每日快照时待核算；快照增量不等于入库流水。",
+        "新增或增加正数备货量后按健康跟进，广东仓实物库存首次增加后恢复风险检测；库存下降不会重新开启旧备货周期。",
+        "金额单位为人民币分，仅汇总已覆盖固定成本。",
+        "健康分布按搜索、品牌、品类及供应商范围统计，风险点击筛选明细。",
+        "天猫仓（映射分类菜鸟仓）与京东仓总库存取最新吉客云库存快照中按仓库映射归类的全部仓库可用库存合计（不含刷刷仓）；7/15/30日销量为吉客云销售明细同类仓库正向出库合计，仅展示、不参与广东仓风险判定。",
+        "库存 / 在途汇总=最新吉客云库存快照中按仓库映射计入库存的全部仓库（含广东仓；代发仓、刷刷仓等不计入库存的仓库除外）可用库存与在途合计，仅供展示。",
+        "销量汇总=全部仓库近7/15/30日正向出库合计，不含刷刷仓，仅供展示。",
+    ]
+    if category_rules["supplementCategories"]:
+        disclosures.append(
+            f"补充品类规则已启用（{'、'.join(category_rules['supplementCategories'])}）：按品牌筛选时，监控清单内属于上述品类的型号即使品牌为空或非所选品牌，也会一并纳入监控统计与明细。"
+        )
     result = {"version": before, "sourceSnapshot": _digest(source_snapshot), "hasInventory": latest is not None,
         "sync": {"inventoryAsOf": latest.snapshot_date.isoformat() if latest else None, "inventoryAgeAsOf": age_latest.snapshot_date.isoformat() if age_latest else None, "salesThrough": sales.get("asOfDate"), "latestInventoryBatchId": latest.id if latest else None, "inventoryStale": stale},
-        "filters": facets, "distribution": distribution, "watchCount": len(watched),
+        "filters": facets, "categoryRules": {**category_rules, "appliedCount": supplement_applied_count}, "distribution": distribution, "watchCount": len(watched),
         "metrics": {"itemCount": len(filtered), "availableQuantity": sum(row["availableQuantity"] or 0 for row in filtered), "inTransitQuantity": sum(row["inTransitQuantity"] or 0 for row in filtered), "knownStockValueCents": sum(row["knownStockValueCents"] for row in filtered), "missingCostCount": sum(row["costMissing"] for row in filtered), "missingStockCount": sum(row["availableQuantity"] is None for row in filtered)},
         "pagination": {"page": page, "pageSize": size, "total": len(filtered), "totalPages": math.ceil(len(filtered) / size)},
         "items": displayed,
-        "disclosures": ["仅人工清单内启用型号，仓库精确限定广东仓。", "销售周转=当前可用库存÷广东仓近30日平均正向出库；在途不抵减预警。", "库龄只取最新吉客云库龄表格中仓名精确为广东仓的记录。", "备货数量与最新下单日期取备货计划中同货品、同广东仓的最新非取消计划。", "下单剩余库存=备货数量−下单日期之后广东仓实物库存逐日正向增量之和；下降不抵扣，结果可为负。下单当日为基线，缺失每日快照时待核算；快照增量不等于入库流水。", "新增或增加正数备货量后按健康跟进，广东仓实物库存首次增加后恢复风险检测；库存下降不会重新开启旧备货周期。", "金额单位为人民币分，仅汇总已覆盖固定成本。", "健康分布按搜索、品牌、品类及供应商范围统计，风险点击筛选明细。", "天猫仓（映射分类菜鸟仓）与京东仓总库存取最新吉客云库存快照中按仓库映射归类的全部仓库可用库存合计（不含刷刷仓）；7/15/30日销量为吉客云销售明细同类仓库正向出库合计，仅展示、不参与广东仓风险判定。", "库存 / 在途汇总=最新吉客云库存快照中按仓库映射计入库存的全部仓库（含广东仓；代发仓、刷刷仓等不计入库存的仓库除外）可用库存与在途合计，仅供展示。", "销量汇总=全部仓库近7/15/30日正向出库合计，不含刷刷仓，仅供展示。"],
+        "disclosures": disclosures,
     }
     if version() != before or snapshot() != source_snapshot: _conflict()
     if export and options.get("version") != before: _conflict()

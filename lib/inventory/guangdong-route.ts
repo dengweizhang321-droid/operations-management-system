@@ -1,22 +1,22 @@
 import { requireAppPrincipal, requireUnrestrictedDataScope, authorizationErrorResponse } from "@/lib/auth/authorization";
 import { createDjangoInventoryService, INVENTORY_GUANGDONG_PATH, DjangoInventoryServiceResponseError } from "@/lib/django/inventory-service";
 import { safeApiErrorResponse } from "@/lib/http/api-error";
-import { parseWatchWorkbook, monitorWorkbook, watchWorkbook } from "./guangdong-workbook";
+import { parseWatchWorkbook, monitorWorkbook, watchTemplateWorkbook, watchWorkbook } from "./guangdong-workbook";
 import type { GuangdongMonitor, GuangdongWatchRow } from "./guangdong-contract";
 
-const READ = new Set(["", "watchlist", "products", "suppliers", "export", "template"]);
+const READ = new Set(["", "watchlist", "products", "suppliers", "category-rules", "export", "template"]);
 const MAX_BYTES = 4 * 1024 * 1024;
 
 export async function guangdongRoute(request: Request, operation = "") {
   try {
     const method = request.method;
-    const allowed = method === "GET" ? READ.has(operation) : method === "POST" ? ["preview", "import", "file-preview"].includes(operation) : method === "PATCH" && ["suppliers", "items"].includes(operation);
+    const allowed = method === "GET" ? READ.has(operation) : method === "POST" ? ["preview", "import", "file-preview"].includes(operation) : method === "PATCH" && ["suppliers", "items", "category-rules"].includes(operation);
     if (!allowed) return Response.json({ error: "不支持的广东监控操作" }, { status: 405 });
     const writeAccess = method !== "GET";
     const principal = await requireAppPrincipal(writeAccess ? ["operator", "admin"] : ["viewer", "analyst", "operator", "admin"]);
     requireUnrestrictedDataScope(principal, "广东入仓库存监控");
     const params = new URL(request.url).searchParams;
-    if (operation === "template") return excelResponse(watchWorkbook([]), "广东监控清单模板.xlsx");
+    if (operation === "template") return excelResponse(watchTemplateWorkbook(), "广东监控清单模板.xlsx");
     const gateway = createDjangoInventoryService();
     let payload: Record<string, unknown> | undefined;
     if (method !== "GET") {
