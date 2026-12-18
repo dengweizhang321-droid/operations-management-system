@@ -10,6 +10,7 @@ from django.db import connection
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from market.admin import _update_sku_master
 from market.annotations import candidate_counts
 from market.models import (
     MarketAnnotationItem,
@@ -26,6 +27,7 @@ from market.models import (
     MarketSkuAnnotation,
     MarketWriteAuthority,
 )
+from sales.auth import Principal
 from sales.tests.factories import TEST_SECRET, signed_headers
 
 from .factories import body_bytes, market_row, prepared_payload
@@ -412,6 +414,41 @@ class MarketApiContractTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["status"], "duplicate")
         self.assertEqual(MarketRankingEntry.objects.count(), 2)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_sku_moved_to_another_category_can_be_ranked_in_the_original_one_again(self) -> None:
+        original, moved = "商用净水设备", "商用开水器蒸气奶泡机"
+        first = prepared_payload(
+            market_row(category=original, subcategory="", periodStart="2026-08-01", periodEnd="2026-08-01"),
+            raw_seed="before-move",
+        )
+        self.assertEqual(self.post_import(first, "market-before-move").status_code, 201)
+        MarketPriceSnapshot.objects.update(image_content_sha256="a" * 64)
+        _update_sku_master(
+            {
+                "originalCategory": original, "category": moved, "scope": "热销商品榜",
+                "rankingDimension": "SKU", "skuCode": "SKU-001", "month": "2026-08",
+                "productName": "志高商用直饮机", "operationMode": "POP",
+                "priceCents": 88_800, "imageContentSha256": "a" * 64,
+            },
+            Principal(email="market-admin@example.test", display_name="Market admin", role="admin", scope=None),
+        )
+        moved_before = MarketPriceSnapshot.objects.filter(category=moved).values().get()
+
+        for day in ("2026-08-02", "2026-08-03"):
+            payload = prepared_payload(
+                market_row(category=original, subcategory="", periodStart=day, periodEnd=day),
+                raw_seed=day,
+            )
+            response = self.post_import(payload, f"market-after-move-{day}")
+            self.assertEqual(response.status_code, 201, response.content)
+
+        self.assertEqual(MarketPriceSnapshot.objects.filter(category=moved).values().get(), moved_before)
+        ranked_again = MarketPriceSnapshot.objects.get(category=original)
+        self.assertNotEqual(ranked_again.id, moved_before["id"])
+        self.assertIsNone(ranked_again.confirmed_market_price_cents)
+        self.assertEqual(MarketRankingEntry.objects.filter(category=original).count(), 2)
+        self.assertEqual(MarketRankingEntry.objects.filter(category=moved).count(), 1)
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_prevalidation_failure_is_audited_without_claiming_scope(self) -> None:

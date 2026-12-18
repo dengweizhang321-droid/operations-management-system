@@ -352,6 +352,15 @@ def _price_snapshot_id(row: dict[str, object]) -> str:
     ).hexdigest()
 
 
+def _available_price_snapshot_id(row: dict[str, object]) -> str:
+    """Moving a SKU to another category keeps its snapshot id, so the id derived for the
+    original category may still be taken when that SKU is ranked there again."""
+    snapshot_id = _price_snapshot_id(row)
+    if MarketPriceSnapshot.objects.filter(id=snapshot_id).exists():
+        return f"market-price-v5-{uuid.uuid4()}"
+    return snapshot_id
+
+
 def _entry_model(row: dict[str, object], batch_id: str, generation: str) -> MarketRankingEntry:
     return MarketRankingEntry(
         natural_key=row["naturalKey"],
@@ -610,7 +619,7 @@ def _refresh_derived(
             )
         if snapshot is None:
             MarketPriceSnapshot.objects.create(
-                id=_price_snapshot_id(row),
+                id=_available_price_snapshot_id(row),
                 category=key[0],
                 scope=key[1],
                 sku_code=key[2],
