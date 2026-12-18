@@ -135,6 +135,14 @@ def _lock_tick_and_claim() -> None:
 # without a matching entry here is a configuration error (see
 # _chain_profile), not a silent fallback to jd_logistics's behaviour.
 CHAIN_PROFILES: dict[str, dict[str, object]] = {
+    "jd_self_operated": {
+        "notifyPair": (),
+        "credentialRiskErrorClasses": frozenset({
+            "JD_SELF_OPERATED_LOGIN_CREDENTIAL_REJECTED",
+            "JD_SELF_OPERATED_LOGIN_LOCKED",
+            "JD_SELF_OPERATED_LOGIN_SUBMISSION_UNKNOWN",
+        }),
+    },
     "jd_logistics": {
         # Sources that planJdLogisticsNotifications needs together in one plan.
         "notifyPair": ("realtime_inventory", "inventory_snapshot"),

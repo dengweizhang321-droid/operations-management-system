@@ -129,6 +129,7 @@ const legacyAutomationViewMap: Readonly<Record<string, ModuleViewKey<"n8n_workfl
   jd_promotion: "jd",
   jd_promotion_cut_meat: "jd",
   jd_logistics: "jd",
+  jd_self_operated: "jd",
   jd_customer_service: "jd",
   jackyun: "erp",
 };

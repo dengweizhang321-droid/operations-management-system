@@ -12,6 +12,16 @@
       "manualEnableOnly": true
     },
     {
+      "ruleKey": "jd-self-operated-daily",
+      "chain": "jd_self_operated",
+      "accountKey": "jd-self-operated-masitu",
+      "browserGroup": "jd",
+      "sources": ["supply_chain_inventory"],
+      "schedule": { "kind": "daily", "at": "08:40" },
+      "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
+      "enabled": true
+    },
+    {
       "ruleKey": "jd-logistics-daily",
       "chain": "jd_logistics",
       "accountKey": "jd-yiyong-director",

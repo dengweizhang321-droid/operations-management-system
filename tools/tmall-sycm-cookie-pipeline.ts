@@ -113,6 +113,12 @@ import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { withNeedsHumanAlert } from "./autoimport/needs-human-alert";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { runWarehouseTask } from "./autoimport/warehouse-runner";
+import {
+  jdSelfOperatedAutoimportRoute,
+  jdSelfOperatedAutoimportTaskHeader,
+  jdSelfOperatedHelperRequestError,
+  runJdSelfOperatedAutoimportTask,
+} from "./autoimport/jd-self-operated-runner";
 import { warehouseHelperError } from "../lib/tmall-warehouse/policy";
 import { tmallWarehouseProfileStatus } from "./tmall-warehouse-export";
 import type { JdLogisticsManifest } from "../lib/jd/logistics-manifest";
@@ -185,7 +191,7 @@ const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 type PipelineCommand = "master" | "plan" | "fetch" | "import" | "promotion" | "serve";
 export type HelperStage = "ready" | "planned" | "fetched" | "imported" | "promoted" | "running" | "executed" | "verified" | "notifying" | "completed" | "failed";
 export type HelperRoute = "/plan" | "/plan-backfill" | typeof tmallSevenDayBackfillRoute | "/next-day" | "/fetch" | "/import" | "/promotion" | "/product-master" | TmallDirectPmRoute;
-export type CoordinatedWorkflow = "tmall" | "jackyun" | "jd" | "jd-market" | "jd-promotion" | "jd-logistics" | "jd-products" | "tmall-warehouse";
+export type CoordinatedWorkflow = "tmall" | "jackyun" | "jd" | "jd-market" | "jd-promotion" | "jd-logistics" | "jd-self-operated" | "jd-products" | "tmall-warehouse";
 export type CookieSourceStatus = "ready" | "missing" | "invalid";
 export type TmallProfileStatus = "ready" | "missing" | "invalid";
 
@@ -938,7 +944,7 @@ export function normalizeN8nExecutionId(value: string | string[] | undefined) {
 }
 
 export function parseWorkflowCoordinationKey(value: string | string[] | undefined): CoordinatedWorkflow | null {
-  return typeof value === "string" && ["tmall", "jackyun", "jd", "jd-market", "jd-promotion", "jd-logistics", "jd-products", "tmall-warehouse"].includes(value)
+  return typeof value === "string" && ["tmall", "jackyun", "jd", "jd-market", "jd-promotion", "jd-logistics", "jd-self-operated", "jd-products", "tmall-warehouse"].includes(value)
     ? value as CoordinatedWorkflow
     : null;
 }
@@ -1415,6 +1421,7 @@ async function serveCommand(argv: string[]) {
   let claimedJdMarketExecutionId: string | null = null;
   let claimedJdPromotionExecutionId: string | null = null;
   let claimedJdLogisticsExecutionId: string | null = null;
+  let claimedJdSelfOperatedExecutionId: string | null = null;
   let claimedJdProductsExecutionId: string | null = null;
   let inactivityReaper: ReturnType<typeof createHelperInactivityReaper> | null = null;
   const server = createServer(async (request, response) => {
@@ -1477,6 +1484,8 @@ async function serveCommand(argv: string[]) {
                 : requestedWorkflow === "tmall-warehouse" ? claimedTmallWarehouseExecutionId
                 : requestedWorkflow === "jd-logistics"
                   ? claimedJdLogisticsExecutionId
+                : requestedWorkflow === "jd-self-operated"
+                  ? claimedJdSelfOperatedExecutionId
                 : requestedWorkflow === "jd-products"
                   ? claimedJdProductsExecutionId
                 : null;
@@ -1523,6 +1532,7 @@ async function serveCommand(argv: string[]) {
         if (coordinatedWorkflow === "jd-market") claimedJdMarketExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "jd-promotion") claimedJdPromotionExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "jd-logistics") claimedJdLogisticsExecutionId = coordinatedExecutionId;
+        if (coordinatedWorkflow === "jd-self-operated") claimedJdSelfOperatedExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "jd-products") claimedJdProductsExecutionId = coordinatedExecutionId;
         if (coordinatedWorkflow === "tmall-warehouse") claimedTmallWarehouseExecutionId = coordinatedExecutionId;
         inactivityReaper?.arm();
@@ -1563,6 +1573,7 @@ async function serveCommand(argv: string[]) {
     const jdMarketRoutes = ["/jd-market/plan", "/jd-market/run", "/jd-market/verify", jdMarketAutoimportRoute];
     const jdPromotionRoutes = ["/jd-promotion/plan", "/jd-promotion-cut-meat/plan", "/jd-promotion/run", "/jd-promotion/verify", jdPromotionAutoimportRoute];
     const jdLogisticsRoutes = ["/jd-logistics/plan", "/jd-logistics/run", "/jd-logistics/verify", "/jd-logistics/notify", "/jd-logistics/release", jdLogisticsAutoimportRoute];
+    const jdSelfOperatedRoutes = [jdSelfOperatedAutoimportRoute];
     const jdProductsRoutes = [jdProductsAutoimportRoute];
     const tmallWarehouseRoutes = ["/tmall-warehouse/autoimport-run", "/tmall-warehouse/plan", "/tmall-warehouse/run", "/tmall-warehouse/verify", "/tmall-warehouse/release"];
     // 并行调度 (方案.md tmall-daily-task-queue-20261205 §4 item 2): the
@@ -1573,7 +1584,7 @@ async function serveCommand(argv: string[]) {
     // `workflow: "tmall"` via `tmallDailyRoutes.includes` below, the same as
     // every real n8n Tmall route.
     const tmallDailyRoutes = [tmallDailyAutoimportRoute];
-    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunDailyRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
+    if (request.method !== "POST" || ![...tmallRoutes, ...tmallDailyRoutes, ...jackyunDailyRoutes, ...jdRoutes, ...jdMarketRoutes, ...jdPromotionRoutes, ...jdLogisticsRoutes, ...jdSelfOperatedRoutes, ...jdProductsRoutes, ...tmallWarehouseRoutes].includes(request.url ?? "")) {
       reply(404, { ok: false, error: "not_found" });
       return;
     }
@@ -1583,10 +1594,11 @@ async function serveCommand(argv: string[]) {
     const isJdMarket = jdMarketRoutes.includes(request.url ?? "");
     const isJdPromotion = jdPromotionRoutes.includes(request.url ?? "");
     const isJdLogistics = jdLogisticsRoutes.includes(request.url ?? "");
+    const isJdSelfOperated = jdSelfOperatedRoutes.includes(request.url ?? "");
     const isJdProducts = jdProductsRoutes.includes(request.url ?? "");
     const isTmallWarehouse = tmallWarehouseRoutes.includes(request.url ?? "");
     const isTmallDaily = tmallDailyRoutes.includes(request.url ?? "");
-    const workflow = isJackyunDaily ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
+    const workflow = isJackyunDaily ? "jackyun" : isJd ? "jd" : isJdMarket ? "jd-market" : isJdPromotion ? "jd-promotion" : isJdLogistics ? "jd-logistics" : isJdSelfOperated ? "jd-self-operated" : isJdProducts ? "jd-products" : isTmallWarehouse ? "tmall-warehouse" : "tmall";
     if (activeWorkflow && activeWorkflow !== workflow) {
       reply(409, { ok: false, error: "workflow_conflict", activeWorkflow });
       return;
@@ -1602,6 +1614,8 @@ async function serveCommand(argv: string[]) {
       ? tmallDailyHelperRequestError(busy, request.url!, requestExecutionId, claimedTmallExecutionId)
       : isJdLogistics
       ? jdLogisticsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdLogisticsExecutionId)
+      : isJdSelfOperated
+      ? jdSelfOperatedHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdSelfOperatedExecutionId)
       : isJdProducts
       ? jdProductsHelperRequestError(stage, busy, request.url!, requestExecutionId, claimedJdProductsExecutionId)
       : isJdCustomerService
@@ -1719,6 +1733,16 @@ async function serveCommand(argv: string[]) {
             if (error instanceof JackyunDailyAttemptNotCurrent) { stage = "completed"; reply(200, { ok: true, workflow: "jackyun", outcome: "abandoned_attempt_not_current" }); }
             else throw error;
           }
+        }
+        inactivityReaper?.arm();
+      } else if (request.url === jdSelfOperatedAutoimportRoute) {
+        if (slotIdentity.taskQueue !== true) {
+          reply(403, { ok: false, error: "queue_origin_required" });
+        } else {
+          stage = "running";
+          const result = await runJdSelfOperatedAutoimportTask(request.headers[jdSelfOperatedAutoimportTaskHeader], projectRoot, requestExecutionId!);
+          stage = "completed";
+          reply(200, { ok: true, workflow: "jd-self-operated", ...result });
         }
         inactivityReaper?.arm();
       } else if (request.url === "/tmall-warehouse/autoimport-run") {

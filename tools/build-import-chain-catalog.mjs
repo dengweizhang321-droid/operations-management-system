@@ -9,6 +9,7 @@ const read = async (path) => JSON.parse((await readFile(new URL(path, root), "ut
 // browser profiles, download paths, credentials, or executable node parameters.
 export async function buildImportChainCatalog() {
   const jd = (await read("config/jd-store-accounts.json")).stores.filter((s) => s.enabled);
+  const jdSelfOperated = (await read("config/jd-self-operated-accounts.json")).accounts.filter((a) => a.enabled);
   const tmall = applyTmallDirectDailyPolicy((await read("config/tmall-store-accounts.json")).stores).filter((s) => s.enabled);
   const market = await read("config/jd-market-ranking-daily.json");
   const autoimportRules = (await read("backend/workflow/autoimport_rules.json")).rules;
@@ -16,6 +17,7 @@ export async function buildImportChainCatalog() {
     { key: "tmall-warehouse", name: "天猫入仓", platform: "天猫" },
     { key: "jackyun", name: "吉客云 ERP", platform: "ERP" },
     { key: "jd_logistics", name: "京东入仓监控（事业部）", platform: "京东" },
+    ...jdSelfOperated.map((a) => ({ key: a.accountKey, name: `京东自营（${a.accountName}）`, platform: "京东" })),
     ...jd.map((s) => ({ key: s.storeKey, name: s.shopName, platform: "京东" })),
     ...tmall.map((s) => ({ key: s.storeKey, name: s.shopName.replace(/^天猫-/, ""), platform: "天猫" })),
   ];
@@ -37,6 +39,15 @@ export async function buildImportChainCatalog() {
       scopeRule: "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
       resumeRule: "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
       humanRule: "会话或 Mac 钥匙串 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。",
+    },
+    {
+      key: "jd_self_operated", backendChain: "jd_self_operated", label: "京东自营 · 入仓库存", platform: "京东", timeoutMinutes: 30,
+      modules: ["供应链库存-商品明细日报表（配送中心·全部纵版）"],
+      steps: ["校验供应商登录态与身份", "设置实时维度与配送中心粒度并生成全部纵版", "我的报表等待生成并下载原表", "校验导入并回查精确批次"],
+      slotNote: "独立自营专用浏览器，归属 jd 浏览器组与所有京东链路串行执行",
+      scopeRule: "每日采集京东商智「供应链库存-商品明细日报表」实时库存 + 截至昨日出库（中小件粒度为配送中心、全部纵版），同日重复导入整日替换，导入到「库存管理 → 京东入仓监控 → 自营入仓」。",
+      resumeRule: "已提交未下载的任务保留恢复清单，下次重试优先在「我的报表」续接原任务，避免重复生成。",
+      humanRule: "登录态失效、验证码、凭据被拒、账号身份不符或任务不唯一时暂停并钉钉提醒，人工处理后在运行记录重新排队。",
     },
     {
       key: "jd_logistics", backendChain: "jd_logistics", label: "京东 · 入仓库存", platform: "京东", timeoutMinutes: 40,
@@ -134,6 +145,10 @@ export async function buildImportChainCatalog() {
     entityKey: "jackyun", accountKey: "jackyun-main",
     nameFor: (rule) => `吉客云五表接口导出导入（任务表，${rule.schedule.at}）`,
   }]);
+  addAutoimportRules("jd_self_operated", "jd_self_operated", jdSelfOperated.map((a) => ({
+    entityKey: a.accountKey, accountKey: a.accountKey,
+    nameFor: (rule) => `京东自营入仓库存销量下载导入（任务表，${rule.schedule.at}，${a.granularity}）`,
+  })));
   addAutoimportRules("jd_logistics", "jd_logistics", [{
     entityKey: "jd_logistics", accountKey: "jd-yiyong-director",
     nameFor: (rule) => `京东物流四类数据下载导入（任务表，${rule.schedule.at}）`,

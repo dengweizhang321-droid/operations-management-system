@@ -19,6 +19,7 @@ const ownerName = "邓伟章";
 const botName = "志高助手";
 
 export const taskRules = {
+  "jd-self-operated-daily": "京东自营入仓 / 佛山市马思图电器科技有限公司",
   "jd-logistics-daily": "京东物流 / 志高商用设备旗舰店",
   "jd-promotion-equipment-daily": "京东推广 / 志高商用设备旗舰店",
   "jd-promotion-cutmeat-daily": "京东推广 / 志高切肉机旗舰店",
@@ -72,6 +73,13 @@ export const taskReasons = {
   MANUAL_ACTION_SESSION_ABSENT: "session",
   MANUAL_ACTION_LOGIN_PENDING: "loginPending",
   MANUAL_ACTION_CONTENT_INVALID: "content",
+  JD_SELF_OPERATED_LOGIN_CHALLENGE_MANUAL_ACTION: "challenge",
+  JD_SELF_OPERATED_LOGIN_CREDENTIAL_REJECTED: "credential",
+  JD_SELF_OPERATED_LOGIN_LOCKED: "locked",
+  JD_SELF_OPERATED_LOGIN_SUBMISSION_UNKNOWN: "submitUnknown",
+  JD_SELF_OPERATED_LOGIN_MANUAL_ACTION: "loginGate",
+  JD_SELF_OPERATED_IDENTITY_MISMATCH: "identity",
+  JD_SELF_OPERATED_DOWNLOAD_TASK_UNCLEAR: "taskLost",
   JD_LOGISTICS_LOGIN_CHALLENGE_MANUAL_ACTION: "challenge",
   JD_LOGISTICS_LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION: "credential",
   JD_LOGISTICS_LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION: "credential",

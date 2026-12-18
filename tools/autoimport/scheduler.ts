@@ -3,6 +3,7 @@ import type { RunInternalTask } from "../tmall-isolated-helper";
 import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
 import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
+import { jdSelfOperatedAutoimportRoute, jdSelfOperatedAutoimportTaskHeader } from "./jd-self-operated-runner";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
   jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
   jdLogisticsAutoimportSourcesHeader, type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
@@ -136,6 +137,12 @@ export const CHAIN_ROUTES: Record<string, {
     workflowKey: "tmall-warehouse", route: "/tmall-warehouse/autoimport-run",
     buildHeaders: (task) => ({
       "x-teruisi-warehouse-task": Buffer.from(JSON.stringify(task)).toString("base64url"),
+    }),
+  },
+  jd_self_operated: {
+    workflowKey: "jd-self-operated", route: jdSelfOperatedAutoimportRoute,
+    buildHeaders: (task) => ({
+      [jdSelfOperatedAutoimportTaskHeader]: Buffer.from(JSON.stringify(task)).toString("base64url"),
     }),
   },
   jd_logistics: {

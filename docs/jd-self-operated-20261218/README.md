@@ -8,7 +8,11 @@
 - 入口 `/api/inventory/jd-self-operated`：`monitor`、`trend`、`batches` 读取，管理员文件导入和补货周期设置。同一数据日整日替换；较早下载的文件不能覆盖较晚的。
 - 默认视图为分仓总表：商品为行、仓为列，按中小件（8 仓）和大件（10 仓）分表，指标块和仓库顺序与业务库存通报表一致；点仓名进入单仓监控。
 - 支持 RDC 和配送中心粒度。RDC 粒度文件的“配送中心”列为 `None`，以 RDC 为仓。“全国”行只核对合计。
-- 尚未接入自动采集：自营报表需供应商账号，`config/jd-store-accounts.json` 现有四个账号均为 POP 店铺。配送中心粒度的解析规则尚未用真实文件核验。
+- 尚未接入自动采集（2026-12-18 14:59 初版）；**2026-12-18 16:20 已补齐自动下载导入工作流与配送中心粒度真机核验**：
+  - 独立自营账号配置：`config/jd-self-operated-accounts.json`（`jd-self-operated-masitu`，供应商简码 `fssmst`，页头身份 `志高商用自营 / 供应商`，独立 WorkflowVault Chrome Profile 与端口 `9424`，与 4 个 POP 店铺完全隔离，共用全局京东 Chromium 锁串行执行）。
+  - 采集入口与流程：`tools/jd-self-operated-export.ts` 访问商智「供应链库存-商品明细日报表」，确认 `实时` 时间维度、品牌/类目/上下柜状态=`全部`、`中小件数据粒度=配送中心` 后点击 `下载数据 → 全部纵版`，随后在「我的报表」（`my-report-temp.html`，非 POP 商品明细的 `download-center.html`）等待唯一任务生成并下载原 XLSX，经 `parseJdSelfOperatedWorkbook` 校验后 POST 导入 `/api/inventory/jd-self-operated` 并独立回查精确 `batchId`。
+  - 定时调度：接入 `backend/workflow/autoimport_rules.json` 规则 `jd-self-operated-daily`（链 `jd_self_operated`，`browserGroup: "jd"`，每天北京时间 `08:40` 自动执行，失败每 60 分钟重试至 `23:00`，登录/验证码/凭据被拒/身份不符/任务歧义立即暂停并触发钉钉人工提醒）。
+  - 配送中心粒度真机核验：实测下载 `全部纵版-20261217-全部-全部-配送中心-纵版-实时-*.xlsx`（2.39 MiB，3496 源行、497 汇总行、2913 空行、86 有效明细行，覆盖 28 个有数 SKU，全国行 0 差异，缺少列 0 项；文件共出现 162 个配送中心，其中 14 个仓当日有库存/在途/出库）。
 
 ## 口径核对
 

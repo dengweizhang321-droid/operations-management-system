@@ -1501,3 +1501,63 @@ class ChainScopedQueriesTests(TestCase):
                     "kind": "source", "source": "daily_gap", "status": "failed", "stage": "x",
                 })
         self.assertEqual(context.exception.code, "attempt_not_current")
+
+
+class JdSelfOperatedRuleTests(TestCase):
+    """jd_self_operated autoimport rule: due at 08:40 Beijing time, browserGroup='jd',
+    single source supply_chain_inventory, unlimited hourly retries until 23:00, and
+    credential-risk error classes stamp noAutoRetry."""
+
+    SELF_OPERATED_RULES = {
+        "rules": [
+            {
+                "ruleKey": "jd-self-operated-daily",
+                "chain": "jd_self_operated",
+                "accountKey": "jd-self-operated-masitu",
+                "browserGroup": "jd",
+                "sources": ["supply_chain_inventory"],
+                "schedule": {"kind": "daily", "at": "08:40"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": None},
+                "enabled": True,
+            },
+        ],
+    }
+
+    def test_due_at_0840_claims_and_finishes_cleanly(self):
+        with _rules_file(self.SELF_OPERATED_RULES), _frozen_beijing_time(_beijing(2026, 12, 18, 8, 39)):
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+        with _rules_file(self.SELF_OPERATED_RULES), _frozen_beijing_time(_beijing(2026, 12, 18, 8, 40)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed["ruleKey"], "jd-self-operated-daily")
+            self.assertEqual(claimed["chain"], "jd_self_operated")
+            self.assertEqual(claimed["accountKey"], "jd-self-operated-masitu")
+            self.assertEqual(claimed["browserGroup"], "jd")
+            self.assertEqual(claimed["sources"], ["supply_chain_inventory"])
+            autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "source",
+                "source": "supply_chain_inventory",
+                "status": "imported",
+                "stage": "verified",
+                "batchId": "batch-selfop-1",
+                "rowCount": 86,
+            })
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final",
+                "outcome": "finished",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+
+    def test_credential_risk_stamps_no_auto_retry(self):
+        with _rules_file(self.SELF_OPERATED_RULES), _frozen_beijing_time(_beijing(2026, 12, 18, 8, 40)):
+            claimed = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {
+                "kind": "final",
+                "outcome": "needs_human",
+                "errorClass": "JD_SELF_OPERATED_LOGIN_CREDENTIAL_REJECTED",
+            })
+        run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+        self.assertEqual(run.overall_status, "needs_human")
+        self.assertTrue(run.plan_summary.get("noAutoRetry"))
+

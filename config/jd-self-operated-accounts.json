@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "accounts": [
+    {
+      "accountKey": "jd-self-operated-masitu",
+      "accountLabel": "京东自营-佛山市马思图电器科技有限公司",
+      "platform": "京东",
+      "accountName": "志高商用自营",
+      "supplierCode": "fssmst",
+      "supplierName": "佛山市马思图电器科技有限公司",
+      "granularity": "配送中心",
+      "timeMode": "realtime",
+      "enabled": true,
+      "loginMode": "macos_workflow_vault",
+      "browser": {
+        "executablePath": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "userDataDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/jd-self-operated-masitu",
+        "profileName": "Default",
+        "profileDir": "/Users/zhang/Library/Application Support/WorkflowVault/chrome-profiles/jd-self-operated-masitu/Default",
+        "debugPort": 9424,
+        "downloadDir": "/Users/zhang/Library/Application Support/WorkflowVault/downloads/jd-self-operated-masitu"
+      }
+    }
+  ]
+}

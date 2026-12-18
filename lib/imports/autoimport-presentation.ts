@@ -10,6 +10,7 @@ export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
   shop_products: "店铺商品",
   realtime_inventory: "C仓实时库存",
   warehouse_inventory: "天猫实仓良品库存",
+  supply_chain_inventory: "京东自营供应链库存",
   inventory_snapshot: "T-1库存快照",
   rolling_window: "滚动30天会话+LOG",
   product_master: "商品主数据",

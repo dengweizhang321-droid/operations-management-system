@@ -17,6 +17,11 @@
       "platform": "京东"
     },
     {
+      "key": "jd-self-operated-masitu",
+      "name": "京东自营（志高商用自营）",
+      "platform": "京东"
+    },
+    {
       "key": "jd-yiyong-director",
       "name": "志高商用设备旗舰店",
       "platform": "京东"
@@ -111,6 +116,26 @@
       "scopeRule": "每日采集货品、分仓库存、库龄、销售明细（近45天）与组合装五张表；必须五表全部导出并校验通过后，才按「货品 → 库存 → 库龄 → 销售 → 组合装」依赖顺序统一导入并回查。",
       "resumeRule": "任一表导出未完成时本轮不提前导入任何表；下次重试仅补跑未完成的表。",
       "humanRule": "会话或 Mac 钥匙串 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。"
+    },
+    {
+      "key": "jd_self_operated",
+      "backendChain": "jd_self_operated",
+      "label": "京东自营 · 入仓库存",
+      "platform": "京东",
+      "timeoutMinutes": 30,
+      "modules": [
+        "供应链库存-商品明细日报表（配送中心·全部纵版）"
+      ],
+      "steps": [
+        "校验供应商登录态与身份",
+        "设置实时维度与配送中心粒度并生成全部纵版",
+        "我的报表等待生成并下载原表",
+        "校验导入并回查精确批次"
+      ],
+      "slotNote": "独立自营专用浏览器，归属 jd 浏览器组与所有京东链路串行执行",
+      "scopeRule": "每日采集京东商智「供应链库存-商品明细日报表」实时库存 + 截至昨日出库（中小件粒度为配送中心、全部纵版），同日重复导入整日替换，导入到「库存管理 → 京东入仓监控 → 自营入仓」。",
+      "resumeRule": "已提交未下载的任务保留恢复清单，下次重试优先在「我的报表」续接原任务，避免重复生成。",
+      "humanRule": "登录态失效、验证码、凭据被拒、账号身份不符或任务不唯一时暂停并钉钉提醒，人工处理后在运行记录重新排队。"
     },
     {
       "key": "jd_logistics",
@@ -298,6 +323,33 @@
         "inventory_age",
         "sales",
         "combos"
+      ],
+      "definitionFile": "backend/workflow/autoimport_rules.json",
+      "source": "autoimport"
+    },
+    {
+      "chainKey": "jd_self_operated",
+      "backendChain": "jd_self_operated",
+      "ruleKey": "jd-self-operated-daily",
+      "accountKey": "jd-self-operated-masitu",
+      "browserGroup": "jd",
+      "entityKeys": [
+        "jd-self-operated-masitu"
+      ],
+      "workflowId": "autoimport-jd-self-operated-daily",
+      "name": "京东自营入仓库存销量下载导入（任务表，08:40，配送中心）",
+      "timezone": "Asia/Shanghai",
+      "scheduleAt": "08:40",
+      "schedules": [
+        "40 8 * * *"
+      ],
+      "retry": {
+        "intervalMinutes": 60,
+        "until": "23:00",
+        "maxAttempts": null
+      },
+      "sources": [
+        "supply_chain_inventory"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",
       "source": "autoimport"
