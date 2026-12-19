@@ -337,7 +337,7 @@ class MappingRuleExclusionTests(AutoRecognitionFixtures, TestCase):
         root = pathlib.Path(__file__).resolve().parents[1]
         readers = sorted(path.name for path in root.glob("*.py")
                          if "MarketMasterMappingRule.objects" in path.read_text(encoding="utf-8"))
-        self.assertEqual(readers, ["admin.py", "annotations.py"])
+        self.assertEqual(readers, ["admin.py", "annotation_auto_classify.py", "annotations.py"])
 
 
 class EnsureAutoAnnotationTests(AutoRecognitionFixtures, TestCase):

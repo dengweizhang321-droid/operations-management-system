@@ -20,6 +20,7 @@ import {
   runVisionAnnotation,
 } from "@/lib/market/annotation-model";
 import { runClaimedDjangoMarketVisionTask } from "@/lib/market/django-annotation-runner";
+import { annotationFailure } from "@/lib/market/annotation-failure";
 import { annotationControlCommand } from "@/lib/market/annotation-control-contract";
 
 type JsonRecord = Record<string, unknown>;
@@ -36,6 +37,9 @@ const ADMIN_ACTIONS = new Set([
   "revoke_agent",
   "mark_gold",
   "trial_prompt",
+  "save_validation_samples",
+  "remove_validation_sample",
+  "set_auto_classification",
   "hide_duplicate_reviews",
   "restore_hidden_reviews",
   "set_auto_annotation",
@@ -171,6 +175,30 @@ async function generatedPromptCommand(
     : saved;
 }
 
+type ValidationClaim = { done?: boolean; waiting?: boolean; run: JsonRecord; task?: {
+  resultId: string; token: string; modelId: string; promptBody: string; segments: string[]; skuCode: string; productName: string; brand: string;
+  imageUrl: string; imageContentSha256: string; imageCache: Parameters<typeof runVisionAnnotation>[0]["imageCache"];
+} };
+
+/** Claim one frozen sample, ask the model, and report it. Prices are ignored: only the subcategory is measured. */
+async function runNextValidation(principal: AppPrincipal, runId: string, signal?: AbortSignal) {
+  const claim = (await marketCommand<ValidationClaim & JsonRecord>(principal, { action: "claim_validation", runId }, signal)).data.result;
+  const { task } = claim;
+  if (!task) return claim;
+  const report: JsonRecord = { action: "complete_validation", runId, resultId: task.resultId, token: task.token };
+  let waiting = false;
+  try {
+    const prediction = await runVisionAnnotation({ ...task, principal });
+    Object.assign(report, { segment: prediction.segment, confidenceBps: prediction.confidenceBps, reason: prediction.reason });
+  } catch (error) {
+    const failure = annotationFailure(error);
+    waiting = failure.failureKind === "rate_limit";
+    Object.assign(report, { error: failure.failureMessage || "识别失败", rateLimited: waiting });
+  }
+  const completed = (await marketCommand<JsonRecord>(principal, report)).data.result;
+  return { ...completed, waiting };
+}
+
 /** One recognition with an unsaved prompt, to compare before activating it. Calls the model, stores nothing. */
 async function trialPrompt(principal: AppPrincipal, command: JsonRecord) {
   const segments = Array.isArray(command.segments) ? command.segments.filter((item): item is string => typeof item === "string" && Boolean(item.trim())) : [];
@@ -258,6 +286,12 @@ export async function POST(request: Request) {
       return Response.json(result.data, { status: result.status, headers: { "cache-control": "no-store", "x-market-data-revision": result.revision } });
     }
     if (action === "trial_prompt") return Response.json(await trialPrompt(principal, command), { headers: { "cache-control": "no-store" } });
+    if (action === "claim_validation" || action === "complete_validation") {
+      throw new PublicApiError(400, "invalid_request", "验证只能通过 run_validation_next 运行");
+    }
+    if (action === "run_validation_next") {
+      return Response.json({ ok: true, result: await runNextValidation(principal, text(command.runId), request.signal) }, { headers: { "cache-control": "no-store" } });
+    }
     const result = action === "run_next" || action === "run_batch"
       ? await runClaimedDjangoMarketVisionTask({
           principal,

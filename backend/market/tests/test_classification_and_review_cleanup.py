@@ -212,7 +212,7 @@ class ReviewPlanningAndCleanupTests(PlanningFixtures, TestCase):
             annotations.execute_annotation_command({"action": "activate_prompt", "promptId": bad["id"]}, PRINCIPAL)
         good = create("1. A：甲。\n2. B：乙。")
         self.assertEqual(good["issues"], [])
-        annotations.execute_annotation_command({"action": "activate_prompt", "promptId": good["id"]}, PRINCIPAL)
+        annotations.execute_annotation_command({"action": "activate_prompt", "promptId": good["id"], "explicitOverride": True, "reason": "管理员确认启用"}, PRINCIPAL)
         annotations.execute_annotation_command({"action": "rollback_prompt", "promptId": self.prompt.id}, PRINCIPAL)
         self.prompt.refresh_from_db()
         self.assertEqual(self.prompt.status, "active")

@@ -149,7 +149,7 @@ def revert_subcategory_backfill(payload: dict[str, object], principal: Principal
     """Blank again exactly the rows one backfill call filled, unless they were changed since."""
     if set(payload) != {"action", "auditId"} or not isinstance(payload["auditId"], str):
         raise _error("撤回补齐参数无效")
-    audit = MarketMasterAuditLog.objects.filter(entity_type=BACKFILL_AUDIT, action="backfill_ranking_subcategories",
+    audit = MarketMasterAuditLog.objects.filter(entity_type=BACKFILL_AUDIT, action__in=["backfill_ranking_subcategories", "auto_classify_market_skus"],
         id=payload["auditId"]).first() if re.fullmatch(r"[0-9a-f-]{36}", payload["auditId"]) else None
     if audit is None:
         raise _error("补齐记录不存在", code="not_found", status=404)

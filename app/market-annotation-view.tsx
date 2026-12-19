@@ -1,6 +1,7 @@
 "use client";
 
 import { useAiPageDetails } from "./ai-page-context-provider";
+import MarketValidationSamples from "./market-validation-samples";
 /* eslint-disable @next/next/no-img-element -- JD competitor images are external audited sources. */
 
 import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -25,11 +26,12 @@ type Model = { id: string; name: string; protocol: string; modelName: string };
 type Prompt = { id: string; category: string; version: number; parentId: string | null; source: string; status: string; segments: string[]; promptBody: string; changeNote: string; metrics: Record<string, unknown>; createdAt: string };
 type Job = { id: string; category: string; promptVersionId: string; executor: string; modelId: string | null; localModelName: string; status: string; totalCount: number; completedCount: number; failedCount: number; reviewedCount: number; committedCount: number; remainingInferenceCount: number; createdAt: string };
 type Item = { month?: string; scope?: string; id: string; candidateId: string; jobId: string; category: string; skuCode: string; productName: string; brand: string; sourceImageUrl: string; resolvedImageUrl: string; imageSource: string; status: string; classificationStatus?: string; priceStatus?: string; aiPriceType?: string; reviewedPriceType?: string; aiSegment: string; aiImagePriceCents: number | null; aiConfidenceBps: number | null; aiReason: string; modelInputBytes: number; imageLoadMs: number; imagePrepareMs: number; modelCallMs: number; totalInferenceMs: number; reviewedSegment: string; reviewedImagePriceCents: number | null; reviewPriceSource: "history_same_image" | "ai" | "manual"; reviewJobReady: boolean; reviewSegments: string[]; snapshotValid?: boolean; selected: boolean; version: number; errorMessage: string; createdAt: string };
-type ValidationRun = { id: string; category: string; candidatePromptId: string; baselinePromptId?: string; status: string; sampleCount: number; sampleHash: string; metrics: Record<string, unknown>; gate: { passed?: boolean; reasons?: string[] } };
+type ValidationRun = { id: string; category: string; candidatePromptId: string; baselinePromptId?: string; status: string; sampleCount: number; sampleHash: string; metrics: { accuracyBps?: number; correctCount?: number; perClass?: Array<{ label: string; total: number; correct: number }> }; gate: { passed?: boolean; reasons?: string[] } };
 type ValidationResult = { id: string; runId: string; status: string; skuCode: string; productName: string; goldSegment: string; predictedSegment: string; isCorrect: number; errorMessage: string };
 type AutoAnnotationRule = { category: string; enabled: boolean; modelId: string; updatedBy: string; updatedAt: string | null };
+type AutoClassificationRule = { category: string; enabled: boolean; eligible: boolean; effective: boolean; accuracyBps: number | null; updatedBy: string };
 type CloudRun = { jobId: string; controlVersion: string; state: "running" | "paused" | "completed"; runConcurrency: number; targetConcurrency: number; recovering: boolean; nextRunAt: string | null; lastFailureCode: string; lastFailureMessage: string; lastStartedAt: string | null; lastHeartbeatAt: string | null; completedAt: string | null; updatedAt: string };
-type Workspace = { categories: Array<{ value: string; count: number; candidateCount: number | null }>; reviewCategories: Array<{ value: string; jobCount: number; recordCount: number }>; taxonomy: Array<{ category: string; value: string }>; prompts: Prompt[]; jobs: Job[]; concurrencySettings: Array<{ category: string; executor: MarketAnnotationExecutor; concurrency: number; updatedBy: string; updatedAt: string }>; cloudRuns: CloudRun[]; autoAnnotation?: AutoAnnotationRule[]; items: Item[]; itemPagination: { page: number; pageSize: number; pageCount: number; total: number }; reviewSummary: { jobCount: number; recordCount: number; uniqueCandidateCount: number }; selection: { filteredReviewableCount: number | null; filteredSelectedCount: number | null; scopeSelectedCount: number | null; staleSelectedCount?: number | null; deferred?: boolean }; models: Model[]; textModels: Model[]; validationRuns: ValidationRun[]; validationResults: ValidationResult[]; agents: Array<{ id: string; name: string; status: string; lastSeenAt?: string; revokedAt?: string }>; error?: string };
+type Workspace = { categories: Array<{ value: string; count: number; candidateCount: number | null }>; reviewCategories: Array<{ value: string; jobCount: number; recordCount: number }>; taxonomy: Array<{ category: string; value: string }>; prompts: Prompt[]; jobs: Job[]; concurrencySettings: Array<{ category: string; executor: MarketAnnotationExecutor; concurrency: number; updatedBy: string; updatedAt: string }>; cloudRuns: CloudRun[]; autoClassification?: AutoClassificationRule[]; autoAnnotation?: AutoAnnotationRule[]; items: Item[]; itemPagination: { page: number; pageSize: number; pageCount: number; total: number }; reviewSummary: { jobCount: number; recordCount: number; uniqueCandidateCount: number }; selection: { filteredReviewableCount: number | null; filteredSelectedCount: number | null; scopeSelectedCount: number | null; staleSelectedCount?: number | null; deferred?: boolean }; models: Model[]; textModels: Model[]; validationRuns: ValidationRun[]; validationResults: ValidationResult[]; agents: Array<{ id: string; name: string; status: string; lastSeenAt?: string; revokedAt?: string }>; error?: string };
 type ReviewWorkspace = Pick<Workspace, "items" | "itemPagination" | "reviewSummary" | "selection"> & { error?: string };
 type CandidateCountsPayload = { categories: Array<{ value: string; candidateCount: number }>; error?: string };
 type CandidateCountsStatus = "idle" | "loading" | "ready" | "error";
@@ -174,8 +176,6 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
   const [detailError, setDetailError] = useState("");
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [reviewView, setReviewView] = useState<"list" | "gallery">("list");
-  const [sampleCount, setSampleCount] = useState(50);
-  const [seed, setSeed] = useState("market-annotation-v1");
   const [busy, setBusy] = useState("");
   const [savingConcurrencyKey, setSavingConcurrencyKey] = useState("");
   const [notice, setNotice] = useState("");
@@ -710,6 +710,11 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     if (!targetIds.length) throw new Error("当前页没有待保存的人工复核修改");
     await saveReviewGroups(targetIds); targetIds.forEach((id) => dirtyDraftIdsRef.current.delete(id)); await loadReview(); setNotice("人工复核已按任务分组保存");
   });
+  const setAutoClassification = (target: string, enabled: boolean) => act("auto-classification", async () => {
+    if (enabled && !window.confirm(`开启后，“${target}”新识别的分类会直接用于榜单，不再等人工确认。“其他”、把握低于 85% 和曾被驳回的仍需人工确认，价格始终由人工确认。确定开启吗？`)) return;
+    await post({ action: "set_auto_classification", category: target, enabled });
+    await load(jobId); setNotice(`${target}：分类自动生效已${enabled ? "开启" : "关闭"}`);
+  });
   const rejectItem = (item: Item, scope: "classification" | "price") => act("reject", async () => {
     if (!reviewScopeReady) throw new Error("筛选仍在刷新，请等待列表更新后再驳回");
     await post({ action: "reject_reviews", scope, items: [{ id: item.id, version: item.version }] });
@@ -764,19 +769,25 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
   });
   const testPrompt = (id = selectedPrompt?.id) => act("validation", async () => {
     if (!id) throw new Error("请选择 Prompt");
-    const run = await post({ action: "create_validation", promptId: id, modelId: visionModelId, sampleCount, seed });
+    const run = await post({ action: "create_validation", promptId: id, modelId: visionModelId });
     await pumpValidation(String(run?.id || ""));
   });
   const evolve = () => act("evolve", async () => {
     if (!selectedPrompt) throw new Error("请选择需要进化的 Prompt");
-    const result = await post({ action: "evolve_prompt", category, parentId: selectedPrompt.id, segments: segmentsText.split(/[\n,，]/).map((item) => item.trim()).filter(Boolean), textModelId, visionModelId, sampleCount, seed, changeNote });
-    const validation = result?.validation as Record<string, unknown> | undefined;
-    await pumpValidation(String(validation?.id || "")); setNotice("AI 已生成子版本并完成冻结验证");
+    const result = await post({ action: "evolve_prompt", category, parentId: selectedPrompt.id, segments: segmentsText.split(/[\n,，]/).map((item) => item.trim()).filter(Boolean), textModelId, changeNote });
+    const created = result?.prompt as { id?: string } | undefined;
+    await load(jobId); setPromptId(String(created?.id || "")); setNotice("AI 已生成子版本，请检查正文后再运行准确率验证");
   });
   const pumpValidation = async (runId: string) => {
     if (!runId) throw new Error("验证运行 ID 为空");
-    for (let index = 0; index < 1_100; index += 1) { const result = await post({ action: "run_validation_next", runId }); if (result?.done || result?.waiting) break; }
-    await load(jobId);
+    for (let index = 0; index < 1_100; index += 1) {
+      const result = await post({ action: "run_validation_next", runId });
+      const run = result?.run as { finishedCount?: number; sampleCount?: number } | undefined;
+      if (result?.done) break;
+      if (result?.waiting) { await load(jobId); setNotice(`验证已暂停：${run?.finishedCount ?? 0}/${run?.sampleCount ?? 0} 条已完成，请稍后再次点击“运行准确率验证”继续`); return; }
+      setNotice(`正在验证：${run?.finishedCount ?? 0}/${run?.sampleCount ?? 0} 条`);
+    }
+    await load(jobId); setNotice("准确率验证已完成，结果见右侧");
   };
   const activate = (item: Prompt, rollback = false) => act("activate", async () => {
     const latestRun = data?.validationRuns.find((run) => run.candidatePromptId === item.id);
@@ -786,7 +797,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
       ? "请输入回滚原因（至少6字）"
       : gatePassed
         ? "该版本已通过门禁，可留空直接激活"
-        : "该版本尚未通过冻结验证。管理员确认仍要启用时，必须保留至少6字的审计原因";
+        : "该版本还没有通过准确率验证。管理员确认仍要启用时，请填写至少6个字的原因";
     const entered = window.prompt(message, rollback ? "回滚到已验证的稳定版本" : gatePassed ? "" : "管理员人工确认启用首个版本");
     if (entered === null) return;
     const reason = entered.trim();
@@ -964,6 +975,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
         const draft = autoDrafts[target] ?? { enabled: rule?.enabled ?? false, modelId: rule?.modelId || visionModelId };
         const changed = draft.enabled !== (rule?.enabled ?? false) || draft.modelId !== (rule?.modelId || "");
         const modelKnown = data.models.some((model) => model.id === draft.modelId);
+        const autoClassification = (data.autoClassification ?? []).find((item) => item.category === target);
         return <div className="annotation-auto-row" key={target}>
           <strong>{target}</strong>
           <label><input type="checkbox" aria-label={`${target} 导入后自动识别`} checked={draft.enabled} disabled={!isAdmin || busy !== ""} onChange={(event) => setAutoDrafts((current) => ({ ...current, [target]: { ...draft, enabled: event.target.checked } }))} /> 自动识别</label>
@@ -973,6 +985,8 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
           </select>
           <button className="secondary-button" disabled={!isAdmin || busy !== "" || !changed} onClick={() => void saveAutoAnnotation(target, draft.enabled, draft.modelId)}>{busy === "auto-annotation" ? "保存中…" : "保存"}</button>
           {rule && <small>{rule.enabled ? "已开启" : "已关闭"} · {rule.updatedBy}</small>}
+          {autoClassification && <label title={autoClassification.eligible ? "分类达标的新识别结果直接生效；价格仍由人工确认" : "现用提示词的验证准确率达到 90% 后才能开启"}><input type="checkbox" aria-label={`${target} 分类自动生效`} checked={autoClassification.enabled} disabled={!isAdmin || busy !== "" || (!autoClassification.eligible && !autoClassification.enabled)} onChange={(event) => void setAutoClassification(target, event.target.checked)} /> 分类自动生效</label>}
+          {autoClassification && <small className={autoClassification.enabled && !autoClassification.effective ? "orange-text" : ""}>{autoClassification.enabled && !autoClassification.effective ? "提示词已更换或重新验证过，已暂停，请重新开启" : autoClassification.accuracyBps === null ? "准确率未达 90%" : `准确率 ${(autoClassification.accuracyBps / 100).toFixed(0)}%`}</small>}
         </div>;
       })}</div>
       {!category && !(data.autoAnnotation ?? []).length && <small>在上方选择三级类目后，可为该类目开启自动识别。</small>}
@@ -1062,10 +1076,10 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     <section className="annotation-two-column"><article className="panel annotation-prompt-card"><div className="section-header"><div><h3>3. Prompt 版本与自动进化</h3><p>正文与枚举始终明文可见；编辑只创建不可变子版本。未使用的草稿可以删除，激活及归档版本永久保留。</p></div></div>{error && <div className="market-feedback error" role="alert">{error}</div>}
       <div className="annotation-prompt-history">{data.prompts.filter((item) => !category || item.category === category).map((item) => <div key={item.id} className="annotation-prompt-version"><button className={`annotation-prompt-select ${selectedPrompt?.id === item.id ? "active" : ""}`} onClick={() => choosePrompt(item)}><strong>v{item.version} · {item.status}</strong><span>{item.source}</span><small>{item.id}</small></button>{isAdmin && item.status === "draft" && <button className="annotation-prompt-delete" disabled={busy !== ""} title={`删除 v${item.version} 草稿`} onClick={() => void deletePrompt(item)}>删除</button>}</div>)}</div>
       <label><span>细分品类枚举（由细分品类设置统一维护）</span><textarea value={segmentsText} readOnly /></label><label><span>Prompt 正文</span><textarea className="annotation-prompt-body" value={promptBody} onChange={(event) => setPromptBody(event.target.value)} placeholder="写明视觉分类规则、价格识别口径和严格 JSON 输出" /></label><label><span>版本说明</span><input value={changeNote} onChange={(event) => setChangeNote(event.target.value)} /></label>
-      <div className="annotation-form-row"><label><span>AI 文本模型</span><select value={textModelId} onChange={(event) => setTextModelId(event.target.value)}>{data.textModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label><label><span>抽样数</span><input type="number" min={1} max={500} value={sampleCount} onChange={(event) => setSampleCount(Number(event.target.value))} /></label><label><span>固定 seed</span><input value={seed} onChange={(event) => setSeed(event.target.value)} /></label></div>
-      <div className="annotation-actions"><button className="secondary-button" disabled={!canEdit || !category || busy !== ""} onClick={() => void savePrompt("manual")}>保存人工子版本</button><button className="secondary-button" disabled={!canEdit || !category || !textModelId || busy !== ""} onClick={() => void savePrompt("generate")}>AI 生成</button><button className="secondary-button" disabled={!canEdit || !category || !selectedPrompt || !textModelId || !visionModelId || busy !== ""} onClick={evolve}>AI 进化并测试</button><button className="secondary-button" disabled={!canEdit || !category || !selectedPrompt || !visionModelId || busy !== ""} onClick={() => void testPrompt()}>冻结抽样测试</button>{selectedPrompt?.status === "active" ? <button className="primary-button" disabled>当前激活版本</button> : selectedPrompt && <button className="primary-button" disabled={!isAdmin || busy !== ""} onClick={() => void activate(selectedPrompt, selectedPrompt.status === "archived")}>{selectedPrompt.status === "archived" ? "回滚到此版" : "激活此版"}</button>}</div>
+      <div className="annotation-form-row"><label><span>AI 文本模型</span><select value={textModelId} onChange={(event) => setTextModelId(event.target.value)}>{data.textModels.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></label></div>
+      <div className="annotation-actions"><button className="secondary-button" disabled={!canEdit || !category || busy !== ""} onClick={() => void savePrompt("manual")}>保存人工子版本</button><button className="secondary-button" disabled={!canEdit || !category || !textModelId || busy !== ""} onClick={() => void savePrompt("generate")}>AI 生成</button><button className="secondary-button" disabled={!canEdit || !category || !selectedPrompt || !textModelId || busy !== ""} onClick={evolve}>AI 改进提示词</button><button className="secondary-button" disabled={!canEdit || !category || !selectedPrompt || !visionModelId || busy !== ""} onClick={() => void testPrompt()}>运行准确率验证</button>{selectedPrompt?.status === "active" ? <button className="primary-button" disabled>当前激活版本</button> : selectedPrompt && <button className="primary-button" disabled={!isAdmin || busy !== ""} onClick={() => void activate(selectedPrompt, selectedPrompt.status === "archived")}>{selectedPrompt.status === "archived" ? "回滚到此版" : "激活此版"}</button>}</div>
     </article>
-    <article className="panel annotation-validation-card"><div className="section-header"><div><h3>冻结抽样验证</h3><p>默认 50 条，按品类分层并以 seed+hash 冻结；逐条错例永久保留。</p></div></div>{currentRun ? <><div className="annotation-validation-summary"><strong>{currentRun.status}</strong><span>{currentRun.sampleCount} 条 · hash {currentRun.sampleHash?.slice(0, 12)}</span><em className={currentRun.gate?.passed ? "green-text" : "orange-text"}>{currentRun.gate?.passed ? "门禁通过" : (currentRun.gate?.reasons || []).join("；") || "待完成"}</em></div><div className="annotation-validation-errors">{currentResults.filter((item) => !item.isCorrect || item.errorMessage).slice(0, 80).map((item) => <div key={item.id}><strong>{item.skuCode} · {item.goldSegment} → {item.predictedSegment || "失败"}</strong><small>{item.productName}</small><span>{item.errorMessage}</span></div>)}</div></> : <p className="soft-text">尚无冻结验证运行。</p>}</article>
+    <article className="panel annotation-validation-card"><div className="section-header"><div><h3>准确率验证</h3><p>用你确认过的图片检查提示词，只算细分品类。至少 50 条；达到 80% 才能直接启用，达到 90% 才能开启分类自动生效。</p></div></div><MarketValidationSamples category={category} isAdmin={isAdmin} disabled={busy !== ""} post={post} />{currentRun ? <><div className="annotation-validation-summary"><strong>{currentRun.status === "completed" ? `准确率 ${((currentRun.metrics?.accuracyBps ?? 0) / 100).toFixed(0)}%` : "验证中"}</strong><span>{currentRun.category} · {currentRun.sampleCount} 条 · v{data.prompts.find((item) => item.id === currentRun.candidatePromptId)?.version ?? "—"}</span><em className={currentRun.gate?.passed ? "green-text" : "orange-text"}>{currentRun.gate?.passed ? "可以启用" : (currentRun.gate?.reasons || []).join("；") || "待完成"}</em></div><div className="annotation-validation-errors">{currentResults.filter((item) => !item.isCorrect || item.errorMessage).slice(0, 80).map((item) => <div key={item.id}><strong>{item.skuCode} · {item.goldSegment} → {item.predictedSegment || "失败"}</strong><small>{item.productName}</small><span>{item.errorMessage}</span></div>)}</div></> : <p className="soft-text">还没有运行过准确率验证。</p>}</article>
     </section>
 
     <details className="panel annotation-agent-card" open={data.agents.length > 0 || undefined}><summary>4. 本地 Ollama 容灾 runner{data.agents.length ? `（${data.agents.length} 个）` : "（未登记，点击展开）"}</summary><div className="section-header"><div><p>云端模型任务由后台定时接管，关闭浏览器可继续；本机部署需要电脑和运营系统保持运行。本机 runner 只用于 Ollama 等 localhost 模型，通过一次性 token 主动领取带租约的任务。</p></div>{isAdmin && <button className="secondary-button" onClick={createAgent}>创建 agent</button>}</div>{agentToken && <div className="annotation-token"><strong>仅显示一次</strong><code>{agentToken}</code></div>}<pre>TERUISI_SITE_URL=https://你的站点{`\n`}TERUISI_ANNOTATION_AGENT_TOKEN=创建时的一次性token{`\n`}OLLAMA_BASE_URL=http://127.0.0.1:11434{`\n`}npm run market:annotation-agent</pre><div className="annotation-agent-list">{data.agents.map((agent) => <div key={agent.id}><strong>{agent.name}</strong><span>{agent.status} · 最近心跳 {agent.lastSeenAt || "从未"}</span>{isAdmin && agent.status === "enabled" && <button className="row-action danger" onClick={() => void act("revoke", async () => { await post({ action: "revoke_agent", agentId: agent.id }); await load(jobId); })}>撤销</button>}</div>)}</div></details>

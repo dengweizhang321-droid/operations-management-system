@@ -1358,6 +1358,15 @@ table th[data-column-filter-active="true"]::after { content: "●"; border-color
 .annotation-reject > summary:focus-visible,
 .annotation-agent-card > summary:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
 .annotation-reject > div { display: grid; gap: 6px; margin-top: 6px; }
+.annotation-auto-list { display: grid; gap: 8px; padding: 0 20px 14px; }
+.annotation-auto-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.annotation-validation-samples summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.annotation-validation-samples summary:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.annotation-sample-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin: 10px 0; }
+.annotation-sample-grid article { display: grid; align-content: start; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.annotation-sample-grid img { width: 100%; aspect-ratio: 1; object-fit: contain; }
+.annotation-sample-grid small { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.annotation-sample-grid select { width: 100%; min-height: 34px; }
 .annotation-agent-card > summary { cursor: pointer; font-weight: 600; }
 .annotation-review-table td > strong,
 .annotation-review-table td > small,

@@ -113,7 +113,9 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
       if (added.length) await call("master", { action: "save_subcategory_settings", category: prompt.category, renames: [], additions: prompt.segments });
       const created = await call("annotations", { action: "create_prompt", category: prompt.category, segments: prompt.segments,
         promptBody: prompt.promptBody, parentId: active?.id ?? "", source: "manual", changeNote: prompt.changeNote });
-      await call("annotations", { action: "activate_prompt", promptId: String(created.id), reason: prompt.changeNote });
+      await call("annotations", { action: "activate_prompt", promptId: String(created.id),
+        // Run only after the user has approved the trial; later versions go through the accuracy check instead.
+        explicitOverride: true, reason: `用户确认启用：${prompt.changeNote}` });
     }
   } else if (mode === "trial" && all("--category").length && one("--model")) {
     for (const prompt of await reviewedPrompts()) {

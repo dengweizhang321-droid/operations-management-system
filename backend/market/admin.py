@@ -16,7 +16,7 @@ from sales.auth import Principal
 from .classification import backfill_ranking_subcategories, revert_subcategory_backfill
 from .errors import MarketApiError
 from .models import (
-    AUTO_ANNOTATION_RULE_KIND,
+    AUTOMATION_RULE_KINDS,
     MarketAnnotationPromptVersion,
     MarketAnnotationItem,
     MarketAnnotationJob,
@@ -372,7 +372,7 @@ def _mapping_items() -> list[dict[str, object]]:
             "createdAt": iso(item.created_at),
             "updatedAt": iso(item.updated_at),
         }
-        for item in MarketMasterMappingRule.objects.exclude(kind=AUTO_ANNOTATION_RULE_KIND).order_by("kind", "category", "source_value")[:500]
+        for item in MarketMasterMappingRule.objects.exclude(kind__in=AUTOMATION_RULE_KINDS).order_by("kind", "category", "source_value")[:500]
     ]
 
 
@@ -793,7 +793,7 @@ def _upsert_mapping(payload: dict[str, object], principal: Principal) -> dict[st
         raise _error("映射规则类型或状态无效")
     identifier = _text(payload.get("id", ""), "id", 128) or f"market-mapping-{uuid.uuid4()}"
     before = MarketMasterMappingRule.objects.filter(id=identifier).values().first() or {}
-    if before.get("kind") == AUTO_ANNOTATION_RULE_KIND:
+    if before.get("kind") in AUTOMATION_RULE_KINDS:
         raise _error("该规则属于自动识别设置，不能作为映射规则修改", code="version_conflict", status=409)
     rule, _ = MarketMasterMappingRule.objects.update_or_create(
         id=identifier,
@@ -818,7 +818,7 @@ def _apply_mappings(payload: dict[str, object], principal: Principal) -> dict[st
     category = _text(payload.get("category", ""), "category", 200)
     rules = MarketMasterMappingRule.objects.filter(
         status="published", effective_from__lte=timezone.localdate().isoformat(),
-    ).exclude(kind=AUTO_ANNOTATION_RULE_KIND)
+    ).exclude(kind__in=AUTOMATION_RULE_KINDS)
     if category:
         rules = rules.filter(Q(category="") | Q(category=category))
     changed = 0

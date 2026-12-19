@@ -452,8 +452,10 @@ class MarketPriceBandItem(models.Model):
 
 
 # Per-category automatic recognition settings reuse this table (no schema of their own).
-# They are not mapping rules: every mapping reader must exclude this kind.
+# They are not mapping rules: every mapping reader must exclude these kinds.
 AUTO_ANNOTATION_RULE_KIND = "auto_annotation"
+AUTO_CLASSIFICATION_RULE_KIND = "auto_classification"
+AUTOMATION_RULE_KINDS = (AUTO_ANNOTATION_RULE_KIND, AUTO_CLASSIFICATION_RULE_KIND)
 
 
 class MarketMasterMappingRule(models.Model):

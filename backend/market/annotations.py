@@ -21,8 +21,11 @@ from sales.auth import Principal
 
 from .annotation_runtime import FAILURE_MESSAGES, blocked_until, record_failure, record_success, record_unknown_expirations, retry_snapshot
 from . import annotation_activity
+from .annotation_auto_classify import AUTO_CLASSIFIED, apply_auto_classification, auto_classification_rules, set_auto_classification
 from .annotation_cleanup import close_committed_copies, hide_duplicate_reviews, restore_hidden_reviews
 from .annotation_prompt_rules import prompt_issues
+from .annotation_validation import (claim_validation, complete_validation, create_validation, passed_run, remove_validation_sample,
+    save_validation_samples, validation_samples)
 from .annotation_rejection import reject_reviews
 from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_PRICE, MODEL_REUSE_SIMILAR, build_job_items,
     previous_image_result, record_human_reviews,
@@ -684,6 +687,8 @@ def _refresh_job(job_id: str) -> MarketAnnotationJob:
     job = _summarize_job(job)
     if job.status in {"review_ready", "committed"}:
         job.completed_at = job.completed_at or timezone.now()
+        if job.status == "review_ready" and old_status != "review_ready":
+            apply_auto_classification(job)
         runs = MarketAnnotationCloudRun.objects.select_for_update().filter(job_id=job_id)
         for run in runs:
             complete = not (run.state == "paused" and run.last_failure_code == "inference_result_unknown")
@@ -889,7 +894,7 @@ def _filter_review_items(query, params: dict[str, object]):
 
 
 # Markers of items whose subcategory was already confirmed before this recognition.
-FIXED_CLASSIFICATION_MARKERS = ["history_same_sku_segment", "history_same_image", MODEL_REUSE_PRICE]
+FIXED_CLASSIFICATION_MARKERS = ["history_same_sku_segment", "history_same_image", MODEL_REUSE_PRICE, AUTO_CLASSIFIED]
 DOUBTFUL_CONFIDENCE_BPS = 8_500
 
 
@@ -1087,6 +1092,7 @@ def annotation_workspace(params: dict[str, object], principal: Principal, *, can
         "concurrencySettings": settings,
         "cloudRuns": cloud_runs,
         "autoAnnotation": auto_annotation_rules(),
+        "autoClassification": auto_classification_rules(),
         **review,
         "models": [],
         "textModels": [],
@@ -1167,6 +1173,8 @@ def execute_annotation_query(payload: dict[str, object], principal: Principal) -
         return {"catalog": _catalog(params)}
     if view == "review":
         return _review(params, defer_selection=params.get("deferSelectionCounts") is True)
+    if view == "validation_samples":
+        return validation_samples({"category": params.get("itemCategory", "")})
     if view == "review_selection_counts":
         return _review_selection_counts(params)
     if view in {"workspace", "workspace_fast"}:
@@ -1305,6 +1313,8 @@ def _create_job(payload: dict[str, object], principal: Principal, *, owner_email
     MarketAnnotationItem.objects.bulk_create(items, batch_size=500)
     _record_recognition_modes(items, prompt, principal)
     _publish_model_reuse_snapshots([*items, *carried], prompt)
+    if not runnable:
+        apply_auto_classification(job)
     if executor == "cloud":
         MarketAnnotationCloudRun.objects.create(job_id=job.id, state="paused" if runnable else "completed",
             completed_at=None if runnable else job.completed_at, retry_state_json={})
@@ -2368,6 +2378,8 @@ def _activate_prompt(payload: dict[str, object], principal: Principal, *, rollba
     issues = [] if rollback else prompt_issues(prompt.prompt_body, prompt.segments_json)
     if issues:
         raise _error("Prompt 未通过启用检查：" + "；".join(issues), code="version_conflict", status=409)
+    if not rollback and passed_run(prompt.id) is None and (payload.get("explicitOverride") is not True or len(reason) < 6):
+        raise _error("该版本还没有通过准确率验证；管理员确认仍要启用时，须填写至少 6 个字的原因", code="version_conflict", status=409)
     with transaction.atomic():
         MarketAnnotationPromptVersion.objects.filter(category=prompt.category, status="active").update(status="archived")
         prompt.status = "active"
@@ -2492,6 +2504,18 @@ def execute_annotation_command(payload: dict[str, object], principal: Principal)
             _advance_control_version(run)
             run.save(update_fields=["retry_state_json", "updated_at"])
         return {"ok": True, "jobId": job.id}
+    if action == "save_validation_samples":
+        return save_validation_samples(payload, principal)
+    if action == "remove_validation_sample":
+        return remove_validation_sample(payload, principal)
+    if action == "create_validation":
+        return create_validation(payload, principal)
+    if action == "claim_validation":
+        return claim_validation(payload, principal)
+    if action == "complete_validation":
+        return complete_validation(payload, principal)
+    if action == "set_auto_classification":
+        return set_auto_classification(payload, principal)
     if action == "mark_gold":
         ids = _texts(payload.get("annotationIds"), "annotationIds", 500)
         created = 0
@@ -2518,6 +2542,6 @@ def execute_annotation_command(payload: dict[str, object], principal: Principal)
     if action == "revoke_agent":
         changed = MarketAnnotationLocalAgent.objects.filter(id=_text(payload.get("agentId"), "agentId", 128, required=True), status="enabled").update(status="revoked", revoked_at=timezone.now())
         return {"ok": True, "revoked": bool(changed)}
-    if action in {"generate_prompt", "evolve_prompt", "create_validation", "run_validation_next", "rebuild_stale_selected", "rebuild_stale_item"}:
+    if action in {"generate_prompt", "evolve_prompt", "run_validation_next", "rebuild_stale_selected", "rebuild_stale_item"}:
         raise _error("该 AI 操作必须使用市场任务 claim/complete 契约", code="version_conflict", status=409)
     raise _error("不支持的标注操作")

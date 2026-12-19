@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from sales.auth import Principal
 
+from .annotation_auto_classify import withdraw_auto_classification
 from .annotation_cleanup import OPEN_STATUSES, _lock_jobs, _refresh_counts
 from .annotation_planning import IMAGE_FIELDS, _key, _predicate
 from .errors import MarketApiError
@@ -55,6 +56,7 @@ def reject_reviews(payload: dict[str, object], principal: Principal) -> dict[str
                "version": F("version") + 1, "updated_at": now, "error_message": ""}
     if payload["scope"] == "classification":
         changes["reviewed_segment"] = ""
+        withdraw_auto_classification(items)
     sibling_ids = list(siblings.values_list("id", flat=True))
     MarketAnnotationItem.objects.filter(id__in=versions).update(**changes)
     # Any other open copy of this image carries the same wrong result.
