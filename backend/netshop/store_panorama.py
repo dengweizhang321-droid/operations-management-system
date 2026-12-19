@@ -832,9 +832,11 @@ def read_store_panorama(principal, params: QueryDict):
                 "尚未接线的所属consumer不代表业务零值或无记录，不执行导入或工作流补跑",
             ],
         }
+        raw_outlet = spec["outlets"][0]
+        plain_shop_name = raw_outlet.split("\x1f", 1)[1] if "\x1f" in raw_outlet else raw_outlet
         shop_insights = _read_shop_insights(
             spec["platforms"][0],
-            spec["outlets"][0],
+            plain_shop_name,
             context["periods"],
         )
         if shop_insights is not None:
