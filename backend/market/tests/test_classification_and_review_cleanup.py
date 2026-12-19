@@ -220,3 +220,37 @@ class ReviewPlanningAndCleanupTests(PlanningFixtures, TestCase):
     def test_the_reviewed_prompts_pass_the_activation_check(self):
         for prompt in json.loads((Path(__file__).resolve().parents[3] / "docs/market-prompt-rules-20261220/prompts.json").read_text("utf-8")):
             self.assertEqual(prompt_issues(prompt["promptBody"], prompt["segments"]), [], prompt["category"])
+
+    def test_queues_never_overlap_and_leave_settled_rows_out(self):
+        row = self.candidate()
+        expected = {
+            "price": dict(price_type="到手价", reviewed_image_price_cents=100, reviewed_by="model_same_image_price"),
+            "classification": dict(price_type="明确无标价"),
+            "doubt": dict(price_type="无法判断", reviewed_by="model_same_image_price"),
+            "settled": dict(price_type="起售价", reviewed_by="model_same_image_price"),
+            "unsure": dict(price_type="到手价", reviewed_image_price_cents=100),
+        }
+        for month, (ident, values) in enumerate(expected.items(), 1):
+            self.review(ident, row, month=f"2026-0{month}", **values)
+        MarketAnnotationItem.objects.filter(id="unsure").update(ai_confidence_bps=6000)
+        listed = {queue: {item["id"] for item in annotations._review({"aggregateJobs": True, "reviewQueue": queue})["items"]}
+                  for queue in ("price", "classification", "doubt")}
+        self.assertEqual(listed, {"price": {"price"}, "classification": {"classification"}, "doubt": {"doubt", "unsure"}})
+        counts = annotations._review_selection_counts({"aggregateJobs": True, "reviewQueue": "price"})["queues"]
+        self.assertEqual(counts, {"price": 1, "classification": 1, "doubt": 2})
+        # Saving a doubtful price sends it to the price list.
+        MarketAnnotationItem.objects.filter(id="unsure").update(reviewed_by=PRINCIPAL.email)
+        self.assertEqual(annotations._review_selection_counts({"aggregateJobs": True})["queues"]["price"], 2)
+        self.assertEqual(annotations._review({"aggregateJobs": True, "priceTypes": ["起售价"], "itemQuery": row.sku_code})["itemPagination"]["total"], 1)
+
+    def test_commit_uses_the_edited_price_type_and_closes_older_copies(self):
+        row = self.candidate()
+        item, copy = self.review("kept", row), self.review("older", row, segment="B")
+        annotations.execute_annotation_command({"action": "review", "jobId": item.job_id, "updates": [{"id": item.id, "version": 0,
+            "segment": "A", "imagePriceCents": 129900, "priceType": "到手价", "selected": True}]}, PRINCIPAL)
+        done = annotations.execute_annotation_command({"action": "commit_selected", "aggregateJobs": True,
+            "categories": [self.prompt.category], "idempotencyKey": "k"}, PRINCIPAL)
+        self.assertEqual(done["committed"], 1)
+        self.assertEqual(MarketPriceSnapshot.objects.get().confirmed_market_price_cents, 129900)
+        copy.refresh_from_db()
+        self.assertEqual(copy.status, "superseded")

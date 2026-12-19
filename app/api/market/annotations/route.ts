@@ -70,6 +70,9 @@ function annotationParams(params: URLSearchParams): JsonRecord {
       .filter((value) => value === "pending" || value === "committed"),
     recognitionSources: params.getAll("recognitionSource")
       .filter((value) => value === "ai" || value === "non_ai"),
+    reviewQueue: params.get("reviewQueue")?.trim() ?? "",
+    priceTypes: params.getAll("priceType"),
+    itemQuery: params.get("itemQuery")?.trim() ?? "",
     includeCatalog: params.get("includeCatalog") === "1",
     deferSelectionCounts: params.get("deferSelectionCounts") === "1",
   };

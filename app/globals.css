@@ -1343,12 +1343,22 @@ table th[data-column-filter-active="true"]::after { content: "●"; border-color
 }
 .annotation-review-table th:nth-child(1) { width: 3%; }
 .annotation-review-table th:nth-child(2) { width: 8%; }
-.annotation-review-table th:nth-child(3) { width: 20%; }
-.annotation-review-table th:nth-child(4) { width: 13%; }
-.annotation-review-table th:nth-child(5) { width: 18%; }
-.annotation-review-table th:nth-child(6) { width: 14%; }
+.annotation-review-table th:nth-child(3) { width: 18%; }
+.annotation-review-table th:nth-child(4) { width: 21%; }
+.annotation-review-table th:nth-child(5) { width: 12%; }
+.annotation-review-table th:nth-child(6) { width: 10%; }
 .annotation-review-table th:nth-child(7) { width: 11%; }
-.annotation-review-table th:nth-child(8) { width: 13%; }
+.annotation-review-table th:nth-child(8) { width: 10%; }
+.annotation-review-table th:nth-child(9) { width: 7%; }
+.annotation-queue-switch { flex-wrap: wrap; margin-bottom: 4px; }
+.annotation-review-search label { display: grid; gap: 4px; }
+.annotation-review-search span { color: var(--ink-2); font-size: 12px; }
+.annotation-review-search input { min-height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); }
+.annotation-reject > summary { cursor: pointer; color: var(--color-brand); }
+.annotation-reject > summary:focus-visible,
+.annotation-agent-card > summary:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.annotation-reject > div { display: grid; gap: 6px; margin-top: 6px; }
+.annotation-agent-card > summary { cursor: pointer; font-weight: 600; }
 .annotation-review-table td > strong,
 .annotation-review-table td > small,
 .annotation-review-table td > code,
