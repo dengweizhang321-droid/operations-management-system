@@ -21,8 +21,10 @@ from sales.auth import Principal
 
 from .annotation_runtime import FAILURE_MESSAGES, blocked_until, record_failure, record_success, record_unknown_expirations, retry_snapshot
 from . import annotation_activity
-from .annotation_cleanup import hide_duplicate_reviews, restore_hidden_reviews
-from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_SIMILAR, build_job_items,
+from .annotation_cleanup import close_committed_copies, hide_duplicate_reviews, restore_hidden_reviews
+from .annotation_prompt_rules import prompt_issues
+from .annotation_rejection import reject_reviews
+from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_PRICE, MODEL_REUSE_SIMILAR, build_job_items,
     previous_image_result, record_human_reviews,
     record_selected_reviews)
 from teruisi_backend.automation_drain import AdmissionClosed, deployed_runtime, read_gate
@@ -232,6 +234,7 @@ def _item_value(row: MarketAnnotationItem, segments=None) -> dict[str, object]:
         "category": row.category,
         "skuCode": row.sku_code,
         "rankingDimension": row.ranking_dimension,
+        "scope": row.scope,
         "month": row.month,
         "imageContentSha256": row.image_content_sha256,
         "productName": row.product_name,
@@ -863,12 +866,52 @@ def _filter_review_items(query, params: dict[str, object]):
         query = query.filter(status="committed")
     elif storage == ["pending"]:
         query = query.exclude(status="committed")
+    queue = _text(params.get("reviewQueue", ""), "reviewQueue", 32)
+    if queue:
+        conditions = _review_queues()
+        if queue not in conditions:
+            raise _error("复核队列无效")
+        query = query.filter(conditions[queue])
+    price_types = _texts(params.get("priceTypes"), "priceTypes")
+    if price_types:
+        if not set(price_types) <= VALID_PRICE_TYPES:
+            raise _error("价格类型筛选无效")
+        query = query.filter(Q(reviewed_price_type__in=price_types) | Q(reviewed_price_type="", ai_price_type__in=price_types))
+    text = _text(params.get("itemQuery", ""), "itemQuery", 120)
+    if text:
+        query = query.filter(Q(sku_code=text) | Q(product_name__icontains=text))
     recognition = _texts(params.get("recognitionSources"), "recognitionSources")
     if recognition == ["ai"]:
         query = query.exclude(ai_segment="", ai_image_price_cents__isnull=True, ai_confidence_bps__isnull=True, ai_reason="")
     elif recognition == ["non_ai"]:
         query = query.filter(ai_segment="", ai_image_price_cents__isnull=True, ai_confidence_bps__isnull=True, ai_reason="")
     return query
+
+
+# Markers of items whose subcategory was already confirmed before this recognition.
+FIXED_CLASSIFICATION_MARKERS = ["history_same_sku_segment", "history_same_image", MODEL_REUSE_PRICE]
+DOUBTFUL_CONFIDENCE_BPS = 8_500
+
+
+def _review_queues() -> dict[str, Q]:
+    """What a person still has to decide, in three lists that never overlap.
+
+    Open reviews outside all three need no decision: the subcategory is confirmed and the image
+    holds no price that could become official.
+    """
+    open_review = Q(status__in=["review_pending", "approved"])
+    undecided = ~Q(reviewed_by__in=FIXED_CLASSIFICATION_MARKERS)
+    other = Q(reviewed_segment="其他") | Q(reviewed_segment="", ai_segment="其他")
+    unclear = Q(reviewed_price_type="无法判断") | Q(reviewed_price_type="", ai_price_type="无法判断")
+    formal = Q(reviewed_price_type__in=FORMAL_PRICE_TYPES, reviewed_image_price_cents__isnull=False)
+    doubtful = unclear | (undecided & other) | ((undecided | formal) & Q(ai_confidence_bps__lt=DOUBTFUL_CONFIDENCE_BPS))
+    # Once a person saved the row it is no longer in doubt, whatever the model's confidence was.
+    doubtful &= ~Q(reviewed_by__contains="@")
+    return {
+        "price": open_review & formal & ~doubtful,
+        "classification": open_review & undecided & ~formal & ~doubtful,
+        "doubt": open_review & doubtful,
+    }
 
 
 def _review_eligibility(scope_query, *, require_snapshot: bool = True):
@@ -902,7 +945,8 @@ def _review_eligibility(scope_query, *, require_snapshot: bool = True):
         eligible |= Q(category=category, job_id__in=job_ids) & (
             Q(reviewed_segment__in=segments) | Q(reviewed_segment="", ai_segment__in=segments)
         )
-    eligible &= Q(status__in=["review_pending", "approved", "rejected"])
+    # A rejected result waits for a new recognition; selecting a whole filter must never revive it.
+    eligible &= Q(status__in=["review_pending", "approved"])
     if require_snapshot:
         eligible &= Q(Exists(_matching_snapshot()))
     return eligible, contexts
@@ -923,7 +967,10 @@ def _review_selection_counts(params: dict[str, object]) -> dict[str, object]:
     scope_query = _review_scope(params)
     query = _filter_review_items(scope_query, params)
     eligibility, _contexts = _review_eligibility(scope_query)
-    return {"selection": {**_selection_counts(scope_query, query, eligibility), "deferred": False}}
+    # The tab counts follow every other filter, so they say what each tab would list.
+    unqueued = _filter_review_items(scope_query, {**params, "reviewQueue": "", "storageStatuses": [], "recognitionSources": []})
+    queues = unqueued.aggregate(**{name: Count("id", filter=condition) for name, condition in _review_queues().items()})
+    return {"selection": {**_selection_counts(scope_query, query, eligibility), "deferred": False}, "queues": queues}
 
 
 def _review(params: dict[str, object], *, defer_selection: bool = False) -> dict[str, object]:
@@ -1159,7 +1206,7 @@ def _create_prompt(payload: dict[str, object], principal: Principal) -> dict[str
     )
     MarketAnnotationPromptAudit.objects.create(id=f"market-prompt-audit-{uuid.uuid4()}", prompt_id=row.id, category=category, action="create", reason=row.change_note, actor=principal.email.lower())
     _audit(principal, "create_market_annotation_prompt", "market_annotation_prompt", row.id, {}, _prompt_value(row))
-    return _prompt_value(row)
+    return {**_prompt_value(row), "issues": prompt_issues(body, segments)}
 
 
 def auto_annotation_rules() -> list[dict[str, object]]:
@@ -2116,7 +2163,9 @@ def _update_review(payload: dict[str, object], principal: Principal) -> dict[str
             if price_type not in VALID_PRICE_TYPES:
                 raise _error("标注价格类型无效")
             item.reviewed_segment = segment
-            item.reviewed_image_price_cents = _integer(value.get("imagePriceCents"), "imagePriceCents", nullable=True)
+            item.reviewed_image_price_cents = _integer(value.get("imagePriceCents"), "imagePriceCents", nullable=True, minimum=0)
+            if price_type == "明确无标价" and item.reviewed_image_price_cents is not None:
+                raise _error("“明确无标价”不能同时填写价格，请修改价格类型或清空价格")
             item.reviewed_price_type = price_type
             item.reviewed_price_low_cents = _integer(value.get("priceLowCents", item.reviewed_price_low_cents), "priceLowCents", nullable=True)
             item.reviewed_price_high_cents = _integer(value.get("priceHighCents", item.reviewed_price_high_cents), "priceHighCents", nullable=True)
@@ -2139,7 +2188,7 @@ def _select_filtered(payload: dict[str, object], principal: Principal) -> dict[s
     # Queue completion also locks a job before its items; keep this order.
     list(MarketAnnotationJob.objects.select_for_update().filter(
         id__in=_filter_review_items(scope_query, payload).filter(
-            status__in=["review_pending", "approved", "rejected"]
+            status__in=["review_pending", "approved"]
         ).values("job_id")
     ).order_by("id").values_list("id", flat=True))
     eligibility, _contexts = _review_eligibility(scope_query, require_snapshot=selected)
@@ -2282,6 +2331,7 @@ def _commit(payload: dict[str, object], principal: Principal) -> dict[str, objec
                 request_digest=request_digest,
             )
             committed += 1
+        closed_jobs = close_committed_copies(items)
         skipped_stale = selected_query.exclude(Exists(_matching_snapshot())).count()
         if not committed and not skipped_stale:
             raise _error("没有可入库的已选候选项", code="version_conflict", status=409)
@@ -2297,7 +2347,7 @@ def _commit(payload: dict[str, object], principal: Principal) -> dict[str, objec
             batch_id=batch_id,
             request_digest=request_digest,
         )
-        for affected in sorted({item.job_id for item in items}):
+        for affected in sorted({item.job_id for item in items} | closed_jobs):
             _refresh_job(affected)
         _audit(principal, "commit_market_annotations", "market_annotation_commit", batch_id, {}, {"committed": committed, "skippedStaleCount": skipped_stale})
         if committed:
@@ -2314,6 +2364,10 @@ def _activate_prompt(payload: dict[str, object], principal: Principal, *, rollba
         raise _error("Prompt 不存在", code="not_found", status=404)
     if set(prompt.segments_json) != set(_taxonomy(prompt.category)) and _taxonomy(prompt.category):
         raise _error("Prompt 枚举与当前细分品类字典不一致", code="version_conflict", status=409)
+    # Returning to a version that already ran is the way back and stays possible.
+    issues = [] if rollback else prompt_issues(prompt.prompt_body, prompt.segments_json)
+    if issues:
+        raise _error("Prompt 未通过启用检查：" + "；".join(issues), code="version_conflict", status=409)
     with transaction.atomic():
         MarketAnnotationPromptVersion.objects.filter(category=prompt.category, status="active").update(status="archived")
         prompt.status = "active"
@@ -2404,6 +2458,8 @@ def execute_annotation_command(payload: dict[str, object], principal: Principal)
         return _update_review(payload, principal)
     if action == "select_filtered":
         return _select_filtered(payload, principal)
+    if action == "reject_reviews":
+        return reject_reviews(payload, principal)
     if action == "hide_duplicate_reviews":
         return hide_duplicate_reviews(payload, principal)
     if action == "restore_hidden_reviews":

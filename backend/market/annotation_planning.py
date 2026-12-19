@@ -231,6 +231,16 @@ def _previous_results(image_filter, prompt):
     return {_key(row, IMAGE_FIELDS): row for row in _latest(rows, IMAGE_FIELDS, "updated_at") if row.status != "rejected"}
 
 
+def _rejections(image_filter, prompt):
+    """Images whose latest result a person rejected, so they must be recognized again.
+
+    An empty reviewed_segment means the classification was rejected too, even a committed one.
+    """
+    rows = MarketAnnotationItem.objects.filter(image_filter, category=prompt.category,
+        status__in=MODEL_RESULT_STATUSES).exclude(image_content_sha256="")
+    return {_key(row, IMAGE_FIELDS): row for row in _latest(rows, IMAGE_FIELDS, "updated_at") if row.status == "rejected"}
+
+
 def _open_reviews(rows, prompt):
     """Latest still-open review of the exact same SKU, month and image in a job that still counts."""
     archived = MarketAnnotationJob.objects.filter(category=prompt.category, status__in=["deleted", "cancelled"])
@@ -260,7 +270,10 @@ def previous_image_result(item, prompt, fixed_segment, *, source_id=""):
     The caller compares both pictures; only a match may copy the result. A rejected
     latest result, an unusable segment or an unprovable no-price claim is never offered.
     source_id pins the item that was offered, so a newer row cannot swap the source.
+    An image recognized again after a rejection never falls back to a look-alike's old result.
     """
+    if _rejections(Q(**{field: getattr(item, field) for field in IMAGE_FIELDS}), prompt):
+        return None
     archived = MarketAnnotationJob.objects.filter(category=prompt.category, status__in=["deleted", "cancelled"])
     source = MarketAnnotationItem.objects.filter(**{field: getattr(item, field) for field in IDENTITY_FIELDS},
         status__in=MODEL_RESULT_STATUSES).exclude(ai_segment="").exclude(
@@ -307,7 +320,7 @@ def _bounded_context(rows, prompt):
     previous = _previous_results(image_filter, prompt)
     open_reviews = _open_reviews([(*_key(row), caches[row.image_url].content_sha256 if row.image_url in caches
         and caches[row.image_url].content_sha256 else row.image_content_sha256, row.month) for row in snapshots.values()], prompt)
-    return snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous, open_reviews
+    return snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous, open_reviews, _rejections(image_filter, prompt)
 
 
 def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
@@ -329,7 +342,7 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
     items = []
     model_any, model_full = _model_results(prompt, model_id, executor, local_model_name)
     while rows := list(islice(iterator, PLANNING_CHUNK_SIZE)):
-        snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous, open_reviews = _bounded_context(rows, prompt)
+        snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous, open_reviews, rejections = _bounded_context(rows, prompt)
         for row in rows:
             if len(items) >= limit:
                 return items
@@ -346,7 +359,8 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
             history_job = jobs.get(history.job_id) if history else None
             event = events.get(history.id) if history else None
             trusted_review = _trusted_review(history, history_job, event)
-            if annotation and annotation.segment in prompt.segments_json and snapshot.confirmed_market_price_cents is not None:
+            rejection = rejections.get(key)
+            if not rejection and annotation and annotation.segment in prompt.segments_json and snapshot.confirmed_market_price_cents is not None:
                 continue
             valid_segment = (annotation.segment if annotation and annotation.segment in prompt.segments_json
                 else history.reviewed_segment if history and (history.status == "committed" or trusted_review)
@@ -358,9 +372,15 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
             if trusted_review and history.reviewed_segment in prompt.segments_json:
                 if not annotation or _revision_time(history) >= _revision_time(annotation):
                     valid_segment = history.reviewed_segment
+            if rejection:
+                valid_segment = rejection.reviewed_segment if rejection.reviewed_segment in prompt.segments_json else ""
             waiting = open_reviews.get((*key, snapshot.month))
             waiting_segment = (waiting.reviewed_segment or waiting.ai_segment) if waiting else ""
-            if waiting_segment in prompt.segments_json and waiting_segment and valid_segment in {"", waiting_segment}:
+            # A different formal classification only outranks the open review when it was decided later:
+            # after a rejection the new result legitimately differs from the older formal one.
+            formal = annotation or fallback.get(_key(row))
+            if waiting_segment and waiting_segment in prompt.segments_json and (
+                    valid_segment in {"", waiting_segment} or formal is None or waiting.updated_at >= _revision_time(formal)):
                 continue
             settled = previous.get(key)
             if valid_segment and _settled_without_price(settled):
@@ -380,17 +400,17 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
                     or annotation.image_price_cents != history.reviewed_image_price_cents))
             formal_price = bool(history and history.status == "committed" and not newer_formal and history.reviewed_price_type in FORMAL_PRICE_TYPES
                 and history.reviewed_image_price_cents is not None)
-            reused = bool(valid_segment and history and (formal_price or no_price))
+            reused = bool(not rejection and valid_segment and history and (formal_price or no_price))
             # Same category, image, prompt and model already has a model result:
             # copy it instead of paying for the same recognition again. Otherwise the
             # same SKU with the same image reuses its latest result from any prompt or model.
             model_source = None
-            if not reused:
+            if not reused and not rejection:
                 model_source = (model_any if valid_segment else model_full).get((row.category, image_hash))
                 earlier = None if model_source else previous.get(key)
                 if earlier:
                     model_source = _SavedResult(earlier)
-            if failed and model_source is None and (not reused or not history.reviewed_at or failed.updated_at >= history.reviewed_at):
+            if failed and not (rejection and rejection.updated_at > failed.updated_at) and model_source is None and (not reused or not history.reviewed_at or failed.updated_at >= history.reviewed_at):
                 # A later untrusted/sentinel row must not reopen an exhausted
                 # identity. Only a resolved later result that needs no new model
                 # call can pass this fence.

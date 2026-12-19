@@ -95,10 +95,10 @@ class SystemKpiTests(TestCase):
         MarketAnnotationPromptVersion.objects.update(segments_json=[])
         self.assertEqual(system_kpis()['blockedRecognitionCount'],1)
 
-    def test_rejected_result_does_not_trigger_automatic_reinference(self):
+    def test_rejected_result_is_waiting_for_a_new_recognition(self):
         identity=self.identity('rejected');self.snapshot(identity)
-        self.result(identity,'rejected-result',status='rejected',ai_reason='needs manual correction')
-        self.assertEqual(system_kpis()['pendingAiCount'],0)
+        self.result(identity,'rejected-result',status='rejected',ai_reason='wrong')
+        self.assertEqual(system_kpis()['pendingAiCount'],1)
 
     def test_one_read_only_statement_for_many_identities(self):
         for i in range(40): self.snapshot(self.identity(f'scale-{i}'))

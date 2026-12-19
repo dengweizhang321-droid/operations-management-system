@@ -20,6 +20,7 @@ import {
 } from "@/lib/market/annotation-model";
 import { runClaimedDjangoMarketVisionTask } from "@/lib/market/django-annotation-runner";
 import { annotationControlCommand } from "@/lib/market/annotation-control-contract";
+import { runPromptTrial } from "@/lib/market/prompt-trial";
 
 type JsonRecord = Record<string, unknown>;
 const MARKET_ANNOTATION_BODY_BYTES_MAX = 256 * 1024;
@@ -34,6 +35,7 @@ const ADMIN_ACTIONS = new Set([
   "create_agent",
   "revoke_agent",
   "mark_gold",
+  "trial_prompt",
   "hide_duplicate_reviews",
   "restore_hidden_reviews",
   "set_auto_annotation",
@@ -68,6 +70,9 @@ function annotationParams(params: URLSearchParams): JsonRecord {
       .filter((value) => value === "pending" || value === "committed"),
     recognitionSources: params.getAll("recognitionSource")
       .filter((value) => value === "ai" || value === "non_ai"),
+    reviewQueue: params.get("reviewQueue")?.trim() ?? "",
+    priceTypes: params.getAll("priceType"),
+    itemQuery: params.get("itemQuery")?.trim() ?? "",
     includeCatalog: params.get("includeCatalog") === "1",
     deferSelectionCounts: params.get("deferSelectionCounts") === "1",
   };
@@ -140,8 +145,8 @@ async function generatedPromptCommand(
     parentBody = text(parent?.promptBody);
   }
   const instruction = mode === "evolve"
-    ? `你是视觉分类 Prompt 工程师。请仅根据通用品类规则改进下面的 Prompt，保持可审计、可复用，只输出完整新 Prompt 正文，不要代码围栏。不得请求、推断或复述冻结 holdout 的金标、预测或错误信息。\n三级类目：${category}\n固定枚举：${segments.join("、")}\n旧 Prompt：\n${parentBody}`
-    : `你是电商视觉分类 Prompt 工程师。为三级类目“${category}”编写完整 Prompt。固定枚举：${segments.join("、")}。要求结合商品名与京东大图判断、提取主图明确展示的人民币价格、输出严格 JSON，只输出 Prompt 正文。`;
+    ? `你是视觉分类 Prompt 工程师。请仅根据通用品类规则改进下面的 Prompt，保持可审计、可复用，只输出完整新 Prompt 正文，不要代码围栏，也不要写价格规则、输出格式、JSON 或占位符，这些由系统统一追加。不得请求、推断或复述冻结 holdout 的金标、预测或错误信息。\n三级类目：${category}\n固定枚举：${segments.join("、")}\n旧 Prompt：\n${parentBody}`
+    : `你是电商视觉分类 Prompt 工程师。为三级类目“${category}”编写完整 Prompt。固定枚举：${segments.join("、")}。要求：以京东主图中的商品本体为准，商品名只作辅助；按先后顺序编号，每条写成“编号. 品类：判据”，每个枚举都要有判据，先符合的优先。不要写价格规则、输出格式、JSON 或占位符，这些由系统统一追加。只输出 Prompt 正文。`;
   const promptBody = await runPromptTextCompletion(
     text(command.textModelId),
     instruction,
@@ -237,6 +242,7 @@ export async function POST(request: Request) {
       const result = await requestAnnotationControl<JsonRecord>(principal, control, false, { signal: request.signal });
       return Response.json(result.data, { status: result.status, headers: { "cache-control": "no-store", "x-market-data-revision": result.revision } });
     }
+    if (action === "trial_prompt") return Response.json(await runPromptTrial(principal, command), { headers: { "cache-control": "no-store" } });
     const result = action === "run_next" || action === "run_batch"
       ? await runClaimedDjangoMarketVisionTask({
           principal,

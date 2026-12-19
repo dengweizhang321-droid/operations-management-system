@@ -158,3 +158,25 @@ def restore_hidden_reviews(payload: dict[str, object], principal: Principal) -> 
             entity_type="market_annotation_duplicates", entity_id=run_id, after_json={"category": category, "restored": restored})
         bump_revision({"kind": "restore_hidden_reviews", "category": category, "runId": run_id, "restored": restored})
     return {"category": category, "runId": run_id, "restored": restored, "remaining": remaining}
+
+
+def close_committed_copies(items) -> set[str]:
+    """Open copies of the candidates just committed, in other tasks: committing one later would
+    put an older result back. Returns the tasks whose totals changed."""
+    keys = {tuple(getattr(item, field) for field in CANDIDATE_FIELDS): item.id for item in items if item.image_content_sha256}
+    if not keys:
+        return set()
+    groups: dict[tuple, list[str]] = {}
+    for key in keys:
+        groups.setdefault((key[0], key[1], key[2], key[4]), []).append(key[3])
+    copies: dict[str, str] = {}
+    for (category, scope, dimension, month), skus in groups.items():
+        rows = MarketAnnotationItem.objects.filter(
+            category=category, scope=scope, ranking_dimension=dimension, month=month, sku_code__in=skus, status__in=OPEN_STATUSES,
+        ).exclude(id__in=keys.values())
+        for row in rows.only("id", "job_id", *CANDIDATE_FIELDS):
+            if tuple(getattr(row, field) for field in CANDIDATE_FIELDS) in keys:
+                copies[row.id] = row.job_id
+    MarketAnnotationItem.objects.filter(id__in=copies).update(
+        status="superseded", selected=False, error_message="同一商品、月份和图片已入库，自动关闭")
+    return set(copies.values())

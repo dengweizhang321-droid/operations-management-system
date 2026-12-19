@@ -92,7 +92,7 @@ export async function runVisionAnnotation(input: {
     const fixedSegment = input.fixedSegment?.trim() ?? "";
     if (fixedSegment && !input.segments.includes(fixedSegment)) throw new Error("历史细分品类已失效，不能执行价格专用识别");
     const outputSegments = fixedSegment ? [fixedSegment] : input.segments;
-    const text = `${fixedSegment ? priceOnlyAnnotationPrompt(fixedSegment) : `${input.promptBody}\n\n允许的细分品类：${input.segments.join("、")}`}\nSKU：${input.skuCode}\n商品名称：${input.productName}\n品牌：${input.brand || "未知"}\n必须返回主图中清晰可见且可作为完整商品售价的价格（人民币元，可带两位小数；没有则 null）、价格类型、价格区间最低/最高值（同样使用人民币元）、0到1置信度和简短证据。忽略销量、优惠券面额、补贴金额、划线原价及赠品价格；分期每期金额、定金、起售价和最低规格价必须如实标记，不能冒充完整商品售价。价格类型只能是：标准售价、到手价、券后价、起售价、价格区间、定金、分期金额、最低规格价格、无法判断、明确无标价。只有图片清晰完整且确定没有商品标价时才能返回“明确无标价”，价格及区间必须为 null、置信度至少 0.9 并给出图像证据；看不清、遮挡或不能确定时返回“无法判断”。`;
+    const text = `${fixedSegment ? priceOnlyAnnotationPrompt(fixedSegment) : `${input.promptBody}\n\n允许的细分品类：${input.segments.join("、")}`}\nSKU：${input.skuCode}\n商品名称：${input.productName}\n品牌：${input.brand || "未知"}\n${ANNOTATION_PRICE_RULES}`;
     const modelCallStartedAt = performance.now();
     let raw: unknown;
     try {
@@ -117,6 +117,17 @@ export async function runVisionAnnotation(input: {
     throw new VisionAnnotationExecutionError(error instanceof Error ? error.message : "视觉识别失败", timing, error);
   }
 }
+
+/** The only price rules. Prompts describe subcategories and never repeat or change these. */
+export const ANNOTATION_PRICE_RULES = `必须返回主图中清晰可见且可作为完整商品售价的价格（人民币元，可带两位小数；没有则 null）、价格类型、价格区间最低/最高值（同样使用人民币元）、0到1置信度和简短证据。
+价格类型只能是：标准售价、到手价、券后价、起售价、价格区间、定金、分期金额、最低规格价格、无法判断、明确无标价。按下面的规则选择：
+- 金额后面带“起”的，如“到手价¥1999起”“特惠价¥3888起”，一律是起售价。
+- “预估到手价”“活动到手价”“到手价不高于”“到手价低至”后面只有一个金额且不带“起”的，是到手价。
+- 同时标出最低和最高两个金额的，是价格区间；注明是某个最小规格的，是最低规格价格；定金、每期金额分别是定金、分期金额。
+- 销量、优惠券面额、补贴、红包、立减金额、划线原价、赠品价格和商品名称里的数字都不是售价。图上只有这些时，按没有售价处理。
+- 图片清晰完整且没有售价的，是明确无标价，价格及区间必须为 null、置信度至少 0.9。图上没有价格文字时不要用“无法判断”。
+- 只有价格文字看不清、被遮挡或数字被隐去（如“¥3??0”）时，才是无法判断。
+证据写两句以内：先写归为该品类的依据，再照抄价格文字并说明位置；没有价格就写“图上没有售价”。`;
 
 export type VisionAnnotationTiming = {
   imageLoadMs: number;
@@ -355,7 +366,6 @@ function validateVisionOutput(raw: unknown, segments: readonly string[]) {
   if (typeof record.reason !== "string") throw visionFailure("视觉模型证据类型无效", "model_response", "reason_type");
   if (record.price_type === "明确无标价") {
     if ([record.image_price_yuan, record.price_low_yuan, record.price_high_yuan].some((price) => price !== null)) throw visionFailure("明确无标价缺少充分证据或价格不为空", "model_response", "no_price_not_null");
-    if (record.confidence < 0.9 || !record.reason.trim()) throw visionFailure("明确无标价缺少充分证据或价格不为空", "model_response", "no_price_evidence");
   }
 }
 

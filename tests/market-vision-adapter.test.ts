@@ -155,7 +155,15 @@ test("actual market adapter preserves null price and no-price evidence rules", a
   setup(openAi({ ...prediction, image_price_yuan: null, price_type: "明确无标价" }));
   assert.equal((await runVisionAnnotation(input)).imagePriceCents, null);
   setup(openAi({ ...prediction, image_price_yuan: null, price_type: "明确无标价", confidence: 0.5 }));
-  await assert.rejects(runVisionAnnotation(input), /充分证据/);
+  assert.equal((await runVisionAnnotation(input)).priceType, "无法判断");
+  setup(openAi({ ...prediction, image_price_yuan: 1999, price_type: "到手价", reason: "一体机。左下角印有“到手价¥1,999 起”" }));
+  const starting = await runVisionAnnotation(input);
+  assert.deepEqual([starting.priceType, starting.imagePriceCents], ["起售价", 199900]);
+  setup(openAi({ ...prediction, image_price_yuan: 2999, price_type: "到手价", reason: "到手价¥2999，另有补贴100元起" }));
+  assert.equal((await runVisionAnnotation(input)).priceType, "到手价");
+  setup(openAi({ ...prediction, image_price_yuan: 0, price_type: "标准售价" }));
+  const zero = await runVisionAnnotation(input);
+  assert.deepEqual([zero.priceType, zero.imagePriceCents], ["无法判断", null]);
 });
 
 test("model-response validation emits only fixed field codes without offending values", async () => {
@@ -170,7 +178,6 @@ test("model-response validation emits only fixed field codes without offending v
     [{ ...prediction, reason: {} }, "stop", "reason_type"],
     [{ ...prediction, extra: secretValue }, "stop", "schema_fields"],
     [{ ...prediction, price_type: "明确无标价" }, "stop", "no_price_not_null"],
-    [{ ...prediction, price_type: "明确无标价", image_price_yuan: null, confidence: 0.5 }, "stop", "no_price_evidence"],
     [prediction, "length", "output_truncated"],
     [prediction, secretValue, "finish_reason"],
     ["", "stop", "empty_response"],

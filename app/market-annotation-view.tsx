@@ -3,7 +3,7 @@
 import { useAiPageDetails } from "./ai-page-context-provider";
 /* eslint-disable @next/next/no-img-element -- JD competitor images are external audited sources. */
 
-import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   defaultMarketAnnotationConcurrency,
   MARKET_ANNOTATION_CONCURRENCY_LIMITS,
@@ -24,7 +24,7 @@ type CurrentUser = { email: string; role: "viewer" | "analyst" | "operator" | "a
 type Model = { id: string; name: string; protocol: string; modelName: string };
 type Prompt = { id: string; category: string; version: number; parentId: string | null; source: string; status: string; segments: string[]; promptBody: string; changeNote: string; metrics: Record<string, unknown>; createdAt: string };
 type Job = { id: string; category: string; promptVersionId: string; executor: string; modelId: string | null; localModelName: string; status: string; totalCount: number; completedCount: number; failedCount: number; reviewedCount: number; committedCount: number; remainingInferenceCount: number; createdAt: string };
-type Item = { id: string; candidateId: string; jobId: string; category: string; skuCode: string; productName: string; brand: string; sourceImageUrl: string; resolvedImageUrl: string; imageSource: string; status: string; classificationStatus?: string; priceStatus?: string; aiPriceType?: string; reviewedPriceType?: string; aiSegment: string; aiImagePriceCents: number | null; aiConfidenceBps: number | null; aiReason: string; modelInputBytes: number; imageLoadMs: number; imagePrepareMs: number; modelCallMs: number; totalInferenceMs: number; reviewedSegment: string; reviewedImagePriceCents: number | null; reviewPriceSource: "history_same_image" | "ai" | "manual"; reviewJobReady: boolean; reviewSegments: string[]; snapshotValid?: boolean; selected: boolean; version: number; errorMessage: string; createdAt: string };
+type Item = { month?: string; scope?: string; id: string; candidateId: string; jobId: string; category: string; skuCode: string; productName: string; brand: string; sourceImageUrl: string; resolvedImageUrl: string; imageSource: string; status: string; classificationStatus?: string; priceStatus?: string; aiPriceType?: string; reviewedPriceType?: string; aiSegment: string; aiImagePriceCents: number | null; aiConfidenceBps: number | null; aiReason: string; modelInputBytes: number; imageLoadMs: number; imagePrepareMs: number; modelCallMs: number; totalInferenceMs: number; reviewedSegment: string; reviewedImagePriceCents: number | null; reviewPriceSource: "history_same_image" | "ai" | "manual"; reviewJobReady: boolean; reviewSegments: string[]; snapshotValid?: boolean; selected: boolean; version: number; errorMessage: string; createdAt: string };
 type ValidationRun = { id: string; category: string; candidatePromptId: string; baselinePromptId?: string; status: string; sampleCount: number; sampleHash: string; metrics: Record<string, unknown>; gate: { passed?: boolean; reasons?: string[] } };
 type ValidationResult = { id: string; runId: string; status: string; skuCode: string; productName: string; goldSegment: string; predictedSegment: string; isCorrect: number; errorMessage: string };
 type AutoAnnotationRule = { category: string; enabled: boolean; modelId: string; updatedBy: string; updatedAt: string | null };
@@ -43,13 +43,37 @@ function handleRovingTabKey(event: KeyboardEvent<HTMLButtonElement>) {
 type QueueCounts = { pending: number; processing: number; completed: number; exception: number };
 type JobProgress = { legacyUnclassifiedUnits?: number; queues?: { A: QueueCounts; B: QueueCounts }; historyReusedUnits?: number; modelCompletedUnits?: number; newCompletedLastMinute?: number; legacyCompletedUnits?: number; job: Job; activeClaims: number; uniqueInferenceUnits: number; remainingInferenceUnits: number; cloudRun: CloudRun | null; performance: { measuredCount: number; averageImageLoadMs: number; averageImagePrepareMs: number; averageModelCallMs: number; averageTotalInferenceMs: number; averageModelInputBytes: number }; error?: string };
 type LightJobProgress = Pick<JobProgress, "job" | "activeClaims" | "cloudRun"> & { sampledAt: string };
-type Draft = { segment: string; price: string; selected: boolean; version: number };
+type Draft = { segment: string; price: string; priceType: string; selected: boolean; version: number };
 
 const LOAD_TIMEOUT_MS = 30_000;
-type SelectionCountsPayload = { selection: { filteredReviewableCount: number; filteredSelectedCount: number; scopeSelectedCount: number; staleSelectedCount: number } };
+type ReviewQueue = "price" | "classification" | "doubt" | "";
+/** Queue and free filters of the review list; every read, count and whole-filter selection carries the same ones. */
+type ReviewFocus = { reviewQueue: ReviewQueue; priceTypes: string[]; itemQuery: string };
+const reviewQueueTabs: Array<{ value: ReviewQueue; label: string; hint: string }> = [
+  { value: "price", label: "确认价格", hint: "图上有可以成为正式价的价格，请核对金额和价格类型。" },
+  { value: "classification", label: "确认分类", hint: "新识别的商品，图上没有可入库的正式价，只需核对细分品类。" },
+  { value: "doubt", label: "有疑问的", hint: "价格无法判断、新识别归为“其他”，或把握低于 85% 的记录。" },
+  { value: "", label: "全部", hint: "包含已入库、识别失败，以及分类已确认且没有正式价、不需要处理的记录。" },
+];
+const formalPriceTypes = ["到手价", "标准售价", "券后价"];
+const reviewPriceTypes = [...formalPriceTypes, "起售价", "最低规格价格", "价格区间", "定金", "分期金额", "明确无标价", "无法判断"];
+function appendReviewFocus(params: URLSearchParams, focus: ReviewFocus) {
+  if (focus.reviewQueue) params.set("reviewQueue", focus.reviewQueue);
+  focus.priceTypes.forEach((value) => params.append("priceType", value));
+  if (focus.itemQuery) params.set("itemQuery", focus.itemQuery);
+}
+/** What saving the current price and type will mean, so an amount is never dropped without a word. */
+function priceOutcome(draft: Draft | undefined) {
+  if (!draft) return { text: "", warn: false };
+  const formal = formalPriceTypes.includes(draft.priceType);
+  if (formal) return draft.price ? { text: "入库后成为正式价", warn: false } : { text: "还没有填写价格，入库后没有正式价", warn: true };
+  return draft.price ? { text: `“${draft.priceType}”入库后不会成为正式价；确认是完整售价时请改价格类型`, warn: true } : { text: "只入库分类", warn: false };
+}
+type SelectionCountsPayload = { queues?: Record<"price" | "classification" | "doubt", number>; selection: { filteredReviewableCount: number; filteredSelectedCount: number; scopeSelectedCount: number; staleSelectedCount: number } };
 /** Same filters as the list request; the heavy snapshot-dependent counts are read separately from the first screen. */
-function selectionCountsUrl(filters: { categories: string[]; segments: string[]; storageStatuses: string[]; recognitionSources: string[] }) {
+function selectionCountsUrl(filters: { categories: string[]; segments: string[]; storageStatuses: string[]; recognitionSources: string[] } & ReviewFocus) {
   const params = new URLSearchParams({ view: "review_selection_counts", aggregateJobs: "1" });
+  appendReviewFocus(params, filters);
   filters.categories.forEach((value) => params.append("itemCategory", value));
   filters.segments.forEach((value) => params.append("itemSegment", value));
   filters.storageStatuses.forEach((value) => params.append("storageStatus", value));
@@ -91,7 +115,7 @@ const annotationResultMessage = (item: Pick<Item, "aiReason" | "errorMessage" | 
 const annotationTimingMessage = (item: Pick<Item, "totalInferenceMs" | "modelCallMs" | "imageLoadMs" | "imagePrepareMs" | "modelInputBytes">) => item.totalInferenceMs > 0
   ? `耗时：总计 ${duration(item.totalInferenceMs)}，模型 ${duration(item.modelCallMs)}，取图 ${duration(item.imageLoadMs)}，图片处理 ${duration(item.imagePrepareMs)}，输入 ${bytes(item.modelInputBytes)}`
   : "";
-const annotationReviewScopeKey = (input: { page: number; pageSize: number; categories: string[]; segments: string[]; storageStatuses: string[]; recognitionSources: string[] }) => JSON.stringify(input);
+const annotationReviewScopeKey = (input: { page: number; pageSize: number; categories: string[]; segments: string[]; storageStatuses: string[]; recognitionSources: string[] } & ReviewFocus) => JSON.stringify(input);
 const annotationCandidateScopeKey = (categories: Array<{ value: string }>) => JSON.stringify(categories.map((item) => item.value).sort());
 const annotationConcurrencyKey = (category: string, executor: MarketAnnotationExecutor) => `${category}\u0000${executor}`;
 const isValidAnnotationConcurrency = (value: number) => Number.isSafeInteger(value)
@@ -130,6 +154,12 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
   const [itemSegments, setItemSegments] = useState<string[]>([]);
   const [storageStatuses, setStorageStatuses] = useState<Array<"pending" | "committed">>([]);
   const [recognitionSources, setRecognitionSources] = useState<Array<"ai" | "non_ai">>([]);
+  const [reviewQueue, setReviewQueue] = useState<ReviewQueue>("price");
+  const [priceTypes, setPriceTypes] = useState<string[]>([]);
+  const [itemQuery, setItemQuery] = useState("");
+  const [itemQueryDraft, setItemQueryDraft] = useState("");
+  const [queueCounts, setQueueCounts] = useState<SelectionCountsPayload["queues"]>(undefined);
+  const reviewFocus = useMemo<ReviewFocus>(() => ({ reviewQueue, priceTypes, itemQuery }), [reviewQueue, priceTypes, itemQuery]);
   useAiPageDetails("market", {
     period: null,
     filters: { categories: reviewCategories, itemSegments, storageStatuses, recognitionSources },
@@ -243,7 +273,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     return selectionGate.run(url, () => {
       setSelectionError("");
       return selectionReader.read<SelectionCountsPayload>(url, isSelectionCountsPayload,
-        (payload) => { if (mountedRef.current) setData((current) => current ? { ...current, selection: { ...payload.selection, deferred: false } } : current); })
+        (payload) => { if (!mountedRef.current) return; setQueueCounts(payload.queues); setData((current) => current ? { ...current, selection: { ...payload.selection, deferred: false } } : current); })
         .catch(() => undefined);
     });
   }, [selectionReader, selectionGate]);
@@ -263,6 +293,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     itemSegments.forEach((value) => params.append("itemSegment", value));
     storageStatuses.forEach((value) => params.append("storageStatus", value));
     recognitionSources.forEach((value) => params.append("recognitionSource", value));
+    appendReviewFocus(params, reviewFocus);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), LOAD_TIMEOUT_MS);
     let response: Response;
@@ -292,9 +323,9 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
       setCandidateCountsError(message);
       throw new Error(message);
     }
-    setLoadedReviewScopeKey(annotationReviewScopeKey({ page: nextItemPage, pageSize: itemPageSize, categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources }));
+    setLoadedReviewScopeKey(annotationReviewScopeKey({ page: nextItemPage, pageSize: itemPageSize, categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources, ...reviewFocus }));
     setData(payload);
-    void loadSelectionCounts({ categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources });
+    void loadSelectionCounts({ categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources, ...reviewFocus });
     const candidateScopeKey = annotationCandidateScopeKey(payload.categories);
     if (deferCandidateCounts) void loadCandidateCounts(loadSequence, candidateScopeKey);
     else {
@@ -315,13 +346,13 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
       else if (resolvedCategory) { setSegmentsText(taxonomyText); setPromptBody((current) => current || defaultAnnotationPromptBody(resolvedCategory, taxonomyText.split("\n").filter(Boolean))); }
     }
     setDrafts((current) => Object.fromEntries(payload.items.map((item) => {
-      const serverDraft = { segment: item.reviewedSegment || item.aiSegment, price: yuanInput(item.reviewedImagePriceCents), selected: item.selected, version: item.version };
+      const serverDraft = { segment: item.reviewedSegment || item.aiSegment, price: yuanInput(item.reviewedImagePriceCents), priceType: item.reviewedPriceType || item.aiPriceType || "无法判断", selected: item.selected, version: item.version };
       const existing = current[item.id];
       const preserve = !resetDrafts && Boolean(existing) && dirtyDraftIdsRef.current.has(item.id) && existing.version === serverDraft.version;
       if (!preserve) dirtyDraftIdsRef.current.delete(item.id);
       return [item.id, preserve ? existing : serverDraft];
     })));
-  }, [jobId, itemPage, itemPageSize, category, reviewCategories, promptId, itemSegments, storageStatuses, recognitionSources, loadCandidateCounts, loadSelectionCounts]);
+  }, [jobId, itemPage, itemPageSize, category, reviewCategories, promptId, itemSegments, storageStatuses, recognitionSources, reviewFocus, loadCandidateCounts, loadSelectionCounts]);
 
   const loadReview = useCallback(async (resetDrafts = false) => {
     const loadSequence = ++reviewLoadSequenceRef.current;
@@ -331,16 +362,17 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     itemSegments.forEach((value) => params.append("itemSegment", value));
     storageStatuses.forEach((value) => params.append("storageStatus", value));
     recognitionSources.forEach((value) => params.append("recognitionSource", value));
+    appendReviewFocus(params, reviewFocus);
     setReviewLoading(true);
     try {
       await reviewReader.read<ReviewWorkspace>("/api/market/annotations?" + params,
         (value): value is ReviewWorkspace => Boolean(value && typeof value === "object" && Array.isArray((value as ReviewWorkspace).items) && (value as ReviewWorkspace).itemPagination && (value as ReviewWorkspace).selection),
         (payload) => {
-          setLoadedReviewScopeKey(annotationReviewScopeKey({ page: itemPage, pageSize: itemPageSize, categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources }));
+          setLoadedReviewScopeKey(annotationReviewScopeKey({ page: itemPage, pageSize: itemPageSize, categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources, ...reviewFocus }));
           setData((current) => current ? { ...current, ...payload } : current);
-          void loadSelectionCounts({ categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources });
+          void loadSelectionCounts({ categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources, ...reviewFocus });
           setDrafts((current) => Object.fromEntries(payload.items.map((item) => {
-            const serverDraft = { segment: item.reviewedSegment || item.aiSegment, price: yuanInput(item.reviewedImagePriceCents), selected: item.selected, version: item.version };
+            const serverDraft = { segment: item.reviewedSegment || item.aiSegment, price: yuanInput(item.reviewedImagePriceCents), priceType: item.reviewedPriceType || item.aiPriceType || "无法判断", selected: item.selected, version: item.version };
             const existing = current[item.id];
             const preserve = !resetDrafts && Boolean(existing) && dirtyDraftIdsRef.current.has(item.id) && existing.version === serverDraft.version;
             if (!preserve) dirtyDraftIdsRef.current.delete(item.id);
@@ -350,7 +382,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     } finally {
       if (loadSequence === reviewLoadSequenceRef.current) setReviewLoading(false);
     }
-  }, [itemPage, itemPageSize, reviewCategories, itemSegments, storageStatuses, recognitionSources, reviewReader, loadSelectionCounts]);
+  }, [itemPage, itemPageSize, reviewCategories, itemSegments, storageStatuses, recognitionSources, reviewFocus, reviewReader, loadSelectionCounts]);
 
   const loadJobProgress = useCallback(async (targetJobId: string, signal?: AbortSignal) => {
     const startedScope = activeControlScopeRef.current;
@@ -548,8 +580,8 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
       setSavingConcurrencyKey("");
     }
   };
-  const reviewableIds = new Set((data?.items ?? []).filter((item) => item.snapshotValid !== false && ["review_pending", "approved", "rejected"].includes(item.status)).map((item) => item.id));
-  const activeReviewScopeKey = annotationReviewScopeKey({ page: itemPage, pageSize: itemPageSize, categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources });
+  const reviewableIds = new Set((data?.items ?? []).filter((item) => item.snapshotValid !== false && ["review_pending", "approved"].includes(item.status)).map((item) => item.id));
+  const activeReviewScopeKey = annotationReviewScopeKey({ page: itemPage, pageSize: itemPageSize, categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources, ...reviewFocus });
   const reviewScopeReady = loadedReviewScopeKey === activeReviewScopeKey;
   const importableIds = new Set((data?.items ?? []).filter((item) => {
     return canSelectAnnotationReviewItem(item, drafts[item.id]?.segment ?? "");
@@ -661,13 +693,13 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
   const pumpCloud = () => currentJob?.executor === "cloud" && void runCloudControl(currentJob.id, "running");
   const pauseCloud = () => currentJob?.executor === "cloud" && void runCloudControl(currentJob.id, "paused");
   const saveReviewGroups = async (ids: string[]) => {
-    const groups = new Map<string, Array<{ id: string; version: number; segment: string; imagePriceCents: number | null; selected: boolean }>>();
+    const groups = new Map<string, Array<{ id: string; version: number; segment: string; imagePriceCents: number | null; priceType: string; selected: boolean }>>();
     for (const id of ids) {
       const item = data?.items.find((candidate) => candidate.id === id);
       const draft = drafts[id];
       if (!item || !draft) continue;
       const updates = groups.get(item.jobId) ?? [];
-      updates.push({ id, version: draft.version, segment: draft.segment, imagePriceCents: centsInput(draft.price), selected: draft.selected });
+      updates.push({ id, version: draft.version, segment: draft.segment, imagePriceCents: centsInput(draft.price), priceType: draft.priceType, selected: draft.selected });
       groups.set(item.jobId, updates);
     }
     for (const [reviewJobId, updates] of groups) await post({ action: "review", jobId: reviewJobId, updates });
@@ -678,11 +710,18 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     if (!targetIds.length) throw new Error("当前页没有待保存的人工复核修改");
     await saveReviewGroups(targetIds); targetIds.forEach((id) => dirtyDraftIdsRef.current.delete(id)); await loadReview(); setNotice("人工复核已按任务分组保存");
   });
+  const rejectItem = (item: Item, scope: "classification" | "price") => act("reject", async () => {
+    if (!reviewScopeReady) throw new Error("筛选仍在刷新，请等待列表更新后再驳回");
+    await post({ action: "reject_reviews", scope, items: [{ id: item.id, version: item.version }] });
+    dirtyDraftIdsRef.current.delete(item.id);
+    await loadReview();
+    setNotice(`已驳回 ${item.skuCode}。下次识别该类目时会重新识别${scope === "classification" ? "分类和价格" : "价格"}。`);
+  });
   const setFilteredSelection = (selected: boolean) => act("select-filtered", async () => {
     if (!reviewScopeReady) throw new Error("三级品类筛选仍在刷新，请等待列表更新后再全选");
     const editedIds = (data?.items ?? []).filter((item) => reviewableIds.has(item.id) && dirtyDraftIdsRef.current.has(item.id)).map((item) => item.id);
     if (editedIds.length) await saveReviewGroups(editedIds);
-    const result = await post({ action: "select_filtered", aggregateJobs: true, categories: reviewCategories, selected, itemSegments, storageStatuses, recognitionSources });
+    const result = await post({ action: "select_filtered", aggregateJobs: true, categories: reviewCategories, selected, itemSegments, storageStatuses, recognitionSources, ...reviewFocus });
     dirtyDraftIdsRef.current.clear(); await loadReview(true);
     setNotice(selected ? `已跨页全选当前筛选结果 ${String(result?.changed ?? 0)} 条` : `已清空当前筛选结果 ${String(result?.changed ?? 0)} 条选择`);
   });
@@ -720,7 +759,8 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     if (!category) throw new Error("“全部三级类目”仅用于浏览和筛选；保存 Prompt 前请选择一个具体类目");
     const body = { category, segments: segmentsText.split(/[\n,，]/).map((item) => item.trim()).filter(Boolean), parentId: selectedPrompt?.id, changeNote };
     const result = mode === "manual" ? await post({ action: "create_prompt", ...body, promptBody }) : await post({ action: "generate_prompt", ...body, textModelId });
-    await load(jobId); setPromptId(String(result?.id || "")); setNotice(mode === "manual" ? "人工 Prompt 子版本已创建" : "AI Prompt 候选已生成");
+    await load(jobId); setPromptId(String(result?.id || "")); const issues = Array.isArray(result?.issues) ? result.issues.map(String) : [];
+    setNotice(`${mode === "manual" ? "人工 Prompt 子版本已创建" : "AI Prompt 候选已生成"}${issues.length ? `；启用前需修正：${issues.join("；")}` : ""}`);
   });
   const testPrompt = (id = selectedPrompt?.id) => act("validation", async () => {
     if (!id) throw new Error("请选择 Prompt");
@@ -815,7 +855,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
         : !selectionKnown ? (selectionFailed ? "选择统计暂不可用，请点击“重试统计”" : "选择统计加载中，请稍候")
           : !filteredReviewableCount ? "当前筛选中没有已完成识别且细分品类有效的候选，可调整筛选或刷新结果"
           : "";
-  const hasDirtyDrafts = data.items.some((item) => { const draft = drafts[item.id]; return Boolean(draft) && (draft.segment !== (item.reviewedSegment || item.aiSegment) || draft.price !== yuanInput(item.reviewedImagePriceCents) || draft.selected !== item.selected); });
+  const hasDirtyDrafts = data.items.some((item) => { const draft = drafts[item.id]; return Boolean(draft) && (draft.segment !== (item.reviewedSegment || item.aiSegment) || draft.price !== yuanInput(item.reviewedImagePriceCents) || draft.priceType !== (item.reviewedPriceType || item.aiPriceType || "无法判断") || draft.selected !== item.selected); });
   const visibleJobs = data.jobs.filter((item) => !category || item.category === category);
   const createBlockReason = createJobBlockReason();
   const formConcurrency = concurrencyFor(category, executor);
@@ -834,6 +874,13 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     if (!reviewableIds.has(item.id)) return [...new Set([item.reviewedSegment || item.aiSegment, ...(item.reviewSegments ?? [])])].filter(Boolean);
     return item.reviewSegments ?? [];
   };
+
+  const rejectControls = (item: Item, reviewable: boolean) => reviewable && canEdit
+    ? <details className="annotation-reject"><summary aria-label={`驳回 ${item.skuCode} 并重新识别`}>驳回重识别</summary><div>
+      <button type="button" className="row-action" disabled={busy !== "" || !reviewScopeReady} onClick={() => void rejectItem(item, "classification")}>分类错了</button>
+      <button type="button" className="row-action" disabled={busy !== "" || !reviewScopeReady} onClick={() => void rejectItem(item, "price")}>只有价格错了</button>
+    </div></details>
+    : <small>{item.status === "rejected" ? "已驳回，等待重新识别" : "—"}</small>;
 
   return <div className="market-annotation-module">
     {progressError && <div className="market-feedback error" role="alert"><span>{progressError}</span><button className="secondary-button" disabled={!jobId || ["run-cloud", "pause-cloud", "query-control"].includes(busy)} onClick={() => { if (controlReadOwnerRef.current === null) void loadJobProgress(jobId).catch(() => undefined); }}>重新读取进度</button></div>}
@@ -937,11 +984,15 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
         <div className="annotation-actions"><button className="secondary-button" disabled={!canEdit || !reviewScopeReady || busy !== ""} onClick={() => void saveReview()}>保存复核</button><button className="primary-button" disabled={!isAdmin || !reviewScopeReady || !selectionKnown || !selectedCount || busy !== ""} onClick={commit}>批量入库（{selectionKnown ? selectedCount : selectionPlaceholder}）</button></div>
       </div>
       {Number(data.selection.staleSelectedCount ?? 0) > 0 && <p className="orange-text" role="status">原勾选中有 {data.selection.staleSelectedCount} 条候选的图片或对应月份数据已变化，已排除本次入库；原复核记录保留，需按当前图片重新识别并复核。</p>}
+      <div className="market-view-switch annotation-queue-switch" role="tablist" aria-label="复核队列">{reviewQueueTabs.map((tab) => <button type="button" role="tab" key={tab.value || "all"} id={`annotation-queue-tab-${tab.value || "all"}`} aria-controls={`annotation-review-panel-${reviewView}`} aria-selected={reviewQueue === tab.value} tabIndex={reviewQueue === tab.value ? 0 : -1} className={reviewQueue === tab.value ? "active" : ""} disabled={hasDirtyDrafts} title={hasDirtyDrafts ? "请先保存当前页编辑" : tab.hint} onClick={() => { setReviewQueue(tab.value); setItemPage(1); if (tab.value) { setStorageStatuses([]); setRecognitionSources([]); } }} onKeyDown={handleRovingTabKey}>{tab.label}{tab.value && queueCounts ? `（${queueCounts[tab.value]}）` : ""}</button>)}</div>
+      <p className="annotation-filter-note">{reviewQueueTabs.find((tab) => tab.value === reviewQueue)?.hint}</p>
       <div className="annotation-review-toolbar">
         <div className="annotation-review-category-filter"><span>三级类目（可多选）</span><details><summary aria-label="AI 标注三级类目多选">{reviewCategoryLabel}</summary><div className="annotation-review-category-menu"><button type="button" disabled={!reviewCategories.length} onClick={() => { setReviewCategories([]); setItemSegments([]); setItemPage(1); }}>全部三级类目</button>{data.reviewCategories.map((item) => <label key={item.value}><input type="checkbox" checked={reviewCategories.includes(item.value)} onChange={(event) => toggleReviewCategory(item.value, event.target.checked)} /><span>{item.value}</span><small>{item.jobCount} 个任务 / {item.recordCount} 条</small></label>)}</div></details></div>
         <AnnotationMultiFilter label="细分品类" allLabel="全部细分品类" values={itemSegments} options={reviewSegments.map((value) => ({ value, label: value }))} onChange={(values) => { setItemSegments(values); setItemPage(1); }} />
-        <AnnotationMultiFilter label="入库状态" allLabel="全部状态" values={storageStatuses} options={[{ value: "pending", label: "待入库" }, { value: "committed", label: "已入库" }]} onChange={(values) => { setStorageStatuses(values as Array<"pending" | "committed">); setItemPage(1); }} />
-        <AnnotationMultiFilter label="AI 标注识别来源" allLabel="全部 AI 结果" values={recognitionSources} options={[{ value: "ai", label: "AI 已识别" }, { value: "non_ai", label: "未生成 AI 结果（含失败）" }]} onChange={(values) => { setRecognitionSources(values as Array<"ai" | "non_ai">); setItemPage(1); }} />
+        <AnnotationMultiFilter label="价格类型" allLabel="全部价格类型" values={priceTypes} options={reviewPriceTypes.map((value) => ({ value, label: value }))} onChange={(values) => { setPriceTypes(values); setItemPage(1); }} />
+        <form className="annotation-review-search" onSubmit={(event) => { event.preventDefault(); setItemQuery(itemQueryDraft.trim()); setItemPage(1); }}><label><span>SKU 或商品名</span><input type="search" value={itemQueryDraft} maxLength={120} placeholder="输入后按回车" onChange={(event) => { setItemQueryDraft(event.target.value); if (!event.target.value) { setItemQuery(""); setItemPage(1); } }} /></label></form>
+        {!reviewQueue && <AnnotationMultiFilter label="入库状态" allLabel="全部状态" values={storageStatuses} options={[{ value: "pending", label: "待入库" }, { value: "committed", label: "已入库" }]} onChange={(values) => { setStorageStatuses(values as Array<"pending" | "committed">); setItemPage(1); }} />}
+        {!reviewQueue && <AnnotationMultiFilter label="AI 标注识别来源" allLabel="全部 AI 结果" values={recognitionSources} options={[{ value: "ai", label: "AI 已识别" }, { value: "non_ai", label: "未生成 AI 结果（含失败）" }]} onChange={(values) => { setRecognitionSources(values as Array<"ai" | "non_ai">); setItemPage(1); }} />}
         <label className="annotation-select-page"><input type="checkbox" checked={allChecked} disabled={!canEdit || !reviewScopeReady || !importableItems.length || busy !== ""} onChange={(event) => {
           const selected = event.target.checked;
           importableIds.forEach((id) => dirtyDraftIdsRef.current.add(id));
@@ -952,7 +1003,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
         <small>{filteredSelectionBlockReason || "已完成识别的候选可先复核入库，无需等待整项任务结束；保留任务 Prompt 与当前字典校验。跨页最多 50,000 条，入库每批处理 500 条。"}</small>
         <button className="secondary-button" disabled={busy !== "" || reviewLoading} onClick={() => void loadReview().catch(() => undefined)}>{reviewLoading ? "刷新中…" : "刷新复核结果"}</button>
         {!selectionKnown && <span className={selectionFailed ? "orange-text" : ""} role="status">{selectionPlaceholder}</span>}
-        {selectionFailed && <button className="secondary-button" disabled={busy !== "" || reviewLoading || !reviewScopeReady} onClick={() => void loadSelectionCounts({ categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources })}>重试统计</button>}
+        {selectionFailed && <button className="secondary-button" disabled={busy !== "" || reviewLoading || !reviewScopeReady} onClick={() => void loadSelectionCounts({ categories: reviewCategories, segments: itemSegments, storageStatuses, recognitionSources, ...reviewFocus })}>重试统计</button>}
         {!reviewScopeReady && <button className="secondary-button" disabled={busy !== ""} onClick={() => void loadReview(true).catch(() => undefined)}>重新加载筛选结果</button>}
         <div className="market-view-switch" role="tablist" aria-label="AI 标注展示方式"><button type="button" role="tab" id="annotation-review-tab-list" aria-controls="annotation-review-panel-list" aria-selected={reviewView === "list"} tabIndex={reviewView === "list" ? 0 : -1} className={reviewView === "list" ? "active" : ""} onClick={() => setReviewView("list")} onKeyDown={handleRovingTabKey}>列表</button><button type="button" role="tab" id="annotation-review-tab-gallery" aria-controls="annotation-review-panel-gallery" aria-selected={reviewView === "gallery"} tabIndex={reviewView === "gallery" ? 0 : -1} className={reviewView === "gallery" ? "active" : ""} onClick={() => setReviewView("gallery")} onKeyDown={handleRovingTabKey}>大图</button></div>
       </div>
@@ -964,7 +1015,7 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
         <label>第 <select aria-label="AI 标注页码" value={itemPage} disabled={hasDirtyDrafts} title={hasDirtyDrafts ? "请先保存当前页编辑" : ""} onChange={(event) => setItemPage(Number(event.target.value))}>{Array.from({ length: data.itemPagination.pageCount }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}</select> / {data.itemPagination.pageCount} 页</label>
         <button disabled={itemPage >= data.itemPagination.pageCount || hasDirtyDrafts} title={hasDirtyDrafts ? "请先保存当前页编辑" : ""} onClick={() => setItemPage((page) => Math.min(data.itemPagination.pageCount, page + 1))}>下一页</button>
       </footer>
-      {reviewView === "list" ? <div className="data-table-wrap annotation-review-table-wrap" role="tabpanel" id="annotation-review-panel-list" aria-labelledby="annotation-review-tab-list"><table className="data-table annotation-review-table"><thead><tr><th>选择</th><th>大图 / 实际来源</th><th>SKU / 商品链接</th><th>识别批次</th><th>AI 结果</th><th>人工细分品类</th><th>主图价格（元）</th><th>置信度 / 状态</th></tr></thead><tbody>{data.items.map((item) => {
+      {reviewView === "list" ? <div className="data-table-wrap annotation-review-table-wrap" role="tabpanel" id="annotation-review-panel-list" aria-labelledby="annotation-review-tab-list"><table className="data-table annotation-review-table"><thead><tr><th>选择</th><th>大图 / 实际来源</th><th>SKU / 月份 / 口径</th><th>AI 结果与依据</th><th>人工细分品类</th><th>价格类型</th><th>主图价格（元）</th><th>置信度 / 批次</th><th>操作</th></tr></thead><tbody>{data.items.map((item) => {
         const draft = drafts[item.id];
         const reviewable = reviewableIds.has(item.id);
         const importable = importableIds.has(item.id);
@@ -975,14 +1026,15 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
         return <tr key={item.id}>
           <td><input type="checkbox" checked={importable && (draft?.selected ?? false)} disabled={!canEdit || !reviewScopeReady || !importable} title={item.snapshotValid === false ? "图片或对应月份数据已变化，不能将旧图结果入库" : reviewable && !importable ? "任务已归档，或细分品类不符合任务 Prompt 与当前字典" : undefined} onChange={(event) => updateDraft(item.id, { selected: event.target.checked })} /></td>
           <td>{imageUrl ? (href ? <a className="annotation-image-link" href={href} target="_blank" rel="noreferrer" aria-label={`打开商品 ${item.productName || item.skuCode}`}><img className="annotation-image" src={imageUrl} alt={item.productName || item.skuCode} loading="lazy" /></a> : <img className="annotation-image" src={imageUrl} alt={item.productName || item.skuCode} loading="lazy" />) : <span className="annotation-no-image">无图</span>}<small className={item.imageSource === "imgzone" ? "green-text" : "orange-text"}>{item.imageSource === "imgzone" ? "imgzone 大图" : item.imageSource === "n5" ? "n5 回退" : "未取到安全图片"}</small></td>
-          <td>{href ? <a className="annotation-product-link" href={href} target="_blank" rel="noreferrer"><strong>{item.skuCode}</strong><small title={item.productName}>{item.productName || "未命名商品"}</small><span>打开商品链接 ↗</span></a> : <><strong>{item.skuCode}</strong><small title={item.productName}>{item.productName}</small></>}<code>{item.candidateId}</code></td>
-          <td><strong>{itemJob?.createdAt?.slice(0, 10) || item.createdAt.slice(0, 10)}</strong><small>{itemJob?.executor || "—"} · {itemJob?.status || "—"}</small><code>{item.jobId.slice(0, 18)}…</code></td>
-          <td><strong>{item.aiSegment || item.reviewedSegment || "—"}</strong><small>分类：{item.classificationStatus === "completed" ? "已完成" : item.classificationStatus === "processing" ? "处理中" : item.classificationStatus === "failed" ? "执行失败" : "待处理"} · 价格：{item.priceStatus === "no_price" ? "明确无标价" : item.priceStatus === "uncertain" ? "无法判断" : item.priceStatus === "completed" ? "已完成" : item.priceStatus === "processing" ? "处理中" : item.priceStatus === "failed" ? "执行失败" : "尚未处理"}</small><small>{annotationResultMessage(item)}</small>{annotationTimingMessage(item) && <small>{annotationTimingMessage(item)}</small>}</td>
+          <td>{href ? <a className="annotation-product-link" href={href} target="_blank" rel="noreferrer"><strong>{item.skuCode}</strong><small title={item.productName}>{item.productName || "未命名商品"}</small><span>打开商品链接 ↗</span></a> : <><strong>{item.skuCode}</strong><small title={item.productName}>{item.productName}</small></>}<small>{item.month || "—"} · {item.scope || "—"}</small></td>
+          <td><strong>{item.aiSegment || item.reviewedSegment || "—"}</strong><small>{item.aiPriceType || "价格未识别"}{item.aiImagePriceCents === null ? "" : ` ${money(item.aiImagePriceCents)}`}</small><small>分类：{item.classificationStatus === "completed" ? "已完成" : item.classificationStatus === "processing" ? "处理中" : item.classificationStatus === "failed" ? "执行失败" : "待处理"} · 价格：{item.priceStatus === "no_price" ? "明确无标价" : item.priceStatus === "uncertain" ? "无法判断" : item.priceStatus === "completed" ? "已完成" : item.priceStatus === "processing" ? "处理中" : item.priceStatus === "failed" ? "执行失败" : "尚未处理"}</small><small>{annotationResultMessage(item)}</small>{annotationTimingMessage(item) && <small>{annotationTimingMessage(item)}</small>}</td>
           <td><select value={draft?.segment ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { segment: event.target.value })}><option value="">请选择</option>{itemSegments.map((value) => <option key={value}>{value}</option>)}</select></td>
-          <td><input type="number" min={0} step="0.01" value={draft?.price ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { price: event.target.value })} /><small>{item.reviewPriceSource === "history_same_image" ? `历史同图：${money(item.reviewedImagePriceCents)}` : `AI：${money(item.aiImagePriceCents)}`}</small></td>
-          <td><strong>{item.aiConfidenceBps === null ? "—" : (item.aiConfidenceBps / 100).toFixed(1) + "%"}</strong><small>{annotationRecognitionLabel(item)} · {item.status} · v{item.version}</small></td>
+          <td><select aria-label={`${item.skuCode} 价格类型`} value={draft?.priceType ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { priceType: event.target.value, ...(event.target.value === "明确无标价" ? { price: "" } : {}) })}>{reviewPriceTypes.map((value) => <option key={value}>{value}</option>)}</select></td>
+          <td><input aria-label={`${item.skuCode} 主图价格`} type="number" min={0} step="0.01" value={draft?.price ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { price: event.target.value })} /><small>{item.reviewPriceSource === "history_same_image" ? `历史同图：${money(item.reviewedImagePriceCents)}` : `AI：${money(item.aiImagePriceCents)}`}</small>{reviewable && <small className={priceOutcome(draft).warn ? "orange-text" : ""}>{priceOutcome(draft).text}</small>}</td>
+          <td><strong>{item.aiConfidenceBps === null ? "—" : (item.aiConfidenceBps / 100).toFixed(1) + "%"}</strong><small>{annotationRecognitionLabel(item)} · {item.status}</small><small>{itemJob?.createdAt?.slice(0, 10) || item.createdAt.slice(0, 10)}</small></td>
+          <td>{rejectControls(item, reviewable)}</td>
         </tr>;
-      })}{!data.items.length && <tr><td colSpan={8}><div className="table-state" role="status">当前筛选范围没有候选项。</div></td></tr>}</tbody></table></div> : <div className="annotation-review-gallery" role="tabpanel" id="annotation-review-panel-gallery" aria-labelledby="annotation-review-tab-gallery">{data.items.map((item) => {
+      })}{!data.items.length && <tr><td colSpan={9}><div className="table-state" role="status">当前筛选范围没有候选项。</div></td></tr>}</tbody></table></div> : <div className="annotation-review-gallery" role="tabpanel" id="annotation-review-panel-gallery" aria-labelledby="annotation-review-tab-gallery">{data.items.map((item) => {
         const draft = drafts[item.id];
         const reviewable = reviewableIds.has(item.id);
         const importable = importableIds.has(item.id);
@@ -995,10 +1047,13 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
           <div className="annotation-gallery-image">{imageUrl ? (href ? <a href={href} target="_blank" rel="noreferrer" aria-label={`打开商品 ${item.productName || item.skuCode}`}><img src={imageUrl} alt={item.productName || item.skuCode} loading="lazy" /></a> : <img src={imageUrl} alt={item.productName || item.skuCode} loading="lazy" />) : <span>无图</span>}</div>
           {href ? <a className="annotation-product-link" href={href} target="_blank" rel="noreferrer"><h4>{item.productName || item.skuCode}</h4><span>打开商品链接 ↗</span></a> : <h4>{item.productName || item.skuCode}</h4>}
           <small>{item.skuCode} · {annotationRecognitionLabel(item)} · {item.imageSource}</small>
+          <small>{item.month || "—"} · {item.scope || "—"}</small>
           <small>批次：{itemJob?.createdAt?.slice(0, 10) || item.createdAt.slice(0, 10)} · {itemJob?.status || "—"}</small>
           <p>{annotationResultMessage(item)}</p>{annotationTimingMessage(item) && <small>{annotationTimingMessage(item)}</small>}
           <label><span>细分品类</span><select value={draft?.segment ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { segment: event.target.value })}><option value="">请选择</option>{itemSegments.map((value) => <option key={value}>{value}</option>)}</select></label>
-          <label><span>主图价格（元）</span><input type="number" min={0} step="0.01" value={draft?.price ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { price: event.target.value })} /><small>{item.reviewPriceSource === "history_same_image" ? `历史同图默认：${money(item.reviewedImagePriceCents)}` : `AI：${money(item.aiImagePriceCents)}`}</small></label>
+          <label><span>价格类型</span><select value={draft?.priceType ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { priceType: event.target.value, ...(event.target.value === "明确无标价" ? { price: "" } : {}) })}>{reviewPriceTypes.map((value) => <option key={value}>{value}</option>)}</select></label>
+          <label><span>主图价格（元）</span><input type="number" min={0} step="0.01" value={draft?.price ?? ""} disabled={!canEdit || !reviewable} onChange={(event) => updateDraft(item.id, { price: event.target.value })} /><small>{item.reviewPriceSource === "history_same_image" ? `历史同图默认：${money(item.reviewedImagePriceCents)}` : `AI：${money(item.aiImagePriceCents)}`}</small>{reviewable && <small className={priceOutcome(draft).warn ? "orange-text" : ""}>{priceOutcome(draft).text}</small>}</label>
+          {rejectControls(item, reviewable)}
           <footer><strong>{item.aiSegment || item.reviewedSegment || "未识别"}</strong><span>{item.aiConfidenceBps === null ? "—" : (item.aiConfidenceBps / 100).toFixed(1) + "%"}</span></footer>
         </article>;
       })}{!data.items.length && <div className="table-state" role="status">当前筛选范围没有候选项。</div>}</div>}
@@ -1013,6 +1068,6 @@ export default function MarketAnnotationView({ currentUser, embedded = false }: 
     <article className="panel annotation-validation-card"><div className="section-header"><div><h3>冻结抽样验证</h3><p>默认 50 条，按品类分层并以 seed+hash 冻结；逐条错例永久保留。</p></div></div>{currentRun ? <><div className="annotation-validation-summary"><strong>{currentRun.status}</strong><span>{currentRun.sampleCount} 条 · hash {currentRun.sampleHash?.slice(0, 12)}</span><em className={currentRun.gate?.passed ? "green-text" : "orange-text"}>{currentRun.gate?.passed ? "门禁通过" : (currentRun.gate?.reasons || []).join("；") || "待完成"}</em></div><div className="annotation-validation-errors">{currentResults.filter((item) => !item.isCorrect || item.errorMessage).slice(0, 80).map((item) => <div key={item.id}><strong>{item.skuCode} · {item.goldSegment} → {item.predictedSegment || "失败"}</strong><small>{item.productName}</small><span>{item.errorMessage}</span></div>)}</div></> : <p className="soft-text">尚无冻结验证运行。</p>}</article>
     </section>
 
-    <section className="panel annotation-agent-card"><div className="section-header"><div><h3>4. 本地 Ollama 容灾 runner</h3><p>云端模型任务由后台定时接管，关闭浏览器可继续；本机部署需要电脑和运营系统保持运行。本机 runner 只用于 Ollama 等 localhost 模型，通过一次性 token 主动领取带租约的任务。</p></div>{isAdmin && <button className="secondary-button" onClick={createAgent}>创建 agent</button>}</div>{agentToken && <div className="annotation-token"><strong>仅显示一次</strong><code>{agentToken}</code></div>}<pre>TERUISI_SITE_URL=https://你的站点{`\n`}TERUISI_ANNOTATION_AGENT_TOKEN=创建时的一次性token{`\n`}OLLAMA_BASE_URL=http://127.0.0.1:11434{`\n`}npm run market:annotation-agent</pre><div className="annotation-agent-list">{data.agents.map((agent) => <div key={agent.id}><strong>{agent.name}</strong><span>{agent.status} · 最近心跳 {agent.lastSeenAt || "从未"}</span>{isAdmin && agent.status === "enabled" && <button className="row-action danger" onClick={() => void act("revoke", async () => { await post({ action: "revoke_agent", agentId: agent.id }); await load(jobId); })}>撤销</button>}</div>)}</div></section>
+    <details className="panel annotation-agent-card" open={data.agents.length > 0 || undefined}><summary>4. 本地 Ollama 容灾 runner{data.agents.length ? `（${data.agents.length} 个）` : "（未登记，点击展开）"}</summary><div className="section-header"><div><p>云端模型任务由后台定时接管，关闭浏览器可继续；本机部署需要电脑和运营系统保持运行。本机 runner 只用于 Ollama 等 localhost 模型，通过一次性 token 主动领取带租约的任务。</p></div>{isAdmin && <button className="secondary-button" onClick={createAgent}>创建 agent</button>}</div>{agentToken && <div className="annotation-token"><strong>仅显示一次</strong><code>{agentToken}</code></div>}<pre>TERUISI_SITE_URL=https://你的站点{`\n`}TERUISI_ANNOTATION_AGENT_TOKEN=创建时的一次性token{`\n`}OLLAMA_BASE_URL=http://127.0.0.1:11434{`\n`}npm run market:annotation-agent</pre><div className="annotation-agent-list">{data.agents.map((agent) => <div key={agent.id}><strong>{agent.name}</strong><span>{agent.status} · 最近心跳 {agent.lastSeenAt || "从未"}</span>{isAdmin && agent.status === "enabled" && <button className="row-action danger" onClick={() => void act("revoke", async () => { await post({ action: "revoke_agent", agentId: agent.id }); await load(jobId); })}>撤销</button>}</div>)}</div></details>
   </div>;
 }

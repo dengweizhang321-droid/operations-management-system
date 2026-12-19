@@ -75,9 +75,9 @@ class DeferredSelectionTests(_Base):
         self.assertEqual((values["filteredReviewableCount"], values["filteredSelectedCount"], values["staleSelectedCount"]), (2, 1, 1))
         self.assertGreater(len(seen), 1)
 
-    def test_counts_view_returns_only_selection(self):
+    def test_counts_view_returns_only_selection_and_queue_totals(self):
         self.seed()
-        self.assertEqual(set(self.query("review_selection_counts", {"aggregateJobs": True})), {"selection"})
+        self.assertEqual(set(self.query("review_selection_counts", {"aggregateJobs": True})), {"selection", "queues"})
 
     def test_cloud_run_lookup_does_not_grow_with_run_count(self):
         def count_for(total):

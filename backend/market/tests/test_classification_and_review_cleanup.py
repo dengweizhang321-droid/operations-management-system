@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import patch
 
 from django.test import TestCase
@@ -7,10 +9,13 @@ from django.utils import timezone
 
 from market import annotations
 from market.admin import execute_master_command
+from market.annotation_prompt_rules import prompt_issues
+from market.errors import MarketApiError
 from market.images import execute_image_command, _finish, _digest
 from market.import_service import import_market_payload
 from market.models import (MarketAnnotationItem, MarketAnnotationJob, MarketDataRevision, MarketImageCache, MarketImageCacheJob,
-    MarketImageCacheJobItem, MarketPriceSnapshot, MarketRankingEntry, MarketSubcategoryTaxonomy)
+    MarketImageCacheJobItem, MarketPriceSnapshot, MarketRankingEntry, MarketSkuAnnotation,
+    MarketSubcategoryTaxonomy)
 from market.test_annotation_planning_round2 import PRINCIPAL, PlanningFixtures
 
 from .factories import market_row, prepared_payload
@@ -164,3 +169,88 @@ class ReviewPlanningAndCleanupTests(PlanningFixtures, TestCase):
         self.assertEqual((back["restored"], back["remaining"]), (2, 0))
         self.assertEqual(MarketAnnotationItem.objects.filter(status="review_pending").count(), 4)
         self.assertEqual(MarketAnnotationJob.objects.get(id="job-copy-1").status, "review_ready")
+
+    def reject(self, item, scope="classification"):
+        item.refresh_from_db()
+        return annotations.execute_annotation_command({"action": "reject_reviews", "scope": scope,
+            "items": [{"id": item.id, "version": item.version}]}, PRINCIPAL)
+
+    def test_rejection_reopens_a_known_image_and_drops_a_committed_classification(self):
+        row = self.candidate()
+        self.history(row)  # committed as A
+        MarketSkuAnnotation.objects.create(id="formal", category=row.category, scope=row.scope, ranking_dimension="SKU",
+            sku_code=row.sku_code, image_content_sha256="a" * 64, segment="A", reviewed_by=PRINCIPAL.email, reviewed_at=timezone.now())
+        wrong, copy = self.review("wrong", row, price_type="到手价"), self.review("copy", row, price_type="到手价")
+        self.assertEqual(self.reject(wrong)["closedCopies"], 1)
+        copy.refresh_from_db()
+        self.assertEqual(copy.status, "superseded")
+        planned = self.plan([row])[0]
+        self.assertEqual((planned.status, planned.reviewed_segment, planned.reviewed_by), ("queued", "", ""))
+        selected = annotations.execute_annotation_command({"action": "select_filtered", "aggregateJobs": True,
+            "categories": [self.prompt.category], "selected": True}, PRINCIPAL)
+        self.assertEqual(selected["changed"], 0)
+        # The new result waits for review and ends the rejection, although it differs from the formal A.
+        self.review("again", row, segment="B", price_type="到手价", reviewed_image_price_cents=100)
+        self.assertEqual(self.plan([row]), [])
+        MarketSkuAnnotation.objects.filter(id="formal").update(updated_at=timezone.now())
+        self.assertEqual([item.reviewed_segment for item in self.plan([row])], ["A"])
+
+    def test_price_rejection_keeps_the_classification(self):
+        row = self.candidate()
+        item = self.review("price", row, price_type="到手价", reviewed_image_price_cents=100)
+        self.reject(item, "price")
+        planned = self.plan([row])[0]
+        self.assertEqual((planned.status, planned.reviewed_segment), ("queued", "A"))
+
+    def test_activation_refuses_another_categorys_or_truncated_prompt_but_allows_rollback(self):
+        def create(body):
+            return annotations.execute_annotation_command({"action": "create_prompt", "category": self.prompt.category,
+                "segments": ["A", "B"], "promptBody": body}, PRINCIPAL)
+        bad = create("{segments}\n- 普通开水器：甲\n- 数显开水器：乙\n- 开水桶：丙\nA、B\n例如“")
+        self.assertEqual(len(bad["issues"]), 3)
+        with self.assertRaises(MarketApiError):
+            annotations.execute_annotation_command({"action": "activate_prompt", "promptId": bad["id"]}, PRINCIPAL)
+        good = create("1. A：甲。\n2. B：乙。")
+        self.assertEqual(good["issues"], [])
+        annotations.execute_annotation_command({"action": "activate_prompt", "promptId": good["id"]}, PRINCIPAL)
+        annotations.execute_annotation_command({"action": "rollback_prompt", "promptId": self.prompt.id}, PRINCIPAL)
+        self.prompt.refresh_from_db()
+        self.assertEqual(self.prompt.status, "active")
+
+    def test_the_reviewed_prompts_pass_the_activation_check(self):
+        for prompt in json.loads((Path(__file__).resolve().parents[3] / "docs/market-prompt-rules-20261220/prompts.json").read_text("utf-8")):
+            self.assertEqual(prompt_issues(prompt["promptBody"], prompt["segments"]), [], prompt["category"])
+
+    def test_queues_never_overlap_and_leave_settled_rows_out(self):
+        row = self.candidate()
+        expected = {
+            "price": dict(price_type="到手价", reviewed_image_price_cents=100, reviewed_by="model_same_image_price"),
+            "classification": dict(price_type="明确无标价"),
+            "doubt": dict(price_type="无法判断", reviewed_by="model_same_image_price"),
+            "settled": dict(price_type="起售价", reviewed_by="model_same_image_price"),
+            "unsure": dict(price_type="到手价", reviewed_image_price_cents=100),
+        }
+        for month, (ident, values) in enumerate(expected.items(), 1):
+            self.review(ident, row, month=f"2026-0{month}", **values)
+        MarketAnnotationItem.objects.filter(id="unsure").update(ai_confidence_bps=6000)
+        listed = {queue: {item["id"] for item in annotations._review({"aggregateJobs": True, "reviewQueue": queue})["items"]}
+                  for queue in ("price", "classification", "doubt")}
+        self.assertEqual(listed, {"price": {"price"}, "classification": {"classification"}, "doubt": {"doubt", "unsure"}})
+        counts = annotations._review_selection_counts({"aggregateJobs": True, "reviewQueue": "price"})["queues"]
+        self.assertEqual(counts, {"price": 1, "classification": 1, "doubt": 2})
+        # Saving a doubtful price sends it to the price list.
+        MarketAnnotationItem.objects.filter(id="unsure").update(reviewed_by=PRINCIPAL.email)
+        self.assertEqual(annotations._review_selection_counts({"aggregateJobs": True})["queues"]["price"], 2)
+        self.assertEqual(annotations._review({"aggregateJobs": True, "priceTypes": ["起售价"], "itemQuery": row.sku_code})["itemPagination"]["total"], 1)
+
+    def test_commit_uses_the_edited_price_type_and_closes_older_copies(self):
+        row = self.candidate()
+        item, copy = self.review("kept", row), self.review("older", row, segment="B")
+        annotations.execute_annotation_command({"action": "review", "jobId": item.job_id, "updates": [{"id": item.id, "version": 0,
+            "segment": "A", "imagePriceCents": 129900, "priceType": "到手价", "selected": True}]}, PRINCIPAL)
+        done = annotations.execute_annotation_command({"action": "commit_selected", "aggregateJobs": True,
+            "categories": [self.prompt.category], "idempotencyKey": "k"}, PRINCIPAL)
+        self.assertEqual(done["committed"], 1)
+        self.assertEqual(MarketPriceSnapshot.objects.get().confirmed_market_price_cents, 129900)
+        copy.refresh_from_db()
+        self.assertEqual(copy.status, "superseded")

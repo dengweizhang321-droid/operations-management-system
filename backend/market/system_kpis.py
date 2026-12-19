@@ -54,7 +54,7 @@ def system_kpis() -> dict[str, int]:
           WHERE result.category=s.category AND result.scope=s.scope
             AND result.ranking_dimension=s.ranking_dimension AND result.sku_code=s.sku_code
             AND result.month=s.month AND result.image_content_sha256=s.current_hash AND s.current_hash<>''
-            AND result.status IN ('review_pending','approved','rejected','committed')
+            AND result.status IN ('review_pending','approved','committed')
             AND (result.ai_segment<>'' OR result.ai_image_price_cents IS NOT NULL
               OR result.ai_confidence_bps IS NOT NULL OR result.ai_reason<>'')
         )

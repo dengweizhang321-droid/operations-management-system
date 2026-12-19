@@ -7,6 +7,7 @@ import { MARKET_COMMANDS_PATH, requestDjangoMarketService } from "@/lib/django/m
 import { PublicApiError, safeApiErrorResponse } from "@/lib/http/api-error";
 import { readBoundedJsonObject } from "@/lib/http/bounded-json";
 import { isMarketMaintenanceRequest, marketMaintenanceDomain } from "@/lib/market/maintenance-contract";
+import { runPromptTrial } from "@/lib/market/prompt-trial";
 
 /**
  * One-off maintenance for tools/market-review-maintenance.ts, which runs in Node and so cannot prove
@@ -22,8 +23,9 @@ export async function POST(request: Request) {
     const principal = await requireAppPrincipal(["admin"]);
     requireUnrestrictedDataScope(principal, "市场数据维护", "修改");
     const command = await readBoundedJsonObject(request, 64 * 1024);
-    const domain = marketMaintenanceDomain(command.action);
+    const domain = marketMaintenanceDomain(command);
     if (!domain) throw new PublicApiError(400, "invalid_request", "不支持的市场维护操作");
+    if (domain === "trial") return Response.json(await runPromptTrial(principal, command), { headers: { "cache-control": "no-store" } });
     const result = await requestDjangoMarketService<{ ok: boolean; result: unknown }>(
       principal,
       { path: MARKET_COMMANDS_PATH, service: "writer", payload: { contractVersion: "market-command-v1", domain, command } },

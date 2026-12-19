@@ -6,14 +6,24 @@ export function isMarketMaintenanceRequest(headers: Headers) {
   return headers.get(MARKET_MAINTENANCE_HEADER) === "1" && !headers.has("origin") && !headers.has("sec-fetch-site");
 }
 
-/** The only commands the maintenance path forwards, with the Django command domain of each. */
-const domains: Readonly<Record<string, "master" | "annotations">> = {
+/** The only commands the maintenance path accepts. "trial" runs one recognition in the route; the rest go to that Django command domain. */
+const domains: Readonly<Record<string, "master" | "annotations" | "trial">> = {
   backfill_ranking_subcategories: "master",
   revert_subcategory_backfill: "master",
   hide_duplicate_reviews: "annotations",
   restore_hidden_reviews: "annotations",
+  save_subcategory_settings: "master",
+  create_prompt: "annotations",
+  activate_prompt: "annotations",
+  rollback_prompt: "annotations",
+  reject_reviews: "annotations",
+  trial_prompt: "trial",
 };
 
-export function marketMaintenanceDomain(action: unknown) {
-  return typeof action === "string" && Object.hasOwn(domains, action) ? domains[action] : undefined;
+export function marketMaintenanceDomain(command: Record<string, unknown>) {
+  const { action } = command;
+  if (typeof action !== "string" || !Object.hasOwn(domains, action)) return undefined;
+  // The tool only adds subcategories; renaming one rewrites history and stays in the settings page.
+  if (action === "save_subcategory_settings" && !(Array.isArray(command.renames) && command.renames.length === 0)) return undefined;
+  return domains[action];
 }
