@@ -105,6 +105,17 @@ export const taskReasons = {
   MANUAL_ACTION_IMPORT_RESULT_UNKNOWN: "jackyunImportUnknown",
 };
 
+/** On this Mac a stopped Tmall login opens the store's window by itself (tools/autoimport/tmall-login-assist.ts). */
+const signIn = "电脑上会弹出该店铺的窗口，请在里面登录或完成验证";
+const continues = "登录成功后约半分钟，窗口自动关闭、任务自动接着跑；推广页（万相台）登录后请按 Cmd+Q 关闭窗口。没有接着跑时，再到 运行记录 点「重新排队」";
+const tmallSignIn = {
+  MANUAL_ACTION_CHALLENGE: [taskHints.challenge[0], signIn, continues],
+  MANUAL_ACTION_LOGIN_PENDING: [taskHints.loginPending[0], signIn, continues],
+  MANUAL_ACTION_SESSION_ABSENT: [taskHints.session[0], signIn, continues],
+  MANUAL_ACTION_CREDENTIAL: ["平台提示账号或密码不正确", signIn, `${continues}。保存的账号密码需要重新录入，否则下次过期还会停下`],
+  TMALL_SESSION_RENEWAL_FAILED: ["今天的数据已导完；提前续登没有成功，当前登录可能在下次任务前过期", signIn, "登录成功后窗口自动关闭，不需要重新排队"],
+};
+
 const payloadFields = ["ruleKey", "planDate", "logicalRunId", "attemptId", "errorClass"];
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const own = (table, key) => Object.hasOwn(table, key) ? table[key] : undefined;
@@ -120,12 +131,13 @@ export function buildTaskQueueAlert(encodedPayload, now = new Date()) {
     throw new Error("invalid_payload");
   }
   const label = own(taskRules, payload.ruleKey) ?? "自动导入任务（未登记链路/店铺）";
-  const hint = taskHints[own(taskReasons, payload.errorClass) ?? "generic"];
+  const hint = (/^tmall-[a-z]+-daily$/.test(payload.ruleKey) && payload.ruleKey !== "tmall-warehouse-daily" ? own(tmallSignIn, payload.errorClass) : undefined)
+    ?? taskHints[own(taskReasons, payload.errorClass) ?? "generic"];
   const key = createHash("sha256")
     .update(`task-queue-v1|${payload.ruleKey}|${payload.planDate}|${payload.logicalRunId}|${payload.attemptId}`).digest("hex");
   const shanghai = new Date(now.getTime() + 8 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
   const message = ["【运营自动化】需要人工处理", `流程：${label}`, `上海时间：${shanghai}`,
-    `原因：${hint[0]}`, `请你处理：${hint[1]}`, "下一步：处理后到 运行记录 点「重新排队」"].join("\n");
+    `原因：${hint[0]}`, `请你处理：${hint[1]}`, `下一步：${hint[2] ?? "处理后到 运行记录 点「重新排队」"}`].join("\n");
   return { key, message };
 }
 

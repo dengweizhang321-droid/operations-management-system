@@ -33,6 +33,7 @@ import {
 } from "./tmall-multi-store-import-runner";
 import {
   ensureTmallStoreAuthenticatedSession,
+  launchStoreChrome,
   runTmallProductMasterStage,
 } from "./tmall-product-master-export";
 import { runTmallPagewiseProductMasterStage } from "./tmall-pagewise-product-master-export";
@@ -110,7 +111,9 @@ import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, tmallDailyAuto
 import { jackyunDailyAutoimportRoute, jackyunDailyHelperRequestError, parseJackyunDailyAutoimportTaskHeaders, runJackyunDailyAutoimportTask, AttemptNotCurrent as JackyunDailyAttemptNotCurrent,
   type ReportAbandonEvent as JackyunDailyReportAbandonEvent, type ReportFinalEvent as JackyunDailyReportFinalEvent, type ReportSourceEvent as JackyunDailyReportSourceEvent } from "./autoimport/jackyun-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
-import { withNeedsHumanAlert } from "./autoimport/needs-human-alert";
+import { notifyNeedsHuman, withNeedsHumanAlert } from "./autoimport/needs-human-alert";
+import { createTmallLoginAssistTick, requestTmallLoginAssist, requeueAutoimportTask, tmallSessionRenewalFailedCode, withTmallLoginAssist } from "./autoimport/tmall-login-assist";
+import { renewTmallSellerSession } from "./tmall-session-renewal";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { runWarehouseTask } from "./autoimport/warehouse-runner";
 import {
@@ -1376,8 +1379,13 @@ async function serveCommand(argv: string[]) {
     // `tools/tmall-isolated-helper.ts`), so it is never a second coordination
     // mechanism and is still mutually exclusive with any concurrent n8n
     // execution.
-    startAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log: message => process.stderr.write(`${message}\n`),
-      tmallStoreKeys: stores.map(store => store.storeKey) });
+    const log = (message: string) => { process.stderr.write(`${message}\n`); };
+    startAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log,
+      tmallStoreKeys: stores.map(store => store.storeKey),
+      ...(process.platform === "darwin" ? { loginAssist: createTmallLoginAssistTick({ root: projectRoot, log,
+        stores: stores.filter(store => store.loginMode === "macos_workflow_vault"),
+        openWindow: store => launchStoreChrome(store, true),
+        requeue: logicalRunId => requeueAutoimportTask(process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000", logicalRunId) }) } : {}) });
     return result;
   }
   if (workerData?.protocol === jackyunCredentialProbeProtocol) {
@@ -2038,7 +2046,14 @@ async function serveCommand(argv: string[]) {
           try {
             const result = await runTmallDailyAutoimportTask(task, {
               root: projectRoot,
-              report: withNeedsHumanAlert<TmallDailyReportSourceEvent | TmallDailyReportFinalEvent | TmallDailyReportAbandonEvent>(task, async event => autoimportApi(`/api/workflow/autoimport/report`, event), {}),
+              report: withNeedsHumanAlert<TmallDailyReportSourceEvent | TmallDailyReportFinalEvent | TmallDailyReportAbandonEvent>(task,
+                withTmallLoginAssist(projectRoot, task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)), {}),
+              afterFinished: async store => {
+                const renewal = await renewTmallSellerSession(store, { closeBrowser: closeTmallWorkflowBrowser });
+                if (renewal.status !== "needs_human") return;
+                await requestTmallLoginAssist(projectRoot, { storeKey: store.storeKey, planDate: task.planDate, logicalRunId: null, surface: "seller" });
+                await notifyNeedsHuman(task, { kind: "final", outcome: "needs_human", errorClass: tmallSessionRenewalFailedCode }, {});
+              },
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";

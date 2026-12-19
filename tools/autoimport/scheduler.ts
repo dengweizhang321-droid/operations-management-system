@@ -1,4 +1,4 @@
-import { beginClaim } from "../automation-drain";
+import { beginClaim, readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
 import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
 import { autoimportTaskScopeHeader } from "./task-scope";
@@ -324,6 +324,8 @@ export type SchedulerDependencies = {
    * Never hardcoded; omitted (empty) only in tests that do not exercise this
    * exclusion. */
   tmallStoreKeys?: readonly string[];
+  /** Looks after the sign-in windows opened for stopped Tmall tasks (see tmall-login-assist.ts). */
+  loginAssist?: () => Promise<void>;
 };
 
 /** Thrown by claimBackendTask for a claim call that failed with a specific,
@@ -611,6 +613,10 @@ export async function pollOnce(deps: SchedulerDependencies, backendBaseUrl: stri
 
 export type AutoimportScheduler = { stop: () => void };
 
+function drainActive() {
+  try { return readAutomationDrain() !== null; } catch { return true; } // An unreadable gate counts as closed.
+}
+
 /** One timer tick. The wake guard sees every tick, including those skipped while
  * a claim loop is still running, so only real sleep looks like a silence. */
 export function createSchedulerTick(options: {
@@ -655,7 +661,11 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   const tick = createSchedulerTick({
     poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim()), inFlight, wakeGuard, keepAwake,
   });
-  const timer = setInterval(() => { void tick(); }, pollIntervalMs);
+  const timer = setInterval(() => {
+    void tick();
+    // Independent of claiming, but never during a maintenance drain: it may put a task back in the queue.
+    if (deps.loginAssist && !drainActive()) void deps.loginAssist().catch(() => undefined);
+  }, pollIntervalMs);
   timer.unref?.();
   return { stop: () => { clearInterval(timer); keepAwake.set(false); } };
 }

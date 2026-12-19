@@ -9,6 +9,7 @@ import { launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { describeTmallLoginRefusal, observeTmallSession, readTmallSessionDigest } from "./tmall-session-state";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
 import {
   getRegisteredTmallStore,
@@ -1785,13 +1786,28 @@ export async function launchStoreChrome(store: TmallStore, interactiveLogin = fa
   };
 }
 
+/** A page still inside Qianniu has not been sent to the login page, so a slow
+ * list is a loading problem: reload once, then fail as an ordinary error that
+ * the hourly retry may repeat. Anywhere else the login state stays in doubt. */
+export async function waitForTmallSellerSurface(
+  page: Pick<Page, "url" | "reload">, ready: () => Promise<boolean>, wait: typeof waitUntil = waitUntil,
+) {
+  try {
+    await wait(tmallSellerLoginRedirectGraceMs, ready, "等待千牛登录状态加载超时");
+  } catch (error) {
+    if (!isTmallSellerBusinessUrl(page.url())) throw error;
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
+    await wait(2 * tmallSellerLoginRedirectGraceMs, ready, "千牛出售中列表加载超时");
+  }
+}
+
 export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
   let authentication: "existing_session" | "saved_browser_credentials" | "windows_dpapi_credentials" | "macos_workflow_vault" = "existing_session";
-  await waitUntil(tmallSellerLoginRedirectGraceMs, async () => {
+  await waitForTmallSellerSurface(page, async () => {
     const text = await combinedPageText(page);
     return text.includes("出售中") || isTmallSellerLoginUrl(page.url())
       || /扫码登录|密码登录|账户登录|安全验证|人机验证|短信验证码|滑块验证/.test(text);
-  }, "等待千牛登录状态加载超时");
+  });
   const initialText = await combinedPageText(page);
   const loginRequired = isTmallSellerLoginUrl(page.url())
     || /扫码登录|密码登录|账户登录|安全验证|人机验证|短信验证码|滑块验证/.test(initialText)
@@ -1808,7 +1824,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
       } catch (vaultError) {
         // Taobao's silent background risk-check iframe can take ~2s before auto-redirecting into myseller.
         await new Promise((resolve) => setTimeout(resolve, 2_500));
-        if (!isTmallSellerBusinessUrl(page.url())) throw vaultError;
+        if (!isTmallSellerBusinessUrl(page.url())) throw await describeTmallLoginRefusal(tmallAutomationProjectRoot, store.storeKey, page, vaultError);
         authentication = "macos_workflow_vault";
       }
       if (!/\/sellmanage\/on_sale/i.test(page.url())) {
@@ -1895,6 +1911,9 @@ export async function ensureTmallStoreAuthenticatedSession(storeKey = "tmall-yij
     await page.goto(TMALL_SELLER_ON_SALE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
   }
   const session = await ensureTmallSellerSession(page, store);
+  const digest = await readTmallSessionDigest(context).catch(() => null);
+  // Only bookkeeping for the early renewal; it must never fail a working session.
+  if (digest) await observeTmallSession(tmallAutomationProjectRoot, store.storeKey, digest, session.authentication !== "existing_session").catch(() => undefined);
   return {
     ok: true,
     status: session.status,

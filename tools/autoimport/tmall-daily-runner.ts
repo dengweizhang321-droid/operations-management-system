@@ -343,6 +343,9 @@ type RunnerDependencies = {
   pendingPromotionDate?: (store: TmallStore) => Promise<string | null>;
   runProductMaster?: typeof runTmallProductMasterTerminalStage;
   closeBrowser?: typeof closeTmallWorkflowBrowser;
+  /** Called once after an accepted, fully successful `daily` final. Its failure
+   * never changes the finished task. */
+  afterFinished?: (store: TmallStore) => Promise<void>;
 };
 
 function attemptDirectory(root: string, task: Pick<TmallDailyAutoimportTask, "logicalRunId" | "attemptId">) {
@@ -758,5 +761,6 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
   const finalErrorClass = needsHumanErrorClass ?? firstErrorClass;
   await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
     ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
+  if (outcome === "finished" && !anyFailed && (task.scope ?? "daily") === "daily") await options.afterFinished?.(store).catch(() => undefined);
   return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };
 }
