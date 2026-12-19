@@ -34,6 +34,8 @@ const ADMIN_ACTIONS = new Set([
   "create_agent",
   "revoke_agent",
   "mark_gold",
+  "hide_duplicate_reviews",
+  "restore_hidden_reviews",
   "set_auto_annotation",
 ]);
 

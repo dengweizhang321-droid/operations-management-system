@@ -72,6 +72,7 @@ export async function POST(request: Request) {
     ) as {
       repairs?: MarketImageRepairMapping[];
       fills?: MarketImageFillMapping[];
+      rankingImages?: { batchId?: unknown; images?: unknown };
       syncSnapshotImages?: { months?: unknown; dryRun?: unknown; limit?: unknown };
     };
     if (body.fills !== undefined && body.repairs !== undefined) {
@@ -80,11 +81,18 @@ export async function POST(request: Request) {
     if (body.syncSnapshotImages !== undefined && (body.fills !== undefined || body.repairs !== undefined)) {
       throw new PublicApiError(400, "invalid_request", "syncSnapshotImages 不能与 repairs、fills 同时提交");
     }
+    const daily = body.rankingImages;
+    if (daily !== undefined && (daily === null || typeof daily !== "object" || Array.isArray(daily)
+      || body.fills !== undefined || body.repairs !== undefined || body.syncSnapshotImages !== undefined)) {
+      throw new PublicApiError(400, "invalid_request", "rankingImages 必须单独提交");
+    }
     const sync = body.syncSnapshotImages;
     if (sync !== undefined && (sync === null || typeof sync !== "object" || Array.isArray(sync))) {
       throw new PublicApiError(400, "invalid_request", "syncSnapshotImages 必须是对象");
     }
-    const command = sync !== undefined
+    const command = daily !== undefined
+      ? { action: "apply_ranking_images", batchId: daily.batchId, images: daily.images }
+      : sync !== undefined
       ? {
           action: "sync_snapshot_images_from_ranking",
           months: sync.months,

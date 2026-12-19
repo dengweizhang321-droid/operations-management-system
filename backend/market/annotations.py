@@ -21,6 +21,7 @@ from sales.auth import Principal
 
 from .annotation_runtime import FAILURE_MESSAGES, blocked_until, record_failure, record_success, record_unknown_expirations, retry_snapshot
 from . import annotation_activity
+from .annotation_cleanup import hide_duplicate_reviews, restore_hidden_reviews
 from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_SIMILAR, build_job_items,
     previous_image_result, record_human_reviews,
     record_selected_reviews)
@@ -1234,7 +1235,8 @@ def _create_job(payload: dict[str, object], principal: Principal, *, owner_email
             return {**_job_value(existing), "reused": True}
     job_id = f"market-annotation-job-{uuid.uuid4()}"
     candidates = _month_candidate_rows(category, month) if month else _candidate_rows(category)
-    items = build_job_items(candidates, prompt, job_id, model_id=model_id, executor=executor, local_model_name=local_model, limit=limit)
+    carried: list[MarketAnnotationItem] = []
+    items = build_job_items(candidates, prompt, job_id, model_id=model_id, executor=executor, local_model_name=local_model, limit=limit, carried=carried)
     runnable = any(item.status == "queued" for item in items)
     job = MarketAnnotationJob.objects.create(
         id=job_id,
@@ -1255,7 +1257,7 @@ def _create_job(payload: dict[str, object], principal: Principal, *, owner_email
     )
     MarketAnnotationItem.objects.bulk_create(items, batch_size=500)
     _record_recognition_modes(items, prompt, principal)
-    _publish_model_reuse_snapshots(items, prompt)
+    _publish_model_reuse_snapshots([*items, *carried], prompt)
     if executor == "cloud":
         MarketAnnotationCloudRun.objects.create(job_id=job.id, state="paused" if runnable else "completed",
             completed_at=None if runnable else job.completed_at, retry_state_json={})
@@ -2402,6 +2404,10 @@ def execute_annotation_command(payload: dict[str, object], principal: Principal)
         return _update_review(payload, principal)
     if action == "select_filtered":
         return _select_filtered(payload, principal)
+    if action == "hide_duplicate_reviews":
+        return hide_duplicate_reviews(payload, principal)
+    if action == "restore_hidden_reviews":
+        return restore_hidden_reviews(payload, principal)
     if action == "commit":
         return _commit(payload, principal)
     if action == "commit_selected":

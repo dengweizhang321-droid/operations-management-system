@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from sales.auth import Principal
 
+from .classification import backfill_ranking_subcategories, revert_subcategory_backfill
 from .errors import MarketApiError
 from .models import (
     AUTO_ANNOTATION_RULE_KIND,
@@ -1199,6 +1200,10 @@ def execute_master_command(payload: dict[str, object], principal: Principal) -> 
         return _confirm_price(payload, principal)
     if action == "update_sku_master":
         return _update_sku_master(payload, principal)
+    if action == "backfill_ranking_subcategories":
+        return backfill_ranking_subcategories(payload, principal)
+    if action == "revert_subcategory_backfill":
+        return revert_subcategory_backfill(payload, principal)
     if action == "confirm_brand":
         return _confirm_brand(payload, principal)
     if action == "confirm_brand_suggestions_batch":

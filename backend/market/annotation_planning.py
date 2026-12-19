@@ -25,6 +25,8 @@ from .revisions import canonical_json
 PLANNING_CHUNK_SIZE = 256
 HUMAN_REVIEW_ENTITY = "market_annotation_human_review"
 FORMAL_PRICE_TYPES = {"标准售价", "到手价", "券后价"}
+# The image carries no price that could become official, and the model said so clearly.
+SETTLED_PRICE_TYPES = {"明确无标价", "起售价", "价格区间", "定金", "分期金额", "最低规格价格"}
 IDENTITY_FIELDS = ("category", "scope", "sku_code", "ranking_dimension")
 IMAGE_FIELDS = (*IDENTITY_FIELDS, "image_content_sha256")
 # Model-result reuse is keyed by the image alone inside one category; the
@@ -229,6 +231,29 @@ def _previous_results(image_filter, prompt):
     return {_key(row, IMAGE_FIELDS): row for row in _latest(rows, IMAGE_FIELDS, "updated_at") if row.status != "rejected"}
 
 
+def _open_reviews(rows, prompt):
+    """Latest still-open review of the exact same SKU, month and image in a job that still counts."""
+    archived = MarketAnnotationJob.objects.filter(category=prompt.category, status__in=["deleted", "cancelled"])
+    fields = (*IMAGE_FIELDS, "month")
+    open_rows = MarketAnnotationItem.objects.filter(_predicate(rows, fields), category=prompt.category,
+        status__in=["review_pending", "approved"]).exclude(job_id__in=archived.values("id"))
+    return {_key(row, fields): row for row in _latest(open_rows, fields, "updated_at")}
+
+
+def _settled_without_price(item):
+    """Nothing is left to decide about this image once its classification is fixed.
+
+    An unclear price ("无法判断") must be seen by a person once; after that the same image
+    does not come back. A price that could become official always needs its review.
+    """
+    if item is None:
+        return False
+    result = _SavedResult(item)
+    if result.ai_price_type in SETTLED_PRICE_TYPES:
+        return True
+    return result.ai_price_type == "无法判断" and (item.status == "committed" or _human(item.reviewed_by))
+
+
 def previous_image_result(item, prompt, fixed_segment, *, source_id=""):
     """(item, cache, result) of this SKU's previous image, or None when it cannot be reused.
 
@@ -280,16 +305,23 @@ def _bounded_context(rows, prompt):
     blocked = {_key(row, IMAGE_FIELDS): row for row in _latest(MarketAnnotationItem.objects.filter(
         image_filter, category=prompt.category, status="failed", attempt_count__gte=3).exclude(image_content_sha256=""), IMAGE_FIELDS, "updated_at")}
     previous = _previous_results(image_filter, prompt)
-    return snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous
+    open_reviews = _open_reviews([(*_key(row), caches[row.image_url].content_sha256 if row.image_url in caches
+        and caches[row.image_url].content_sha256 else row.image_content_sha256, row.month) for row in snapshots.values()], prompt)
+    return snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous, open_reviews
 
 
 def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
-                    local_model_name="", limit, now=None):
+                    local_model_name="", limit, now=None, carried=None):
     """Scan the complete ordered candidate source in bounded batches until limit.
 
     This returns unsaved candidates. The caller retains its existing Prompt row
     lock, work-key reuse, item/audit bulk insertion, and outer atomic transaction.
     Historical quarantine rows are never changed or granted a new attempt.
+
+    A candidate that needs no decision gets no new review: the same image is already waiting in
+    an earlier job, or its classification is fixed and the image holds no official price. The
+    latter's known result is appended to ``carried`` (when given) so the caller can still show
+    it on a new month's snapshot; those objects are never saved as items.
     """
     now = now or timezone.now()
     iterator = iter(candidate_rows.iterator(chunk_size=PLANNING_CHUNK_SIZE)
@@ -297,7 +329,7 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
     items = []
     model_any, model_full = _model_results(prompt, model_id, executor, local_model_name)
     while rows := list(islice(iterator, PLANNING_CHUNK_SIZE)):
-        snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous = _bounded_context(rows, prompt)
+        snapshots, caches, annotations, fallback, histories, jobs, events, gold, blocked, previous, open_reviews = _bounded_context(rows, prompt)
         for row in rows:
             if len(items) >= limit:
                 return items
@@ -326,6 +358,20 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
             if trusted_review and history.reviewed_segment in prompt.segments_json:
                 if not annotation or _revision_time(history) >= _revision_time(annotation):
                     valid_segment = history.reviewed_segment
+            waiting = open_reviews.get((*key, snapshot.month))
+            waiting_segment = (waiting.reviewed_segment or waiting.ai_segment) if waiting else ""
+            if waiting_segment in prompt.segments_json and waiting_segment and valid_segment in {"", waiting_segment}:
+                continue
+            settled = previous.get(key)
+            if valid_segment and _settled_without_price(settled):
+                if carried is not None and (snapshot.source_job_item_id, snapshot.ai_price_type) != (
+                        settled.id, _SavedResult(settled).ai_price_type):
+                    known = MarketAnnotationItem(id=settled.id, job_id=settled.job_id, category=row.category, scope=row.scope,
+                        sku_code=row.sku_code, ranking_dimension=row.ranking_dimension, month=snapshot.month,
+                        image_content_sha256=image_hash)
+                    _copy_model_result(known, _SavedResult(settled), valid_segment)
+                    carried.append(known)
+                continue
             no_price = _clear_no_price(history, history_job, prompt, model_id, executor,
                 local_model_name, annotation, gold.get(key), event)
             newer_formal = bool(annotation and history

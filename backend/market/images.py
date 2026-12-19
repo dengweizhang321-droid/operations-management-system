@@ -19,6 +19,7 @@ from .models import (
     MarketImageCacheClaim,
     MarketImageCacheJob,
     MarketImageCacheJobItem,
+    MarketImportBatch,
     MarketMasterIdentity,
     MarketMasterAuditLog,
     MarketPriceSnapshot,
@@ -464,6 +465,8 @@ def _finish(payload: dict[str, object], principal: Principal) -> dict[str, objec
     job.next_run_at = timezone.now() + timedelta(seconds=5) if job.status == "queued" else None
     job.completed_at = timezone.now() if job.status == "completed" else None
     job.save()
+    if job.status == "completed" and job.scope_key == f"{RANKING_IMAGE_SCOPE}{job.batch_id}":
+        _adopt_changed_ranking_images(job.batch_id, principal)
     return {"ok": True, "job": _job_value(job)}
 
 
@@ -746,6 +749,136 @@ def _fill_missing_images(payload: dict[str, object], principal: Principal) -> di
     }
 
 
+# Cache jobs of images written by _apply_ranking_images; the rest of the key is the import batch.
+RANKING_IMAGE_SCOPE = "ranking-images:"
+
+
+def _batch_period(batch_id: str) -> dict[str, str]:
+    """The single category and day an import batch covers; images are only ever written inside it."""
+    batch = MarketImportBatch.objects.filter(id=batch_id, status="completed").first()
+    if batch is None:
+        raise _error("市场导入批次不存在", code="not_found", status=404)
+    ranges = batch.scope_json.get("ranges") if isinstance(batch.scope_json, dict) else None
+    if not isinstance(ranges, list) or len(ranges) != 1 or ranges[0].get("periodStart") != ranges[0].get("periodEnd"):
+        raise _error("只支持单一类目、单个自然日的导入批次")
+    return ranges[0]
+
+
+def _apply_ranking_images(payload: dict[str, object], principal: Principal) -> dict[str, object]:
+    """Write one day's main images onto that day's ranking rows and that month's price snapshots.
+
+    The caller names the import batch, and category, scope and day come from the batch itself, so
+    an image can never reach another day or month. Only empty rows and empty snapshots are written
+    here. A snapshot that already has another image is settled after the new one has been
+    downloaded, by content (_adopt_changed_ranking_images).
+    """
+    if set(payload) != {"action", "batchId", "images"}:
+        raise _error("当日主图参数无效")
+    batch_id = _text(payload.get("batchId"), "batchId", 128, required=True)
+    images = payload.get("images")
+    if not isinstance(images, list) or not images or len(images) > MAX_FILLS:
+        raise _error("images 必须是 1–1000 项的数组")
+    wanted: dict[str, str] = {}
+    for value in images:
+        if not isinstance(value, dict) or set(value) != {"skuCode", "imageUrl"}:
+            raise _error("当日主图项无效")
+        sku = _text(value.get("skuCode"), "skuCode", 200, required=True)
+        url = _text(value.get("imageUrl"), "imageUrl", 2_048, required=True)
+        if not url.startswith("https://"):
+            raise _error("当日主图地址必须是 HTTPS")
+        if wanted.setdefault(sku, url) != url:
+            raise _error("同一 SKU 出现不同的当日主图")
+    period = _batch_period(batch_id)
+    identity = (period["category"], period["scope"], period["rankingDimension"])
+    month = period["periodEnd"][:7]
+    with transaction.atomic():
+        day = MarketRankingEntry.objects.filter(
+            last_import_batch_id=batch_id, category=identity[0], scope=identity[1], ranking_dimension=identity[2],
+            period_start=period["periodStart"], period_end=period["periodEnd"],
+        )
+        rows = list(day.values("id", "sku_code", "image_url"))
+        now = timezone.now()
+        filled: dict[str, str] = {}
+        for row in rows:
+            url = wanted.get(row["sku_code"])
+            if url and not row["image_url"] and MarketRankingEntry.objects.filter(
+                id=row["id"], image_url="",
+            ).update(image_url=url, updated_at=now):
+                filled[row["sku_code"]] = url
+        snapshots = _fill_snapshot_images([(*identity, sku, month, url) for sku, url in sorted(filled.items())])
+        if filled:
+            job, created = MarketImageCacheJob.objects.get_or_create(
+                scope_key=f"{RANKING_IMAGE_SCOPE}{batch_id}",
+                # The batch id lets finished downloads start automatic recognition for this category.
+                defaults={"id": f"market-image-cache-{uuid.uuid4()}", "batch_id": batch_id,
+                          "requested_by": principal.email.lower(), "discovery_complete": True},
+            )
+            known = set(MarketImageCacheJobItem.objects.filter(job_id=job.id).values_list("source_url", flat=True))
+            urls = sorted(set(filled.values()) - known)
+            MarketImageCacheJobItem.objects.bulk_create([MarketImageCacheJobItem(job_id=job.id, source_url=url) for url in urls])
+            job.discovered_count = len(known) + len(urls)
+            if not created and job.status in {"completed", "failed"}:
+                job.status, job.completed_at, job.next_run_at = "queued", None, None
+            job.save(update_fields=["discovered_count", "status", "completed_at", "next_run_at", "updated_at"])
+            _audit(principal, "apply_market_ranking_images", job.id, {}, {
+                "batchId": batch_id, "entriesFilled": len(filled), "snapshotsFilled": snapshots["filled"],
+            })
+            bump_revision({"kind": "ranking_images", "batchId": batch_id, "entriesFilled": len(filled)})
+    return {
+        "rows": len(rows), "entriesFilled": len(filled), "snapshotsFilled": snapshots["filled"],
+        "withImage": sum(1 for row in rows if row["image_url"] or row["sku_code"] in filled),
+        "unmatchedImages": len(set(wanted) - {row["sku_code"] for row in rows}),
+    }
+
+
+def _adopt_changed_ranking_images(batch_id: str, principal: Principal) -> int:
+    """Move this month's snapshots to the day's image when the picture itself changed.
+
+    The same content under another address changes nothing, so a confirmed price survives. A really
+    different picture resets the price evidence exactly as an import with a new image does. Only
+    the newest imaged day of the month may replace an image, so a late backfill never does.
+    """
+    period = _batch_period(batch_id)
+    scoped = dict(category=period["category"], scope=period["scope"], ranking_dimension=period["rankingDimension"])
+    month = period["periodEnd"][:7]
+    day = dict(MarketRankingEntry.objects.filter(
+        **scoped, last_import_batch_id=batch_id, period_end=period["periodEnd"],
+    ).exclude(image_url="").values_list("sku_code", "image_url"))
+    if not day:
+        return 0
+    newer = set(MarketRankingEntry.objects.filter(
+        **scoped, sku_code__in=day, period_end__gt=period["periodEnd"], period_end__lte=f"{month}-31",
+    ).exclude(image_url="").values_list("sku_code", flat=True))
+    snapshots = [row for row in MarketPriceSnapshot.objects.select_for_update().filter(
+        **scoped, month=month, sku_code__in=set(day) - newer,
+    ).exclude(image_url="") if row.image_url != day[row.sku_code]]
+    hashes = dict(MarketImageCache.objects.filter(
+        source_url__in={day[row.sku_code] for row in snapshots} | {row.image_url for row in snapshots}, status="ready",
+    ).exclude(content_sha256="").values_list("source_url", "content_sha256"))
+    before = []
+    for row in snapshots:
+        url = day[row.sku_code]
+        new_hash, old_hash = hashes.get(url, ""), row.image_content_sha256 or hashes.get(row.image_url, "")
+        # An old picture that cannot be compared never costs a confirmed price.
+        if not new_hash or new_hash == old_hash or (not old_hash and row.confirmed_market_price_cents is not None):
+            continue
+        before.append({
+            "id": row.id, "imageUrl": row.image_url, "imageContentSha256": row.image_content_sha256,
+            "confirmedMarketPriceCents": row.confirmed_market_price_cents, "aiPriceType": row.ai_price_type,
+            "confirmedBy": row.confirmed_by, "confirmedAt": iso(row.confirmed_at), "sourceJobItemId": row.source_job_item_id,
+        })
+        row.image_url, row.image_content_sha256 = url, new_hash
+        row.ai_image_price_cents, row.ai_price_type, row.ai_confidence_bps, row.ai_reason = None, "", None, ""
+        row.confirmed_market_price_cents, row.confirmed_by, row.confirmed_at = None, "", None
+        row.source_job_item_id, row.prompt_version_id = "", ""
+        row.confirmation_status = "source_table" if row.source_price_cents is not None else "missing"
+        row.save()
+    if before:
+        _audit(principal, "adopt_changed_market_ranking_images", batch_id, {"snapshots": before}, {"changed": len(before)})
+        bump_revision({"kind": "ranking_image_changes", "batchId": batch_id, "changed": len(before)})
+    return len(before)
+
+
 def _sync_snapshot_images_from_ranking(payload: dict[str, object], principal: Principal) -> dict[str, object]:
     """Copy same-identity, same-month ranking images onto empty price snapshots.
 
@@ -853,6 +986,8 @@ def execute_image_command(payload: dict[str, object], principal: Principal) -> o
         return _repairs(payload, principal)
     if action == "fill_missing_images":
         return _fill_missing_images(payload, principal)
+    if action == "apply_ranking_images":
+        return _apply_ranking_images(payload, principal)
     if action == "sync_snapshot_images_from_ranking":
         return _sync_snapshot_images_from_ranking(payload, principal)
     raise _error("不支持的市场图片操作")

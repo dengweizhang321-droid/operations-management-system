@@ -2,7 +2,10 @@
 
 All eight counters come from one database snapshot. A price awaiting human
 confirmation is not necessarily an image awaiting inference. Existing results
-are matched by full identity, month and current image before estimating work.
+are matched by full identity, month and current image before estimating work. A
+snapshot that already shows the recognized price type of its current image counts as
+recognized without a review item: planning opens no new review for a known image
+whose classification is fixed and that holds no official price.
 """
 from django.db import connection
 
@@ -45,6 +48,7 @@ def system_kpis() -> dict[str, int]:
     ), pending AS MATERIALIZED (
       SELECT s.category,s.scope,s.ranking_dimension,s.sku_code,s.month,s.current_hash
       FROM snapshots s WHERE s.confirmed_market_price_cents IS NULL
+        AND NOT (s.ai_price_type<>'' AND s.current_hash<>'' AND s.image_content_sha256=s.current_hash)
         AND NOT EXISTS (
           SELECT 1 FROM market_annotation_items result
           WHERE result.category=s.category AND result.scope=s.scope

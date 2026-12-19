@@ -4,9 +4,10 @@ import test from "node:test";
 
 import { marketItem } from "../lib/market/cache-payload-validators";
 import {
-  collectJdPageImages, FILL_CANDIDATE_PAGE_SIZE, fetchJdImages, fillMissingImagesOnOpenPage, installMarketImageCapture,
+  applyRankingDayImages, collectJdPageImages, FILL_CANDIDATE_PAGE_SIZE, fetchJdImages, fillMissingImagesOnOpenPage, installMarketImageCapture, rankingRequestIdentity,
   jdMarketRankingPageUrl, readFillCandidates, type JdMarketImageFillResult,
 } from "../lib/market/jd-image-fill";
+import { imagesLow } from "../tools/autoimport/jd-market-runner";
 import { fillMissingImagesBestEffort } from "../tools/jd-market-ranking-daily";
 
 function rankingItem(overrides: Record<string, unknown> = {}) {
@@ -104,9 +105,9 @@ function fakeRankingPage(evaluate: (arg: { ids: string[]; requestHeaders: Record
   const visited: string[] = [];
   return {
     visited,
-    emit(endpoint: string, body: unknown, headers: Record<string, string> = {}) {
+    emit(endpoint: string, body: unknown, headers: Record<string, string> = {}, postData = "") {
       for (const listener of listeners) listener({ url: () => endpoint, status: () => 200, headers: () => ({ "content-type": "application/json" }),
-        request: () => ({ headers: () => headers }), text: async () => JSON.stringify(body) });
+        request: () => ({ headers: () => headers, postData: () => postData }), text: async () => JSON.stringify(body) });
     },
     on: (_event: string, listener: (response: unknown) => void) => { listeners.push(listener); },
     url: () => url,
@@ -140,6 +141,32 @@ test("image fill stays on the current ranking page, uses its own images first an
   assert.equal(result.source?.pageResponses, 1);
   assert.equal(result.source?.imageApi, 1);
   assert.ok(!JSON.stringify(result.source).includes("secret"));
+});
+
+test("a day's images come only from the page's own answer for that category and day", async () => {
+  const endpoint = "https://szgateway.jd.com/api/lowcode/industryTop/indProductRank/productRank.ajax";
+  const page = fakeRankingPage(() => { throw new Error("the retired image API must not be asked"); });
+  installMarketImageCapture(page as never);
+  const answer = (sku: string, name: string) => ({ body: { data: [{ sku_id: sku, img_src: `//img10.360buyimg.com/n3/jfs/${name}.png` }] } });
+  const query = (third: string, date: string) => JSON.stringify({ saleOrdCate2: "44742", saleOrdCate3: [third], startDate: date, endDate: date, compareDate: "2026-12-01" });
+  page.emit(endpoint, answer("100001", "wanted"), {}, query("44756", "2026-12-18"));
+  page.emit(endpoint, answer("100001", "other-day"), {}, query("44756", "2026-12-17"));
+  page.emit(endpoint, answer("100002", "other-category"), {}, query("44790", "2026-12-18"));
+  page.emit(endpoint, answer("100003", "two-days"), {}, JSON.stringify({ saleOrdCate3: "44756", startDate: "2026-12-17", endDate: "2026-12-18" }));
+  const posted: unknown[] = [];
+  const request = async (_url: unknown, init?: RequestInit) => {
+    posted.push(JSON.parse(String(init?.body)));
+    return Response.json({ result: { rows: 200, withImage: 1, entriesFilled: 1, snapshotsFilled: 1, unmatchedImages: 0 } });
+  };
+  const day = { baseUrl: planIdentity.baseUrl, batchId: "batch-1", thirdIndId: "44756", date: "2026-12-18", since: 0 };
+  const result = await applyRankingDayImages(page, day, request);
+  assert.deepEqual(posted, [{ rankingImages: { batchId: "batch-1", images: [{ skuCode: "100001", imageUrl: "https://img10.360buyimg.com/n5/jfs/wanted.png" }] } }]);
+  assert.equal(result.pageImages, 1);
+  assert.equal(imagesLow([{ date: day.date, ok: true, result }]), true);
+  await assert.rejects(applyRankingDayImages(page, { ...day, since: Date.now() + 1_000 }, request), /没有返回该类目该日期的主图/);
+  assert.equal(imagesLow([{ date: day.date, ok: false, warning: "x" }]), true);
+  assert.equal(imagesLow([{ date: day.date, ok: true, result: { ...result, withImage: 190 } }]), false);
+  assert.deepEqual(rankingRequestIdentity(`${endpoint}?startDate=20261218&cate=44756`, "endDate=2026-12-18&x=%5B1%5D").dates, ["2026-12-18"]);
 });
 
 test("an image API failure keeps earlier images and is reported; a redirect to login stops a standalone run", async () => {

@@ -126,6 +126,8 @@ ADMIN_ANNOTATION_ACTIONS = {
     "create_agent",
     "revoke_agent",
     "mark_gold",
+    "hide_duplicate_reviews",
+    "restore_hidden_reviews",
     "set_auto_annotation",
 }
 

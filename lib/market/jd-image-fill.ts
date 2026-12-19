@@ -105,11 +105,28 @@ export async function assertStoreIdentity(page: Page, expected: { shopId: string
   return assertJdProductDetailStoreIdentity(parseJdProductDetailStoreIdentity(candidates), expected);
 }
 
-type PageImageCapture = { images: Map<string, string>; endpoints: Map<string, JdMarketImageEndpoint>; headers: Record<string, string>; pending: Set<Promise<void>> };
+/** One answer of the page's own ranking API, with the request that asked for it. */
+type RankingImageResponse = { at: number; images: Map<string, string>; ids: string[]; dates: string[] };
+type PageImageCapture = { rankings: RankingImageResponse[]; images: Map<string, string>; endpoints: Map<string, JdMarketImageEndpoint>; headers: Record<string, string>; pending: Set<Promise<void>> };
 const pageImageCaptures = new WeakMap<object, PageImageCapture>();
 const replayableHeaderNames = new Set(["accept", "p-pin", "user-mnp", "user-mup", "uuid", "x-requested-with"]);
 const MAX_CAPTURED_BODY_BYTES = 5 * 1024 * 1024;
 const MAX_CAPTURED_ENDPOINTS = 30;
+const MAX_CAPTURED_RANKINGS = 20;
+const RANKING_API_PATH = "/api/lowcode/industryTop/indProductRank/productRank.ajax";
+
+/**
+ * Category ids and days a ranking request names, whatever its field names are: startDate and endDate
+ * when present, otherwise every date in the request. Values are only compared, never logged or stored.
+ */
+export function rankingRequestIdentity(url: string, postData: string) {
+  const source = `${decodeURIComponent(new URL(url).search.replace(/\+/g, " "))}\n${/%[0-9a-f]{2}/i.test(postData) ? decodeURIComponent(postData.replace(/\+/g, " ")) : postData}`;
+  const day = (value: string) => value.length === 8 ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6)}` : value;
+  const pattern = "20\\d{2}-?[01]\\d-?[0-3]\\d";
+  const named = [...source.matchAll(new RegExp(`(?:startDate|endDate)\\W{1,6}(${pattern})(?!\\d)`, "gi"))].map((match) => day(match[1]!));
+  const dates = named.length ? named : [...source.matchAll(new RegExp(`(?<!\\d)${pattern}(?!\\d)`, "g"))].map((match) => day(match[0]));
+  return { dates: [...new Set(dates)], ids: [...new Set(source.match(/(?<!\d)\d{3,9}(?!\d)/g) ?? [])] };
+}
 
 /** SKU -> main image pairs found in one JSON body. Only explicit SKU keys count, never SPU or generic ids. */
 export function collectJdPageImages(body: unknown) {
@@ -135,7 +152,7 @@ export function collectJdPageImages(body: unknown) {
 /** Passively records what the ranking page itself loads. Call once, before the first navigation. */
 export function installMarketImageCapture(page: Pick<Page, "on">) {
   if (pageImageCaptures.has(page)) return;
-  const capture: PageImageCapture = { images: new Map(), endpoints: new Map(), headers: {}, pending: new Set() };
+  const capture: PageImageCapture = { rankings: [], images: new Map(), endpoints: new Map(), headers: {}, pending: new Set() };
   pageImageCaptures.set(page, capture);
   page.on("response", (response) => {
     const work = (async () => {
@@ -150,6 +167,10 @@ export function installMarketImageCapture(page: Pick<Page, "on">) {
       if (text.length > MAX_CAPTURED_BODY_BYTES) return;
       const found = collectJdPageImages(JSON.parse(text) as unknown);
       for (const [skuId, imageUrl] of found.images) capture.images.set(skuId, imageUrl);
+      if (url.pathname === RANKING_API_PATH && found.images.size) {
+        capture.rankings.push({ at: Date.now(), images: found.images, ...rankingRequestIdentity(response.url(), response.request().postData() ?? "") });
+        capture.rankings.splice(0, capture.rankings.length - MAX_CAPTURED_RANKINGS);
+      }
       const endpoint = `${url.hostname}${url.pathname}`;
       if (capture.endpoints.has(endpoint) || capture.endpoints.size < MAX_CAPTURED_ENDPOINTS) {
         capture.endpoints.set(endpoint, { endpoint, status: response.status(),
@@ -159,6 +180,41 @@ export function installMarketImageCapture(page: Pick<Page, "on">) {
     capture.pending.add(work);
     void work.finally(() => capture.pending.delete(work));
   });
+}
+
+export type JdRankingDayImageResult = {
+  /** Rows of the day, and how many of them carry a main image afterwards. */
+  rows: number; withImage: number; entriesFilled: number; snapshotsFilled: number; unmatchedImages: number;
+  /** Images the page returned for exactly this category and day. */
+  pageImages: number;
+};
+
+/**
+ * Write the main images the ranking page itself returned for one category and day onto that day's
+ * import batch. Only answers to a request naming exactly this category and day count, so an image can
+ * never land on another day; with no such answer the rows stay empty.
+ */
+export async function applyRankingDayImages(
+  page: object,
+  day: { baseUrl: string; batchId: string; thirdIndId: string; date: string; since: number },
+  request: MarketImageCacheRequest = fetch,
+): Promise<JdRankingDayImageResult> {
+  const capture = pageImageCaptures.get(page);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([Promise.allSettled([...capture?.pending ?? []]), new Promise((resolve) => { timer = setTimeout(resolve, 5_000); })]);
+  clearTimeout(timer);
+  const images = new Map<string, string>();
+  for (const answer of capture?.rankings ?? []) {
+    if (answer.at < day.since || answer.dates.length !== 1 || answer.dates[0] !== day.date || !answer.ids.includes(day.thirdIndId)) continue;
+    for (const [skuCode, imageUrl] of answer.images) images.set(skuCode, imageUrl);
+  }
+  if (!images.size) throw new Error("榜单页没有返回该类目该日期的主图");
+  const body = await jsonRequest<{ result: Omit<JdRankingDayImageResult, "pageImages"> }>(`${normalizeBaseUrl(day.baseUrl)}/api/market/images/repair`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ rankingImages: { batchId: day.batchId, images: [...images].map(([skuCode, imageUrl]) => ({ skuCode, imageUrl })) } }),
+  }, request);
+  return { ...body.result, pageImages: images.size };
 }
 
 /** Stays on the ranking page the caller already verified; only a standalone run navigates and verifies here. */

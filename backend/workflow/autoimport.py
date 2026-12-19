@@ -1114,6 +1114,10 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
             # diagnosed from the task row itself (no new column needed).
             source_errors = {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}
             plan_summary_updates = {**plan_summary_updates, "lastErrorClass": error_class, "sourceErrors": source_errors}
+        elif status == "imported" and error_class:
+            # A warning beside a successful import (e.g. JD_MARKET_IMAGES_LOW): visible on
+            # the source, without touching its status, the run's outcome or the retries.
+            plan_summary_updates = {"sourceErrors": {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}}
         if success_date_count is not None or failed_date_count is not None or batch_ids is not None:
             plan_summary_updates = {**plan_summary_updates, "dailyGap": {
                 "successDateCount": success_date_count, "failedDateCount": failed_date_count, "batchIds": batch_ids,

@@ -9,12 +9,11 @@ import { closeChromeBrowser, launchDedicatedChrome, waitForChrome } from "../../
 import { getJdStore, type JdStore } from "../../lib/jd/store-registry";
 import { withJdChromiumRunLock, isJdChromiumRunLockBusyError } from "../../lib/jd/chromium-run-lock";
 import { ensureJdStoreAuthenticatedSession, JdLoginGateError } from "../jd-saved-login";
-import { fillMissingImagesOnOpenPage } from "../../lib/market/jd-image-fill";
+import { applyRankingDayImages, type JdRankingDayImageResult } from "../../lib/market/jd-image-fill";
 import {
   assertStoreIdentity,
   dismissRankingNotice,
   downloadRankingWorkbook,
-  fillMissingImagesBestEffort,
   importRankingFile,
   installRequestCapture,
   inspectSignedChunk,
@@ -148,7 +147,17 @@ class LockBusyAbandon extends Error {
 }
 
 export type CategoryWork = { source: string; category: JdMarketDailyCategoryConfig; missingDates: string[] };
-export type CategoryOutcome = { status: "imported" | "failed"; stage: string; errorClass?: string; rawFileSha256?: string; rowCount: number; batchId?: string };
+export type CategoryOutcome = { status: "imported" | "failed"; stage: string; errorClass?: string; rawFileSha256?: string; rowCount: number; batchId?: string; images?: DayImages[] };
+/** Main images written for one imported day. Informational: it never changes the source's own status. */
+export type DayImages = { date: string; ok: boolean; warning?: string; result?: JdRankingDayImageResult };
+
+/** Shown as the source's error code while the source itself stays imported. */
+export const lowImageErrorClass = "JD_MARKET_IMAGES_LOW";
+const LOW_IMAGE_RATIO = 0.8;
+
+export function imagesLow(images: readonly DayImages[] = []) {
+  return images.some((day) => !day.result || (day.result.rows > 0 && day.result.withImage / day.result.rows < LOW_IMAGE_RATIO));
+}
 
 /** Session-level needs_human: the whole login/verification/store-identity
  * state the shared Chromium profile is in is suspect, so every remaining
@@ -239,8 +248,7 @@ async function reportRunnerFailure(options: Pick<RunnerDependencies, "report">, 
 
 /** Everything one claimed attempt needs once at least one category has a gap:
  * open exactly one Chromium session under the shared lock, run every
- * category in `work` through it, and return each category's outcome plus the
- * best-effort image-fill result. Factored out as its own injectable function
+ * category in `work` through it, and return each category's outcome. Factored out as its own injectable function
  * (default implementation: `defaultJdMarketSession`) so unit tests can
  * exercise the whole claim/report/error-classification state machine with a
  * fake session that never launches a browser -- the same shape
@@ -256,15 +264,12 @@ export type RunnerSession = (input: {
   /** Heartbeats before each date; throws AttemptNotCurrent on 409, which must
    * propagate out of the session with no report at all. */
   heartbeat: Heartbeat;
-  /** Heartbeats again (best-effort) during the post-import image fill. */
-  imageHeartbeat: Heartbeat;
-  fillImages?: typeof fillMissingImagesOnOpenPage;
+  applyImages?: typeof applyRankingDayImages;
   download?: RunnerDownload;
   log: (source: string, stage: string, errorClass: string, message: string) => void;
 }) => Promise<{
   outcomesBySource: Map<string, CategoryOutcome>;
   haltReason?: { kind: "human" | "browser"; errorClass: string };
-  imageFill?: Awaited<ReturnType<typeof fillMissingImagesBestEffort>>;
 }>;
 
 type RunnerDownload = (
@@ -283,7 +288,7 @@ type RunnerDependencies = {
   session?: RunnerSession;
   /** Forwarded to the default session only; ignored when `session` is injected. */
   download?: RunnerDownload;
-  fillImages?: typeof fillMissingImagesOnOpenPage;
+  applyImages?: typeof applyRankingDayImages;
   report: Reporter; heartbeat: Heartbeat;
 };
 
@@ -309,8 +314,9 @@ function runDirectoryFor(root: string, task: Pick<JdMarketAutoimportTask, "logic
  *    a gap: selects the category once, downloads+imports each missing date
  *    one at a time (heartbeat before each date), re-checks that category's
  *    own coverage once all its dates are attempted, and records exactly one
- *    outcome for that category, then runs a best-effort image fill with its
- *    own 60-second heartbeat ticker (never changes any source's status).
+ *    outcome for that category. Right after each import the main images the
+ *    page itself returned for that category and day are written onto that
+ *    day's rows (best effort, never changes any source's status).
  * 4. A session-level needs_human error stops every remaining category
  *    immediately (未尝试的来源不报); a browser-level failure (Chromium/page
  *    gone) does the same, since no further category could succeed either.
@@ -365,28 +371,18 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
   await options.heartbeat();
   await mkdir(runDirectory, { recursive: true });
 
-  let imageFillHeartbeatAttemptNotCurrent = false;
   let outcomesBySource: Map<string, CategoryOutcome>;
   let haltReason: { kind: "human" | "browser"; errorClass: string } | undefined;
-  let imageFillResult: Awaited<ReturnType<typeof fillMissingImagesBestEffort>> | undefined;
 
   try {
     const sessionResult = await withJdChromiumRunLock("market-ranking", () => (options.session ?? defaultJdMarketSession)({
       store, config, baseUrl, runDirectory, work, endDate, request: options.request,
       heartbeat: options.heartbeat,
-      imageHeartbeat: async () => {
-        try { await options.heartbeat(); }
-        catch (error) {
-          if (error instanceof AttemptNotCurrent) { imageFillHeartbeatAttemptNotCurrent = true; return; }
-          throw error;
-        }
-      },
-      fillImages: options.fillImages, download: options.download,
+      applyImages: options.applyImages, download: options.download,
       log: (source, stage, errorClass, message) => console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${source} stage=${stage} errorClass=${errorClass} message=${message}`),
     }));
     outcomesBySource = sessionResult.outcomesBySource;
     haltReason = sessionResult.haltReason;
-    imageFillResult = sessionResult.imageFill;
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
     if (isJdChromiumRunLockBusyError(error)) throw new LockBusyAbandon();
@@ -402,7 +398,8 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
     await options.report({
       kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: item.source,
       status: outcome.status === "imported" ? (item.missingDates.length === 0 ? "duplicate" : "imported") : "failed",
-      stage: outcome.stage, ...(outcome.errorClass ? { errorClass: outcome.errorClass } : {}),
+      stage: outcome.stage, ...(outcome.errorClass ? { errorClass: outcome.errorClass }
+        : outcome.status === "imported" && imagesLow(outcome.images) ? { errorClass: lowImageErrorClass } : {}),
       ...(outcome.rawFileSha256 ? { rawFileSha256: outcome.rawFileSha256 } : {}), rowCount: outcome.rowCount,
       ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
     });
@@ -420,28 +417,25 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
     return { outcome: "failed" as const, errorClass: haltReason.errorClass, importedSources, failedSources };
   }
   const outcome: FinalOutcome = failedSources.length === 0 ? "finished" : importedSources.length > 0 ? "finished" : "failed";
-  if (!imageFillHeartbeatAttemptNotCurrent) {
-    await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
-      ...(failedSources.length > 0 ? { errorClass: "JD_MARKET_AUTOIMPORT_FAILED" } : {}) });
-  }
-  return { outcome, importedSources, failedSources, imageFill: imageFillResult };
+  await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
+    ...(failedSources.length > 0 ? { errorClass: "JD_MARKET_AUTOIMPORT_FAILED" } : {}) });
+  const images = Object.fromEntries([...outcomesBySource].filter(([, value]) => value.images?.length).map(([source, value]) => [source, value.images]));
+  return { outcome, importedSources, failedSources, images };
 }
 
 /** Real implementation of `RunnerSession`: launches the store's dedicated
  * Chromium profile, logs in, verifies store identity, dismisses the ranking
  * notice, then drives every category in `work` through the actual jdsz page
  * (selectRankingIdentity once per category, downloadRankingWorkbook +
- * inspectSignedChunk + importRankingFile once per missing date), and
- * finally runs a best-effort image fill with its own 60-second heartbeat
- * ticker. Never throws AttemptNotCurrent itself -- it only propagates one
+ * inspectSignedChunk + importRankingFile + that day's main images once per
+ * missing date). Never throws AttemptNotCurrent itself -- it only propagates one
  * thrown by the caller-supplied heartbeat. */
 async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): ReturnType<RunnerSession> {
-  const { store, config, baseUrl, runDirectory, work } = input;
+  const { store, work } = input;
   const outcomesBySource = new Map<string, CategoryOutcome>();
   let haltReason: { kind: "human" | "browser"; errorClass: string } | undefined;
   let browser: Awaited<ReturnType<typeof connectPlaywrightBrowser>> | null = null;
   let ownsBrowser = false;
-  let imageFill: Awaited<ReturnType<typeof fillMissingImagesBestEffort>> | undefined;
   try {
     const launched = await launchDedicatedChrome({
       executablePath: store.browser.executablePath,
@@ -486,41 +480,28 @@ async function defaultJdMarketSession(input: Parameters<RunnerSession>[0]): Retu
       outcomesBySource.set(item.source, result.outcome);
       haltReason = result.haltReason ?? haltReason;
     }
-    // 反审 应修4: only best-effort fill images when every category was
-    // actually attempted (no halt at all, human or browser) -- a session
-    // that stopped early (needs_human or browser-level) left the page/login
-    // state suspect or possibly gone, so attempting the fill there would at
-    // best waste the remaining time budget and at worst throw into a torn-
-    // down page; it never affects any source's own status either way.
-    if (!haltReason) {
-      let timer: ReturnType<typeof setInterval> | undefined;
-      try {
-        // 反审 应修3: the ticker callback must never let a rejection escape
-        // uncaught (would otherwise crash the whole helper process via
-        // unhandledRejection) -- input.imageHeartbeat already swallows
-        // AttemptNotCurrent internally, but this still wraps the call in its
-        // own .catch as defense-in-depth against any other failure mode.
-        timer = setInterval(() => {
-          input.imageHeartbeat().catch((error) => {
-            console.error(`[autoimport] image-fill heartbeat failed: ${errorMessage(error)}`);
-          });
-        }, 60_000);
-        // 反审 阻断1/应修4: reuses the exact same exported primitive the
-        // legacy n8n path calls (tools/jd-market-ranking-daily.ts's own
-        // fillMissingImagesBestEffort, which already enforces the 15-minute
-        // hard timeout via Promise.race) instead of a separate
-        // reimplementation, so the two paths cannot drift on that timeout or
-        // on how a fill failure is reported as a warning.
-        imageFill = await fillMissingImagesBestEffort(page, { baseUrl, shopId: store.shopId, shopName: store.shopName }, config, { request: input.request, fill: input.fillImages });
-      } finally {
-        if (timer) clearInterval(timer);
-      }
-    }
   } finally {
     await browser?.close().catch(() => undefined);
     if (ownsBrowser) await closeChromeBrowser(store.browser.debugPort);
   }
-  return { outcomesBySource, haltReason, imageFill };
+  return { outcomesBySource, haltReason };
+}
+
+/** The rows are already imported: a missing or failed image is a logged warning, never a failed date. */
+async function dayImages(
+  page: Page, input: Parameters<RunnerSession>[0], item: CategoryWork,
+  day: { batchId: string; thirdIndId: string; date: string; since: number },
+): Promise<DayImages> {
+  let outcome: DayImages;
+  try {
+    outcome = { date: day.date, ok: true, result: await (input.applyImages ?? applyRankingDayImages)(page, { baseUrl: input.baseUrl, ...day }, input.request) };
+  } catch (error) {
+    outcome = { date: day.date, ok: false, warning: errorMessage(error) };
+  }
+  if (imagesLow([outcome])) {
+    console.error(`[autoimport] low image coverage source=${item.source} date=${day.date} withImage=${outcome.result?.withImage ?? 0} rows=${outcome.result?.rows ?? "unknown"}${outcome.warning ? ` message=${outcome.warning}` : ""}`);
+  }
+  return outcome;
 }
 
 /** Runs one category (select once, then one date at a time) against an
@@ -554,6 +535,7 @@ async function runOneCategory(
   let rowCount = 0;
   let categoryFailureCode: string | undefined;
   let haltReason = priorHalt;
+  const images: DayImages[] = [];
   for (const date of item.missingDates) {
     if (haltReason) break;
     // 反审 应修8: heartbeat both before and after each date's download+import,
@@ -564,6 +546,7 @@ async function runOneCategory(
     // timeout.
     await input.heartbeat();
     const chunk: JdMarketDailyChunk = { startDate: date, endDate: date, dates: [date] };
+    const since = Date.now();
     try {
       await assertStoreIdentity(page, store);
       const { filePath, bytes } = await (input.download ?? downloadRankingWorkbook)(page, identity, item.category, chunk, runDirectory);
@@ -575,6 +558,7 @@ async function runOneCategory(
       lastRawFileSha256 = chunk.fileHash;
       lastBatchId = proof.batchId;
       rowCount += proof.rowCount;
+      images.push(await dayImages(page, input, item, { batchId: proof.batchId, thirdIndId: item.category.thirdIndId, date, since }));
       // The date is already imported: only a 409 (AttemptNotCurrent) may stop
       // here; an ordinary heartbeat hiccup must not mark this date failed.
       try { await input.heartbeat(); } catch (heartbeatError) {
@@ -597,7 +581,7 @@ async function runOneCategory(
     return {
       outcome: {
         status: "failed", stage: item.missingDates.at(-1) ?? "", errorClass: categoryFailureCode ?? haltReason.errorClass,
-        rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId,
+        rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images,
       },
       haltReason,
     };
@@ -614,9 +598,9 @@ async function runOneCategory(
     return {
       outcome: {
         status: "failed", stage: item.missingDates.at(-1) ?? "", errorClass: categoryFailureCode ?? "JD_MARKET_AUTOIMPORT_FAILED",
-        rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId,
+        rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images,
       },
     };
   }
-  return { outcome: { status: "imported", stage: item.missingDates.at(-1) ?? "", rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId } };
+  return { outcome: { status: "imported", stage: item.missingDates.at(-1) ?? "", rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images } };
 }

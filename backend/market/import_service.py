@@ -9,6 +9,7 @@ from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Sum
 from django.utils import timezone
 
+from .classification import inherited_subcategories
 from .errors import MarketApiError
 from .models import (
     MarketImageCache,
@@ -361,7 +362,10 @@ def _available_price_snapshot_id(row: dict[str, object]) -> str:
     return snapshot_id
 
 
-def _entry_model(row: dict[str, object], batch_id: str, generation: str) -> MarketRankingEntry:
+def _entry_model(
+    row: dict[str, object], batch_id: str, generation: str, *, subcategory: str = "", image_url: str = "",
+) -> MarketRankingEntry:
+    """subcategory and image_url only fill what the file leaves blank; the source fields stay as imported."""
     return MarketRankingEntry(
         natural_key=row["naturalKey"],
         source_row_number=row["sourceRowNumber"],
@@ -372,7 +376,7 @@ def _entry_model(row: dict[str, object], batch_id: str, generation: str) -> Mark
         price_band_filter=row["priceBandFilter"],
         ranking_dimension=row["rankingDimension"],
         operation_mode=row["operationMode"],
-        subcategory=row["subcategory"],
+        subcategory=row["subcategory"] or subcategory,
         source_brand=row["brand"],
         source_operation_mode=row["operationMode"],
         source_subcategory=row["subcategory"],
@@ -407,7 +411,7 @@ def _entry_model(row: dict[str, object], batch_id: str, generation: str) -> Mark
         cart_customers_raw=row["cartCustomersRaw"],
         search_clicks=row["searchClicks"],
         search_clicks_raw=row["searchClicksRaw"],
-        image_url=row["imageUrl"],
+        image_url=row["imageUrl"] or image_url,
         product_url=row["productUrl"],
         raw_json=row["raw"],
         last_import_batch_id=batch_id,
@@ -465,7 +469,11 @@ def _entry_business_row(entry: MarketRankingEntry) -> dict[str, object]:
     }
 
 
-def _current_content_hash(ranges: list[dict[str, str]], scope: dict[str, object]) -> str:
+def _current_content_hash(
+    ranges: list[dict[str, str]], scope: dict[str, object], *, imageless_keys: set[str] = frozenset(),
+) -> str:
+    """imageless_keys: rows this upload carries without an image. An image added to them after the
+    import is not source content and must not turn an identical file into a new import."""
     rows: list[dict[str, object]] = []
     seen_ids: set[int] = set()
     for item in ranges:
@@ -481,7 +489,10 @@ def _current_content_hash(ranges: list[dict[str, str]], scope: dict[str, object]
             if entry.id in seen_ids:
                 continue
             seen_ids.add(entry.id)
-            rows.append(_entry_business_row(entry))
+            row = _entry_business_row(entry)
+            if row["naturalKey"] in imageless_keys:
+                row["imageUrl"] = ""
+            rows.append(row)
     return _content_hash(rows, scope)
 
 
@@ -583,7 +594,9 @@ def _refresh_derived(
             ranking_dimension=key[3],
             month=key[4],
         ).first()
-        image_changed = bool(snapshot and row["imageUrl"] and snapshot.image_url != row["imageUrl"])
+        # The same picture under another address is not a new image.
+        image_changed = bool(snapshot and row["imageUrl"] and snapshot.image_url != row["imageUrl"]
+                             and not (image_hash and image_hash == snapshot.image_content_sha256))
         defaults = {
             "source_price_cents": row["priceCents"],
             "average_transaction_price_cents": (
@@ -774,7 +787,10 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                     id=existing_fingerprint.batch_id,
                     status="completed",
                 ).first()
-                if existing and _current_content_hash(ranges, scope) == content_hash:
+                if existing and _current_content_hash(
+                    ranges, scope,
+                    imageless_keys={str(row["naturalKey"]) for row in rows if not row["imageUrl"]},
+                ) == content_hash:
                     image_job = _create_image_job(existing.id, actor_email)
                     attempt.batch_id = existing.id
                     attempt.outcome = "duplicate"
@@ -829,6 +845,13 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                 )
                 for row in rows
             }
+            # Read before the replacement below: the replaced rows may be the only ones that
+            # still carry a confirmed value or a main image captured after the first import.
+            inherited, _inactive = inherited_subcategories({
+                (str(row["category"]), str(row["scope"]), str(row["rankingDimension"]), str(row["skuCode"]))
+                for row in rows if not row["subcategory"]
+            })
+            kept_images: dict[str, str] = {}
             existing_count = 0
             removed_identities: set[tuple[str, str, str, str]] = set()
             removed_snapshot_keys: set[tuple[str, str, str, str, str]] = set()
@@ -858,7 +881,7 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                     == (period_start, period_end, category, scope, price_band, dimension)
                 }
                 for previous in query.values(
-                    "category", "scope", "ranking_dimension", "sku_code", "period_end"
+                    "category", "scope", "ranking_dimension", "sku_code", "period_end", "natural_key", "image_url"
                 ).iterator(chunk_size=1_000):
                     previous_identity = (
                         str(previous["category"]),
@@ -866,6 +889,8 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                         str(previous["ranking_dimension"]),
                         str(previous["sku_code"]),
                     )
+                    if previous["image_url"]:
+                        kept_images[str(previous["natural_key"])] = str(previous["image_url"])
                     removed_identities.add(previous_identity)
                     removed_sku_codes.add(previous_identity[3])
                     removed_snapshot_keys.add(
@@ -880,7 +905,12 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                 existing_count += query.filter(natural_key__in=row_keys).count()
                 query.delete()
             MarketRankingEntry.objects.bulk_create(
-                [_entry_model(row, batch_id, generation) for row in rows], batch_size=500
+                [_entry_model(
+                    row, batch_id, generation,
+                    subcategory=inherited.get(
+                        (str(row["category"]), str(row["scope"]), str(row["rankingDimension"]), str(row["skuCode"])), ""),
+                    image_url=kept_images.get(str(row["naturalKey"]), ""),
+                ) for row in rows], batch_size=500
             )
             _refresh_derived(
                 rows,
