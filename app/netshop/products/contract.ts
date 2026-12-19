@@ -21,10 +21,13 @@ export type ProductComparisons = Record<ProductMetricKey, { previous: MetricComp
 export const extraMetricKeys = ["pageViews", "favorites", "addCartCustomers", "addCartQuantity", "orderCustomers", "orderQuantity", "orderPayment", "transactionOrders", "searchImpressions", "searchClicks", "searchClickRate", "searchVisitors", "searchCustomers"] as const;
 export type ProductExtraMetrics = Record<typeof extraMetricKeys[number], MetricValue>;
 export type ProductImageStatus = "available" | "missing" | "unverified";
+import type { ShopGoodsErpMapping } from "../../module-view-shared";
+
 export type ProductRow = ProductInsightRow & {
   imageStatus: ProductImageStatus;
   baselineMetrics: { previous: ProductMetrics; yearAgo: ProductMetrics };
   paymentDelta?: MetricValue; categoryEvidence?: CategoryEvidence;
+  erpMapping?: ShopGoodsErpMapping;
 };
 export type ProductTableScope = { q: string; category: string; sort: ProductSort; page: number; pageSize: number; section?: ProductSection; source?: ProductSource };
 
@@ -224,6 +227,10 @@ function row(value: unknown, context: InsightsContext): ProductRow {
   const baselines = object(input.baselineMetrics); metricRecord(baselines.previous, productMetricKeys, true); metricRecord(baselines.yearAgo, productMetricKeys, true);
   if (input.paymentDelta !== undefined) { const d = decodeMetric(input.paymentDelta); if (d.unit !== "CNY_CENT" || !["product_day_sum", "unverified"].includes(d.basis)) return fail("贡献变化须以安全整数分表示"); }
   if (input.categoryEvidence !== undefined) categoryEvidence(input.categoryEvidence);
+  if (input.erpMapping !== undefined) {
+    const m = object(input.erpMapping);
+    if (!enumValue(m.status, ["verified", "unmapped", "ambiguous"]) || !nullableText(m.erpProductCode, 500) || !nullableText(m.erpProductName, 2000)) return fail("商品ERP映射字段无效");
+  }
   return input as ProductRow;
 }
 function sourceSection<T>(value: unknown, decode: (value: unknown) => T): SourceSection<T> {

@@ -65,7 +65,7 @@ function task(overrides: Partial<TmallDailyAutoimportTask> = {}): TmallDailyAuto
     chain: "tmall_daily",
     accountKey: "tmall-yijiu",
     planDate: "2026-12-05",
-    sources: [...tmallDailySources],
+    sources: ["product_daily", "promotion_daily", "product_master"],
     completedSources: [],
     ...overrides,
   };

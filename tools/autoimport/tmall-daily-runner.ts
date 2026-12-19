@@ -5,6 +5,7 @@ import {
   ensureTmallStoreAuthenticatedSession,
 } from "../tmall-product-master-export";
 import { readPendingTmallDirectPromotionDate, runTmallDirectPromotionStage } from "../tmall-direct-promotion-export";
+import { fetchTmallKeywordCoverage, runTmallDirectKeywordExportForDate } from "../tmall-direct-keyword-export";
 import {
   fetchCommand,
   importCommand,
@@ -61,7 +62,7 @@ export const tmallDailyAutoimportCompletedSourcesHeader = "x-teruisi-autoimport-
  * Tmall execution's own `/plan`/`/fetch`/... calls. */
 export const tmallDailyAutoimportStoreKeyHeader = "x-teruisi-tmall-store-key";
 
-export const tmallDailySources = ["product_daily", "promotion_daily", "product_master"] as const;
+export const tmallDailySources = ["product_daily", "promotion_daily", "product_master", "promotion_keyword"] as const;
 export type TmallDailySource = (typeof tmallDailySources)[number];
 
 /** Single self-contained route (plan B autoimport task), mirroring
@@ -168,7 +169,7 @@ export class AttemptNotCurrent extends Error {
 }
 
 /** Where in the attempt an ordinary failure happened; part of its errorClass. */
-type TmallDailyStep = "SESSION" | "COVERAGE" | "PLAN" | "DOWNLOAD" | "IMPORT" | "PROMOTION" | "PRODUCT_MASTER" | "TASK";
+type TmallDailyStep = "SESSION" | "COVERAGE" | "PLAN" | "DOWNLOAD" | "IMPORT" | "PROMOTION" | "PROMOTION_KEYWORD" | "PRODUCT_MASTER" | "TASK";
 
 /** 方案.md §4 item 3: "截止日 = shanghaiYesterday(planTime)，planTime 取任务表
  * 的计划时间（该规则当天 at 时刻），重试跨零点窗口不动". `task.planDate` (the
@@ -340,6 +341,8 @@ type RunnerDependencies = {
   fetch?: typeof fetchCommand;
   import?: typeof importCommand;
   runPromotion?: typeof runTmallDirectPromotionStage;
+  fetchKeywordCoverage?: typeof fetchTmallKeywordCoverage;
+  runPromotionKeyword?: typeof runTmallDirectKeywordExportForDate;
   pendingPromotionDate?: (store: TmallStore) => Promise<string | null>;
   runProductMaster?: typeof runTmallProductMasterTerminalStage;
   closeBrowser?: typeof closeTmallWorkflowBrowser;
@@ -413,7 +416,7 @@ async function runProductAndPromotionDaily(
   const maximumGapDaysThisAttempt = 2;
 
   if (!store.initialStartDate) throw new Error("天猫店铺尚未配置起始日期，拒绝任务表每日任务");
-  const windowStart = tmallDailyLookbackStart(deadlineDate, store.initialStartDate);
+  const windowStart = tmallDailyLookbackStart(deadlineDate, store.initialStartDate ?? "2020-01-01");
   const readCoverage = () => fetchCoverage({ baseUrl, store, startDate: windowStart, endDate: deadlineDate, request });
 
   let coverage: Awaited<ReturnType<typeof fetchTmallPromotionCoverage>>;
@@ -602,6 +605,78 @@ function tmallDailyLookbackStart(deadlineDate: string, initialStartDate: string)
  * branch both never carry `ok: false`) -- unlike the JD chains' `item.status
  * !== "completed"` check, there is no separate failed-but-returned shape
  * here to test for. */
+async function runPromotionKeyword(
+  options: RunnerDependencies,
+  store: TmallStore,
+  baseUrl: string,
+  deadlineDate: string,
+  scope: AutoimportTaskScope,
+  heartbeat: Heartbeat,
+): Promise<SourceOutcome> {
+  const windowStart = tmallDailyLookbackStart(deadlineDate, store.initialStartDate ?? "2020-01-01");
+  const fetchCoverage = options.fetchKeywordCoverage ?? fetchTmallKeywordCoverage;
+  const runForDate = options.runPromotionKeyword ?? runTmallDirectKeywordExportForDate;
+  const olderThanDeadline = (dates: readonly string[]) => dates.filter((d) => d < deadlineDate);
+  let before: { coveredDates: string[]; missingDates: string[] };
+  try {
+    before = await withStageHeartbeat(heartbeat, () => fetchCoverage({ baseUrl, shopName: store.shopName, startDate: windowStart, endDate: deadlineDate }));
+  } catch (error) {
+    if (error instanceof AttemptNotCurrent) throw error;
+    const classified = classifyTmallDailyFailure(error, "COVERAGE");
+    return { status: "failed", stage: "coverage", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: 0 };
+  }
+  const missing = before.missingDates;
+  const targetDates = scope === "history"
+    ? olderThanDeadline(missing).sort().reverse().slice(0, 2)
+    : missing.includes(deadlineDate) ? [deadlineDate] : [];
+  if (!targetDates.length) {
+    return { status: "duplicate", stage: "already_covered", rowCount: 0, historyMissingDates: olderThanDeadline(missing) };
+  }
+  let totalRowCount = 0;
+  let lastBatchId: string | undefined;
+  let failure: ClassifiedFailure | undefined;
+  for (const businessDate of targetDates) {
+    try {
+      const result = await withStageHeartbeat(heartbeat, () => runTmallPromotionStageWithTimeout(
+        (signal) => runForDate({ store, baseUrl, businessDate, signal }),
+        { timeoutMs: tmallPromotionStageTimeoutMs, onTimeout: async () => { await (options.closeBrowser ?? closeTmallWorkflowBrowser)(store); } },
+      ));
+      totalRowCount += result.rowCount;
+      if (result.batchId) lastBatchId = result.batchId;
+    } catch (error) {
+      if (error instanceof AttemptNotCurrent) throw error;
+      const classified = classifyTmallDailyFailure(error, "PROMOTION_KEYWORD");
+      if (!failure || classified.needsHuman) failure = classified;
+      if (classified.needsHuman) break;
+    }
+  }
+  let after: { coveredDates: string[]; missingDates: string[] };
+  try {
+    after = await withStageHeartbeat(heartbeat, () => fetchCoverage({ baseUrl, shopName: store.shopName, startDate: windowStart, endDate: deadlineDate }));
+  } catch (error) {
+    if (error instanceof AttemptNotCurrent) throw error;
+    const classified = failure ?? classifyTmallDailyFailure(error, "COVERAGE");
+    return { status: "failed", stage: "coverage_recheck_unavailable", errorClass: classified.errorClass, needsHuman: classified.needsHuman, rowCount: totalRowCount, batchId: lastBatchId };
+  }
+  const afterMissing = after.missingDates;
+  const done = scope === "history" ? olderThanDeadline(afterMissing).length === 0 : !afterMissing.includes(deadlineDate);
+  if (done) {
+    return { status: "imported", stage: "promotion_keyword", rowCount: totalRowCount, batchId: lastBatchId, historyMissingDates: olderThanDeadline(afterMissing) };
+  }
+  if (scope === "history" && afterMissing.length < missing.length && !failure?.needsHuman) {
+    return { status: "partial", stage: "promotion_keyword", errorClass: failure?.errorClass ?? "TMALL_DAILY_HISTORY_GAP_REMAINING", rowCount: totalRowCount, batchId: lastBatchId, historyMissingDates: olderThanDeadline(afterMissing) };
+  }
+  return {
+    status: "failed",
+    stage: "promotion_keyword",
+    errorClass: failure?.errorClass ?? (scope === "history" ? "TMALL_DAILY_HISTORY_GAP_REMAINING" : "TMALL_DAILY_YESTERDAY_MISSING"),
+    needsHuman: failure?.needsHuman ?? false,
+    rowCount: totalRowCount,
+    batchId: lastBatchId,
+    historyMissingDates: olderThanDeadline(afterMissing),
+  };
+}
+
 async function runProductMaster(options: RunnerDependencies, store: TmallStore, heartbeat: Heartbeat): Promise<SourceOutcome> {
   const runProductMasterStage = options.runProductMaster ?? runTmallProductMasterTerminalStage;
   try {
@@ -701,6 +776,39 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
           anySucceeded = true;
           await options.report({
             kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: outcome.status,
+            stage: outcome.stage, rowCount: outcome.rowCount, ...(outcome.errorClass ? { errorClass: outcome.errorClass } : {}),
+            ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
+            ...(outcome.historyMissingDates ? { historyMissingDates: outcome.historyMissingDates } : {}),
+          });
+        }
+      }
+    }
+    if (task.sources.includes("promotion_keyword")) {
+      if (needsHumanErrorClass) {
+        await options.report({
+          kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "promotion_keyword", status: "failed",
+          stage: "skipped_needs_human", errorClass: needsHumanErrorClass, rowCount: 0,
+        });
+      } else {
+        if (!dailySourcesRequested) {
+          progress.step = "SESSION";
+          await withStageHeartbeat(options.heartbeat, () => ensureSession(store.storeKey));
+          progress.step = "TASK";
+        }
+        const outcome = await runPromotionKeyword(options, store, baseUrl, deadlineDate, task.scope ?? "daily", options.heartbeat);
+        if (outcome.status === "failed") {
+          firstErrorClass ??= outcome.errorClass ?? failureCode("TMALL_DAILY", "TASK", undefined);
+          if (outcome.needsHuman) needsHumanErrorClass = outcome.errorClass;
+          await options.report({
+            kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "promotion_keyword", status: "failed",
+            stage: outcome.stage, errorClass: outcome.errorClass, rowCount: outcome.rowCount,
+            ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
+            ...(outcome.historyMissingDates ? { historyMissingDates: outcome.historyMissingDates } : {}),
+          });
+        } else {
+          anySucceeded = true;
+          await options.report({
+            kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: "promotion_keyword", status: outcome.status,
             stage: outcome.stage, rowCount: outcome.rowCount, ...(outcome.errorClass ? { errorClass: outcome.errorClass } : {}),
             ...(outcome.batchId ? { batchId: outcome.batchId } : {}),
             ...(outcome.historyMissingDates ? { historyMissingDates: outcome.historyMissingDates } : {}),

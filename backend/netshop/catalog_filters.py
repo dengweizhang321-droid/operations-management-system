@@ -152,13 +152,35 @@ def _with_image(rows, full_master, capabilities):
     return rows.annotate(catalog_has_image=Case(When(Q(image_url__gt="") | Q(image_content_sha256__gt=""), then=Value(True)), When(catalog_exact_asset=True, then=F("catalog_exact_image")), default=F("catalog_code_image"), output_field=BooleanField()))
 
 
+def _apply_erp_mapping_filter(rows, mapping_value: str, quality_value: str):
+    from .shop_goods_mapping import load_shop_goods_index
+    index = load_shop_goods_index()
+    if index is None:
+        raise NetshopApiError("当前ERP Lookup未核验，不支持关联状态predicate；未核验不等于已查未匹配", code="not_applicable", status=422)
+    matched_ids: list[int] = []
+    for row in rows.values("id", "platform", "shop_name", "sku_id", "spu_id", "product_code", "raw_json").iterator(chunk_size=1000):
+        raw = row["raw_json"] if isinstance(row["raw_json"], dict) else {}
+        merchant_code = str(raw.get("SKU商家编码") or raw.get("商家SKU") or row["product_code"] or "").strip()
+        resolved = index.resolve(
+            platform=str(row["platform"]),
+            shop_name=str(row["shop_name"]),
+            sku_id=str(row["sku_id"] or ""),
+            spu_id=str(row["spu_id"] or ""),
+            merchant_code=merchant_code,
+        )
+        status = str(resolved["status"])
+        if quality_value == "unverified_mapping" and status != "verified":
+            matched_ids.append(int(row["id"]))
+        elif mapping_value != "all" and status == mapping_value:
+            matched_ids.append(int(row["id"]))
+    return rows.filter(id__in=matched_ids)
+
+
 def apply_catalog_filters(full_latest_master_queryset, spec, *, as_of_date, capabilities):
     """Full-set filtering only; caller supplies scoped, completed latest masters.
 
     Capability fields: product_status/catalog_code/category/snapshot_date/
-    exact_identity/image_lookup. Missing capability is 422. ERP mapping filters
-    remain unsupported even if a caller sends a boolean claiming a lookup; the
-    required exact versioned current-lookup predicate has not been implemented.
+    exact_identity/image_lookup/erp_mapping_lookup. Missing capability is 422.
     """
     if not spec["requested"]:
         return full_latest_master_queryset
@@ -168,16 +190,21 @@ def apply_catalog_filters(full_latest_master_queryset, spec, *, as_of_date, capa
     business_date = _business_date(as_of_date)
     if full_latest_master_queryset.model is not NetshopRow or full_latest_master_queryset.query.is_sliced:
         raise NetshopApiError("目录predicate必须作用于未分页的完整latest master集合")
-    if spec["mapping"] != "all" or spec["quality"] == "unverified_mapping":
+    has_erp_lookup = capabilities["fields"].get("erp_mapping_lookup") is True
+    if (spec["mapping"] != "all" or spec["quality"] == "unverified_mapping") and not has_erp_lookup:
         raise NetshopApiError("当前ERP Lookup未核验，不支持关联状态predicate；未核验不等于已查未匹配", code="not_applicable", status=422)
     rows = full_latest_master_queryset
+    if spec["mapping"] != "all":
+        rows = _apply_erp_mapping_filter(rows, spec["mapping"], "all")
     if spec["status"] != "all":
         _require(capabilities, "product_status")
         status = Trim(F("product_status"))
         rows = rows.annotate(catalog_status=status)
         rows = rows.filter(catalog_status__in=ON_SALE_VALUES) if spec["status"] == "on_sale" else rows.filter(catalog_status__in=OFF_SALE_VALUES) if spec["status"] == "off_sale" else rows.exclude(catalog_status__in=ON_SALE_VALUES + OFF_SALE_VALUES)
     quality = spec["quality"]
-    if quality == "missing_code":
+    if quality == "unverified_mapping":
+        rows = _apply_erp_mapping_filter(rows, "all", "unverified_mapping")
+    elif quality == "missing_code":
         _require(capabilities, "catalog_code")
         rows = _with_code(rows).filter(catalog_code="")
     elif quality == "missing_category":

@@ -14,7 +14,7 @@ import MetricTrend from "../promotion/MetricTrend";
 import StatisticalPeriodPicker from "../../statistical-period-picker";
 import { shanghaiIsoToday } from "../../module-view-shared";
 import { loadPanoramaContext, loadStorePanorama } from "./data";
-import { panoramaSourceKeys, type PanoramaCapability, type PanoramaErpMetric, type PanoramaFinanceData, type PanoramaSalesData, type PanoramaSectionKey, type PanoramaSource, type StorePanoramaResponse } from "./contract";
+import { panoramaSourceKeys, type PanoramaCapability, type PanoramaErpMetric, type PanoramaFinanceData, type PanoramaSalesData, type PanoramaSectionKey, type PanoramaShopInsights, type PanoramaSource, type StorePanoramaResponse } from "./contract";
 import { decodePanoramaScroll, formatPanoramaNative, formatPanoramaFinanceState, panoramaFinanceRead, panoramaFinanceAnnual, formatPanoramaErpPoint, panoramaErpPlotValue, panoramaErpSeriesLabels, panoramaErpSeriesRows, panoramaChapter, panoramaChapters, panoramaDirectoryQuery, panoramaGrainChange, panoramaPageButtons, panoramaPageSizeChange, panoramaPageSizes, panoramaPresentationScope, panoramaPrincipalKey, panoramaQuery, panoramaScrollStorageKey, panoramaSearchChange, panoramaSeriesChartPoints, panoramaSeriesColumnLabels, panoramaSeriesPeriodLabels, panoramaSeriesRows, panoramaShop, panoramaShopChange, panoramaTokenFamily, type PanoramaSeriesPeriod, type PanoramaErpSeriesChoice } from "./ui-state";
 import "../promotion/promotion.css";
 import { useNetshopIntegratedLayout } from "../shared/integrated-layout";
@@ -168,6 +168,132 @@ function ErpEvidence({ sales }: { sales: PanoramaSalesData }) {
   const money = (value: number | null) => value === null ? "—" : `${(value / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 元`;
   return <details className="sp-source-details"><summary>ERP原始口径与观察证据（只读）</summary><p className="sp-caption">以下保留拥有者原值。持久化成本或毛利数值不证明原字段存在、历史成本匹配或映射正确；存储零不作为核验后的零成本。</p><h3>精确原始来源身份</h3><ul>{sales.rawOutlets.map((identity, index) => <li key={index}><code>{JSON.stringify(identity)}</code></li>)}</ul>{(["previous", "yearAgo"] as const).map(key => { const owner = sales.owning[key]; if (!owner) return <p key={key} className="sp-caption">同比拥有者读取不可用；保持原比较日期，未缩短窗口。</p>; return <div className="sp-source-group" key={key}><h3>{key === "previous" ? "本期 / 环比原始读取" : "本期 / 同比原始读取"}</h3><p className="sp-caption">本期 {owner.periods.current.startDate} — {owner.periods.current.endDate}；基期 {owner.periods.baseline.startDate} — {owner.periods.baseline.endDate}。</p><div className="sp-table-wrap"><table className="sp-table sp-source-table"><thead><tr><th>拥有者原字段</th><th className="sp-number">本期原值</th><th className="sp-number">基期原值</th></tr></thead><tbody>{Object.entries(moneyLabels).map(([field, label]) => <tr key={field}><td>{label}</td>{(["current", "baseline"] as const).map(period => <td key={period} className="sp-number">{money(owner.periodTotals[period].values[field as keyof typeof moneyLabels])}</td>)}</tr>)}{(["netQuantity", "positiveQuantity", "returnQuantity"] as const).map((field, index) => <tr key={field}><td>{["净原生数量", "正向原生数量", "退货原生数量"][index]}</td>{(["current", "baseline"] as const).map(period => <td key={period} className="sp-number">{formatPanoramaNative({ unit: "NATIVE_INTEGER_QUANTITY", value: owner.periodTotals[period].values[field] })}</td>)}</tr>)}</tbody></table></div>{(["current", "baseline"] as const).map(period => { const observed = owner.periodTotals[period]; return <div className="sp-note" key={period}><strong>{period === "current" ? "本期" : "基期"}导入记录观察</strong><p>{observed.rowCount} 行 · 观察到 {observed.observations.observedDateCount} / {observed.observations.requestedDays} 个请求日期 · 完整性未知。</p><p>观察日范围：{observed.observations.observedDateRanges.map(range => `${range.startDate} — ${range.endDate}`).join("、") || "没有已导入日期记录"}</p><p>{observed.observations.absenceMeaning}</p><p>已导入ERP订单号组：{observed.orders.trustedOrderCount ?? "—"}；缺可靠订单号行：{observed.orders.missingOrderNoRows ?? "—"}。</p><p>ERP已导入订单组净额均值：{formatPanoramaNative(observed.orders.netAmountPerOrder)}；{observed.orders.netAmountPerOrder.reasonCode ? reasonLabels[observed.orders.netAmountPerOrder.reasonCode] : "原生分商"}。</p><p className="sp-caption">原始未舍入均值 {observed.orders.netAmountPerOrder.value ?? "—"} 分/已导入订单组；原分子 {observed.orders.netAmountPerOrder.numerator ?? "—"} 分 / 原分母 {observed.orders.netAmountPerOrder.denominator ?? "—"} 个已导入订单组。按发货业务日期导入记录计算，不作为平台支付客单价或完整店铺订单均值。</p></div>; })}<p className="sp-caption">相关批次（非全局最新证明）：{owner.latestRelevantBatch ? `${owner.latestRelevantBatch.id} · ${owner.latestRelevantBatch.source} · ${owner.latestRelevantBatch.completedAt ?? "未提供完成时间"} · ${owner.latestRelevantBatch.rowCount} 行` : "没有相关批次"}。</p><details><summary>原始单位、成本与订单口径 metadata</summary><pre>{JSON.stringify({ metricMetadata: owner.metricMetadata, metricSemantics: owner.metricSemantics }, null, 2)}</pre></details></div>; })}</details>;
 }
+function ShopInsightsTrafficBlock({ insights }: { insights: PanoramaShopInsights }) {
+  const [wordQuery, setWordQuery] = useState("");
+  const [wordScene, setWordScene] = useState("");
+  const fmtInt = (v: number | null) => v === null ? "—" : v.toLocaleString("zh-CN");
+  const fmtMoney = (cents: number | null) => cents === null ? "—" : `¥${(cents / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const fmtPct = (v: number | null) => v === null ? "—" : `${(v * 100).toFixed(2)}%`;
+  const overview = insights.tradeOverview;
+  const traffic = insights.trafficSources;
+  const words = insights.searchWords;
+  const filteredWords = useMemo(() => {
+    if (!words) return [];
+    const q = wordQuery.trim().toLowerCase();
+    return words.items.filter(item => {
+      if (wordScene && item.scene !== wordScene) return false;
+      if (q && !item.keyword.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [words, wordQuery, wordScene]);
+
+  return <>
+    {overview && (
+      <div className="sp-source-group" aria-label="全店访问质量（商智交易概况）">
+        <h3>全店访问质量（商智交易概况 · 覆盖 {overview.coveredDays}/{overview.requestedDays} 天）</h3>
+        <div className="sp-kpis">
+          <article className="sp-kpi"><div className="insights-metric" data-status={overview.visitors !== null ? "available" : "unavailable"}><span>全店访客数（去重）</span><strong>{fmtInt(overview.visitors)}</strong></div></article>
+          <article className="sp-kpi"><div className="insights-metric" data-status={overview.pageViews !== null ? "available" : "unavailable"}><span>全店浏览量（PV）</span><strong>{fmtInt(overview.pageViews)}</strong></div></article>
+          <article className="sp-kpi"><div className="insights-metric" data-status={overview.conversionRate !== null ? "available" : "unavailable"}><span>全店成交转化率</span><strong>{fmtPct(overview.conversionRate)}</strong></div></article>
+          <article className="sp-kpi"><div className="insights-metric" data-status={overview.avgStaySeconds !== null ? "available" : "unavailable"}><span>平均停留时长</span><strong>{overview.avgStaySeconds !== null ? `${overview.avgStaySeconds.toFixed(1)} 秒` : "—"}</strong></div></article>
+          <article className="sp-kpi"><div className="insights-metric" data-status={overview.addCartCustomers !== null ? "available" : "unavailable"}><span>全店加购人数</span><strong>{fmtInt(overview.addCartCustomers)}</strong></div></article>
+          <article className="sp-kpi"><div className="insights-metric" data-status={overview.industryAvgAmountCents !== null ? "available" : "unavailable"}><span>同行同级均值</span><strong>{fmtMoney(overview.industryAvgAmountCents)}</strong></div></article>
+        </div>
+        <p className="sp-caption">来自京东商智交易概况（全端、分天口径），全店访客与转化率为店铺去重口径，与商品×日累计分开呈现。</p>
+      </div>
+    )}
+    {traffic && (
+      <div className="sp-source-group" aria-label="店铺流量来源明细">
+        <h3>店铺流量来源明细（覆盖 {traffic.coveredDays}/{traffic.requestedDays} 天 · 展示前 {traffic.items.length} / {traffic.totalChannels} 个渠道）</h3>
+        <p className="sp-caption">各渠道引入访客为跨渠道非去重值，不得直接相加作为全店 UV；全店去重 UV 以上方交易概况为准。</p>
+        <div className="sp-table-wrap">
+          <table className="sp-table">
+            <thead>
+              <tr>
+                <th>流量来源</th>
+                <th className="sp-number">引入浏览量</th>
+                <th className="sp-number">引入访客数</th>
+                <th className="sp-number">引入成交客户</th>
+                <th className="sp-number">引入成交金额</th>
+                <th className="sp-number">访客-成交转化率</th>
+                <th className="sp-number">UV价值</th>
+              </tr>
+            </thead>
+            <tbody>
+              {traffic.items.map(item => (
+                <tr key={item.channel}>
+                  <td>{item.channel}</td>
+                  <td className="sp-number">{fmtInt(item.pageViews)}</td>
+                  <td className="sp-number">{fmtInt(item.visitors)}</td>
+                  <td className="sp-number">{fmtInt(item.transactionCustomers)}</td>
+                  <td className="sp-number">{fmtMoney(item.transactionAmountCents)}</td>
+                  <td className="sp-number">{fmtPct(item.conversionRate)}</td>
+                  <td className="sp-number">{fmtMoney(item.uvValueCents)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )}
+    {words && (
+      <div className="sp-source-group" aria-label="进店搜索词排行">
+        <div className="sp-series-tools">
+          <h3>进店搜索词排行（覆盖 {words.coveredDays}/{words.requestedDays} 天 · 共 {words.totalKeywords} 词）</h3>
+          <label className="sp-filter">
+            搜索词筛选
+            <input type="search" aria-label="搜索进店搜索词" value={wordQuery} placeholder="输入关键词过滤" onChange={event => setWordQuery(event.target.value)}/>
+          </label>
+          {words.scenes.length > 0 && (
+            <label className="sp-filter">
+              场景
+              <select aria-label="搜索词场景筛选" value={wordScene} onChange={event => setWordScene(event.target.value)}>
+                <option value="">全部场景</option>
+                {words.scenes.map(scene => <option key={scene} value={scene}>{scene}</option>)}
+              </select>
+            </label>
+          )}
+        </div>
+        <div className="sp-table-wrap">
+          <table className="sp-table">
+            <thead>
+              <tr>
+                <th>搜索词</th>
+                <th>场景</th>
+                <th className="sp-number">搜索人数</th>
+                <th className="sp-number">曝光次数</th>
+                <th className="sp-number">点击次数</th>
+                <th className="sp-number">点击率</th>
+                <th className="sp-number">成交金额</th>
+                <th className="sp-number">成交单量</th>
+                <th className="sp-number">转化率</th>
+                <th className="sp-number">客单价</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredWords.map(item => (
+                <tr key={`${item.keyword}:${item.scene}`}>
+                  <td>{item.keyword}</td>
+                  <td>{item.scene || "—"}</td>
+                  <td className="sp-number">{fmtInt(item.searchUsers)}</td>
+                  <td className="sp-number">{fmtInt(item.impressions)}</td>
+                  <td className="sp-number">{fmtInt(item.clicks)}</td>
+                  <td className="sp-number">{fmtPct(item.ctr)}</td>
+                  <td className="sp-number">{fmtMoney(item.transactionAmountCents)}</td>
+                  <td className="sp-number">{fmtInt(item.transactionOrders)}</td>
+                  <td className="sp-number">{fmtPct(item.cvr)}</td>
+                  <td className="sp-number">{fmtMoney(item.avgPriceCents)}</td>
+                </tr>
+              ))}
+              {!filteredWords.length && <tr><td colSpan={10}><p className="sp-empty">没有符合当前筛选条件的进店搜索词。</p></td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )}
+  </>;
+}
+
 function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: { data: StorePanoramaResponse; props: NetshopColumnProps; onRetry: () => void; onChapter: (id: PanoramaSectionKey) => void; onSavePosition: () => void }) {
   const integrated = useNetshopIntegratedLayout();
   const products = data.sources.products.state === "ready" ? data.sources.products.data : null;
@@ -205,7 +331,8 @@ function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: {
         <div className="sp-source-group"><h3>来源支持的搜索经营指标</h3><div className="sp-kpis">{(["searchImpressions", "searchClicks", "searchClickRate", "searchVisitors", "searchCustomers"] as const).map((key, index) => <MetricCard key={key} label={["搜索曝光", "搜索点击", "搜索点击率", "搜索访客累计", "搜索成交客户累计"][index]} metric={products.sections.efficiency.metrics[key]}/>)}</div></div>
         <div className="sp-source-group"><h3>高访客低成交关注商品</h3><p className="sp-caption">规则 {products.sections.efficiency.rules.id}：访客累计不少于 {products.sections.efficiency.rules.minimumVisitors}、转化低于 {(products.sections.efficiency.rules.maximumConversion * 100).toFixed(2)}%，{products.sections.efficiency.rules.requireComplete ? "要求完整覆盖" : "依照来源规则"}。扫描 {products.sections.efficiency.scanned} 条、符合 {products.sections.efficiency.qualified} 条；非自动经营建议。</p><dl className="sp-fact-list">{products.sections.efficiency.watchlist.map(row => <div key={JSON.stringify(row.identity)}><dt><button type="button" className="sp-link" onClick={() => drillProduct(row)}>{row.title}</button></dt><dd><Value metric={row.metrics.visitors}/> · <Value metric={row.metrics.conversion}/></dd></div>)}</dl>{!products.sections.efficiency.watchlist.length && <p className="sp-caption">当前来源没有返回符合规则的关注商品。</p>}</div>
       </>}
-      <Gaps capabilities={data.sections.traffic.capabilities} ids={["stay_time", "bounce_rate"]}/>
+      {data.shopInsights && <ShopInsightsTrafficBlock insights={data.shopInsights}/>}
+      <Gaps capabilities={data.sections.traffic.capabilities} ids={data.shopInsights?.tradeOverview?.avgStaySeconds !== null && data.shopInsights?.tradeOverview?.avgStaySeconds !== undefined ? ["bounce_rate"] : ["stay_time", "bounce_rate"]}/>
       <div className="sp-source-group"><SourceIssue source={data.sources.productSeries} label={sourceLabels.productSeries} onRetry={onRetry}/>{productSeries && <PlatformSeries dto={productSeries} kind="traffic" props={props}/>}</div>
     </Chapter>
     <Chapter id="products" data={data} note="结构与集中度使用完整商品集合，当前图片、映射和库存须按各自快照核验。" tools={<button type="button" onClick={() => { onSavePosition(); props.onDrill("products", null, ""); }}>进入同店商品表现 →</button>}>

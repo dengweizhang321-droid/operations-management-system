@@ -6,6 +6,7 @@ export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
   inventory_age: "库龄",
   sales: "销售明细",
   combos: "组合装",
+  shop_goods: "网店商品下载",
   flow: "库存流水",
   shop_products: "店铺商品",
   realtime_inventory: "C仓实时库存",
@@ -16,6 +17,9 @@ export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
   product_master: "商品主数据",
   sku_daily: "SKU 分天",
   spu_daily: "SPU 分天",
+  trade_overview: "商智交易概况",
+  traffic_source: "商智流量来源",
+  search_words: "商智搜索词分析",
   commercial_water_purifier: "商用净水设备",
   commercial_water_boiler_milk_foamer: "商用开水器蒸气奶泡机",
   commercial_cooking_machine: "商用炒菜机",
@@ -26,6 +30,7 @@ export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
   daily_gap: "推广缺失日补齐",
   product_daily: "生意参谋商品日",
   promotion_daily: "阿里妈妈推广日",
+  promotion_keyword: "阿里妈妈关键词报表",
 };
 
 export const BUSINESS_STATE_LABELS: Record<string, string> = {
