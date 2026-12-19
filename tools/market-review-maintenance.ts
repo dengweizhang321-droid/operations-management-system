@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { jsonRequest, normalizeBaseUrl } from "../lib/market/jd-image-fill";
+import { MARKET_MAINTENANCE_HEADER, MARKET_MAINTENANCE_PATH } from "../lib/market/maintenance-contract";
 
 /**
  * One-off market maintenance through the administrator API. Without --apply it only previews.
@@ -44,9 +45,9 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
   const dryRun = !one("--apply");
   const pages: Result[] = [];
   const receipt = path.join(directory, `${mode}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
-  const call = async (route: "master" | "annotations", command: Result) => {
-    const body = await jsonRequest<{ result: Result }>(`${baseUrl}/api/market/${route}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(command),
+  const call = async (command: Result) => {
+    const body = await jsonRequest<{ result: Result }>(`${baseUrl}${MARKET_MAINTENANCE_PATH}`, {
+      method: "POST", headers: { "content-type": "application/json", [MARKET_MAINTENANCE_HEADER]: "1" }, body: JSON.stringify(command),
     }, request);
     pages.push(body.result);
     if (command.dryRun !== true) {
@@ -78,16 +79,16 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
     return saved.filter((prompt) => !chosen.length || chosen.includes(prompt.category));
   };
   if (mode === "backfill" && one("--revert")) {
-    await call("master", { action: "revert_subcategory_backfill", auditId: one("--revert") });
+    await call({ action: "revert_subcategory_backfill", auditId: one("--revert") });
   } else if (mode === "backfill") {
     for (let afterId: unknown = 0; afterId !== null;) {
-      afterId = (await call("master", { action: "backfill_ranking_subcategories", startDate: one("--start"), endDate: one("--end"), dryRun, afterId })).nextAfterId;
+      afterId = (await call({ action: "backfill_ranking_subcategories", startDate: one("--start"), endDate: one("--end"), dryRun, afterId })).nextAfterId;
     }
   } else if (mode === "dedupe" && all("--category").length) {
     for (const category of all("--category")) {
       let runId = one("--restore");
       for (;;) {
-        const page = await call("annotations", one("--restore")
+        const page = await call(one("--restore")
           ? { action: "restore_hidden_reviews", category, runId }
           : { action: "hide_duplicate_reviews", category, dryRun, ...(runId ? { runId } : {}) });
         runId = String(page.runId ?? "");
@@ -97,7 +98,7 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
     }
   } else if (mode === "prompts" && one("--rollback")) {
     if (dryRun) throw new Error("--rollback 需要同时加 --apply");
-    await call("annotations", { action: "rollback_prompt", promptId: one("--rollback"), reason: "恢复上一版提示词" });
+    await call({ action: "rollback_prompt", promptId: one("--rollback"), reason: "恢复上一版提示词" });
   } else if (mode === "prompts") {
     const body = await read<{ prompts: Array<{ id: string; category: string; status: string; version: number; segments: string[]; promptBody: string }> }>("annotations", {
       view: "workspace", itemPageSize: "10", aggregateJobs: "1" });
@@ -110,10 +111,10 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
       pages.push({ category: prompt.category, addSegments: added, replaces: active ? { id: active.id, version: active.version } : null, unchanged: same });
       if (dryRun || same) continue;
       // Adding a subcategory makes the active prompt stale at once, so its replacement follows immediately.
-      if (added.length) await call("master", { action: "save_subcategory_settings", category: prompt.category, renames: [], additions: prompt.segments });
-      const created = await call("annotations", { action: "create_prompt", category: prompt.category, segments: prompt.segments,
+      if (added.length) await call({ action: "save_subcategory_settings", category: prompt.category, renames: [], additions: prompt.segments });
+      const created = await call({ action: "create_prompt", category: prompt.category, segments: prompt.segments,
         promptBody: prompt.promptBody, parentId: active?.id ?? "", source: "manual", changeNote: prompt.changeNote });
-      await call("annotations", { action: "activate_prompt", promptId: String(created.id), reason: prompt.changeNote });
+      await call({ action: "activate_prompt", promptId: String(created.id), reason: prompt.changeNote });
     }
   } else if (mode === "trial" && all("--category").length && one("--model")) {
     for (const prompt of await reviewedPrompts()) {
@@ -125,7 +126,7 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
       if (dryRun) { pages.push({ category: prompt.category, modelCalls: sample.length }); continue; }
       for (const row of sample) {
         const before = { segment: row.reviewedSegment || row.aiSegment, priceType: row.reviewedPriceType, imagePriceCents: row.reviewedImagePriceCents };
-        const after = await call("annotations", { action: "trial_prompt", modelId: one("--model"), promptBody: prompt.promptBody, segments: prompt.segments,
+        const after = await call({ action: "trial_prompt", modelId: one("--model"), promptBody: prompt.promptBody, segments: prompt.segments,
           skuCode: row.skuCode, productName: row.productName, brand: row.brand, imageUrl: row.sourceImageUrl }).catch((error: unknown) => {
             const failed = { failure: error instanceof Error ? error.message : String(error) }; pages.push(failed); return failed as Result; });
         pages.splice(-1, 1, { category: prompt.category, skuCode: row.skuCode, productName: row.productName, imageUrl: row.sourceImageUrl, before, after,
@@ -140,7 +141,7 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
       const rows = (await openReviews(category, () => false)).filter((row) => ["", "model_same_image"].includes(row.reviewedBy));
       if (dryRun) { pages.push({ category, modelCalls: rows.length }); continue; }
       for (let index = 0; index < rows.length; index += REJECT_BATCH) {
-        await call("annotations", { action: "reject_reviews", scope: "classification", items: rows.slice(index, index + REJECT_BATCH).map(({ id, version }) => ({ id, version })) });
+        await call({ action: "reject_reviews", scope: "classification", items: rows.slice(index, index + REJECT_BATCH).map(({ id, version }) => ({ id, version })) });
       }
     }
   } else {

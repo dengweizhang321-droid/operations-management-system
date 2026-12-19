@@ -65,6 +65,8 @@ export type NetshopImportIssue = {
 
 export type NetshopSource =
   | "jd_shop_overview"
+  | "jd_traffic_source"
+  | "jd_search_words"
   | "jd_sku_daily"
   | "jd_promotion"
   | "jd_b2b"
@@ -75,7 +77,9 @@ export type NetshopSource =
   | "tmall_product_assets"
   | "tmall_product_daily"
   | "tmall_promotion"
-  | "inv_selfop";
+  | "tmall_promotion_keyword"
+  | "inv_selfop"
+  | "jackyun_shop_goods";
 
 export type NetshopRowInput = {
   sourceRowNumber: number;

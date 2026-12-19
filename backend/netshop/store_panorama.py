@@ -12,10 +12,12 @@ import re
 import time
 
 from django.db import DatabaseError, close_old_connections, connection, transaction
+from django.db.models import Exists, OuterRef
 from django.http import QueryDict
 
 from .errors import NetshopApiError
 from .insights_common import actor_fence, context_versions, read_context, validate_context
+from .models import NetshopImportBatch, NetshopRow
 from .query import _canonical_token, positive, revision_value
 from . import product_insights, promotion_insights
 from .product_scope_series import read_product_scope_series
@@ -369,6 +371,365 @@ def _sections(sources, context):
     return result
 
 
+def _num_val(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _int_val(value):
+    n = _num_val(value)
+    return int(round(n)) if n is not None else None
+
+
+def _read_trade_overview_window(platform: str, shop_name: str, start_date: str, end_date: str, requested_days: int):
+    completed = NetshopImportBatch.objects.filter(id=OuterRef("last_import_batch_id"), status="completed")
+    qs = (
+        NetshopRow.objects.filter(
+            source="jd_shop_overview",
+            dataset="trade_overview",
+            platform=platform,
+            shop_name=shop_name,
+            business_date__gte=start_date,
+            business_date__lte=end_date,
+        )
+        .filter(Exists(completed))
+        .values_list("business_date", "metrics_json")
+        .order_by("business_date")
+    )
+    rows = list(qs)
+    if not rows:
+        return None
+    dates = set()
+    visitors = page_views = amount_cents = customers = orders = quantity = add_cart_customers = add_cart_quantity = 0
+    has_visitors = has_pv = has_amount = has_customers = has_orders = has_qty = has_cart_c = has_cart_q = False
+    stay_weighted_sum = 0.0
+    stay_weight = 0.0
+    stay_simple_sum = 0.0
+    stay_simple_count = 0
+    cvr_simple_sum = 0.0
+    cvr_simple_count = 0
+    industry_sum = 0
+    industry_count = 0
+    for business_date, metrics in rows:
+        if business_date:
+            dates.add(business_date)
+        m = metrics if isinstance(metrics, dict) else {}
+        v = _int_val(m.get("visitors"))
+        if v is not None:
+            visitors += v
+            has_visitors = True
+        pv = _int_val(m.get("pageViews"))
+        if pv is not None:
+            page_views += pv
+            has_pv = True
+        amt = _int_val(m.get("transactionAmountCents"))
+        if amt is not None:
+            amount_cents += amt
+            has_amount = True
+        cust = _int_val(m.get("transactionCustomers"))
+        if cust is not None:
+            customers += cust
+            has_customers = True
+        ord_cnt = _int_val(m.get("transactionOrders"))
+        if ord_cnt is not None:
+            orders += ord_cnt
+            has_orders = True
+        qty = _int_val(m.get("transactionQuantity"))
+        if qty is not None:
+            quantity += qty
+            has_qty = True
+        cc = _int_val(m.get("addCartCustomers"))
+        if cc is not None:
+            add_cart_customers += cc
+            has_cart_c = True
+        cq = _int_val(m.get("addCartQuantity"))
+        if cq is not None:
+            add_cart_quantity += cq
+            has_cart_q = True
+        stay = _num_val(m.get("averageStaySeconds"))
+        if stay is not None:
+            stay_simple_sum += stay
+            stay_simple_count += 1
+            if v is not None and v > 0:
+                stay_weighted_sum += stay * v
+                stay_weight += v
+        cvr = _num_val(m.get("conversionRate"))
+        if cvr is not None:
+            cvr_simple_sum += cvr
+            cvr_simple_count += 1
+        ind = _int_val(m.get("industryAvgAmountCents"))
+        if ind is not None:
+            industry_sum += ind
+            industry_count += 1
+    conversion_rate = None
+    if has_visitors and has_customers and visitors > 0:
+        conversion_rate = round(customers / visitors, 6)
+    elif cvr_simple_count > 0:
+        conversion_rate = round(cvr_simple_sum / cvr_simple_count, 6)
+    avg_stay = None
+    if stay_weight > 0:
+        avg_stay = round(stay_weighted_sum / stay_weight, 2)
+    elif stay_simple_count > 0:
+        avg_stay = round(stay_simple_sum / stay_simple_count, 2)
+    return {
+        "coveredDays": len(dates),
+        "requestedDays": requested_days,
+        "visitors": visitors if has_visitors else None,
+        "pageViews": page_views if has_pv else None,
+        "transactionAmountCents": amount_cents if has_amount else None,
+        "transactionCustomers": customers if has_customers else None,
+        "transactionOrders": orders if has_orders else None,
+        "transactionQuantity": quantity if has_qty else None,
+        "addCartCustomers": add_cart_customers if has_cart_c else None,
+        "addCartQuantity": add_cart_quantity if has_cart_q else None,
+        "conversionRate": conversion_rate,
+        "avgStaySeconds": avg_stay,
+        "industryAvgAmountCents": industry_sum if industry_count > 0 else None,
+    }
+
+
+def _read_shop_insights(platform: str, shop_name: str, periods: dict[str, dict[str, object]]):
+    if platform != "京东" or not shop_name:
+        return None
+    current = periods["current"]
+    previous = periods["previous"]
+    start_date = str(current["startDate"])
+    end_date = str(current["endDate"])
+    requested_days = int(current["days"])
+
+    trade_cur = _read_trade_overview_window(platform, shop_name, start_date, end_date, requested_days)
+    trade_prev = (
+        _read_trade_overview_window(
+            platform,
+            shop_name,
+            str(previous["startDate"]),
+            str(previous["endDate"]),
+            int(previous["days"]),
+        )
+        if trade_cur is not None
+        else None
+    )
+    if trade_cur is not None:
+        prev_v = trade_prev["visitors"] if trade_prev else None
+        prev_cvr = trade_prev["conversionRate"] if trade_prev else None
+        cur_v = trade_cur["visitors"]
+        cur_cvr = trade_cur["conversionRate"]
+        trade_cur["previousVisitors"] = prev_v
+        trade_cur["previousConversionRate"] = prev_cvr
+        trade_cur["visitorsChangeRatio"] = (
+            round((cur_v - prev_v) / prev_v, 6)
+            if cur_v is not None and prev_v is not None and prev_v > 0
+            else None
+        )
+        trade_cur["conversionChangePoints"] = (
+            round(cur_cvr - prev_cvr, 6)
+            if cur_cvr is not None and prev_cvr is not None
+            else None
+        )
+
+    completed = NetshopImportBatch.objects.filter(id=OuterRef("last_import_batch_id"), status="completed")
+
+    traffic_qs = (
+        NetshopRow.objects.filter(
+            source="jd_traffic_source",
+            dataset="traffic_source_daily",
+            platform=platform,
+            shop_name=shop_name,
+            business_date__gte=start_date,
+            business_date__lte=end_date,
+        )
+        .filter(Exists(completed))
+        .values_list("business_date", "product_code", "product_name", "metrics_json")
+    )
+    traffic_dates = set()
+    traffic_agg: dict[str, dict[str, object]] = {}
+    for bdate, pcode, pname, metrics in traffic_qs:
+        if bdate:
+            traffic_dates.add(bdate)
+        channel = (pcode or pname or "").strip()
+        if not channel:
+            continue
+        m = metrics if isinstance(metrics, dict) else {}
+        bucket = traffic_agg.setdefault(
+            channel,
+            {
+                "channel": channel,
+                "pageViews": 0,
+                "visitors": 0,
+                "transactionCustomers": 0,
+                "transactionAmountCents": 0,
+                "hasPv": False,
+                "hasVisitors": False,
+                "hasCustomers": False,
+                "hasAmount": False,
+            },
+        )
+        pv = _int_val(m.get("pageViews"))
+        if pv is not None:
+            bucket["pageViews"] = int(bucket["pageViews"]) + pv
+            bucket["hasPv"] = True
+        v = _int_val(m.get("visitors"))
+        if v is not None:
+            bucket["visitors"] = int(bucket["visitors"]) + v
+            bucket["hasVisitors"] = True
+        c = _int_val(m.get("transactionCustomers"))
+        if c is not None:
+            bucket["transactionCustomers"] = int(bucket["transactionCustomers"]) + c
+            bucket["hasCustomers"] = True
+        amt = _int_val(m.get("transactionAmountCents"))
+        if amt is not None:
+            bucket["transactionAmountCents"] = int(bucket["transactionAmountCents"]) + amt
+            bucket["hasAmount"] = True
+    traffic_items = []
+    for item in traffic_agg.values():
+        v = int(item["visitors"]) if item["hasVisitors"] else None
+        c = int(item["transactionCustomers"]) if item["hasCustomers"] else None
+        amt = int(item["transactionAmountCents"]) if item["hasAmount"] else None
+        traffic_items.append(
+            {
+                "channel": item["channel"],
+                "pageViews": int(item["pageViews"]) if item["hasPv"] else None,
+                "visitors": v,
+                "transactionCustomers": c,
+                "transactionAmountCents": amt,
+                "conversionRate": round(c / v, 6) if v and v > 0 and c is not None else None,
+                "uvValueCents": int(round(amt / v)) if v and v > 0 and amt is not None else None,
+            }
+        )
+    traffic_items.sort(
+        key=lambda row: (
+            -(row["transactionAmountCents"] or 0),
+            -(row["visitors"] or 0),
+            row["channel"],
+        )
+    )
+    traffic_sources = (
+        {
+            "coveredDays": len(traffic_dates),
+            "requestedDays": requested_days,
+            "totalChannels": len(traffic_items),
+            "items": traffic_items[:50],
+        }
+        if traffic_items
+        else None
+    )
+
+    words_qs = (
+        NetshopRow.objects.filter(
+            source="jd_search_words",
+            dataset="search_words_daily",
+            platform=platform,
+            shop_name=shop_name,
+            business_date__gte=start_date,
+            business_date__lte=end_date,
+        )
+        .filter(Exists(completed))
+        .values_list("business_date", "product_name", "product_code", "warehouse_type", "metrics_json")
+    )
+    words_dates = set()
+    words_agg: dict[tuple[str, str], dict[str, object]] = {}
+    scenes_set: set[str] = set()
+    for bdate, pname, pcode, scene_raw, metrics in words_qs:
+        if bdate:
+            words_dates.add(bdate)
+        keyword = (pname or pcode or "").strip()
+        if not keyword:
+            continue
+        scene = (scene_raw or "").strip()
+        if scene:
+            scenes_set.add(scene)
+        m = metrics if isinstance(metrics, dict) else {}
+        bucket = words_agg.setdefault(
+            (keyword, scene),
+            {
+                "keyword": keyword,
+                "scene": scene,
+                "searchUsers": 0,
+                "impressions": 0,
+                "clicks": 0,
+                "transactionAmountCents": 0,
+                "transactionOrders": 0,
+                "transactionQuantity": 0,
+                "transactionCustomers": 0,
+                "hasUsers": False,
+                "hasImp": False,
+                "hasClicks": False,
+                "hasAmt": False,
+                "hasOrders": False,
+                "hasQty": False,
+                "hasCust": False,
+            },
+        )
+        for field_key, metric_key, flag_key in (
+            ("searchUsers", "searchVisitors", "hasUsers"),
+            ("impressions", "searchImpressions", "hasImp"),
+            ("clicks", "searchClicks", "hasClicks"),
+            ("transactionAmountCents", "transactionAmountCents", "hasAmt"),
+            ("transactionOrders", "transactionOrders", "hasOrders"),
+            ("transactionQuantity", "transactionQuantity", "hasQty"),
+            ("transactionCustomers", "transactionCustomers", "hasCust"),
+        ):
+            val = _int_val(m.get(metric_key))
+            if val is not None:
+                bucket[field_key] = int(bucket[field_key]) + val
+                bucket[flag_key] = True
+    word_items = []
+    for item in words_agg.values():
+        imp = int(item["impressions"]) if item["hasImp"] else None
+        clk = int(item["clicks"]) if item["hasClicks"] else None
+        amt = int(item["transactionAmountCents"]) if item["hasAmt"] else None
+        ord_cnt = int(item["transactionOrders"]) if item["hasOrders"] else None
+        cust = int(item["transactionCustomers"]) if item["hasCust"] else None
+        denom_cvr = clk if clk and clk > 0 else (int(item["searchUsers"]) if item["hasUsers"] and int(item["searchUsers"]) > 0 else None)
+        numer_cvr = cust if cust is not None else ord_cnt
+        word_items.append(
+            {
+                "keyword": item["keyword"],
+                "scene": item["scene"],
+                "searchUsers": int(item["searchUsers"]) if item["hasUsers"] else None,
+                "impressions": imp,
+                "clicks": clk,
+                "transactionAmountCents": amt,
+                "transactionOrders": ord_cnt,
+                "transactionQuantity": int(item["transactionQuantity"]) if item["hasQty"] else None,
+                "transactionCustomers": cust,
+                "ctr": round(clk / imp, 6) if imp and imp > 0 and clk is not None else None,
+                "cvr": round(numer_cvr / denom_cvr, 6) if denom_cvr and numer_cvr is not None else None,
+                "avgPriceCents": int(round(amt / ord_cnt)) if ord_cnt and ord_cnt > 0 and amt is not None else None,
+            }
+        )
+    word_items.sort(
+        key=lambda row: (
+            -(row["transactionAmountCents"] or 0),
+            -(row["clicks"] or 0),
+            -(row["searchUsers"] or 0),
+            row["keyword"],
+        )
+    )
+    search_words = (
+        {
+            "coveredDays": len(words_dates),
+            "requestedDays": requested_days,
+            "totalKeywords": len(word_items),
+            "scenes": sorted(scenes_set),
+            "items": word_items[:100],
+        }
+        if word_items
+        else None
+    )
+
+    if trade_cur is None and traffic_sources is None and search_words is None:
+        return None
+    return {
+        "tradeOverview": trade_cur,
+        "trafficSources": traffic_sources,
+        "searchWords": search_words,
+    }
+
+
 def _can_parallelize() -> bool:
     return (
         connection.vendor == "postgresql"
@@ -471,6 +832,19 @@ def read_store_panorama(principal, params: QueryDict):
                 "尚未接线的所属consumer不代表业务零值或无记录，不执行导入或工作流补跑",
             ],
         }
+        raw_outlet = spec["outlets"][0]
+        plain_shop_name = (
+            raw_outlet["shopName"]
+            if isinstance(raw_outlet, dict)
+            else (raw_outlet.split("\x1f", 1)[1] if "\x1f" in raw_outlet else str(raw_outlet))
+        )
+        shop_insights = _read_shop_insights(
+            spec["platforms"][0],
+            plain_shop_name,
+            context["periods"],
+        )
+        if shop_insights is not None:
+            payload["shopInsights"] = shop_insights
         if len(_encode_response(payload)) > MAX_RESPONSE_BYTES:
             raise NetshopApiError("全景完整信封超过2MiB，请缩小范围", code="quality_incomplete", status=422)
         _budget(deadline)

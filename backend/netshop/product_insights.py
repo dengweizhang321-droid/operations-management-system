@@ -659,7 +659,34 @@ def _catalog_profile(identity, context, *, deadline):
     # merchant SKU. Only Tmall's published master projection has that meaning.
     merchant_code = str(raw.get("商家SKU") or raw.get("SKU商家编码") or (first.product_code if platform == "天猫" else "") or "").strip() or None
     code = merchant_code if count == 1 else None
-    mapping = _mapping("ambiguous_mapping" if count > 1 and values["codes"] > 1 else "unverified_source", source=source, code=code, version=context["sourceRevisions"][0]["revision"])
+    from .shop_goods_mapping import load_shop_goods_index
+    shop_goods_index = load_shop_goods_index()
+    resolved_erp = shop_goods_index.resolve(
+        platform=platform,
+        shop_name=shop,
+        sku_id=first.sku_id if count == 1 else "",
+        spu_id=first.spu_id or (product if dimension == "spu" else ""),
+        merchant_code=code or "",
+    ) if shop_goods_index is not None else None
+    erp_code: str | None = None
+    if resolved_erp is not None and resolved_erp["status"] == "verified" and resolved_erp["erpProductCode"]:
+        erp_code = str(resolved_erp["erpProductCode"])
+        mapping = {
+            "status": "verified",
+            "method": "exact_code_shop",
+            "sourceId": "jackyun_shop_goods",
+            "version": str(resolved_erp["snapshotDate"] or context["sourceRevisions"][0]["revision"]),
+            "code": erp_code,
+            "effectiveFrom": None,
+            "effectiveTo": None,
+            "reasonCode": None,
+        }
+    elif resolved_erp is not None and resolved_erp["status"] == "ambiguous":
+        mapping = _mapping("ambiguous_mapping", source="jackyun_shop_goods", code=code, version=str(resolved_erp["snapshotDate"] or context["sourceRevisions"][0]["revision"]))
+    elif resolved_erp is not None and resolved_erp["status"] == "unmapped":
+        mapping = _mapping("unmapped", source="jackyun_shop_goods", code=code, version=str(resolved_erp["snapshotDate"] or context["sourceRevisions"][0]["revision"]))
+    else:
+        mapping = _mapping("ambiguous_mapping" if count > 1 and values["codes"] > 1 else "unverified_source", source=source, code=code, version=context["sourceRevisions"][0]["revision"])
     quality = []
     if not image_verified: quality.append("image_identity_unverified")
     elif not image_url: quality.append("missingImage")
@@ -668,11 +695,12 @@ def _catalog_profile(identity, context, *, deadline):
     if values["titles"] > 1 or values["categories"] > 1: quality.append("conflict")
     from django.utils import timezone
     if head.snapshot_date and head.snapshot_date < (timezone.localdate() - timedelta(days=CATALOG_STALE_AFTER_DAYS)).isoformat(): quality.append("stale")
-    quality.append("mapping_unverified")
+    if mapping["status"] != "verified":
+        quality.append("mapping_unverified" if mapping["status"] == "unverified" else "unmapped")
     price_reason = "ambiguous_mapping" if values["prices"] > 1 else "missing_field" if values["price_present"] != count else None
     return {"identity": {"platform": platform, "shopName": shop, "dimension": dimension, "id": product}, "title": first.product_name or product,
             "imageUrl": image_url, "productUrl": first.product_url or None, "skuId": first.sku_id or None if count == 1 else None,
-            "spuId": first.spu_id or None, "merchantCode": code, "erpCode": None, "brand": first.brand or None,
+            "spuId": first.spu_id or None, "merchantCode": code, "erpCode": erp_code, "brand": first.brand or None,
             "category": first.category or None, "specification": first.sale_attribute or None if count == 1 else f"当前目录含 {count} 个SKU规格",
             "state": first.product_status or None,
             "price": _snapshot_metric("price", int(values["price"]) if values["price"] is not None else None, source, reason=price_reason, unit="CNY_CENT"),
@@ -838,10 +866,34 @@ def _quality(base, spec, context, deadline):
             if error.status != 422:
                 raise
             missing_image = None
-        values = {"missingImage": missing_image, "missingCode": missing_code, "missingCategory": master.filter(category="").count(), "conflict": conflicts, "stale": master.filter(snapshot_date__isnull=False, snapshot_date__regex=r"^\d{4}-\d{2}-\d{2}$", snapshot_date__lt=(timezone.localdate() - timedelta(days=CATALOG_STALE_AFTER_DAYS)).isoformat()).exclude(snapshot_date="").count(), "unmapped": None}
+        from .shop_goods_mapping import load_shop_goods_index
+        shop_goods_index = load_shop_goods_index()
+        unmapped_count: int | None = None
+        if shop_goods_index is not None:
+            unmapped_count = 0
+            for m_row in master.values("platform", "shop_name", "sku_id", "spu_id", "merchant").iterator(chunk_size=1000):
+                resolved = shop_goods_index.resolve(
+                    platform=str(m_row["platform"]),
+                    shop_name=str(m_row["shop_name"]),
+                    sku_id=str(m_row["sku_id"] or ""),
+                    spu_id=str(m_row["spu_id"] or ""),
+                    merchant_code=str(m_row["merchant"] or ""),
+                )
+                if resolved["status"] != "verified":
+                    unmapped_count += 1
+        values = {"missingImage": missing_image, "missingCode": missing_code, "missingCategory": master.filter(category="").count(), "conflict": conflicts, "stale": master.filter(snapshot_date__isnull=False, snapshot_date__regex=r"^\d{4}-\d{2}-\d{2}$", snapshot_date__lt=(timezone.localdate() - timedelta(days=CATALOG_STALE_AFTER_DAYS)).isoformat()).exclude(snapshot_date="").count(), "unmapped": unmapped_count}
     counts = {}
     for key, value in values.items():
-        counts[key] = _metric(key, None if key == "unmapped" else value, "unavailable" if key == "unmapped" or value is None else "available", "unverified_source" if key == "unmapped" or key == "missingImage" and total and value is None else "no_records" if value is None else None, sources, "products:current_snapshot", basis="current_snapshot")
+        unmapped_missing = key == "unmapped" and value is None
+        counts[key] = _metric(
+            key,
+            value,
+            "unavailable" if value is None else "available",
+            "unverified_source" if (unmapped_missing and total) or (key == "missingImage" and total and value is None) else "no_records" if value is None else None,
+            sources + (["jackyun_shop_goods"] if key == "unmapped" and value is not None else []),
+            "products:current_snapshot",
+            basis="current_snapshot",
+        )
     return {"counts": counts, "staleAfterDays": CATALOG_STALE_AFTER_DAYS, "basis": "current_snapshot"}
 
 
@@ -1080,6 +1132,17 @@ def _read_product_insights(principal, spec, deadline):
     baseline_errors.update(struct_errors)
     quality = wave2["quality"]
     _page_images(items + growth_items + efficiency["watchlist"], context, deadline, image_uncertain=quality["counts"]["missingImage"]["reasonCode"] == "unverified_source")
+    from .shop_goods_mapping import load_shop_goods_index
+    _erp_index = load_shop_goods_index()
+    if _erp_index is not None:
+        for _row_item in items + growth_items + efficiency["watchlist"]:
+            _ident = _row_item["identity"]
+            _row_item["erpMapping"] = _erp_index.resolve(
+                platform=_ident["platform"],
+                shop_name=_ident["shopName"],
+                sku_id=_ident["id"] if _ident["dimension"] == "sku" else "",
+                spu_id=_ident["id"] if _ident["dimension"] == "spu" else "",
+            )
     # Optional sections may perform more exact baseline reads. Clear all
     # comparisons for a failed baseline, not only the later watchlist rows.
     for kind in baseline_errors:

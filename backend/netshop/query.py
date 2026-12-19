@@ -352,6 +352,8 @@ def product_catalog(
         if not outlet_keys or (item.platform, item.shop_name) in outlet_keys
     ]
     asset_batches = _latest_asset_batches([(item.platform, item.shop_name) for item in selected])
+    from .shop_goods_mapping import load_shop_goods_index
+    shop_goods_index = load_shop_goods_index()
     filter_binding = None
     filter_capabilities = None
     as_of_date = timezone.localdate()
@@ -361,7 +363,10 @@ def product_catalog(
             "latestMaster": True,
             "scopeKey": _canonical_token({"platforms": list(platforms), "outlets": list(outlets), "principal": [principal.email, principal.role, principal.scope], "heads": sorted((b.platform, b.shop_name, b.source, b.id) for b in selected)}),
             "sourceVersion": revision_value(),
-            "fields": {key: True for key in ("product_status", "catalog_code", "category", "snapshot_date", "image_lookup", "exact_identity")},
+            "fields": {
+                **{key: True for key in ("product_status", "catalog_code", "category", "snapshot_date", "image_lookup", "exact_identity")},
+                "erp_mapping_lookup": shop_goods_index is not None,
+            },
         }
         # Server-owned opt-in to the implemented current-snapshot proof. The
         # predicate independently verifies full master/asset ownership, exact
@@ -385,6 +390,8 @@ def product_catalog(
                 [key + (value.id, value.snapshot_date or "") for key, value in asset_batches.items()]
             ),
         }
+    if shop_goods_index is not None:
+        snapshot_input["erpMappingHead"] = [shop_goods_index.batch_id, shop_goods_index.snapshot_date]
     if filter_binding is not None:
         snapshot_input["catalogFilters"] = filter_binding
     snapshot = _canonical_token(snapshot_input)
@@ -453,7 +460,19 @@ def product_catalog(
             asset = assets.get((row.platform, row.shop_name, f"sku:{row.sku_id}")) or assets.get(
                 (row.platform, row.shop_name, f"code:{row.product_code}")
             )
-        internal_items.append(_catalog_item(row, asset, include_source_snapshots=filter_binding is not None))
+        item_dict, sales_code = _catalog_item(row, asset, include_source_snapshots=filter_binding is not None)
+        if shop_goods_index is not None:
+            resolved_mapping = shop_goods_index.resolve(
+                platform=row.platform,
+                shop_name=row.shop_name,
+                sku_id=row.sku_id,
+                spu_id=row.spu_id,
+                merchant_code=sales_code or str(item_dict.get("productCode") or ""),
+            )
+            item_dict["erpMapping"] = resolved_mapping
+            if resolved_mapping["status"] == "verified" and resolved_mapping["erpProductCode"]:
+                sales_code = str(resolved_mapping["erpProductCode"])
+        internal_items.append((item_dict, sales_code))
     outlet_scopes = [
         {"platform": item.platform, "shopName": item.shop_name}
         for item in selected
@@ -508,8 +527,22 @@ def product_catalog(
         },
     }
     if filter_binding is not None:
+        erp_supported = filter_capabilities["fields"].get("erp_mapping_lookup") is True
         page_payload["catalogFilters"] = {**filter_binding, "summaryBasis": "complete_store_set_before_table_filters", "filteredRows": total}
-        page_payload["catalogFilterCapabilities"] = {"mapping": {"supportedValues": ["all"], "reasonCode": "unverified_source"}, "unverified_mapping": {"supported": False, "reasonCode": "unverified_source"}, "missing_image": {"supported": filter_capabilities["fields"]["image_lookup"], "reasonCode": None if filter_capabilities["fields"]["image_lookup"] else "unverified_source"}}
+        page_payload["catalogFilterCapabilities"] = {
+            "mapping": {
+                "supportedValues": ["all", "verified", "unmapped", "ambiguous"] if erp_supported else ["all"],
+                "reasonCode": None if erp_supported else "unverified_source",
+            },
+            "unverified_mapping": {
+                "supported": erp_supported,
+                "reasonCode": None if erp_supported else "unverified_source",
+            },
+            "missing_image": {
+                "supported": filter_capabilities["fields"]["image_lookup"],
+                "reasonCode": None if filter_capabilities["fields"]["image_lookup"] else "unverified_source",
+            },
+        }
     if view == "page":
         return page_payload
     return {

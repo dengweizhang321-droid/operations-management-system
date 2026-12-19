@@ -56,6 +56,8 @@ ISO_DATE_RE = re.compile(r"^(?:19|20|21)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d
 SUPPORTED_SOURCES = frozenset(
     {
         "jd_shop_overview",
+        "jd_traffic_source",
+        "jd_search_words",
         "jd_sku_daily",
         "jd_promotion",
         "jd_b2b",
@@ -66,11 +68,15 @@ SUPPORTED_SOURCES = frozenset(
         "tmall_product_assets",
         "tmall_product_daily",
         "tmall_promotion",
+        "tmall_promotion_keyword",
         "inv_selfop",
+        "jackyun_shop_goods",
     }
 )
 SOURCE_DATASETS: dict[str, frozenset[str]] = {
     "jd_shop_overview": frozenset({"trade_overview"}),
+    "jd_traffic_source": frozenset({"traffic_source_daily"}),
+    "jd_search_words": frozenset({"search_words_daily"}),
     "jd_sku_daily": frozenset({"sku_daily", "spu_daily"}),
     "jd_promotion": frozenset({"ad"}),
     "jd_b2b": frozenset({"b2b"}),
@@ -81,10 +87,18 @@ SOURCE_DATASETS: dict[str, frozenset[str]] = {
     "tmall_product_assets": frozenset({"spu_assets"}),
     "tmall_product_daily": frozenset({"spu_daily"}),
     "tmall_promotion": frozenset({"promotion_daily"}),
+    "tmall_promotion_keyword": frozenset({"promotion_keyword_daily"}),
     "inv_selfop": frozenset({"inv_selfop"}),
+    "jackyun_shop_goods": frozenset({"shop_goods_mapping"}),
 }
 SNAPSHOT_SOURCES = frozenset(
-    {"inv_selfop", "jd_product_master", "tmall_product_master", "tmall_product_assets"}
+    {
+        "inv_selfop",
+        "jd_product_master",
+        "tmall_product_master",
+        "tmall_product_assets",
+        "jackyun_shop_goods",
+    }
 )
 ROW_FIELDS = frozenset(
     {
@@ -239,7 +253,15 @@ def _normalize_row(value: object, context: dict[str, str]) -> dict[str, object]:
             raise NetshopApiError("商品/库存快照不能写入经营业务日期")
     elif snapshot_date:
         raise NetshopApiError("非快照数据不能携带快照日期")
-    if dataset in {"sku_daily", "spu_daily", "promotion_daily"} and not business_date:
+    if dataset in {
+        "sku_daily",
+        "spu_daily",
+        "promotion_daily",
+        "trade_overview",
+        "traffic_source_daily",
+        "search_words_daily",
+        "promotion_keyword_daily",
+    } and not business_date:
         raise NetshopApiError("分天数据缺少业务日期", status=422)
     sku_id = _text(value["skuId"], "SKU", 2_000)
     spu_id = _text(value["spuId"], "SPU", 2_000)
@@ -348,9 +370,10 @@ def validate_import_payload(payload: object) -> dict[str, object]:
     dataset = _text(payload.get("dataset"), "数据集", 64, required=True)
     if dataset not in SOURCE_DATASETS[source]:
         raise NetshopApiError("来源与数据集不匹配", status=422)
-    if platform not in {"京东", "天猫"} or not shop_name:
+    allowed_platforms = {"吉客云"} if source == "jackyun_shop_goods" else {"京东", "天猫"}
+    if platform not in allowed_platforms or not shop_name:
         raise NetshopApiError("网店平台或店铺身份无效", status=422)
-    if source.startswith("tmall_") != (platform == "天猫"):
+    if source != "jackyun_shop_goods" and source.startswith("tmall_") != (platform == "天猫"):
         raise NetshopApiError("来源与平台身份不匹配", status=422)
     snapshot_date = _iso_date(payload.get("snapshotDate", ""), "快照日期")
     if source in SNAPSHOT_SOURCES and not snapshot_date:

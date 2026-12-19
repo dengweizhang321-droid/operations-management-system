@@ -70,8 +70,18 @@ export async function POST(request: Request) {
     if (!formData) return errorResponse(400, "无法读取上传表单");
     const parsed = readNetshopForm(formData);
     if (!parsed.source) return errorResponse(400, "缺少或不支持 source 参数");
-    const effectivePlatform = parsed.source.startsWith("tmall_") ? TMALL_PLATFORM : parsed.platform?.trim() || "京东";
-    netshopPlatformsForPrincipal(principal, [effectivePlatform]);
+    const effectivePlatform = parsed.source === "jackyun_shop_goods"
+      ? "吉客云"
+      : parsed.source.startsWith("tmall_")
+        ? TMALL_PLATFORM
+        : parsed.platform?.trim() || "京东";
+    if (parsed.source === "jackyun_shop_goods") {
+      if (principal.scope !== null) {
+        return errorResponse(403, "跨平台吉客云网店商品映射导入仅支持无数据范围限制的管理员");
+      }
+    } else {
+      netshopPlatformsForPrincipal(principal, [effectivePlatform]);
+    }
     if (!(parsed.file instanceof File)) return errorResponse(400, "缺少名为 file 的文件");
     if (parsed.file.size === 0) return errorResponse(400, "上传文件为空");
     if (parsed.file.size > MAX_DIRECT_FILE_BYTES) return errorResponse(413, "文件超过 25MB，请拆分后上传");

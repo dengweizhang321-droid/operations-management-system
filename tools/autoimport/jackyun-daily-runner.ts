@@ -16,6 +16,7 @@ import { collectionPublicationBaseline, importRecoveryQuery, importRecoveryScope
 import { classifyJackyunPreflightFailure } from "../../lib/jackyun/preflight-failure";
 import { isRetryableJackyunCredentialPreparationFailure } from "../../lib/jackyun/windows-dpapi";
 import { failureCode } from "./failure-reason";
+import { runJackyunShopGoodsExportAndImport, type JackyunShopGoodsExportResult } from "../jackyun-shop-goods-export";
 import { runApiExports, type ApiExportOptions } from "../jackyun-api-export";
 import { runJackyunDownload } from "../jackyun-download-runner";
 import { getJackyunProfileStatus, normalizeJackyunLocalBaseUrl } from "../jackyun-n8n-pipeline";
@@ -90,8 +91,9 @@ export const jackyunDailyAutoimportCompletedSourcesHeader = "x-teruisi-autoimpor
 // 方案.md §4 item 1: sources are the five jackyun datasets, in the backend
 // rule's own vocabulary (not the export/import module order -- those are
 // `jackyunExportOrder`/`jackyunModuleOrder`, both reused unchanged below).
-export const jackyunDailySources = ["products", "inventory", "inventory_age", "sales", "combos"] as const;
+export const jackyunDailySources = ["products", "inventory", "inventory_age", "sales", "combos", "shop_goods"] as const;
 export type JackyunDailySource = (typeof jackyunDailySources)[number];
+type FiveTableSource = Exclude<JackyunDailySource, "shop_goods">;
 
 function headerString(value: string | string[] | undefined, pattern: RegExp) {
   return typeof value === "string" && pattern.test(value) ? value : null;
@@ -263,7 +265,7 @@ function recognizedFailurePrefix(message: string): string | null {
  * specifically (方案.md §3 item 7's "需人工"/MANUAL_ACTION_* style). A
  * needs_human failure keeps a fixed, non-message-derived code so the
  * downstream 钉钉提醒 (第 2 批) never has to parse free text. */
-type JackyunDailyStep = "PREPARE" | "EXPORT" | "IMPORT" | "VERIFY" | "TASK";
+type JackyunDailyStep = "PREPARE" | "EXPORT" | "IMPORT" | "VERIFY" | "SHOP_GOODS" | "TASK";
 
 function errorClassFor(error: unknown, needsHuman: boolean, step: JackyunDailyStep): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -296,6 +298,7 @@ type RunnerDependencies = {
    * exercises the genuine recheck end to end. */
   verify?: typeof verifyImports;
   profileReady?: () => Promise<boolean>;
+  runShopGoods?: typeof runJackyunShopGoodsExportAndImport;
 };
 
 function attemptLogDirectory(root: string, task: Pick<JackyunDailyAutoimportTask, "logicalRunId" | "attemptId">) {
@@ -747,18 +750,11 @@ async function readModuleRowCount(root: string, runId: string, module: JackyunMo
   return typeof rowCount === "number" ? rowCount : undefined;
 }
 
-const sourceToModule: Record<JackyunDailySource, JackyunModule> = {
+const sourceToModule: Record<FiveTableSource, JackyunModule> = {
   products: "products", inventory: "inventory", inventory_age: "inventory_age", sales: "sales", combos: "combos",
 };
 
-/** 方案.md §3 item 3.5 "五表都成功后跑一次复核...复核失败的表退回失败": runs
- * `verifyImports` (unchanged: `verifyJackyunModuleArtifact` for all five plus
- * `verifyPublishedJackyunBatches`) only once every module this attempt cares
- * about (`task.sources` union `task.completedSources`, i.e. every source the
- * backend's logical run has ever named) has a completed manifest entry --
- * otherwise returns `null` (verify not attempted yet, never a failure on its
- * own). */
-async function verifyIfComplete(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "verify">, requiredSources: ReadonlySet<JackyunDailySource>) {
+async function verifyIfComplete(root: string, plan: DailyPlan, policy: Policy, deps: Pick<RunnerDependencies, "request" | "verify">, requiredSources: ReadonlySet<FiveTableSource>) {
   for (const source of requiredSources) {
     const entry = await readModuleManifestEntry(root, plan.runId, sourceToModule[source]);
     if (entry?.status !== "completed") return null;
@@ -967,12 +963,14 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
       return { outcome: "needs_human" as const, errorClass: stepFailureErrorClass };
     }
 
-    const requiredSources = new Set<JackyunDailySource>([...task.sources, ...task.completedSources]);
+    const requiredFiveTableSources = new Set<FiveTableSource>(
+      [...task.sources, ...task.completedSources].filter((s): s is FiveTableSource => s !== "shop_goods"),
+    );
     let verifyFailure: string | undefined;
     let verified = false;
-    if (!stepFailure) {
+    if (!stepFailure && requiredFiveTableSources.size > 0) {
       try {
-        const verifyResult = await verifyIfComplete(root, plan!, policy, options, requiredSources);
+        const verifyResult = await verifyIfComplete(root, plan!, policy, options, requiredFiveTableSources);
         verified = verifyResult !== null;
       } catch (error) {
         if (error instanceof AttemptNotCurrent) throw error;
@@ -980,14 +978,40 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
       }
     }
 
+    let shopGoodsResult: JackyunShopGoodsExportResult | null = null;
+    let shopGoodsFailure: string | undefined;
+    let shopGoodsNeedsHuman = false;
+    if (task.sources.includes("shop_goods")) {
+      try {
+        await heartbeat();
+        shopGoodsResult = await withTableHeartbeat(heartbeat, () =>
+          (options.runShopGoods ?? runJackyunShopGoodsExportAndImport)({
+            root,
+            planDate: task.planDate,
+            runId: reportingPlan.runId,
+            downloadDirectory: policy.browser.downloadDirectory,
+            baseUrl: reportingPlan.baseUrl || undefined,
+            request: options.request,
+          }),
+        );
+      } catch (error) {
+        if (error instanceof AttemptNotCurrent) throw error;
+        shopGoodsNeedsHuman = jackyunDailyNeedsHuman(error);
+        shopGoodsFailure = errorClassFor(error, shopGoodsNeedsHuman, "SHOP_GOODS");
+      }
+    }
+
     const inventoryEntry = await readModuleManifestEntry(root, reportingPlan.runId, "inventory");
     const inventoryComplete = inventoryEntry?.status === "completed";
     const { anySucceeded, anyFailed } = await reportEverySource(task, root, reportingPlan, options, {
       verified, inventoryComplete, forcedErrorClass: undefined, verifyFailure, fallbackErrorClass: stepFailureErrorClass,
+      shopGoodsResult, shopGoodsFailure,
     });
 
-    const outcome: FinalOutcome = !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
-    const finalErrorClass = anyFailed ? (verifyFailure ?? stepFailureErrorClass ?? "JACKYUN_DAILY_AUTOIMPORT_VERIFY_INCOMPLETE") : undefined;
+    const outcome: FinalOutcome = shopGoodsNeedsHuman && !anySucceeded
+      ? "needs_human"
+      : !anyFailed ? "finished" : anySucceeded ? "finished" : "failed";
+    const finalErrorClass = anyFailed ? (verifyFailure ?? stepFailureErrorClass ?? shopGoodsFailure ?? "JACKYUN_DAILY_AUTOIMPORT_VERIFY_INCOMPLETE") : undefined;
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
       ...(finalErrorClass ? { errorClass: finalErrorClass } : {}) });
     return { outcome, ...(finalErrorClass ? { errorClass: finalErrorClass } : {}), importedSources: anySucceeded, failedSources: anyFailed };
@@ -1004,11 +1028,43 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
  * happened to surface it first. */
 async function reportEverySource(
   task: JackyunDailyAutoimportTask, root: string, plan: DailyPlan, options: RunnerDependencies,
-  context: { verified: boolean; inventoryComplete: boolean; forcedErrorClass?: string; verifyFailure?: string; fallbackErrorClass?: string },
+  context: {
+    verified: boolean; inventoryComplete: boolean; forcedErrorClass?: string; verifyFailure?: string; fallbackErrorClass?: string;
+    shopGoodsResult?: JackyunShopGoodsExportResult | null; shopGoodsFailure?: string;
+  },
 ) {
   let anySucceeded = false;
   let anyFailed = false;
   for (const source of task.sources) {
+    if (source === "shop_goods") {
+      if (context.forcedErrorClass) {
+        anyFailed = true;
+        await options.report({
+          kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
+          stage: "needs_human", errorClass: context.forcedErrorClass, rowCount: 0,
+        });
+        continue;
+      }
+      if (context.shopGoodsResult) {
+        anySucceeded = true;
+        await options.report({
+          kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source,
+          status: context.shopGoodsResult.status, stage: "completed",
+          rawFileSha256: context.shopGoodsResult.rawFileSha256,
+          rowCount: context.shopGoodsResult.rowCount,
+          batchId: context.shopGoodsResult.batchId,
+        });
+      } else {
+        anyFailed = true;
+        await options.report({
+          kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source, status: "failed",
+          stage: "shop_goods_export_or_import",
+          errorClass: context.shopGoodsFailure ?? context.fallbackErrorClass ?? "JACKYUN_SHOP_GOODS_FAILED",
+          rowCount: 0,
+        });
+      }
+      continue;
+    }
     const moduleKey = sourceToModule[source];
     const entry = await readModuleManifestEntry(root, plan.runId, moduleKey);
     // 反审顺手改7 修复: a table this attempt (or an earlier one today)

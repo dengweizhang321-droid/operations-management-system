@@ -114,7 +114,7 @@
       "chain": "jd_products",
       "accountKey": "jd-yiyong-director",
       "browserGroup": "jd",
-      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "sources": ["product_master", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "search_words"],
       "schedule": { "kind": "daily", "at": "10:00" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
@@ -124,7 +124,7 @@
       "chain": "jd_products",
       "accountKey": "jd-chudian-weizhang",
       "browserGroup": "jd",
-      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "sources": ["product_master", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "search_words"],
       "schedule": { "kind": "daily", "at": "10:06" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
@@ -134,7 +134,7 @@
       "chain": "jd_products",
       "accountKey": "jd-maidehao-operator1",
       "browserGroup": "jd",
-      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "sources": ["product_master", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "search_words"],
       "schedule": { "kind": "daily", "at": "10:12" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
@@ -144,7 +144,7 @@
       "chain": "jd_products",
       "accountKey": "jd-cuizhiwang-dengweizhang",
       "browserGroup": "jd",
-      "sources": ["product_master", "sku_daily", "spu_daily"],
+      "sources": ["product_master", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "search_words"],
       "schedule": { "kind": "daily", "at": "10:18" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true
@@ -154,7 +154,7 @@
       "chain": "tmall_daily",
       "accountKey": "tmall-yijiu",
       "browserGroup": "tmall-yijiu",
-      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "sources": ["product_daily", "promotion_daily", "product_master", "promotion_keyword"],
       "schedule": { "kind": "daily", "at": "11:00" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
@@ -164,7 +164,7 @@
       "chain": "tmall_daily",
       "accountKey": "tmall-lili",
       "browserGroup": "tmall-lili",
-      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "sources": ["product_daily", "promotion_daily", "product_master", "promotion_keyword"],
       "schedule": { "kind": "daily", "at": "11:10" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
@@ -174,7 +174,7 @@
       "chain": "tmall_daily",
       "accountKey": "tmall-tuofeng",
       "browserGroup": "tmall-tuofeng",
-      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "sources": ["product_daily", "promotion_daily", "product_master", "promotion_keyword"],
       "schedule": { "kind": "daily", "at": "11:20" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
@@ -184,7 +184,7 @@
       "chain": "tmall_daily",
       "accountKey": "tmall-cuizhiwang",
       "browserGroup": "tmall-cuizhiwang",
-      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "sources": ["product_daily", "promotion_daily", "product_master", "promotion_keyword"],
       "schedule": { "kind": "daily", "at": "11:30" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
@@ -194,7 +194,7 @@
       "chain": "tmall_daily",
       "accountKey": "tmall-masitu",
       "browserGroup": "tmall-masitu",
-      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "sources": ["product_daily", "promotion_daily", "product_master", "promotion_keyword"],
       "schedule": { "kind": "daily", "at": "11:40" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
@@ -204,7 +204,7 @@
       "chain": "tmall_daily",
       "accountKey": "tmall-yiyong",
       "browserGroup": "tmall-yiyong",
-      "sources": ["product_daily", "promotion_daily", "product_master"],
+      "sources": ["product_daily", "promotion_daily", "product_master", "promotion_keyword"],
       "schedule": { "kind": "daily", "at": "11:50" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true
@@ -214,7 +214,7 @@
       "chain": "jackyun_daily",
       "accountKey": "jackyun-main",
       "browserGroup": "jackyun",
-      "sources": ["products", "inventory", "inventory_age", "sales", "combos"],
+      "sources": ["products", "inventory", "inventory_age", "sales", "combos", "shop_goods"],
       "schedule": { "kind": "daily", "at": "00:10" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": 23 },
       "enabled": true

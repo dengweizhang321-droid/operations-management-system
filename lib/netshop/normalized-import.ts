@@ -33,6 +33,8 @@ const MAX_UNCOMPRESSED_TOTAL_BYTES = 25 * 1024 * 1024;
 
 const sourceSet = new Set<NetshopSource>([
   "jd_shop_overview",
+  "jd_traffic_source",
+  "jd_search_words",
   "jd_sku_daily",
   "jd_promotion",
   "jd_b2b",
@@ -43,7 +45,9 @@ const sourceSet = new Set<NetshopSource>([
   "tmall_product_assets",
   "tmall_product_daily",
   "tmall_promotion",
+  "tmall_promotion_keyword",
   "inv_selfop",
+  "jackyun_shop_goods",
 ]);
 
 
@@ -483,16 +487,27 @@ export function findTmallHeader(
     if (index < 0) throw new Error("生意参谋商品文件缺少统计日期、商品ID或支付金额表头");
     return { index, headers: table.rows[index].values.map((value, cellIndex) => normalizeHeader(value) || `列${cellIndex + 1}`) };
   }
-  if (source === "tmall_promotion") {
+  if (source === "tmall_promotion" || source === "tmall_promotion_keyword") {
     const fallbackDate = tmallPromotionArchiveDateFallback(table, expectedStartDate, expectedEndDate);
     const index = table.rows.findIndex((row) => {
       const headers = row.values.map(canonicalTmallPromotionHeader);
+      if (source === "tmall_promotion_keyword") {
+        const hasKeyword = headers.some((h) => h === "关键词" || h === "关键词名称" || h === "投放词" || h === "词");
+        const hasSpend = headers.includes("花费");
+        return hasKeyword && hasSpend && (headers.includes("日期") || Boolean(fallbackDate));
+      }
       const hasRequiredFacts = headers.includes("主体ID") && headers.includes("花费");
       const isDirectSingleDayReport = Boolean(fallbackDate)
         && tmallDirectPromotionIdentityHeaders.every((header) => headers.includes(header));
       return hasRequiredFacts && (headers.includes("日期") || isDirectSingleDayReport);
     });
-    if (index < 0) throw new Error("天猫商品推广报表缺少日期、商品ID（或主体ID）或花费表头");
+    if (index < 0) {
+      throw new Error(
+        source === "tmall_promotion_keyword"
+          ? "天猫关键词推广报表缺少日期、关键词或花费表头"
+          : "天猫商品推广报表缺少日期、商品ID（或主体ID）或花费表头",
+      );
+    }
     const headers = table.rows[index].values.map((value, cellIndex) => canonicalTmallPromotionHeader(value) || `列${cellIndex + 1}`);
     return {
       index,
@@ -529,9 +544,13 @@ export function tmallRowObject(
       "商品链接": raw["链接"],
     };
   }
-  if (source === "tmall_promotion") {
+  if (source === "tmall_promotion" || source === "tmall_promotion_keyword") {
     const output = canonicalTmallPromotionRaw(raw);
     if (!normalizeText(output["日期"]) && businessDateFallback) output["日期"] = businessDateFallback;
+    if (source === "tmall_promotion_keyword") {
+      const kw = normalizeText(output["关键词"] ?? output["关键词名称"] ?? output["投放词"] ?? output["词"]);
+      if (kw) output["关键词"] = kw;
+    }
     return output;
   }
   return raw;
@@ -901,6 +920,8 @@ export function prepareTmallProductAssetRows(
 export function detectDataset(source: NetshopSource, fileName: string, headers: readonly string[]) {
   const haystack = `${fileName} ${headers.join(" ")}`;
   if (source === "jd_shop_overview") return "trade_overview";
+  if (source === "jd_traffic_source") return "traffic_source_daily";
+  if (source === "jd_search_words") return "search_words_daily";
   if (source === "jd_promotion") return "ad";
   if (source === "jd_b2b") return "b2b";
   if (source === "jd_product_master") return "product_master";
@@ -908,8 +929,10 @@ export function detectDataset(source: NetshopSource, fileName: string, headers: 
   if (source === "tmall_product_assets") return "spu_assets";
   if (source === "tmall_product_daily") return "spu_daily";
   if (source === "tmall_promotion") return "promotion_daily";
+  if (source === "tmall_promotion_keyword") return "promotion_keyword_daily";
   if (source === "jd_yimei_sku") return "yimei_sku";
   if (source === "inv_selfop") return "inv_selfop";
+  if (source === "jackyun_shop_goods") return "shop_goods_mapping";
   if (source === "jd_cs") {
     if (/suggest|推荐订单/i.test(haystack)) return "cs_suggest";
     if (/促成订单|订单编号|下单时间/i.test(haystack)) return "cs_order";
@@ -932,12 +955,20 @@ export function warehouseType(fileName: string, row: Record<string, unknown>) {
 
 
 export function usesSnapshotDate(source: NetshopSource) {
-  return source === "inv_selfop" || source === "jd_product_master" || source === "tmall_product_master" || source === "tmall_product_assets";
+  return source === "inv_selfop"
+    || source === "jd_product_master"
+    || source === "tmall_product_master"
+    || source === "tmall_product_assets"
+    || source === "jackyun_shop_goods";
 }
 
 
 export function isTmallSource(source: NetshopSource) {
-  return source === "tmall_product_master" || source === "tmall_product_assets" || source === "tmall_product_daily" || source === "tmall_promotion";
+  return source === "tmall_product_master"
+    || source === "tmall_product_assets"
+    || source === "tmall_product_daily"
+    || source === "tmall_promotion"
+    || source === "tmall_promotion_keyword";
 }
 
 
@@ -992,7 +1023,16 @@ export function validateRows(rows: readonly NetshopRowInput[]) {
     else if (keys.has(row.sourceRowKey)) errors.push({ row: row.sourceRowNumber, code: "DUPLICATE_ROW_KEY", message: "文件内存在重复行" });
     else keys.add(row.sourceRowKey);
     if (!row.dataset) errors.push({ row: row.sourceRowNumber, code: "MISSING_DATASET", message: "未识别数据集" });
-    if ((row.dataset === "sku_daily" || row.dataset === "spu_daily" || row.dataset === "promotion_daily") && !row.businessDate) {
+    if (
+      (row.dataset === "sku_daily"
+        || row.dataset === "spu_daily"
+        || row.dataset === "promotion_daily"
+        || row.dataset === "trade_overview"
+        || row.dataset === "traffic_source_daily"
+        || row.dataset === "search_words_daily"
+        || row.dataset === "promotion_keyword_daily")
+      && !row.businessDate
+    ) {
       errors.push({ row: row.sourceRowNumber, field: "时间", code: "MISSING_BUSINESS_DATE", message: "分天数据缺少有效日期" });
     }
     if (row.dataset === "sku_daily" && !row.skuId) errors.push({ row: row.sourceRowNumber, field: "SKU", code: "MISSING_SKU_ID", message: "SKU 分天数据缺少 SKU" });
@@ -1074,7 +1114,10 @@ function buildNetshopRows(input: NetshopImportInput, context: {
   if (sourceErrors.length > 0) return Promise.resolve({ rawRows, rows, sourceErrors });
   return (async () => {
     for (const row of rawRows) {
-      const isProductMaster = input.source === "jd_product_master" || input.source === "tmall_product_master" || input.source === "tmall_product_assets";
+      const isProductMaster = input.source === "jd_product_master"
+        || input.source === "tmall_product_master"
+        || input.source === "tmall_product_assets"
+        || input.source === "jackyun_shop_goods";
       const businessDate = isProductMaster ? "" : firstDate(row.raw);
       const tmallSpuId = input.source === "tmall_product_master" || input.source === "tmall_product_assets"
         ? normalizeText(row.raw["商品ID"])
@@ -1084,29 +1127,49 @@ function buildNetshopRows(input: NetshopImportInput, context: {
             ? (isTmallPromotionStoreSubject(row.raw)
                 ? tmallPromotionStoreSpuId(normalizeText(row.raw["主体ID"]))
                 : normalizeText(row.raw["主体ID"]))
-            : "";
+            : input.source === "tmall_promotion_keyword"
+              ? normalizeText(row.raw["主体ID"] ?? row.raw["商品ID"])
+              : "";
       const productCode = input.source === "tmall_product_assets"
         ? ""
-        : input.source === "tmall_product_master"
-        ? normalizeText(row.raw["SKU商家编码"] ?? row.raw["商品商家编码"])
-        : input.source === "tmall_product_daily"
-          ? normalizeText(row.raw["货号"])
-          : input.source === "jd_product_master"
-            ? normalizeText(row.raw["商品编码"])
-            : normalizeText(findValue(row.raw, [/货品编号/, /商品编码/, /商品编号/, /商品ID/i, /^sku$/i, /skuid/i]));
+        : input.source === "jackyun_shop_goods"
+          ? normalizeText(row.raw["货品编号"] ?? row.raw["系统货品编号"] ?? row.raw["规格编号"] ?? row.raw["goodsNo"] ?? row.raw["skuNo"])
+          : input.source === "jd_traffic_source"
+            ? normalizeText(row.raw["流量来源"] ?? row.raw["渠道名称"] ?? row.raw["sourceName"])
+            : input.source === "jd_search_words"
+              ? normalizeText(row.raw["搜索词"] ?? row.raw["keyword"])
+              : input.source === "tmall_product_master"
+                ? normalizeText(row.raw["SKU商家编码"] ?? row.raw["商品商家编码"])
+                : input.source === "tmall_product_daily"
+                  ? normalizeText(row.raw["货号"])
+                  : input.source === "jd_product_master"
+                    ? normalizeText(row.raw["商品编码"])
+                    : normalizeText(findValue(row.raw, [/货品编号/, /商品编码/, /商品编号/, /商品ID/i, /^sku$/i, /skuid/i]));
       const skuId = input.source === "tmall_product_master"
         ? normalizeText(row.raw["SKUID"])
-        : normalizeText(findValue(row.raw, [/^sku$/i, /sku.?id/i, /skuid/i, /SKU编码/i]));
+        : input.source === "jackyun_shop_goods"
+          ? normalizeText(row.raw["网店SKU_ID"] ?? row.raw["平台SKUID"] ?? row.raw["platSkuId"] ?? row.raw["skuId"])
+          : normalizeText(findValue(row.raw, [/^sku$/i, /sku.?id/i, /skuid/i, /SKU编码/i]));
       const spuId = tmallSpuId || (input.source === "jd_product_master"
         ? productCode
-        : normalizeText(findValue(row.raw, [/^spu$/i, /spu.?id/i, /spuid/i, /SPU编码/i])));
+        : input.source === "jackyun_shop_goods"
+          ? normalizeText(row.raw["网店商品ID"] ?? row.raw["平台商品ID"] ?? row.raw["platGoodsId"] ?? row.raw["itemId"])
+          : normalizeText(findValue(row.raw, [/^spu$/i, /spu.?id/i, /spuid/i, /SPU编码/i])));
       const productName = input.source === "tmall_product_assets"
         ? normalizeText(row.raw["商品名称"])
-        : input.source === "tmall_product_master"
-        ? normalizeText(row.raw["商品标题"])
-        : input.source === "tmall_promotion"
-          ? normalizeText(row.raw["主体名称"])
-          : normalizeText(findValue(row.raw, [/商品名称/, /货品名称/, /产品名称/, /名称/]));
+        : input.source === "jackyun_shop_goods"
+          ? normalizeText(row.raw["货品名称"] ?? row.raw["系统货品名称"] ?? row.raw["网店商品名称"] ?? row.raw["goodsName"])
+          : input.source === "jd_traffic_source"
+            ? normalizeText(row.raw["流量来源"] ?? row.raw["渠道名称"] ?? row.raw["sourceName"])
+            : input.source === "jd_search_words"
+              ? normalizeText(row.raw["搜索词"] ?? row.raw["keyword"])
+              : input.source === "tmall_promotion_keyword"
+                ? normalizeText(row.raw["关键词"] ?? row.raw["主体名称"])
+                : input.source === "tmall_product_master"
+                  ? normalizeText(row.raw["商品标题"])
+                  : input.source === "tmall_promotion"
+                    ? normalizeText(row.raw["主体名称"])
+                    : normalizeText(findValue(row.raw, [/商品名称/, /货品名称/, /产品名称/, /名称/]));
       const rawJson = JSON.stringify(row.raw);
       const rowHash = await hashText(rawJson);
       const sourceRowKey = input.source === "tmall_product_assets"
@@ -1128,9 +1191,102 @@ function buildNetshopRows(input: NetshopImportInput, context: {
             saleAttribute: normalizeText(row.raw["销售属性"]),
             rowNumber: row.rowNumber,
           })
-        : context.dataset === "sku_daily" || context.dataset === "spu_daily" || context.dataset === "promotion_daily"
-          ? dailyRowKey(context.dataset, context.platform, context.shopName, businessDate, context.dataset === "sku_daily" ? skuId : spuId)
-          : netshopMasterRowKey({ source: input.source, platform: context.platform, shopName: context.shopName, fileHash: context.fileHash, rowNumber: row.rowNumber, rowHash });
+        : input.source === "jackyun_shop_goods"
+          ? JSON.stringify([
+              context.dataset,
+              context.snapshotDate,
+              normalizeText(row.raw["平台"] ?? row.raw["platType"]),
+              normalizeText(row.raw["网店名称"] ?? row.raw["店铺名称"] ?? row.raw["shopName"]),
+              spuId,
+              skuId,
+              productCode,
+              row.rowNumber,
+            ])
+          : input.source === "jd_shop_overview"
+            ? JSON.stringify([context.dataset, context.platform, context.shopName, businessDate])
+            : input.source === "jd_traffic_source"
+              ? JSON.stringify([context.dataset, context.platform, context.shopName, businessDate, productCode || `row:${row.rowNumber}`])
+              : input.source === "jd_search_words"
+                ? JSON.stringify([
+                    context.dataset,
+                    context.platform,
+                    context.shopName,
+                    businessDate,
+                    productCode || `row:${row.rowNumber}`,
+                    normalizeText(row.raw["场景"] ?? row.raw["scene"]),
+                    row.rowNumber,
+                  ])
+                : input.source === "tmall_promotion_keyword"
+                  ? JSON.stringify([
+                      context.dataset,
+                      context.platform,
+                      context.shopName,
+                      businessDate,
+                      normalizeText(row.raw["计划ID"] ?? row.raw["计划名称"]),
+                      normalizeText(row.raw["单元ID"] ?? row.raw["单元名称"]),
+                      productName,
+                      normalizeText(row.raw["匹配方式"]),
+                      spuId,
+                      row.rowNumber,
+                    ])
+                  : context.dataset === "sku_daily" || context.dataset === "spu_daily" || context.dataset === "promotion_daily"
+                    ? dailyRowKey(context.dataset, context.platform, context.shopName, businessDate, context.dataset === "sku_daily" ? skuId : spuId)
+                    : netshopMasterRowKey({ source: input.source, platform: context.platform, shopName: context.shopName, fileHash: context.fileHash, rowNumber: row.rowNumber, rowHash });
+      const resolvedWarehouseType = input.source === "inv_selfop"
+        ? warehouseType(input.fileName, row.raw)
+        : input.source === "jackyun_shop_goods"
+          ? normalizeText(row.raw["平台"] ?? row.raw["platType"])
+          : input.source === "jd_search_words"
+            ? normalizeText(row.raw["场景"] ?? row.raw["scene"] ?? row.raw["词性"])
+            : "";
+      const rowMetrics = isTmallSource(input.source)
+        ? tmallMetrics(input.source, row.raw)
+        : input.source === "jd_shop_overview"
+          ? {
+              ...metricsFromRow(row.raw),
+              pageViews: numberFromUnknown(row.raw["浏览量"] ?? row.raw["全店浏览量"] ?? row.raw["pageViews"]),
+              visitors: numberFromUnknown(row.raw["访客数"] ?? row.raw["全店访客数"] ?? row.raw["visitors"]),
+              transactionAmountCents: moneyCents(row.raw["成交金额"] ?? row.raw["transactionAmount"]),
+              transactionCustomers: numberFromUnknown(row.raw["成交客户数"] ?? row.raw["transactionCustomers"]),
+              transactionOrders: numberFromUnknown(row.raw["成交单量"] ?? row.raw["transactionOrders"]),
+              transactionQuantity: numberFromUnknown(row.raw["成交商品件数"] ?? row.raw["transactionQuantity"]),
+              addCartCustomers: numberFromUnknown(row.raw["加购客户数"] ?? row.raw["addCartCustomers"]),
+              addCartQuantity: numberFromUnknown(row.raw["加购商品件数"] ?? row.raw["addCartQuantity"]),
+              averageStaySeconds: numberFromUnknown(row.raw["平均停留时长"] ?? row.raw["avgStaySeconds"]),
+              conversionRate: rateFromUnknown(row.raw["成交转化率"] ?? row.raw["conversionRate"]),
+              industryAvgAmountCents: moneyCents(row.raw["同行同级均值"] ?? row.raw["industryAvgAmount"]),
+            }
+          : input.source === "jd_traffic_source"
+            ? {
+                ...metricsFromRow(row.raw),
+                pageViews: numberFromUnknown(row.raw["引入商详浏览量"] ?? row.raw["pageViews"]),
+                visitors: numberFromUnknown(row.raw["引入商详访客数"] ?? row.raw["visitors"]),
+                transactionCustomers: numberFromUnknown(row.raw["引入成交客户数"] ?? row.raw["transactionCustomers"]),
+                transactionAmountCents: moneyCents(row.raw["引入成交金额"] ?? row.raw["transactionAmount"]),
+                conversionRate: rateFromUnknown(row.raw["访客-成交转化率"] ?? row.raw["conversionRate"]),
+                uvValueCents: moneyCents(row.raw["UV价值"] ?? row.raw["uvValue"]),
+              }
+            : input.source === "jd_search_words"
+              ? {
+                  ...metricsFromRow(row.raw),
+                  searchVisitors: numberFromUnknown(row.raw["搜索人数"] ?? row.raw["searchUsers"]),
+                  searchImpressions: numberFromUnknown(row.raw["曝光次数"] ?? row.raw["impressions"]),
+                  searchClicks: numberFromUnknown(row.raw["点击次数"] ?? row.raw["clicks"]),
+                  transactionAmountCents: moneyCents(row.raw["成交金额"] ?? row.raw["transactionAmount"]),
+                  transactionOrders: numberFromUnknown(row.raw["成交单量"] ?? row.raw["transactionOrders"]),
+                  transactionQuantity: numberFromUnknown(row.raw["成交件数"] ?? row.raw["transactionQuantity"]),
+                  transactionCustomers: numberFromUnknown(row.raw["成交人数"] ?? row.raw["transactionCustomers"]),
+                  clickThroughRate: rateFromUnknown(row.raw["搜索点击率"] ?? row.raw["ctr"]),
+                  conversionRate: rateFromUnknown(row.raw["搜索转化率"] ?? row.raw["cvr"]),
+                  orderAvgPriceCents: moneyCents(row.raw["成交客单价"] ?? row.raw["avgPrice"]),
+                }
+              : input.source === "jackyun_shop_goods"
+                ? {
+                    ...metricsFromRow(row.raw),
+                    skuPriceCents: moneyCents(row.raw["固定成本价"] ?? row.raw["成本价"] ?? row.raw["costPrice"]),
+                    inventoryQuantity: numberFromUnknown(row.raw["可销库存"] ?? row.raw["可用库存"] ?? row.raw["availableInventory"]),
+                  }
+                : metricsFromRow(row.raw);
       rows.push({
         sourceRowNumber: row.rowNumber,
         sourceRowKey,
@@ -1145,8 +1301,8 @@ function buildNetshopRows(input: NetshopImportInput, context: {
         productName,
         skuId,
         spuId,
-        warehouseType: input.source === "inv_selfop" ? warehouseType(input.fileName, row.raw) : "",
-        metrics: isTmallSource(input.source) ? tmallMetrics(input.source, row.raw) : metricsFromRow(row.raw),
+        warehouseType: resolvedWarehouseType,
+        metrics: rowMetrics,
         raw: row.raw,
       });
     }
@@ -1359,10 +1515,16 @@ export async function prepareNormalizedNetshopImport(
   let platform: string;
   let shopName: string;
   try {
-    platform = isTmallSource(input.source) ? TMALL_PLATFORM : normalizeText(input.platform) || DEFAULT_PLATFORM;
-    shopName = isTmallSource(input.source)
-      ? resolveEnabledTmallShop(input.shopName).shopName
-      : normalizeText(input.shopName) || DEFAULT_SHOP_NAME;
+    platform = input.source === "jackyun_shop_goods"
+      ? "吉客云"
+      : isTmallSource(input.source)
+        ? TMALL_PLATFORM
+        : normalizeText(input.platform) || DEFAULT_PLATFORM;
+    shopName = input.source === "jackyun_shop_goods"
+      ? normalizeText(input.shopName) || "吉客云网店商品"
+      : isTmallSource(input.source)
+        ? resolveEnabledTmallShop(input.shopName).shopName
+        : normalizeText(input.shopName) || DEFAULT_SHOP_NAME;
   } catch (error) {
     const message = error instanceof Error ? error.message : "天猫店铺身份无效";
     return normalizedNetshopRejection(input, rawFileHash, { code: "TMALL_SHOP_NOT_ALLOWED", message });
@@ -1400,7 +1562,15 @@ export async function prepareNormalizedNetshopImport(
       }
     }
   }
-  if (input.source === "jd_sku_daily" || input.source === "tmall_product_daily" || input.source === "tmall_promotion") {
+  if (
+    input.source === "jd_sku_daily"
+    || input.source === "tmall_product_daily"
+    || input.source === "tmall_promotion"
+    || input.source === "tmall_promotion_keyword"
+    || input.source === "jd_shop_overview"
+    || input.source === "jd_traffic_source"
+    || input.source === "jd_search_words"
+  ) {
     const coverage = dailyDateCoverage(
       input.expectedStartDate,
       input.expectedEndDate,
@@ -1409,7 +1579,15 @@ export async function prepareNormalizedNetshopImport(
     if (!coverage.validRange) {
       errors.push({ code: "MISSING_EXPECTED_DATE_RANGE", message: "分天导入必须提供有效的目标起止日期" });
     } else {
-      if (coverage.missingDates.length) errors.push({ code: "MISSING_EXPECTED_DATES", message: `目标区间缺少日期：${coverage.missingDates.join(", ")}` });
+      if (
+        (input.source === "jd_sku_daily"
+          || input.source === "tmall_product_daily"
+          || input.source === "tmall_promotion"
+          || input.source === "jd_shop_overview")
+        && coverage.missingDates.length
+      ) {
+        errors.push({ code: "MISSING_EXPECTED_DATES", message: `目标区间缺少日期：${coverage.missingDates.join(", ")}` });
+      }
       if (coverage.outOfRangeDates.length) errors.push({ code: "OUT_OF_RANGE_DATES", message: `文件包含目标区间外日期：${coverage.outOfRangeDates.join(", ")}` });
     }
   }
