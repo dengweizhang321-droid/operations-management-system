@@ -24,6 +24,7 @@ type Review = { id: string; version: number; skuCode: string; productName: strin
   status: string; reviewedBy: string; aiSegment: string; reviewedSegment: string; reviewedPriceType: string; reviewedImagePriceCents: number | null };
 const promptFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "market-prompt-rules-20261220", "prompts.json");
 const TRIAL_SIZE = 20;
+const TRIAL_FAILURES_MAX = 3;
 const REJECT_BATCH = 200;
 const outputRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "outputs", "market-review-maintenance");
 
@@ -117,6 +118,7 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
       await call({ action: "activate_prompt", promptId: String(created.id), reason: prompt.changeNote });
     }
   } else if (mode === "trial" && all("--category").length && one("--model")) {
+    let failures = 0;
     for (const prompt of await reviewedPrompts()) {
       const rows = await openReviews(prompt.category, (found) => found.length >= 2_000);
       const groups = new Map<string, Review[]>();
@@ -130,7 +132,13 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
           skuCode: row.skuCode, productName: row.productName, brand: row.brand, imageUrl: row.sourceImageUrl }).catch((error: unknown) => {
             const failed = { failure: error instanceof Error ? error.message : String(error) }; pages.push(failed); return failed as Result; });
         pages.splice(-1, 1, { category: prompt.category, skuCode: row.skuCode, productName: row.productName, imageUrl: row.sourceImageUrl, before, after,
-          changed: before.segment !== after.segment || before.priceType !== after.priceType });
+          changed: !after.failure && (before.segment !== after.segment || before.priceType !== after.priceType) });
+        failures = after.failure ? failures + 1 : 0;
+        if (failures >= TRIAL_FAILURES_MAX) {
+          await mkdir(directory, { recursive: true });
+          await writeJsonAtomic(receipt, { argv, pages });
+          throw new Error(`连续 ${failures} 次试跑失败，已停止：${String(after.failure)}（回执 ${receipt}）`);
+        }
       }
       await mkdir(directory, { recursive: true });
       await writeJsonAtomic(receipt, { argv, pages });
