@@ -638,6 +638,18 @@ export type NetshopImportHistoryItem = {
   completedAt?: string | null;
 };
 
+export type ShopGoodsErpMapping = {
+  status: "verified" | "unmapped" | "ambiguous";
+  erpProductCode: string | null;
+  erpProductName: string | null;
+  erpSpecName: string | null;
+  costPriceCents: number | null;
+  availableInventory: number | null;
+  snapshotDate: string | null;
+  batchId: string;
+  method: string;
+};
+
 export type JdSkuCatalogItem = {
   platform: string;
   shopName: string;
@@ -663,6 +675,7 @@ export type JdSkuCatalogItem = {
   grossMarginRate: number | null;
   refundRate: number | null;
   salesMatched: boolean;
+  erpMapping?: ShopGoodsErpMapping;
 };
 
 export type JdSkuCatalogResponse = {

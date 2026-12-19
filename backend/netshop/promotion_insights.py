@@ -494,12 +494,206 @@ def _list_dates(context, options):
     return {"current": current, **{k: [calendar[d][k] for d in current if calendar[d][k]] for k in ("previous", "yearAgo")}}
 
 
+def _tmall_keyword_dimensions(reader, names, options, deadline):
+    platform, p = reader.platform, reader.context["periods"]
+    kw_base = _source_rows(platform, names, "tmall_promotion_keyword", "promotion_keyword_daily")
+    has_kw = kw_base.filter(
+        owner_ok=True,
+        business_date__gte=p["current"]["startDate"],
+        business_date__lt=p["current"]["endExclusive"],
+    ).exists()
+    empty = {k: [] for k in ("plan", "unit", "keyword", "search_term")}
+    if not has_kw:
+        return empty, False
+    kind = options["objectKind"]
+    if kind not in {"plan", "unit", "keyword"}:
+        return empty, True
+    selected_dates = _list_dates(reader.context, options)
+    groups: dict[tuple[str, str], dict[str, object]] = {}
+    universe: dict[tuple[str, str], bool] = {}
+    for window_kind in ("current", "previous", "yearAgo"):
+        _budget(deadline)
+        w = p[window_kind]
+        source = kw_base.filter(
+            owner_ok=True,
+            business_date__gte=w["startDate"],
+            business_date__lt=w["endExclusive"],
+        )
+        if source.count() > MAX_SOURCE_ROWS:
+            raise NetshopApiError("天猫关键词原始行超过读取上限，请缩小日期范围", code="quality_incomplete", status=422)
+        columns = ("shop_name", "business_date", "raw_json", "spu_id", "product_name", "metrics_json", *CONTROL_COLUMNS)
+        for index, row in enumerate(source.values(*columns).iterator(chunk_size=2000)):
+            if index % 1000 == 0:
+                _budget(deadline)
+            shop_name = row["shop_name"]
+            if (shop_name, row["business_date"]) in reader.facts["failures"]:
+                continue
+            raw = row["raw_json"] if isinstance(row["raw_json"], dict) else {}
+            source_metrics = row["metrics_json"] if isinstance(row["metrics_json"], dict) else {}
+            plan_id = _scalar(raw, ("计划ID", "推广计划ID", "campaignId"))
+            plan_name = _scalar(raw, ("计划名称", "推广计划名称", "campaignName"))
+            unit_id = _scalar(raw, ("单元ID", "推广单元ID", "adgroupId"))
+            unit_name = _scalar(raw, ("单元名称", "推广单元名称", "adgroupName"))
+            keyword = _scalar(raw, ("关键词", "关键词名称", "bidword", "word")) or (row["product_name"] or None)
+            match_type = _scalar(raw, ("匹配方式", "matchScope"))
+            parts = (
+                (plan_id,) if kind == "plan"
+                else (plan_id, unit_id) if kind == "unit"
+                else (keyword, plan_id, unit_id, match_type)
+            )
+            day_key = (shop_name, row["business_date"])
+            universe[day_key] = universe.get(day_key, True) and all(value is not None for value in parts)
+            object_id = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+            group = groups.setdefault(
+                (shop_name, object_id),
+                {
+                    "shopName": shop_name,
+                    "id": object_id,
+                    "dims": {
+                        "planId": plan_id,
+                        "planName": plan_name,
+                        "unitId": unit_id,
+                        "unitName": unit_name,
+                        "keyword": keyword,
+                        "matchType": match_type,
+                    },
+                    "periods": {},
+                    "relations": set(),
+                },
+            )
+            if len(groups) > 30_000:
+                raise NetshopApiError("天猫关键词分组超过上限，请缩小日期范围", code="quality_incomplete", status=422)
+            bucket = group["periods"].setdefault(window_kind, {})
+            cell = bucket.setdefault((shop_name, row["business_date"]), _empty())
+            source_row = {
+                "row_count": 1,
+                **{c: row[c] for c in CONTROL_COLUMNS},
+                **{
+                    k + "_present": int(any(type(source_metrics.get(alias)) in {int, float} for alias in v[1]))
+                    for k, v in METRICS.items()
+                },
+            }
+            _add(cell, source_row)
+            group["relations"].add((row["spu_id"] or None, keyword, plan_id, unit_id, match_type))
+
+    items = []
+    for (shop_name, object_id), group in groups.items():
+        dims = group["dims"]
+        all_period_rows = {}
+        for cells in group["periods"].values():
+            all_period_rows.update(cells)
+        real_identity = all(value is not None for value in json.loads(object_id))
+        metrics, comparisons, _, changes = reader.windows(
+            [shop_name],
+            "promotion:" + kind + ":" + _canonical_token([platform, shop_name, object_id])[:16],
+            selected_dates=selected_dates,
+            raw_override=all_period_rows,
+            absence_universe=universe,
+            allow_absence=real_identity,
+        )
+        metrics["spendRate"] = _metric(
+            "spendRate",
+            metrics["spend"]["coverageRef"],
+            [reader.facts["source"], reader.facts["productSource"]],
+            reason="not_applicable",
+        )
+        for v in comparisons["spendRate"].values():
+            v.update(value=None, status="unavailable", reasonCode="not_applicable")
+        title = dims["planName"] if kind == "plan" else dims["unitName"] if kind == "unit" else dims["keyword"]
+        cur_rows = {k: r for k, r in group["periods"].get("current", {}).items() if k[1] in selected_dates["current"]}
+        if options["objectStartDate"] and not any(
+            any(key[1] in selected_dates[wk] for key in vals) for wk, vals in group["periods"].items()
+        ):
+            continue
+        actual_id = dims["planId"] if kind == "plan" else dims["unitId"] if kind == "unit" else dims["keyword"]
+        if actual_id is None or not real_identity:
+            for vals in comparisons.values():
+                for v in vals.values():
+                    v.update(value=None, status="unavailable", reasonCode="not_applicable")
+            changes = {
+                k: {v: _metric(k, metrics[k]["coverageRef"], metrics[k]["sourceIds"], reason="not_applicable") for v in ("previous", "yearAgo")}
+                for k in ("spend", "attributedPayment")
+            }
+        unit_ids = {v[3] for v in group["relations"]}
+        match_types = {v[4] for v in group["relations"]}
+        items.append(
+            {
+                "platform": platform,
+                "shopKey": platform + "\x1f" + shop_name,
+                "shopName": shop_name,
+                "objectKind": kind,
+                "rowKey": _row_key(platform, shop_name, kind, json.loads(object_id)),
+                "id": actual_id,
+                "title": title or actual_id or "未提供身份",
+                "identityKind": kind,
+                "planId": dims["planId"],
+                "unitId": next(iter(unit_ids)) if len(unit_ids) == 1 else None,
+                "matchType": next(iter(match_types)) if len(match_types) == 1 else None,
+                "drillable": actual_id is not None,
+                "mapping": {
+                    "status": "not_applicable",
+                    "linkIdentity": None,
+                    "evidence": "unverified",
+                    "advertisedSkuId": None,
+                    "triggerSkuId": None,
+                    "followSkuId": None,
+                },
+                "coverageRef": metrics["spend"]["coverageRef"],
+                "observedDates": sorted(k[1] for k in cur_rows),
+                "observation": _observation(reader, [shop_name], all_period_rows, selected_dates, universe, real_identity),
+                "metrics": metrics,
+                "comparisons": comparisons,
+                "changes": changes,
+                "spendShare": _ratio("ctr", metrics["spend"], reader.focused_summary["spend"], metrics["spend"]["coverageRef"]),
+                "missingIdentity": actual_id is None,
+                "relations": [
+                    {
+                        "kind": "explicit_source_fields",
+                        "description": (
+                            "阿里妈妈关键词报表同行关联：商品ID=" + (v[0] or "未提供")
+                            + "；计划ID=" + (v[2] or "未提供")
+                            + "；单元ID=" + (v[3] or "未提供")
+                            + "；匹配方式=" + (v[4] or "未提供")
+                        ),
+                        "sourceFields": ["主体ID", "计划ID", "单元ID", "关键词", "匹配方式"],
+                        "targets": [
+                            {"objectKind": "product", "id": v[0], "rowKey": _row_key(platform, shop_name, "product", v[0]) if v[0] else None},
+                            {"objectKind": "plan", "id": v[2], "rowKey": _row_key(platform, shop_name, "plan", [v[2]]) if v[2] else None},
+                            {"objectKind": "unit", "id": v[3], "rowKey": _row_key(platform, shop_name, "unit", [v[2], v[3]]) if v[2] and v[3] else None},
+                            {"objectKind": "keyword", "id": v[1], "rowKey": _row_key(platform, shop_name, "keyword", [v[1], v[2], v[3], v[4]]) if v[1] else None},
+                        ],
+                    }
+                    for v in sorted(group["relations"], key=lambda x: tuple(item or "" for item in x))[:100]
+                ],
+                "_sourceRows": all_period_rows,
+                "_universe": universe,
+                "_allowAbsence": real_identity,
+            }
+        )
+    empty[kind] = items
+    return empty, True
+
+
 def _dimensions(reader, names, options, deadline, principal):
     platform, p = reader.platform, reader.context["periods"]
+    if platform == "天猫":
+        if principal.role == "admin":
+            tmall_sections, tmall_kw_available = _tmall_keyword_dimensions(reader, names, options, deadline)
+        else:
+            tmall_sections, tmall_kw_available = {k: [] for k in ("plan", "unit", "keyword", "search_term")}, False
+        capability = {
+            "status": "unavailable",
+            "reasonCode": "not_applicable",
+            "scope": {"platform": "京东", "shopName": SHOP_NAME, "maximumDays": 7},
+            "limitation": "原管理员权限、志高商用设备旗舰店京东单店1—7天真实明细；无源不生成计划或词",
+            "tmallKeywordAvailable": tmall_kw_available,
+        }
+        return tmall_sections, capability
     supported = principal.role == "admin" and platform == "京东" and names == [SHOP_NAME] and 1 <= p["current"]["days"] <= 7
     capability = {"status": "available" if supported else "unavailable", "reasonCode": None if supported else "not_applicable",
         "scope": {"platform": "京东", "shopName": SHOP_NAME, "maximumDays": 7},
-        "limitation": "原管理员权限、志高商用设备旗舰店京东单店1—7天真实明细；无源不生成计划或词"}
+        "limitation": "原管理员权限、志高商用设备旗舰店京东单店1—7天真实明细；无源不生成计划或词",
+        "tmallKeywordAvailable": False}
     if not supported: return {k: [] for k in ("plan", "unit", "keyword", "search_term")}, capability
     if options["objectKind"] == "product": return {k: [] for k in ("plan", "unit", "keyword", "search_term")}, capability
     selected_dates = _list_dates(reader.context, options)
@@ -664,15 +858,35 @@ def _read_once(principal, params, detail, deadline):
         "limitations": ["归因窗口未知，ROI为倍数，不能解释利润或广告增量", "订单行/笔数不能替换成交客户数", "归因成交不是已验证渠道子集，不推算自然成交", "推广商品/触发SKU/跟单SKU分别建模，各视角同一事实不能相加",
             "对象空集合0仅指已导入且核对完整的来源中未报告该对象，不代表平台真实零投放；缺ID或多义关系不推断缺席0", "nullID未知桶保留本期来源金额，不能跨期作为同一实体比较或纳入贡献榜"]}
     object_capabilities = {}
+    tmall_kw_available = bool(diagnostic.get("tmallKeywordAvailable"))
     for kind in ("product", "plan", "unit", "keyword", "search_term"):
-        eligible = kind == "product" or diagnostic["status"] == "available"
+        tmall_kw_kind = platform == "天猫" and tmall_kw_available and kind in {"plan", "unit", "keyword"}
+        eligible = kind == "product" or diagnostic["status"] == "available" or tmall_kw_kind
         loaded = kind == "product" or eligible and options["objectKind"] == kind
         collection = objects if kind == "product" else dimensions[kind]
         valid_id = any(r["id"] is not None for r in collection)
         reason = None if loaded and valid_id else "missing_field" if loaded and collection else "no_records" if loaded else "unverified_source" if eligible else "not_applicable"
-        object_capabilities[kind] = {"status": "available" if reason is None else "unavailable", "reasonCode": reason,
-            "canQuery": eligible, "message": "跟单SKU或推广商品ID，精确店铺隔离" if kind == "product" else diagnostic["limitation"]+("；选中后按真实来源核验" if eligible and not loaded else ""),
-            "sourceIds": [facts["source"]], "unidentifiedCount": sum(r["id"] is None for r in collection) if loaded else None}
+        message = (
+            "跟单SKU或推广商品ID，精确店铺隔离"
+            if kind == "product"
+            else (
+                "来自阿里妈妈关键词报表（独立于商品日推广花费，不重复相加）" + ("；选中后按真实来源核验" if not loaded else "")
+                if tmall_kw_kind
+                else (
+                    "阿里妈妈关键词报表仅提供计划/单元/关键词层级，无搜索词原文"
+                    if platform == "天猫" and tmall_kw_available and kind == "search_term"
+                    else diagnostic["limitation"] + ("；选中后按真实来源核验" if eligible and not loaded else "")
+                )
+            )
+        )
+        object_capabilities[kind] = {
+            "status": "available" if reason is None else "unavailable",
+            "reasonCode": reason,
+            "canQuery": eligible,
+            "message": message,
+            "sourceIds": ["tmall_promotion_keyword"] if tmall_kw_kind else [facts["source"]],
+            "unidentifiedCount": sum(r["id"] is None for r in collection) if loaded else None,
+        }
     matrix = [{"sourceId": facts["source"], "label": "京东推广明细" if platform == "京东" else "天猫推广商品日",
         "coverageRef": summary["spend"]["coverageRef"], "fields": [{"field": k, "status": "available" if summary[k]["status"] == "available" else "unavailable", "reasonCode": summary[k]["reasonCode"]} for k in METRICS],
         "notes": ["完成事实与manifest/state/shop/product聚合核对", "分类字典未获可靠映射，商品分类为未知", "归因窗口未提供"]},

@@ -181,6 +181,9 @@ def _read_once(spec: dict[str, object]) -> dict[str, object]:
     for row in rows:
         rows_by_sku.setdefault(row["sku_id"], []).append(row)
 
+    from .shop_goods_mapping import load_shop_goods_index
+    shop_goods_index = load_shop_goods_index()
+
     results = []
     for sku_id in sku_ids:
         matches = rows_by_sku.get(sku_id, [])
@@ -205,21 +208,32 @@ def _read_once(spec: dict[str, object]) -> dict[str, object]:
                 "importBatchId": row["last_import_batch_id"],
             }
             merchant_code = _merchant_code(row["raw_json"])
+            resolved_erp_code = None
+            if shop_goods_index is not None:
+                mapped = shop_goods_index.resolve(
+                    platform=PLATFORM,
+                    shop_name=row["shop_name"],
+                    sku_id=sku_id,
+                    merchant_code=merchant_code or "",
+                )
+                if mapped["status"] == "verified" and mapped["erpProductCode"]:
+                    resolved_erp_code = str(mapped["erpProductCode"])
+            lookup_code = resolved_erp_code or merchant_code
             base = {"skuId": sku_id, "shopName": row["shop_name"], "platform": PLATFORM,
                     "masterSnapshot": master_snapshot}
-            if merchant_code is None:
+            if lookup_code is None:
                 results.append({**base, "status": "no_merchant_code", "note": NOTES["no_merchant_code"]})
                 continue
-            goods = _goods_result(merchant_code)
+            goods = _goods_result(lookup_code)
             if goods is not None:
                 payload, _ = goods
                 results.append({**base, **payload, "note": NOTES["goods"]})
                 continue
-            combo = _combo_result(merchant_code)
+            combo = _combo_result(lookup_code)
             if combo is not None:
                 results.append({**base, **combo, "note": NOTES["combo"]})
                 continue
-            results.append({**base, "status": "not_found_in_erp", "merchantCode": merchant_code,
+            results.append({**base, "status": "not_found_in_erp", "merchantCode": lookup_code,
                              "note": NOTES["not_found_in_erp"]})
     return {"schemaVersion": SCHEMA_VERSION, "sourceRevision": revision_value(),
             "erpSourceRevision": erp_revision_value(), "status": "complete",

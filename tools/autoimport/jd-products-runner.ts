@@ -15,6 +15,11 @@ import {
 import { childFailureMessage, failureCode } from "./failure-reason";
 import { autoimportTaskScopeHeader, parseAutoimportTaskScope, type AutoimportTaskScope } from "./task-scope";
 import { contiguousJdMissingRanges, normalizeJdLocalBaseUrl, readJdDailyCoverage, verifyPublishedBatch, type JdDailyDimension } from "../jd-n8n-pipeline";
+import {
+  readJdszShopInsightCoverage,
+  runJdszShopInsightExportAndImport,
+  type JdszShopInsightKind,
+} from "../jdsz-shop-insights-export";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only
  * business requests (no body) to the claimed worker thread. The scheduler
@@ -37,7 +42,14 @@ export const jdProductsAutoimportPlanDateHeader = "x-teruisi-autoimport-plan-dat
 export const jdProductsAutoimportSourcesHeader = "x-teruisi-autoimport-sources";
 export const jdProductsAutoimportCompletedSourcesHeader = "x-teruisi-autoimport-completed-sources";
 
-export const jdProductsSources = ["product_master", "sku_daily", "spu_daily"] as const;
+export const jdProductsSources = [
+  "product_master",
+  "sku_daily",
+  "spu_daily",
+  "trade_overview",
+  "traffic_source",
+  "search_words",
+] as const;
 export type JdProductsSource = (typeof jdProductsSources)[number];
 
 /** Single self-contained route (plan B autoimport task): jd_products has no
@@ -232,6 +244,8 @@ type RunnerDependencies = {
   /** Injected for tests: the default implementation runs the real
    * `runMultiStore` subprocess pipeline. */
   run?: typeof runMultiStore;
+  readShopInsightCoverage?: typeof readJdszShopInsightCoverage;
+  runShopInsight?: typeof runJdszShopInsightExportAndImport;
   report: Reporter; heartbeat: Heartbeat;
 };
 
@@ -540,6 +554,73 @@ export async function runJdProductsAutoimportTask(task: JdProductsAutoimportTask
   }
 }
 
+async function runShopInsightSource(
+  options: RunnerDependencies,
+  store: JdStore,
+  kind: JdszShopInsightKind,
+  scope: AutoimportTaskScope,
+  baseUrl: string,
+  heartbeat: Heartbeat,
+  now: Date,
+  attemptHasProgress: () => boolean,
+): Promise<SourceOutcome> {
+  const window = jdDailyGapWindow(now);
+  const yesterday = window.endDate;
+  const olderThanYesterday = (dates: readonly string[]) => dates.filter((date) => date !== yesterday);
+  const readMissing = async () => (await (options.readShopInsightCoverage ?? readJdszShopInsightCoverage)({
+    baseUrl,
+    store,
+    kind,
+    startDate: window.startDate,
+    endDate: window.endDate,
+    request: options.request ?? fetch,
+  })).missingDates;
+  let missingDates: string[];
+  try {
+    missingDates = await readMissing();
+  } catch {
+    return { status: "failed", stage: kind, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
+  }
+  const wantedDates = scope === "history" ? missingDates.slice(-7) : missingDates.filter((d) => d === yesterday);
+  if (wantedDates.length === 0) {
+    return { status: "duplicate", stage: "no_gap", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
+  }
+  try {
+    const res = await withSubprocessHeartbeat(heartbeat, () =>
+      (options.runShopInsight ?? runJdszShopInsightExportAndImport)({
+        store,
+        kind,
+        dates: wantedDates,
+        baseUrl,
+        request: options.request ?? fetch,
+      }),
+    );
+    let remaining = missingDates.filter((d) => !wantedDates.includes(d));
+    try {
+      remaining = await readMissing();
+    } catch {
+      /* keep computed remaining */
+    }
+    const stillMissingOlder = olderThanYesterday(remaining);
+    if (scope === "history" && remaining.length > 0 && remaining.length < missingDates.length) {
+      return { status: "partial", stage: kind, rowCount: res.rowCount, batchId: res.batchId, historyMissingDates: stillMissingOlder };
+    }
+    return { status: res.status, stage: kind, rowCount: res.rowCount, batchId: res.batchId, historyMissingDates: stillMissingOlder };
+  } catch (error) {
+    if (error instanceof AttemptNotCurrent) throw error;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
+    const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
+    return {
+      status: "failed",
+      stage: kind,
+      errorClass: needsHuman ? "JD_PRODUCTS_LOGIN_MANUAL_ACTION" : failureCode("JD_PRODUCTS", kind.toUpperCase(), msg),
+      rowCount: 0,
+      needsHuman,
+    };
+  }
+}
+
 async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTask, options: RunnerDependencies) {
   const baseUrl = normalizeJdLocalBaseUrl(options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000");
   const store = options.store ?? await getJdStore(task.accountKey);
@@ -578,8 +659,10 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
     try {
       if (source === "product_master") {
         outcome = await runProductMaster(options, store, baseUrl, attemptDir, options.heartbeat, () => anyRealProgress);
-      } else {
+      } else if (source === "sku_daily" || source === "spu_daily") {
         outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, scope, baseUrl, attemptDir, options.heartbeat, now, () => anyRealProgress);
+      } else {
+        outcome = await runShopInsightSource(options, store, source, scope, baseUrl, options.heartbeat, now, () => anyRealProgress);
       }
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
