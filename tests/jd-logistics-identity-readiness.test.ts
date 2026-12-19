@@ -18,7 +18,7 @@ test("different and ambiguous source identities fail immediately without a wait"
 test("missing source evidence never substitutes the configured department", async () => {
   let reads = 0, waits = 0;
   await assert.rejects(waitForJdLogisticsIdentity(async () => { reads++; return []; }, new Set(), expected, async () => { waits++; }), /BUSINESS_UNIT_NOT_READY/);
-  assert.equal(reads, 40); assert.equal(waits, 39);
+  assert.equal(reads, 120); assert.equal(waits, 119);
 });
 test("fresh captured evidence is retained and visible disagreement still rejects", async () => {
   assert.equal(await waitForJdLogisticsIdentity(async () => [], new Set([expected]), expected), expected);

@@ -297,7 +297,7 @@ for (const mode of ["blocked", "popup", "duplicate"] as const) {
       assert.equal(result.filePath, path.join(fixture.root, "source.csv"));
       assert.deepEqual(await readFile(result.filePath), fixture.bytes);
       assert.deepEqual((await readdir(fixture.root)).sort(), ["export-manifest.json", "source.csv"]);
-      assert.deepEqual(fixture.gets, [{ url: flowAttachment, options: { timeout: 45000, maxRedirects: 0, maxRetries: 0 } }]);
+      assert.deepEqual(fixture.gets, [{ url: flowAttachment, options: { timeout: 90000, maxRedirects: 0, maxRetries: 0 } }]);
       assert.deepEqual(fixture.state(), { submissions: 1, nativeSaves: 0, disposals: 1 });
       assert.deepEqual(fixture.listeners(), []);
     } finally { await rm(fixture.workspace, { recursive: true, force: true }); }
@@ -307,12 +307,13 @@ for (const mode of ["mismatch", "late-mismatch", "failure", "timeout", "redirect
   test(`flow ${mode}: fails closed at submitted with no second export submission`, async () => {
     const fixture = await flowExportFixture(mode);
     try {
-      await assert.rejects(fixture.run(), mode === "row-count" ? /JD_LOGISTICS_EXPORT_ROW_COUNT_NOT_CONFIRMED/ : /JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH/);
+      await assert.rejects(fixture.run(), mode === "row-count" ? /JD_LOGISTICS_EXPORT_ROW_COUNT_NOT_CONFIRMED/
+        : mode === "timeout" ? /FLOW_ATTACHMENT_DOWNLOAD_TIMEOUT/ : mode === "failure" ? /FLOW_ATTACHMENT_DOWNLOAD_FAILED/ : /JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH/);
       const manifest = JSON.parse(await readFile(fixture.manifestPath, "utf8"));
       assert.equal(manifest.stage, "submitted"); assert.ok(manifest.requestEvidence.attachmentHash); assert.ok(manifest.taskIdentity);
       assert.equal(manifest.result, undefined); assert.equal(manifest.rawFileHash, undefined);
       assert.equal(fixture.state().submissions, 1); assert.equal(fixture.state().nativeSaves, 0);
-      assert.ok(fixture.gets.length <= 1); assert.ok(fixture.gets.every(request => request.url === flowAttachment));
+      assert.ok(fixture.gets.length <= (mode === "timeout" || mode === "failure" ? 2 : 1)); assert.ok(fixture.gets.every(request => request.url === flowAttachment));
       if (mode !== "row-count") assert.deepEqual(await readdir(fixture.root), ["export-manifest.json"]);
       assert.deepEqual(fixture.listeners(), []);
       // The public entry refuses the submitted manifest before browser launch.

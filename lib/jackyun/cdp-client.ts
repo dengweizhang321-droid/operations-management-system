@@ -280,6 +280,8 @@ export async function launchDedicatedChrome(options: {
   disableExtensions?: boolean;
   startMinimized?: boolean;
   keepWindowHidden?: boolean;
+  /** PAC for this instance only; the system proxy settings stay untouched. */
+  proxyPacUrl?: string;
 }) {
   const alreadyRunning = await listChromeTargets(options.port).then(() => true, () => false);
   if (alreadyRunning) {
@@ -304,6 +306,7 @@ export async function launchDedicatedChrome(options: {
     "--disable-session-crashed-bubble",
     options.startUrl,
   ];
+  if (options.proxyPacUrl) args.unshift(`--proxy-pac-url=${options.proxyPacUrl}`);
   if (options.disableExtensions) args.unshift("--disable-extensions");
   if (options.headless) args.unshift("--headless=new");
   if (options.keepWindowHidden && process.platform === "win32") {

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { connect } from "node:net";
-import type { Browser, BrowserContext, Download, Frame, Locator, Page, Response } from "playwright-core";
+import type { APIRequestContext, Browser, BrowserContext, Download, Frame, Locator, Page, Response } from "playwright-core";
 import { withJdChromiumRunLock, defaultJdChromiumRunLockDirectory } from "../lib/jd/chromium-run-lock";
 import { allowJdAutomaticVerificationWindow, jdBrowserLaunchMode, revealJdBrowserForInteractiveFailure } from "../lib/jd/browser-mode";
 import { jdManualVerifyWindowMarkerPath } from "../lib/jd/manual-verify-window";
@@ -13,6 +13,7 @@ import { parseJdLogisticsSourceFile } from "./jd-logistics-source-file";
 import { launchDedicatedChrome, closeChromeBrowser, waitForChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { startJdLogisticsDirectRoute, type JdLogisticsDirectRoute } from "../lib/jd/logistics-direct-route";
 import { writeJsonDurable } from "../lib/jackyun/json-file";
 import { jdLogisticsSourceUrls, logisticsHash, logisticsDayAfter, jdLogisticsContractVersion,
   type JdLogisticsExportOptions, type JdLogisticsExportResult } from "../lib/jd/logistics-policy";
@@ -102,16 +103,18 @@ async function uniqueButton(surface: Surface, name: RegExp | string) {
   if (await button.count() !== 1 || !await button.isEnabled()) fail("JD_LOGISTICS_CONTROL_AMBIGUOUS");
   return button;
 }
+/** 30 s at the default 250 ms pace. */
+const identityReadAttempts = 120;
 export async function waitForJdLogisticsIdentity(readVisibleCodes: () => Promise<string[]>, codes: Set<string>, expected: string,
   waitForNext: () => Promise<void> = () => new Promise(resolve => setTimeout(resolve, 250))) {
   // A visible iframe body can precede its hydrated department field. Missing
   // evidence may wait; a different or ambiguous identity never does.
-  for (let attempt = 0; attempt < 40; attempt++) {
+  for (let attempt = 0; attempt < identityReadAttempts; attempt++) {
     const shown = [...new Set(await readVisibleCodes())];
     const observed = shown.length ? shown : [...codes];
     if (observed.length > 1 || observed.length === 1 && observed[0] !== expected) fail("JD_LOGISTICS_BUSINESS_UNIT_MISMATCH");
     if (observed.length === 1) return observed[0];
-    if (attempt < 39) await waitForNext();
+    if (attempt < identityReadAttempts - 1) await waitForNext();
   }
   return fail("JD_LOGISTICS_BUSINESS_UNIT_NOT_READY");
 }
@@ -575,7 +578,12 @@ export function productDownloadWatch(page: Page, context: BrowserContext) {
       return [...files][0];
     }, assertUnique: () => { if (files.size !== 1) fail("JD_LOGISTICS_PRODUCTS_DOWNLOAD_AMBIGUOUS"); } };
 }
-function flowDownloadWatch(page: Page, context: BrowserContext) {
+/** The verified address is fixed and a GET changes nothing at JD, so a network
+ * failure may be fetched once more. The export itself is never resubmitted. */
+const flowDownloadAttempts = 2;
+const flowDownloadTimeoutMs = 90_000;
+type FlowDownloader = Pick<APIRequestContext, "get">;
+function flowDownloadWatch(page: Page, context: BrowserContext, downloader: FlowDownloader) {
   const files = new Set<Download>(), pages = new Set<Page>(); let closed = false, overflow = false;
   const record = (file: Download) => {
     if (closed) return;
@@ -595,22 +603,45 @@ function flowDownloadWatch(page: Page, context: BrowserContext) {
     closed = true; page.off("popup", attach); context.off("page", attach);
     for (const candidate of pages) candidate.off("download", record);
   }, save: async (attachment: string, filePath: string) => {
-    assertAttachment(attachment);
-    try {
-      // Use this context's cookies, but never replay the export POST or follow
-      // redirects (even to another path on the same origin).
-      const response = await context.request.get(attachment, { timeout: 45000, maxRedirects: 0, maxRetries: 0 });
+    for (let attempt = 1; ; attempt++) {
+      assertAttachment(attachment);
       try {
-        if (response.status() !== 200 || response.url() !== attachment) fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH");
-        const length = response.headers()["content-length"];
-        if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > JD_LOGISTICS_MAX_FILE_BYTES)) fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH");
-        const bytes = await response.body();
-        if (!bytes.length || bytes.length > JD_LOGISTICS_MAX_FILE_BYTES) fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH");
-        assertAttachment(attachment);
-        await writeFile(filePath, bytes);
-        assertAttachment(attachment);
-      } finally { await response.dispose(); }
-    } catch { fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH"); }
+        // Use this context's cookies, but never replay the export POST or follow
+        // redirects (even to another path on the same origin).
+        const response = await downloader.get(attachment, { timeout: flowDownloadTimeoutMs, maxRedirects: 0, maxRetries: 0 });
+        try {
+          if (response.status() !== 200 || response.url() !== attachment) fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH");
+          const length = response.headers()["content-length"];
+          if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > JD_LOGISTICS_MAX_FILE_BYTES)) fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH");
+          const bytes = await response.body();
+          if (!bytes.length || bytes.length > JD_LOGISTICS_MAX_FILE_BYTES) fail("JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_MISMATCH");
+          assertAttachment(attachment);
+          await writeFile(filePath, bytes);
+          assertAttachment(attachment);
+          return;
+        } finally { await response.dispose(); }
+      } catch (error) {
+        // A refused or different file is final; only a transport failure repeats.
+        if (logisticsCode(error)) throw error;
+        if (attempt < flowDownloadAttempts) continue;
+        fail(/timeout|timed out/i.test(error instanceof Error ? error.message : "")
+          ? "JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_TIMEOUT" : "JD_LOGISTICS_FLOW_ATTACHMENT_DOWNLOAD_FAILED");
+      }
+    }
+  } };
+}
+/** Playwright's request API runs outside Chrome and ignores its PAC, so the flow
+ * file needs the direct route separately, with the same cookies for that URL. */
+async function directFlowDownloader(context: BrowserContext, route: JdLogisticsDirectRoute): Promise<FlowDownloader> {
+  const { request } = await import("playwright-core");
+  return { get: async (url, requestOptions) => {
+    const api = await request.newContext({ proxy: { server: route.proxyServer }, storageState: { cookies: await context.cookies(url), origins: [] } });
+    try {
+      const response = await api.get(url, requestOptions);
+      const dispose = response.dispose.bind(response);
+      response.dispose = async () => { try { await dispose(); } finally { await api.dispose(); } };
+      return response;
+    } catch (error) { await api.dispose().catch(() => undefined); throw error; }
   } };
 }
 function allowedProductAttachment(url: string) {
@@ -755,7 +786,8 @@ async function exportEnabledProducts(page: Page, context: BrowserContext, surfac
     return { manifest, result };
   } finally { page.off("request", record); tasks.close(); downloads.close(); attachmentProof.close(); }
 }
-export async function exportFlowSource(page: Page, context: BrowserContext, surface: Surface, options: JdLogisticsExportOptions, manifestPath: string, identityHash: string, observedCodes: Set<string>) {
+export async function exportFlowSource(page: Page, context: BrowserContext, surface: Surface, options: JdLogisticsExportOptions, manifestPath: string, identityHash: string, observedCodes: Set<string>,
+  downloader: FlowDownloader = context.request) {
   await visibleRangeDates(surface, options.rangeStart, logisticsDayAfter(options.rangeEnd, -1), "起始时间");
   if (await surface.getByPlaceholder("起始时间", { exact: true }).inputValue() !== options.rangeStart
     || await surface.getByPlaceholder("结束时间", { exact: true }).inputValue() !== logisticsDayAfter(options.rangeEnd, -1)) fail("JD_LOGISTICS_DATE_READBACK_FAILED");
@@ -771,7 +803,7 @@ export async function exportFlowSource(page: Page, context: BrowserContext, surf
     operationId: options.operationId, baseline: [], observedBusinessUnitCode, expectedRowCount, fullScopeHash, directRequestId: randomUUID(),
     queryEvidence: { requestHash: logisticsHash(queryResponse.request().postDataJSON()), total: expectedRowCount, observedAt: new Date().toISOString() } };
   await writeJsonDurable(manifestPath, manifest); await options.assertOwner();
-  const downloads = flowDownloadWatch(page, context), requests: Array<{ request: ReturnType<Response["request"]>; at: string }> = [];
+  const downloads = flowDownloadWatch(page, context, downloader), requests: Array<{ request: ReturnType<Response["request"]>; at: string }> = [];
   const record = (request: ReturnType<Response["request"]>) => { if (request.url() === flowExportEndpoint && request.method() === "POST") requests.push({ request, at: new Date().toISOString() }); };
   page.on("request", record);
   const pending = page.waitForResponse(response => response.url() === flowExportEndpoint && response.request().method() === "POST", { timeout: 30000 }); void pending.catch(() => undefined);
@@ -818,15 +850,16 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
     return previous.result;
   }
   return withJdChromiumRunLock(`jd-logistics:${options.runId}:${options.operationId}`, async () => {
-    let browser: Browser | null = null; let owned = false; let result: JdLogisticsExportResult | undefined;
+    let browser: Browser | null = null; let owned = false; let route: JdLogisticsDirectRoute | null = null; let result: JdLogisticsExportResult | undefined;
     let manifest: LogisticsExportManifest | undefined;
     let revealVerifyWindow = false;
     try {
       await options.assertOwner();
       if (!(await stat(options.store.browser.profileDir)).isDirectory()) fail("JD_LOGISTICS_PROFILE_MISSING");
+      route = await startJdLogisticsDirectRoute();
       const child = await launchDedicatedChrome({ executablePath: options.store.browser.executablePath,
         profileDirectory: options.store.browser.userDataDir, profileName: options.store.browser.profileName,
-        port: options.store.browser.debugPort, startUrl: "about:blank", ...jdBrowserLaunchMode(false) });
+        port: options.store.browser.debugPort, startUrl: "about:blank", proxyPacUrl: route?.pacUrl, ...jdBrowserLaunchMode(false) });
       owned = !!child;
       if (!owned) fail("JD_LOGISTICS_BROWSER_NOT_OWNED");
       await waitForChrome(options.store.browser.debugPort); browser = await connectPlaywrightBrowser(options.store.browser.debugPort);
@@ -856,7 +889,8 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
         const exported = await exportEnabledProducts(page, context, business, options, manifestPath, identityHash, observedCodes);
         manifest = exported.manifest; result = exported.result;
       } else {
-        const exported = await exportFlowSource(page, context, business, options, manifestPath, identityHash, observedCodes);
+        const exported = await exportFlowSource(page, context, business, options, manifestPath, identityHash, observedCodes,
+          route ? await directFlowDownloader(context, route) : undefined);
         manifest = exported.manifest; result = exported.result;
       }
     } catch (error) {
@@ -869,7 +903,8 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
           await closeChromeBrowser(options.store.browser.debugPort);
           if (!await logisticsDebugPortClosed(options.store.browser.debugPort)) fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED");
         } catch { fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED"); }
-      }
+        finally { await route?.close(); }
+      } else await route?.close();
       if (allowJdAutomaticVerificationWindow && revealVerifyWindow) {
         // Only for the operator to clear verification; the run still fails and
         // nothing attaches to this window. Opening it is best effort.
