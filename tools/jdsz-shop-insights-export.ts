@@ -125,47 +125,75 @@ async function verifyJdszShopIdentity(page: import("playwright-core").Page, stor
   }
 }
 
-async function fetchTradeOverviewRow(page: import("playwright-core").Page, targetDate: string) {
-  const raw = await page.evaluate(async (day: string) => {
-    const res = await fetch("https://szgateway.jd.com/api/lowcode/tradeSummary/summary/getSummary.ajax", {
-      method: "POST",
-      credentials: "include",
-      headers: { "content-type": "application/json;charset=UTF-8" },
-      body: JSON.stringify({
-        realtime: false,
-        interval: "DAY",
-        dateType: "day",
-        channel: "all",
-        startDate: day,
-        endDate: day,
-        date: day,
-      }),
-    });
-    return { status: res.status, data: await res.json().catch(() => null) };
-  }, targetDate);
+async function fetchTradeOverviewRow(
+  page: import("playwright-core").Page,
+  targetDate: string,
+  captured?: { headers: Record<string, string> | null; body: Record<string, unknown> | null },
+) {
+  const hdrs = captured?.headers ?? {};
+  const prevDate = previousIsoDate(targetDate);
+  const raw = await page.evaluate(
+    async ([day, prev, h, baseBody]) => {
+      const res = await fetch("https://szgateway.jd.com/api/lowcode/tradeSummary/summary/getSummary.ajax", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/plain, */*",
+          "x-requested-with": "XMLHttpRequest",
+          "user-mnp": h["user-mnp"] ?? "",
+          "user-mup": h["user-mup"] ?? "",
+          uuid: h["uuid"] ?? "",
+        },
+        body: JSON.stringify({
+          ...(baseBody ?? {}),
+          realtime: false,
+          interval: "DAY",
+          dateType: "day",
+          channel: "all",
+          startDate: day,
+          endDate: day,
+          compareStartDate: prev,
+          compareEndDate: prev,
+          compareType: "hb",
+        }),
+      });
+      return { status: res.status, data: await res.json().catch(() => null) };
+    },
+    [targetDate, prevDate, hdrs, captured?.body ?? null] as const,
+  );
   if (raw.status !== 200 || !raw.data) {
     throw new Error(`JDSZ_TRADE_OVERVIEW_HTTP_${raw.status}`);
   }
-  const content = (raw.data as { content?: Record<string, unknown>; data?: Record<string, unknown> }).content
-    ?? (raw.data as { data?: Record<string, unknown> }).data
-    ?? (raw.data as Record<string, unknown>);
+  const payload = raw.data as {
+    body?: { data?: unknown[] };
+    content?: Record<string, unknown>;
+    data?: Record<string, unknown>;
+  };
+  const firstBodyRow = Array.isArray(payload.body?.data) && payload.body!.data![0] && typeof payload.body!.data![0] === "object"
+    ? (payload.body!.data![0] as Record<string, unknown>)
+    : null;
+  const content = firstBodyRow ?? payload.content ?? payload.data ?? (raw.data as Record<string, unknown>);
   if (!content || typeof content !== "object") {
     throw new Error("JDSZ_TRADE_OVERVIEW_EMPTY");
   }
-  return [
-    targetDate,
-    unwrapMetricValue(content.PV ?? content.pv ?? content.pageViews),
-    unwrapMetricValue(content.UV ?? content.uv ?? content.visitors),
-    unwrapMetricValue(content.OrdAmt ?? content.ordAmt ?? content.transactionAmount ?? content.gmv),
-    unwrapMetricValue(content.OrdCustNum ?? content.ordCustNum ?? content.buyers),
-    unwrapMetricValue(content.OrdNum ?? content.ordNum ?? content.orders),
-    unwrapMetricValue(content.OrdProNum ?? content.ordProNum ?? content.quantity),
-    unwrapMetricValue(content.AddCartCustNum ?? content.addCartCustNum),
-    unwrapMetricValue(content.AddCartProNum ?? content.addCartProNum),
-    unwrapMetricValue(content.AvgStayTime ?? content.avgStayTime),
-    unwrapMetricValue(content.OrdRate ?? content.ordRate ?? content.conversionRate),
-    unwrapMetricValue(content.IndAvgOrdAmt ?? content.indAvgOrdAmt ?? content.industryAvg),
+  const values = [
+    unwrapMetricValue(content["jdr_sch_traffic_enter_shop__browse_page_qtty_shop_last_src"] ?? content.PV ?? content.pv ?? content.pageViews),
+    unwrapMetricValue(content["jdr_sch_traffic_enter_shop__browse_page_cnt_shop_last_src"] ?? content.UV ?? content.uv ?? content.visitors),
+    unwrapMetricValue(content["jdr_sch_trade_deal_ord_ord_amt_sz_trade_deal_snapshot"] ?? content.OrdAmt ?? content.ordAmt ?? content.transactionAmount ?? content.gmv),
+    unwrapMetricValue(content["jdr_sch_user_deal_ord_user_cnt_sz_user_deal_snapshot"] ?? content.OrdCustNum ?? content.ordCustNum ?? content.buyers),
+    unwrapMetricValue(content["jdr_sch_trade_deal_ord_ord_qtty_sz_trade_deal_snapshot"] ?? content.OrdNum ?? content.ordNum ?? content.orders),
+    unwrapMetricValue(content["jdr_sch_trade_deal_ord_sku_qtty_sz_trade_deal_snapshot"] ?? content.OrdProNum ?? content.ordProNum ?? content.quantity),
+    unwrapMetricValue(content["jdr_sch_sku_add_cart_sku_user_qtty_product_user_cart_add_minus_sz_bsg_shoppingcart@increase"] ?? content.AddCartCustNum ?? content.addCartCustNum),
+    unwrapMetricValue(content["jdr_sch_sku_add_cart_sku_sku_piece_shopping_cart"] ?? content.AddCartProNum ?? content.addCartProNum),
+    unwrapMetricValue(content["fo_jdr_sch_traffic_enter_shop__browse_page_avg_duration_shop_last_src"] ?? content.AvgStayTime ?? content.avgStayTime),
+    unwrapMetricValue(content["fo_jdr_sch_shop_deal_rate"] ?? content.OrdRate ?? content.ordRate ?? content.conversionRate),
+    unwrapMetricValue(content["jdr_sch_trade_deal_ord_ord_amt_sz_trade_shop_cate_and_level_snapshot##industry"] ?? content.IndAvgOrdAmt ?? content.indAvgOrdAmt ?? content.industryAvg),
   ];
+  if (values.every((v) => !v)) {
+    throw new Error("JDSZ_TRADE_OVERVIEW_EMPTY");
+  }
+  return [targetDate, ...values];
 }
 
 function previousIsoDate(day: string): string {
@@ -443,11 +471,11 @@ export async function runJdszShopInsightExportAndImport(options: {
             headers: null as Record<string, string> | null,
             body: null as Record<string, unknown> | null,
           };
-          const capturePattern = options.kind === "traffic_source"
-            ? "flowSource/sourceTable/table.ajax"
-            : options.kind === "search_words"
-              ? "offlineKeywordRank/table.ajax"
-              : "";
+          const capturePattern = options.kind === "trade_overview"
+            ? "tradeSummary/summary/getSummary.ajax"
+            : options.kind === "traffic_source"
+              ? "flowSource/sourceTable/table.ajax"
+              : "offlineKeywordRank/table.ajax";
           if (capturePattern) {
             page.on("request", (req) => {
               if (req.url().includes(capturePattern) && !captured.headers) {
@@ -465,7 +493,7 @@ export async function runJdszShopInsightExportAndImport(options: {
           await verifyJdszShopIdentity(page, options.store);
           for (const day of sortedDates) {
             if (options.kind === "trade_overview") {
-              collectedRows.push(await fetchTradeOverviewRow(page, day));
+              collectedRows.push(await fetchTradeOverviewRow(page, day, captured));
             } else if (options.kind === "traffic_source") {
               collectedRows.push(...(await fetchTrafficSourceRows(page, day, captured)));
             } else {
