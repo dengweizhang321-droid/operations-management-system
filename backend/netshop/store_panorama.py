@@ -721,12 +721,111 @@ def _read_shop_insights(platform: str, shop_name: str, periods: dict[str, dict[s
         else None
     )
 
-    if trade_cur is None and traffic_sources is None and search_words is None:
+    b2b_qs = (
+        NetshopRow.objects.filter(
+            source="jd_b2b",
+            dataset="b2b",
+            platform=platform,
+            shop_name=shop_name,
+            business_date__gte=start_date,
+            business_date__lte=end_date,
+        )
+        .filter(Exists(completed))
+        .values_list("business_date", "sku_id", "product_name", "warehouse_type", "metrics_json", "raw_json")
+    )
+    b2b_dates = set()
+    b2b_payment = 0
+    b2b_orders = 0
+    b2b_quantity = 0
+    b2b_customers = 0
+    has_b2b = False
+    b2b_by_bu: dict[str, dict[str, object]] = {}
+    b2b_by_product: dict[str, dict[str, object]] = {}
+    b2b_by_province: dict[str, dict[str, object]] = {}
+    for bdate, sku_id, pname, wtype, metrics, raw in b2b_qs:
+        has_b2b = True
+        if bdate:
+            b2b_dates.add(bdate)
+        m = metrics if isinstance(metrics, dict) else {}
+        r = raw if isinstance(raw, dict) else {}
+        amt = _int_val(m.get("transactionAmountCents"))
+        if amt is None:
+            raw_amt = _num_val(r.get("出库金额") or r.get("成交金额") or r.get("DealAmt"))
+            amt = int(round(raw_amt * 100)) if raw_amt is not None else 0
+        ord_cnt = _int_val(m.get("transactionOrders"))
+        if ord_cnt is None:
+            ord_cnt = _int_val(r.get("出库单量") or r.get("成交单量") or r.get("DealNum")) or 0
+        qty = _int_val(m.get("transactionQuantity"))
+        if qty is None:
+            qty = _int_val(r.get("出库商品件数") or r.get("成交商品件数") or r.get("DealProNum")) or 0
+        cust = _int_val(m.get("transactionCustomers"))
+        if cust is None:
+            cust = _int_val(r.get("出库人数") or r.get("成交客户数") or r.get("DealUser")) or 0
+        b2b_payment += amt
+        b2b_orders += ord_cnt
+        b2b_quantity += qty
+        b2b_customers += cust
+        bu = (wtype or str(r.get("业务类型") or r.get("BU") or "")).strip() or "未标注"
+        bu_bucket = b2b_by_bu.setdefault(bu, {"bu": bu, "paymentCents": 0, "orders": 0, "quantity": 0, "customers": 0})
+        bu_bucket["paymentCents"] = int(bu_bucket["paymentCents"]) + amt
+        bu_bucket["orders"] = int(bu_bucket["orders"]) + ord_cnt
+        bu_bucket["quantity"] = int(bu_bucket["quantity"]) + qty
+        bu_bucket["customers"] = int(bu_bucket["customers"]) + cust
+        prov = str(r.get("省份") or r.get("ProvinceName") or "").strip() or "未标注"
+        prov_bucket = b2b_by_province.setdefault(prov, {"province": prov, "paymentCents": 0, "orders": 0, "quantity": 0})
+        prov_bucket["paymentCents"] = int(prov_bucket["paymentCents"]) + amt
+        prov_bucket["orders"] = int(prov_bucket["orders"]) + ord_cnt
+        prov_bucket["quantity"] = int(prov_bucket["quantity"]) + qty
+        pkey = (sku_id or pname or "").strip()
+        if pkey:
+            prod_bucket = b2b_by_product.setdefault(
+                pkey,
+                {
+                    "skuId": (sku_id or "").strip(),
+                    "productName": (pname or str(r.get("商品名称") or r.get("ProName") or pkey)).strip(),
+                    "category": str(r.get("三级类目") or r.get("ThirdCategoryName") or "").strip(),
+                    "paymentCents": 0,
+                    "orders": 0,
+                    "quantity": 0,
+                    "customers": 0,
+                },
+            )
+            prod_bucket["paymentCents"] = int(prod_bucket["paymentCents"]) + amt
+            prod_bucket["orders"] = int(prod_bucket["orders"]) + ord_cnt
+            prod_bucket["quantity"] = int(prod_bucket["quantity"]) + qty
+            prod_bucket["customers"] = int(prod_bucket["customers"]) + cust
+
+    b2b_summary = None
+    if has_b2b:
+        shop_amt = trade_cur["transactionAmountCents"] if trade_cur else None
+        share = (
+            round(b2b_payment / shop_amt, 6)
+            if shop_amt is not None and shop_amt > 0 and b2b_payment <= shop_amt
+            else None
+        )
+        bu_items = sorted(b2b_by_bu.values(), key=lambda x: (-int(x["paymentCents"]), str(x["bu"])))
+        prod_items = sorted(b2b_by_product.values(), key=lambda x: (-int(x["paymentCents"]), str(x["skuId"])))[:20]
+        prov_items = sorted(b2b_by_province.values(), key=lambda x: (-int(x["paymentCents"]), str(x["province"])))[:10]
+        b2b_summary = {
+            "coveredDays": len(b2b_dates),
+            "requestedDays": requested_days,
+            "paymentCents": b2b_payment,
+            "orders": b2b_orders,
+            "quantity": b2b_quantity,
+            "customers": b2b_customers,
+            "shareOfShopPayment": share,
+            "byBu": bu_items,
+            "topProducts": prod_items,
+            "topProvinces": prov_items,
+        }
+
+    if trade_cur is None and traffic_sources is None and search_words is None and b2b_summary is None:
         return None
     return {
         "tradeOverview": trade_cur,
         "trafficSources": traffic_sources,
         "searchWords": search_words,
+        "b2bSummary": b2b_summary,
     }
 
 

@@ -127,6 +127,18 @@ export type PanoramaSearchWordItem = {
   cvr: number | null;
   avgPriceCents: number | null;
 };
+export type PanoramaB2bSummary = {
+  coveredDays: number;
+  requestedDays: number;
+  paymentCents: number;
+  orders: number;
+  quantity: number;
+  customers: number;
+  shareOfShopPayment: number | null;
+  byBu: Array<{ bu: string; paymentCents: number; orders: number; quantity: number; customers: number }>;
+  topProducts: Array<{ skuId: string; productName: string; category: string; paymentCents: number; orders: number; quantity: number; customers: number }>;
+  topProvinces: Array<{ province: string; paymentCents: number; orders: number; quantity: number }>;
+};
 export type PanoramaShopInsights = {
   tradeOverview: PanoramaTradeOverview | null;
   trafficSources: {
@@ -142,6 +154,7 @@ export type PanoramaShopInsights = {
     scenes: string[];
     items: PanoramaSearchWordItem[];
   } | null;
+  b2bSummary?: PanoramaB2bSummary | null;
 };
 export type StorePanoramaResponse = {
   schemaVersion: typeof PANORAMA_SCHEMA; context: InsightsContext; sectionToken: string;
@@ -519,7 +532,67 @@ function decodeShopInsights(value: unknown): PanoramaShopInsights {
       }),
     };
   }
-  return { tradeOverview, trafficSources, searchWords };
+  let b2bSummary: PanoramaB2bSummary | null = null;
+  if (data.b2bSummary !== null && data.b2bSummary !== undefined) {
+    const b = record(data.b2bSummary);
+    if (
+      typeof b.coveredDays !== "number"
+      || typeof b.requestedDays !== "number"
+      || typeof b.paymentCents !== "number"
+      || typeof b.orders !== "number"
+      || typeof b.quantity !== "number"
+      || typeof b.customers !== "number"
+      || !Array.isArray(b.byBu)
+      || !Array.isArray(b.topProducts)
+      || !Array.isArray(b.topProvinces)
+    ) {
+      return reject("商智企业购汇总结构无效");
+    }
+    b2bSummary = {
+      coveredDays: b.coveredDays,
+      requestedDays: b.requestedDays,
+      paymentCents: b.paymentCents,
+      orders: b.orders,
+      quantity: b.quantity,
+      customers: b.customers,
+      shareOfShopPayment: nullableFiniteNumber(b.shareOfShopPayment),
+      byBu: b.byBu.map(raw => {
+        const row = record(raw);
+        if (!text(row.bu, 100)) return reject("企业购业务类型字段无效");
+        return {
+          bu: row.bu,
+          paymentCents: typeof row.paymentCents === "number" ? row.paymentCents : 0,
+          orders: typeof row.orders === "number" ? row.orders : 0,
+          quantity: typeof row.quantity === "number" ? row.quantity : 0,
+          customers: typeof row.customers === "number" ? row.customers : 0,
+        };
+      }),
+      topProducts: b.topProducts.map(raw => {
+        const row = record(raw);
+        if (!text(row.skuId, 100, true) || !text(row.productName, 400)) return reject("企业购商品字段无效");
+        return {
+          skuId: row.skuId,
+          productName: row.productName,
+          category: typeof row.category === "string" ? row.category : "",
+          paymentCents: typeof row.paymentCents === "number" ? row.paymentCents : 0,
+          orders: typeof row.orders === "number" ? row.orders : 0,
+          quantity: typeof row.quantity === "number" ? row.quantity : 0,
+          customers: typeof row.customers === "number" ? row.customers : 0,
+        };
+      }),
+      topProvinces: b.topProvinces.map(raw => {
+        const row = record(raw);
+        if (!text(row.province, 100)) return reject("企业购区域字段无效");
+        return {
+          province: row.province,
+          paymentCents: typeof row.paymentCents === "number" ? row.paymentCents : 0,
+          orders: typeof row.orders === "number" ? row.orders : 0,
+          quantity: typeof row.quantity === "number" ? row.quantity : 0,
+        };
+      }),
+    };
+  }
+  return { tradeOverview, trafficSources, searchWords, b2bSummary };
 }
 export function decodeStorePanorama(value: unknown, params: URLSearchParams, revision: string | null | undefined): StorePanoramaResponse {
   if (new TextEncoder().encode(JSON.stringify(value)).length > insightBudget.responseBytes) return reject("全景完整响应超过2MiB");

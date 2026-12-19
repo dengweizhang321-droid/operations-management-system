@@ -20,6 +20,7 @@ import {
   runJdszShopInsightExportAndImport,
   type JdszShopInsightKind,
 } from "../jdsz-shop-insights-export";
+import { runJdNativeSkuAssetsExportAndImport } from "../jd-native-sku-assets-export";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only
  * business requests (no body) to the claimed worker thread. The scheduler
@@ -44,6 +45,7 @@ export const jdProductsAutoimportCompletedSourcesHeader = "x-teruisi-autoimport-
 
 export const jdProductsSources = [
   "product_master",
+  "sku_assets",
   "sku_daily",
   "spu_daily",
   "trade_overview",
@@ -105,8 +107,8 @@ export function parseJdProductsAutoimportTaskHeaders(headers: Record<string, str
     || completedSources.some((source) => !jdProductsSources.includes(source as JdProductsSource))
     || completedSources.some((source) => sources.includes(source))) return null;
   const scope = parseAutoimportTaskScope(headers[autoimportTaskScopeHeader]);
-  // product_master is the current catalogue; it has no older days to fill.
-  if (!scope || (scope === "history" && sources.includes("product_master"))) return null;
+  // product_master and sku_assets are current snapshots; they have no older days to fill.
+  if (!scope || (scope === "history" && (sources.includes("product_master") || sources.includes("sku_assets")))) return null;
   return {
     logicalRunId, attemptId, ruleKey, chain, accountKey, planDate,
     sources: sources as JdProductsSource[], completedSources: completedSources as JdProductsSource[],
@@ -246,6 +248,7 @@ type RunnerDependencies = {
   run?: typeof runMultiStore;
   readShopInsightCoverage?: typeof readJdszShopInsightCoverage;
   runShopInsight?: typeof runJdszShopInsightExportAndImport;
+  runSkuAssets?: typeof runJdNativeSkuAssetsExportAndImport;
   report: Reporter; heartbeat: Heartbeat;
 };
 
@@ -554,6 +557,45 @@ export async function runJdProductsAutoimportTask(task: JdProductsAutoimportTask
   }
 }
 
+async function runSkuAssetsSource(
+  options: RunnerDependencies,
+  store: JdStore,
+  baseUrl: string,
+  attemptDir: string,
+  heartbeat: Heartbeat,
+  attemptHasProgress: () => boolean,
+): Promise<SourceOutcome> {
+  try {
+    const res = await withSubprocessHeartbeat(heartbeat, () =>
+      (options.runSkuAssets ?? runJdNativeSkuAssetsExportAndImport)({
+        store,
+        baseUrl,
+        artifactDir: path.join(attemptDir, "sku-assets"),
+        request: options.request ?? fetch,
+        onProgress: heartbeat,
+      }),
+    );
+    return {
+      status: res.status,
+      stage: "sku_assets",
+      rowCount: res.rowCount,
+      batchId: res.batchId,
+    };
+  } catch (error) {
+    if (error instanceof AttemptNotCurrent) throw error;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
+    const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|LOGIN_MANUAL_ACTION|IDENTITY_MISMATCH/i.test(msg);
+    return {
+      status: "failed",
+      stage: "sku_assets",
+      errorClass: needsHuman ? "JD_PRODUCTS_LOGIN_MANUAL_ACTION" : failureCode("JD_PRODUCTS", "SKU_ASSETS", msg),
+      rowCount: 0,
+      needsHuman,
+    };
+  }
+}
+
 async function runShopInsightSource(
   options: RunnerDependencies,
   store: JdStore,
@@ -659,6 +701,8 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
     try {
       if (source === "product_master") {
         outcome = await runProductMaster(options, store, baseUrl, attemptDir, options.heartbeat, () => anyRealProgress);
+      } else if (source === "sku_assets") {
+        outcome = await runSkuAssetsSource(options, store, baseUrl, attemptDir, options.heartbeat, () => anyRealProgress);
       } else if (source === "sku_daily" || source === "spu_daily") {
         outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, scope, baseUrl, attemptDir, options.heartbeat, now, () => anyRealProgress);
       } else {

@@ -1115,6 +1115,7 @@ function buildNetshopRows(input: NetshopImportInput, context: {
   return (async () => {
     for (const row of rawRows) {
       const isProductMaster = input.source === "jd_product_master"
+        || input.source === "jd_yimei_sku"
         || input.source === "tmall_product_master"
         || input.source === "tmall_product_assets"
         || input.source === "jackyun_shop_goods";
@@ -1144,7 +1145,9 @@ function buildNetshopRows(input: NetshopImportInput, context: {
                   ? normalizeText(row.raw["货号"])
                   : input.source === "jd_product_master"
                     ? normalizeText(row.raw["商品编码"])
-                    : normalizeText(findValue(row.raw, [/货品编号/, /商品编码/, /商品编号/, /商品ID/i, /^sku$/i, /skuid/i]));
+                    : input.source === "jd_yimei_sku"
+                      ? normalizeText(row.raw["商家SKU"] ?? row.raw["商家编码"] ?? row.raw["货号"] ?? row.raw["outerId"] ?? row.raw["商品编码"])
+                      : normalizeText(findValue(row.raw, [/货品编号/, /商品编码/, /商品编号/, /商品ID/i, /^sku$/i, /skuid/i]));
       const skuId = input.source === "tmall_product_master"
         ? normalizeText(row.raw["SKUID"])
         : input.source === "jackyun_shop_goods"
@@ -1216,7 +1219,19 @@ function buildNetshopRows(input: NetshopImportInput, context: {
                     normalizeText(row.raw["场景"] ?? row.raw["scene"]),
                     row.rowNumber,
                   ])
-                : input.source === "tmall_promotion_keyword"
+                : input.source === "jd_b2b"
+                  ? JSON.stringify([
+                      context.dataset,
+                      context.platform,
+                      context.shopName,
+                      businessDate,
+                      skuId || `row:${row.rowNumber}`,
+                      normalizeText(row.raw["业务类型"] ?? row.raw["BU"]),
+                      normalizeText(row.raw["省份"] ?? row.raw["ProvinceName"]),
+                      normalizeText(row.raw["城市"] ?? row.raw["CityName"]),
+                      row.rowNumber,
+                    ])
+                  : input.source === "tmall_promotion_keyword"
                   ? JSON.stringify([
                       context.dataset,
                       context.platform,
@@ -1238,7 +1253,9 @@ function buildNetshopRows(input: NetshopImportInput, context: {
           ? normalizeText(row.raw["平台"] ?? row.raw["platType"])
           : input.source === "jd_search_words"
             ? normalizeText(row.raw["场景"] ?? row.raw["scene"] ?? row.raw["词性"])
-            : "";
+            : input.source === "jd_b2b"
+              ? normalizeText(row.raw["业务类型"] ?? row.raw["BU"] ?? row.raw["店铺类型"])
+              : "";
       const rowMetrics = isTmallSource(input.source)
         ? tmallMetrics(input.source, row.raw)
         : input.source === "jd_shop_overview"
@@ -1280,7 +1297,15 @@ function buildNetshopRows(input: NetshopImportInput, context: {
                   conversionRate: rateFromUnknown(row.raw["搜索转化率"] ?? row.raw["cvr"]),
                   orderAvgPriceCents: moneyCents(row.raw["成交客单价"] ?? row.raw["avgPrice"]),
                 }
-              : input.source === "jackyun_shop_goods"
+              : input.source === "jd_b2b"
+                ? {
+                    ...metricsFromRow(row.raw),
+                    transactionAmountCents: moneyCents(row.raw["出库金额"] ?? row.raw["成交金额"] ?? row.raw["DealAmt"]),
+                    transactionOrders: numberFromUnknown(row.raw["出库单量"] ?? row.raw["成交单量"] ?? row.raw["DealNum"]),
+                    transactionQuantity: numberFromUnknown(row.raw["出库商品件数"] ?? row.raw["成交商品件数"] ?? row.raw["DealProNum"]),
+                    transactionCustomers: numberFromUnknown(row.raw["出库人数"] ?? row.raw["成交客户数"] ?? row.raw["DealUser"]),
+                  }
+                : input.source === "jackyun_shop_goods"
                 ? {
                     ...metricsFromRow(row.raw),
                     skuPriceCents: moneyCents(row.raw["固定成本价"] ?? row.raw["成本价"] ?? row.raw["costPrice"]),
@@ -1570,6 +1595,7 @@ export async function prepareNormalizedNetshopImport(
     || input.source === "jd_shop_overview"
     || input.source === "jd_traffic_source"
     || input.source === "jd_search_words"
+    || (input.source === "jd_b2b" && Boolean(input.expectedStartDate || input.expectedEndDate))
   ) {
     const coverage = dailyDateCoverage(
       input.expectedStartDate,

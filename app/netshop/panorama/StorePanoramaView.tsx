@@ -168,12 +168,13 @@ function ErpEvidence({ sales }: { sales: PanoramaSalesData }) {
   const money = (value: number | null) => value === null ? "—" : `${(value / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 元`;
   return <details className="sp-source-details"><summary>ERP原始口径与观察证据（只读）</summary><p className="sp-caption">以下保留拥有者原值。持久化成本或毛利数值不证明原字段存在、历史成本匹配或映射正确；存储零不作为核验后的零成本。</p><h3>精确原始来源身份</h3><ul>{sales.rawOutlets.map((identity, index) => <li key={index}><code>{JSON.stringify(identity)}</code></li>)}</ul>{(["previous", "yearAgo"] as const).map(key => { const owner = sales.owning[key]; if (!owner) return <p key={key} className="sp-caption">同比拥有者读取不可用；保持原比较日期，未缩短窗口。</p>; return <div className="sp-source-group" key={key}><h3>{key === "previous" ? "本期 / 环比原始读取" : "本期 / 同比原始读取"}</h3><p className="sp-caption">本期 {owner.periods.current.startDate} — {owner.periods.current.endDate}；基期 {owner.periods.baseline.startDate} — {owner.periods.baseline.endDate}。</p><div className="sp-table-wrap"><table className="sp-table sp-source-table"><thead><tr><th>拥有者原字段</th><th className="sp-number">本期原值</th><th className="sp-number">基期原值</th></tr></thead><tbody>{Object.entries(moneyLabels).map(([field, label]) => <tr key={field}><td>{label}</td>{(["current", "baseline"] as const).map(period => <td key={period} className="sp-number">{money(owner.periodTotals[period].values[field as keyof typeof moneyLabels])}</td>)}</tr>)}{(["netQuantity", "positiveQuantity", "returnQuantity"] as const).map((field, index) => <tr key={field}><td>{["净原生数量", "正向原生数量", "退货原生数量"][index]}</td>{(["current", "baseline"] as const).map(period => <td key={period} className="sp-number">{formatPanoramaNative({ unit: "NATIVE_INTEGER_QUANTITY", value: owner.periodTotals[period].values[field] })}</td>)}</tr>)}</tbody></table></div>{(["current", "baseline"] as const).map(period => { const observed = owner.periodTotals[period]; return <div className="sp-note" key={period}><strong>{period === "current" ? "本期" : "基期"}导入记录观察</strong><p>{observed.rowCount} 行 · 观察到 {observed.observations.observedDateCount} / {observed.observations.requestedDays} 个请求日期 · 完整性未知。</p><p>观察日范围：{observed.observations.observedDateRanges.map(range => `${range.startDate} — ${range.endDate}`).join("、") || "没有已导入日期记录"}</p><p>{observed.observations.absenceMeaning}</p><p>已导入ERP订单号组：{observed.orders.trustedOrderCount ?? "—"}；缺可靠订单号行：{observed.orders.missingOrderNoRows ?? "—"}。</p><p>ERP已导入订单组净额均值：{formatPanoramaNative(observed.orders.netAmountPerOrder)}；{observed.orders.netAmountPerOrder.reasonCode ? reasonLabels[observed.orders.netAmountPerOrder.reasonCode] : "原生分商"}。</p><p className="sp-caption">原始未舍入均值 {observed.orders.netAmountPerOrder.value ?? "—"} 分/已导入订单组；原分子 {observed.orders.netAmountPerOrder.numerator ?? "—"} 分 / 原分母 {observed.orders.netAmountPerOrder.denominator ?? "—"} 个已导入订单组。按发货业务日期导入记录计算，不作为平台支付客单价或完整店铺订单均值。</p></div>; })}<p className="sp-caption">相关批次（非全局最新证明）：{owner.latestRelevantBatch ? `${owner.latestRelevantBatch.id} · ${owner.latestRelevantBatch.source} · ${owner.latestRelevantBatch.completedAt ?? "未提供完成时间"} · ${owner.latestRelevantBatch.rowCount} 行` : "没有相关批次"}。</p><details><summary>原始单位、成本与订单口径 metadata</summary><pre>{JSON.stringify({ metricMetadata: owner.metricMetadata, metricSemantics: owner.metricSemantics }, null, 2)}</pre></details></div>; })}</details>;
 }
+const fmtInt = (v: number | null) => v === null ? "—" : v.toLocaleString("zh-CN");
+const fmtMoney = (cents: number | null) => cents === null ? "—" : `¥${(cents / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const fmtPct = (v: number | null) => v === null ? "—" : `${(v * 100).toFixed(2)}%`;
+
 function ShopInsightsTrafficBlock({ insights }: { insights: PanoramaShopInsights }) {
   const [wordQuery, setWordQuery] = useState("");
   const [wordScene, setWordScene] = useState("");
-  const fmtInt = (v: number | null) => v === null ? "—" : v.toLocaleString("zh-CN");
-  const fmtMoney = (cents: number | null) => cents === null ? "—" : `¥${(cents / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  const fmtPct = (v: number | null) => v === null ? "—" : `${(v * 100).toFixed(2)}%`;
   const overview = insights.tradeOverview;
   const traffic = insights.trafficSources;
   const words = insights.searchWords;
@@ -294,6 +295,113 @@ function ShopInsightsTrafficBlock({ insights }: { insights: PanoramaShopInsights
   </>;
 }
 
+function ShopInsightsB2bBlock({ b2b }: { b2b: NonNullable<PanoramaShopInsights["b2bSummary"]> }) {
+  return (
+    <div className="sp-source-group">
+      <h3>
+        商智 · 企业购经营概览
+        <small className="sp-caption" style={{ marginLeft: 8 }}>
+          已覆盖 {b2b.coveredDays} / {b2b.requestedDays} 天 · 来源 jd_b2b（独立子集，不与全店成交/ERP重复相加）
+        </small>
+      </h3>
+      <div className="sp-kpis">
+        <article className="sp-kpi">
+          <div className="sp-kpi-head">
+            <span>企业购出库金额</span>
+            {b2b.shareOfShopPayment !== null && (
+              <small className="sp-caption">占全店 {fmtPct(b2b.shareOfShopPayment)}</small>
+            )}
+          </div>
+          <strong>{fmtMoney(b2b.paymentCents)}</strong>
+          <small className="sp-caption">商智企业购商品明细汇总</small>
+        </article>
+        <article className="sp-kpi">
+          <div className="sp-kpi-head"><span>企业购出库单量</span></div>
+          <strong>{fmtInt(b2b.orders)}</strong>
+          <small className="sp-caption">已导入企业购单量</small>
+        </article>
+        <article className="sp-kpi">
+          <div className="sp-kpi-head"><span>企业购出库件数</span></div>
+          <strong>{fmtInt(b2b.quantity)}</strong>
+          <small className="sp-caption">已导入企业购商品件数</small>
+        </article>
+        <article className="sp-kpi">
+          <div className="sp-kpi-head"><span>企业购出库人数</span></div>
+          <strong>{fmtInt(b2b.customers)}</strong>
+          <small className="sp-caption">按日报表口径累计（非跨日去重）</small>
+        </article>
+      </div>
+      <div className="sp-pair">
+        <div className="sp-box">
+          <h3>企业购商品结构（TOP {b2b.topProducts.length}）</h3>
+          <div className="sp-table-wrap">
+            <table className="sp-table">
+              <thead>
+                <tr>
+                  <th>商品 / SKU</th>
+                  <th className="sp-number">出库金额</th>
+                  <th className="sp-number">单量</th>
+                  <th className="sp-number">件数</th>
+                </tr>
+              </thead>
+              <tbody>
+                {b2b.topProducts.map((item) => (
+                  <tr key={`${item.skuId}:${item.productName}`}>
+                    <td>
+                      <div>{item.productName}</div>
+                      <small className="sp-caption">{item.skuId}{item.category ? ` · ${item.category}` : ""}</small>
+                    </td>
+                    <td className="sp-number">{fmtMoney(item.paymentCents)}</td>
+                    <td className="sp-number">{fmtInt(item.orders)}</td>
+                    <td className="sp-number">{fmtInt(item.quantity)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="sp-box">
+          <h3>业务类型与区域分布</h3>
+          {b2b.byBu.length > 0 && (
+            <dl className="sp-fact-list">
+              {b2b.byBu.map((row) => (
+                <div key={row.bu}>
+                  <dt>{row.bu}</dt>
+                  <dd>{fmtMoney(row.paymentCents)} · {fmtInt(row.orders)}单 / {fmtInt(row.quantity)}件</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {b2b.topProvinces.length > 0 && (
+            <div className="sp-table-wrap" style={{ marginTop: 10 }}>
+              <table className="sp-table">
+                <thead>
+                  <tr>
+                    <th>省份</th>
+                    <th className="sp-number">出库金额</th>
+                    <th className="sp-number">单量</th>
+                    <th className="sp-number">件数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {b2b.topProvinces.map((row) => (
+                    <tr key={row.province}>
+                      <td>{row.province}</td>
+                      <td className="sp-number">{fmtMoney(row.paymentCents)}</td>
+                      <td className="sp-number">{fmtInt(row.orders)}</td>
+                      <td className="sp-number">{fmtInt(row.quantity)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: { data: StorePanoramaResponse; props: NetshopColumnProps; onRetry: () => void; onChapter: (id: PanoramaSectionKey) => void; onSavePosition: () => void }) {
   const integrated = useNetshopIntegratedLayout();
   const products = data.sources.products.state === "ready" ? data.sources.products.data : null;
@@ -357,7 +465,11 @@ function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: {
     <Chapter id="customers" data={data} note="商品客户累计沿用原口径；企业购与客户去重需独立的可靠来源和历史证据。">
       <SourceIssue source={data.sources.products} label={sourceLabels.products} onRetry={onRetry}/>
       {products && <div className="sp-kpis"><MetricCard label="成交客户累计" metric={products.sections.summary.customers} previous={products.sections.comparisons.customers.previous} yearAgo={products.sections.comparisons.customers.yearAgo} props={props}/><MetricCard label="下单客户累计" metric={products.sections.efficiency.metrics.orderCustomers}/></div>}
-      <Gaps capabilities={data.sections.customers.capabilities}/>
+      {data.shopInsights?.b2bSummary && <ShopInsightsB2bBlock b2b={data.shopInsights.b2bSummary}/>}
+      <Gaps
+        capabilities={data.sections.customers.capabilities}
+        ids={data.shopInsights?.b2bSummary ? ["new_old_buyers", "unique_customers", "repeat_purchase", ...(data.shopInsights.b2bSummary.shareOfShopPayment !== null ? [] : ["b2b_share"])] : undefined}
+      />
       <p className="sp-caption">累计客户不是去重买家；不从商用品类猜测B端客户，也不使用广告点击推算访客或客户。</p>
     </Chapter>
     <Chapter id="targets" data={data} note="只读引用既有年度目标、实际月度财报和经营事件；不自动摊月目标或推断事件因果。" tools={<><button type="button" onClick={() => props.onNavigate("sales")}>原目标与财报 →</button><button type="button" onClick={() => props.onNavigate("workflow")}>原经营记录 →</button></>}>

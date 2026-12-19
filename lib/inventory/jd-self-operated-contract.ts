@@ -48,3 +48,118 @@ export type JdSelfOperatedMonitor = {
   totals: JdSelfOperatedSummary; productCount: number; warehouseCount: number; networks: JdSelfOperatedNetwork[]; items: JdSelfOperatedItem[]; total: number; page: number; pageSize: number; notes: string[];
 };
 export type JdSelfOperatedTrend = { goodsCode: string; points: Array<{ date: string; availableQuantity: number | null; outbound1dQuantity: number | null }> };
+
+export type JdSelfOperatedPurchaseLine = {
+  poId: string;
+  skuId: string;
+  skuName: string;
+  vendorSkuId: string;
+  model: string;
+  orderStatus: string;
+  dcName: string;
+  storeName: string;
+  channelName: string;
+  purchaser: string;
+  orderTime: string;
+  inStoreTime: string;
+  reserveTime: string;
+  originalQty: number;
+  purchaseQty: number;
+  receivedQty: number;
+  diffQty: number;
+  unitPriceCents: number;
+  purchaseAmountCents: number;
+  receivedAmountCents: number;
+  remark: string;
+};
+
+export type JdSelfOperatedPurchaseOrdersResponse = {
+  departments: JdSelfOperatedDepartment[];
+  departmentId: string;
+  hasData: boolean;
+  snapshot: {
+    batchId: string;
+    supplierName: string;
+    rangeStart: string;
+    rangeEnd: string;
+    collectedAt: string;
+    rowCount: number;
+    poCount: number;
+    fileName: string;
+  } | null;
+  options: { statuses: string[]; dcs: string[] };
+  summary: {
+    poCount: number;
+    lineCount: number;
+    totalPurchaseQty: number;
+    totalReceivedQty: number;
+    pendingQty: number;
+    diffLineCount: number;
+    totalPurchaseAmountCents: number;
+    totalReceivedAmountCents: number;
+  };
+  items: JdSelfOperatedPurchaseLine[];
+  total: number;
+  page: number;
+  pageSize: number;
+  notes: string[];
+};
+
+export type JdSelfOperatedReconciliationDoc = {
+  docId: string;
+  docCode: string;
+  rootType: string;
+  subType: string;
+  purchaseNumber: string;
+  bizDate: string;
+  enteredAt: string;
+  canSettleDate: string;
+  settlementId: string;
+  settlementState: string;
+  confirmStatus: string;
+  verifyStatus: string;
+  channelName: string;
+  departmentName: string;
+  ouName: string;
+  responsiblePerson: string;
+  amountCents: number;
+};
+
+export type JdSelfOperatedReconciliationResponse = {
+  departments: JdSelfOperatedDepartment[];
+  departmentId: string;
+  hasData: boolean;
+  snapshot: {
+    batchId: string;
+    supplierName: string;
+    rangeStart: string;
+    rangeEnd: string;
+    collectedAt: string;
+    rowCount: number;
+    listAmountCents: number | null;
+    fileName: string;
+  } | null;
+  options: {
+    rootTypes: string[];
+    settlementStates: string[];
+    confirmStatuses: string[];
+    verifyStatuses: string[];
+  };
+  summary: {
+    docCount: number;
+    netAmountCents: number;
+    positiveAmountCents: number;
+    negativeAmountCents: number;
+    positiveCount: number;
+    negativeCount: number;
+    unsettledCount: number;
+    unsettledAmountCents: number;
+    unverifiedCount: number;
+    byType: Array<{ rootType: string; count: number; netAmountCents: number }>;
+  };
+  items: JdSelfOperatedReconciliationDoc[];
+  total: number;
+  page: number;
+  pageSize: number;
+  notes: string[];
+};
