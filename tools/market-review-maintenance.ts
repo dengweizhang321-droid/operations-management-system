@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { jsonRequest, normalizeBaseUrl } from "../lib/market/jd-image-fill";
+import { MARKET_MAINTENANCE_HEADER, MARKET_MAINTENANCE_PATH } from "../lib/market/maintenance-contract";
 
 /**
  * One-off market maintenance through the administrator API. Without --apply it only previews.
@@ -30,13 +31,13 @@ function options(argv: readonly string[]) {
 
 export async function runMarketReviewMaintenance(argv: readonly string[], request: typeof fetch = fetch, directory = outputRoot) {
   const { mode, one, all } = options(argv);
-  const baseUrl = normalizeBaseUrl(one("--base-url") || "http://localhost:3000");
+  const baseUrl = normalizeBaseUrl(one("--base-url") || "http://127.0.0.1:3000");
   const dryRun = !one("--apply");
   const pages: Result[] = [];
   const receipt = path.join(directory, `${mode}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
-  const call = async (route: "master" | "annotations", command: Result) => {
-    const body = await jsonRequest<{ result: Result }>(`${baseUrl}/api/market/${route}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(command),
+  const call = async (command: Result) => {
+    const body = await jsonRequest<{ result: Result }>(`${baseUrl}${MARKET_MAINTENANCE_PATH}`, {
+      method: "POST", headers: { "content-type": "application/json", [MARKET_MAINTENANCE_HEADER]: "1" }, body: JSON.stringify(command),
     }, request);
     pages.push(body.result);
     if (command.dryRun !== true) {
@@ -46,16 +47,16 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
     return body.result;
   };
   if (mode === "backfill" && one("--revert")) {
-    await call("master", { action: "revert_subcategory_backfill", auditId: one("--revert") });
+    await call({ action: "revert_subcategory_backfill", auditId: one("--revert") });
   } else if (mode === "backfill") {
     for (let afterId: unknown = 0; afterId !== null;) {
-      afterId = (await call("master", { action: "backfill_ranking_subcategories", startDate: one("--start"), endDate: one("--end"), dryRun, afterId })).nextAfterId;
+      afterId = (await call({ action: "backfill_ranking_subcategories", startDate: one("--start"), endDate: one("--end"), dryRun, afterId })).nextAfterId;
     }
   } else if (mode === "dedupe" && all("--category").length) {
     for (const category of all("--category")) {
       let runId = one("--restore");
       for (;;) {
-        const page = await call("annotations", one("--restore")
+        const page = await call(one("--restore")
           ? { action: "restore_hidden_reviews", category, runId }
           : { action: "hide_duplicate_reviews", category, dryRun, ...(runId ? { runId } : {}) });
         runId = String(page.runId ?? "");

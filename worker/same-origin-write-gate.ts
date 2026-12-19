@@ -54,6 +54,10 @@ const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
  *   tools/jd-market-image-repair.ts.
  * - /api/market/images/cache: JD market image cache jobs in
  *   tools/jd-market-image-repair.ts.
+ * - /api/market/maintenance: one-off market maintenance in
+ *   tools/market-review-maintenance.ts. The route forwards only its own short
+ *   action list and itself refuses any request that carries browser headers or
+ *   lacks its custom header.
  * - /api/market/annotations/worker: market image annotation automation in
  *   tools/market-annotation-runner.ts and tools/market-annotation-cloud-pump.ts;
  *   these callers retain their existing Bearer token authentication.
@@ -70,6 +74,7 @@ const EXEMPT_PATH_PATTERNS: readonly RegExp[] = [
   /^\/api\/market\/import\/?$/,
   /^\/api\/market\/images\/repair\/?$/,
   /^\/api\/market\/images\/cache\/?$/,
+  /^\/api\/market\/maintenance\/?$/,
   /^\/api\/market\/annotations\/worker\/?$/,
 ];
 
