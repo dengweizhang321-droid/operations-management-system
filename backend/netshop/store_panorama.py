@@ -833,7 +833,11 @@ def read_store_panorama(principal, params: QueryDict):
             ],
         }
         raw_outlet = spec["outlets"][0]
-        plain_shop_name = raw_outlet.split("\x1f", 1)[1] if "\x1f" in raw_outlet else raw_outlet
+        plain_shop_name = (
+            raw_outlet["shopName"]
+            if isinstance(raw_outlet, dict)
+            else (raw_outlet.split("\x1f", 1)[1] if "\x1f" in raw_outlet else str(raw_outlet))
+        )
         shop_insights = _read_shop_insights(
             spec["platforms"][0],
             plain_shop_name,
