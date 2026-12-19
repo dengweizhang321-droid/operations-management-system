@@ -49,5 +49,6 @@ test("clear no-price is distinct from uncertainty and never zero", () => {
   assert.equal(parseVisionAnnotation(prediction, ["A"]).imagePriceCents, null);
   assert.equal(parseVisionAnnotation({ ...prediction, price_type: "无法判断", confidence: 0.2 }, ["A"]).priceType, "无法判断");
   assert.equal(parseVisionAnnotation({ ...prediction, price_type: "无法判断", image_price_yuan: 0 }, ["A"]).imagePriceCents, null);
-  for (const bad of [{ confidence: 0.5 }, { image_price_yuan: 0 }, { reason: "" }]) assert.throws(() => parseVisionAnnotation({ ...prediction, ...bad }, ["A"]), /充分证据/);
+  for (const unsure of [{ confidence: 0.5 }, { reason: "" }]) assert.equal(parseVisionAnnotation({ ...prediction, ...unsure }, ["A"]).priceType, "无法判断");
+  for (const bad of [{ image_price_yuan: 0 }]) assert.throws(() => parseVisionAnnotation({ ...prediction, ...bad }, ["A"]), /充分证据/);
 });

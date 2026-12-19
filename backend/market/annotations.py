@@ -22,6 +22,8 @@ from sales.auth import Principal
 from .annotation_runtime import FAILURE_MESSAGES, blocked_until, record_failure, record_success, record_unknown_expirations, retry_snapshot
 from . import annotation_activity
 from .annotation_cleanup import hide_duplicate_reviews, restore_hidden_reviews
+from .annotation_prompt_rules import prompt_issues
+from .annotation_rejection import reject_reviews
 from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_SIMILAR, build_job_items,
     previous_image_result, record_human_reviews,
     record_selected_reviews)
@@ -902,7 +904,8 @@ def _review_eligibility(scope_query, *, require_snapshot: bool = True):
         eligible |= Q(category=category, job_id__in=job_ids) & (
             Q(reviewed_segment__in=segments) | Q(reviewed_segment="", ai_segment__in=segments)
         )
-    eligible &= Q(status__in=["review_pending", "approved", "rejected"])
+    # A rejected result waits for a new recognition; selecting a whole filter must never revive it.
+    eligible &= Q(status__in=["review_pending", "approved"])
     if require_snapshot:
         eligible &= Q(Exists(_matching_snapshot()))
     return eligible, contexts
@@ -1159,7 +1162,7 @@ def _create_prompt(payload: dict[str, object], principal: Principal) -> dict[str
     )
     MarketAnnotationPromptAudit.objects.create(id=f"market-prompt-audit-{uuid.uuid4()}", prompt_id=row.id, category=category, action="create", reason=row.change_note, actor=principal.email.lower())
     _audit(principal, "create_market_annotation_prompt", "market_annotation_prompt", row.id, {}, _prompt_value(row))
-    return _prompt_value(row)
+    return {**_prompt_value(row), "issues": prompt_issues(body, segments)}
 
 
 def auto_annotation_rules() -> list[dict[str, object]]:
@@ -2139,7 +2142,7 @@ def _select_filtered(payload: dict[str, object], principal: Principal) -> dict[s
     # Queue completion also locks a job before its items; keep this order.
     list(MarketAnnotationJob.objects.select_for_update().filter(
         id__in=_filter_review_items(scope_query, payload).filter(
-            status__in=["review_pending", "approved", "rejected"]
+            status__in=["review_pending", "approved"]
         ).values("job_id")
     ).order_by("id").values_list("id", flat=True))
     eligibility, _contexts = _review_eligibility(scope_query, require_snapshot=selected)
@@ -2314,6 +2317,10 @@ def _activate_prompt(payload: dict[str, object], principal: Principal, *, rollba
         raise _error("Prompt 不存在", code="not_found", status=404)
     if set(prompt.segments_json) != set(_taxonomy(prompt.category)) and _taxonomy(prompt.category):
         raise _error("Prompt 枚举与当前细分品类字典不一致", code="version_conflict", status=409)
+    # Returning to a version that already ran is the way back and stays possible.
+    issues = [] if rollback else prompt_issues(prompt.prompt_body, prompt.segments_json)
+    if issues:
+        raise _error("Prompt 未通过启用检查：" + "；".join(issues), code="version_conflict", status=409)
     with transaction.atomic():
         MarketAnnotationPromptVersion.objects.filter(category=prompt.category, status="active").update(status="archived")
         prompt.status = "active"
@@ -2404,6 +2411,8 @@ def execute_annotation_command(payload: dict[str, object], principal: Principal)
         return _update_review(payload, principal)
     if action == "select_filtered":
         return _select_filtered(payload, principal)
+    if action == "reject_reviews":
+        return reject_reviews(payload, principal)
     if action == "hide_duplicate_reviews":
         return hide_duplicate_reviews(payload, principal)
     if action == "restore_hidden_reviews":

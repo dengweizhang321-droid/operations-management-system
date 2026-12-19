@@ -49,6 +49,29 @@ function normalizePriceType(value: unknown): MarketAiPriceType {
   return "无法判断";
 }
 
+const formalPriceTypes: readonly string[] = ["标准售价", "到手价", "券后价"];
+
+/**
+ * Price rules a model does not always follow, settled in code. They only ever move a result away
+ * from an official price: a starting price ("到手价¥1999起") is never official, an official type
+ * needs an amount, and an unsure "no price" goes to a person instead of failing the recognition.
+ */
+export function settlePriceEvidence(value: {
+  priceType: MarketAiPriceType; imagePriceCents: number | null; priceLowCents: number | null; priceHighCents: number | null;
+  confidence: number; reason: string;
+}): { priceType: MarketAiPriceType; imagePriceCents: number | null } {
+  const { priceType, imagePriceCents } = value;
+  if (priceType === "明确无标价" && imagePriceCents === null && value.priceLowCents === null && value.priceHighCents === null
+    && (value.confidence < 0.9 || !value.reason)) return { priceType: "无法判断", imagePriceCents: null };
+  if (formalPriceTypes.includes(priceType)) {
+    if (!imagePriceCents) return { priceType: "无法判断", imagePriceCents: null };
+    const amount = String(imagePriceCents / 100).replace(".", "\\.");
+    const startingPrice = new RegExp(`(?<![\\d.])${amount}(?:\\.0{1,2})?元?起(?![订批送动步])`);
+    if (startingPrice.test(value.reason.replace(/[,，\s]/g, ""))) return { priceType: "起售价", imagePriceCents };
+  }
+  return { priceType, imagePriceCents };
+}
+
 export type VisionAnnotation = {
   segment: string;
   imagePriceCents: number | null;
@@ -80,7 +103,7 @@ export function parseVisionAnnotation(value: unknown, segments: readonly string[
   let priceHighCents = record.price_high_yuan !== undefined || record.priceHighYuan !== undefined
     ? normalizeImagePriceYuan(record.price_high_yuan ?? record.priceHighYuan)
     : normalizeImagePriceCents(record.price_high_cents ?? record.priceHighCents);
-  const priceType = normalizePriceType(record.price_type ?? record.priceType);
+  let priceType = normalizePriceType(record.price_type ?? record.priceType);
   if (priceType === "无法判断") {
     if (imagePriceCents === 0) imagePriceCents = null;
     if (priceLowCents === 0) priceLowCents = null;
@@ -89,6 +112,7 @@ export function parseVisionAnnotation(value: unknown, segments: readonly string[
   const confidence = Number(record.confidence);
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) throw new Error("视觉模型 confidence 必须在 0 到 1 之间");
   const reason = typeof record.reason === "string" ? record.reason.trim().slice(0, 600) : "";
+  ({ priceType, imagePriceCents } = settlePriceEvidence({ priceType, imagePriceCents, priceLowCents, priceHighCents, confidence, reason }));
   if (priceType === "明确无标价" && (imagePriceCents !== null || priceLowCents !== null || priceHighCents !== null || confidence < 0.9 || !reason)) throw new Error("明确无标价缺少充分证据或价格不为空");
   return { segment, imagePriceCents, priceLowCents, priceHighCents, priceType, confidenceBps: Math.round(confidence * 10_000), reason, rawText };
 }
