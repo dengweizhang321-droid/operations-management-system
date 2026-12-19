@@ -875,7 +875,11 @@ def _read_once(principal, params, detail, deadline):
                 else (
                     "阿里妈妈关键词报表仅提供计划/单元/关键词层级，无搜索词原文"
                     if platform == "天猫" and tmall_kw_available and kind == "search_term"
-                    else diagnostic["limitation"] + ("；选中后按真实来源核验" if eligible and not loaded else "")
+                    else (
+                        "阿里妈妈关键词报表尚未导入当前范围数据；导入后自动开放计划/单元/关键词视角"
+                        if platform == "天猫" and kind in {"plan", "unit", "keyword"}
+                        else diagnostic["limitation"] + ("；选中后按真实来源核验" if eligible and not loaded else "")
+                    )
                 )
             )
         )

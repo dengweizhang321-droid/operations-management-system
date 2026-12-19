@@ -107,70 +107,39 @@ function normalizeRecord(item: Record<string, unknown>): JackyunShopGoodsRow | n
 
 async function fetchShopGoodsViaPage(page: import("playwright-core").Page): Promise<JackyunShopGoodsRow[]> {
   const captured: Record<string, unknown>[] = [];
-  const onResponse = async (response: import("playwright-core").Response) => {
-    const url = response.url();
-    if (!/shop.*good|plat.*good|online.*good|goods.*match|shopgood/i.test(url)) return;
-    if (response.status() < 200 || response.status() >= 300) return;
-    try {
-      const json = await response.json();
-      const rows = Array.isArray(json?.result?.data)
-        ? json.result.data
-        : Array.isArray(json?.data)
-          ? json.data
-          : Array.isArray(json?.result?.rows)
-            ? json.result.rows
-            : [];
-      for (const item of rows) {
-        if (item && typeof item === "object") captured.push(item as Record<string, unknown>);
-      }
-    } catch {
-      /* ignore non-JSON responses */
-    }
-  };
-  page.on("response", onResponse);
-  try {
-    // Open the shop_goodsearch tab using Jackyun's own registered menu handler.
-    await page.evaluate(() => {
-      const win = window as unknown as {
-        openMenuByCode?: (code: string) => void;
-        jkyMenu?: { open?: (code: string) => void };
+  // Direct paginated call to Jackyun's verified shop_goodsearch endpoint inside authenticated origin.
+  for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
+    const result = await page.evaluate(async (idx: number) => {
+      const tokenRaw = localStorage.getItem("access_token") ?? localStorage.getItem("token") ?? "";
+      const headers: Record<string, string> = {
+        "content-type": "application/json;charset=UTF-8",
+        accept: "application/json, text/plain, */*",
+        module_code: "shop_goodsearch",
       };
-      if (typeof win.openMenuByCode === "function") {
-        win.openMenuByCode("shop_goodsearch");
-        return;
+      if (tokenRaw) {
+        headers.Authorization = tokenRaw.startsWith("Bearer ") ? tokenRaw : `Bearer ${tokenRaw}`;
       }
-      if (typeof win.jkyMenu?.open === "function") {
-        win.jkyMenu.open("shop_goodsearch");
-        return;
-      }
-      const candidates = Array.from(document.querySelectorAll<HTMLElement>("a, li, span, div"));
-      for (const node of candidates) {
-        const text = (node.textContent ?? "").trim();
-        if (text === "网店商品" || node.getAttribute("data-code") === "shop_goodsearch") {
-          node.click();
-          break;
-        }
-      }
-    });
-    await page.waitForTimeout(4500);
-    // Trigger search inside any active shop_goodsearch iframe if initial auto-load returned 0 rows.
-    if (captured.length === 0) {
-      for (const frame of page.frames()) {
-        if (!/shop_good|shopgood|platgood/i.test(frame.url())) continue;
-        await frame.evaluate(() => {
-          const buttons = Array.from(document.querySelectorAll<HTMLElement>("a, button, span"));
-          for (const btn of buttons) {
-            if ((btn.textContent ?? "").trim() === "查询") {
-              btn.click();
-              break;
-            }
-          }
-        }).catch(() => {});
-      }
-      await page.waitForTimeout(4500);
+      const res = await fetch("https://web.jackyun.com/jkyun/omsapi-business/online/goods/queryPageSkuModel", {
+        method: "POST",
+        credentials: "include",
+        headers,
+        body: JSON.stringify({ pageIndex: idx, pageSize: 200, jsonStr: {} }),
+      });
+      return { status: res.status, json: await res.json().catch(() => null) };
+    }, pageIndex);
+    if (result.status < 200 || result.status >= 300 || !result.json) break;
+    const json = result.json as { result?: { data?: unknown[]; rows?: unknown[] }; data?: unknown[] };
+    const rows = Array.isArray(json.result?.data)
+      ? json.result!.data!
+      : Array.isArray(json.data)
+        ? json.data!
+        : Array.isArray(json.result?.rows)
+          ? json.result!.rows!
+          : [];
+    for (const item of rows) {
+      if (item && typeof item === "object") captured.push(item as Record<string, unknown>);
     }
-  } finally {
-    page.off("response", onResponse);
+    if (rows.length < 200) break;
   }
   const normalized: JackyunShopGoodsRow[] = [];
   for (const item of captured) {
@@ -178,7 +147,7 @@ async function fetchShopGoodsViaPage(page: import("playwright-core").Page): Prom
     if (row) normalized.push(row);
   }
   if (normalized.length === 0) {
-    throw new Error("JACKYUN_SHOP_GOODS_EMPTY: 未从吉客云网店商品页面采集到任何有效映射记录");
+    throw new Error("JACKYUN_SHOP_GOODS_EMPTY: 未从吉客云网店商品接口采集到任何有效映射记录");
   }
   return normalized;
 }
