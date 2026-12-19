@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from django.utils import timezone
 from sales.auth import Principal
 
-from . import chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor
+from . import chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor, transport
 from .configuration import resolve_model
 from .dingtalk_transport import DingTalkDeliveryError
 from .model_capabilities import options as generation_options
@@ -17,6 +17,11 @@ from .policy import AiError, current_principal, fields, identifier, integer, mut
 from .schedule_core import DEFAULT_PHASES, IN_PROGRESS_STATUSES, LiveRunGuard, claim_slot, is_missed_window, recover_interrupted_runs
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+# A model's own time limit defaults to days, which suits a live chat that a
+# person can stop. Nobody watches a scheduled run: a dead connection held the
+# whole queue for hours on 2026-12-19. The slowest delivered run took 328 s; an
+# on-time run may start 5 minutes late, and its queued sibling expires after 20.
+ANALYSIS_LIMIT_SECONDS = 12 * 60
 
 
 def next_slot(cadence, hour, minute, day, after):
@@ -398,11 +403,12 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 stage(run, "data", "not_required", "data_within_open_analysis")
             active_phase = "analysis"
             stage(run, "analysis", "running")
-            answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
-                "modelId": bound_model.id,
-                "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
-                principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
-                scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
+            with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
+                answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
+                    "modelId": bound_model.id,
+                    "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
+                    principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
+                    scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
             if row.thinking_level:
                 # Record requested + effective alongside the existing model
                 # config fingerprint; channel_guard keeps comparing against

@@ -35,7 +35,7 @@ class ScheduleWorkerTests(SimpleTestCase):
         for obj, name, value in patches: stack.enter_context(patch.object(obj, name, value))
 
     def test_schedule_dispatch_runs_without_stream_and_uses_separate_process_lock(self):
-        def step(reader, send, media):
+        def step(reader, send, media, **options):
             self.assertEqual(reader(), self.config)
             send("fixture-session", "fixture-result")
             return True
@@ -80,3 +80,15 @@ class ScheduleWorkerTests(SimpleTestCase):
             self.assertNotIn("private", str(error.exception))
             run.assert_not_called()
             scheduler.dingtalk_schedules.recover_interrupted.assert_not_called()
+
+    def test_nothing_is_claimed_until_the_computer_stays_awake(self):
+        guard = Mock()
+        guard.ready.side_effect = [False, False, True]
+        with ExitStack() as stack:
+            self.adapters(stack)
+            step = stack.enter_context(patch.object(scheduler.dingtalk_schedules, "step"))
+            stack.enter_context(patch.object(scheduler, "WakeGuard", return_value=guard))
+            stack.enter_context(patch.object(scheduler.time, "sleep", side_effect=[None, None, KeyboardInterrupt]))
+            self.handle()
+            step.assert_called_once()
+        self.assertEqual(guard.ready.call_count, 3)

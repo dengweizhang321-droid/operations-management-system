@@ -110,6 +110,22 @@ class DingTalkScheduleTests(TestCase):
         self.assertEqual(sender.call_args.args[1], "经营结论")
         self.assertEqual(answer.call_count, 1)
 
+    def test_analysis_is_bounded_even_when_the_model_allows_days(self):
+        item = schedules.save(self.payload, ADMIN)["item"]
+        queued = schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
+        sender, seen = Mock(), []
+        def stalled(*args, **kwargs):
+            schedules.transport.limit_request_budget(1_000_000)  # What chat.answer applies from the model.
+            seen.append(schedules.transport.remaining_budget(default=1_000_000))
+            raise AiError("AI 请求已达到总时间上限", "provider_timeout", 503)
+        with patch("ai_assistant.transport.edge", side_effect=background), patch.object(schedules.chat, "answer", side_effect=stalled):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), sender))
+        self.assertLessEqual(seen[0], schedules.ANALYSIS_LIMIT_SECONDS)
+        run = m.AiDingTalkScheduleRun.objects.get(pk=queued["id"])
+        self.assertEqual((run.status, run.error_code, run.analysis_status), ("failed", "provider_timeout", "failed"))
+        sender.assert_not_called()
+        self.assertEqual(schedules.transport.remaining_budget(default=1_000_000), 1_000_000)
+
     def test_manual_runs_on_same_clock_tick_get_distinct_slots(self):
         item = schedules.save(self.payload, ADMIN)["item"]
         instant = datetime(2026, 9, 14, 1, 0, tzinfo=utc.utc)

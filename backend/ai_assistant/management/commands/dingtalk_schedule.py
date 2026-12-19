@@ -6,6 +6,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import InterfaceError, OperationalError, close_old_connections, connection
 from ai_assistant import dingtalk, dingtalk_settings, dingtalk_schedules, dingtalk_transport as platform
 from ai_assistant.policy import AiError, authority
+from ai_assistant.wake_guard import WakeGuard
 from teruisi_backend.automation_drain import AdmissionClosed, protected_activity
 
 
@@ -18,7 +19,11 @@ class Command(BaseCommand):
         parser.add_argument("--screenshot-profile", default="")
 
     def run_schedules(self, reader):
+        guard = WakeGuard()
         while True:
+            if not guard.ready():
+                time.sleep(.5)  # Nothing is claimed; a slot that expires meanwhile is skipped as usual.
+                continue
             try:
                 with protected_activity(background=True):
                     dingtalk_schedules.step(reader,
