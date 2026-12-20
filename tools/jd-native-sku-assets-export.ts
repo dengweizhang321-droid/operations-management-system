@@ -41,9 +41,6 @@ export type JdNativeSkuAssetsImportResult = {
 };
 
 const WARE_LIST_URL = "https://wares-jdm.jd.com/ware/wareList?activeTab=OnsaleWare&businessModel=0";
-const SFF_BASE = "https://sff.jd.com/api?v=1.0&appId=3MC69M4R3HFKCQ4S01DN&api=";
-const PRODUCT_LIST_API = `${SFF_BASE}dsm.product.manage.ProductInfoReadViewService.queryValidProductList`;
-const SKU_LIST_API = `${SFF_BASE}dsm.product.manage.SkuInfoReadViewService.querySkuList`;
 
 function csvEscape(value: string) {
   if (/[",\r\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
@@ -214,7 +211,7 @@ export async function runJdNativeSkuAssetsExportAndImport(options: {
     day: "2-digit",
   }).format(new Date());
 
-  const { rows, spuCount } = await withJdChromiumRunLock("jd-sku-assets", async () => {
+  const { allSpus } = await withJdChromiumRunLock("jd-sku-assets", async () => {
     const launched = await launchDedicatedChrome({
       executablePath: options.store.browser.executablePath,
       profileDirectory: options.store.browser.userDataDir || options.store.browser.profileDir,
@@ -231,143 +228,93 @@ export async function runJdNativeSkuAssetsExportAndImport(options: {
       try {
         const page = await openOwnedJdPage(browser);
         try {
+          const collectedSpus = new Map<string, Record<string, unknown>>();
+          let totalCount = 0;
+          let wareResponseCounter = 0;
+
+          const captureResponse = async (res: { url: () => string; json: () => Promise<unknown> }) => {
+            const url = res.url();
+            if (/queryValidProductList/i.test(url)) {
+              try {
+                const json = (await res.json()) as {
+                  code?: number;
+                  data?: { totalCount?: number; data?: Array<Record<string, unknown>> };
+                };
+                if (json?.code === 200 && Array.isArray(json?.data?.data)) {
+                  if (typeof json.data.totalCount === "number" && json.data.totalCount > totalCount) {
+                    totalCount = json.data.totalCount;
+                  }
+                  for (const item of json.data.data) {
+                    const pid = cleanText(item.productId);
+                    if (pid && !collectedSpus.has(pid)) {
+                      collectedSpus.set(pid, { ...item, productState: "4" });
+                    }
+                  }
+                  wareResponseCounter += 1;
+                }
+              } catch {
+                /* ignore non-JSON */
+              }
+            }
+          };
+
+          page.on("response", captureResponse);
+          await page.setViewportSize({ width: 1440, height: 1000 });
           await page.goto(WARE_LIST_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-          await page.waitForTimeout(4_000);
+          for (let waitInit = 0; waitInit < 60; waitInit += 1) {
+            if (wareResponseCounter > 0) break;
+            if (/passport\.jd\.com|login\.jd\.com/i.test(page.url())) break;
+            await page.waitForTimeout(500);
+          }
+          await page.waitForTimeout(500);
           const currentUrl = page.url();
           if (/passport\.jd\.com|login\.jd\.com/i.test(currentUrl)) {
             throw new Error(`JD_PRODUCTS_LOGIN_MANUAL_ACTION: 京麦商品页未登录 (${currentUrl})`);
           }
 
-          const postSff = async (url: string, body: Record<string, unknown>) => {
-            const resp = await page.request.post(url, {
-              headers: {
-                accept: "application/json, text/plain, */*",
-                "content-type": "application/json;charset=UTF-8",
-                origin: "https://wares-jdm.jd.com",
-                referer: WARE_LIST_URL,
-              },
-              data: body,
-              timeout: 30_000,
-            });
-            if (!resp.ok()) {
-              throw new Error(`JD_WARE_SFF_HTTP_${resp.status()}`);
-            }
-            const json = (await resp.json()) as { code?: number; msg?: string; data?: Record<string, unknown> };
-            if (json?.code !== 200) {
-              throw new Error(`JD_WARE_SFF_CODE_${json?.code ?? "unknown"}: ${json?.msg ?? ""}`);
-            }
-            return json.data ?? {};
-          };
-
-          const allSpus = new Map<string, Record<string, unknown>>();
-          for (const productState of ["4", "2"] as const) {
-            let pageNum = 1;
-            let totalCount = Number.POSITIVE_INFINITY;
-            while (pageNum <= 50 && (pageNum - 1) * 50 < totalCount) {
-              if (options.onProgress) await options.onProgress();
-              const data = await postSff(PRODUCT_LIST_API, {
-                productListQueryReq: {
-                  productName: null,
-                  skuIdList: null,
-                  categoryIdList: null,
-                  productIdList: null,
-                  salesVolume: null,
-                  jdPrice: null,
-                  shopCategory: null,
-                  stockNum: null,
-                  brandIdList: [],
-                  itemNum: null,
-                  onlineTime: null,
-                  productType: null,
-                  productState,
-                  startOnlineTime: null,
-                  endOnlineTime: null,
-                  startOfflineTime: null,
-                  endOfflineTime: null,
-                  startCreated: null,
-                  endCreated: null,
-                  startModified: null,
-                  endModified: null,
-                  categoryIds: [],
-                  minSalesVolume: null,
-                  maxSalesVolume: null,
-                  minJdPrice: null,
-                  maxJdPrice: null,
-                  minStockNum: null,
-                  maxStockNum: null,
-                  supplyProductIdList: null,
-                  supplySkuIdList: null,
-                  supplyIdList: null,
-                  isbnList: null,
-                  upcCodeList: null,
-                  venderSkuId: null,
-                  sortMap: { onlineTime: "desc" },
-                  pageNum,
-                  pageSize: 50,
-                },
-                accessContext: { source: "web", businessModel: "0", proxyBelongBizId: "", originType: null },
-              });
-              const items = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : [];
-              totalCount = Number(data.totalCount ?? items.length);
-              if (items.length === 0) break;
-              for (const item of items) {
-                const pid = cleanText(item.productId);
-                if (pid && !allSpus.has(pid)) {
-                  allSpus.set(pid, { ...item, productState });
+          // Try switching page size to 100条/页 to reduce pagination round-trips.
+          try {
+            const sizeTrigger = page.locator(".jd-pagination__sizes").first();
+            if ((await sizeTrigger.count()) > 0) {
+              const prevCount = wareResponseCounter;
+              await sizeTrigger.click({ timeout: 3_000 });
+              await page.waitForTimeout(300);
+              const opt100 = page.locator("li, span").filter({ hasText: /^100条\/页$/ }).last();
+              if ((await opt100.count()) > 0) {
+                await opt100.click({ timeout: 3_000 });
+                for (let t = 0; t < 20; t += 1) {
+                  if (wareResponseCounter > prevCount) break;
+                  await page.waitForTimeout(200);
                 }
               }
-              if (items.length < 50) break;
-              pageNum += 1;
             }
+          } catch {
+            /* keep default page size */
           }
 
-          if (allSpus.size === 0) {
-            throw new Error("JD_SKU_ASSETS_EMPTY_SPU_LIST: 未查询到店铺在售或待售商品");
-          }
-
-          const skuMap = new Map<string, JdNativeSkuAssetRow>();
-          const spuList = [...allSpus.values()];
-          const batchSize = 3;
-          for (let index = 0; index < spuList.length; index += batchSize) {
+          // Pure browser-driven pagination over queryValidProductList (avoids anti-bot-gated querySkuList).
+          for (let pageStep = 0; pageStep < 60; pageStep += 1) {
             if (options.onProgress) await options.onProgress();
-            const chunk = spuList.slice(index, index + batchSize);
-            const results = await Promise.all(
-              chunk.map(async (spu) => {
-                const pidNum = Number(spu.productId);
-                const statusNum = Number(spu.productState || 4);
-                const data = await postSff(SKU_LIST_API, {
-                  skuListQueryReq: {
-                    productId: Number.isFinite(pidNum) ? pidNum : spu.productId,
-                    skuName: null,
-                    skuStatusList: [statusNum],
-                    categoryIds: [],
-                    brandIdList: [],
-                    itemNum: null,
-                    skuType: null,
-                    startCreated: null,
-                    endCreated: null,
-                    startModified: null,
-                    endModified: null,
-                    sortMap: { created: "asc" },
-                    supplyVenderId: null,
-                  },
-                  accessContext: { source: "web", businessModel: "0", proxyBelongBizId: "", originType: null },
-                });
-                const skus = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : [];
-                return { spu, skus };
-              }),
-            );
-            for (const { spu, skus } of results) {
-              for (const sku of skus) {
-                const mapped = mapJdSkuItemToAssetRow(spu, sku);
-                if (mapped && !skuMap.has(mapped.skuId)) {
-                  skuMap.set(mapped.skuId, mapped);
-                }
-              }
+            if (totalCount > 0 && collectedSpus.size >= totalCount) break;
+            const nextBtn = page.locator("button.btn-next:not([disabled])").first();
+            if ((await nextBtn.count()) === 0) break;
+            const prevWareResponses = wareResponseCounter;
+            await nextBtn.click().catch(() => undefined);
+            for (let waitTick = 0; waitTick < 30; waitTick += 1) {
+              if (wareResponseCounter > prevWareResponses) break;
+              await page.waitForTimeout(200);
             }
+            if (wareResponseCounter === prevWareResponses) break;
+            await page.waitForTimeout(250);
           }
 
-          return { rows: [...skuMap.values()], spuCount: allSpus.size };
+          page.off("response", captureResponse);
+
+          if (collectedSpus.size === 0) {
+            throw new Error("JD_SKU_ASSETS_EMPTY_SPU_LIST: 未查询到店铺在售商品");
+          }
+
+          return { allSpus: collectedSpus };
         } finally {
           await page.close().catch(() => undefined);
         }
@@ -378,6 +325,99 @@ export async function runJdNativeSkuAssetsExportAndImport(options: {
       await closeChromeBrowser(options.store.browser.debugPort).catch(() => undefined);
     }
   });
+
+  // Combine SPU-level official JD main images with this store's already-imported jd_product_master child SKUs.
+  const skuMap = new Map<string, JdNativeSkuAssetRow>();
+  const baseUrl = normalizeJdLocalBaseUrl(options.baseUrl);
+  const masterItems: Array<{
+    spuId?: string;
+    skuId?: string;
+    productName?: string;
+    saleAttribute?: string;
+    category?: string;
+    brand?: string;
+    price?: number | string | null;
+    status?: string;
+    productUrl?: string;
+  }> = [];
+  try {
+    const outlet = `京东\u001f${options.store.shopName}`;
+    for (let p = 1; p <= 100; p += 1) {
+      const qs = new URLSearchParams({
+        platform: "京东",
+        outlet,
+        pageSize: "50",
+        page: String(p),
+      });
+      const resp = await request(`${baseUrl}/api/netshop/products?${qs.toString()}`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!resp.ok) break;
+      const body = (await resp.json().catch(() => null)) as {
+        items?: typeof masterItems;
+        pagination?: { page?: number; pageSize?: number; total?: number; returned?: number; hasMore?: boolean; totalPages?: number };
+      } | null;
+      const batch = Array.isArray(body?.items) ? body.items : [];
+      if (batch.length === 0) break;
+      masterItems.push(...batch);
+      const total = Number(body?.pagination?.total ?? 0);
+      const pageSize = Number(body?.pagination?.pageSize ?? batch.length);
+      if (total > 0 && masterItems.length >= total) break;
+      if (body?.pagination?.hasMore === false) break;
+      if (pageSize > 0 && batch.length < pageSize) break;
+    }
+  } catch {
+    /* fallback cleanly to SPU primary SKU when master catalog is unavailable */
+  }
+
+  for (const item of masterItems) {
+    const spuId = cleanText(item.spuId);
+    const skuId = cleanText(item.skuId);
+    const spu = spuId ? allSpus.get(spuId) : undefined;
+    if (!spu || !skuId || skuMap.has(skuId)) continue;
+    const baseRow = mapJdSkuItemToAssetRow(spu, {
+      skuId,
+      productId: spuId,
+      skuName: cleanText(item.productName) || spu.productName,
+      skuImage: spu.logo,
+      skuStatus: 4,
+    });
+    if (!baseRow) continue;
+    const priceText = item.price !== null && item.price !== undefined && String(item.price).trim() !== ""
+      ? String(item.price).trim()
+      : baseRow.jdPrice;
+    skuMap.set(skuId, {
+      ...baseRow,
+      saleAttribute: cleanText(item.saleAttribute) || baseRow.saleAttribute,
+      category: cleanText(item.category) || baseRow.category,
+      brand: cleanText(item.brand) || baseRow.brand,
+      jdPrice: priceText,
+      status: cleanText(item.status) || baseRow.status,
+      itemUrl: cleanText(item.productUrl)
+        ? (cleanText(item.productUrl).startsWith("http") ? cleanText(item.productUrl) : `https://${cleanText(item.productUrl)}`)
+        : baseRow.itemUrl,
+    });
+  }
+
+  for (const spu of allSpus.values()) {
+    const skuInfo = (spu.productSkuInfoVO && typeof spu.productSkuInfoVO === "object"
+      ? spu.productSkuInfoVO
+      : {}) as Record<string, unknown>;
+    const primarySkuId = cleanText(skuInfo.skuId);
+    if (primarySkuId && !skuMap.has(primarySkuId)) {
+      const mapped = mapJdSkuItemToAssetRow(spu, {
+        skuId: primarySkuId,
+        productId: spu.productId,
+        skuName: spu.productName,
+        skuImage: spu.logo,
+        skuStatus: 4,
+      });
+      if (mapped) skuMap.set(mapped.skuId, mapped);
+    }
+  }
+
+  const rows = [...skuMap.values()];
+  const spuCount = allSpus.size;
 
   if (rows.length === 0) {
     throw new Error("JD_SKU_ASSETS_EMPTY_SKU_LIST: 未采集到任何 SKU 主图与属性记录");
@@ -406,7 +446,9 @@ export async function runJdNativeSkuAssetsExportAndImport(options: {
   });
   const importJson = (await importResp.json().catch(() => null)) as {
     status?: string;
+    id?: string;
     batchId?: string;
+    batch?: { id?: string };
     rowCount?: number;
     error?: string;
     message?: string;
@@ -417,7 +459,7 @@ export async function runJdNativeSkuAssetsExportAndImport(options: {
 
   return {
     status: importJson?.status === "duplicate" ? "duplicate" : "imported",
-    batchId: String(importJson?.batchId ?? ""),
+    batchId: String(importJson?.batchId ?? importJson?.batch?.id ?? importJson?.id ?? ""),
     rowCount: Number(importJson?.rowCount ?? rows.length),
     spuCount,
     rawFileSha256: sha,
