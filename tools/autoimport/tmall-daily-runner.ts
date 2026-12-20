@@ -21,6 +21,7 @@ import { failureCode } from "./failure-reason";
 import { autoimportTaskScopeHeader, parseAutoimportTaskScope, type AutoimportTaskScope } from "./task-scope";
 import { planTmallDailyGaps } from "../tmall-daily-gap-plan";
 import { fetchTmallPromotionCoverage } from "../tmall-promotion-export";
+import { clearTmallLoginWindow, TmallLoginWindowOpenError, tmallLoginWindowOpenCode } from "../tmall-login-window";
 import { TmallAlimamaLoginInspectionError } from "../tmall-saved-login";
 import { terminalFailurePatterns, terminalAlertReason } from "../n8n-hourly-retry-policy.mjs";
 
@@ -346,6 +347,7 @@ type RunnerDependencies = {
   pendingPromotionDate?: (store: TmallStore) => Promise<string | null>;
   runProductMaster?: typeof runTmallProductMasterTerminalStage;
   closeBrowser?: typeof closeTmallWorkflowBrowser;
+  clearLoginWindow?: (store: TmallStore) => Promise<unknown>;
   /** Called once after an accepted, fully successful `daily` final. Its failure
    * never changes the finished task. */
   afterFinished?: (store: TmallStore) => Promise<void>;
@@ -745,6 +747,18 @@ async function runTmallDailyAutoimportTaskUnguarded(task: TmallDailyAutoimportTa
   const deadlineDate = tmallDailyDeadlineDate(task.planDate);
 
   await options.heartbeat();
+
+  // Before any sign-in: while a person has this store's window open the task
+  // waits for them. Closing the window, or the sign-in in it, continues the task.
+  progress.step = "SESSION";
+  try {
+    await (options.clearLoginWindow ?? clearTmallLoginWindow)(store);
+  } catch (error) {
+    if (!(error instanceof TmallLoginWindowOpenError)) throw error;
+    await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "needs_human", errorClass: tmallLoginWindowOpenCode });
+    return { outcome: "needs_human" as const, errorClass: tmallLoginWindowOpenCode, importedSources: false, failedSources: true };
+  }
+  progress.step = "TASK";
 
   const dailySourcesRequested = task.sources.includes("product_daily") || task.sources.includes("promotion_daily");
   let anySucceeded = false;

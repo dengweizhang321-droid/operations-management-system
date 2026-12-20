@@ -456,6 +456,8 @@ export async function serveIsolatedHelper(options: {
     server.listen(options.port, "127.0.0.1", resolve);
   });
   return { ok: true, stage: "serve", address: "127.0.0.1", port: options.port, oneShot: false, isolationProtocol: isolatedHelperProtocol,
+    /** A store whose worker thread still exists and will clean up after itself (a quarantined one no longer does). */
+    isStoreRunning: (storeKey: string) => { const slot = pool.slots.get(storeKey); return slot !== undefined && slot.status !== "quarantined"; },
     /**
      * In-process entry point for a caller that already runs inside this helper's
      * main thread (the autoimport scheduler, see `tools/autoimport/scheduler.ts`) and

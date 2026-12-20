@@ -13,8 +13,8 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { isolatedHelperProtocol, isolatedHelperTokenHeader, isolatedRequestIdentity, serveIsolatedHelper, type SlotIdentity } from "./tmall-isolated-helper";
 
-import { closeChromeBrowser, connectChromeBrowser, readChromeUserAgent } from "../lib/jackyun/cdp-client";
-import { getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
+import { closeChromeBrowser, connectChromeBrowser } from "../lib/jackyun/cdp-client";
+import { stopMacVaultChrome } from "../lib/jackyun/mac-vault";
 import { createJackyunCredentialMonitor, jackyunCredentialProbeProtocol, runJackyunCredentialProbeWorker } from "../lib/jackyun/credential-health";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 import { inspectTmallImportBytes } from "../lib/netshop/normalized-import";
@@ -45,6 +45,7 @@ import {
   tmallForceProductMasterHeader,
 } from "./tmall-product-master-cadence";
 import { fetchTmallPromotionCoverage, runTmallPromotionStage } from "./tmall-promotion-export";
+import { clearTmallLoginWindow, TmallLoginWindowOpenError } from "./tmall-login-window";
 import { TmallAlimamaLoginInspectionError } from "./tmall-saved-login";
 import { planTmallDailyGaps, resolveTmallDailyPlanRange } from "./tmall-daily-gap-plan";
 import { beginTmallBackfill, beginTmallSevenDayBackfill, tmallSevenDayBackfillRoute,
@@ -1229,13 +1230,9 @@ export async function closeTmallWorkflowBrowser(
   if (!Number.isInteger(debugPort) || debugPort < 1 || debugPort > 65_535) {
     throw new Error("天猫工作流 Chromium 调试端口无效");
   }
-  if (process.platform === "darwin" && typeof target !== "number" && target.loginMode === "macos_workflow_vault") {
-    const status = await getMacVaultChromeStatus(target.storeKey);
-    if (status.port !== debugPort || status.portOccupiedByOther) throw new Error("天猫专用浏览器端口归属无法确认。");
-    if (!status.running) return { ok: true as const, status: "already_closed" as const };
-    if (!/HeadlessChrome/i.test(await readChromeUserAgent(debugPort))) {
-      throw new Error("天猫专用浏览器处于人工操作模式，请关闭可见窗口后重试。");
-    }
+  if (process.platform === "darwin" && typeof target !== "number" && target.loginMode === "macos_workflow_vault"
+    && await clearTmallLoginWindow(target, { closeBrowser }) === "closed") {
+    return { ok: true as const, status: "already_closed" as const };
   }
   try {
     const closed = await closeBrowser(debugPort);
@@ -1244,6 +1241,17 @@ export async function closeTmallWorkflowBrowser(
     if (typeof target === "number") throw error;
     const forced = await forceCloseBrowser(target);
     return { ok: true as const, status: forced ? "force_closed" as const : "already_closed" as const };
+  }
+}
+
+/** Last cleanup before a store's slot is released. A window the person is using
+ * is left alone and does not hold the slot: it is proof that the task's own
+ * browser is gone. Any other failure is unconfirmed and keeps the quarantine. */
+export async function releaseTmallStoreBrowser(store: TmallStore, close: (store: TmallStore) => Promise<unknown> = closeTmallWorkflowBrowser) {
+  try {
+    await close(store);
+  } catch (error) {
+    if (!(error instanceof TmallLoginWindowOpenError)) throw error;
   }
 }
 
@@ -1384,7 +1392,7 @@ async function serveCommand(argv: string[]) {
       tmallStoreKeys: stores.map(store => store.storeKey),
       ...(process.platform === "darwin" ? { loginAssist: createTmallLoginAssistTick({ root: projectRoot, log,
         stores: stores.filter(store => store.loginMode === "macos_workflow_vault"),
-        openWindow: store => launchStoreChrome(store, true),
+        openWindow: store => launchStoreChrome(store, true), taskRunning: result.isStoreRunning,
         requeue: logicalRunId => requeueAutoimportTask(process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000", logicalRunId) }) } : {}) });
     return result;
   }
@@ -2224,7 +2232,7 @@ async function serveCommand(argv: string[]) {
     const finish = async () => {
       if (jdLogisticsCleanupFailed) throw new Error("JD_LOGISTICS_BROWSER_CLEANUP_FAILED");
       if (tmallWarehouseCleanupFailed) throw new Error("TMALL_WAREHOUSE_BROWSER_CLEANUP_FAILED");
-      if (slotIdentity.storeKey && tmallBrowserMayBeOpen) await closeTmallWorkflowBrowser(await getRegisteredTmallStore(slotIdentity.storeKey));
+      if (slotIdentity.storeKey && tmallBrowserMayBeOpen) await releaseTmallStoreBrowser(await getRegisteredTmallStore(slotIdentity.storeKey));
     };
     const timeout = setTimeout(() => parentPort?.postMessage({ type: "finished", clean: false }), 30_000);
     void finish().then(() => {

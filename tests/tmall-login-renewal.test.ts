@@ -12,6 +12,7 @@ import { classifyTmallDailyFailure } from "../tools/autoimport/tmall-daily-runne
 import { createTmallLoginAssistTick, requestTmallLoginAssist, withTmallLoginAssist } from "../tools/autoimport/tmall-login-assist";
 import { buildTaskQueueAlert } from "../tools/needs-human-alert-mac.mjs";
 import { waitForTmallSellerSurface } from "../tools/tmall-product-master-export";
+import { tmallLoginWindowOpenCode } from "../tools/tmall-login-window";
 import { renewTmallSellerSession } from "../tools/tmall-session-renewal";
 import { describeTmallLoginRefusal, observeTmallSession, readTmallSessionState, tmallRefusalMessage, tmallSessionRenewalDue } from "../tools/tmall-session-state";
 
@@ -82,10 +83,10 @@ test("one login is renewed once: the password is submitted a single time, refuse
 }));
 
 function assist(root: string) {
-  const world = { targets: null as null | Array<{ type: string; url: string }>, agent: "Chrome", opened: 0, closed: 0, requeued: [] as string[], now: at(0) };
+  const world = { targets: null as null | Array<{ type: string; url: string }>, agent: "Chrome", running: false, opened: 0, closed: 0, requeued: [] as string[], now: at(0) };
   const tick = createTmallLoginAssistTick({ root, stores: [store], now: () => world.now,
     openWindow: async () => { world.opened++; world.targets = [{ type: "page", url: login }]; },
-    requeue: async id => { world.requeued.push(id); return "queued"; },
+    requeue: async id => { world.requeued.push(id); return "queued"; }, taskRunning: () => world.running,
     listTargets: async () => { if (!world.targets) throw new Error("closed"); return world.targets; },
     userAgent: async () => world.agent, closeWindow: async () => { world.closed++; world.targets = null; } });
   const pass = async (seconds = 10) => { world.now = new Date(world.now.getTime() + seconds * 1_000); await tick(); };
@@ -131,6 +132,63 @@ test("Alimama waits for the person to close the window; the task's own browser i
   assert.deepEqual(world.requeued, ["run-1"]);
 }));
 
+test("Chrome left running without any page counts as a closed window, but not while it starts", async () => withRoot(async root => {
+  const { world, pass } = assist(root);
+  await requestTmallLoginAssist(root, task);
+  await pass(); world.targets = []; await pass(); // 2026-12-20: stayed "open" from 11:20 on.
+  assert.equal(world.closed, 0);
+  world.targets = [{ type: "page", url: login }]; await pass(); await pass(); // It was only starting.
+  world.targets = [{ type: "service_worker", url: login }]; await pass();
+  assert.equal(world.closed, 0);
+  await pass(); await pass();
+  assert.deepEqual([world.closed, world.opened, world.requeued.length], [1, 1, 0]);
+  await requestTmallLoginAssist(root, { ...task, surface: "alimama" });
+  await pass(); world.targets = []; await pass(20); await pass();
+  assert.deepEqual([world.closed, world.requeued], [2, ["run-1"]]); // Closed before the task is queued again.
+}));
+
+test("a leftover Chrome without a window is replaced by a visible one", async () => withRoot(async root => {
+  const { world, pass } = assist(root);
+  await requestTmallLoginAssist(root, task);
+  world.targets = []; await pass();
+  assert.deepEqual([world.opened, world.closed], [0, 0]);
+  await pass(); await pass();
+  assert.deepEqual([world.opened, world.closed], [1, 1]);
+}));
+
+test("the window waits for the task's own cleanup, and the task's own browser is never closed", async () => withRoot(async root => {
+  const { world, pass } = assist(root);
+  await requestTmallLoginAssist(root, task);
+  world.running = true; await pass(); assert.equal(world.opened, 0);
+  world.running = false; await pass(); assert.equal(world.opened, 1);
+  // Window closed and the task queued again by hand within one pass.
+  world.agent = "HeadlessChrome"; world.targets = [{ type: "page", url: seller }];
+  await pass(20); await pass(); await pass();
+  assert.deepEqual([world.closed, world.requeued.length], [0, 0]);
+}));
+
+test("a task that met the open window is continued by that same window", async () => withRoot(async root => {
+  const planDate = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
+  const stopped = (logicalRunId: string) => withTmallLoginAssist(root, { accountKey: store.storeKey, planDate, logicalRunId }, async () => undefined)(
+    { kind: "final", outcome: "needs_human", errorClass: tmallLoginWindowOpenCode });
+  const { world, pass } = assist(root);
+  world.now = new Date(`${planDate}T11:10:00+08:00`);
+  // A window opened for the early renewal (no task of its own) continues the task and keeps its own sign-in signal.
+  await requestTmallLoginAssist(root, { ...task, planDate, logicalRunId: null });
+  await pass(); await stopped("run-2"); await stopped("run-3");
+  world.targets = [{ type: "page", url: seller }]; await pass(20); await pass();
+  assert.deepEqual([world.opened, world.closed, world.requeued], [1, 1, ["run-2"]]);
+  // A window a person opened: seen signed in, or at the end of the day, it is never closed for them.
+  world.targets = [{ type: "page", url: seller }];
+  await stopped("run-4"); await pass(20); await pass(); await pass();
+  assert.deepEqual([world.opened, world.closed], [1, 1]);
+  world.targets = null; await pass();
+  assert.deepEqual(world.requeued, ["run-2", "run-4"]);
+  world.targets = [{ type: "page", url: seller }];
+  await stopped("run-5"); world.now = new Date(`${planDate}T22:46:00+08:00`); await pass(); await pass();
+  assert.deepEqual([world.closed, world.requeued.length], [1, 2]);
+}));
+
 test("only sign-in problems open a window, and only after the backend accepted the report", async () => withRoot(async root => {
   const identity = { accountKey: store.storeKey, planDate: "2026-12-19", logicalRunId: "run-1" };
   const file = path.join(root, ".runtime", "tmall-login-assist", "tmall-lili.json");
@@ -150,5 +208,6 @@ test("the alert tells the person about the window for Tmall stores only", () => 
     logicalRunId: "11111111-1111-4111-8111-111111111111", attemptId: "22222222-2222-4222-8222-222222222222" })).toString("base64")).message as string;
   assert.match(alert("tmall-lili-daily", "MANUAL_ACTION_CHALLENGE"), /弹出该店铺的窗口[\s\S]*自动接着跑/);
   assert.match(alert("tmall-lili-daily", "TMALL_SESSION_RENEWAL_FAILED"), /今天的数据已导完[\s\S]*不需要重新排队/);
+  assert.match(alert("tmall-lili-daily", tmallLoginWindowOpenCode), /窗口还开着[\s\S]*自动接着跑/);
   assert.match(alert("jackyun-daily", "MANUAL_ACTION_CHALLENGE"), /处理后到 运行记录 点「重新排队」/);
 });

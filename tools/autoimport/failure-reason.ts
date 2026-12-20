@@ -6,7 +6,7 @@
  * failure needs a person is decided by each runner before this is consulted.
  * Order matters: the first match wins, specific causes before general ones. */
 const reasons: ReadonlyArray<readonly [string, RegExp]> = [
-  ["BROWSER_BUSY", /拒绝复用|被并发进程占用|被其他进程占用|端口已占用|端口归属无法确认|需要独占|处于人工操作模式|已有任务正在执行|执行锁|ProcessSingleton/],
+  ["BROWSER_BUSY", /拒绝复用|被并发进程占用|被其他进程占用|端口已占用|端口归属无法确认|需要独占|处于人工操作模式|另一种窗口模式|已有任务正在执行|执行锁|ProcessSingleton/],
   ["BROWSER_CLOSED", /(?:Target|page|context|browser)\b[^\n]{0,40}\bclosed\b|没有可用上下文|Chromium 不可用|Chromium 或 [^\n]{0,60}缺失|connectOverCDP/i],
   ["LOGIN_CREDENTIAL_REJECTED", /凭据/],
   ["LOGIN_LOCKED", /过于频繁|操作受限|访问受限|账号异常/],
