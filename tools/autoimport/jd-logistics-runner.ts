@@ -29,6 +29,9 @@ export const jdLogisticsAutoimportSourcesHeader = "x-teruisi-autoimport-sources"
 // header's own "comma-joined, non-empty" convention would otherwise require
 // a reserved placeholder for; absent-or-empty both parse as [].
 export const jdLogisticsAutoimportCompletedSourcesHeader = "x-teruisi-autoimport-completed-sources";
+/** Sources in `sources` that are done already and offered again only because the
+ * DingTalk notice needs the inventory pair in one plan. Absent means none. */
+export const jdLogisticsAutoimportRefreshSourcesHeader = "x-teruisi-autoimport-refresh-sources";
 function headerString(value: string | string[] | undefined, pattern: RegExp) {
   return typeof value === "string" && pattern.test(value) ? value : null;
 }
@@ -52,8 +55,12 @@ export function parseAutoimportTaskHeaders(headers: Record<string, string | stri
   if (completedSources === null || completedSources.length > jdLogisticsSources.length || new Set(completedSources).size !== completedSources.length
     || completedSources.some(source => !jdLogisticsSources.includes(source as JdLogisticsSource))
     || completedSources.some(source => sources.includes(source))) return null;
+  const rawRefreshSources = headers[jdLogisticsAutoimportRefreshSourcesHeader] ?? "";
+  if (typeof rawRefreshSources !== "string") return null;
+  const refreshSources = rawRefreshSources ? rawRefreshSources.split(",") : [];
+  if (new Set(refreshSources).size !== refreshSources.length || refreshSources.some(source => !sources.includes(source))) return null;
   return { logicalRunId, attemptId, ruleKey, chain, accountKey, planDate, sources: sources as JdLogisticsSource[],
-    completedSources: completedSources as JdLogisticsSource[] };
+    completedSources: completedSources as JdLogisticsSource[], refreshSources: refreshSources as JdLogisticsSource[] };
 }
 
 /**
@@ -85,6 +92,8 @@ export type AutoimportJdLogisticsTask = {
   // see jdLogisticsAutoimportCompletedSourcesHeader. Empty when nothing has
   // completed yet (the common case: the first attempt of the day).
   completedSources: AutoimportJdLogisticsSource[];
+  /** See jdLogisticsAutoimportRefreshSourcesHeader. */
+  refreshSources?: AutoimportJdLogisticsSource[];
 };
 export type SourceReportStatus = "imported" | "duplicate" | "failed";
 export type FinalOutcome = "finished" | "failed" | "needs_human";
@@ -194,6 +203,14 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
   const manifestPath = path.join(directory, "manifest.json");
   await mkdir(directory, { recursive: true });
   const selection = await currentSelection(options, baseUrl, task);
+  // Finished inventory sources are exported again only for the DingTalk notice. While
+  // nothing would be sent they stay finished instead of being repeated every hour.
+  const notice = planJdLogisticsNotifications(selection.settings, selection.operations);
+  if (!(notice.enabled && notice.configured && notice.departmentIds.length) && task.refreshSources?.length) {
+    const finished = new Set(task.refreshSources);
+    task = { ...task, sources: task.sources.filter(source => !finished.has(source)), completedSources: [...task.completedSources, ...finished], refreshSources: [] };
+    selection.operations = selection.operations.filter(operation => !finished.has(operation.sourceKind));
+  }
   const executionId = `autoimport-${task.logicalRunId}-${task.attemptId}`.slice(0, 128);
   const plan: JdLogisticsManifest = { ...selection.context, protocolVersion: jdLogisticsProtocol, workflowKey: "jd-logistics",
     runId: `autoimport-${task.attemptId}`.slice(0, 96), executionId, createdAt: selection.now.toISOString(), updatedAt: selection.now.toISOString(),
@@ -206,18 +223,27 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
   const pipelineOptions = { root: options.root, executionId, request: options.request, now: options.now, config: selection.config, stores: selection.stores };
   const verified: JdLogisticsOperation[] = [];
   const attempted: JdLogisticsOperation[] = [];
+  // A source can consist of several exports (flow after a gap): it is reported once,
+  // after its last one, and the first failure ends it. Imports go oldest first, so
+  // what did get in still counts as coverage for the next attempt.
+  const failedSources = new Set<JdLogisticsSource>();
   let haltedForHuman: string | undefined;
-  for (const operation of plan.operations) {
+  for (const [index, operation] of plan.operations.entries()) {
     if (haltedForHuman) break;
+    if (failedSources.has(operation.sourceKind)) continue;
     await options.heartbeat(); // throws AttemptNotCurrent on 409; propagates out of runJdLogisticsAutoimportTask with no report at all.
     attempted.push(operation);
     const downloadDirectory = path.join(directory, "downloads", operation.operationId);
     try {
       const rows = await exportAndValidateLogisticsOperation(plan, operation, pipelineOptions, selection, assertOwner, options.exporter, persistPlan, downloadDirectory);
-      const receipt = await importValidatedLogisticsOperation(plan, operation, pipelineOptions, rows, assertOwner, undefined, persistPlan, downloadDirectory);
-      await options.report({ kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: operation.sourceKind,
-        status: receipt.status, stage: "imported", rawFileSha256: operation.export?.rawFileHash, rowCount: operation.rowCount, batchId: receipt.batchId });
+      const receipt = await importValidatedLogisticsOperation(plan, operation, pipelineOptions, rows, assertOwner,
+        verified.findLast(item => item.sourceKind === operation.sourceKind && item.departmentId === operation.departmentId)?.receipt, persistPlan, downloadDirectory);
       verified.push(operation);
+      if (plan.operations.slice(index + 1).some(item => item.sourceKind === operation.sourceKind)) continue;
+      const parts = verified.filter(item => item.sourceKind === operation.sourceKind);
+      await options.report({ kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: operation.sourceKind,
+        status: parts.some(item => item.receipt?.status === "imported") ? "imported" : receipt.status, stage: "imported", rawFileSha256: operation.export?.rawFileHash,
+        rowCount: parts.reduce((total, item) => total + (item.rowCount ?? 0), 0), batchId: receipt.batchId });
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
       // 建议修4 (任务指令): the shared global Chromium lock was busy (another
@@ -235,6 +261,7 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
         return { outcome: "abandoned" as const, reason: "lock_busy" as const };
       }
       const code = errorCode(error);
+      failedSources.add(operation.sourceKind);
       console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${operation.sourceKind} stage=${operation.stage} errorClass=${code}`);
       await options.report({ kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: operation.sourceKind,
         status: "failed", stage: operation.stage, errorClass: code, ...(operation.export?.rawFileHash ? { rawFileSha256: operation.export.rawFileHash } : {}) });
@@ -288,7 +315,7 @@ async function runJdLogisticsAutoimportTaskUnguarded(task: AutoimportJdLogistics
   // this logical run -- never notifying on a merely partial attempt, per
   // the legacy n8n path's "all sources or nothing" behaviour.
   const ruleSources = new Set([...task.sources, ...task.completedSources]);
-  const coveredSources = new Set([...verified.map(operation => operation.sourceKind), ...task.completedSources]);
+  const coveredSources = new Set([...verified.map(operation => operation.sourceKind).filter(source => !failedSources.has(source)), ...task.completedSources]);
   const ruleFullyCovered = [...ruleSources].every(source => coveredSources.has(source));
   let notifyResult: unknown;
   if (!verifyFailure && verified.length && ruleFullyCovered) {

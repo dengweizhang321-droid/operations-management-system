@@ -72,7 +72,7 @@ test("one login is renewed once: the password is submitted a single time, refuse
   const refuse = async () => { submits++; throw new Error("waiting_login：x（needs_human:credential_rejected）"); };
   const first = await renewTmallSellerSession(store, options(refuse));
   assert.equal(first.status, "needs_human");
-  assert.equal((await renewTmallSellerSession(store, options(refuse))).status, "not_due");
+  assert.equal((await renewTmallSellerSession(store, options(refuse))).status, "waiting"); // Asks the person again, never the password.
   assert.deepEqual([submits, closes], [1, 1]);
   await observeTmallSession(root, store.storeKey, "c", true, at(0));
   const renewed = await renewTmallSellerSession(store, options((async () => { submits++; csg = "cookie-value"; url = seller; }) as never));
@@ -80,15 +80,20 @@ test("one login is renewed once: the password is submitted a single time, refuse
   const state = await readTmallSessionState(root, store.storeKey);
   assert.equal(state?.loginAt, at(48).toISOString());
   assert.equal(JSON.stringify(state).includes("cookie-value"), false);
+  // A seller page opened by the login still in use is not a renewal.
+  await observeTmallSession(root, store.storeKey, state!.session, true, at(0));
+  const unchanged = await renewTmallSellerSession(store, options((async () => { submits++; }) as never));
+  assert.equal(unchanged.status, "waiting");
+  assert.equal((await readTmallSessionState(root, store.storeKey))?.loginAt, at(0).toISOString());
 }));
 
 function assist(root: string) {
-  const world = { targets: null as null | Array<{ type: string; url: string }>, agent: "Chrome", running: false, opened: 0, closed: 0, requeued: [] as string[], now: at(0) };
+  const world = { targets: null as null | Array<{ type: string; url: string }>, agent: "Chrome", running: false, session: null as string | null, signIn: [] as boolean[], opened: 0, closed: 0, requeued: [] as string[], now: at(0) };
   const tick = createTmallLoginAssistTick({ root, stores: [store], now: () => world.now,
-    openWindow: async () => { world.opened++; world.targets = [{ type: "page", url: login }]; },
+    openWindow: async (_store, signIn) => { world.opened++; world.signIn.push(signIn); world.targets = [{ type: "page", url: login }]; },
     requeue: async id => { world.requeued.push(id); return "queued"; }, taskRunning: () => world.running,
     listTargets: async () => { if (!world.targets) throw new Error("closed"); return world.targets; },
-    userAgent: async () => world.agent, closeWindow: async () => { world.closed++; world.targets = null; } });
+    userAgent: async () => world.agent, readSession: async () => world.session, closeWindow: async () => { world.closed++; world.targets = null; } });
   const pass = async (seconds = 10) => { world.now = new Date(world.now.getTime() + seconds * 1_000); await tick(); };
   return { world, pass };
 }
@@ -118,6 +123,23 @@ test("a window closed without signing in, a renewal and the end of the day never
   await requestTmallLoginAssist(root, task);
   await pass(); world.now = new Date("2026-12-19T14:46:00Z"); await pass();
   assert.deepEqual([world.closed, world.requeued.length], [2, 0]);
+}));
+
+test("a renewal window counts as signed in only once the login itself is a new one", async () => withRoot(async root => {
+  await observeTmallSession(root, store.storeKey, "old", true, at(-48));
+  const { world, pass } = assist(root);
+  await requestTmallLoginAssist(root, { ...task, logicalRunId: null });
+  await pass(); world.targets = [{ type: "page", url: seller }]; world.session = "old";
+  await pass(20); await pass(); await pass(); // 2026-12-20: closed here as signed_in although nobody had signed in.
+  assert.deepEqual([world.signIn, world.closed], [[true], 0]);
+  world.session = "new"; await pass(); await pass();
+  assert.equal(world.closed, 1);
+  const state = await readTmallSessionState(root, store.storeKey);
+  assert.deepEqual([state?.session, state?.loginAt], ["new", world.now.toISOString()]);
+  // Nobody there: the window goes away before the hourly backfill, and a task that met it continues.
+  await requestTmallLoginAssist(root, { ...task, logicalRunId: null, now: world.now });
+  await pass(); await pass(44 * 60); assert.equal(world.closed, 1);
+  await pass(60); assert.deepEqual([world.closed, world.requeued.length], [2, 0]);
 }));
 
 test("Alimama waits for the person to close the window; the task's own browser is never mistaken for it", async () => withRoot(async root => {

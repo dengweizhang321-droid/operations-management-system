@@ -4,6 +4,7 @@ import path from "node:path";
 
 import type { BrowserContext, Page } from "playwright-core";
 
+import { connectChromeBrowser } from "../lib/jackyun/cdp-client";
 import { writeJsonAtomic } from "../lib/jackyun/json-file";
 
 /** What this computer knows about one store's Qianniu login. Never holds a
@@ -50,6 +51,16 @@ export async function readTmallSessionDigest(context: Pick<BrowserContext, "cook
   return value ? createHash("sha256").update(value).digest("hex") : null;
 }
 
+/** The same digest, read from a window a person uses. Null when the login cannot be told. */
+export async function readTmallWindowSessionDigest(port: number) {
+  const browser = await connectChromeBrowser(port);
+  try {
+    const { cookies } = await browser.send<{ cookies?: Array<{ name: string; value: string; domain: string }> }>("Storage.getCookies", {}, 5_000);
+    const value = cookies?.find(cookie => cookie.name === "csg" && ["taobao.com", "myseller.taobao.com"].includes(cookie.domain.replace(/^\./, "")))?.value;
+    return value ? createHash("sha256").update(value).digest("hex") : null;
+  } finally { browser.close(); }
+}
+
 /** Records the login in use. A login first met now may be as old as the last
  * time the previous one was seen, so that older moment is kept. */
 export async function observeTmallSession(root: string, storeKey: string, session: string, signedInNow: boolean, now = new Date()) {
@@ -67,6 +78,12 @@ export async function observeTmallSession(root: string, storeKey: string, sessio
 export function tmallSessionRenewalDue(state: TmallSessionState | null, now = new Date()) {
   if (!state || state.renewalTriedFor === state.session) return false;
   return state.loginAt === null || now.getTime() - Date.parse(state.loginAt) >= tmallSessionRenewalAgeMs;
+}
+
+/** The saved password was already submitted once for this old login, and nobody has signed in since. */
+export function tmallSessionRenewalWaiting(state: TmallSessionState | null, now = new Date()) {
+  return !!state && state.renewalTriedFor === state.session
+    && (state.loginAt === null || now.getTime() - Date.parse(state.loginAt) >= tmallSessionRenewalAgeMs);
 }
 
 export async function markTmallSessionRenewalTried(root: string, storeKey: string) {

@@ -386,6 +386,18 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
         raise _unavailable() from error
 
 
+def _attempt_source_errors(logical_run_id: str) -> dict[str, list[dict[str, str]]]:
+    """Failure codes per attempt and source (autoimport.py's attemptErrors); none before 2026-12-21."""
+    summary = AutomationLogicalRun.objects.filter(logical_run_id=logical_run_id).values_list("plan_summary", flat=True).first()
+    recorded = summary.get("attemptErrors") if isinstance(summary, dict) else None
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for item in recorded if isinstance(recorded, list) else []:
+        if isinstance(item, dict):
+            grouped.setdefault(str(item.get("attemptId")), []).append(
+                {"source": str(item.get("source") or ""), "errorClass": str(item.get("errorClass") or "")})
+    return grouped
+
+
 def list_attempts(logical_run_id: str, *, page: int, page_size: int) -> dict[str, object]:
     """Level 2: execution attempts under one logical run, oldest parent
     first via ``created_at`` (the recovery chain 1268 -> 1287 -> 1303
@@ -400,6 +412,7 @@ def list_attempts(logical_run_id: str, *, page: int, page_size: int) -> dict[str
         total = base.count()
         offset = (page - 1) * page_size
         rows = list(base[offset : offset + page_size])
+        source_errors = _attempt_source_errors(logical_run_id)
         items = [
             {
                 "attemptId": str(row.attempt_id),
@@ -411,6 +424,7 @@ def list_attempts(logical_run_id: str, *, page: int, page_size: int) -> dict[str
                 "startedAt": row.started_at.isoformat() if row.started_at else None,
                 "finishedAt": row.finished_at.isoformat() if row.finished_at else None,
                 "errorClass": row.error_class,
+                "sourceErrors": source_errors.get(str(row.attempt_id), []),
                 "createdAt": row.created_at.isoformat(),
             }
             for row in rows

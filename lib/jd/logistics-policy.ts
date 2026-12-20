@@ -17,6 +17,8 @@ export type JdLogisticsBinding = {
   enabled: boolean; sourceVerified: boolean; contractVersion: string;
   collectorStoreKey: string; authorizedStoreKeys: string[]; warehouseCode: string;
   initialStartDate?: string; maxSpanDays?: number;
+  /** Flow only: days re-exported every day; older days are exported again only where coverage has a gap. */
+  rollingDays?: number;
 };
 export type JdLogisticsConfig = { version: 1; bindings: JdLogisticsBinding[] };
 export type JdLogisticsSettings = {
@@ -26,6 +28,8 @@ export type JdLogisticsSettings = {
     monitorEnabled?: boolean; pushEnabled?: boolean; stockoutThresholdDays?: number | null;
   }>;
   scopeRevisions: Array<{ departmentId: string; sourceKind: JdLogisticsSource; revision: number }>;
+  /** Flow days already imported per department, merged, end exclusive. */
+  flowCoverage?: Array<{ departmentId: string; ranges: Array<{ start: string; end: string }> }>;
   notification?: { implemented: true; enabled: boolean; configured: boolean; groupName: string; robotName: string; configDigest: string; reason?: string };
 };
 export type JdLogisticsNotificationPlan = {
@@ -85,7 +89,7 @@ function identifier(value: unknown) { return typeof value === "string" && /^[A-Z
 export function parseJdLogisticsConfig(value: unknown): JdLogisticsConfig {
   if (!object(value) || value.version !== 1 || !Array.isArray(value.bindings) || value.bindings.length > 800
     || Object.keys(value).some(key => !["version", "bindings"].includes(key))) throw new Error("JD_LOGISTICS_INVALID_CONFIG");
-  const allowed = ["sourceKind", "departmentId", "businessUnitCode", "enabled", "sourceVerified", "contractVersion", "collectorStoreKey", "authorizedStoreKeys", "warehouseCode", "initialStartDate", "maxSpanDays"];
+  const allowed = ["sourceKind", "departmentId", "businessUnitCode", "enabled", "sourceVerified", "contractVersion", "collectorStoreKey", "authorizedStoreKeys", "warehouseCode", "initialStartDate", "maxSpanDays", "rollingDays"];
   const bindings = value.bindings.map(raw => {
     if (!object(raw) || Object.keys(raw).some(key => !allowed.includes(key))
       || !jdLogisticsSources.includes(raw.sourceKind as JdLogisticsSource)
@@ -98,7 +102,8 @@ export function parseJdLogisticsConfig(value: unknown): JdLogisticsConfig {
       || new Set(raw.authorizedStoreKeys).size !== raw.authorizedStoreKeys.length || !raw.authorizedStoreKeys.includes(raw.collectorStoreKey)
       || typeof raw.warehouseCode !== "string" || raw.warehouseCode.length > 100
       || raw.initialStartDate !== undefined && !validLogisticsDate(raw.initialStartDate)
-      || raw.maxSpanDays !== undefined && (!Number.isSafeInteger(raw.maxSpanDays) || Number(raw.maxSpanDays) < 1 || Number(raw.maxSpanDays) > 366)) throw new Error("JD_LOGISTICS_INVALID_SOURCE_BINDING");
+      || raw.maxSpanDays !== undefined && (!Number.isSafeInteger(raw.maxSpanDays) || Number(raw.maxSpanDays) < 1 || Number(raw.maxSpanDays) > 366)
+      || raw.rollingDays !== undefined && (raw.sourceKind !== "flow" || !Number.isSafeInteger(raw.rollingDays) || Number(raw.rollingDays) < 1 || Number(raw.rollingDays) > Number(raw.maxSpanDays ?? 366))) throw new Error("JD_LOGISTICS_INVALID_SOURCE_BINDING");
     return { ...raw, authorizedStoreKeys: [...raw.authorizedStoreKeys].sort() } as JdLogisticsBinding;
   });
   return { version: 1, bindings };
@@ -122,6 +127,9 @@ export function parseJdLogisticsSettings(value: unknown): JdLogisticsSettings {
       || !Number.isSafeInteger(scope.revision) || Number(scope.revision) < 0 || scopes.has(`${scope.departmentId}/${scope.sourceKind}`)) throw new Error("JD_LOGISTICS_INVALID_SCOPE_REVISION");
     scopes.add(`${scope.departmentId}/${scope.sourceKind}`);
   }
+  if (value.flowCoverage !== undefined && (!Array.isArray(value.flowCoverage) || value.flowCoverage.length > 200 || value.flowCoverage.some(item => !object(item)
+    || !ids.has(String(item.departmentId)) || !Array.isArray(item.ranges) || item.ranges.some(range => !object(range)
+      || !validLogisticsDate(range.start) || !validLogisticsDate(range.end) || range.start >= range.end)))) throw new Error("JD_LOGISTICS_INVALID_FLOW_COVERAGE");
   const notification = value.notification;
   if (notification !== undefined && (!object(notification) || notification.implemented !== true || typeof notification.enabled !== "boolean"
     || typeof notification.configured !== "boolean" || typeof notification.groupName !== "string" || notification.groupName.length > 100
@@ -145,6 +153,23 @@ export function planJdLogisticsNotifications(settings: JdLogisticsSettings, oper
     groupName: policy.groupName, robotName: policy.robotName, configDigest: policy.configDigest, departmentIds };
   return { ...frozen, policyHash: logisticsHash({ ...frozen, departments }) };
 }
+/** The flow days to export now. JD hands out a file directly only up to about
+ * 10,000 rows (9,966 worked, 10,083 did not), so the export must not grow with
+ * history: normally the last `rollingDays` days. When the days imported without
+ * a gap since `initialStartDate` end earlier, it starts there and is cut into
+ * even pieces, oldest first. An import replaces only its own days. Without
+ * `rollingDays` or coverage from the backend the whole range stays one export. */
+export function planFlowRanges(binding: Pick<JdLogisticsBinding, "initialStartDate" | "rollingDays">, coverage: ReadonlyArray<{ start: string; end: string }> | undefined, today: string) {
+  const first = binding.initialStartDate!, days = binding.rollingDays;
+  if (!days || !coverage) return [{ rangeStart: first, rangeEnd: today }];
+  let covered = first;
+  for (const range of [...coverage].sort((a, b) => a.start.localeCompare(b.start))) if (range.start <= covered && range.end > covered) covered = range.end;
+  const window = logisticsDayAfter(today, -days);
+  const start = [first, covered < window ? covered : window].sort().at(-1)!;
+  const span = (Date.parse(today) - Date.parse(start)) / 86_400_000, pieces = Math.ceil(span / days);
+  const edge = (index: number) => logisticsDayAfter(start, Math.floor(span * index / pieces));
+  return Array.from({ length: pieces }, (_, index) => ({ rangeStart: edge(index), rangeEnd: edge(index + 1) }));
+}
 export function selectJdLogisticsOperations(config: JdLogisticsConfig, settings: JdLogisticsSettings, stores: readonly JdStore[], now: Date, context: WorkflowCollectionDateContext = newCollectionDateContext()): JdLogisticsSelection[] {
   const today = collectionDay(now, context); const yesterday = logisticsDayAfter(today, -1);
   const selected = new Map<string, JdLogisticsSelection>();
@@ -158,31 +183,33 @@ export function selectJdLogisticsOperations(config: JdLogisticsConfig, settings:
     const store = stores.find(item => item.storeKey === b.collectorStoreKey && item.enabled);
     if (!store || !d.storeKeys.includes(store.storeKey)) throw new Error("JD_LOGISTICS_COLLECTOR_UNAVAILABLE");
     if (b.sourceKind === "shop_products" && b.warehouseCode) throw new Error("JD_LOGISTICS_PRODUCT_SCOPE_MUST_BE_COMPLETE");
-    let rangeStart = b.sourceKind === "inventory_snapshot" ? yesterday : today;
-    let rangeEnd = logisticsDayAfter(rangeStart);
+    const day = b.sourceKind === "inventory_snapshot" ? yesterday : today;
+    let ranges = [{ rangeStart: day, rangeEnd: logisticsDayAfter(day) }];
     if (b.sourceKind === "flow") {
       if (!b.initialStartDate || !b.maxSpanDays || b.initialStartDate > yesterday) throw new Error("JD_LOGISTICS_FLOW_RANGE_NOT_CONFIGURED");
-      rangeStart = b.initialStartDate; rangeEnd = today;
-      if ((Date.parse(rangeEnd) - Date.parse(rangeStart)) / 86_400_000 > b.maxSpanDays) throw new Error("JD_LOGISTICS_FLOW_RANGE_EXCEEDS_SOURCE_LIMIT");
+      ranges = planFlowRanges(b, settings.flowCoverage && (settings.flowCoverage.find(item => item.departmentId === d.id)?.ranges ?? []), today);
+      if (ranges.some(range => (Date.parse(range.rangeEnd) - Date.parse(range.rangeStart)) / 86_400_000 > b.maxSpanDays!)) throw new Error("JD_LOGISTICS_FLOW_RANGE_EXCEEDS_SOURCE_LIMIT");
     }
-    const scope = { sourceKind: b.sourceKind, departmentId: d.id, businessUnitCode: b.businessUnitCode, rangeStart, rangeEnd, warehouseCode: b.warehouseCode };
-    const key = logisticsHash(scope);
-    const sourceStatus = b.sourceKind === "shop_products" ? "enabled" : "source_default";
-    const policyHash = logisticsHash({ binding: b, sourceStatus, department: { id: d.id, businessUnitCode: d.businessUnitCode, storeKeys: [...d.storeKeys].sort(), logisticsEnabled: d.logisticsEnabled, capability: d.capabilities[b.sourceKind], revision: d.revision } });
-    const item: JdLogisticsSelection = { ...scope, operationId: key.slice(0, 32), collectorStoreKey: store.storeKey,
-      contractVersion: b.contractVersion, policyHash, storeIdentityHash: logisticsHash(store), sourceStatus,
-      initialScopeRevision: settings.scopeRevisions.find(r => r.departmentId === d.id && r.sourceKind === b.sourceKind)?.revision ?? 0 };
-    const previous = selected.get(key);
-    if (previous) {
-      // A shared business unit is one authoritative export. Conflicting collector
-      // choices require an explicit policy correction, never an automatic switch.
-      if (previous.collectorStoreKey !== item.collectorStoreKey || previous.policyHash !== item.policyHash) throw new Error("JD_LOGISTICS_AMBIGUOUS_SHARED_COLLECTOR");
-      continue;
+    for (const { rangeStart, rangeEnd } of ranges) {
+      const scope = { sourceKind: b.sourceKind, departmentId: d.id, businessUnitCode: b.businessUnitCode, rangeStart, rangeEnd, warehouseCode: b.warehouseCode };
+      const key = logisticsHash(scope);
+      const sourceStatus = b.sourceKind === "shop_products" ? "enabled" : "source_default";
+      const policyHash = logisticsHash({ binding: b, sourceStatus, department: { id: d.id, businessUnitCode: d.businessUnitCode, storeKeys: [...d.storeKeys].sort(), logisticsEnabled: d.logisticsEnabled, capability: d.capabilities[b.sourceKind], revision: d.revision } });
+      const item: JdLogisticsSelection = { ...scope, operationId: key.slice(0, 32), collectorStoreKey: store.storeKey,
+        contractVersion: b.contractVersion, policyHash, storeIdentityHash: logisticsHash(store), sourceStatus,
+        initialScopeRevision: settings.scopeRevisions.find(r => r.departmentId === d.id && r.sourceKind === b.sourceKind)?.revision ?? 0 };
+      const previous = selected.get(key);
+      if (previous) {
+        // A shared business unit is one authoritative export. Conflicting collector
+        // choices require an explicit policy correction, never an automatic switch.
+        if (previous.collectorStoreKey !== item.collectorStoreKey || previous.policyHash !== item.policyHash) throw new Error("JD_LOGISTICS_AMBIGUOUS_SHARED_COLLECTOR");
+        continue;
+      }
+      if ([...selected.values()].some(existing => existing.departmentId === item.departmentId && existing.sourceKind === item.sourceKind
+        && existing.rangeStart < item.rangeEnd && item.rangeStart < existing.rangeEnd && (!existing.warehouseCode || !item.warehouseCode))) throw new Error("JD_LOGISTICS_OVERLAPPING_SOURCE_SCOPES");
+      selected.set(key, item);
     }
-    if ([...selected.values()].some(existing => existing.departmentId === item.departmentId && existing.sourceKind === item.sourceKind
-      && (!existing.warehouseCode || !item.warehouseCode))) throw new Error("JD_LOGISTICS_OVERLAPPING_SOURCE_SCOPES");
-    selected.set(key, item);
   }
   return [...selected.values()].sort((a, b) => a.businessUnitCode.localeCompare(b.businessUnitCode) || jdLogisticsSources.indexOf(a.sourceKind) - jdLogisticsSources.indexOf(b.sourceKind)
-    || a.warehouseCode.localeCompare(b.warehouseCode));
+    || a.rangeStart.localeCompare(b.rangeStart) || a.warehouseCode.localeCompare(b.warehouseCode));
 }

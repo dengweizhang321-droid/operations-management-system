@@ -5,7 +5,7 @@ import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
 import { jdSelfOperatedAutoimportRoute, jdSelfOperatedAutoimportTaskHeader } from "./jd-self-operated-runner";
 import { jdLogisticsAutoimportRoute, jdLogisticsAutoimportAccountKeyHeader, jdLogisticsAutoimportAttemptIdHeader, jdLogisticsAutoimportChainHeader,
-  jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
+  jdLogisticsAutoimportRefreshSourcesHeader, jdLogisticsAutoimportCompletedSourcesHeader, jdLogisticsAutoimportLogicalRunIdHeader, jdLogisticsAutoimportPlanDateHeader, jdLogisticsAutoimportRuleKeyHeader,
   jdLogisticsAutoimportSourcesHeader, type AutoimportJdLogisticsTask } from "./jd-logistics-runner";
 import { jdPromotionAutoimportRoute, jdPromotionAutoimportAccountKeyHeader, jdPromotionAutoimportAttemptIdHeader, jdPromotionAutoimportChainHeader,
   jdPromotionAutoimportCompletedSourcesHeader, jdPromotionAutoimportLogicalRunIdHeader, jdPromotionAutoimportPlanDateHeader, jdPromotionAutoimportRuleKeyHeader,
@@ -155,6 +155,7 @@ export const CHAIN_ROUTES: Record<string, {
         [jdLogisticsAutoimportAccountKeyHeader]: logisticsTask.accountKey, [jdLogisticsAutoimportPlanDateHeader]: logisticsTask.planDate,
         [jdLogisticsAutoimportSourcesHeader]: logisticsTask.sources.join(","),
         [jdLogisticsAutoimportCompletedSourcesHeader]: logisticsTask.completedSources.join(","),
+        [jdLogisticsAutoimportRefreshSourcesHeader]: (logisticsTask.refreshSources ?? []).join(","),
       };
     },
   },

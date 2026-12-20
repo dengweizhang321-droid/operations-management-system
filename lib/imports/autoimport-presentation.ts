@@ -152,6 +152,15 @@ export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback: Re
   return { bucket: "not_due", label: "状态待核实", tone: "neutral" };
 }
 
+/** The 历史补采 task fills a few days per hour by design; days still missing are its
+ * remaining work, not a failure. A day that really failed carries its own code. */
+export function isHistoryBackfillOngoing(run: { triggerSource: string; overallStatus: string; finalOutcome?: string | null; lastErrorClass?: string }): boolean {
+  return run.triggerSource === "backfill" && run.overallStatus === "finished" && run.finalOutcome === "partial"
+    && /_HISTORY_GAP_REMAINING$/.test(run.lastErrorClass ?? "");
+}
+
+export const HISTORY_BACKFILL_STATUS: AutoimportVisualStatus = { bucket: "active", label: "补缺中", tone: "pending" };
+
 export function classifyLogicalRunStatus(
   overallStatus: string,
   finalOutcome?: string | null,

@@ -538,7 +538,20 @@ async function reacquireRecord(api: APIRequestContext, batch: DirectBatchAudit) 
   return record;
 }
 
-async function boundedDownload(url: string, request: typeof fetch = fetch) {
+/** A dropped connection (`fetch failed`, `terminated`) is a TypeError. Downloading
+ * the finished file again changes nothing at Tmall, so it is repeated at once, up to
+ * three times, instead of an hour later. An answer, a timeout or a wrong file is not. */
+export async function downloadTmallProductWorkbook(url: string, request: typeof fetch = fetch,
+  wait: (milliseconds: number) => Promise<void> = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await boundedDownload(url, request); } catch (error) {
+      if (!(error instanceof TypeError) || attempt >= 3) throw error;
+      await wait(2_000 * 2 ** attempt);
+    }
+  }
+}
+
+async function boundedDownload(url: string, request: typeof fetch) {
   const response = await request(url, { redirect: "follow", signal: AbortSignal.timeout(180_000) });
   if (!response.ok || !response.body) throw new Error(`天猫商品 XLSX 下载失败（HTTP ${response.status}）`);
   const declared = Number(response.headers.get("content-length") ?? 0);
@@ -781,7 +794,7 @@ export async function runTmallDirectProductMasterStage(options: {
       }
       const exists = await stat(targetPath).then(() => true).catch(() => false);
       if (!exists) {
-        const bytes = await boundedDownload(assertTmallProductDownloadUrl(record.reportUrl), options.downloadRequest);
+        const bytes = await downloadTmallProductWorkbook(assertTmallProductDownloadUrl(record.reportUrl), options.downloadRequest);
         await writeFile(targetPath, bytes, { flag: "wx" });
       }
       saved.file = await inspectBatchFile({

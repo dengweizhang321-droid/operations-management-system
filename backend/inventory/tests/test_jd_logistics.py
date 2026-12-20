@@ -89,6 +89,23 @@ class JdLogisticsTests(TestCase):
         service.import_payload(payload([flow("D", day="2026-10-02")], rangeStart="2026-10-02", rangeEnd="2026-10-04", expectedScopeRevision=1), ACTOR)
         self.assertEqual(set(JdLogisticsFact.objects.values_list("goods_code", flat=True)), {"A", "D"})
 
+    def test_flow_coverage_merges_touching_days_and_ignores_one_warehouse(self):
+        service.import_payload(payload(), ACTOR)
+        service.import_payload(payload([flow(day="2026-10-04")], rangeStart="2026-10-04", rangeEnd="2026-10-05", expectedScopeRevision=1), ACTOR)
+        service.import_payload(payload([flow(day="2026-10-06")], rangeStart="2026-10-06", rangeEnd="2026-10-07", warehouseCode="W01", expectedScopeRevision=2), ACTOR)
+        service.import_payload(payload([flow(day="2026-10-08")], rangeStart="2026-10-08", rangeEnd="2026-10-09", expectedScopeRevision=3), ACTOR)
+        self.assertEqual(service.options()["flowCoverage"], [{"departmentId": "dept-one", "ranges": [
+            {"start": "2026-10-01", "end": "2026-10-05"}, {"start": "2026-10-08", "end": "2026-10-09"}]}])
+        self.assertEqual(JdLogisticsFact.objects.filter(business_date__lt="2026-10-04").count(), 1)
+
+    def test_settings_list_only_this_sources_own_kinds(self):
+        service.import_payload(payload(), ACTOR)
+        department = JdLogisticsDepartment.objects.create(id="jd-selfop-test", name="合成自营", business_unit_code="jd-selfop-test")
+        # 2026-12-20: the first self-operated order and reconciliation imports stopped every collection here.
+        for kind in ("self_operated", "self_operated_po", "self_operated_recon", "self_operated_future"):
+            JdLogisticsScope.objects.create(id=f"scope-{kind}", department=department, source_kind=kind, revision=1)
+        self.assertEqual([(row["departmentId"], row["sourceKind"]) for row in service.options()["scopeRevisions"]], [("dept-one", "flow")])
+
     def test_same_content_different_range_is_new_scope_import(self):
         service.import_payload(payload(), ACTOR)
         second = service.import_payload(payload(rangeEnd="2026-10-05", expectedScopeRevision=1), ACTOR)
