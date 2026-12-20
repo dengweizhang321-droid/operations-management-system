@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -75,5 +75,25 @@ test("prompts, trial and rerecognize write only through the maintenance path", a
       await runMarketReviewMaintenance([...argv, "--apply"], request, directory);
     }
     assert.deepEqual(sent, ["save_subcategory_settings", "create_prompt", "activate_prompt", "rollback_prompt", "trial_prompt", "reject_reviews"]);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a trial stops after three failures in a row and keeps the reason in its receipt", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "market-maintenance-"));
+  let calls = 0;
+  const items = Array.from({ length: 10 }, (_, index) => ({ id: `r${index}`, version: 1, skuCode: String(index), productName: "n", brand: "b",
+    sourceImageUrl: "https://img10.360buyimg.com/a.jpg", imageContentSha256: String(index), status: "review_pending", reviewedBy: "", aiSegment: "其他",
+    reviewedSegment: "", reviewedPriceType: "", reviewedImagePriceCents: null }));
+  const request = (async (_target: string, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json({ items, itemPagination: { pageCount: 1 } });
+    calls += 1;
+    return Response.json({ error: "限流" }, { status: 503 });
+  }) as typeof fetch;
+  try {
+    await assert.rejects(runMarketReviewMaintenance(["trial", "--category", "商用净水设备", "--model", "m", "--apply"], request, directory), /连续 3 次试跑失败.*限流/);
+    assert.equal(calls, 3);
+    const [name] = await readdir(directory);
+    const saved = JSON.parse(await readFile(path.join(directory, name!), "utf8")) as { pages: Array<{ changed: boolean; after: { failure: string } }> };
+    assert.deepEqual(saved.pages.map((page) => [page.changed, page.after.failure]), Array(3).fill([false, "限流"]));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

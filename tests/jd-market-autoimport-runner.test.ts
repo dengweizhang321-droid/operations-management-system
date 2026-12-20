@@ -353,3 +353,12 @@ test("京东市场榜单自动导入：默认会话在首次导航前调用 inst
   assert.ok(captureIndex >= 0 && firstGotoIndex >= 0 && captureIndex < firstGotoIndex,
     "installRequestCapture must run before the first page.goto, matching the legacy n8n path's own order");
 });
+
+// Found on the live page 2026-12-20: it keeps the previous category's date, so the wanted day's answer
+// arrives while the category is being chosen. A window opened later loses six of seven categories.
+test("the image window opens before the category is chosen", async () => {
+  const runner = await readFile(new URL("../tools/autoimport/jd-market-runner.ts", import.meta.url), "utf8");
+  const body = runner.slice(runner.indexOf("async function runOneCategory"));
+  assert.equal(body.match(/const since = Date\.now\(\);/g)?.length, 1);
+  assert.ok(body.indexOf("const since = Date.now();") < body.indexOf("await selectRankingIdentity("));
+});

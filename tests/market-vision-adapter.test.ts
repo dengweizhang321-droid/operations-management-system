@@ -12,9 +12,10 @@ const model = {
 };
 const image = { kind: "image", source: "imgzone", url: "https://img10.360buyimg.com/synthetic.jpg", mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]), base64: "AQID", optimizedForModel: true };
 let imageError = false;
+let trial = false;
 const globals = globalThis as typeof globalThis & { __marketVisionAdapter?: { model: typeof model; image: typeof image; load: (input: Record<string, unknown>) => Promise<typeof image> } };
 globals.__marketVisionAdapter = { model, image, load: async (input) => {
-  assert.equal(input.imageContentSha256, "a".repeat(64));
+  assert.equal(input.imageContentSha256, trial ? undefined : "a".repeat(64));
   if (imageError) { await new Promise((resolve) => setTimeout(resolve, 10)); throw new Error("图片身份已变化"); }
   return image;
 } };
@@ -29,6 +30,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 const { runVisionAnnotation, probeVisionModelConnection, visionAnnotationTiming } = await import("../lib/market/annotation-model");
+const { runPromptTrial } = await import("../lib/market/prompt-trial");
 const prediction = { segment: "A", image_price_yuan: 99.5, price_type: "标准售价", price_low_yuan: null, price_high_yuan: null, confidence: 0.95, reason: "清晰标价" };
 const input = { principal: { email: "owner@example.test", displayName: "Owner", role: "operator" as const, scope: null }, jobId: "server-job-1", modelId: model.id, promptBody: "synthetic classification rules", segments: ["A", "B"], skuCode: "synthetic", productName: "synthetic", brand: "test", imageUrl: image.url, imageContentSha256: "a".repeat(64) };
 let requests: Array<{ url: string; init: RequestInit; body: Record<string, unknown> }> = [];
@@ -304,4 +306,18 @@ test("Anthropic uses one forced structured tool and rejects truncation or ambigu
     assert.deepEqual(requests[0].body.tool_choice, { type: "tool", name: "submit_market_sku_annotation" });
     assert.equal(requests[0].body.thinking, undefined);
   }
+});
+
+test("a prompt trial sends its own task identity and reports the real, sanitized failure", async () => {
+  trial = true;
+  try {
+    const command = { modelId: model.id, promptBody: "unsaved rules", segments: ["A", "B"], skuCode: "1", productName: "n", brand: "", imageUrl: image.url };
+    setup();
+    assert.equal((await runPromptTrial(input.principal, command)).result.segment, "A");
+    assert.equal(requests.length, 1);
+    assert.match(new Headers(requests[0].init.headers).get("x-opencode-session")!, /^[a-f0-9]{64}$/);
+    setup({ error: { message: "quota used up Bearer private-secret" } }, 429);
+    await assert.rejects(runPromptTrial(input.principal, command), (error: Error & { status?: number }) =>
+      error.status === 503 && /状态码 429/.test(error.message) && !error.message.includes("private-secret"));
+  } finally { trial = false; }
 });
