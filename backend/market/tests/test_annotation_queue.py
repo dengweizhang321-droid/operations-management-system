@@ -348,3 +348,16 @@ class AnnotationQueueConcurrencyTests(QueueFixtures, TransactionTestCase):
         claimed = [result["task"]["itemId"] for result in results if result["task"]]
         self.assertEqual(len(set(claimed)), 4)
         self.assertEqual(MarketAnnotationItem.objects.filter(job_id=job.id, status="claimed").count(), 4)
+
+
+class NoPriceEvidenceTests(QueueFixtures, TestCase):
+    def test_a_doubtful_subcategory_does_not_reject_a_sure_no_price(self):
+        job = self.job("no-price")
+        self.item(job, "sure")
+        result = {**RESULT, "imagePriceCents": None, "priceType": "明确无标价", "confidenceBps": 8600}
+        task = self.claim(job)["task"]
+        with self.assertRaises(MarketApiError):
+            self.complete(task, result={**result, "reason": "看不清"})
+        self.complete(task, result={**result, "reason": "主图是台式开水器。图上没有售价。"})
+        item = MarketAnnotationItem.objects.get(pk="sure")
+        self.assertEqual((item.ai_price_type, item.ai_confidence_bps, item.status), ("明确无标价", 8600, "review_pending"))

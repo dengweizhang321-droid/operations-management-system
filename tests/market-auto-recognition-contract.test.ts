@@ -51,3 +51,9 @@ test("annotation view offers a per-category toggle and model select that only ad
   assert.match(view, /type="checkbox"[^>]*disabled=\{!isAdmin/);
   assert.match(view, /aria-label=\{`\$\{target\} 自动识别视觉模型`\}[^>]*disabled=\{!isAdmin/);
 });
+
+test("a validation run calls the model with its own task identity", async () => {
+  // The provider refuses a call without one, so every sample of the run would fail.
+  const route = await read("app/api/market/annotations/route.ts");
+  assert.match(route, /runVisionAnnotation\(\{ \.\.\.task, principal, jobId: `validation\/\$\{runId\}` \}\)/);
+});

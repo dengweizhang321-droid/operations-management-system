@@ -5,8 +5,12 @@ import { JD_SELF_OPERATED_MAX_FILE_BYTES, parseJdSelfOperatedWorkbook } from "@/
 
 const MAX_UPLOAD_BYTES = JD_SELF_OPERATED_MAX_FILE_BYTES + 1024 * 1024;
 const MAX_PAYLOAD_BYTES = 30 * 1024 * 1024;
-const operations = new Set(["monitor", "trend", "batches"]);
-const queryKeys = new Set(["operation", "departmentId", "shopName", "warehouseName", "category", "networkType", "q", "goodsCode", "batchId", "view", "sort", "healthState", "page", "pageSize"]);
+const operations = new Set(["monitor", "trend", "batches", "purchase_orders", "reconciliation"]);
+const queryKeys = new Set([
+  "operation", "departmentId", "shopName", "warehouseName", "category", "networkType",
+  "q", "goodsCode", "batchId", "view", "sort", "healthState", "page", "pageSize",
+  "orderStatus", "dcName", "diffOnly", "rootType", "settlementState", "confirmStatus", "verifyStatus",
+]);
 function fail(message: string): never { throw new PublicApiError(400, "invalid_request", message); }
 const tooLarge = () => new PublicApiError(413, "payload_too_large", "请求超过安全上限");
 
@@ -50,8 +54,17 @@ async function handle(request: Request) {
     if (method !== "GET") {
       const contentType = request.headers.get("content-type") ?? "", bytes = await boundedBody(request);
       if (method === "POST") {
-        if (!contentType.startsWith("multipart/form-data;")) throw new PublicApiError(415, "unsupported_media_type", "导入须使用文件表单");
-        payload = await importPayload(request, bytes, contentType);
+        if (contentType.startsWith("multipart/form-data;")) {
+          payload = await importPayload(request, bytes, contentType);
+        } else if (contentType.includes("application/json")) {
+          try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { fail("JSON请求格式无效"); }
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) fail("请求体须为JSON对象");
+          if (payload.operation !== "import_purchase_orders" && payload.operation !== "import_reconciliation") {
+            fail("不支持的京东自营 JSON 导入操作");
+          }
+        } else {
+          throw new PublicApiError(415, "unsupported_media_type", "导入须使用文件表单或自营明细 JSON");
+        }
       } else {
         try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { fail("JSON请求格式无效"); }
         if (!payload || typeof payload !== "object" || Array.isArray(payload)) fail("请求体须为JSON对象");

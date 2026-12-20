@@ -117,13 +117,14 @@ const RANKING_API_PATH = "/api/lowcode/industryTop/indProductRank/productRank.aj
 
 /**
  * Category ids and days a ranking request names, whatever its field names are: startDate and endDate
- * when present, otherwise every date in the request. Values are only compared, never logged or stored.
+ * when present, otherwise every date in the request. The page also sends compareStartDate and
+ * compareEndDate, the day it compares with; those never count. Values are only compared, never logged or stored.
  */
 export function rankingRequestIdentity(url: string, postData: string) {
   const source = `${decodeURIComponent(new URL(url).search.replace(/\+/g, " "))}\n${/%[0-9a-f]{2}/i.test(postData) ? decodeURIComponent(postData.replace(/\+/g, " ")) : postData}`;
   const day = (value: string) => value.length === 8 ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6)}` : value;
   const pattern = "20\\d{2}-?[01]\\d-?[0-3]\\d";
-  const named = [...source.matchAll(new RegExp(`(?:startDate|endDate)\\W{1,6}(${pattern})(?!\\d)`, "gi"))].map((match) => day(match[1]!));
+  const named = [...source.matchAll(new RegExp(`(?<![a-z])(?:startDate|endDate)\\W{1,6}(${pattern})(?!\\d)`, "gi"))].map((match) => day(match[1]!));
   const dates = named.length ? named : [...source.matchAll(new RegExp(`(?<!\\d)${pattern}(?!\\d)`, "g"))].map((match) => day(match[0]));
   return { dates: [...new Set(dates)], ids: [...new Set(source.match(/(?<!\d)\d{3,9}(?!\d)/g) ?? [])] };
 }

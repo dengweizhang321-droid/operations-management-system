@@ -142,6 +142,11 @@ def _trusted_review(item, job, event):
         and data.get("reviewDigest") == _review_digest(item, job.prompt_version_id))
 
 
+def no_price_is_proven(reason, confidence_bps):
+    """Same rule as `noPriceIsProven` in lib/market/annotation-types.ts."""
+    return bool(reason) and ((confidence_bps or 0) >= 9000 or "没有售价" in reason or "没有具体售价" in reason)
+
+
 def _clear_no_price(item, job, prompt, model_id, executor, local_model_name,
                     annotation, gold, event):
     if not item or not job or not item.reviewed_at or job.prompt_version_id != prompt.id:
@@ -285,8 +290,8 @@ def previous_image_result(item, prompt, fixed_segment, *, source_id=""):
     result = _SavedResult(source)
     if not fixed_segment and result.ai_segment not in prompt.segments_json:
         return None
-    if not result.ai_price_type or (result.ai_price_type == "明确无标价" and (
-            not result.ai_reason or (result.ai_confidence_bps or 0) < 9000)):
+    if not result.ai_price_type or (result.ai_price_type == "明确无标价"
+            and not no_price_is_proven(result.ai_reason, result.ai_confidence_bps)):
         return None
     cache = MarketImageCache.objects.filter(content_sha256=source.image_content_sha256, status="ready").order_by("source_url").first()
     return (source, cache, result) if cache else None

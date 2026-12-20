@@ -50,5 +50,8 @@ test("clear no-price is distinct from uncertainty and never zero", () => {
   assert.equal(parseVisionAnnotation({ ...prediction, price_type: "无法判断", confidence: 0.2 }, ["A"]).priceType, "无法判断");
   assert.equal(parseVisionAnnotation({ ...prediction, price_type: "无法判断", image_price_yuan: 0 }, ["A"]).imagePriceCents, null);
   for (const unsure of [{ confidence: 0.5 }, { reason: "" }]) assert.equal(parseVisionAnnotation({ ...prediction, ...unsure }, ["A"]).priceType, "无法判断");
+  // A doubtful subcategory does not hide a sure "no price" (19 of 140 trial images, 2026-12-20).
+  const doubtful = parseVisionAnnotation({ ...prediction, confidence: 0.86, reason: "主图是台式开水器。图上没有售价。" }, ["A"]);
+  assert.deepEqual([doubtful.priceType, doubtful.confidenceBps], ["明确无标价", 8600]);
   for (const bad of [{ image_price_yuan: 0 }]) assert.throws(() => parseVisionAnnotation({ ...prediction, ...bad }, ["A"]), /充分证据/);
 });

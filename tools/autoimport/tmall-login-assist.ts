@@ -4,6 +4,7 @@ import path from "node:path";
 import { closeChromeBrowser, listChromeTargets, readChromeUserAgent } from "../../lib/jackyun/cdp-client";
 import { writeJsonAtomic } from "../../lib/jackyun/json-file";
 import type { TmallStore } from "../../lib/netshop/tmall-store-registry";
+import { hasChromeWindow, tmallLoginWindowOpenCode } from "../tmall-login-window";
 
 /** After a Tmall task stops at a login that a person has to clear, opens that
  * store's own browser window and, once the person is signed in, closes it and
@@ -18,6 +19,10 @@ type Request = {
   surface: "seller" | "alimama";
   phase: "requested" | "open" | "done";
   requestedAt: string; openedAt?: string; signedInTicks?: number;
+  /** Consecutive passes that found Chrome running without any page. */
+  emptyTicks?: number;
+  /** Opened by a person, not by this module: never closed while it has pages. */
+  foreign?: true;
   /** Automatic continuations already used by this task. */
   resumes: number;
 };
@@ -51,6 +56,19 @@ export async function requestTmallLoginAssist(root: string, input: {
     surface: input.surface, phase: "requested", requestedAt: (input.now ?? new Date()).toISOString(), resumes } satisfies Request);
 }
 
+/** A task met a window that is still open: that window now continues the task.
+ * The purpose of one a person opened is unknown, so there closing it is the
+ * signal, as with Alimama. */
+async function continueAfterOpenWindow(root: string, input: { storeKey: string; planDate: string; logicalRunId: string }) {
+  const file = requestFile(root, input.storeKey), previous = await read(file), now = new Date().toISOString();
+  const open: Request = previous && previous.phase !== "done" ? previous
+    : { version: 1, storeKey: input.storeKey, planDate: input.planDate, logicalRunId: null, surface: "alimama", phase: "open", requestedAt: now, openedAt: now, resumes: 0, foreign: true };
+  if (open.logicalRunId && open.logicalRunId !== input.logicalRunId && open.planDate === input.planDate) return; // An earlier task of today already waits for it.
+  await mkdir(directory(root), { recursive: true });
+  await writeJsonAtomic(file, { ...open, planDate: input.planDate, logicalRunId: input.logicalRunId,
+    resumes: previous?.logicalRunId === input.logicalRunId ? previous.resumes : 0 } satisfies Request);
+}
+
 type ReportedEvent = { kind: string; source?: string; status?: string; outcome?: string; errorClass?: string };
 /** Leaves a request once the backend has accepted a needs_human final that a sign-in can clear. */
 export function withTmallLoginAssist<Event extends ReportedEvent>(
@@ -60,6 +78,10 @@ export function withTmallLoginAssist<Event extends ReportedEvent>(
   return async event => {
     await report(event);
     if (event.kind === "source" && event.source && event.status === "failed") failed.add(event.source);
+    if (event.kind === "final" && event.outcome === "needs_human" && event.errorClass === tmallLoginWindowOpenCode) {
+      await continueAfterOpenWindow(root, { storeKey: task.accountKey, planDate: task.planDate, logicalRunId: task.logicalRunId }).catch(() => undefined);
+      return;
+    }
     if (event.kind !== "final" || event.outcome !== "needs_human" || !assistedCodes.has(event.errorClass ?? "")) return;
     await requestTmallLoginAssist(root, { storeKey: task.accountKey, planDate: task.planDate, logicalRunId: task.logicalRunId,
       // Product data needs the seller login; promotion alone failing means Alimama asked for its own.
@@ -71,6 +93,8 @@ type AssistDependencies = {
   root: string; stores: readonly TmallStore[];
   openWindow: (store: TmallStore) => Promise<unknown>;
   requeue: (logicalRunId: string) => Promise<"queued" | "refused">;
+  /** The store's task thread has not finished its own cleanup yet. */
+  taskRunning?: (storeKey: string) => boolean;
   log?: (message: string) => void; now?: () => Date;
   listTargets?: (port: number) => Promise<Array<{ type?: string; url?: string }>>;
   userAgent?: (port: number) => Promise<string>; closeWindow?: (port: number) => Promise<unknown>;
@@ -83,6 +107,8 @@ async function advance(request: Request, store: TmallStore, deps: AssistDependen
   const now = deps.now?.() ?? new Date(), port = store.browser.debugPort;
   const targets = await (deps.listTargets ?? listChromeTargets)(port).catch(() => null);
   const close = () => (deps.closeWindow ?? closeChromeBrowser)(port);
+  const agent = () => (deps.userAgent ?? readChromeUserAgent)(port).catch(() => null);
+  const empty = targets !== null && !hasChromeWindow(targets);
   const finish = async (why: string, resume: boolean): Promise<Request> => {
     deps.log?.(`[autoimport] tmall login window done store=${store.storeKey} result=${why}`);
     if (!resume || !request.logicalRunId) return { ...request, phase: "done" };
@@ -96,25 +122,44 @@ async function advance(request: Request, store: TmallStore, deps: AssistDependen
 
   if (request.phase === "requested") {
     if (expired) return finish("expired", false);
+    // The thread that asked for the window still closes its own browser; a window opened before that would be in its way.
+    if (deps.taskRunning?.(store.storeKey)) return request;
     if (targets) {
       // Still the task's own headless browser closing, or a window the person opened already.
-      if (/HeadlessChrome/i.test(await (deps.userAgent ?? readChromeUserAgent)(port).catch(() => "HeadlessChrome"))) {
+      if (/HeadlessChrome/i.test(await agent() ?? "HeadlessChrome")) {
         return now.getTime() - Date.parse(request.requestedAt) > launchPatienceMs ? finish("browser_busy", false) : request;
+      }
+      // Chrome left over without a window would keep the new one from opening.
+      if (empty) {
+        if (!request.emptyTicks) return { ...request, emptyTicks: 1 };
+        await close();
+        await deps.openWindow(store);
       }
     } else await deps.openWindow(store);
     deps.log?.(`[autoimport] tmall login window opened store=${store.storeKey} surface=${request.surface}`);
-    return { ...request, phase: "open", openedAt: now.toISOString(), signedInTicks: 0 };
+    return { ...request, phase: "open", openedAt: now.toISOString(), signedInTicks: 0, emptyTicks: 0 };
   }
 
-  if (!targets) {
-    // Closed by the person. Having seen the login, or with Alimama, that means "done"; otherwise it means "not now".
-    return finish("window_closed", (request.surface === "alimama" || (request.signedInTicks ?? 0) > 0) && request.resumes < maxAutomaticResumes);
+  // Closed by the person. Having seen the login, or with Alimama, that means "done"; otherwise it means "not now".
+  const closedByPerson = () => finish("window_closed", (request.surface === "alimama" || (request.signedInTicks ?? 0) > 0) && request.resumes < maxAutomaticResumes);
+  if (!targets) return closedByPerson();
+  const userAgent = await agent();
+  if (userAgent === null) return request; // Starting or quitting; the next pass knows.
+  // The window is gone and the task, queued again by hand, already runs its own browser.
+  if (/HeadlessChrome/i.test(userAgent)) return finish("task_running", false);
+  if (expired) { if (!request.foreign || empty) await close(); return finish("expired", false); }
+  const settling = now.getTime() - Date.parse(request.openedAt ?? request.requestedAt) < settleMs;
+  if (empty) {
+    // Chrome outlives its last window on macOS. Twice in a row and not while starting, then it is closed properly.
+    if (settling || !request.emptyTicks) return request.emptyTicks ? request : { ...request, emptyTicks: 1 };
+    await close();
+    return closedByPerson();
   }
-  if (expired) { await close(); return finish("expired", false); }
-  if (request.surface === "alimama" || now.getTime() - Date.parse(request.openedAt ?? request.requestedAt) < settleMs) return request;
+  if (request.emptyTicks) request = { ...request, emptyTicks: 0 };
+  if (request.surface === "alimama" || settling) return request;
   // A seller page is also shown for a moment before the jump to the login page, hence two ticks in a row.
   const signedInTicks = targets.some(target => target.type === "page" && inSeller(target.url)) ? (request.signedInTicks ?? 0) + 1 : 0;
-  if (signedInTicks < 2) return { ...request, signedInTicks };
+  if (signedInTicks < 2) return signedInTicks === (request.signedInTicks ?? 0) ? request : { ...request, signedInTicks };
   await close();
   return finish("signed_in", request.resumes < maxAutomaticResumes);
 }

@@ -5,7 +5,9 @@ import { requestJson, type RequestJsonInit } from "@/lib/http/api-client";
 import { jdInventoryHealthLabels, jdInventoryHealthStates, type JdInventoryHealthFilter } from "@/lib/inventory/jd-logistics-contract";
 import {
   JD_SELF_OPERATED_PATH, JD_SELF_OPERATED_REPORT_URL, jdSelfOperatedMatrixMetrics, jdSelfOperatedQuantityLabels, jdSelfOperatedSorts,
-  type JdSelfOperatedBatch, type JdSelfOperatedItem, type JdSelfOperatedMatrixMetric, type JdSelfOperatedMetrics, type JdSelfOperatedNetwork, type JdSelfOperatedMonitor, type JdSelfOperatedSort, type JdSelfOperatedTrend, type JdSelfOperatedView as ViewMode,
+  type JdSelfOperatedBatch, type JdSelfOperatedItem, type JdSelfOperatedMatrixMetric, type JdSelfOperatedMetrics, type JdSelfOperatedNetwork,
+  type JdSelfOperatedMonitor, type JdSelfOperatedSort, type JdSelfOperatedTrend, type JdSelfOperatedView as ViewMode,
+  type JdSelfOperatedPurchaseOrdersResponse, type JdSelfOperatedReconciliationResponse,
 } from "@/lib/inventory/jd-self-operated-contract";
 import { InventoryKpiCard } from "./module-view-business-ui";
 import { addIsoDays, shanghaiIsoToday, type CurrentUser } from "./module-view-shared";
@@ -24,6 +26,11 @@ const matrixKeys = Object.keys(jdSelfOperatedMatrixMetrics) as JdSelfOperatedMat
 const networkLabel = (value: string) => value.replace(/^自营/, "") || "未标明类型";
 
 const count = (value: number | null | undefined) => value == null ? "—" : value.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
+const money = (cents: number | null | undefined, signed = false) => {
+  if (cents == null) return "—";
+  const prefix = signed && cents > 0 ? "+" : cents < 0 ? "-" : "";
+  return `${prefix}¥${(Math.abs(cents) / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+};
 const days = (value: number | null | undefined) => value == null ? "—" : `${count(value)} 天`;
 const rate = (value: number | null) => value == null ? "—" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)}%`;
 const trendClass = (value: number | null) => value == null || value === 0 ? "" : value > 0 ? "jd-selfop-up" : "jd-selfop-down";
@@ -146,7 +153,237 @@ function ImportDialog({ open, canImport, departmentId, onClose, onImported }: { 
   </Dialog>;
 }
 
+type SelfOperatedSection = "inventory" | "purchase_orders" | "reconciliation";
+
+function PurchaseOrdersPanel({ departmentId, refresh }: { departmentId: string; refresh: number }) {
+  const [orderStatus, setOrderStatus] = useState("");
+  const [dcName, setDcName] = useState("");
+  const [diffOnly, setDiffOnly] = useState(false);
+  const [q, setQ] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<JdSelfOperatedPurchaseOrdersResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ operation: "purchase_orders", page: String(page), pageSize: "25" });
+    if (departmentId) query.set("departmentId", departmentId);
+    if (orderStatus) query.set("orderStatus", orderStatus);
+    if (dcName) query.set("dcName", dcName);
+    if (diffOnly) query.set("diffOnly", "1");
+    if (q) query.set("q", q);
+    setLoading(true);
+    setError("");
+    selfOperatedJson<JdSelfOperatedPurchaseOrdersResponse>(query, { signal: controller.signal })
+      .then((res) => { if (!controller.signal.aborted) setData(res); })
+      .catch((err) => { if (!controller.signal.aborted) setError(message(err, "自营采购订单明细读取失败")); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [departmentId, orderStatus, dcName, diffOnly, q, page, refresh]);
+
+  const choices = (values: string[], all: string) => [{ value: "", label: all }, ...values.map((v) => ({ value: v, label: v }))];
+  if (error) return <section className="inventory-feedback inventory-feedback-error" role="alert"><div><strong>读取失败</strong><p>{error}</p></div></section>;
+  if (!data && loading) return <section className="panel data-state" role="status">正在读取自营采购订单明细…</section>;
+  if (data && !data.hasData) {
+    return <section className="panel data-state"><strong>还没有自营采购订单明细数据</strong><p>自动化中心「京东自营」任务每日采集 VC《采购订单明细导出（非图书）》后将自动展示。</p></section>;
+  }
+  if (!data) return null;
+  const s = data.summary;
+  return <>
+    <section className="panel jd-logistics-filters jd-selfop-filters" aria-label="采购订单筛选">
+      <label><span>订单状态</span><SearchableSelect ariaLabel="订单状态" value={orderStatus} options={choices(data.options.statuses, "全部状态")} onChange={(v) => { setOrderStatus(v); setPage(1); }} /></label>
+      <label><span>配送中心</span><SearchableSelect ariaLabel="配送中心" value={dcName} options={choices(data.options.dcs, "全部配送中心")} onChange={(v) => { setDcName(v); setPage(1); }} /></label>
+      <label style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 18 }}>
+        <input type="checkbox" checked={diffOnly} onChange={(e) => { setDiffOnly(e.target.checked); setPage(1); }} />
+        <span>仅看实收差异（实收 &lt; 采购）</span>
+      </label>
+      <form onSubmit={(e) => { e.preventDefault(); setQ(searchInput.trim()); setPage(1); }}>
+        <label><span>单号/SKU/商品搜索，Enter 确认</span><input type="search" maxLength={100} placeholder="采购单号、商品编号、名称或货号" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} /></label>
+      </form>
+    </section>
+    <section className="inventory-kpi-grid jd-selfop-kpis" aria-busy={loading}>
+      <InventoryKpiCard label="采购单数" value={count(s.poCount)} note={`共 ${count(s.lineCount)} 条商品明细行（按单×SKU）`} tone="blue" icon="单" />
+      <InventoryKpiCard label="采购数量 / 实收数量" value={`${count(s.totalPurchaseQty)} / ${count(s.totalReceivedQty)}`} note={`未到货/差额 ${count(s.pendingQty)} 件 · ${count(s.diffLineCount)} 行有差异`} tone={s.diffLineCount > 0 ? "orange" : "green"} icon="量" />
+      <InventoryKpiCard label="采购金额" value={money(s.totalPurchaseAmountCents)} note={data.snapshot ? `窗口 ${data.snapshot.rangeStart} 至 ${data.snapshot.rangeEnd}` : ""} tone="purple" icon="采" />
+      <InventoryKpiCard label="实收金额" value={money(s.totalReceivedAmountCents)} note={`与采购差额 ${money(s.totalPurchaseAmountCents - s.totalReceivedAmountCents)}`} tone="green" icon="收" />
+    </section>
+    <section className="panel table-panel" aria-busy={loading}>
+      <div className="table-toolbar">
+        <span className="jd-selfop-note">{data.notes.join(" ")}</span>
+      </div>
+      <div className="data-table-wrap">
+        <table className="data-table jd-logistics-table" data-column-filter-scope="none">
+          <thead>
+            <tr>
+              <th>采购单号</th>
+              <th>商品（SKU / 名称）</th>
+              <th>状态</th>
+              <th>配送中心 / 仓库</th>
+              <th>订购时间</th>
+              <th>入库时间</th>
+              <th>采购数</th>
+              <th>实收数</th>
+              <th>差异</th>
+              <th>采购金额</th>
+              <th>实收金额</th>
+              <th>采购员</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.items.map((row) => (
+              <tr key={`${row.poId}:${row.skuId}`}>
+                <td><strong>{row.poId}</strong>{row.channelName ? <small className="cell-note">{row.channelName}</small> : null}</td>
+                <td>
+                  <strong title={row.skuName}>{row.skuName || row.skuId}</strong>
+                  <small className="cell-note">{row.skuId}{row.vendorSkuId ? ` · ${row.vendorSkuId}` : ""}{row.model ? ` · ${row.model}` : ""}</small>
+                </td>
+                <td>{row.orderStatus || "—"}</td>
+                <td>{row.dcName || "—"}{row.storeName ? <small className="cell-note">{row.storeName}</small> : null}</td>
+                <td>{row.orderTime || "—"}</td>
+                <td>{row.inStoreTime || "—"}</td>
+                <td>{count(row.purchaseQty)}</td>
+                <td><strong>{count(row.receivedQty)}</strong></td>
+                <td className={row.diffQty > 0 ? "jd-selfop-up" : ""}>{row.diffQty > 0 ? `+${count(row.diffQty)}` : "0"}</td>
+                <td>{money(row.purchaseAmountCents)}</td>
+                <td>{money(row.receivedAmountCents)}</td>
+                <td>{row.purchaser || "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {!data.items.length && <div className="table-state">当前筛选条件下无采购订单明细。</div>}
+      <footer className="jd-sku-pagination">
+        <span>共 {count(data.total)} 条商品明细 · 第 {data.page} / {Math.max(1, Math.ceil(data.total / data.pageSize))} 页</span>
+        <div>
+          <button type="button" className="row-action" disabled={loading || data.page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button>
+          <button type="button" className="row-action" disabled={loading || data.page * data.pageSize >= data.total} onClick={() => setPage((p) => p + 1)}>下一页</button>
+        </div>
+      </footer>
+    </section>
+  </>;
+}
+
+function ReconciliationPanel({ departmentId, refresh }: { departmentId: string; refresh: number }) {
+  const [rootType, setRootType] = useState("");
+  const [settlementState, setSettlementState] = useState("");
+  const [confirmStatus, setConfirmStatus] = useState("");
+  const [verifyStatus, setVerifyStatus] = useState("");
+  const [q, setQ] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<JdSelfOperatedReconciliationResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ operation: "reconciliation", page: String(page), pageSize: "25" });
+    if (departmentId) query.set("departmentId", departmentId);
+    if (rootType) query.set("rootType", rootType);
+    if (settlementState) query.set("settlementState", settlementState);
+    if (confirmStatus) query.set("confirmStatus", confirmStatus);
+    if (verifyStatus) query.set("verifyStatus", verifyStatus);
+    if (q) query.set("q", q);
+    setLoading(true);
+    setError("");
+    selfOperatedJson<JdSelfOperatedReconciliationResponse>(query, { signal: controller.signal })
+      .then((res) => { if (!controller.signal.aborted) setData(res); })
+      .catch((err) => { if (!controller.signal.aborted) setError(message(err, "自营对账列表读取失败")); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [departmentId, rootType, settlementState, confirmStatus, verifyStatus, q, page, refresh]);
+
+  const choices = (values: string[], all: string) => [{ value: "", label: all }, ...values.map((v) => ({ value: v, label: v }))];
+  if (error) return <section className="inventory-feedback inventory-feedback-error" role="alert"><div><strong>读取失败</strong><p>{error}</p></div></section>;
+  if (!data && loading) return <section className="panel data-state" role="status">正在读取自营结算对账列表…</section>;
+  if (data && !data.hasData) {
+    return <section className="panel data-state"><strong>还没有自营结算对账数据</strong><p>自动化中心「京东自营」任务每日采集 VC《自营对账列表》后将自动展示。</p></section>;
+  }
+  if (!data) return null;
+  const s = data.summary;
+  return <>
+    <section className="panel jd-logistics-filters jd-selfop-filters" aria-label="对账列表筛选">
+      <label><span>单据类型</span><SearchableSelect ariaLabel="单据类型" value={rootType} options={choices(data.options.rootTypes, "全部类型")} onChange={(v) => { setRootType(v); setPage(1); }} /></label>
+      <label><span>结算状态</span><SearchableSelect ariaLabel="结算状态" value={settlementState} options={choices(data.options.settlementStates, "全部结算状态")} onChange={(v) => { setSettlementState(v); setPage(1); }} /></label>
+      <label><span>对账状态</span><SearchableSelect ariaLabel="对账状态" value={confirmStatus} options={choices(data.options.confirmStatuses, "全部对账状态")} onChange={(v) => { setConfirmStatus(v); setPage(1); }} /></label>
+      <label><span>核销状态</span><SearchableSelect ariaLabel="核销状态" value={verifyStatus} options={choices(data.options.verifyStatuses, "全部核销状态")} onChange={(v) => { setVerifyStatus(v); setPage(1); }} /></label>
+      <form onSubmit={(e) => { e.preventDefault(); setQ(searchInput.trim()); setPage(1); }}>
+        <label><span>单据/采购单/结算单搜索，Enter 确认</span><input type="search" maxLength={100} placeholder="单据编号、采购单号、结算单号" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} /></label>
+      </form>
+    </section>
+    <section className="inventory-kpi-grid jd-selfop-kpis" aria-busy={loading}>
+      <InventoryKpiCard label="净应付金额（带符号）" value={money(s.netAmountCents, true)} note={`共 ${count(s.docCount)} 张业务单据${data.snapshot?.listAmountCents != null ? ` · VC汇总 ${money(data.snapshot.listAmountCents)}` : ""}`} tone="purple" icon="净" />
+      <InventoryKpiCard label="正向应付合计" value={money(s.positiveAmountCents, true)} note={`${count(s.positiveCount)} 张正向单据（采购/销售正向等）`} tone="green" icon="正" />
+      <InventoryKpiCard label="负向扣款 / 退货合计" value={money(s.negativeAmountCents, true)} note={`${count(s.negativeCount)} 张负向单据（退货/返利/扣费等）`} tone="orange" icon="负" />
+      <InventoryKpiCard label="未结算金额" value={money(s.unsettledAmountCents, true)} note={`未结算 ${count(s.unsettledCount)} 张 · 未核销 ${count(s.unverifiedCount)} 张（状态≠到账）`} tone="blue" icon="待" />
+    </section>
+    {s.byType.length > 0 && (
+      <section className="panel jd-cwarehouse-health-filter">
+        <div className="jd-cwarehouse-health-tabs" role="group" aria-label="按单据类型快捷筛选">
+          <button type="button" className={rootType === "" ? "active" : ""} onClick={() => { setRootType(""); setPage(1); }}>
+            <span>全部单据</span><strong>{count(s.docCount)}</strong>
+          </button>
+          {s.byType.slice(0, 10).map((t) => (
+            <button type="button" key={t.rootType} className={rootType === t.rootType ? "active" : ""} onClick={() => { setRootType(t.rootType); setPage(1); }}>
+              <span>{t.rootType}</span><strong>{money(t.netAmountCents, true)}</strong>
+            </button>
+          ))}
+        </div>
+      </section>
+    )}
+    <section className="panel table-panel" aria-busy={loading}>
+      <div className="table-toolbar">
+        <span className="jd-selfop-note">{data.notes.join(" ")}</span>
+      </div>
+      <div className="data-table-wrap">
+        <table className="data-table jd-logistics-table" data-column-filter-scope="none">
+          <thead>
+            <tr>
+              <th>单据编号 / ID</th>
+              <th>单据类型 / 子类型</th>
+              <th>带符号金额</th>
+              <th>采购单号</th>
+              <th>单据日期</th>
+              <th>可结算日期</th>
+              <th>结算单号</th>
+              <th>结算 / 对账 / 核销</th>
+              <th>部门 / 合同主体</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.items.map((row) => (
+              <tr key={row.docId}>
+                <td><strong>{row.docCode}</strong><small className="cell-note">ID: {row.docId}</small></td>
+                <td>{row.rootType}{row.subType ? <small className="cell-note">{row.subType}</small> : null}</td>
+                <td className={row.amountCents < 0 ? "jd-selfop-down" : "jd-selfop-up"}><strong>{money(row.amountCents, true)}</strong></td>
+                <td>{row.purchaseNumber || <span className="cell-note">无采购单号</span>}</td>
+                <td>{row.bizDate || "—"}{row.enteredAt ? <small className="cell-note">入账 {row.enteredAt.slice(0, 10)}</small> : null}</td>
+                <td>{row.canSettleDate || "—"}</td>
+                <td>{row.settlementId || "—"}</td>
+                <td>{row.settlementState || "—"}<small className="cell-note">{[row.confirmStatus, row.verifyStatus].filter(Boolean).join(" · ") || "—"}</small></td>
+                <td>{row.departmentName || "—"}{row.ouName ? <small className="cell-note">{row.ouName}</small> : null}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {!data.items.length && <div className="table-state">当前筛选条件下无自营对账单据。</div>}
+      <footer className="jd-sku-pagination">
+        <span>共 {count(data.total)} 张业务单据 · 第 {data.page} / {Math.max(1, Math.ceil(data.total / data.pageSize))} 页</span>
+        <div>
+          <button type="button" className="row-action" disabled={loading || data.page <= 1} onClick={() => setPage((p) => p - 1)}>上一页</button>
+          <button type="button" className="row-action" disabled={loading || data.page * data.pageSize >= data.total} onClick={() => setPage((p) => p + 1)}>下一页</button>
+        </div>
+      </footer>
+    </section>
+  </>;
+}
+
 export default function JdSelfOperatedView({ currentUser }: { currentUser: CurrentUser | null }) {
+  const [section, setSection] = useState<SelfOperatedSection>("inventory");
   const [filters, setFilters] = useState(initialFilters);
   const [search, setSearch] = useState("");
   const [data, setData] = useState<JdSelfOperatedMonitor | null>(null);
@@ -201,7 +438,19 @@ export default function JdSelfOperatedView({ currentUser }: { currentUser: Curre
   return <div className="jd-logistics-module jd-selfop">
     <section className="panel jd-logistics-heading"><div><div className="title-with-hint"><h2>自营入仓监控</h2>{data && <HintBadge label="自营入仓口径" content={data.notes.join(" ")} />}</div>
       {snapshot && <p>销量截至 {snapshot.businessDate} · 库存为 {snapshot.realtime ? `${moment(snapshot.collectedAt)} 下载时点` : `${snapshot.businessDate} 日末`} · {snapshot.granularity === "RDC" ? "RDC 粒度" : "配送中心粒度"} · {snapshot.supplierName}</p>}</div>
-      <div className="jd-logistics-heading-actions">{department && <button type="button" className="secondary-button" disabled={!canManage} title={canManage ? "设置建议补货的目标覆盖天数" : "仅管理员可调整"} onClick={() => { setCycleError(""); setCycleDraft(String(department.replenishmentCycleDays)); }}>补货周期 {department.replenishmentCycleDays} 天</button>}<button type="button" className="secondary-button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>刷新</button>{importButton}</div></section>
+      <div className="jd-logistics-heading-actions">
+        <div className="jd-cwarehouse-window" role="tablist" aria-label="自营业务视图">
+          {([["inventory", "库存与补货"], ["purchase_orders", "采购订单跟踪"], ["reconciliation", "自营结算对账"]] as const).map(([key, label]) => (
+            <button type="button" role="tab" key={key} aria-selected={section === key} className={section === key ? "active" : ""} onClick={() => setSection(key)}>{label}</button>
+          ))}
+        </div>
+        {section === "inventory" && department && <button type="button" className="secondary-button" disabled={!canManage} title={canManage ? "设置建议补货的目标覆盖天数" : "仅管理员可调整"} onClick={() => { setCycleError(""); setCycleDraft(String(department.replenishmentCycleDays)); }}>补货周期 {department.replenishmentCycleDays} 天</button>}
+        <button type="button" className="secondary-button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>刷新</button>
+        {section === "inventory" && importButton}
+      </div></section>
+    {section === "purchase_orders" && <PurchaseOrdersPanel departmentId={data?.departmentId ?? filters.departmentId} refresh={refresh} />}
+    {section === "reconciliation" && <ReconciliationPanel departmentId={data?.departmentId ?? filters.departmentId} refresh={refresh} />}
+    {section === "inventory" && <>
     {stale && <section className="inventory-feedback inventory-feedback-warning" role="status"><div><strong>数据不是最新</strong><p>当前数据日为 {snapshot.businessDate}，请导入最新报表后再安排补货。</p></div></section>}
     {error && <section className="inventory-feedback inventory-feedback-error" role="alert"><div><strong>读取失败</strong><p>{error}</p></div><button type="button" className="secondary-button" onClick={() => setRefresh(value => value + 1)}>重试</button></section>}
     {!data && loading && <section className="panel data-state" role="status">正在读取自营库存…</section>}
@@ -239,6 +488,7 @@ export default function JdSelfOperatedView({ currentUser }: { currentUser: Curre
         {!data.items.length && <div className="table-state">{filters.warehouseName && !filters.q && !filters.category && filters.healthState === "all" ? "该仓当日没有库存、在途和出库。" : "当前条件下没有商品，可调整筛选。"}</div>}
         <footer className="jd-sku-pagination"><span>共 {count(data.total)} 个{data.view === "warehouse" ? "仓" : "商品"} · 第 {data.page} / {Math.max(1, Math.ceil(data.total / data.pageSize))} 页</span><div><button type="button" className="row-action" disabled={loading || data.page <= 1} onClick={() => update({ page: filters.page - 1 })}>上一页</button><button type="button" className="row-action" disabled={loading || data.page * data.pageSize >= data.total} onClick={() => update({ page: filters.page + 1 })}>下一页</button></div></footer>
       </section>
+    </>}
     </>}
     <ImportDialog open={importing} canImport={canManage} departmentId={data?.departmentId ?? ""} onClose={() => setImporting(false)} onImported={departmentId => { update({ ...initialFilters, departmentId, view: filters.view, sort: filters.sort }); setSearch(""); setRefresh(value => value + 1); }} />
     <Dialog open={cycleDraft != null} dialogId="jd-self-operated-cycle" ariaLabel="补货周期设置" className="panel jd-logistics-dialog" onClose={() => { if (!saving) setCycleDraft(null); }}>

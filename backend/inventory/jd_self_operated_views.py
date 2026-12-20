@@ -7,7 +7,13 @@ from .jd_logistics import _text
 from .jd_logistics_views import _consistent_read
 from .views import _body, _error, _json, _one, _positive, _principal, _replay_write, _unknown
 
-TEXT_FILTERS = {"departmentId": 80, "shopName": 200, "warehouseName": 200, "category": 160, "networkType": 40, "q": 100, "goodsCode": 160, "batchId": 64, "view": 16, "sort": 16, "healthState": 32}
+TEXT_FILTERS = {
+    "departmentId": 80, "shopName": 200, "warehouseName": 200, "category": 160,
+    "networkType": 40, "q": 100, "goodsCode": 160, "batchId": 64, "view": 16,
+    "sort": 16, "healthState": 32,
+    "orderStatus": 80, "dcName": 160, "diffOnly": 10,
+    "rootType": 120, "settlementState": 80, "confirmStatus": 80, "verifyStatus": 80,
+}
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
 
@@ -34,10 +40,14 @@ def endpoint(request):
         if len(request.body) > MAX_BODY_BYTES:
             raise InventoryApiError("导入请求过大", code="payload_too_large", status=413)
         payload = _body(request)
-        expected = "import" if request.method == "POST" else "settings"
-        if payload.get("operation") != expected:
-            raise InventoryApiError("写入操作无效")
-        action = service.import_payload if request.method == "POST" else service.update_settings
+        if request.method == "POST":
+            if payload.get("operation") not in {"import", "import_purchase_orders", "import_reconciliation"}:
+                raise InventoryApiError("写入操作无效")
+            action = service.import_payload
+        else:
+            if payload.get("operation") != "settings":
+                raise InventoryApiError("写入操作无效")
+            action = service.update_settings
         return _replay_write(request, principal, lambda: ({"success": True, "data": action(payload, principal.email)}, 200))
     except Exception as error:
         return _error(error, "京东自营入仓处理失败")

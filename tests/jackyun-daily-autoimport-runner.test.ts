@@ -172,7 +172,7 @@ function task(overrides: Partial<JackyunDailyAutoimportTask> = {}): JackyunDaily
     chain: "jackyun_daily",
     accountKey: "jackyun-main",
     planDate: "2026-12-06",
-    sources: [...jackyunDailySources],
+    sources: ["products", "inventory", "inventory_age", "sales", "combos"],
     completedSources: [],
     ...overrides,
   };

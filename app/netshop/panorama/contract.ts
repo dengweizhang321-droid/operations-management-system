@@ -85,6 +85,77 @@ export type PanoramaWorkflowData = {
   items: Array<{ id: string; occurredAt: string; title: string; status: string; eventType: string }>;
   pagination: InsightPagination; limitations: string[];
 };
+export type PanoramaTradeOverview = {
+  coveredDays: number;
+  requestedDays: number;
+  visitors: number | null;
+  pageViews: number | null;
+  transactionAmountCents: number | null;
+  transactionCustomers: number | null;
+  transactionOrders: number | null;
+  transactionQuantity: number | null;
+  addCartCustomers: number | null;
+  addCartQuantity: number | null;
+  conversionRate: number | null;
+  avgStaySeconds: number | null;
+  industryAvgAmountCents: number | null;
+  previousVisitors: number | null;
+  previousConversionRate: number | null;
+  visitorsChangeRatio: number | null;
+  conversionChangePoints: number | null;
+};
+export type PanoramaTrafficSourceItem = {
+  channel: string;
+  pageViews: number | null;
+  visitors: number | null;
+  transactionCustomers: number | null;
+  transactionAmountCents: number | null;
+  conversionRate: number | null;
+  uvValueCents: number | null;
+};
+export type PanoramaSearchWordItem = {
+  keyword: string;
+  scene: string;
+  searchUsers: number | null;
+  impressions: number | null;
+  clicks: number | null;
+  transactionAmountCents: number | null;
+  transactionOrders: number | null;
+  transactionQuantity: number | null;
+  transactionCustomers: number | null;
+  ctr: number | null;
+  cvr: number | null;
+  avgPriceCents: number | null;
+};
+export type PanoramaB2bSummary = {
+  coveredDays: number;
+  requestedDays: number;
+  paymentCents: number;
+  orders: number;
+  quantity: number;
+  customers: number;
+  shareOfShopPayment: number | null;
+  byBu: Array<{ bu: string; paymentCents: number; orders: number; quantity: number; customers: number }>;
+  topProducts: Array<{ skuId: string; productName: string; category: string; paymentCents: number; orders: number; quantity: number; customers: number }>;
+  topProvinces: Array<{ province: string; paymentCents: number; orders: number; quantity: number }>;
+};
+export type PanoramaShopInsights = {
+  tradeOverview: PanoramaTradeOverview | null;
+  trafficSources: {
+    coveredDays: number;
+    requestedDays: number;
+    totalChannels: number;
+    items: PanoramaTrafficSourceItem[];
+  } | null;
+  searchWords: {
+    coveredDays: number;
+    requestedDays: number;
+    totalKeywords: number;
+    scenes: string[];
+    items: PanoramaSearchWordItem[];
+  } | null;
+  b2bSummary?: PanoramaB2bSummary | null;
+};
 export type StorePanoramaResponse = {
   schemaVersion: typeof PANORAMA_SCHEMA; context: InsightsContext; sectionToken: string;
   tableScope: { q: string; page: number; pageSize: number; section: PanoramaSectionKey; grain: "day" | "week" | "month" };
@@ -99,6 +170,7 @@ export type StorePanoramaResponse = {
   };
   sections: Record<PanoramaSectionKey, PanoramaSection>;
   limitations: string[];
+  shopInsights?: PanoramaShopInsights;
 };
 export class PanoramaResponseError extends Error {
   constructor(readonly status: 401 | 403 | 409, readonly code: string, message: string) { super(message); }
@@ -377,6 +449,151 @@ function decodeSections(value: unknown, sources: StorePanoramaResponse["sources"
   }
   return sections as StorePanoramaResponse["sections"];
 }
+function nullableFiniteNumber(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) return reject("商智店铺洞察数值无效");
+  return value;
+}
+function decodeShopInsights(value: unknown): PanoramaShopInsights {
+  const data = record(value);
+  let tradeOverview: PanoramaTradeOverview | null = null;
+  if (data.tradeOverview !== null && data.tradeOverview !== undefined) {
+    const t = record(data.tradeOverview);
+    if (typeof t.coveredDays !== "number" || typeof t.requestedDays !== "number") return reject("商智交易概况覆盖天数无效");
+    tradeOverview = {
+      coveredDays: t.coveredDays,
+      requestedDays: t.requestedDays,
+      visitors: nullableFiniteNumber(t.visitors),
+      pageViews: nullableFiniteNumber(t.pageViews),
+      transactionAmountCents: nullableFiniteNumber(t.transactionAmountCents),
+      transactionCustomers: nullableFiniteNumber(t.transactionCustomers),
+      transactionOrders: nullableFiniteNumber(t.transactionOrders),
+      transactionQuantity: nullableFiniteNumber(t.transactionQuantity),
+      addCartCustomers: nullableFiniteNumber(t.addCartCustomers),
+      addCartQuantity: nullableFiniteNumber(t.addCartQuantity),
+      conversionRate: nullableFiniteNumber(t.conversionRate),
+      avgStaySeconds: nullableFiniteNumber(t.avgStaySeconds),
+      industryAvgAmountCents: nullableFiniteNumber(t.industryAvgAmountCents),
+      previousVisitors: nullableFiniteNumber(t.previousVisitors),
+      previousConversionRate: nullableFiniteNumber(t.previousConversionRate),
+      visitorsChangeRatio: nullableFiniteNumber(t.visitorsChangeRatio),
+      conversionChangePoints: nullableFiniteNumber(t.conversionChangePoints),
+    };
+  }
+  let trafficSources: PanoramaShopInsights["trafficSources"] = null;
+  if (data.trafficSources !== null && data.trafficSources !== undefined) {
+    const ts = record(data.trafficSources);
+    if (typeof ts.coveredDays !== "number" || typeof ts.requestedDays !== "number" || typeof ts.totalChannels !== "number" || !Array.isArray(ts.items) || ts.items.length > 100) return reject("商智流量来源结构无效");
+    trafficSources = {
+      coveredDays: ts.coveredDays,
+      requestedDays: ts.requestedDays,
+      totalChannels: ts.totalChannels,
+      items: ts.items.map(raw => {
+        const row = record(raw);
+        if (!text(row.channel, 300)) return reject("商智流量来源渠道名称无效");
+        return {
+          channel: row.channel,
+          pageViews: nullableFiniteNumber(row.pageViews),
+          visitors: nullableFiniteNumber(row.visitors),
+          transactionCustomers: nullableFiniteNumber(row.transactionCustomers),
+          transactionAmountCents: nullableFiniteNumber(row.transactionAmountCents),
+          conversionRate: nullableFiniteNumber(row.conversionRate),
+          uvValueCents: nullableFiniteNumber(row.uvValueCents),
+        };
+      }),
+    };
+  }
+  let searchWords: PanoramaShopInsights["searchWords"] = null;
+  if (data.searchWords !== null && data.searchWords !== undefined) {
+    const sw = record(data.searchWords);
+    if (typeof sw.coveredDays !== "number" || typeof sw.requestedDays !== "number" || typeof sw.totalKeywords !== "number" || !Array.isArray(sw.scenes) || !Array.isArray(sw.items) || sw.items.length > 200) return reject("商智搜索词结构无效");
+    searchWords = {
+      coveredDays: sw.coveredDays,
+      requestedDays: sw.requestedDays,
+      totalKeywords: sw.totalKeywords,
+      scenes: sw.scenes.map(item => { if (!text(item, 100)) return reject("商智搜索词场景无效"); return item; }),
+      items: sw.items.map(raw => {
+        const row = record(raw);
+        if (!text(row.keyword, 300) || !text(row.scene, 100, true)) return reject("商智搜索词字段无效");
+        return {
+          keyword: row.keyword,
+          scene: row.scene,
+          searchUsers: nullableFiniteNumber(row.searchUsers),
+          impressions: nullableFiniteNumber(row.impressions),
+          clicks: nullableFiniteNumber(row.clicks),
+          transactionAmountCents: nullableFiniteNumber(row.transactionAmountCents),
+          transactionOrders: nullableFiniteNumber(row.transactionOrders),
+          transactionQuantity: nullableFiniteNumber(row.transactionQuantity),
+          transactionCustomers: nullableFiniteNumber(row.transactionCustomers),
+          ctr: nullableFiniteNumber(row.ctr),
+          cvr: nullableFiniteNumber(row.cvr),
+          avgPriceCents: nullableFiniteNumber(row.avgPriceCents),
+        };
+      }),
+    };
+  }
+  let b2bSummary: PanoramaB2bSummary | null = null;
+  if (data.b2bSummary !== null && data.b2bSummary !== undefined) {
+    const b = record(data.b2bSummary);
+    if (
+      typeof b.coveredDays !== "number"
+      || typeof b.requestedDays !== "number"
+      || typeof b.paymentCents !== "number"
+      || typeof b.orders !== "number"
+      || typeof b.quantity !== "number"
+      || typeof b.customers !== "number"
+      || !Array.isArray(b.byBu)
+      || !Array.isArray(b.topProducts)
+      || !Array.isArray(b.topProvinces)
+    ) {
+      return reject("商智企业购汇总结构无效");
+    }
+    b2bSummary = {
+      coveredDays: b.coveredDays,
+      requestedDays: b.requestedDays,
+      paymentCents: b.paymentCents,
+      orders: b.orders,
+      quantity: b.quantity,
+      customers: b.customers,
+      shareOfShopPayment: nullableFiniteNumber(b.shareOfShopPayment),
+      byBu: b.byBu.map(raw => {
+        const row = record(raw);
+        if (!text(row.bu, 100)) return reject("企业购业务类型字段无效");
+        return {
+          bu: row.bu,
+          paymentCents: typeof row.paymentCents === "number" ? row.paymentCents : 0,
+          orders: typeof row.orders === "number" ? row.orders : 0,
+          quantity: typeof row.quantity === "number" ? row.quantity : 0,
+          customers: typeof row.customers === "number" ? row.customers : 0,
+        };
+      }),
+      topProducts: b.topProducts.map(raw => {
+        const row = record(raw);
+        if (!text(row.skuId, 100, true) || !text(row.productName, 400)) return reject("企业购商品字段无效");
+        return {
+          skuId: row.skuId,
+          productName: row.productName,
+          category: typeof row.category === "string" ? row.category : "",
+          paymentCents: typeof row.paymentCents === "number" ? row.paymentCents : 0,
+          orders: typeof row.orders === "number" ? row.orders : 0,
+          quantity: typeof row.quantity === "number" ? row.quantity : 0,
+          customers: typeof row.customers === "number" ? row.customers : 0,
+        };
+      }),
+      topProvinces: b.topProvinces.map(raw => {
+        const row = record(raw);
+        if (!text(row.province, 100)) return reject("企业购区域字段无效");
+        return {
+          province: row.province,
+          paymentCents: typeof row.paymentCents === "number" ? row.paymentCents : 0,
+          orders: typeof row.orders === "number" ? row.orders : 0,
+          quantity: typeof row.quantity === "number" ? row.quantity : 0,
+        };
+      }),
+    };
+  }
+  return { tradeOverview, trafficSources, searchWords, b2bSummary };
+}
 export function decodeStorePanorama(value: unknown, params: URLSearchParams, revision: string | null | undefined): StorePanoramaResponse {
   if (new TextEncoder().encode(JSON.stringify(value)).length > insightBudget.responseBytes) return reject("全景完整响应超过2MiB");
   const input = record(value), request = validatePanoramaQuery(params);
@@ -413,5 +630,6 @@ export function decodeStorePanorama(value: unknown, params: URLSearchParams, rev
   }
   if (joined.size !== involved.size) return reject("全景向量包含未参与读取的来源");
   const sections = decodeSections(input.sections, sources); strings(input.limitations);
-  return { ...input, context, sources, sections } as StorePanoramaResponse;
+  const shopInsights = input.shopInsights !== undefined ? decodeShopInsights(input.shopInsights) : undefined;
+  return { ...input, context, sources, sections, ...(shopInsights ? { shopInsights } : {}) } as StorePanoramaResponse;
 }

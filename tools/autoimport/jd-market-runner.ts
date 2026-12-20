@@ -518,6 +518,8 @@ async function runOneCategory(
   const { store, config, baseUrl, runDirectory, endDate } = input;
   await input.heartbeat(); // throws AttemptNotCurrent on 409; propagates with no report at all.
   let identity: Awaited<ReturnType<typeof selectRankingIdentity>>;
+  // The page keeps the previous category's date, so choosing a category can already load the wanted day.
+  const since = Date.now();
   try {
     await assertStoreIdentity(page, store);
     identity = await selectRankingIdentity(page, item.category);
@@ -546,7 +548,6 @@ async function runOneCategory(
     // timeout.
     await input.heartbeat();
     const chunk: JdMarketDailyChunk = { startDate: date, endDate: date, dates: [date] };
-    const since = Date.now();
     try {
       await assertStoreIdentity(page, store);
       const { filePath, bytes } = await (input.download ?? downloadRankingWorkbook)(page, identity, item.category, chunk, runDirectory);

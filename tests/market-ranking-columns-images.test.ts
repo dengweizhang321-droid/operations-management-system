@@ -148,7 +148,9 @@ test("a day's images come only from the page's own answer for that category and 
   const page = fakeRankingPage(() => { throw new Error("the retired image API must not be asked"); });
   installMarketImageCapture(page as never);
   const answer = (sku: string, name: string) => ({ body: { data: [{ sku_id: sku, img_src: `//img10.360buyimg.com/n3/jfs/${name}.png` }] } });
-  const query = (third: string, date: string) => JSON.stringify({ saleOrdCate2: "44742", saleOrdCate3: [third], startDate: date, endDate: date, compareDate: "2026-12-01" });
+  const query = (third: string, date: string) => JSON.stringify({ saleOrdCate2: "44742", saleOrdCate3: [third], startDate: date, endDate: date,
+    // The live request (2026-12-20) always names the day it compares with.
+    compareStartDate: "2026-12-01", compareEndDate: "2026-12-01", compareType: "hb" });
   page.emit(endpoint, answer("100001", "wanted"), {}, query("44756", "2026-12-18"));
   page.emit(endpoint, answer("100001", "other-day"), {}, query("44756", "2026-12-17"));
   page.emit(endpoint, answer("100002", "other-category"), {}, query("44790", "2026-12-18"));

@@ -52,6 +52,15 @@ function normalizePriceType(value: unknown): MarketAiPriceType {
 const formalPriceTypes: readonly string[] = ["标准售价", "到手价", "券后价"];
 
 /**
+ * "明确无标价" needs either 90% confidence or the sentence the price rules ask for. The one confidence
+ * a model returns mostly describes the subcategory, so a doubtful subcategory must not hide a sure
+ * "图上没有售价". Keep in step with `no_price_is_proven` in backend/market/annotation_planning.py.
+ */
+export function noPriceIsProven(reason: string, confidence: number) {
+  return Boolean(reason) && (confidence >= 0.9 || /没有(?:具体)?售价/.test(reason));
+}
+
+/**
  * Price rules a model does not always follow, settled in code. They only ever move a result away
  * from an official price: a starting price ("到手价¥1999起") is never official, an official type
  * needs an amount, and an unsure "no price" goes to a person instead of failing the recognition.
@@ -62,7 +71,7 @@ export function settlePriceEvidence(value: {
 }): { priceType: MarketAiPriceType; imagePriceCents: number | null } {
   const { priceType, imagePriceCents } = value;
   if (priceType === "明确无标价" && imagePriceCents === null && value.priceLowCents === null && value.priceHighCents === null
-    && (value.confidence < 0.9 || !value.reason)) return { priceType: "无法判断", imagePriceCents: null };
+    && !noPriceIsProven(value.reason, value.confidence)) return { priceType: "无法判断", imagePriceCents: null };
   if (formalPriceTypes.includes(priceType)) {
     if (!imagePriceCents) return { priceType: "无法判断", imagePriceCents: null };
     const amount = String(imagePriceCents / 100).replace(".", "\\.");
@@ -113,7 +122,7 @@ export function parseVisionAnnotation(value: unknown, segments: readonly string[
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) throw new Error("视觉模型 confidence 必须在 0 到 1 之间");
   const reason = typeof record.reason === "string" ? record.reason.trim().slice(0, 600) : "";
   ({ priceType, imagePriceCents } = settlePriceEvidence({ priceType, imagePriceCents, priceLowCents, priceHighCents, confidence, reason }));
-  if (priceType === "明确无标价" && (imagePriceCents !== null || priceLowCents !== null || priceHighCents !== null || confidence < 0.9 || !reason)) throw new Error("明确无标价缺少充分证据或价格不为空");
+  if (priceType === "明确无标价" && (imagePriceCents !== null || priceLowCents !== null || priceHighCents !== null || !noPriceIsProven(reason, confidence))) throw new Error("明确无标价缺少充分证据或价格不为空");
   return { segment, imagePriceCents, priceLowCents, priceHighCents, priceType, confidenceBps: Math.round(confidence * 10_000), reason, rawText };
 }
 

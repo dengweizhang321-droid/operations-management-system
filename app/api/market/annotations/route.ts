@@ -22,6 +22,7 @@ import {
 import { runClaimedDjangoMarketVisionTask } from "@/lib/market/django-annotation-runner";
 import { annotationFailure } from "@/lib/market/annotation-failure";
 import { annotationControlCommand } from "@/lib/market/annotation-control-contract";
+import { runPromptTrial } from "@/lib/market/prompt-trial";
 
 type JsonRecord = Record<string, unknown>;
 const MARKET_ANNOTATION_BODY_BYTES_MAX = 256 * 1024;
@@ -188,7 +189,7 @@ async function runNextValidation(principal: AppPrincipal, runId: string, signal?
   const report: JsonRecord = { action: "complete_validation", runId, resultId: task.resultId, token: task.token };
   let waiting = false;
   try {
-    const prediction = await runVisionAnnotation({ ...task, principal });
+    const prediction = await runVisionAnnotation({ ...task, principal, jobId: `validation/${runId}` });
     Object.assign(report, { segment: prediction.segment, confidenceBps: prediction.confidenceBps, reason: prediction.reason });
   } catch (error) {
     const failure = annotationFailure(error);
@@ -197,21 +198,6 @@ async function runNextValidation(principal: AppPrincipal, runId: string, signal?
   }
   const completed = (await marketCommand<JsonRecord>(principal, report)).data.result;
   return { ...completed, waiting };
-}
-
-/** One recognition with an unsaved prompt, to compare before activating it. Calls the model, stores nothing. */
-async function trialPrompt(principal: AppPrincipal, command: JsonRecord) {
-  const segments = Array.isArray(command.segments) ? command.segments.filter((item): item is string => typeof item === "string" && Boolean(item.trim())) : [];
-  const imageUrl = text(command.imageUrl);
-  if (!text(command.modelId) || !text(command.promptBody) || !segments.length || !/^https:\/\/img\d+\.360buyimg\.com\//i.test(imageUrl)) {
-    throw new PublicApiError(400, "invalid_request", "试跑缺少模型、Prompt、细分品类或京东主图地址");
-  }
-  const result = await runVisionAnnotation({
-    principal, modelId: text(command.modelId), promptBody: text(command.promptBody), segments, imageUrl,
-    skuCode: text(command.skuCode), productName: text(command.productName), brand: text(command.brand),
-  });
-  return { ok: true, result: { segment: result.segment, priceType: result.priceType, imagePriceCents: result.imagePriceCents,
-    confidenceBps: result.confidenceBps, reason: result.reason } };
 }
 
 export async function GET(request: Request) {
@@ -285,7 +271,7 @@ export async function POST(request: Request) {
       const result = await requestAnnotationControl<JsonRecord>(principal, control, false, { signal: request.signal });
       return Response.json(result.data, { status: result.status, headers: { "cache-control": "no-store", "x-market-data-revision": result.revision } });
     }
-    if (action === "trial_prompt") return Response.json(await trialPrompt(principal, command), { headers: { "cache-control": "no-store" } });
+    if (action === "trial_prompt") return Response.json(await runPromptTrial(principal, command), { headers: { "cache-control": "no-store" } });
     if (action === "claim_validation" || action === "complete_validation") {
       throw new PublicApiError(400, "invalid_request", "验证只能通过 run_validation_next 运行");
     }
