@@ -1759,7 +1759,7 @@ async function assertSellerIdentity(page: Page, store: TmallStore) {
   if (!text.includes("出售中")) throw new Error("千牛页面未进入“商品 > 出售中”列表");
 }
 
-export async function launchStoreChrome(store: TmallStore, interactiveLogin = false) {
+export async function launchStoreChrome(store: TmallStore, interactiveLogin = false, startUrl = TMALL_SELLER_ON_SALE_URL) {
   const launchTarget = resolveTmallBrowserLaunchTarget(
     store,
     process.env.CHROME_EXECUTABLE_PATH?.trim() || defaultChromeExecutable,
@@ -1771,7 +1771,7 @@ export async function launchStoreChrome(store: TmallStore, interactiveLogin = fa
     profileDirectory: launchTarget.profileDirectory,
     profileName: launchTarget.profileName,
     port: store.browser.debugPort,
-    startUrl: TMALL_SELLER_ON_SALE_URL,
+    startUrl,
     headless: process.platform === "darwin" && !interactiveLogin,
     visible: interactiveLogin,
     startMinimized: !interactiveLogin,

@@ -115,7 +115,7 @@ const tmallSignIn = {
   MANUAL_ACTION_CREDENTIAL: ["平台提示账号或密码不正确", signIn, `${continues}。保存的账号密码需要重新录入，否则下次过期还会停下`],
   TMALL_DAILY_SESSION_LOGIN_WINDOW_OPEN: ["该店铺的浏览器窗口还开着，任务没有开始，正在等你处理完", "请在已经打开的窗口里登录或完成操作",
     "登录成功后窗口自动关闭、任务自动接着跑；窗口没有自动关闭时，处理完请按 Cmd+Q 关闭。没有接着跑时，再到 运行记录 点「重新排队」"],
-  TMALL_SESSION_RENEWAL_FAILED: ["今天的数据已导完；提前续登没有成功，当前登录可能在下次任务前过期", signIn, "登录成功后窗口自动关闭，不需要重新排队"],
+  TMALL_SESSION_RENEWAL_FAILED: ["今天的数据已导完；提前续登没有成功，当前登录可能在下次任务前过期", signIn, "登录成功后窗口自动关闭，不需要重新排队；45 分钟内没有登录会自动收起，明天再提醒"],
 };
 
 const payloadFields = ["ruleKey", "planDate", "logicalRunId", "attemptId", "errorClass"];

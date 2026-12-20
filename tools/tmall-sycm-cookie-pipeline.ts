@@ -114,7 +114,7 @@ import { jackyunDailyAutoimportRoute, jackyunDailyHelperRequestError, parseJacky
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { notifyNeedsHuman, withNeedsHumanAlert } from "./autoimport/needs-human-alert";
 import { createTmallLoginAssistTick, requestTmallLoginAssist, requeueAutoimportTask, tmallSessionRenewalFailedCode, withTmallLoginAssist } from "./autoimport/tmall-login-assist";
-import { renewTmallSellerSession } from "./tmall-session-renewal";
+import { renewTmallSellerSession, tmallSellerLoginUrl } from "./tmall-session-renewal";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { runWarehouseTask } from "./autoimport/warehouse-runner";
 import {
@@ -1392,7 +1392,7 @@ async function serveCommand(argv: string[]) {
       tmallStoreKeys: stores.map(store => store.storeKey),
       ...(process.platform === "darwin" ? { loginAssist: createTmallLoginAssistTick({ root: projectRoot, log,
         stores: stores.filter(store => store.loginMode === "macos_workflow_vault"),
-        openWindow: store => launchStoreChrome(store, true), taskRunning: result.isStoreRunning,
+        openWindow: (store, signIn) => launchStoreChrome(store, true, signIn ? tmallSellerLoginUrl : undefined), taskRunning: result.isStoreRunning,
         requeue: logicalRunId => requeueAutoimportTask(process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000", logicalRunId) }) } : {}) });
     return result;
   }
@@ -2058,7 +2058,7 @@ async function serveCommand(argv: string[]) {
                 withTmallLoginAssist(projectRoot, task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)), {}),
               afterFinished: async store => {
                 const renewal = await renewTmallSellerSession(store, { closeBrowser: closeTmallWorkflowBrowser });
-                if (renewal.status !== "needs_human") return;
+                if (renewal.status !== "needs_human" && renewal.status !== "waiting") return;
                 await requestTmallLoginAssist(projectRoot, { storeKey: store.storeKey, planDate: task.planDate, logicalRunId: null, surface: "seller" });
                 await notifyNeedsHuman(task, { kind: "final", outcome: "needs_human", errorClass: tmallSessionRenewalFailedCode }, {});
               },

@@ -6,10 +6,11 @@ import path from "node:path";
 import * as XLSX from "xlsx";
 import { JD_FLOW_CSV_HEADERS, JD_SHOP_PRODUCTS_CSV_HEADERS, jdLogisticsWorkbookFields } from "../lib/inventory/jd-logistics-workbook";
 import { jdLogisticsHelperRequestError, logisticsContentHash, logisticsRawHash, type JdLogisticsManifest, type JdLogisticsReceipt } from "../lib/jd/logistics-manifest";
-import { jdLogisticsProtocol, jdLogisticsSourceUrls, parseJdLogisticsConfig, planJdLogisticsNotifications, selectJdLogisticsOperations,
+import { jdLogisticsProtocol, jdLogisticsSourceUrls, parseJdLogisticsConfig, planFlowRanges, planJdLogisticsNotifications, selectJdLogisticsOperations,
   type JdLogisticsBinding, type JdLogisticsConfig, type JdLogisticsExportOptions, type JdLogisticsExportResult, type JdLogisticsSettings } from "../lib/jd/logistics-policy";
 import type { JdStore } from "../lib/jd/store-registry";
 import { notifyJdLogisticsN8nPlan, planJdLogisticsN8nRun, runJdLogisticsN8nPlan, verifyJdLogisticsN8nPlan } from "../tools/jd-logistics-n8n-pipeline";
+import { runJdLogisticsAutoimportTask, parseAutoimportTaskHeaders, type ReportFinalEvent, type ReportSourceEvent } from "../tools/autoimport/jd-logistics-runner";
 import { isolatedRequestIdentity, IsolatedHelperSlots } from "../tools/tmall-isolated-helper";
 
 const now = new Date("2026-10-15T04:00:00.000Z");
@@ -49,7 +50,9 @@ async function fixture(kinds: JdLogisticsBinding["sourceKind"][] = ["shop_produc
       }
       state.getBatches++;
       const batch = state.batches.get(url.searchParams.get("batchId")!);
-      return Response.json({ success: true, data: { items: batch ? [{ ...batch, currentSelection: { current: !state.stale, verifiedRowCount: batch.rowCount, contentHash: batch.contentHash, scopeRevision: batch.scopeRevision } }] : [], total: batch ? 1 : 0, page: 1, pageSize: 1 } });
+      return Response.json({ success: true, data: { items: batch ? [{ ...batch, currentSelection: { current: !state.stale, verifiedRowCount: batch.rowCount, contentHash: batch.contentHash,
+        // Like the backend: the revision of the whole source, not of this one batch.
+        scopeRevision: state.settings.scopeRevisions.find(scope => scope.departmentId === batch.departmentId && scope.sourceKind === batch.sourceKind)?.revision ?? batch.scopeRevision } }] : [], total: batch ? 1 : 0, page: 1, pageSize: 1 } });
     }
     const body = JSON.parse(String(init.body));
     if (body.operation === "notify") {
@@ -340,4 +343,50 @@ test("D step distinguishes truly empty risks from unresolved risk coverage", asy
     }
     assert.equal(f.state.notificationEffects, 0); assert.equal(f.state.notifyCalls, 1);
   }
+});
+
+const days = (ranges: Array<{ rangeStart: string; rangeEnd: string }>) => ranges.map(range => `${range.rangeStart}/${range.rangeEnd}`);
+test("flow exports the recent window, goes back only for a gap, and stays whole without coverage", () => {
+  const flow = { initialStartDate: "2026-10-15", rollingDays: 30 }, full = [{ start: "2026-10-15", end: "2026-12-19" }];
+  assert.deepEqual(days(planFlowRanges(flow, full, "2026-12-20")), ["2026-11-20/2026-12-20"]);
+  assert.deepEqual(days(planFlowRanges(flow, [{ start: "2026-10-15", end: "2026-11-19" }], "2026-12-20")), ["2026-11-19/2026-12-04", "2026-12-04/2026-12-20"]);
+  assert.deepEqual(days(planFlowRanges(flow, [{ start: "2026-10-15", end: "2026-11-01" }, { start: "2026-12-01", end: "2026-12-20" }], "2026-12-20")), ["2026-11-01/2026-11-25", "2026-11-25/2026-12-20"]);
+  assert.deepEqual(days(planFlowRanges(flow, [], "2026-12-20")), ["2026-10-15/2026-11-06", "2026-11-06/2026-11-28", "2026-11-28/2026-12-20"]);
+  assert.deepEqual(days(planFlowRanges(flow, full, "2026-10-20")), ["2026-10-15/2026-10-20"]);
+  assert.deepEqual(days(planFlowRanges(flow, undefined, "2026-12-20")), ["2026-10-15/2026-12-20"]);
+  assert.deepEqual(days(planFlowRanges({ initialStartDate: "2026-10-15" }, full, "2026-12-20")), ["2026-10-15/2026-12-20"]);
+});
+const claimed = { logicalRunId: "run-1", attemptId: "attempt-1", ruleKey: "jd-logistics-daily", chain: "jd_logistics", accountKey: "jd-test", planDate: "2026-10-15" };
+async function autoimport(f: Awaited<ReturnType<typeof fixture>>, task: Pick<Parameters<typeof runJdLogisticsAutoimportTask>[0], "sources" | "completedSources" | "refreshSources">, exporter = f.exporter) {
+  const reports: Array<ReportSourceEvent | ReportFinalEvent> = [];
+  const result = await runJdLogisticsAutoimportTask({ ...claimed, ...task }, { root: f.root, now, config: f.config, stores: [store], request: f.dependencies.request, exporter,
+    heartbeat: async () => undefined, report: async event => { if (event.kind !== "abandon") reports.push(event); } });
+  return { result, reports };
+}
+test("a flow gap is imported in pieces, oldest first, and reported as one source", async () => {
+  const f = await fixture(["flow"]); f.config.bindings[0].rollingDays = 5; f.state.settings.flowCoverage = [];
+  const { result, reports } = await autoimport(f, { sources: ["flow"], completedSources: [] });
+  assert.equal(f.state.imports, 3); assert.equal(result.outcome, "finished");
+  assert.deepEqual([...f.state.batches.values()].map(batch => [batch.rangeStart, batch.scopeRevision]), [["2026-10-01", 1], ["2026-10-05", 2], ["2026-10-10", 3]]);
+  assert.deepEqual(reports.map(event => event.kind === "source" ? [event.source, event.status, event.rowCount] : [event.outcome, event.errorClass]), [["flow", "imported", 3], ["finished", undefined]]);
+  // The second piece fails: nothing after it is tried, the source is reported failed once.
+  const g = await fixture(["flow"]); g.config.bindings[0].rollingDays = 5; g.state.settings.flowCoverage = [];
+  const broken = await autoimport(g, { sources: ["flow"], completedSources: [] }, async input => { if (g.state.exports === 1) { g.state.exports++; throw new Error("JD_LOGISTICS_FLOW_ROW_LIMIT_EXCEEDED"); } return g.exporter(input); });
+  assert.deepEqual([g.state.exports, g.state.imports], [2, 1]);
+  assert.deepEqual(broken.reports.filter(event => event.kind === "source").map(event => [event.status, event.errorClass]), [["failed", "JD_LOGISTICS_FLOW_ROW_LIMIT_EXCEEDED"]]);
+});
+test("finished inventory sources are repeated only when a notice would be sent", async () => {
+  const task = { sources: ["flow", "realtime_inventory", "inventory_snapshot"] as const, completedSources: ["shop_products"] as const, refreshSources: ["realtime_inventory", "inventory_snapshot"] as const };
+  const off = await fixture(["flow", "realtime_inventory", "inventory_snapshot"]);
+  const quiet = await autoimport(off, structuredClone(task) as never);
+  assert.deepEqual(quiet.reports.flatMap(event => event.kind === "source" ? [event.source] : []), ["flow"]); assert.equal(off.state.exports, 1);
+  const on = await fixture(["flow", "realtime_inventory", "inventory_snapshot"]);
+  Object.assign(on.state.settings.departments[0], { monitorEnabled: true, pushEnabled: true, stockoutThresholdDays: 7 });
+  on.state.settings.notification = { implemented: true, enabled: true, configured: true, groupName: "测试群聊", robotName: "志高助手", configDigest: "a".repeat(64) };
+  await autoimport(on, structuredClone(task) as never); assert.equal(on.state.exports, 3);
+  const headers = { "x-teruisi-autoimport-logical-run-id": "r", "x-teruisi-autoimport-attempt-id": "a", "x-teruisi-autoimport-rule-key": "jd-logistics-daily", "x-teruisi-autoimport-chain": "jd_logistics",
+    "x-teruisi-autoimport-account-key": "jd-test", "x-teruisi-autoimport-plan-date": "2026-10-15", "x-teruisi-autoimport-sources": "flow,realtime_inventory" };
+  assert.deepEqual(parseAutoimportTaskHeaders(headers)?.refreshSources, []);
+  assert.deepEqual(parseAutoimportTaskHeaders({ ...headers, "x-teruisi-autoimport-refresh-sources": "realtime_inventory" })?.refreshSources, ["realtime_inventory"]);
+  assert.equal(parseAutoimportTaskHeaders({ ...headers, "x-teruisi-autoimport-refresh-sources": "shop_products" }), null);
 });

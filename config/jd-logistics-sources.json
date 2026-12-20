@@ -12,7 +12,8 @@
       "authorizedStoreKeys": ["jd-yiyong-director"],
       "warehouseCode": "",
       "initialStartDate": "2026-10-15",
-      "maxSpanDays": 366
+      "maxSpanDays": 366,
+      "rollingDays": 30
     },
     {
       "sourceKind": "shop_products",

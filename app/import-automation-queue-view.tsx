@@ -7,6 +7,8 @@ import {
   BUSINESS_STATE_LABELS,
   TRIGGER_SOURCE_LABELS,
   browserGroupClass,
+  HISTORY_BACKFILL_STATUS,
+  isHistoryBackfillOngoing,
   classifyLogicalRunStatus,
   phaseTone,
   shanghaiIsoDate,
@@ -59,6 +61,8 @@ type AttemptRow = {
   startedAt: string | null;
   finishedAt: string | null;
   errorClass: string;
+  /** Codes per source of this attempt; recorded since 2026-12-21. */
+  sourceErrors?: Array<{ source: string; errorClass: string }>;
   createdAt: string;
 };
 
@@ -346,10 +350,11 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
               const rule = row.ruleKey ? ruleByKey.get(row.ruleKey) : undefined;
               const chain = chainByBackend.get(row.chainKey);
               const maxAttempts = rule?.retry.maxAttempts;
-              const visual = classifyLogicalRunStatus(row.overallStatus, row.finalOutcome, row.countedAttemptCount, maxAttempts);
+              const backfilling = isHistoryBackfillOngoing(row);
+              const visual = backfilling ? HISTORY_BACKFILL_STATUS : classifyLogicalRunStatus(row.overallStatus, row.finalOutcome, row.countedAttemptCount, maxAttempts);
               const open = expandedRunId === row.logicalRunId;
               const detail = detailByRunId[row.logicalRunId];
-              const canRequeue = row.overallStatus === "needs_human" || row.overallStatus === "failed" || visual.bucket === "partial";
+              const canRequeue = row.overallStatus === "needs_human" || row.overallStatus === "failed" || visual.bucket === "partial" || backfilling;
               return <Fragment key={row.logicalRunId}>
                 <tr className={open ? "import-run-expanded" : ""}>
                   <td>
@@ -384,8 +389,8 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                   <td className="import-time">
                     {row.lastFinishedAt ? `结束 ${formatDateTime(row.lastFinishedAt)}` : `更新 ${formatDateTime(row.updatedAt)}`}
                   </td>
-                  <td className={row.lastErrorClass ? "import-run-failure" : "import-monitor-muted"}>
-                    {row.lastErrorClass ? <span className="import-mono">{row.lastErrorClass}</span> : "—"}
+                  <td className={row.lastErrorClass && !backfilling ? "import-run-failure" : "import-monitor-muted"}>
+                    {backfilling ? "按计划分次补" : row.lastErrorClass ? <span className="import-mono">{row.lastErrorClass}</span> : "—"}
                     {row.noAutoRetry && <div>凭据风险（noAutoRetry）</div>}
                   </td>
                   <td>
@@ -425,7 +430,9 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                                       <td className="import-mono">#{idx + 1}</td>
                                       <td className="import-mono">{a.startedAt ? formatDateTime(a.startedAt) : "—"} → {a.finishedAt ? formatDateTime(a.finishedAt) : "运行中"}</td>
                                       <td>{abandoned ? "不计次数（锁忙）" : "计入次数"}</td>
-                                      <td className="import-mono">{a.errorClass || a.recoveryReason || "—"}</td>
+                                      <td className="import-mono">{a.sourceErrors?.length
+                                        ? a.sourceErrors.map((item) => <div key={`${item.source}-${item.errorClass}`}>{sourceLabel(item.source)}：{item.errorClass}</div>)
+                                        : a.errorClass || a.recoveryReason || "—"}</td>
                                     </tr>;
                                   })}
                                 </tbody>

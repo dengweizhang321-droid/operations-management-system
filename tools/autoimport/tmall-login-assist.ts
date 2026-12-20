@@ -4,6 +4,7 @@ import path from "node:path";
 import { closeChromeBrowser, listChromeTargets, readChromeUserAgent } from "../../lib/jackyun/cdp-client";
 import { writeJsonAtomic } from "../../lib/jackyun/json-file";
 import type { TmallStore } from "../../lib/netshop/tmall-store-registry";
+import { observeTmallSession, readTmallSessionState, readTmallWindowSessionDigest } from "../tmall-session-state";
 import { hasChromeWindow, tmallLoginWindowOpenCode } from "../tmall-login-window";
 
 /** After a Tmall task stops at a login that a person has to clear, opens that
@@ -25,6 +26,9 @@ type Request = {
   foreign?: true;
   /** Automatic continuations already used by this task. */
   resumes: number;
+  /** Early renewal only: the login to be replaced. It still opens every seller
+   * page, so only a different one shows that the person signed in. */
+  previousSession?: string;
 };
 
 /** Codes a person clears by signing in. A locked or wrong-store login is not among them. */
@@ -33,6 +37,8 @@ export const tmallSessionRenewalFailedCode = "TMALL_SESSION_RENEWAL_FAILED";
 export const maxAutomaticResumes = 2;
 const settleMs = 15_000;
 const launchPatienceMs = 5 * 60_000;
+/** An open window blocks the store's hourly backfill, and a renewal is not urgent: it is offered again tomorrow. */
+const renewalPatienceMs = 45 * 60_000;
 
 const directory = (root: string) => path.join(root, ".runtime", "tmall-login-assist");
 function requestFile(root: string, storeKey: string) {
@@ -50,10 +56,12 @@ export async function requestTmallLoginAssist(root: string, input: {
   storeKey: string; planDate: string; logicalRunId: string | null; surface: Request["surface"]; now?: Date;
 }) {
   const file = requestFile(root, input.storeKey), previous = await read(file);
+  const previousSession = input.logicalRunId ? undefined : (await readTmallSessionState(root, input.storeKey))?.session;
   const resumes = input.logicalRunId && previous?.logicalRunId === input.logicalRunId ? previous.resumes : 0;
   await mkdir(directory(root), { recursive: true });
   await writeJsonAtomic(file, { version: 1, storeKey: input.storeKey, planDate: input.planDate, logicalRunId: input.logicalRunId,
-    surface: input.surface, phase: "requested", requestedAt: (input.now ?? new Date()).toISOString(), resumes } satisfies Request);
+    surface: input.surface, phase: "requested", requestedAt: (input.now ?? new Date()).toISOString(), resumes,
+    ...(previousSession ? { previousSession } : {}) } satisfies Request);
 }
 
 /** A task met a window that is still open: that window now continues the task.
@@ -91,13 +99,15 @@ export function withTmallLoginAssist<Event extends ReportedEvent>(
 
 type AssistDependencies = {
   root: string; stores: readonly TmallStore[];
-  openWindow: (store: TmallStore) => Promise<unknown>;
+  /** `signIn` shows the sign-in form even while the current login is valid. */
+  openWindow: (store: TmallStore, signIn: boolean) => Promise<unknown>;
   requeue: (logicalRunId: string) => Promise<"queued" | "refused">;
   /** The store's task thread has not finished its own cleanup yet. */
   taskRunning?: (storeKey: string) => boolean;
   log?: (message: string) => void; now?: () => Date;
   listTargets?: (port: number) => Promise<Array<{ type?: string; url?: string }>>;
   userAgent?: (port: number) => Promise<string>; closeWindow?: (port: number) => Promise<unknown>;
+  readSession?: (port: number) => Promise<string | null>;
 };
 
 const beijing = (date: Date) => new Date(date.getTime() + 8 * 3_600_000).toISOString();
@@ -133,15 +143,16 @@ async function advance(request: Request, store: TmallStore, deps: AssistDependen
       if (empty) {
         if (!request.emptyTicks) return { ...request, emptyTicks: 1 };
         await close();
-        await deps.openWindow(store);
+        await deps.openWindow(store, !!request.previousSession);
       }
-    } else await deps.openWindow(store);
+    } else await deps.openWindow(store, !!request.previousSession);
     deps.log?.(`[autoimport] tmall login window opened store=${store.storeKey} surface=${request.surface}`);
     return { ...request, phase: "open", openedAt: now.toISOString(), signedInTicks: 0, emptyTicks: 0 };
   }
 
   // Closed by the person. Having seen the login, or with Alimama, that means "done"; otherwise it means "not now".
-  const closedByPerson = () => finish("window_closed", (request.surface === "alimama" || (request.signedInTicks ?? 0) > 0) && request.resumes < maxAutomaticResumes);
+  // A task that only met a renewal window had a valid login all along: it continues either way.
+  const closedByPerson = () => finish("window_closed", (!!request.previousSession || request.surface === "alimama" || (request.signedInTicks ?? 0) > 0) && request.resumes < maxAutomaticResumes);
   if (!targets) return closedByPerson();
   const userAgent = await agent();
   if (userAgent === null) return request; // Starting or quitting; the next pass knows.
@@ -156,12 +167,19 @@ async function advance(request: Request, store: TmallStore, deps: AssistDependen
     return closedByPerson();
   }
   if (request.emptyTicks) request = { ...request, emptyTicks: 0 };
+  if (request.previousSession && now.getTime() - Date.parse(request.openedAt ?? request.requestedAt) >= renewalPatienceMs) {
+    await close();
+    return finish("not_renewed", request.resumes < maxAutomaticResumes);
+  }
   if (request.surface === "alimama" || settling) return request;
+  const session = request.previousSession ? await (deps.readSession ?? readTmallWindowSessionDigest)(port).catch(() => null) : null;
+  if (request.previousSession && (!session || session === request.previousSession)) return request;
   // A seller page is also shown for a moment before the jump to the login page, hence two ticks in a row.
   const signedInTicks = targets.some(target => target.type === "page" && inSeller(target.url)) ? (request.signedInTicks ?? 0) + 1 : 0;
   if (signedInTicks < 2) return signedInTicks === (request.signedInTicks ?? 0) ? request : { ...request, signedInTicks };
   await close();
-  return finish("signed_in", request.resumes < maxAutomaticResumes);
+  if (session) await observeTmallSession(deps.root, store.storeKey, session, true, now);
+  return finish(session ? "renewed" : "signed_in", request.resumes < maxAutomaticResumes);
 }
 
 /** One pass over all open requests; every failure is logged and left for the next pass or the manual button. */

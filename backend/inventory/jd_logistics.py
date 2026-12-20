@@ -577,6 +577,21 @@ def _monitor_warehouses():
     return list(catalog.values())
 
 
+def _flow_coverage():
+    """Flow days already imported per department, merged, end exclusive. The collector
+    uses it to export recent days only and to find gaps. A warehouse-limited import
+    does not cover a day."""
+    merged = defaultdict(list)
+    ranges = JdLogisticsBatch.objects.filter(source_kind="flow", status__in=["imported", "duplicate"], warehouse_code="", warehouse_key="").values_list("department_id", "range_start", "range_end").distinct().order_by("department_id", "range_start", "range_end")
+    for department_id, start, end in ranges:
+        rows = merged[department_id]
+        if rows and start <= rows[-1][1]:
+            rows[-1][1] = max(rows[-1][1], end)
+        else:
+            rows.append([start, end])
+    return [{"departmentId": key, "ranges": [{"start": start.isoformat(), "end": end.isoformat()} for start, end in rows]} for key, rows in merged.items()]
+
+
 def options():
     from .jd_logistics_notifications import notification_policy
     departments = list(JdLogisticsDepartment.objects.exclude(id__startswith=SELF_OPERATED_PREFIX).order_by("name", "id")[:201])
@@ -586,7 +601,7 @@ def options():
     for key, code, name in JdLogisticsFact.objects.exclude(source_kind=SELF_OPERATED_KIND).exclude(warehouse_key="").values_list("warehouse_key", "warehouse_code", "data__warehouseName").distinct()[:501]:
         warehouses[key] = {"key": key, "code": code, "name": name or code, "identityKind": "code" if code else "name"}
     policy = notification_policy()
-    return _base(departments=[_department_payload(row) for row in departments], warehouses=[value for _key, value in sorted(warehouses.items())[:500]], monitorWarehouses=_monitor_warehouses(), scopeRevisions=[{"departmentId": row.department_id, "sourceKind": row.source_kind, "revision": row.revision} for row in JdLogisticsScope.objects.exclude(source_kind=SELF_OPERATED_KIND).order_by("id")[:800]], sourceKinds=list(SOURCE_KINDS), erpVerificationAvailable=False, notification=policy, notificationAvailable=policy["enabled"] and policy["configured"])
+    return _base(departments=[_department_payload(row) for row in departments], warehouses=[value for _key, value in sorted(warehouses.items())[:500]], monitorWarehouses=_monitor_warehouses(), scopeRevisions=[{"departmentId": row.department_id, "sourceKind": row.source_kind, "revision": row.revision} for row in JdLogisticsScope.objects.exclude(source_kind=SELF_OPERATED_KIND).order_by("id")[:800]], flowCoverage=_flow_coverage(), sourceKinds=list(SOURCE_KINDS), erpVerificationAvailable=False, notification=policy, notificationAvailable=policy["enabled"] and policy["configured"])
 
 
 def _query(options, kind=None):

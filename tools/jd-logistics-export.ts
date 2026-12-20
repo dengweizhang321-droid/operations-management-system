@@ -371,7 +371,38 @@ function watchJhFreshQuery(page: Page, options: JdLogisticsExportOptions) {
   page.on("response", observe);
   return { promise, ready: () => ready, close: () => { closed = true; clearTimeout(timer); page.off("response", observe); } };
 }
+/** Only reads the list, so an incomplete answer (seen on and off since 2026-12-20,
+ * cause unknown) is read again. What each incomplete one looked like, numbers and
+ * flags only, stays in `task-list-readiness.json`; nothing else is retried. */
+export async function settleJhTaskPage<Result>(read: () => Promise<Result>, options: {
+  describe: () => Record<string, unknown>; record: (attempts: Record<string, unknown>[]) => Promise<void>; wait?: () => Promise<void>; attempts?: number;
+}): Promise<Result> {
+  const incomplete: Record<string, unknown>[] = [];
+  for (let attempt = 1; ; attempt++) {
+    try { return await read(); } catch (error) {
+      if (!(error instanceof Error) || error.message !== "JD_LOGISTICS_JH_TASK_PAGE_INCOMPLETE") throw error;
+      incomplete.push({ attempt, at: new Date().toISOString(), ...options.describe() });
+      await options.record(incomplete).catch(() => undefined);
+      if (attempt >= (options.attempts ?? 4)) throw error;
+      await (options.wait ?? (() => new Promise(resolve => setTimeout(resolve, 2000))))();
+    }
+  }
+}
+/** Page-shape facts of a task list answer. Never file names, links or identities. */
+export function describeJhTaskPage(payload: unknown, body: unknown) {
+  const shape = (value: unknown) => typeof value === "number" || typeof value === "boolean" || value === null ? value : typeof value;
+  const answer = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+  const request = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  return { success: shape(answer.success), total: shape(answer.total), pages: shape(answer.pages), pageNum: shape(answer.pageNum), pageSize: shape(answer.pageSize),
+    rows: Array.isArray(answer.data) ? answer.data.length : shape(answer.data),
+    requestPageNum: shape(request.pageNum), requestPageSize: shape(request.pageSize), requestFieldCount: Object.keys(request).length };
+}
 async function readJhTaskPage(page: Page, options: JdLogisticsExportOptions) {
+  let last: Record<string, unknown> = {};
+  return settleJhTaskPage(() => readJhTaskPageOnce(page, options, (payload, body) => { last = describeJhTaskPage(payload, body); }), {
+    describe: () => last, record: value => writeJsonDurable(path.join(options.downloadDirectory, "task-list-readiness.json"), value) });
+}
+async function readJhTaskPageOnce(page: Page, options: JdLogisticsExportOptions, observe: (payload: unknown, body: unknown) => void) {
   await options.assertOwner();
   const pending = page.waitForResponse(response => response.url() === jhListEndpoint && response.request().method() === "POST", { timeout: 20000 });
   void pending.catch(() => undefined);
@@ -383,6 +414,7 @@ async function readJhTaskPage(page: Page, options: JdLogisticsExportOptions) {
   if (Buffer.byteLength(raw) > 256 * 1024) fail("JD_LOGISTICS_JH_TASK_LIST_TOO_LARGE");
   let payload: unknown, body: unknown;
   try { payload = JSON.parse(raw); body = response.request().postDataJSON(); } catch { return fail("JD_LOGISTICS_JH_TASK_LIST_INVALID"); }
+  observe(payload, body);
   return parseJhLogisticsTaskPage(payload, body);
 }
 export async function downloadJhLogisticsFile(page: Page, rawUrl: string | null, target: string) {
@@ -786,6 +818,7 @@ async function exportEnabledProducts(page: Page, context: BrowserContext, surfac
     return { manifest, result };
   } finally { page.off("request", record); tasks.close(); downloads.close(); attachmentProof.close(); }
 }
+export const flowDirectExportMaxRows = 10_000;
 export async function exportFlowSource(page: Page, context: BrowserContext, surface: Surface, options: JdLogisticsExportOptions, manifestPath: string, identityHash: string, observedCodes: Set<string>,
   downloader: FlowDownloader = context.request) {
   await visibleRangeDates(surface, options.rangeStart, logisticsDayAfter(options.rangeEnd, -1), "起始时间");
@@ -797,6 +830,8 @@ export async function exportFlowSource(page: Page, context: BrowserContext, surf
   if (queryResponse.status() !== 200) fail("JD_LOGISTICS_FLOW_QUERY_TOTAL_UNPROVEN");
   const queryRaw = await queryResponse.text(); if (Buffer.byteLength(queryRaw) > 2 * 1024 * 1024) fail("JD_LOGISTICS_FLOW_QUERY_TOTAL_UNPROVEN");
   const expectedRowCount = flowLogisticsQueryTotal(JSON.parse(queryRaw), queryResponse.request().postDataJSON(), options);
+  // Beyond this JD answers the export without a file (2026-12-20); a shorter `rollingDays` is needed, not a retry.
+  if (expectedRowCount > flowDirectExportMaxRows) fail("JD_LOGISTICS_FLOW_ROW_LIMIT_EXCEEDED");
   await confirmLogisticsSourceReadiness(page, surface, options, expectedRowCount, fullScopeHash);
   const observedBusinessUnitCode = await identity(surface, observedCodes, options.businessUnitCode);
   const manifest: LogisticsExportManifest = { version: 2, identity: identityHash, stage: "baseline", runId: options.runId, executionId: options.executionId,

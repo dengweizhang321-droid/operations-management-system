@@ -116,6 +116,10 @@ HISTORY_MAX_DATES = 45
 AUTOIMPORT_TICK_AND_CLAIM_LOCK_KEY = -8433280872051622611
 
 
+# plan_summary.attemptErrors: hourly attempts of one day with several sources each.
+ATTEMPT_ERRORS_MAX = 200
+
+
 def _lock_tick_and_claim() -> None:
     """Must be called inside an open `transaction.atomic()` block (tick_and_
     claim's own, immediately after entering it) -- the lock is released
@@ -904,9 +908,13 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
         # (``duplicate``, or a fresher same-day snapshot). jd_promotion's
         # notifyPair is empty (single daily_gap source), so this is a no-op
         # for that chain.
+        # refreshSources names the finished ones among them: the runner skips those
+        # while the notice is switched off, and report_source keeps them finished.
         notify_pair = _chain_profile(rule["chain"])["notifyPair"]
+        refresh_sources: list[str] = []
         if pending_sources:
-            pending_sources = sorted(set(pending_sources) | (set(notify_pair) & set(rule["sources"])))
+            refresh_sources = sorted((set(notify_pair) & set(rule["sources"])) - set(pending_sources))
+            pending_sources = sorted(set(pending_sources) | set(refresh_sources))
         # 建议修3 (任务指令): the complement of pending_sources -- every source
         # under this logical run that some *earlier* attempt (not necessarily
         # this one) already drove to succeeded/verified today. The runner
@@ -932,6 +940,7 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
             "planDate": candidate.plan_date.isoformat(),
             "sources": pending_sources,
             "completedSources": completed_sources,
+            "refreshSources": refresh_sources,
             # 并行调度 (方案.md §3 item 2): additive field so the scheduler can
             # track its own per-group in-flight count without re-deriving the
             # group from ruleKey/rules_by_key itself.
@@ -1072,7 +1081,7 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
     if history_missing_dates is not None and not _valid_history_dates(history_missing_dates):
         raise WorkflowApiError("historyMissingDates 必须是不重复的 YYYY-MM-DD 日期数组", code="invalid_request", status=400)
     with transaction.atomic():
-        run, _attempt = _current_attempt(logical_run_id, attempt_id)
+        run, attempt = _current_attempt(logical_run_id, attempt_id)
         try:
             result = AutomationModuleResult.objects.select_for_update().get(
                 logical_run_id=run.logical_run_id, module_key=_module_key(run.chain_key, source),
@@ -1084,6 +1093,20 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         # backfill runs as a daily task and reports yesterday-only completeness.
         if run.trigger_source == HISTORY_TRIGGER and status in {"imported", "duplicate"} and history_missing_dates:
             status = "partial"
+        # Every attempt keeps its own codes: sourceErrors below only holds the latest
+        # per source, so an earlier cause would be lost with the next retry.
+        attempt_errors = run.plan_summary.get("attemptErrors")
+        attempt_errors = attempt_errors if isinstance(attempt_errors, list) else []
+        if error_class:
+            attempt_errors = [*attempt_errors, {
+                "attemptId": str(attempt.attempt_id), "source": source, "errorClass": error_class[:120],
+            }][-ATTEMPT_ERRORS_MAX:]
+        if status in {"failed", "partial"} and result.import_status == "succeeded":
+            # A finished source offered again for the notice (refreshSources): today's
+            # data is in, so a failed repetition never takes that back.
+            run.plan_summary = {**run.plan_summary, "attemptErrors": attempt_errors}
+            run.save(update_fields=["plan_summary", "updated_at"])
+            return {"source": source, "status": status}
         succeeded_status = status in {"imported", "duplicate"}
         result.download_status = "succeeded" if succeeded_status else result.download_status
         result.validate_status = "succeeded" if succeeded_status else result.validate_status
@@ -1108,7 +1131,7 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         result.evidence_state = "verified" if succeeded_status else result.evidence_state
         result.evidence_observed_at = django_timezone.now()
         result.save()
-        plan_summary_updates: dict[str, object] = {}
+        plan_summary_updates: dict[str, object] = {"attemptErrors": attempt_errors} if error_class else {}
         if status in {"failed", "partial"} and error_class:
             # Keep the latest error code per source so a failed day can be
             # diagnosed from the task row itself (no new column needed).
@@ -1117,7 +1140,10 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         elif status == "imported" and error_class:
             # A warning beside a successful import (e.g. JD_MARKET_IMAGES_LOW): visible on
             # the source, without touching its status, the run's outcome or the retries.
-            plan_summary_updates = {"sourceErrors": {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}}
+            plan_summary_updates = {**plan_summary_updates, "sourceErrors": {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}}
+        elif succeeded_status and source in (run.plan_summary.get("sourceErrors") or {}):
+            # Solved by this attempt; the earlier code stays in attemptErrors.
+            plan_summary_updates = {"sourceErrors": {key: value for key, value in run.plan_summary["sourceErrors"].items() if key != source}}
         if success_date_count is not None or failed_date_count is not None or batch_ids is not None:
             plan_summary_updates = {**plan_summary_updates, "dailyGap": {
                 "successDateCount": success_date_count, "failedDateCount": failed_date_count, "batchIds": batch_ids,

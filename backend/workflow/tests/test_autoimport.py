@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone as django_timezone
 
-from workflow import autoimport
+from workflow import automation_run_query, autoimport
 from workflow.automation_run_query import list_logical_runs, parse_run_list_options
 from workflow.automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
 from workflow.errors import WorkflowApiError
@@ -485,6 +485,39 @@ class JdLogisticsUnchangedBehaviourTests(TestCase):
         # shared daily notice, even though realtime_inventory already succeeded.
         self.assertEqual(sorted(reclaimed["sources"]), ["inventory_snapshot", "realtime_inventory", "shop_products"])
         self.assertEqual(reclaimed["completedSources"], ["flow"])
+        self.assertEqual(reclaimed["refreshSources"], ["realtime_inventory"])
+
+    def test_failed_repetition_keeps_a_finished_source_and_every_attempt_keeps_its_codes(self):
+        def report(task, source, status, error=None):
+            autoimport.report_source(task["logicalRunId"], task["attemptId"], {
+                "kind": "source", "source": source, "status": status, "stage": "imported", "rowCount": 1,
+                **({"errorClass": error} if error else {})})
+
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 0)):
+            first = autoimport.tick_and_claim("helper-5791")
+            report(first, "flow", "failed", "JD_LOGISTICS_A")
+            report(first, "shop_products", "imported")
+            report(first, "realtime_inventory", "imported")
+            report(first, "inventory_snapshot", "failed", "JD_LOGISTICS_B")
+            autoimport.report_final(first["logicalRunId"], first["attemptId"], {"kind": "final", "outcome": "finished"})
+        # finished_at is real time, so the retry is queued here directly.
+        autoimport.requeue(first["logicalRunId"])
+        with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 5)):
+            second = autoimport.tick_and_claim("helper-5791")
+            report(second, "realtime_inventory", "failed", "JD_LOGISTICS_C")
+            report(second, "inventory_snapshot", "imported")
+            report(second, "flow", "imported")
+            autoimport.report_final(second["logicalRunId"], second["attemptId"], {"kind": "final", "outcome": "finished"})
+        row = AutomationModuleResult.objects.get(logical_run_id=first["logicalRunId"], dataset="realtime_inventory")
+        self.assertEqual((row.import_status, row.business_state), ("succeeded", "verified"))
+        run = AutomationLogicalRun.objects.get(logical_run_id=first["logicalRunId"])
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+        self.assertEqual(run.plan_summary["sourceErrors"], {})
+        attempts = automation_run_query.list_attempts(first["logicalRunId"], page=1, page_size=20)["items"]
+        self.assertEqual([item["sourceErrors"] for item in attempts], [
+            [{"source": "flow", "errorClass": "JD_LOGISTICS_A"}, {"source": "inventory_snapshot", "errorClass": "JD_LOGISTICS_B"}],
+            [{"source": "realtime_inventory", "errorClass": "JD_LOGISTICS_C"}],
+        ])
 
     def test_four_of_four_succeeded_is_finished_complete(self):
         with _rules_file(), _frozen_beijing_time(_beijing(2026, 12, 4, 9, 0)):
