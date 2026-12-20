@@ -782,7 +782,7 @@ def _read_shop_insights(platform: str, shop_name: str, periods: dict[str, dict[s
                 pkey,
                 {
                     "skuId": (sku_id or "").strip(),
-                    "productName": (pname or str(r.get("商品名称") or r.get("ProName") or pkey)).strip(),
+                    "productName": (str(r.get("商品名称") or r.get("ProName") or "").strip() or (pname or pkey).strip()),
                     "category": str(r.get("三级类目") or r.get("ThirdCategoryName") or "").strip(),
                     "paymentCents": 0,
                     "orders": 0,

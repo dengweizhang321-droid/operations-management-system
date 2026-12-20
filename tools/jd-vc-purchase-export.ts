@@ -79,7 +79,16 @@ function formatCellTime(value: unknown): string {
     const iso = new Date(ms).toISOString();
     return `${iso.slice(0, 10)} ${iso.slice(11, 19)}`;
   }
-  return cleanText(value);
+  const raw = cleanText(value);
+  if (raw.length <= 40) return raw;
+  // Multi-booking reserve times are comma-separated; keep deduplicated latest timestamp within 40 chars.
+  const parts = [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];
+  if (parts.length > 0) {
+    const joined = parts.join(", ");
+    if (joined.length <= 40) return joined;
+    return parts[parts.length - 1]!.slice(0, 40);
+  }
+  return raw.slice(0, 40);
 }
 
 /**
@@ -295,10 +304,22 @@ export async function runJdVcPurchaseExportAndImport(options: {
           }
 
           // 3. Poll VC 任务管理 (vc_p002) until taskId completes and download XLSX
+          let taskListHeaders: Record<string, string> = {};
+          const captureTaskHeaders = (req: { url: () => string; headers: () => Record<string, string> }) => {
+            if (/ITaskViewVendorJsfService\.getTaskList/i.test(req.url()) && Object.keys(taskListHeaders).length === 0) {
+              const h = { ...req.headers() };
+              delete h.cookie;
+              delete h.host;
+              delete h["content-length"];
+              taskListHeaders = h;
+            }
+          };
+          page.on("request", captureTaskHeaders);
           await page.goto(TASK_CENTER_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-          await page.waitForTimeout(2_000);
+          await page.waitForTimeout(4_000);
+          page.off("request", captureTaskHeaders);
           const dateFrom = `${shiftIsoDays(rangeEnd, -3)} 00:00:00`;
-          const dateTo = `${shiftIsoDays(rangeEnd, 1)} 23:59:59`;
+          const dateTo = `${shiftIsoDays(rangeEnd, 1)} 00:00:00`;
           let downloadUrl = "";
           let remoteFileName = `采购订单明细导出_${rangeStart}_${rangeEnd}.xlsx`;
 
@@ -308,8 +329,12 @@ export async function runJdVcPurchaseExportAndImport(options: {
               headers: {
                 accept: "application/json, text/plain, */*",
                 "content-type": "application/json;charset=UTF-8",
+                "dsm-lang": "zh_CN",
+                "dsm-platform": "pc",
+                "x-requested-with": "XMLHttpRequest",
                 origin: "https://shop-portal-module.jd.com",
                 referer: TASK_CENTER_URL,
+                ...taskListHeaders,
               },
               data: {
                 condition: {

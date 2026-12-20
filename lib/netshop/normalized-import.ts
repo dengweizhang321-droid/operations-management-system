@@ -1160,7 +1160,9 @@ function buildNetshopRows(input: NetshopImportInput, context: {
           : normalizeText(findValue(row.raw, [/^spu$/i, /spu.?id/i, /spuid/i, /SPU编码/i])));
       const productName = input.source === "tmall_product_assets"
         ? normalizeText(row.raw["商品名称"])
-        : input.source === "jackyun_shop_goods"
+        : input.source === "jd_b2b"
+          ? normalizeText(row.raw["商品名称"] ?? row.raw["ProName"])
+          : input.source === "jackyun_shop_goods"
           ? normalizeText(row.raw["货品名称"] ?? row.raw["系统货品名称"] ?? row.raw["网店商品名称"] ?? row.raw["goodsName"])
           : input.source === "jd_traffic_source"
             ? normalizeText(row.raw["流量来源"] ?? row.raw["渠道名称"] ?? row.raw["sourceName"])

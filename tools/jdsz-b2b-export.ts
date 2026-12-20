@@ -54,6 +54,8 @@ export type JdszB2bImportResult = {
   coveredDates: string[];
 };
 
+const B2B_RECOMMEND_LIST_URL =
+  "https://jdsz.jd.com/szweb/view/reports-center/recommend-report-temp.html";
 const B2B_REPORT_PAGE_URL =
   "https://jdsz.jd.com/szweb/view/reports-center/recommend-report-detail-temp.html?reportName=enterprisesPro&brand=%2Fbrand%2FreportCenter%2FdownLoadReport.html";
 const B2B_API_BASE =
@@ -237,42 +239,103 @@ export async function runJdszB2bExportAndImport(options: {
     try {
       const browser = await connectPlaywrightBrowser(options.account.browser.debugPort);
       try {
+        const ctx = browser.contexts()[0];
         const page = await openOwnedJdPage(browser);
+        let detailPage: typeof page | null = null;
         try {
-          await page.goto(B2B_REPORT_PAGE_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
-          await page.waitForTimeout(3_500);
+          await page.setViewportSize({ width: 1440, height: 1000 });
+          await page.goto(B2B_RECOMMEND_LIST_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+          await page.waitForTimeout(4_500);
           const currentUrl = page.url();
           if (/passport\.jd\.com|login\.jd\.com/i.test(currentUrl)) {
             throw new Error(`JD_SELF_OPERATED_LOGIN_MANUAL_ACTION: 商智企业购未登录 (${currentUrl})`);
           }
+
+          let capturedUrl = "";
+          let capturedHeaders: Record<string, string> = {};
+          const captureRequest = (req: { url: () => string; headers: () => Record<string, string> }) => {
+            if (/getEnterprisesProPreviewData\.ajax/i.test(req.url()) && !capturedUrl) {
+              capturedUrl = req.url();
+              const headers = { ...req.headers() };
+              delete headers.cookie;
+              delete headers.host;
+              delete headers["content-length"];
+              capturedHeaders = headers;
+            }
+          };
+
+          const recommendFrame = page.frames().find((f) => f.url().includes("recommendReport.html"));
+          if (recommendFrame && ctx) {
+            const popupPromise = ctx.waitForEvent("page", { timeout: 10_000 }).catch(() => null);
+            await recommendFrame.evaluate(() => {
+              const cards = document.querySelectorAll(".report-container-list");
+              for (let i = 0; i < cards.length; i += 1) {
+                const text = cards[i]?.textContent || "";
+                if (text.includes("企业购") && text.includes("商品明细报表")) {
+                  const nodes = cards[i]!.querySelectorAll("button, a, span, div");
+                  for (let j = nodes.length - 1; j >= 0; j -= 1) {
+                    if ((nodes[j]?.textContent || "").trim() === "查看详情") {
+                      (nodes[j] as HTMLElement).click();
+                      return;
+                    }
+                  }
+                }
+              }
+            });
+            detailPage = await popupPromise;
+          }
+
+          const activePage = detailPage ?? page;
+          activePage.on("request", captureRequest);
+          if (detailPage) {
+            await detailPage.waitForTimeout(5_500);
+            if (!capturedUrl) {
+              await detailPage.reload({ waitUntil: "domcontentloaded", timeout: 45_000 });
+              await detailPage.waitForTimeout(5_000);
+            }
+          } else {
+            await page.goto(B2B_REPORT_PAGE_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+            await page.waitForTimeout(5_000);
+          }
+
           const allRows: JdszB2bRow[] = [];
           for (const date of dates) {
             if (options.onProgress) await options.onProgress();
-            const params = new URLSearchParams({
-              startDate: date,
-              endDate: date,
-              date,
-              brandId: "all",
-              thirdCategoryId: "all",
-              provinceId: "all",
-              cityId: "all",
-              formFlag: "",
-              projectId: "100146",
-              secondSourceId: "2002",
-              skuId: "",
-              firstBuTypeId: "",
-              secondBuTypeId: "",
-              isRdc: "0",
-              saleChannal: "1",
-              proType: "SKU",
-              dateType: "",
-            });
-            const url = `${B2B_API_BASE}?${params.toString()}`;
-            const response = await page.request.get(url, {
+            let requestUrl: string;
+            if (capturedUrl) {
+              const parsed = new URL(capturedUrl);
+              parsed.searchParams.set("startDate", date);
+              parsed.searchParams.set("endDate", date);
+              parsed.searchParams.set("date", date);
+              requestUrl = parsed.toString();
+            } else {
+              const params = new URLSearchParams({
+                startDate: date,
+                endDate: date,
+                date,
+                brandId: "all",
+                thirdCategoryId: "all",
+                provinceId: "all",
+                cityId: "all",
+                formFlag: "",
+                projectId: "100146",
+                secondSourceId: "2002",
+                skuId: "",
+                firstBuTypeId: "",
+                secondBuTypeId: "",
+                isRdc: "0",
+                saleChannal: "1",
+                proType: "SKU",
+                dateType: "",
+              });
+              requestUrl = `${B2B_API_BASE}?${params.toString()}`;
+            }
+            const response = await activePage.request.get(requestUrl, {
               headers: {
-                accept: "application/json, text/plain, */*",
-                referer: B2B_REPORT_PAGE_URL,
+                accept: "*/*",
+                referer: "https://jdsz.jd.com/brand/reportCenter/downLoadReport.html",
                 "x-requested-with": "XMLHttpRequest",
+                ...capturedHeaders,
               },
               timeout: 30_000,
             });
@@ -287,6 +350,7 @@ export async function runJdszB2bExportAndImport(options: {
           }
           return allRows;
         } finally {
+          await detailPage?.close().catch(() => undefined);
           await page.close().catch(() => undefined);
         }
       } finally {
