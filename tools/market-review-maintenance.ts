@@ -15,6 +15,7 @@ import { MARKET_MAINTENANCE_HEADER, MARKET_MAINTENANCE_PATH } from "../lib/marke
  *   prompts [--category …] [--apply]                         add missing subcategories, then save and activate the reviewed prompts
  *   prompts --rollback <promptId> --apply                    activate an earlier version again
  *   trial --category <三级类目> --model <模型 ID> [--apply]    recognize about 20 known images with the new prompt and compare; calls the model
+ *         [--sku <SKU> …]                                  try only these SKUs instead
  *   rerecognize --category <三级类目> [--apply]               reject open results whose classification was never confirmed, so they run again
  * Every applied page is appended to a receipt under outputs/market-review-maintenance before the next one starts.
  */
@@ -32,7 +33,7 @@ function options(argv: readonly string[]) {
   const values = new Map<string, string[]>();
   for (let index = 1; index < argv.length; index += 1) {
     const name = argv[index]!;
-    if (!["--start", "--end", "--category", "--revert", "--restore", "--base-url", "--apply", "--model", "--rollback"].includes(name)) throw new Error(`未知参数 ${name}`);
+    if (!["--start", "--end", "--category", "--revert", "--restore", "--base-url", "--apply", "--model", "--rollback", "--sku"].includes(name)) throw new Error(`未知参数 ${name}`);
     const value = name === "--apply" ? "1" : argv[index += 1];
     if (!value || value.startsWith("--")) throw new Error(`${name} 缺少取值`);
     values.set(name, [...values.get(name) ?? [], value]);
@@ -119,8 +120,12 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
     }
   } else if (mode === "trial" && all("--category").length && one("--model")) {
     let failures = 0;
+    const skus = new Set(all("--sku"));
     for (const prompt of await reviewedPrompts()) {
-      const rows = await openReviews(prompt.category, (found) => found.length >= 2_000);
+      const wanted = (found: Review[]) => found.filter((row) => skus.has(row.skuCode));
+      const open = await openReviews(prompt.category, (found) => skus.size ? new Set(wanted(found).map((row) => row.skuCode)).size === skus.size : found.length >= 2_000);
+      // One image per named SKU: the newest, as listed.
+      const rows = skus.size ? [...new Map(wanted(open).reverse().map((row) => [row.skuCode, row])).values()] : open;
       const groups = new Map<string, Review[]>();
       for (const row of rows) { const key = row.reviewedSegment || row.aiSegment; groups.set(key, [...groups.get(key) ?? [], row]); }
       const sample: Review[] = [];

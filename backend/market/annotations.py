@@ -26,7 +26,7 @@ from .annotation_prompt_rules import prompt_issues
 from .annotation_rejection import reject_reviews
 from .annotation_planning import (MODEL_REUSE_FULL, MODEL_REUSE_MARKERS, MODEL_REUSE_PRICE, MODEL_REUSE_SIMILAR, build_job_items,
     previous_image_result, record_human_reviews,
-    record_selected_reviews)
+    record_selected_reviews, no_price_is_proven)
 from teruisi_backend.automation_drain import AdmissionClosed, deployed_runtime, read_gate
 from .errors import MarketApiError
 from .models import (
@@ -2045,8 +2045,8 @@ def _complete_job_item(payload: dict[str, object], principal: Principal) -> dict
         high = None if high == 0 else high
     confidence = _integer(result.get("confidenceBps"), "confidenceBps", nullable=True, maximum=10_000)
     reason = _text(result.get("reason", ""), "reason", 1_000)
-    if price_type == "明确无标价" and (price is not None or low is not None or high is not None or not reason or confidence is None or confidence < 9000):
-        raise _error("明确无标价必须有充分证据、至少90%置信度且价格为空")
+    if price_type == "明确无标价" and (price is not None or low is not None or high is not None or not no_price_is_proven(reason, confidence)):
+        raise _error("明确无标价的价格必须为空，并写明“没有售价”或有至少90%置信度")
     raw_digest = _text(result.get("rawDigest", ""), "rawDigest", 64)
     if raw_digest and (len(raw_digest) != 64 or any(char not in "0123456789abcdef" for char in raw_digest)):
         raise _error("模型原始响应摘要无效")
