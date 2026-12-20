@@ -57,3 +57,16 @@ test("a validation run calls the model with its own task identity", async () => 
   const route = await read("app/api/market/annotations/route.ts");
   assert.match(route, /runVisionAnnotation\(\{ \.\.\.task, principal, jobId: `validation\/\$\{runId\}` \}\)/);
 });
+
+test("every annotation view a page asks for passes the Worker edge and is known to Django", async () => {
+  const pages = (await Promise.all(["app/market-annotation-view.tsx", "app/market-validation-samples.tsx"].map(read))).join("\n");
+  const route = await read("app/api/market/annotations/route.ts");
+  const allowed = route.slice(route.indexOf('if (!["workspace"'), route.indexOf("].includes(view)"));
+  const django = await read("backend/market/annotations.py");
+  const asked = new Set([...pages.matchAll(/\bview: "([a-z_]+)"/g)].map((match) => match[1]));
+  assert.ok(asked.has("validation_samples") && asked.has("review"));
+  for (const view of asked) {
+    assert.ok(allowed.includes(`"${view}"`), `${view} is refused by the annotations route`);
+    assert.ok(django.includes(`"${view}"`), `${view} is unknown to Django`);
+  }
+});
