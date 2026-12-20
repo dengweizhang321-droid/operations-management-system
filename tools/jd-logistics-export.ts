@@ -232,7 +232,8 @@ export function assertLogisticsFullScope(controls: LogisticsScopeReadback[], opt
   if (options.sourceKind === "inventory_snapshot" && !controls.some(control => /仓库状态/.test(control.label) && control.values.length === 1 && control.values[0] === "全部")) fail("JD_LOGISTICS_WAREHOUSE_STATUS_NOT_ALL");
   return logisticsHash(controls);
 }
-async function fullScopeReadback(surface: Surface, options: JdLogisticsExportOptions) {
+type ScopeReadback = { hash: string; controls: LogisticsScopeReadback[] };
+async function readFullScope(surface: Surface, options: JdLogisticsExportOptions): Promise<ScopeReadback> {
   const controls = await surface.locator(".el-form-item:visible").evaluateAll(items => items.map(item => {
     const inputs = [...item.querySelectorAll("input:not([type=password]):not([type=hidden]),textarea")]
       .filter(element => (element as HTMLElement).offsetWidth > 0 || (element as HTMLElement).offsetHeight > 0) as HTMLInputElement[];
@@ -241,7 +242,32 @@ async function fullScopeReadback(surface: Surface, options: JdLogisticsExportOpt
         .concat(inputs.filter(input => input.type === "radio" && input.checked).map(input => input.closest("label")?.innerText.trim() ?? "unverified_radio")),
       checked: inputs.some(input => input.type === "checkbox" && input.checked) };
   }));
-  return assertLogisticsFullScope(controls, options);
+  return { hash: assertLogisticsFullScope(controls, options), controls };
+}
+async function fullScopeReadback(surface: Surface, options: JdLogisticsExportOptions) { return (await readFullScope(surface, options)).hash; }
+/** JH fills its form a little after showing it. Every state accepted here is a
+ * complete scope already; only one read twice in a row can be compared with later. */
+export async function settleLogisticsScope(surface: Surface, options: JdLogisticsExportOptions, wait: () => Promise<void> = () => new Promise(resolve => setTimeout(resolve, 250))) {
+  let last = await readFullScope(surface, options);
+  for (let attempt = 0; attempt < 40; attempt++) {
+    await wait();
+    const next = await readFullScope(surface, options);
+    if (next.hash === last.hash) return next;
+    last = next;
+  }
+  return fail("JD_LOGISTICS_SOURCE_SCOPE_CHANGED");
+}
+/** Which filters differ, by their labels on the page. Values are reduced to their
+ * kind, so the business unit and anything typed there are never written down. */
+export function describeScopeChange(before: readonly LogisticsScopeReadback[], after: readonly LogisticsScopeReadback[]) {
+  const kinds = (control: LogisticsScopeReadback) => control.values.map(value => !value ? "空" : value === "全部" ? "全部" : "有值").join("/") || "无输入框";
+  const changes: Array<{ label: string; before: string; after: string }> = [];
+  const labels = [...new Set([...before, ...after].map(control => control.label))];
+  for (const label of labels) {
+    const [old, now] = [before, after].map(controls => controls.filter(control => control.label === label));
+    if (logisticsHash(old) !== logisticsHash(now)) changes.push({ label: label.slice(0, 40), before: old.map(kinds).join(";") || "没有这一项", after: now.map(kinds).join(";") || "没有这一项" });
+  }
+  return changes.length ? changes.slice(0, 20) : [{ label: "", before: "顺序不同", after: "顺序不同" }];
 }
 async function selectAllWarehouseStatus(surface: Surface, options: JdLogisticsExportOptions) {
   if (options.sourceKind !== "inventory_snapshot") return;
@@ -274,14 +300,18 @@ async function selectScopeStatus(surface: Surface, field: Locator, value: "全�
 /** Set only the observed product/JH scope controls, then validate the complete
  * visible scope. Shared by the real exporter and read-only source probes. */
 export async function prepareJdLogisticsSourceScope(surface: Surface, options: JdLogisticsExportOptions) {
+  return (await prepareSourceScope(surface, options)).hash;
+}
+async function prepareSourceScope(surface: Surface, options: JdLogisticsExportOptions): Promise<ScopeReadback> {
   if (options.warehouseCode) fail("JD_LOGISTICS_WAREHOUSE_FILTER_NOT_VERIFIED");
   if (options.sourceKind === "shop_products") {
     if (options.sourceStatus !== "enabled") fail("JD_LOGISTICS_ENABLED_PRODUCT_SCOPE_MISMATCH");
     await selectEnabledProductStatus(surface);
   } else if (options.sourceKind === "realtime_inventory" || options.sourceKind === "inventory_snapshot") {
     await setScope(surface, options); await selectAllWarehouseStatus(surface, options);
+    return settleLogisticsScope(surface, options);
   } else fail("JD_LOGISTICS_SCOPE_SOURCE_NOT_SUPPORTED");
-  return fullScopeReadback(surface, options);
+  return readFullScope(surface, options);
 }
 async function displayedRowCounts(surface: Surface) {
   return [...new Set([...(await visibleText(surface)).matchAll(/共\s*([\d,]+)\s*条/g)].map(match => Number(match[1].replaceAll(",", ""))))];
@@ -312,37 +342,44 @@ export async function confirmLogisticsSourceReadiness(page: Page, surface: Surfa
 export type RealtimeQueryEvidence = NonNullable<LogisticsExportManifest["queryEvidence"]>;
 /** `displayed` lists what the page showed after the wait; empty means no readable total. */
 export type RealtimeCountRecord = {
-  version: 1; outcome: "requerying" | "matched_after_requery" | "download_row_count_gate";
-  checks: Array<{ apiTotal: number; displayed: number[]; observedAt: string }>;
+  version: 1; outcome: "requerying" | "matched_after_requery" | "download_row_count_gate" | "scope_changed_again";
+  checks: Array<{ apiTotal: number; displayed: number[]; observedAt: string; scopeChanges?: ReturnType<typeof describeScopeChange> }>;
 };
 /**
  * Realtime inventory only. The rendered total can lag behind or be overwritten
  * by the page's own default query, so a mismatch is queried once more. If it
  * still differs, the export may proceed: the downloaded workbook must hold
- * exactly the returned API total or nothing is imported. The scope filters are
- * never relaxed, and a failed second query still stops before any export.
+ * exactly the returned API total or nothing is imported. A form that filled in
+ * late differs from the one compared with although both are complete: the scope
+ * is then set and read again before that same second query, once. The scope
+ * filters are never relaxed: every read must be complete, both queries and the
+ * export must carry the exact full-scope request, and a second change or a
+ * failed second query still stops before any export.
  */
 export async function confirmRealtimeInventoryCount(input: {
-  page: Page; surface: Surface; options: JdLogisticsExportOptions; scopeHash: string; first: RealtimeQueryEvidence;
-  requery: () => Promise<RealtimeQueryEvidence>; record: (value: RealtimeCountRecord) => Promise<void>;
-}): Promise<RealtimeQueryEvidence> {
-  const { page, surface, options, scopeHash } = input;
+  page: Page; surface: Surface; options: JdLogisticsExportOptions; scope: ScopeReadback; first: RealtimeQueryEvidence;
+  rescope: () => Promise<ScopeReadback>; requery: () => Promise<RealtimeQueryEvidence>; record: (value: RealtimeCountRecord) => Promise<void>;
+}): Promise<{ evidence: RealtimeQueryEvidence; scopeHash: string }> {
+  const { page, surface, options } = input;
   if (options.sourceKind !== "realtime_inventory") fail("JD_LOGISTICS_JH_SOURCE_INVALID");
+  let scope = input.scope;
   const checks: RealtimeCountRecord["checks"] = [];
-  const matches = async (evidence: RealtimeQueryEvidence) => {
-    try { await confirmLogisticsSourceReadiness(page, surface, options, evidence.total, scopeHash); return true; }
+  const check = async (evidence: RealtimeQueryEvidence): Promise<"matched" | "count" | "scope"> => {
+    try { await confirmLogisticsSourceReadiness(page, surface, options, evidence.total, scope.hash); return "matched"; }
     catch (error) { if (!(error instanceof Error) || error.message !== "JD_LOGISTICS_SOURCE_COUNT_UNSTABLE") throw error; }
-    if (await fullScopeReadback(surface, options) !== scopeHash) fail("JD_LOGISTICS_SOURCE_SCOPE_CHANGED");
+    const current = await readFullScope(surface, options), changed = current.hash !== scope.hash;
     const displayed = (await displayedRowCounts(surface).catch(() => [] as number[])).slice(0, 10);
-    checks.push({ apiTotal: evidence.total, displayed, observedAt: new Date().toISOString() });
-    return false;
+    checks.push({ apiTotal: evidence.total, displayed, observedAt: new Date().toISOString(), ...(changed ? { scopeChanges: describeScopeChange(scope.controls, current.controls) } : {}) });
+    return changed ? "scope" : "count";
   };
-  if (await matches(input.first)) return input.first;
+  const first = await check(input.first);
+  if (first === "matched") return { evidence: input.first, scopeHash: scope.hash };
   await input.record({ version: 1, outcome: "requerying", checks });
-  const second = await input.requery();
-  const matched = await matches(second);
-  await input.record({ version: 1, outcome: matched ? "matched_after_requery" : "download_row_count_gate", checks });
-  return second;
+  if (first === "scope") scope = await input.rescope();
+  const evidence = await input.requery(), second = await check(evidence);
+  await input.record({ version: 1, outcome: second === "matched" ? "matched_after_requery" : second === "scope" ? "scope_changed_again" : "download_row_count_gate", checks });
+  if (second === "scope") fail("JD_LOGISTICS_SOURCE_SCOPE_CHANGED");
+  return { evidence, scopeHash: scope.hash };
 }
 export function assertJhExportRequest(body: unknown, options: JdLogisticsExportOptions) {
   const expected = jhLogisticsExportRequest(options);
@@ -521,13 +558,15 @@ async function exportJhSource(page: Page, options: JdLogisticsExportOptions, man
   try {
     observedCodes.clear(); surface = await navigate();
     observedBusinessUnitCode = await identity(surface, observedCodes, options.businessUnitCode);
-    fullScopeHash = await prepareJdLogisticsSourceScope(surface, options);
+    const scope = await prepareSourceScope(surface, options);
+    fullScopeHash = scope.hash;
     // The response observer was installed before navigation. Realtime may
     // legitimately satisfy it through its one fresh initial query.
     if (!fresh.ready()) { await options.assertOwner(); await (await uniqueButton(surface, "查询")).click(); }
     queryEvidence = await fresh.promise;
     if (options.sourceKind === "realtime_inventory") {
-      queryEvidence = await confirmRealtimeInventoryCount({ page, surface, options, scopeHash: fullScopeHash, first: queryEvidence,
+      const confirmed = await confirmRealtimeInventoryCount({ page, surface, options, scope, first: queryEvidence,
+        rescope: async () => { await options.assertOwner(); return prepareSourceScope(surface, options); },
         requery: async () => {
           fresh.close();
           const again = watchJhFreshQuery(page, options);
@@ -535,6 +574,7 @@ async function exportJhSource(page: Page, options: JdLogisticsExportOptions, man
           finally { again.close(); }
         },
         record: value => writeJsonDurable(path.join(options.downloadDirectory, "count-readiness.json"), value) });
+      queryEvidence = confirmed.evidence; fullScopeHash = confirmed.scopeHash;
     } else await confirmLogisticsSourceReadiness(page, surface, options, queryEvidence.total, fullScopeHash);
     count = queryEvidence.total;
   } finally { fresh.close(); }

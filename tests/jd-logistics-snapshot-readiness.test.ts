@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import test from "node:test";
 import { chromium, type Page } from "playwright-core";
-import { assertLogisticsFullScope, confirmLogisticsSourceReadiness, confirmRealtimeInventoryCount, type RealtimeCountRecord } from "../tools/jd-logistics-export";
+import { assertLogisticsFullScope, confirmLogisticsSourceReadiness, confirmRealtimeInventoryCount, describeScopeChange, settleLogisticsScope, type RealtimeCountRecord } from "../tools/jd-logistics-export";
 import type { JdLogisticsExportOptions } from "../lib/jd/logistics-policy";
 
 const chrome = process.env.CHROME_PATH ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
@@ -82,30 +82,31 @@ test("realtime inventory queries once more on a count mismatch, then leaves the 
   const page = await context.newPage();
   const clock = { waitForTimeout: async () => undefined } as unknown as Page;
   const options = { ...scope, sourceKind: "realtime_inventory" as const };
-  const scopeHash = assertLogisticsFullScope(controls, options);
+  const before = { hash: assertLogisticsFullScope(controls, options), controls };
   const evidence = (total: number) => ({ requestHash: "hash", total, observedAt: "2026-12-13T01:33:00.000Z" });
-  const run = async (shown: string, onRequery: () => Promise<ReturnType<typeof evidence>>) => {
-    await page.setContent(`${form}<div id="count">${shown}</div>`);
-    const records: RealtimeCountRecord[] = []; let requeries = 0;
-    const result = confirmRealtimeInventoryCount({ page: clock, surface: page, options, scopeHash, first: evidence(435),
+  const run = async (shown: string, onRequery: () => Promise<ReturnType<typeof evidence>>, scopeForm = form) => {
+    await page.setContent(`${scopeForm}<div id="count">${shown}</div>`);
+    const records: RealtimeCountRecord[] = []; let requeries = 0, rescopes = 0;
+    const result = confirmRealtimeInventoryCount({ page: clock, surface: page, options, scope: before, first: evidence(435),
+      rescope: async () => { rescopes++; return settleLogisticsScope(page, options, async () => undefined); },
       requery: async () => { requeries++; return onRequery(); }, record: async value => { records.push(structuredClone(value)); } });
-    return { result, records, requeries: () => requeries };
+    return { result, records, requeries: () => requeries, rescopes: () => rescopes };
   };
   const show = (text: string) => page.locator("#count").evaluate((element, value) => { element.textContent = value; }, text);
 
   await t.test("a matching count neither queries again nor writes a record", async () => {
     const { result, records, requeries } = await run("共435条", async () => evidence(1));
-    assert.equal((await result).total, 435); assert.equal(requeries(), 0); assert.deepEqual(records, []);
+    assert.equal((await result).evidence.total, 435); assert.equal(requeries(), 0); assert.deepEqual(records, []);
   });
   await t.test("a count that settles after the second query uses the second total", async () => {
     const { result, records, requeries } = await run("共30条", async () => { await show("共436条"); return evidence(436); });
-    assert.equal((await result).total, 436); assert.equal(requeries(), 1);
+    assert.equal((await result).evidence.total, 436); assert.equal(requeries(), 1);
     assert.deepEqual(records.map(value => value.outcome), ["requerying", "matched_after_requery"]);
     assert.deepEqual(records[1].checks.map(({ apiTotal, displayed }) => ({ apiTotal, displayed })), [{ apiTotal: 435, displayed: [30] }]);
   });
   await t.test("a persistent mismatch proceeds after exactly one more query and records both sides", async () => {
     const { result, records, requeries } = await run("共30条 共40条", async () => { await show(""); return evidence(436); });
-    assert.equal((await result).total, 436); assert.equal(requeries(), 1);
+    assert.equal((await result).evidence.total, 436); assert.equal(requeries(), 1);
     assert.equal(records[1].outcome, "download_row_count_gate");
     assert.deepEqual(records[1].checks.map(({ apiTotal, displayed }) => ({ apiTotal, displayed })),
       [{ apiTotal: 435, displayed: [30, 40] }, { apiTotal: 436, displayed: [] }]);
@@ -121,9 +122,31 @@ test("realtime inventory queries once more on a count mismatch, then leaves the 
       return evidence(435);
     });
     await assert.rejects(changed.result, /SOURCE_SCOPE_CHANGED/);
+    assert.equal(changed.records.at(-1)!.outcome, "scope_changed_again");
+  });
+  await t.test("a form that filled in late is set and queried again once, and names what changed", async () => {
+    const late = form + '<div class="el-form-item"><label class="el-form-item__label">事业部</label><input value="EBU4418046540089"></div>';
+    const { result, records, requeries, rescopes } = await run("共435条", async () => evidence(435), late); // 2026-12-20 22:10
+    const confirmed = await result;
+    assert.notEqual(confirmed.scopeHash, before.hash); assert.deepEqual([requeries(), rescopes()], [1, 1]);
+    assert.deepEqual(records.map(value => value.outcome), ["requerying", "matched_after_requery"]);
+    assert.deepEqual(records[0].checks[0].scopeChanges, [{ label: "事业部", before: "没有这一项", after: "有值" }]);
+    assert.equal(JSON.stringify(records).includes("EBU4418046540089"), false);
+    const narrowed = await run("共435条", async () => evidence(435), form.replace('value=""', 'value="subset"'));
+    await assert.rejects(narrowed.result, /PARTIAL_SCOPE_FILTER/); assert.equal(narrowed.requeries(), 0);
+  });
+  await t.test("the scope compared with later is one read twice in a row", async () => {
+    await page.setContent(form); let waits = 0;
+    const settled = await settleLogisticsScope(page, options, async () => {
+      if (++waits === 1) await page.locator(".el-form-item:nth-child(2) input").fill("全部");
+    });
+    assert.deepEqual([waits, settled.controls[1].values], [2, ["全部"]]);
+    let flip = false;
+    await assert.rejects(settleLogisticsScope(page, options, async () => { flip = !flip; await page.locator(".el-form-item:nth-child(2) input").fill(flip ? "" : "全部"); }), /SOURCE_SCOPE_CHANGED/);
+    assert.deepEqual(describeScopeChange(controls, controls.map(item => ({ ...item, values: ["全部"] }))), [{ label: "SKU", before: "空", after: "全部" }]);
   });
   await t.test("other sources cannot use this path", async () => {
-    await assert.rejects(confirmRealtimeInventoryCount({ page: clock, surface: page, options: { ...options, sourceKind: "flow" }, scopeHash,
+    await assert.rejects(confirmRealtimeInventoryCount({ page: clock, surface: page, options: { ...options, sourceKind: "flow" }, scope: before, rescope: async () => before,
       first: evidence(435), requery: async () => evidence(435), record: async () => undefined }), /JH_SOURCE_INVALID/);
   });
 });
