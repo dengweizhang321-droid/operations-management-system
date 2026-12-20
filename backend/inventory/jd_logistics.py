@@ -29,7 +29,7 @@ CONTRACT_VERSION = "jd-logistics-v1"
 SOURCE_KINDS = ("flow", "shop_products", "realtime_inventory", "inventory_snapshot")
 SOURCE_URLS = {"flow": "https://wl.jdl.com/bsc-inventory/flow", "shop_products": "https://wl.jdl.com/supplychain-bbi/esg", "realtime_inventory": "https://jh.jdl.com/#/storage/RealInventory", "inventory_snapshot": "https://jh.jdl.com/#/OfflineInventorySmall"}
 # 京东自营供应链报表与POP京东物流共用来源表，但由 jd_self_operated 独立读写；
-# 下方各POP读取一律排除该来源和其供应商范围。
+# 下方各POP读取只认 SOURCE_KINDS，自营以后新增的来源不会混入。
 SELF_OPERATED_KIND = "self_operated"
 SELF_OPERATED_PREFIX = "jd-selfop-"
 MAX_ROWS = 20_000
@@ -598,14 +598,14 @@ def options():
     if len(departments) > 200:
         _error("事业部数量超出当前页面上限", "query_too_large", 413)
     warehouses = {}
-    for key, code, name in JdLogisticsFact.objects.exclude(source_kind=SELF_OPERATED_KIND).exclude(warehouse_key="").values_list("warehouse_key", "warehouse_code", "data__warehouseName").distinct()[:501]:
+    for key, code, name in JdLogisticsFact.objects.filter(source_kind__in=SOURCE_KINDS).exclude(warehouse_key="").values_list("warehouse_key", "warehouse_code", "data__warehouseName").distinct()[:501]:
         warehouses[key] = {"key": key, "code": code, "name": name or code, "identityKind": "code" if code else "name"}
     policy = notification_policy()
-    return _base(departments=[_department_payload(row) for row in departments], warehouses=[value for _key, value in sorted(warehouses.items())[:500]], monitorWarehouses=_monitor_warehouses(), scopeRevisions=[{"departmentId": row.department_id, "sourceKind": row.source_kind, "revision": row.revision} for row in JdLogisticsScope.objects.exclude(source_kind=SELF_OPERATED_KIND).order_by("id")[:800]], flowCoverage=_flow_coverage(), sourceKinds=list(SOURCE_KINDS), erpVerificationAvailable=False, notification=policy, notificationAvailable=policy["enabled"] and policy["configured"])
+    return _base(departments=[_department_payload(row) for row in departments], warehouses=[value for _key, value in sorted(warehouses.items())[:500]], monitorWarehouses=_monitor_warehouses(), scopeRevisions=[{"departmentId": row.department_id, "sourceKind": row.source_kind, "revision": row.revision} for row in JdLogisticsScope.objects.filter(source_kind__in=SOURCE_KINDS).order_by("id")[:800]], flowCoverage=_flow_coverage(), sourceKinds=list(SOURCE_KINDS), erpVerificationAvailable=False, notification=policy, notificationAvailable=policy["enabled"] and policy["configured"])
 
 
 def _query(options, kind=None):
-    query = JdLogisticsFact.objects.exclude(source_kind=SELF_OPERATED_KIND)
+    query = JdLogisticsFact.objects.filter(source_kind__in=SOURCE_KINDS)
     if kind:
         query = query.filter(source_kind=kind)
     if options.get("departmentId"):
@@ -1221,7 +1221,7 @@ def read(operation, filters):
     if operation == "inventory_monitor":
         return inventory_monitor(filters)
     if operation == "batches":
-        query = JdLogisticsBatch.objects.select_related("department").exclude(source_kind=SELF_OPERATED_KIND)
+        query = JdLogisticsBatch.objects.select_related("department").filter(source_kind__in=SOURCE_KINDS)
         for key, field in (("departmentId", "department_id"), ("businessUnitCode", "department__business_unit_code"), ("sourceKind", "source_kind"), ("batchId", "id")):
             if filters.get(key):
                 query = query.filter(**{field: filters[key]})
@@ -1266,7 +1266,7 @@ def read(operation, filters):
         transfers = _transfer_items(filters)
         goods = set(_query(filters).values_list("department_id", "goods_code_kind", "goods_code").distinct()[:MAX_READ_ROWS + 1])
         confirmed = set(JdLogisticsProductMapping.objects.filter(status__in=["confirmed", "ignored"]).values_list("department_id", "goods_code_kind", "goods_code"))
-        latest = JdLogisticsBatch.objects.select_related("department").filter(status="imported").exclude(source_kind=SELF_OPERATED_KIND)
+        latest = JdLogisticsBatch.objects.select_related("department").filter(status="imported").filter(source_kind__in=SOURCE_KINDS)
         if filters.get("departmentId"):
             latest = latest.filter(department_id=filters["departmentId"])
         if filters.get("businessUnitCode"):
