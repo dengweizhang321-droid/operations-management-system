@@ -1,4 +1,4 @@
-import { mkdir, rename, stat } from "node:fs/promises";
+import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -310,6 +310,18 @@ function attemptLogDirectory(root: string, task: Pick<JackyunDailyAutoimportTask
   // plan/handoff/download/import-manifest location, all of which live under
   // the one shared runId instead (see `runIdFor`/`planPath` below).
   return path.join(root, "outputs", "autoimport", "jackyun-daily", task.logicalRunId, task.attemptId);
+}
+
+/** The error class keeps only a code; the attempt's own log directory keeps
+ * the first line of the message (status, platform codes, field names) so a
+ * failure can be read without re-running. URLs are dropped: they can carry
+ * session tokens. A write failure never changes the attempt's outcome. */
+async function writeAttemptFailureNote(directory: string, source: string, errorClass: string, error: unknown) {
+  const message = (error instanceof Error ? error.message : String(error)).split(/\r?\n/)[0]
+    .replace(/https?:\/\/\S+/gi, "<url>").slice(0, 500);
+  await writeFile(path.join(directory, `${source}-failure.json`),
+    `${JSON.stringify({ source, errorClass, message, recordedAt: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600 })
+    .catch(() => {});
 }
 
 /** 方案.md §3 item 1: "一天一轮，runId 为 autoimport-jackyun-<planDate>" --
@@ -998,6 +1010,7 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
         if (error instanceof AttemptNotCurrent) throw error;
         shopGoodsNeedsHuman = jackyunDailyNeedsHuman(error);
         shopGoodsFailure = errorClassFor(error, shopGoodsNeedsHuman, "SHOP_GOODS");
+        await writeAttemptFailureNote(attemptDirectory, "shop_goods", shopGoodsFailure, error);
       }
     }
 

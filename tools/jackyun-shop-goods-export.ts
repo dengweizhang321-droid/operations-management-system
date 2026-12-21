@@ -2,21 +2,9 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { closeChromeBrowser, launchDedicatedChrome, readChromeUserAgent } from "../lib/jackyun/cdp-client";
-import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
-import { readJackyunLoginConfig } from "../lib/jackyun/windows-dpapi";
-import { authenticateMacVaultSession, getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
-import {
-  inspectJackyunLoginSurface,
-  submitJackyunDpapiLogin,
-  verifyJackyunBrowserBinding,
-  waitForJackyunDpapiSession,
-  resolveJackyunChromiumExecutable,
-} from "../lib/jackyun/dpapi-login";
+import type { JackyunHttpSession } from "../lib/jackyun/direct-http";
 import { normalizeJackyunLocalBaseUrl } from "./jackyun-n8n-pipeline";
-import { waitForUniqueJackyunLoginPage } from "./jackyun-api-export";
-
-const projectRoot = process.env.TERUISI_HELPER_MUTABLE_ROOT || process.cwd();
+import { withJackyunApiSession } from "./jackyun-api-export";
 
 export type JackyunShopGoodsRow = {
   platform: string;
@@ -105,153 +93,66 @@ function normalizeRecord(item: Record<string, unknown>): JackyunShopGoodsRow | n
   };
 }
 
-async function fetchShopGoodsViaPage(page: import("playwright-core").Page): Promise<JackyunShopGoodsRow[]> {
+const SHOP_GOODS_PAGE_SIZE = 200;
+const SHOP_GOODS_MAX_PAGES = 50;
+
+/** Field names only (never values), so a changed response shape can be read from the error. */
+function fieldNames(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "-";
+  const names = Object.keys(value).filter((key) => /^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(key)).slice(0, 20);
+  return names.length ? names.join(",") : "-";
+}
+
+/** Signed, paginated read of Jackyun's shop_goodsearch list through the same
+ * authenticated website protocol the five tables use. Every rejection keeps
+ * the HTTP status and platform codes (see `JackyunHttpSession.request`); a
+ * page that comes back in an unknown shape or a list that never ends fails
+ * loudly instead of being read as "no rows". */
+export async function fetchJackyunShopGoods(http: Pick<JackyunHttpSession, "request">): Promise<JackyunShopGoodsRow[]> {
   const captured: Record<string, unknown>[] = [];
-  // Direct paginated call to Jackyun's verified shop_goodsearch endpoint inside authenticated origin.
-  for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
-    const result = await page.evaluate(async (idx: number) => {
-      const tokenRaw = localStorage.getItem("access_token") ?? localStorage.getItem("token") ?? "";
-      const headers: Record<string, string> = {
-        "content-type": "application/json;charset=UTF-8",
-        accept: "application/json, text/plain, */*",
-        module_code: "shop_goodsearch",
-      };
-      if (tokenRaw) {
-        headers.Authorization = tokenRaw.startsWith("Bearer ") ? tokenRaw : `Bearer ${tokenRaw}`;
-      }
-      const res = await fetch("https://web.jackyun.com/jkyun/omsapi-business/online/goods/queryPageSkuModel", {
-        method: "POST",
-        credentials: "include",
-        headers,
-        body: JSON.stringify({ pageIndex: idx, pageSize: 200, jsonStr: {} }),
-      });
-      return { status: res.status, json: await res.json().catch(() => null) };
-    }, pageIndex);
-    if (result.status < 200 || result.status >= 300 || !result.json) break;
-    const json = result.json as { result?: { data?: unknown[]; rows?: unknown[] }; data?: unknown[] };
-    const rows = Array.isArray(json.result?.data)
-      ? json.result!.data!
-      : Array.isArray(json.data)
-        ? json.data!
-        : Array.isArray(json.result?.rows)
-          ? json.result!.rows!
-          : [];
+  let firstPageShape = "-";
+  for (let pageIndex = 0; pageIndex < SHOP_GOODS_MAX_PAGES; pageIndex += 1) {
+    const result = await http.request<Record<string, unknown>>(
+      "shopGoods",
+      { pageIndex, pageSize: SHOP_GOODS_PAGE_SIZE, jsonStr: {} },
+      "shop_goodsearch",
+    );
+    if (pageIndex === 0) firstPageShape = fieldNames(result);
+    const rows = Array.isArray(result.data) ? result.data : Array.isArray(result.rows) ? result.rows : null;
+    if (!rows) throw new Error(`JACKYUN_SHOP_GOODS_RESPONSE_UNRECOGNIZED: resultFields=${fieldNames(result)}`);
     for (const item of rows) {
-      if (item && typeof item === "object") captured.push(item as Record<string, unknown>);
+      if (item && typeof item === "object" && !Array.isArray(item)) captured.push(item as Record<string, unknown>);
     }
-    if (rows.length < 200) break;
+    if (rows.length < SHOP_GOODS_PAGE_SIZE) {
+      const normalized: JackyunShopGoodsRow[] = [];
+      for (const item of captured) {
+        const row = normalizeRecord(item);
+        if (row) normalized.push(row);
+      }
+      if (normalized.length > 0) return normalized;
+      if (captured.length > 0) {
+        throw new Error(`JACKYUN_SHOP_GOODS_FIELDS_UNRECOGNIZED: rows=${captured.length}; rowFields=${fieldNames(captured[0])}`);
+      }
+      throw new Error(`JACKYUN_SHOP_GOODS_EMPTY: 吉客云网店商品接口返回 0 行（resultFields=${firstPageShape}）`);
+    }
   }
-  const normalized: JackyunShopGoodsRow[] = [];
-  for (const item of captured) {
-    const row = normalizeRecord(item);
-    if (row) normalized.push(row);
-  }
-  if (normalized.length === 0) {
-    throw new Error("JACKYUN_SHOP_GOODS_EMPTY: 未从吉客云网店商品接口采集到任何有效映射记录");
-  }
-  return normalized;
+  throw new Error(`JACKYUN_SHOP_GOODS_TRUNCATED: 超过 ${SHOP_GOODS_MAX_PAGES} 页仍未取完，拒绝导入部分数据`);
 }
 
 export async function runJackyunShopGoodsExportAndImport(options: {
+  /** Kept for callers; the signed session reads the login config from the helper root itself. */
   root?: string;
   planDate: string;
   runId: string;
   downloadDirectory: string;
   baseUrl?: string;
   request?: typeof fetch;
+  /** Test seam; production always uses the five tables' own signed session. */
+  withSession?: <T>(callback: (http: JackyunHttpSession) => Promise<T>) => Promise<T>;
 }): Promise<JackyunShopGoodsExportResult> {
-  const root = options.root ?? projectRoot;
   const baseUrl = normalizeJackyunLocalBaseUrl(options.baseUrl ?? "http://localhost:3000");
   const request = options.request ?? fetch;
-  const login = await readJackyunLoginConfig(root);
-
-  let rows: JackyunShopGoodsRow[] = [];
-  if (login.loginMode === "macos_workflow_vault") {
-    const accountKey = login.vaultAccountKey ?? "jackyun";
-    const before = await getMacVaultChromeStatus(accountKey);
-    if (before.portOccupiedByOther) {
-      throw new Error(`waiting_login：吉客云专用调试端口 ${login.debuggingPort} 已被其他进程占用，拒绝接管。`);
-    }
-    const launchedByUs = !before.running;
-    const useHeadless = process.env.TERUISI_JACKYUN_VISIBLE !== "1";
-    if (before.running && useHeadless && !/HeadlessChrome/i.test(await readChromeUserAgent(before.port))) {
-      throw new Error("waiting_login：吉客云后台任务检测到专用浏览器的可见窗口，请关闭该窗口后重试。");
-    }
-    const auth = await authenticateMacVaultSession(accountKey, {
-      launchIfNeeded: launchedByUs,
-      headless: useHeadless,
-      waitSeconds: Math.max(10, Math.round(login.initialWaitMs / 1000)),
-      afterSubmitWaitSeconds: Math.max(15, Math.round(login.afterSubmitWaitMs / 1000)),
-    });
-    if (auth.chromePort !== login.debuggingPort) {
-      throw new Error(`waiting_login：workflow-vault 返回端口 ${auth.chromePort} 与配置端口 ${login.debuggingPort} 不一致。`);
-    }
-    try {
-      const browser = await connectPlaywrightBrowser(login.debuggingPort);
-      const context = browser.contexts()[0];
-      try {
-        if (!context) throw new Error("API_LOGIN_PAGE_NOT_UNIQUE: no_context");
-        const page = await waitForUniqueJackyunLoginPage(context);
-        if (!page.url().includes("mainframe_web_horizontal.html")) {
-          await page.goto("https://web.jackyun.com/home/mainframe_web_horizontal.html", { waitUntil: "domcontentloaded", timeout: 60000 });
-        }
-        await page.waitForFunction(
-          (expectedTenant: string) => {
-            const sn = document.querySelector("#jlink-sn")?.textContent?.trim();
-            return location.origin === "https://web.jackyun.com" && sn === expectedTenant;
-          },
-          login.tenantId,
-          { timeout: Math.max(15_000, login.initialWaitMs) },
-        );
-        rows = await fetchShopGoodsViaPage(page);
-      } finally {
-        await browser.close();
-      }
-    } finally {
-      if (launchedByUs) {
-        await stopMacVaultChrome(accountKey).catch(() => {});
-      }
-    }
-  } else {
-    const chromePath = resolveJackyunChromiumExecutable();
-    const launched = await launchDedicatedChrome({
-      executablePath: chromePath,
-      profileDirectory: login.profileDirectory,
-      port: login.debuggingPort,
-      startUrl: "https://web.jackyun.com/home/mainframe_web_horizontal.html",
-      headless: true,
-    });
-    if (!launched) throw new Error("waiting_login：专用浏览器端口已占用，自动任务不会接管已打开的浏览器。");
-    let verified = false;
-    try {
-      await verifyJackyunBrowserBinding({
-        chromePath,
-        profileDirectory: login.profileDirectory,
-        port: login.debuggingPort,
-        headless: true,
-        processId: launched.pid,
-      });
-      verified = true;
-      const browser = await connectPlaywrightBrowser(login.debuggingPort);
-      const context = browser.contexts()[0];
-      try {
-        if (!context) throw new Error("API_LOGIN_PAGE_NOT_UNIQUE: no_context");
-        const page = await waitForUniqueJackyunLoginPage(context);
-        await waitForJackyunDpapiSession({
-          inspect: () => inspectJackyunLoginSurface(page, login.tenantId),
-          submit: () => submitJackyunDpapiLogin(page, login),
-          initialWaitMs: login.initialWaitMs,
-          afterSubmitWaitMs: login.afterSubmitWaitMs,
-        });
-        rows = await fetchShopGoodsViaPage(page);
-      } finally {
-        await browser.close();
-      }
-    } finally {
-      if (verified) await closeChromeBrowser(login.debuggingPort);
-      else launched.kill();
-    }
-  }
+  const rows = await (options.withSession ?? withJackyunApiSession)((http) => fetchJackyunShopGoods(http));
 
   const csvText = buildJackyunShopGoodsCsv(rows);
   const bytes = Buffer.from(csvText, "utf8");

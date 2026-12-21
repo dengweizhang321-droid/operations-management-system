@@ -98,16 +98,19 @@ export async function withJackyunApiSession<T>(callback: (http: JackyunHttpSessi
     if (before.running && useHeadless && !/HeadlessChrome/i.test(await readChromeUserAgent(before.port))) {
       throw new Error("waiting_login：吉客云后台任务检测到专用浏览器的可见窗口，请关闭该窗口后重试。");
     }
-    const auth = await authenticateMacVaultSession(accountKey, {
-      launchIfNeeded: launchedByUs,
-      headless: useHeadless,
-      waitSeconds: Math.max(10, Math.round(login.initialWaitMs / 1000)),
-      afterSubmitWaitSeconds: Math.max(15, Math.round(login.afterSubmitWaitMs / 1000)),
-    });
-    if (auth.chromePort !== login.debuggingPort) {
-      throw new Error(`waiting_login：workflow-vault 返回端口 ${auth.chromePort} 与配置端口 ${login.debuggingPort} 不一致。`);
-    }
+    // The browser workflow-vault starts for us is stopped even when its login
+    // fails: a headless window left on the login page helps nobody and holds
+    // the dedicated port.
     try {
+      const auth = await authenticateMacVaultSession(accountKey, {
+        launchIfNeeded: launchedByUs,
+        headless: useHeadless,
+        waitSeconds: Math.max(10, Math.round(login.initialWaitMs / 1000)),
+        afterSubmitWaitSeconds: Math.max(15, Math.round(login.afterSubmitWaitMs / 1000)),
+      });
+      if (auth.chromePort !== login.debuggingPort) {
+        throw new Error(`waiting_login：workflow-vault 返回端口 ${auth.chromePort} 与配置端口 ${login.debuggingPort} 不一致。`);
+      }
       const browser = await connectPlaywrightBrowser(login.debuggingPort);
       const context = browser.contexts()[0];
       let client: PlaywrightPageClient | undefined;

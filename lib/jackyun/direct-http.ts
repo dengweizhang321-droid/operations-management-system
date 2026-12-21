@@ -18,6 +18,7 @@ const operations = {
   roleFunctions: { path: "/jkyun/erp/open/role/getfunbyuserid", method: "GET", replaySafe: true },
   rolePermissions: { path: "/jkyun/erp/open/role/getpermissionbyuserid", method: "GET", replaySafe: true },
   dataFieldPermissions: { path: "/jkyun/erp-baseinfo/open/role/listdatafieldbyuserid", method: "GET", replaySafe: true },
+  shopGoods: { path: "/jkyun/omsapi-business/online/goods/queryPageSkuModel", method: "POST", replaySafe: true },
 } as const;
 const origin = "https://web.jackyun.com";
 export type JackyunServerClock = { requestStartedAt: string; receivedAt: string; serverDate: string };
@@ -61,6 +62,12 @@ export function signJackyunForm(data: Record<string, unknown>, session: JackyunS
   const canonical = Object.keys(signed).sort().map(key => key + signed[key]).join("");
   const sign = createHash("md5").update(session.signingSecret + canonical + session.signingSecret).digest("hex").toUpperCase();
   return new URLSearchParams({ ...values, timestamp: signed.timestamp, access_token: signed.access_token, appkey: signed.appkey, sign });
+}
+
+/** Status and platform codes only: never the message, URL or any other body field. */
+function rejectionDetail(status: number, body: Record<string, unknown>) {
+  const safe = (value: unknown) => /^[A-Za-z0-9_.-]{1,24}$/.test(String(value)) ? String(value) : "-";
+  return `: status=${safe(status)}; code=${safe(body.code)}; subCode=${safe(body.subCode)}`;
 }
 
 type SessionOptions = {
@@ -203,7 +210,7 @@ export class JackyunHttpSession {
         continue;
       }
       // No replay after task submission, transport uncertainty, denial or risk verification.
-      throw new Error(spec.replaySafe ? "JACKYUN_HTTP_REQUEST_REJECTED" : "JACKYUN_EXPORT_SUBMISSION_UNCONFIRMED");
+      throw new Error(spec.replaySafe ? "JACKYUN_HTTP_REQUEST_REJECTED" + rejectionDetail(status, body) : "JACKYUN_EXPORT_SUBMISSION_UNCONFIRMED");
     }
   }
 }
