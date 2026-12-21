@@ -4,10 +4,11 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { closeChromeBrowser, launchDedicatedChrome, readChromeUserAgent } from "../lib/jackyun/cdp-client";
+import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser, PlaywrightPageClient } from "../lib/jackyun/playwright-client";
 import { readJackyunLoginConfig } from "../lib/jackyun/windows-dpapi";
-import { authenticateMacVaultSession, getMacVaultChromeStatus, stopMacVaultChrome } from "../lib/jackyun/mac-vault";
+import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
+import { prepareVaultChrome, stopVaultChrome } from "../lib/jackyun/vault-chrome-lifecycle";
 import { inspectJackyunLoginSurface, submitJackyunDpapiLogin, verifyJackyunBrowserBinding, waitForJackyunDpapiSession, isJackyunLoginOrigin, resolveJackyunChromiumExecutable } from "../lib/jackyun/dpapi-login";
 import { createDirectSession, readDirectTasks } from "../lib/jackyun/direct-export";
 import { apiTaskWindowObserved, apiTaskWindowStart, assertApiServerClock } from "../lib/jackyun/api-clock";
@@ -89,15 +90,8 @@ export async function withJackyunApiSession<T>(callback: (http: JackyunHttpSessi
   const login = await readJackyunLoginConfig(projectRoot);
   if (login.loginMode === "macos_workflow_vault") {
     const accountKey = login.vaultAccountKey ?? "jackyun";
-    const before = await getMacVaultChromeStatus(accountKey);
-    if (before.portOccupiedByOther) {
-      throw new Error(`waiting_login：吉客云专用调试端口 ${login.debuggingPort} 已被其他进程占用，拒绝接管。`);
-    }
-    const launchedByUs = !before.running;
     const useHeadless = process.env.TERUISI_JACKYUN_VISIBLE !== "1";
-    if (before.running && useHeadless && !/HeadlessChrome/i.test(await readChromeUserAgent(before.port))) {
-      throw new Error("waiting_login：吉客云后台任务检测到专用浏览器的可见窗口，请关闭该窗口后重试。");
-    }
+    const { launchedByUs } = await prepareVaultChrome(accountKey, login.debuggingPort, useHeadless);
     // The browser workflow-vault starts for us is stopped even when its login
     // fails: a headless window left on the login page helps nobody and holds
     // the dedicated port.
@@ -140,7 +134,8 @@ export async function withJackyunApiSession<T>(callback: (http: JackyunHttpSessi
       }
     } finally {
       if (launchedByUs) {
-        await stopMacVaultChrome(accountKey).catch(() => {});
+        // Falls back to the pid when workflow-vault cannot stop it.
+        await stopVaultChrome(accountKey).catch(() => false);
       }
     }
   }
