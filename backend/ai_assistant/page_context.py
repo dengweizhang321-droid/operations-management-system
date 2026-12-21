@@ -11,7 +11,7 @@ MODULES = {
 VIEWS = {
     "n8n_workflows": {"all", "tmall", "jd", "douyin", "pdd", "erp", "jackyun", "tmall_warehouse", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics", "jd_customer_service"},
     "dashboard": {"overview"}, "shop": {"analysis", "outlets", "platforms", "products", "promotion"},
-    "market": {"ranking", "overview", "compare", "settings"}, "customer_service": {"conversations"},
+    "market": {"ranking", "overview", "compare", "settings"}, "customer_service": {"conversations", "manager"},
     "sales": {"overview", "channel", "category", "finance", "targets"},
     "inventory": {"overview", "age", "plan", "stale", "inbound", "tmall_warehouse", "guangdong"},
     "product": {"overview", "calculator"},

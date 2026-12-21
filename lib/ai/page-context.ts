@@ -23,7 +23,7 @@ export const AI_PAGE_CONTEXT_CATALOG = {
   },
   customer_service: {
     label: "客服分析",
-    views: ["conversations"],
+    views: ["conversations", "manager"],
     suggestedTools: ["get_data_freshness", "get_customer_service_conversations", "search_system_knowledge"],
   },
   sales: {
