@@ -17,3 +17,10 @@ test("客服管家先导入两张订单表，接待数据（覆盖判断依据�
   assert.deepEqual(plan.map((step) => step.source), ["jd_cs_promoted_orders", "jd_cs_recommended_orders", "jd_cs_reception"]);
   assert.deepEqual(plan.map((step) => step.skipWhenEmpty), [true, true, false]);
 });
+
+test("自动化中心：报 not_ready 的来源显示为京东尚未出数，其余按业务状态显示", async () => {
+  const { sourceResultStateLabel } = await import("../lib/imports/autoimport-presentation");
+  assert.equal(sourceResultStateLabel("verified", "not_ready"), "京东尚未出数（次日补采）");
+  assert.equal(sourceResultStateLabel("verified", "rank_locate"), "已验真");
+  assert.equal(sourceResultStateLabel(undefined, undefined), "未开始");
+});

@@ -278,6 +278,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
             "businessState": row.business_state if row else "not_started",
             "batchId": (row.netshop_import_batch_id or None) if row else None,
             "reusedBatchId": (row.reused_batch_id or None) if row else None,
+            "evidenceSource": (row.evidence_source or "") if row else "",
             "errorClass": str(source_errors.get(src) or ""),
         })
     last_error = str(

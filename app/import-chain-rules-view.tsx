@@ -20,7 +20,6 @@ import {
   type ChainSuccessResponse,
 } from "@/lib/imports/chain-success";
 import {
-  BUSINESS_STATE_LABELS,
   attemptProgressLabel,
   browserGroupClass,
   browserGroupLabel,
@@ -32,6 +31,7 @@ import {
   retryLimitLabel,
   shortRunId,
   sourceLabel,
+  sourceResultStateLabel,
   type AutoimportSummaryBucket,
 } from "@/lib/imports/autoimport-presentation";
 import { type CurrentUser } from "./module-view-shared";
@@ -543,7 +543,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                           ? "is-running"
                           : sr?.importStatus === "failed" || sr?.businessState === "gap_remaining"
                             ? "is-failed" : "";
-                      return <span key={srcKey} className={`import-source-seg ${segTone}`} title={`${sourceLabel(srcKey)}：${sr?.errorClass || BUSINESS_STATE_LABELS[sr?.businessState || "not_started"] || "未开始"}`} />;
+                      return <span key={srcKey} className={`import-source-seg ${segTone}`} title={`${sourceLabel(srcKey)}：${sr?.errorClass || sourceResultStateLabel(sr?.businessState, sr?.evidenceSource)}`} />;
                     })}
                   </div>
                   <div className="import-monitor-muted">{progressSummaryText(rule, item, currentStatus?.timezone)}</div>
@@ -668,7 +668,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                         <span className={`import-phase-dot ${phaseTone(sr?.verifyStatus)}`}>回查</span>
                       </div>
                     </td>
-                    <td>{BUSINESS_STATE_LABELS[sr?.businessState || "not_started"] || sr?.businessState || "未开始"}</td>
+                    <td>{sourceResultStateLabel(sr?.businessState, sr?.evidenceSource)}</td>
                     <td className="import-mono">{sr?.errorClass ? <span className="import-run-failure">{sr.errorClass}</span> : (sr?.batchId || sr?.reusedBatchId || "—")}</td>
                   </tr>;
                 })}

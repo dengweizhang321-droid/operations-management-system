@@ -38,9 +38,9 @@ const DIM_PAGE_SIZE = 100;
 const ORDER_PAGE_SIZE = 50;
 const MAX_PAGES = 100;
 /** Probed 2026-12-21: after a few back-to-back calls the api.m.jd.com order lists answered 403
- * while kf.jd.com kept working, so gateway calls are spaced out and a 403/429 is retried once. */
+ * while kf.jd.com kept working, so gateway calls are spaced 4 s apart and a 403/429 is retried once. */
 const FORM_CALL_GAP_MS = 800;
-const GATEWAY_CALL_GAP_MS = 2_500;
+const GATEWAY_CALL_GAP_MS = 4_000;
 const THROTTLE_BACKOFF_MS = 20_000;
 
 export const JD_CS_RECEPTION_HEADERS = [

@@ -1099,3 +1099,24 @@ test("京东商品自动导入（第三批修正）：商智还没出昨天的�
     assert.deepEqual([event?.status, event?.stage, event?.errorClass], ["duplicate", "not_ready", undefined], source);
   }
 });
+
+test("京东商品自动导入（第三批修正）：cs_manager 历史补采每次只取最近 3 个缺口日", async () => {
+  const h = harness();
+  const calls: Array<readonly string[]> = [];
+  let reads = 0;
+  await runJdProductsAutoimportTask(task({ sources: ["cs_manager"], scope: "history" }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readCsManagerCoverage: (async (options: { startDate: string; endDate: string }) => {
+      reads += 1;
+      const expected = allDates(options.startDate, options.endDate);
+      const missing = expected.slice(0, -1);
+      return { coveredDates: expected.filter((date) => !missing.includes(date)), missingDates: reads === 1 ? missing : missing.slice(0, -3) };
+    }) as never,
+    runCsManager: (async (options: { dates: readonly string[] }) => {
+      calls.push(options.dates);
+      return { status: "imported", batchId: "batch-cs", rowCount: 9, batches: [] };
+    }) as never,
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], ["2026-12-17", "2026-12-18", "2026-12-19"]);
+});
