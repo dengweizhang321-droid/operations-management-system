@@ -694,6 +694,7 @@ async function runGapFilledSource(
   attemptHasProgress: () => boolean,
   readMissing: (window: { startDate: string; endDate: string }) => Promise<string[]>,
   runExport: (dates: string[]) => Promise<{ status: "imported" | "duplicate"; batchId: string; rowCount: number }>,
+  historyDaysPerAttempt = 7,
 ): Promise<SourceOutcome> {
   const window = jdDailyGapWindow(now);
   const yesterday = window.endDate;
@@ -704,7 +705,7 @@ async function runGapFilledSource(
   } catch {
     return { status: "failed", stage, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
   }
-  const wantedDates = scope === "history" ? missingDates.slice(-7) : missingDates.filter((d) => d === yesterday);
+  const wantedDates = scope === "history" ? missingDates.slice(-historyDaysPerAttempt) : missingDates.filter((d) => d === yesterday);
   if (wantedDates.length === 0) {
     return { status: "duplicate", stage: "no_gap", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
   }
@@ -741,6 +742,8 @@ async function runGapFilledSource(
   }
 }
 
+export const CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT = 3;
+
 async function runCsManagerSource(
   options: RunnerDependencies,
   store: JdStore,
@@ -758,6 +761,9 @@ async function runCsManagerSource(
     (dates) => (options.runCsManager ?? runJdCsManagerExportAndImport)({
       store, dates, baseUrl, request: options.request ?? fetch,
     }),
+    // Each day costs two api.m.jd.com order-list calls, which JD throttles (403) under bursts:
+    // backfill 3 days per attempt so one attempt sends about six of them.
+    CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT,
   );
 }
 

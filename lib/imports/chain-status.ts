@@ -9,6 +9,8 @@ export type ChainSourceResult = {
   businessState: string;
   batchId: string | null;
   reusedBatchId: string | null;
+  /** The runner's reported stage, e.g. "not_ready" when JD had not published the day yet. */
+  evidenceSource?: string;
   errorClass: string;
 };
 export type ChainTodayItem = {
