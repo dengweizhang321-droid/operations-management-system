@@ -4,6 +4,7 @@ import {
   type InsightPagination, type InsightsContext, type MetricComparison,
   type MetricValue, type SourceRevision,
 } from "@/lib/netshop/insights-contract";
+import type { ShopKeywordRanks, ShopKeywordRankGroup } from "@/lib/netshop/jd-batch3-contract";
 import { isNetshopIsoDate, NetshopQueryError } from "@/lib/netshop/query-contract";
 import { decodeProductInsights, ProductResponseError, type ProductInsightsResponse } from "../products/contract";
 import { decodePromotionInsightsForQuery, type PromotionInsightsResponse } from "@/lib/netshop/promotion-insights-contract";
@@ -155,6 +156,7 @@ export type PanoramaShopInsights = {
     items: PanoramaSearchWordItem[];
   } | null;
   b2bSummary?: PanoramaB2bSummary | null;
+  keywordRanks?: ShopKeywordRanks | null;
 };
 export type StorePanoramaResponse = {
   schemaVersion: typeof PANORAMA_SCHEMA; context: InsightsContext; sectionToken: string;
@@ -592,7 +594,33 @@ function decodeShopInsights(value: unknown): PanoramaShopInsights {
       }),
     };
   }
-  return { tradeOverview, trafficSources, searchWords, b2bSummary };
+  let keywordRanks: ShopKeywordRanks | null = null;
+  if (data.keywordRanks !== null && data.keywordRanks !== undefined) keywordRanks = decodeKeywordRanks(data.keywordRanks);
+  return { tradeOverview, trafficSources, searchWords, b2bSummary, ...(keywordRanks ? { keywordRanks } : {}) };
+}
+function nullableRank(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) return reject("主推款关键词排名数值无效");
+  return value;
+}
+function decodeKeywordRanks(value: unknown): ShopKeywordRanks {
+  const k = record(value), summary = record(k.summary);
+  if (!text(k.latestDate, 10) || !text(k.previousDate, 10) || !Array.isArray(k.windowDates) || k.windowDates.length > 14 || !Array.isArray(k.items) || k.items.length > 60) return reject("主推款关键词排名结构无效");
+  const items = k.items.map((raw): ShopKeywordRankGroup => {
+    const row = record(raw);
+    if (!text(row.skuId, 100) || !text(row.keyword, 300) || !text(row.productName, 400, true) || !Array.isArray(row.series) || row.series.length > 14) return reject("主推款关键词排名字段无效");
+    return {
+      skuId: row.skuId, productName: row.productName, imageUrl: typeof row.imageUrl === "string" ? row.imageUrl : "", keyword: row.keyword,
+      latestRank: nullableRank(row.latestRank), previousRank: nullableRank(row.previousRank), changeVsYesterday: nullableRank(row.changeVsYesterday),
+      series: row.series.map(nullableRank), amountCents7d: nullableRank(row.amountCents7d) ?? 0, impressions7d: nullableRank(row.impressions7d) ?? 0, skuSalesCents7d: nullableRank(row.skuSalesCents7d) ?? 0,
+    };
+  });
+  const count = (key: string) => nullableRank(summary[key]) ?? 0;
+  return {
+    latestDate: k.latestDate, previousDate: k.previousDate, windowDates: k.windowDates.map(item => { if (!text(item, 10)) return reject("主推款关键词排名日期无效"); return item; }),
+    summary: { groupCount: count("groupCount"), skuCount: count("skuCount"), topRankThreshold: count("topRankThreshold") || 20, inTopLatest: count("inTopLatest"), inTopPrevious: count("inTopPrevious"), improvedCount: count("improvedCount"), droppedCount: count("droppedCount") },
+    items, total: items.length, returned: items.length, truncated: false,
+  };
 }
 export function decodeStorePanorama(value: unknown, params: URLSearchParams, revision: string | null | undefined): StorePanoramaResponse {
   if (new TextEncoder().encode(JSON.stringify(value)).length > insightBudget.responseBytes) return reject("全景完整响应超过2MiB");

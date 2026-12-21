@@ -13,6 +13,7 @@ import Dialog from "./ui/dialog";
 import { HintBadge, HoverTip } from "./ui/hover-tip";
 import { SectionOutline } from "./ui/section-outline";
 import { DashboardGridSkeleton } from "./ui/skeleton";
+import MarketHotKeywordsSection from "./market-hot-keywords-section";
 
 const MARKET_RANKING_PAGE_SIZE = 20;
 const { Component: MarketAnnotationView } = createReloadableLazy("market", () => import("./market-annotation-view"));
@@ -1271,6 +1272,7 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
       <div id="mkt-sec-quadrant" className="ui-reveal-section">
         <OperationModeSection data={data} />
         <TrafficQuadrantSection data={data} />
+        <MarketHotKeywordsSection categories={categories} />
         <ProductSignalSection data={data} />
       </div>
       <div id="mkt-sec-opportunity" className="ui-reveal-section">

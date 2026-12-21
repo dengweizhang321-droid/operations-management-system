@@ -51,3 +51,12 @@ test("子进程失败原因：取最后的报错，不取进度行和堆栈；Pl
   assert.equal(childFailureMessage("正在登录\nError: 京东下载中心任务在 10 分钟内未生成完成。\n    at run (/app/x.ts:1:1)\n"), "京东下载中心任务在 10 分钟内未生成完成。");
   assert.equal(childFailureMessage(undefined), "");
 });
+
+test("失败原因：采集器自有码里重复的步骤名被去掉，只留原因", () => {
+  assert.equal(failureCode("JD_PRODUCTS", "RANK_LOCATE", "JDSZ_RANK_LOCATE_EMPTY"), "JD_PRODUCTS_RANK_LOCATE_EMPTY");
+  assert.equal(failureCode("JD_PRODUCTS", "CS_MANAGER", "JD_CS_MANAGER_ORDER_COUNT_MISMATCH: 12 != 13"), "JD_PRODUCTS_CS_MANAGER_ORDER_COUNT_MISMATCH");
+  assert.equal(failureCode("JD_PRODUCTS", "HOT_KEYWORDS", "JDSZ_HOT_KEYWORDS_STORE_NOT_MARKET_ACCOUNT"), "JD_PRODUCTS_HOT_KEYWORDS_STORE_NOT_MARKET_ACCOUNT");
+  assert.equal(failureCode("JD_PRODUCTS", "SEARCH_WORDS", "JDSZ_SEARCH_WORDS_HTTP_403"), "JD_PRODUCTS_SEARCH_WORDS_HTTP_403");
+  // A code that does not repeat the step is kept whole.
+  assert.equal(failureCode("JD_PRODUCTS", "SKU_DAILY", "JD_CHROME_PORT_BUSY: 端口 9224"), "JD_PRODUCTS_SKU_DAILY_JD_CHROME_PORT_BUSY");
+});

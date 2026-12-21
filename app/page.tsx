@@ -17,6 +17,7 @@ import AppShell from "./shell/app-shell";
 import GlobalHeader from "./shell/global-header";
 import ModuleErrorBoundary from "./shell/module-error-boundary";
 import ModuleLoadingState from "./shell/module-loading-state";
+import CustomerServiceTabs from "./customer-service-tabs";
 import {
   createReloadableLazy,
   resetReloadableLazyScope,
@@ -78,6 +79,7 @@ const { Component: OperationsView, controller: operationsCode } = createReloadab
 const { Component: SettingsView, controller: settingsCode } = createReloadableLazy("settings", () => import("./settings-view"));
 const GlobalSearchDialog = lazy(() => import("./global-search-dialog"));
 const { Component: CustomerServiceView, controller: customerServiceCode } = createReloadableLazy("customer_service", () => import("./customer-service-view"));
+const { Component: CustomerServiceManagerView } = createReloadableLazy("customer_service", () => import("./customer-service-manager-view"));
 const { Component: AiModuleView, controller: aiCode } = createReloadableLazy("ai", () => import("./ai-module-view"));
 const { Component: DashboardView, controller: dashboardCode } = createReloadableLazy("dashboard", () => import("./dashboard-module-view"));
 const { Component: ShopView, controller: shopCode } = createReloadableLazy("shop", () => import("./shop-module-view"));
@@ -194,7 +196,7 @@ const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
   dashboard: ({ range, customStartDate, customEndDate, currentUser, authReady, onNavigate }) => <DashboardView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} authReady={authReady} onNavigate={onNavigate} />,
   shop: ({ range, customStartDate, customEndDate, onNavigate, moduleView, onModuleViewChange, overview, onOverviewChange, onApplyPeriod, currentUser, periodKind, shopContext, onShopContextChange, onShopDrill, onShopReturn }) => <ShopView context={shopContext} onContextChange={onShopContextChange} onDrill={onShopDrill} onReturn={onShopReturn} periodKind={periodKind} overview={overview} onOverviewChange={onOverviewChange} onApplyPeriod={onApplyPeriod} currentUser={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} onNavigate={onNavigate} moduleView={normalizeModuleView("shop", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   market: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onApplyPeriod }) => <MarketView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("market", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onApplyPeriod={onApplyPeriod} />,
-  customer_service: ({ customStartDate, customEndDate, currentUser, onNavigate }) => <CustomerServiceView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />,
+  customer_service: ({ customStartDate, customEndDate, currentUser, onNavigate, moduleView, onModuleViewChange }) => <><CustomerServiceTabs active={normalizeModuleView("customer_service", moduleView)} onChange={(next) => onModuleViewChange(next)} />{normalizeModuleView("customer_service", moduleView) === "manager" ? <CustomerServiceManagerView currentUser={currentUser} /> : <CustomerServiceView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />}</>,
   sales: ({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, salesChannelIntent }) => <SalesView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("sales", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} channelDimensionIntent={salesChannelIntent} />,
   inventory: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onAskAi }) => <InventoryView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("inventory", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onAskAi={onAskAi} />,
   product: ({ range, customStartDate, customEndDate, moduleView, onModuleViewChange, currentUser, authReady }) => authReady ? <ProductView key={JSON.stringify(currentUser)} identity={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} moduleView={normalizeModuleView("product", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} /> : <ModuleLoadingState title="正在加载货品管理">正在确认登录身份与数据范围…</ModuleLoadingState>,

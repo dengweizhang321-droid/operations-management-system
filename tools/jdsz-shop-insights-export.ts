@@ -9,7 +9,7 @@ import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-cl
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { normalizeJdLocalBaseUrl } from "./jd-n8n-pipeline";
 
-export type JdszShopInsightKind = "trade_overview" | "traffic_source" | "search_words";
+export type JdszShopInsightKind = "trade_overview" | "traffic_source" | "search_words" | "rank_locate";
 
 export type JdszShopInsightImportResult = {
   status: "imported" | "duplicate";
@@ -19,24 +19,26 @@ export type JdszShopInsightImportResult = {
   filePath: string;
 };
 
-const SOURCE_BY_KIND: Record<JdszShopInsightKind, "jd_shop_overview" | "jd_traffic_source" | "jd_search_words"> = {
+const SOURCE_BY_KIND: Record<JdszShopInsightKind, "jd_shop_overview" | "jd_traffic_source" | "jd_search_words" | "jd_rank_locate"> = {
   trade_overview: "jd_shop_overview",
   traffic_source: "jd_traffic_source",
   search_words: "jd_search_words",
+  rank_locate: "jd_rank_locate",
 };
 
 const PAGE_URL_BY_KIND: Record<JdszShopInsightKind, string> = {
   trade_overview: "https://jdsz.jd.com/szweb/view/tradeAnalysis/tradeSummary.html",
   traffic_source: "https://jdsz.jd.com/szweb/view/view-source/view-flow.html",
   search_words: "https://jdsz.jd.com/squidweb/view/flow/searchKeywordAnalysis.html",
+  rank_locate: "https://jdsz.jd.com/squidweb/view/flow/rankLocation.html",
 };
 
-function csvEscape(value: string) {
+export function csvEscape(value: string) {
   if (/[",\r\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
   return value;
 }
 
-function listIsoDates(startDate: string, endDate: string): string[] {
+export function listIsoDates(startDate: string, endDate: string): string[] {
   const result: string[] = [];
   const cursor = new Date(`${startDate}T00:00:00Z`);
   const end = new Date(`${endDate}T00:00:00Z`);
@@ -47,20 +49,22 @@ function listIsoDates(startDate: string, endDate: string): string[] {
   return result;
 }
 
-export async function readJdszShopInsightCoverage(options: {
+/** Date coverage of one netshop source for one shop, from the completed import batches'
+ * date ranges (the same rule every first-batch JDSZ source uses). */
+export async function readNetshopSourceDateCoverage(options: {
   baseUrl: string;
-  store: Pick<JdStore, "shopName">;
-  kind: JdszShopInsightKind;
+  shopName: string;
+  source: string;
   startDate: string;
   endDate: string;
   request?: typeof fetch;
+  errorPrefix: string;
 }): Promise<{ coveredDates: string[]; missingDates: string[] }> {
-  const source = SOURCE_BY_KIND[options.kind];
   const request = options.request ?? fetch;
   const params = new URLSearchParams({
-    source,
+    source: options.source,
     platform: "京东",
-    shop: options.store.shopName,
+    shop: options.shopName,
     page: "1",
     pageSize: "100",
   });
@@ -68,7 +72,7 @@ export async function readJdszShopInsightCoverage(options: {
     signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
-    throw new Error(`JDSZ_INSIGHT_COVERAGE_HTTP_${response.status}`);
+    throw new Error(`${options.errorPrefix}_HTTP_${response.status}`);
   }
   const body = (await response.json()) as {
     items?: Array<{ status?: string; dateMin?: string | null; dateMax?: string | null; rowCount?: number }>;
@@ -88,7 +92,26 @@ export async function readJdszShopInsightCoverage(options: {
   };
 }
 
-function buildCsv(headers: readonly string[], rows: readonly (readonly (string | number | null | undefined)[])[]): string {
+export async function readJdszShopInsightCoverage(options: {
+  baseUrl: string;
+  store: Pick<JdStore, "shopName">;
+  kind: JdszShopInsightKind;
+  startDate: string;
+  endDate: string;
+  request?: typeof fetch;
+}): Promise<{ coveredDates: string[]; missingDates: string[] }> {
+  return readNetshopSourceDateCoverage({
+    baseUrl: options.baseUrl,
+    shopName: options.store.shopName,
+    source: SOURCE_BY_KIND[options.kind],
+    startDate: options.startDate,
+    endDate: options.endDate,
+    request: options.request,
+    errorPrefix: "JDSZ_INSIGHT_COVERAGE",
+  });
+}
+
+export function buildCsv(headers: readonly string[], rows: readonly (readonly (string | number | null | undefined)[])[]): string {
   const lines = [headers.join(",")];
   for (const row of rows) {
     lines.push(row.map((cell) => csvEscape(cell === null || cell === undefined ? "" : String(cell).trim())).join(","));
@@ -434,6 +457,136 @@ async function fetchSearchWordsRows(
   return rows;
 }
 
+/** 商智 index_range cells ({median,left,right,leftUnit,rightUnit}) -> readable "left~right" text. */
+export function indexRangeText(cell: unknown): string {
+  if (!cell || typeof cell !== "object") return "";
+  const rec = cell as Record<string, unknown>;
+  const left = rec.left === undefined || rec.left === null ? "" : String(rec.left).trim();
+  const right = rec.right === undefined || rec.right === null ? "" : String(rec.right).trim();
+  if (!left && !right) return "";
+  const leftUnit = rec.leftUnit === undefined || rec.leftUnit === null ? "" : String(rec.leftUnit).trim();
+  const rightUnit = rec.rightUnit === undefined || rec.rightUnit === null ? "" : String(rec.rightUnit).trim();
+  return right ? `${left}${leftUnit}~${right}${rightUnit}` : `${left}${leftUnit}`;
+}
+
+export function indexMedian(cell: unknown): number | null {
+  if (cell && typeof cell === "object") {
+    const median = (cell as Record<string, unknown>).median;
+    if (typeof median === "number" && Number.isFinite(median)) return median;
+    if (typeof median === "string" && median.trim() && Number.isFinite(Number(median))) return Number(median);
+  }
+  return null;
+}
+
+/** A plain number cell; ratios stay decimal fractions (0.169 = 16.9%), rounded to 6 digits. */
+export function decimalCell(value: unknown, digits = 6): string {
+  if (value === null || value === undefined || value === "") return "";
+  const numeric = typeof value === "number" ? value : Number(String(value).replace(/,/g, "").trim());
+  if (!Number.isFinite(numeric)) return "";
+  const factor = 10 ** digits;
+  return String(Math.round(numeric * factor) / factor);
+}
+
+/** Headers the 商智 gateway needs on a replay; cookies and browser-controlled headers are never copied. */
+export function jdszReplayHeaders(captured: Record<string, string> | null | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const key of ["user-mnp", "user-mup", "uuid", "p-pin", "menucode", "resappkey", "model"]) {
+    const value = captured?.[key];
+    if (value) result[key] = value;
+  }
+  result["content-type"] = "application/json";
+  result["accept"] = "application/json, text/plain, */*";
+  result["x-requested-with"] = "XMLHttpRequest";
+  return result;
+}
+
+const RANK_LOCATE_PAGE_SIZE = 500;
+const RANK_LOCATE_MAX_PAGES = 20;
+
+async function fetchRankLocateRows(
+  page: import("playwright-core").Page,
+  targetDate: string,
+  captured?: { headers: Record<string, string> | null; body: Record<string, unknown> | null },
+) {
+  const hdrs = jdszReplayHeaders(captured?.headers);
+  const rows: string[][] = [];
+  const seen = new Set<string>();
+  for (let pageNum = 1; pageNum <= RANK_LOCATE_MAX_PAGES; pageNum += 1) {
+    const rowsBeforePage = rows.length;
+    const raw = await page.evaluate(
+      async ([day, num, size, h, baseBody]) => {
+        const base = (baseBody ?? {}) as Record<string, unknown>;
+        const baseFilters = (typeof base.filters === "object" && base.filters !== null ? base.filters : {}) as Record<string, unknown>;
+        const res = await fetch("https://szgateway.jd.com/api/squidajax/paasf/v1/rankLocation/offlineKeywordRank/table.ajax", {
+          method: "POST",
+          credentials: "include",
+          headers: h,
+          body: JSON.stringify({
+            metrics: ["keywordUv", "skuExpoNumRank", "skuExpoNum", "clickPv", "dealOrdAmt", "dealOrdSkuNum", "skuExpoTotalNum", "skuExpoTotalNumChange", "skuExpoNumRankChange", "skuExpoNumRatio", "keywordUvChange", "analysisFlag"],
+            orderBy: [{ desc: true, name: "skuExpoTotalNum" }, { desc: true, name: "skuExpoNumRatio" }],
+            ...base,
+            filters: {
+              ...baseFilters,
+              originalStartDate: { value: day, operator: "eq" },
+              originalEndDate: { value: day, operator: "eq" },
+              dateType: { value: "day", operator: "eq" },
+            },
+            outputDimensions: ["skuId", "keyword"],
+            pageNum: num,
+            pageSize: size,
+          }),
+        });
+        return { status: res.status, data: await res.json().catch(() => null) };
+      },
+      [targetDate, pageNum, RANK_LOCATE_PAGE_SIZE, hdrs, captured?.body ?? null] as const,
+    );
+    if (raw.status !== 200 || !raw.data) throw new Error(`JDSZ_RANK_LOCATE_HTTP_${raw.status}`);
+    const payload = raw.data as { header?: { code?: number }; body?: unknown[] };
+    if (payload.header && typeof payload.header.code === "number" && payload.header.code !== 0) {
+      throw new Error(`JDSZ_RANK_LOCATE_HTTP_${payload.header.code}`);
+    }
+    const list = Array.isArray(payload.body) ? payload.body : [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const sku = item as Record<string, unknown>;
+      const skuId = unwrapMetricValue(sku.skuId);
+      if (!skuId || !Array.isArray(sku.values)) continue;
+      for (const entry of sku.values) {
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        const keyword = unwrapMetricValue(rec.keyword);
+        if (!keyword || seen.has(`${skuId}\u0001${keyword}`)) continue;
+        seen.add(`${skuId}\u0001${keyword}`);
+        rows.push([
+          targetDate,
+          skuId,
+          unwrapMetricValue(sku.skuName),
+          unwrapMetricValue(sku.skuImg),
+          keyword,
+          decimalCell(rec.skuExpoNumRank),
+          decimalCell(rec.skuExpoNum),
+          decimalCell(rec.skuExpoTotalNum),
+          decimalCell(rec.skuExpoNumRatio),
+          decimalCell(rec.clickPv),
+          decimalCell(rec.dealOrdAmt, 2),
+          decimalCell(rec.dealOrdSkuNum),
+          decimalCell(indexMedian(rec.keywordUv)),
+          indexRangeText(rec.keywordUv),
+          decimalCell(rec.skuExpoNumRankChange),
+        ]);
+      }
+    }
+    // A full page can be a truncated page: only a short page proves there is nothing more.
+    if (list.length < RANK_LOCATE_PAGE_SIZE) break;
+    // Probed 2026-12-21: the endpoint returned all 398 SKUs for pageSize 10, so it may ignore
+    // paging. A page that adds nothing new is the same list again; stop instead of refetching it.
+    if (rows.length === rowsBeforePage) break;
+    await page.waitForTimeout(600);
+  }
+  if (rows.length === 0) throw new Error("JDSZ_RANK_LOCATE_EMPTY");
+  return rows;
+}
+
 export async function runJdszShopInsightExportAndImport(options: {
   store: JdStore;
   kind: JdszShopInsightKind;
@@ -475,7 +628,9 @@ export async function runJdszShopInsightExportAndImport(options: {
             ? "tradeSummary/summary/getSummary.ajax"
             : options.kind === "traffic_source"
               ? "flowSource/sourceTable/table.ajax"
-              : "offlineKeywordRank/table.ajax";
+              : options.kind === "rank_locate"
+                ? "rankLocation/offlineKeywordRank/table.ajax"
+                : "offlineKeywordRank/table.ajax";
           if (capturePattern) {
             page.on("request", (req) => {
               if (req.url().includes(capturePattern) && !captured.headers) {
@@ -491,11 +646,18 @@ export async function runJdszShopInsightExportAndImport(options: {
           await page.goto(PAGE_URL_BY_KIND[options.kind], { waitUntil: "domcontentloaded", timeout: 45_000 });
           await page.waitForTimeout(3500);
           await verifyJdszShopIdentity(page, options.store);
+          if (options.kind === "rank_locate") {
+            // The page sends its own table request a few seconds after load; replays are based on it.
+            for (let waited = 0; waited < 12_000 && !captured.headers; waited += 500) await page.waitForTimeout(500);
+          }
           for (const day of sortedDates) {
             if (options.kind === "trade_overview") {
               collectedRows.push(await fetchTradeOverviewRow(page, day, captured));
             } else if (options.kind === "traffic_source") {
               collectedRows.push(...(await fetchTrafficSourceRows(page, day, captured)));
+            } else if (options.kind === "rank_locate") {
+              collectedRows.push(...(await fetchRankLocateRows(page, day, captured)));
+              await page.waitForTimeout(600);
             } else {
               collectedRows.push(...(await fetchSearchWordsRows(page, day, captured)));
             }
@@ -513,7 +675,9 @@ export async function runJdszShopInsightExportAndImport(options: {
     ? ["日期", "浏览量", "访客数", "成交金额", "成交客户数", "成交单量", "成交商品件数", "加购客户数", "加购商品件数", "平均停留时长", "成交转化率", "同行同级均值"]
     : options.kind === "traffic_source"
       ? ["日期", "流量来源", "引入商详浏览量", "引入商详访客数", "引入成交客户数", "引入成交金额", "访客-成交转化率", "UV价值"]
-      : ["日期", "场景", "搜索词", "搜索人数", "曝光次数", "曝光人数", "点击次数", "点击人数", "成交金额", "成交单量", "成交件数", "成交人数", "搜索点击率", "搜索转化率", "成交客单价"];
+      : options.kind === "rank_locate"
+        ? ["日期", "商品SKU", "商品名称", "商品主图", "关键词", "商品排名", "曝光量", "关键词总曝光", "曝光占比", "点击量", "成交金额", "成交件数", "搜索人气指数", "搜索人气区间", "商智排名变化"]
+        : ["日期", "场景", "搜索词", "搜索人数", "曝光次数", "曝光人数", "点击次数", "点击人数", "成交金额", "成交单量", "成交件数", "成交人数", "搜索点击率", "搜索转化率", "成交客单价"];
 
   const csvText = buildCsv(headers, collectedRows);
   const bytes = Buffer.from(csvText, "utf8");
@@ -524,13 +688,46 @@ export async function runJdszShopInsightExportAndImport(options: {
   const filePath = path.join(downloadDir, fileName);
   await writeFile(filePath, bytes);
 
+  const imported = await importNetshopCsv({
+    baseUrl: options.baseUrl,
+    request,
+    source,
+    shopName: options.store.shopName,
+    startDate,
+    endDate,
+    fileName,
+    bytes,
+    failureCode: `JDSZ_${options.kind.toUpperCase()}_IMPORT_FAILED`,
+  });
+  return {
+    status: imported.status,
+    batchId: imported.batchId,
+    rowCount: imported.rowCount ?? collectedRows.length,
+    rawFileSha256,
+    filePath,
+  };
+}
+
+/** POSTs one CSV to the local netshop import and requires an `imported`/`duplicate` result with a batch id. */
+export async function importNetshopCsv(options: {
+  baseUrl: string;
+  request?: typeof fetch;
+  source: string;
+  shopName: string;
+  startDate: string;
+  endDate: string;
+  fileName: string;
+  bytes: Uint8Array;
+  failureCode: string;
+}): Promise<{ status: "imported" | "duplicate"; batchId: string; rowCount: number | undefined }> {
+  const request = options.request ?? fetch;
   const form = new FormData();
-  form.set("source", source);
+  form.set("source", options.source);
   form.set("platform", "京东");
-  form.set("shop_name", options.store.shopName);
-  form.set("expected_start_date", startDate);
-  form.set("expected_end_date", endDate);
-  form.set("file", new File([bytes], fileName, { type: "text/csv;charset=utf-8" }));
+  form.set("shop_name", options.shopName);
+  form.set("expected_start_date", options.startDate);
+  form.set("expected_end_date", options.endDate);
+  form.set("file", new File([options.bytes as BlobPart], options.fileName, { type: "text/csv;charset=utf-8" }));
 
   const response = await request(`${normalizeJdLocalBaseUrl(options.baseUrl)}/api/netshop/import`, {
     method: "POST",
@@ -544,13 +741,7 @@ export async function runJdszShopInsightExportAndImport(options: {
     batch?: { id?: string; rowCount?: number };
   } | null;
   if (!response.ok || !body?.ok || (body.status !== "imported" && body.status !== "duplicate") || !body.batch?.id) {
-    throw new Error(`JDSZ_${options.kind.toUpperCase()}_IMPORT_FAILED: ${body?.message ?? `HTTP ${response.status}`}`);
+    throw new Error(`${options.failureCode}: ${body?.message ?? `HTTP ${response.status}`}`);
   }
-  return {
-    status: body.status,
-    batchId: body.batch.id,
-    rowCount: body.batch.rowCount ?? collectedRows.length,
-    rawFileSha256,
-    filePath,
-  };
+  return { status: body.status, batchId: body.batch.id, rowCount: body.batch.rowCount };
 }

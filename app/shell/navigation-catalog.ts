@@ -28,7 +28,7 @@ export const moduleViewCatalog = {
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
   market: { defaultView: "ranking", views: ["ranking", "overview", "compare", "settings"] },
-  customer_service: { defaultView: "conversations", views: ["conversations"] },
+  customer_service: { defaultView: "conversations", views: ["conversations", "manager"] },
   sales: { defaultView: "overview", views: ["overview", "channel", "category", "finance", "targets"] },
   inventory: { defaultView: "overview", views: ["overview", "age", "plan", "stale", "inbound", "tmall_warehouse", "guangdong"] },
   product: { defaultView: "overview", views: ["overview", "calculator"] },
@@ -123,7 +123,10 @@ export const moduleSubNavCatalog: {
     { view: "compare", label: "竞品对比" },
     { view: "settings", label: "系统和 AI 设置" },
   ],
-  customer_service: [],
+  customer_service: [
+    { view: "conversations", label: "会话与聊天记录" },
+    { view: "manager", label: "客服管家" },
+  ],
   sales: [
     { view: "overview", label: "销售总览" },
     { view: "channel", label: "渠道分析" },

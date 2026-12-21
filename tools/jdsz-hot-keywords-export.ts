@@ -1,0 +1,280 @@
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import { type JdStore } from "../lib/jd/store-registry";
+import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
+import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
+import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
+import {
+  buildCsv,
+  decimalCell,
+  importNetshopCsv,
+  indexMedian,
+  indexRangeText,
+  jdszReplayHeaders,
+  readNetshopSourceDateCoverage,
+} from "./jdsz-shop-insights-export";
+
+/** 商智·热门关键词: 7 个市场类目 × 热搜榜/飙升榜，只在市场榜单账号所在店采集。 */
+
+export type JdszHotKeywordsImportResult = {
+  status: "imported" | "duplicate";
+  batchId: string;
+  rowCount: number;
+  rawFileSha256: string;
+  filePath: string;
+};
+
+export type JdMarketAccountConfig = {
+  storeKey: string;
+  categories: Array<{ key: string; systemCategory: string; secondIndId: string; thirdIndId: string }>;
+};
+
+const HOT_KEYWORDS_PAGE_URL = "https://jdsz.jd.com/squidweb/view/industry/hotKeywords.html";
+const HOT_LIST_URL = "https://szgateway.jd.com/api/squidajax/paasf/v1/hotKeywords/searchKeywordHotList/table.ajax";
+const SOAR_LIST_URL = "https://szgateway.jd.com/api/squidajax/paasf/v1/hotKeywords/searchKeywordSoarList/table.ajax";
+const SOURCE = "jd_hot_keywords";
+const PAGE_SIZE = 100;
+
+const CSV_HEADERS = [
+  "日期", "类目键", "类目名称", "榜单", "排名", "搜索词",
+  "搜索人气指数", "搜索人气区间", "点击人气指数", "点击率", "点击率区间",
+  "成交金额指数", "成交转化率", "快车参考价", "飙升值", "词所属类目",
+] as const;
+
+/** Reads the market-ranking account and its 7 categories. The project root is passed in
+ *, so this module also bundles into the worker helper. */
+export async function readJdMarketAccountConfig(root: string = process.cwd()): Promise<JdMarketAccountConfig> {
+  const parsed = JSON.parse(await readFile(path.join(root, "config", "jd-market-ranking-daily.json"), "utf8")) as {
+    storeKey?: unknown;
+    categories?: unknown;
+  };
+  if (typeof parsed.storeKey !== "string" || !parsed.storeKey || !Array.isArray(parsed.categories)) {
+    throw new Error("JDSZ_HOT_KEYWORDS_CONFIG_INVALID");
+  }
+  const categories = parsed.categories.map((item) => {
+    const rec = (item ?? {}) as Record<string, unknown>;
+    const entry = {
+      key: String(rec.key ?? ""),
+      systemCategory: String(rec.systemCategory ?? ""),
+      secondIndId: String(rec.secondIndId ?? ""),
+      thirdIndId: String(rec.thirdIndId ?? ""),
+    };
+    if (!entry.key || !entry.systemCategory || !entry.secondIndId || !entry.thirdIndId) {
+      throw new Error("JDSZ_HOT_KEYWORDS_CONFIG_INVALID");
+    }
+    return entry;
+  });
+  if (categories.length === 0) throw new Error("JDSZ_HOT_KEYWORDS_CONFIG_INVALID");
+  return { storeKey: parsed.storeKey, categories };
+}
+
+export async function readJdszHotKeywordsCoverage(options: {
+  baseUrl: string;
+  store: Pick<JdStore, "shopName">;
+  startDate: string;
+  endDate: string;
+  request?: typeof fetch;
+}): Promise<{ coveredDates: string[]; missingDates: string[] }> {
+  return readNetshopSourceDateCoverage({
+    baseUrl: options.baseUrl,
+    shopName: options.store.shopName,
+    source: SOURCE,
+    startDate: options.startDate,
+    endDate: options.endDate,
+    request: options.request,
+    errorPrefix: "JDSZ_HOT_KEYWORDS_COVERAGE",
+  });
+}
+
+type ListKind = "hot" | "soar";
+
+async function fetchHotKeywordList(
+  page: import("playwright-core").Page,
+  day: string,
+  category: JdMarketAccountConfig["categories"][number],
+  listKind: ListKind,
+  captured: { headers: Record<string, string> | null; body: Record<string, unknown> | null },
+): Promise<string[][]> {
+  const hdrs = jdszReplayHeaders(captured.headers);
+  const raw = await page.evaluate(
+    async ([url, h, baseBody, dayText, second, third, kind, size]) => {
+      const base = baseBody as Record<string, unknown>;
+      const baseFilters = (typeof base.filters === "object" && base.filters !== null ? base.filters : {}) as Record<string, unknown>;
+      const orderTail = [{ name: "clickUv", desc: true }, { name: "gmvCj", desc: true }, { name: "keyword", desc: true }];
+      const res = await fetch(url, {
+        method: "POST",
+        credentials: "include",
+        headers: h,
+        body: JSON.stringify({
+          ...base,
+          filters: {
+            ...baseFilters,
+            originalStartDate: { value: dayText, operator: "eq" },
+            originalEndDate: { value: dayText, operator: "eq" },
+            dateType: { value: "day", operator: "eq" },
+            chanType: { value: -999, operator: "eq" },
+            shopIndCate2: { value: second, operator: "eq" },
+            shopIndCate3: { value: third, operator: "eq" },
+            cidLevel: { value: 3, operator: "eq" },
+            keywordType: { value: "1", operator: "eq" },
+          },
+          metrics: kind === "soar"
+            ? ["soarValue", "uv", "clickUv", "clickRate", "gmvCj", "cvrCj", "expressBidPrice"]
+            : ["uv", "clickUv", "clickRate", "gmvCj", "cvrCj", "expressBidPrice"],
+          outputDimensions: ["keyword", "firstHcCid3"],
+          orderBy: [{ name: kind === "soar" ? "soarValue" : "uv", desc: true }, ...orderTail],
+          pageNum: 1,
+          pageSize: size,
+        }),
+      });
+      return { status: res.status, data: await res.json().catch(() => null) };
+    },
+    [listKind === "soar" ? SOAR_LIST_URL : HOT_LIST_URL, hdrs, captured.body, day, category.secondIndId, category.thirdIndId, listKind, PAGE_SIZE] as const,
+  );
+  if (raw.status !== 200 || !raw.data) throw new Error(`JDSZ_HOT_KEYWORDS_HTTP_${raw.status}`);
+  const payload = raw.data as { header?: { code?: number }; body?: unknown[] };
+  if (payload.header && typeof payload.header.code === "number" && payload.header.code !== 0) {
+    throw new Error(`JDSZ_HOT_KEYWORDS_HTTP_${payload.header.code}`);
+  }
+  const list = Array.isArray(payload.body) ? payload.body : [];
+  const rows: string[][] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const keyword = typeof rec.keyword === "string" ? rec.keyword.trim() : "";
+    if (!keyword || seen.has(keyword)) continue;
+    seen.add(keyword);
+    const clickRate = rec.clickRate as Record<string, unknown> | undefined;
+    rows.push([
+      day,
+      category.key,
+      category.systemCategory,
+      listKind === "soar" ? "飙升榜" : "热搜榜",
+      String(rows.length + 1),
+      keyword,
+      decimalCell(indexMedian(rec.uv)),
+      indexRangeText(rec.uv),
+      decimalCell(indexMedian(rec.clickUv)),
+      decimalCell(clickRate ? indexMedian(clickRate) : null),
+      indexRangeText(clickRate),
+      decimalCell(indexMedian(rec.gmvCj)),
+      decimalCell(indexMedian(rec.cvrCj)),
+      decimalCell(rec.expressBidPrice, 4),
+      listKind === "soar" ? decimalCell(rec.soarValue) : "",
+      typeof rec.firstHcCid3Name === "string" ? rec.firstHcCid3Name.trim() : "",
+    ]);
+  }
+  return rows;
+}
+
+export async function runJdszHotKeywordsExportAndImport(options: {
+  store: JdStore;
+  dates: readonly string[];
+  baseUrl: string;
+  request?: typeof fetch;
+  /** Project root holding `config/jd-market-ranking-daily.json`. */
+  root?: string;
+  /** Injected for tests. */
+  marketAccount?: JdMarketAccountConfig;
+}): Promise<JdszHotKeywordsImportResult> {
+  if (options.dates.length === 0) throw new Error("JDSZ_HOT_KEYWORDS_NO_DATES");
+  const market = options.marketAccount ?? await readJdMarketAccountConfig(options.root);
+  if (options.store.storeKey !== market.storeKey) {
+    throw new Error("JDSZ_HOT_KEYWORDS_STORE_NOT_MARKET_ACCOUNT");
+  }
+  const sortedDates = [...new Set(options.dates)].sort();
+  const startDate = sortedDates[0]!;
+  const endDate = sortedDates[sortedDates.length - 1]!;
+
+  const collectedRows: string[][] = [];
+  await withJdChromiumRunLock(
+    `jdsz-hot-keywords-${options.store.storeKey}`,
+    async () => {
+      const launched = await launchDedicatedChrome({
+        executablePath: options.store.browser.executablePath,
+        profileDirectory: options.store.browser.userDataDir || options.store.browser.profileDir,
+        profileName: options.store.browser.profileName,
+        port: options.store.browser.debugPort,
+        headless: true,
+        startUrl: "about:blank",
+      });
+      if (!launched) {
+        throw new Error(`JD_CHROME_PORT_BUSY: 端口 ${options.store.browser.debugPort} 已被占用`);
+      }
+      try {
+        const browser = await connectPlaywrightBrowser(options.store.browser.debugPort);
+        try {
+          const page = await openOwnedJdPage(browser);
+          const captured = {
+            headers: null as Record<string, string> | null,
+            body: null as Record<string, unknown> | null,
+          };
+          page.on("request", (req) => {
+            if (req.url().includes("hotKeywords/searchKeywordHotList/table.ajax") && !captured.headers) {
+              captured.headers = req.headers();
+              try {
+                captured.body = JSON.parse(req.postData() ?? "{}");
+              } catch {
+                captured.body = null;
+              }
+            }
+          });
+          await page.goto(HOT_KEYWORDS_PAGE_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+          await page.waitForTimeout(3500);
+          if (/passport\.jd\.com|login/i.test(page.url())) {
+            throw new Error("JD_HOT_KEYWORDS_LOGIN_REQUIRED: 商智页面跳转到登录页，需要人工完成登录验证");
+          }
+          for (let waited = 0; waited < 15_000 && !captured.body; waited += 500) await page.waitForTimeout(500);
+          if (!captured.headers || !captured.body) throw new Error("JDSZ_HOT_KEYWORDS_CAPTURE_MISSING");
+
+          for (const day of sortedDates) {
+            const dayRows: string[][] = [];
+            for (const category of market.categories) {
+              for (const listKind of ["hot", "soar"] as const) {
+                dayRows.push(...(await fetchHotKeywordList(page, day, category, listKind, captured)));
+                await page.waitForTimeout(700);
+              }
+            }
+            if (dayRows.length === 0) throw new Error("JDSZ_HOT_KEYWORDS_EMPTY");
+            collectedRows.push(...dayRows);
+          }
+        } finally {
+          await browser.close();
+        }
+      } finally {
+        await closeChromeBrowser(options.store.browser.debugPort).catch(() => {});
+      }
+    },
+  );
+
+  const bytes = Buffer.from(buildCsv(CSV_HEADERS, collectedRows), "utf8");
+  const rawFileSha256 = createHash("sha256").update(bytes).digest("hex");
+  const downloadDir = path.join(options.store.browser.downloadDir, "hot_keywords");
+  await mkdir(downloadDir, { recursive: true });
+  const fileName = `${SOURCE}_${startDate}_${endDate}.csv`;
+  const filePath = path.join(downloadDir, fileName);
+  await writeFile(filePath, bytes);
+
+  const imported = await importNetshopCsv({
+    baseUrl: options.baseUrl,
+    request: options.request,
+    source: SOURCE,
+    shopName: options.store.shopName,
+    startDate,
+    endDate,
+    fileName,
+    bytes,
+    failureCode: "JDSZ_HOT_KEYWORDS_IMPORT_FAILED",
+  });
+  return {
+    status: imported.status,
+    batchId: imported.batchId,
+    rowCount: imported.rowCount ?? collectedRows.length,
+    rawFileSha256,
+    filePath,
+  };
+}

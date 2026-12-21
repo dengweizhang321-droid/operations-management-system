@@ -39,7 +39,12 @@ export function failureCode(chain: string, step: string, error: unknown): string
   const message = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim();
   const own = stableCode.exec(message)?.[1];
   if (own?.startsWith(`${chain}_`)) return own.slice(0, 120);
-  const reason = own?.slice(0, 60) ?? reasons.find(([, pattern]) => pattern.test(message))?.[0] ?? "UNCLASSIFIED";
+  // A collector's own code often repeats the step ("JDSZ_RANK_LOCATE_EMPTY" for step RANK_LOCATE);
+  // keep only the reason so the final code reads JD_PRODUCTS_RANK_LOCATE_EMPTY.
+  const ownReason = own && /^[A-Z0-9_]+$/.test(step)
+    ? own.replace(new RegExp(`^(?:JDSZ_|JD_)?${step}_(?=[A-Z0-9])`), "")
+    : own;
+  const reason = ownReason?.slice(0, 60) ?? reasons.find(([, pattern]) => pattern.test(message))?.[0] ?? "UNCLASSIFIED";
   return `${chain}_${step}_${reason}`.slice(0, 120);
 }
 

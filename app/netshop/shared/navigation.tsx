@@ -20,10 +20,13 @@ export function NetshopNavigation({
   active,
   onChange,
   onPrepareView,
+  onOpenCustomerService,
 }: {
   active: NetshopView;
   onChange: (view: NetshopView) => void;
   onPrepareView?: (view: NetshopView) => void;
+  /** 打开「客服分析 › 客服管家」；未提供时按钮保持灰色。 */
+  onOpenCustomerService?: () => void;
 }) {
   return <div className="subnav outlet-subnav" role="tablist" aria-label="网店分析子版块">
     {netshopViews.map((view, i) => <button
@@ -37,6 +40,8 @@ export function NetshopNavigation({
       onClick={() => onChange(view)}
     >{labels[i]}</button>)}
     <button type="button" disabled title="待接入企业购明细">企业购分析</button>
-    <button type="button" disabled title="待接入客服报表">客服分析</button>
+    {onOpenCustomerService
+      ? <button type="button" title="打开客服分析 › 客服管家" onClick={onOpenCustomerService}>客服分析</button>
+      : <button type="button" disabled title="待接入客服报表">客服分析</button>}
   </div>;
 }

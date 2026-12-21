@@ -30,7 +30,7 @@ const expectedViews = {
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
   market: { defaultView: "ranking", views: ["ranking", "overview", "compare", "settings"] },
-  customer_service: { defaultView: "conversations", views: ["conversations"] },
+  customer_service: { defaultView: "conversations", views: ["conversations", "manager"] },
   sales: { defaultView: "overview", views: ["overview", "channel", "category", "finance", "targets"] },
   inventory: { defaultView: "overview", views: ["overview", "age", "plan", "stale", "inbound", "tmall_warehouse", "guangdong"] },
   product: { defaultView: "overview", views: ["overview", "calculator"] },

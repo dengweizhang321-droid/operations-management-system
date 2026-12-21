@@ -21,6 +21,12 @@ import {
   type JdszShopInsightKind,
 } from "../jdsz-shop-insights-export";
 import { runJdNativeSkuAssetsExportAndImport } from "../jd-native-sku-assets-export";
+import { readJdCsManagerCoverage, runJdCsManagerExportAndImport } from "../jd-cs-manager-export";
+import {
+  readJdMarketAccountConfig,
+  readJdszHotKeywordsCoverage,
+  runJdszHotKeywordsExportAndImport,
+} from "../jdsz-hot-keywords-export";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only
  * business requests (no body) to the claimed worker thread. The scheduler
@@ -51,6 +57,9 @@ export const jdProductsSources = [
   "trade_overview",
   "traffic_source",
   "search_words",
+  "cs_manager",
+  "rank_locate",
+  "hot_keywords",
 ] as const;
 export type JdProductsSource = (typeof jdProductsSources)[number];
 
@@ -248,6 +257,10 @@ type RunnerDependencies = {
   run?: typeof runMultiStore;
   readShopInsightCoverage?: typeof readJdszShopInsightCoverage;
   runShopInsight?: typeof runJdszShopInsightExportAndImport;
+  readCsManagerCoverage?: typeof readJdCsManagerCoverage;
+  runCsManager?: typeof runJdCsManagerExportAndImport;
+  readHotKeywordsCoverage?: typeof readJdszHotKeywordsCoverage;
+  runHotKeywords?: typeof runJdszHotKeywordsExportAndImport;
   runSkuAssets?: typeof runJdNativeSkuAssetsExportAndImport;
   report: Reporter; heartbeat: Heartbeat;
 };
@@ -663,6 +676,123 @@ async function runShopInsightSource(
   }
 }
 
+/** The day-gap loop shared by the daily 商智/客服 sources: read the 45-day coverage, fetch yesterday
+ * (daily) or the latest 7 gap days (history), read the coverage again. Same contract as
+ * `runShopInsightSource`, which keeps its own copy because it predates this helper. */
+async function runGapFilledSource(
+  stage: string,
+  failureStep: string,
+  scope: AutoimportTaskScope,
+  heartbeat: Heartbeat,
+  now: Date,
+  attemptHasProgress: () => boolean,
+  readMissing: (window: { startDate: string; endDate: string }) => Promise<string[]>,
+  runExport: (dates: string[]) => Promise<{ status: "imported" | "duplicate"; batchId: string; rowCount: number }>,
+): Promise<SourceOutcome> {
+  const window = jdDailyGapWindow(now);
+  const yesterday = window.endDate;
+  const olderThanYesterday = (dates: readonly string[]) => dates.filter((date) => date !== yesterday);
+  let missingDates: string[];
+  try {
+    missingDates = await readMissing(window);
+  } catch {
+    return { status: "failed", stage, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
+  }
+  const wantedDates = scope === "history" ? missingDates.slice(-7) : missingDates.filter((d) => d === yesterday);
+  if (wantedDates.length === 0) {
+    return { status: "duplicate", stage: "no_gap", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
+  }
+  try {
+    const res = await withSubprocessHeartbeat(heartbeat, () => runExport(wantedDates));
+    let remaining = missingDates.filter((d) => !wantedDates.includes(d));
+    try {
+      remaining = await readMissing(window);
+    } catch {
+      /* keep computed remaining */
+    }
+    const stillMissingOlder = olderThanYesterday(remaining);
+    if (scope === "history" && remaining.length > 0 && remaining.length < missingDates.length) {
+      return { status: "partial", stage, rowCount: res.rowCount, batchId: res.batchId, historyMissingDates: stillMissingOlder };
+    }
+    return { status: res.status, stage, rowCount: res.rowCount, batchId: res.batchId, historyMissingDates: stillMissingOlder };
+  } catch (error) {
+    if (error instanceof AttemptNotCurrent) throw error;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
+    const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
+    return {
+      status: "failed",
+      stage,
+      errorClass: needsHuman ? "JD_PRODUCTS_LOGIN_MANUAL_ACTION" : failureCode("JD_PRODUCTS", failureStep, msg),
+      rowCount: 0,
+      needsHuman,
+    };
+  }
+}
+
+async function runCsManagerSource(
+  options: RunnerDependencies,
+  store: JdStore,
+  scope: AutoimportTaskScope,
+  baseUrl: string,
+  heartbeat: Heartbeat,
+  now: Date,
+  attemptHasProgress: () => boolean,
+): Promise<SourceOutcome> {
+  return runGapFilledSource(
+    "cs_manager", "CS_MANAGER", scope, heartbeat, now, attemptHasProgress,
+    async (window) => (await (options.readCsManagerCoverage ?? readJdCsManagerCoverage)({
+      baseUrl, store, startDate: window.startDate, endDate: window.endDate, request: options.request ?? fetch,
+    })).missingDates,
+    (dates) => (options.runCsManager ?? runJdCsManagerExportAndImport)({
+      store, dates, baseUrl, request: options.request ?? fetch,
+    }),
+  );
+}
+
+async function runRankLocateSource(
+  options: RunnerDependencies,
+  store: JdStore,
+  scope: AutoimportTaskScope,
+  baseUrl: string,
+  heartbeat: Heartbeat,
+  now: Date,
+  attemptHasProgress: () => boolean,
+): Promise<SourceOutcome> {
+  // Same session, same coverage rule and same injection points as the other 商智 shop insights.
+  return runShopInsightSource(options, store, "rank_locate", scope, baseUrl, heartbeat, now, attemptHasProgress);
+}
+
+async function runHotKeywordsSource(
+  options: RunnerDependencies,
+  store: JdStore,
+  scope: AutoimportTaskScope,
+  baseUrl: string,
+  heartbeat: Heartbeat,
+  now: Date,
+  attemptHasProgress: () => boolean,
+): Promise<SourceOutcome> {
+  // Hot keywords are an industry (market) view: only the market-ranking account collects them.
+  let marketStoreKey: string;
+  try {
+    marketStoreKey = (await readJdMarketAccountConfig(options.root)).storeKey;
+  } catch {
+    return { status: "failed", stage: "hot_keywords", errorClass: "JD_PRODUCTS_HOT_KEYWORDS_CONFIG_INVALID", rowCount: 0 };
+  }
+  if (store.storeKey !== marketStoreKey) {
+    return { status: "failed", stage: "hot_keywords", errorClass: "JD_PRODUCTS_HOT_KEYWORDS_STORE_NOT_MARKET_ACCOUNT", rowCount: 0 };
+  }
+  return runGapFilledSource(
+    "hot_keywords", "HOT_KEYWORDS", scope, heartbeat, now, attemptHasProgress,
+    async (window) => (await (options.readHotKeywordsCoverage ?? readJdszHotKeywordsCoverage)({
+      baseUrl, store, startDate: window.startDate, endDate: window.endDate, request: options.request ?? fetch,
+    })).missingDates,
+    (dates) => (options.runHotKeywords ?? runJdszHotKeywordsExportAndImport)({
+      store, dates, baseUrl, request: options.request ?? fetch, root: options.root,
+    }),
+  );
+}
+
 async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTask, options: RunnerDependencies) {
   const baseUrl = normalizeJdLocalBaseUrl(options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000");
   const store = options.store ?? await getJdStore(task.accountKey);
@@ -705,6 +835,12 @@ async function runJdProductsAutoimportTaskUnguarded(task: JdProductsAutoimportTa
         outcome = await runSkuAssetsSource(options, store, baseUrl, attemptDir, options.heartbeat, () => anyRealProgress);
       } else if (source === "sku_daily" || source === "spu_daily") {
         outcome = await runDailySource(options, store, source === "sku_daily" ? "sku" : "spu", source, scope, baseUrl, attemptDir, options.heartbeat, now, () => anyRealProgress);
+      } else if (source === "cs_manager") {
+        outcome = await runCsManagerSource(options, store, scope, baseUrl, options.heartbeat, now, () => anyRealProgress);
+      } else if (source === "rank_locate") {
+        outcome = await runRankLocateSource(options, store, scope, baseUrl, options.heartbeat, now, () => anyRealProgress);
+      } else if (source === "hot_keywords") {
+        outcome = await runHotKeywordsSource(options, store, scope, baseUrl, options.heartbeat, now, () => anyRealProgress);
       } else {
         outcome = await runShopInsightSource(options, store, source, scope, baseUrl, options.heartbeat, now, () => anyRealProgress);
       }

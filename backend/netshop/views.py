@@ -125,6 +125,45 @@ def store_panorama(request: HttpRequest) -> JsonResponse:
 
 
 @require_GET
+def cs_manager(request: HttpRequest) -> JsonResponse:
+    from .cs_manager import read_cs_manager, validate_cs_manager_query
+    try:
+        principal = _principal(request)
+        _platforms(principal, ["京东"])
+        spec = validate_cs_manager_query(request.GET)
+        payload, revision = _consistent_read(lambda: read_cs_manager(spec))
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "客服管家读取失败")
+
+
+@require_GET
+def hot_keywords(request: HttpRequest) -> JsonResponse:
+    from .hot_keywords import read_hot_keywords, validate_hot_keywords_query
+    try:
+        principal = _principal(request)
+        _platforms(principal, ["京东"])
+        spec = validate_hot_keywords_query(request.GET)
+        payload, revision = _consistent_read(lambda: read_hot_keywords(spec))
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "热门关键词读取失败")
+
+
+@require_GET
+def sku_keyword_ranks(request: HttpRequest) -> JsonResponse:
+    from .keyword_ranks import read_sku_keyword_ranks, validate_sku_keyword_ranks_query
+    try:
+        principal = _principal(request)
+        _platforms(principal, ["京东"])
+        spec = validate_sku_keyword_ranks_query(request.GET)
+        payload, revision = _consistent_read(lambda: {"ranks": read_sku_keyword_ranks(spec["shop"], spec["skuId"], spec["endDate"])})
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "关键词搜索排名读取失败")
+
+
+@require_GET
 def comparison_insights(request: HttpRequest) -> JsonResponse:
     from .comparison_insights import read_comparison_insights
     started = time.perf_counter()

@@ -35,6 +35,11 @@ const sourceSet = new Set<NetshopSource>([
   "jd_shop_overview",
   "jd_traffic_source",
   "jd_search_words",
+  "jd_cs_reception",
+  "jd_cs_promoted_orders",
+  "jd_cs_recommended_orders",
+  "jd_rank_locate",
+  "jd_hot_keywords",
   "jd_sku_daily",
   "jd_promotion",
   "jd_b2b",
@@ -922,6 +927,11 @@ export function detectDataset(source: NetshopSource, fileName: string, headers: 
   if (source === "jd_shop_overview") return "trade_overview";
   if (source === "jd_traffic_source") return "traffic_source_daily";
   if (source === "jd_search_words") return "search_words_daily";
+  if (source === "jd_cs_reception") return "cs_reception_daily";
+  if (source === "jd_cs_promoted_orders") return "cs_promoted_order_daily";
+  if (source === "jd_cs_recommended_orders") return "cs_recommended_order_daily";
+  if (source === "jd_rank_locate") return "rank_locate_daily";
+  if (source === "jd_hot_keywords") return "hot_keywords_daily";
   if (source === "jd_promotion") return "ad";
   if (source === "jd_b2b") return "b2b";
   if (source === "jd_product_master") return "product_master";
@@ -960,6 +970,154 @@ export function usesSnapshotDate(source: NetshopSource) {
     || source === "tmall_product_master"
     || source === "tmall_product_assets"
     || source === "jackyun_shop_goods";
+}
+
+
+/**
+ * 第三批京东按日来源（客服管家三项、商智排名定位、商智热门关键词）。
+ * 这些来源的维度、行键和指标在这里集中定义；顾客账号不在任何 CSV 里，也不会进入 raw。
+ */
+const JD_BATCH3_DAILY_SOURCES = new Set<NetshopSource>([
+  "jd_cs_reception",
+  "jd_cs_promoted_orders",
+  "jd_cs_recommended_orders",
+  "jd_rank_locate",
+  "jd_hot_keywords",
+]);
+
+export function isJdBatch3DailySource(source: NetshopSource) {
+  return JD_BATCH3_DAILY_SOURCES.has(source);
+}
+
+type JdBatch3RowFields = {
+  productCode: string;
+  skuId: string;
+  spuId: string;
+  productName: string;
+  warehouseType: string;
+  keyParts: string[];
+  metrics: Record<string, number | string | null>;
+};
+
+type JdBatch3Raw = Record<string, string | number | boolean | null>;
+
+function jdBatch3Fields(source: NetshopSource, raw: JdBatch3Raw): JdBatch3RowFields | null {
+  const text = (key: string) => normalizeText(raw[key]);
+  const int = (key: string) => numberFromUnknown(raw[key]);
+  const rate = (key: string) => rateFromUnknown(raw[key]);
+  const cents = (key: string) => moneyCents(raw[key]);
+  if (source === "jd_cs_reception") {
+    const rowType = text("行类型");
+    const waiter = text("客服账号");
+    return {
+      productCode: waiter || "店铺合计",
+      skuId: "",
+      spuId: "",
+      productName: waiter || "店铺合计",
+      warehouseType: rowType,
+      keyParts: [rowType, waiter],
+      metrics: {
+        consultCount: int("咨询量"),
+        receptionCount: int("接待量"),
+        preSaleCustomers: int("售前接待人数"),
+        promotedCustomers: int("促成下单人数"),
+        promotedOrders: int("促成下单订单数"),
+        promotedQuantity: int("促成下单商品件数"),
+        promotedAmountCents: cents("促成下单商品金额"),
+        preSaleConversionRate: rate("售前下单转化率"),
+        responseAvgSeconds: int("平均响应时长秒"),
+        firstResponseAvgSeconds: int("首次平均响应时间秒"),
+        response30sRate: rate("30秒应答率"),
+        response3minRate: rate("3分钟人工回复率"),
+        responseRate: rate("应答率"),
+        satisfiedRate: rate("满意率"),
+        evaluationCount: int("评价数"),
+        goodEvaluationCount: int("好评数"),
+        badEvaluationCount: int("差评数"),
+        leaveMessageCount: int("留言量"),
+        dutyWaiterCount: int("值班客服数"),
+        recommendCustomers: int("推荐人数"),
+        recommendOrderCustomers: int("推荐下单人数"),
+        recommendOrders: int("推荐下单订单数"),
+        recommendAmountCents: cents("推荐下单金额"),
+        recommendConversionRate: rate("推荐转化率"),
+      },
+    };
+  }
+  if (source === "jd_cs_promoted_orders") {
+    const orderId = text("订单编号");
+    const sku = text("商品SKU");
+    const waiter = text("客服账号");
+    return {
+      productCode: orderId,
+      skuId: sku,
+      spuId: "",
+      productName: text("商品名称"),
+      warehouseType: text("订单状态"),
+      keyParts: [orderId, sku, waiter],
+      metrics: { quantity: int("数量"), unitPriceCents: cents("单价"), amountCents: cents("金额") },
+    };
+  }
+  if (source === "jd_cs_recommended_orders") {
+    const orderId = text("订单编号");
+    const sku = text("商品SKU");
+    const waiter = text("客服账号");
+    return {
+      productCode: orderId,
+      skuId: sku,
+      spuId: "",
+      productName: text("商品名称"),
+      warehouseType: text("订单状态码"),
+      keyParts: [orderId, sku, waiter, text("推荐时间")],
+      metrics: { quantity: int("数量"), amountCents: cents("商品金额"), paidAmountCents: cents("实付金额") },
+    };
+  }
+  if (source === "jd_rank_locate") {
+    const sku = text("商品SKU");
+    const keyword = text("关键词");
+    return {
+      productCode: keyword,
+      skuId: sku,
+      spuId: "",
+      productName: text("商品名称"),
+      warehouseType: "",
+      keyParts: [sku, keyword],
+      metrics: {
+        rank: int("商品排名"),
+        impressions: int("曝光量"),
+        keywordImpressions: int("关键词总曝光"),
+        impressionShare: rate("曝光占比"),
+        clicks: int("点击量"),
+        transactionAmountCents: cents("成交金额"),
+        transactionQuantity: int("成交件数"),
+        keywordVisitorsIndex: int("搜索人气指数"),
+      },
+    };
+  }
+  if (source === "jd_hot_keywords") {
+    const categoryKey = text("类目键");
+    const list = text("榜单");
+    const keyword = text("搜索词");
+    return {
+      productCode: keyword,
+      skuId: "",
+      spuId: categoryKey,
+      productName: keyword,
+      warehouseType: list,
+      keyParts: [categoryKey, list, keyword],
+      metrics: {
+        rank: int("排名"),
+        searchVisitorsIndex: int("搜索人气指数"),
+        clickVisitorsIndex: int("点击人气指数"),
+        clickRate: rate("点击率"),
+        gmvIndex: int("成交金额指数"),
+        conversionRate: rate("成交转化率"),
+        bidPriceCents: cents("快车参考价"),
+        soarValue: int("飙升值"),
+      },
+    };
+  }
+  return null;
 }
 
 
@@ -1043,6 +1201,11 @@ export function validateRows(rows: readonly NetshopRowInput[]) {
         || row.dataset === "trade_overview"
         || row.dataset === "traffic_source_daily"
         || row.dataset === "search_words_daily"
+        || row.dataset === "cs_reception_daily"
+        || row.dataset === "cs_promoted_order_daily"
+        || row.dataset === "cs_recommended_order_daily"
+        || row.dataset === "rank_locate_daily"
+        || row.dataset === "hot_keywords_daily"
         || row.dataset === "promotion_keyword_daily")
       && !row.businessDate
     ) {
@@ -1190,7 +1353,10 @@ function buildNetshopRows(input: NetshopImportInput, context: {
                     : normalizeText(findValue(row.raw, [/商品名称/, /货品名称/, /产品名称/, /名称/]));
       const rawJson = JSON.stringify(row.raw);
       const rowHash = await hashText(rawJson);
-      const sourceRowKey = input.source === "tmall_product_assets"
+      const batch3 = jdBatch3Fields(input.source, row.raw);
+      const sourceRowKey = batch3
+        ? JSON.stringify([context.dataset, context.platform, context.shopName, businessDate, ...batch3.keyParts])
+        : input.source === "tmall_product_assets"
         ? tmallProductAssetRowKey({
             dataset: context.dataset,
             platform: context.platform,
@@ -1337,12 +1503,12 @@ function buildNetshopRows(input: NetshopImportInput, context: {
         shopName: context.shopName,
         businessDate,
         snapshotDate: snapshotSource ? context.snapshotDate : "",
-        productCode,
-        productName,
-        skuId,
-        spuId,
-        warehouseType: resolvedWarehouseType,
-        metrics: rowMetrics,
+        productCode: batch3 ? batch3.productCode : productCode,
+        productName: batch3 ? batch3.productName : productName,
+        skuId: batch3 ? batch3.skuId : skuId,
+        spuId: batch3 ? batch3.spuId : spuId,
+        warehouseType: batch3 ? batch3.warehouseType : resolvedWarehouseType,
+        metrics: batch3 ? batch3.metrics : rowMetrics,
         raw: row.raw,
       });
     }
@@ -1610,6 +1776,7 @@ export async function prepareNormalizedNetshopImport(
     || input.source === "jd_shop_overview"
     || input.source === "jd_traffic_source"
     || input.source === "jd_search_words"
+    || isJdBatch3DailySource(input.source)
     || (input.source === "jd_b2b" && Boolean(input.expectedStartDate || input.expectedEndDate))
   ) {
     const coverage = dailyDateCoverage(

@@ -819,14 +819,22 @@ def _read_shop_insights(platform: str, shop_name: str, periods: dict[str, dict[s
             "topProvinces": prov_items,
         }
 
-    if trade_cur is None and traffic_sources is None and search_words is None and b2b_summary is None:
+    from .keyword_ranks import read_shop_keyword_ranks
+
+    keyword_ranks = read_shop_keyword_ranks(shop_name, end_date)
+
+    if (trade_cur is None and traffic_sources is None and search_words is None and b2b_summary is None
+            and keyword_ranks is None):
         return None
-    return {
+    result = {
         "tradeOverview": trade_cur,
         "trafficSources": traffic_sources,
         "searchWords": search_words,
         "b2bSummary": b2b_summary,
     }
+    if keyword_ranks is not None:
+        result["keywordRanks"] = keyword_ranks
+    return result
 
 
 def _can_parallelize() -> bool:

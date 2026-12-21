@@ -295,6 +295,49 @@ function ShopInsightsTrafficBlock({ insights }: { insights: PanoramaShopInsights
   </>;
 }
 
+function rankChangeLabel(change: number | null) {
+  if (change === null) return <span className="sp-rank-flat">—</span>;
+  if (change === 0) return <span className="sp-rank-flat">持平</span>;
+  return <span className={change > 0 ? "sp-rank-up" : "sp-rank-down"}>{change > 0 ? `▲ ${change}` : `▼ ${Math.abs(change)}`}</span>;
+}
+function RankSpark({ series, dates }: { series: Array<number | null>; dates: string[] }) {
+  const known = series.filter((value): value is number => value !== null);
+  if (known.length < 2) return <span className="sp-caption">{series.map(value => value ?? "—").join(" / ")}</span>;
+  const low = Math.min(...known), high = Math.max(...known), span = Math.max(high - low, 1), width = 84, height = 24;
+  const step = series.length > 1 ? width / (series.length - 1) : width;
+  // A smaller rank number is better, so it is drawn higher.
+  const points = series.flatMap((value, index) => value === null ? [] : [`${(index * step).toFixed(1)},${(3 + ((value - low) / span) * (height - 6)).toFixed(1)}`]);
+  return <svg className="sp-rank-spark" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`近${series.length}天商品排名走势：${series.map((value, index) => `${dates[index] ?? ""} ${value ?? "无数据"}`).join("，")}`}><polyline fill="none" stroke="currentColor" strokeWidth="1.6" points={points.join(" ")}/></svg>;
+}
+function ShopKeywordRanksBlock({ ranks }: { ranks: NonNullable<PanoramaShopInsights["keywordRanks"]> }) {
+  const s = ranks.summary;
+  return <div className="sp-source-group" aria-label="主推款关键词排名">
+    <h3>主推款关键词排名（截至 {ranks.latestDate} · 近 7 天成交额前 {s.skuCount} 个商品）</h3>
+    <p className="sp-caption">来源：京东商智·排名定位；商品排名为商智口径（该词下的曝光排名，不是第几页第几位），每天随商品任务采一次。每个商品取近 7 天成交额最高的 {Math.min(3, s.groupCount)} 个词，自动挑选，无需维护监控词。</p>
+    <div className="sp-kpis">
+      <article className="sp-kpi"><div className="insights-metric"><span>监控组合数</span><strong>{fmtInt(s.groupCount)}</strong></div></article>
+      <article className="sp-kpi"><div className="insights-metric"><span>进入前 {s.topRankThreshold} 名</span><strong>{fmtInt(s.inTopLatest)}</strong></div><div className="sp-compare"><span>昨日同口径 {fmtInt(s.inTopPrevious)}</span></div></article>
+      <article className="sp-kpi"><div className="insights-metric"><span>较昨天上升</span><strong>{fmtInt(s.improvedCount)}</strong></div></article>
+      <article className="sp-kpi"><div className="insights-metric"><span>较昨天下降 ≥10 位</span><strong>{fmtInt(s.droppedCount)}</strong></div></article>
+    </div>
+    <div className="sp-table-wrap">
+      <table className="sp-table">
+        <thead><tr><th>商品</th><th>关键词</th><th className="sp-number">商品排名</th><th className="sp-number">较昨天</th><th>近 7 天走势</th></tr></thead>
+        <tbody>
+          {ranks.items.map(item => <tr key={`${item.skuId}:${item.keyword}`}>
+            <td><div className="sp-rank-product"><ProductPicture title={item.productName || item.skuId} url={item.imageUrl || null} imageStatus={item.imageUrl ? "available" : "missing"}/><div><strong>{item.productName || item.skuId}</strong><small>SKU {item.skuId}</small></div></div></td>
+            <td>{item.keyword}</td>
+            <td className="sp-number">{item.latestRank ?? "—"}</td>
+            <td className="sp-number">{rankChangeLabel(item.changeVsYesterday)}</td>
+            <td><RankSpark series={item.series} dates={ranks.windowDates}/></td>
+          </tr>)}
+          {!ranks.items.length && <tr><td colSpan={5}><p className="sp-empty">暂无排名数据</p></td></tr>}
+        </tbody>
+      </table>
+    </div>
+  </div>;
+}
+
 function ShopInsightsB2bBlock({ b2b }: { b2b: NonNullable<PanoramaShopInsights["b2bSummary"]> }) {
   return (
     <div className="sp-source-group">
@@ -440,6 +483,7 @@ function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: {
         <div className="sp-source-group"><h3>高访客低成交关注商品</h3><p className="sp-caption">规则 {products.sections.efficiency.rules.id}：访客累计不少于 {products.sections.efficiency.rules.minimumVisitors}、转化低于 {(products.sections.efficiency.rules.maximumConversion * 100).toFixed(2)}%，{products.sections.efficiency.rules.requireComplete ? "要求完整覆盖" : "依照来源规则"}。扫描 {products.sections.efficiency.scanned} 条、符合 {products.sections.efficiency.qualified} 条；非自动经营建议。</p><dl className="sp-fact-list">{products.sections.efficiency.watchlist.map(row => <div key={JSON.stringify(row.identity)}><dt><button type="button" className="sp-link" onClick={() => drillProduct(row)}>{row.title}</button></dt><dd><Value metric={row.metrics.visitors}/> · <Value metric={row.metrics.conversion}/></dd></div>)}</dl>{!products.sections.efficiency.watchlist.length && <p className="sp-caption">当前来源没有返回符合规则的关注商品。</p>}</div>
       </>}
       {data.shopInsights && <ShopInsightsTrafficBlock insights={data.shopInsights}/>}
+      {data.shopInsights?.keywordRanks && <ShopKeywordRanksBlock ranks={data.shopInsights.keywordRanks}/>}
       <Gaps capabilities={data.sections.traffic.capabilities} ids={data.shopInsights?.tradeOverview?.avgStaySeconds !== null && data.shopInsights?.tradeOverview?.avgStaySeconds !== undefined ? ["bounce_rate"] : ["stay_time", "bounce_rate"]}/>
       <div className="sp-source-group"><SourceIssue source={data.sources.productSeries} label={sourceLabels.productSeries} onRetry={onRetry}/>{productSeries && <PlatformSeries dto={productSeries} kind="traffic" props={props}/>}</div>
     </Chapter>

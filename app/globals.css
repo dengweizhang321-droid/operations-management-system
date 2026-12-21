@@ -2713,3 +2713,15 @@ body { font-size: var(--font-size-body); line-height: var(--line-height-body); }
 .plan-operator-extra { display: flex; gap: 6px; }
 .plan-operator-extra input { flex: 1; min-width: 0; }
 .inventory-plan-create-fields > label > input + input, .inventory-plan-create-fields > label > select + input { margin-top: 6px; }
+
+/* 市场分析 · 行业汇报 · 类目热搜词与飙升词 */
+.market-hot-keywords .market-hot-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.market-hot-keywords .market-hot-tools select{border:1px solid var(--color-border-default,#e3e9e5);border-radius:7px;padding:5px 9px;min-height:34px;background:#fff;color:inherit;font:inherit}
+.market-hot-keywords .market-hot-tabs{display:flex;gap:6px}
+.market-hot-keywords .market-hot-tabs button[aria-pressed=true]{background:var(--color-brand,#396149);color:#fff;border-color:var(--color-brand,#396149)}
+.market-hot-keywords .market-hot-num{text-align:right;font-variant-numeric:tabular-nums}
+.market-hot-keywords .market-hot-gap td{background:#fff8e1}
+.market-hot-keywords .market-hot-tags{display:flex;gap:6px;flex-wrap:wrap}
+.market-hot-keywords .market-hot-tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:var(--color-brand-soft,#f3f7f4);color:var(--color-brand,#396149)}
+.market-hot-keywords .market-hot-tag.warn{background:#ffecb3;color:#8a5a00}
+.market-hot-keywords .market-hot-note{margin:0;color:var(--color-text-muted,#6c7d73);font-size:12px}

@@ -935,3 +935,149 @@ test("京东商品自动导入：真实商智 SKU 分天下载文件经 importJd
   assert.equal(formBytes.byteLength, realBytes.byteLength);
   assert.deepEqual(formBytes, new Uint8Array(realBytes));
 });
+
+// ---- Batch 3: cs_manager / rank_locate / hot_keywords ----
+
+const batch3Now = new Date("2026-12-21T10:00:00+08:00"); // yesterday = 2026-12-20
+
+/** A coverage reader that reports every day in the window missing until the export ran once. */
+function gapCoverage() {
+  const state = { exported: false, reads: 0 };
+  const read = (async (options: { startDate: string; endDate: string }) => {
+    state.reads += 1;
+    const expected = allDates(options.startDate, options.endDate);
+    return state.exported
+      ? { coveredDates: expected, missingDates: [] as string[] }
+      : { coveredDates: [] as string[], missingDates: expected };
+  });
+  return { state, read };
+}
+
+function sourceEvents(h: Harness) {
+  return h.events.filter((event): event is ReportSourceEvent => event.kind === "source");
+}
+
+test("京东商品自动导入（第三批）：来源名只含小写字母和下划线，三个新来源被接受且允许补缺", () => {
+  for (const source of ["cs_manager", "rank_locate", "hot_keywords"]) {
+    assert.ok((jdProductsSources as readonly string[]).includes(source));
+    assert.match(source, /^[a-z_]+$/);
+  }
+  const headers: Record<string, string | string[] | undefined> = {
+    [jdProductsAutoimportLogicalRunIdHeader]: "11111111-1111-1111-1111-111111111111",
+    [jdProductsAutoimportAttemptIdHeader]: "22222222-2222-2222-2222-222222222222",
+    [jdProductsAutoimportRuleKeyHeader]: "jd-products-dishwasher-daily",
+    [jdProductsAutoimportChainHeader]: "jd_products",
+    [jdProductsAutoimportAccountKeyHeader]: "jd-cuizhiwang-dengweizhang",
+    [jdProductsAutoimportPlanDateHeader]: "2026-12-21",
+    [jdProductsAutoimportSourcesHeader]: "cs_manager,rank_locate,hot_keywords",
+    [autoimportTaskScopeHeader]: "history",
+  };
+  assert.deepEqual(parseJdProductsAutoimportTaskHeaders(headers)?.sources, ["cs_manager", "rank_locate", "hot_keywords"]);
+});
+
+test("京东商品自动导入（第三批）：cs_manager daily 只补昨天，导入后回查无缺口", async () => {
+  const h = harness();
+  const coverage = gapCoverage();
+  const exported: Array<{ dates: readonly string[] }> = [];
+  const result = await runJdProductsAutoimportTask(task({ sources: ["cs_manager"] }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readCsManagerCoverage: coverage.read as never,
+    runCsManager: (async (options: { dates: readonly string[] }) => {
+      exported.push({ dates: options.dates });
+      coverage.state.exported = true;
+      return { status: "imported", batchId: "batch-cs", rowCount: 12, batches: [] };
+    }) as never,
+  });
+  assert.equal(result.outcome, "finished");
+  assert.deepEqual(exported.map((call) => call.dates), [["2026-12-20"]]);
+  assert.deepEqual([sourceEvents(h)[0]?.status, sourceEvents(h)[0]?.stage, sourceEvents(h)[0]?.rowCount, sourceEvents(h)[0]?.batchId], ["imported", "cs_manager", 12, "batch-cs"]);
+  assert.deepEqual(sourceEvents(h)[0]?.historyMissingDates, []);
+});
+
+test("京东商品自动导入（第三批）：rank_locate history 取最近 7 个缺口日，部分补上算 partial", async () => {
+  const h = harness();
+  const calls: Array<{ kind: string; dates: readonly string[] }> = [];
+  let reads = 0;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["rank_locate"], scope: "history" }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readShopInsightCoverage: (async (options: { startDate: string; endDate: string; kind: string }) => {
+      reads += 1;
+      const expected = allDates(options.startDate, options.endDate);
+      // 12-20 is covered; everything older is missing. After the run, only 10 older days stay open.
+      const missing = reads === 1 ? expected.slice(0, -1) : expected.slice(0, 10);
+      return { coveredDates: expected.filter((date) => !missing.includes(date)), missingDates: missing };
+    }) as never,
+    runShopInsight: (async (options: { kind: string; dates: readonly string[] }) => {
+      calls.push({ kind: options.kind, dates: options.dates });
+      return { status: "imported", batchId: "batch-rank", rowCount: 40, rawFileSha256: "x", filePath: "x" };
+    }) as never,
+  });
+  assert.equal(result.outcome, "finished");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.kind, "rank_locate");
+  assert.equal(calls[0]?.dates.length, 7);
+  assert.equal(calls[0]?.dates.at(-1), "2026-12-19");
+  const event = sourceEvents(h)[0];
+  assert.equal(event?.status, "partial");
+  assert.equal(event?.historyMissingDates?.length, 10);
+});
+
+test("京东商品自动导入（第三批）：hot_keywords 非市场榜单账号店直接失败，不读覆盖也不启动采集", async () => {
+  const h = harness();
+  let touched = 0;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["hot_keywords"] }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readHotKeywordsCoverage: (async () => { touched += 1; return { coveredDates: [], missingDates: [] }; }) as never,
+    runHotKeywords: (async () => { touched += 1; throw new Error("must not run"); }) as never,
+  });
+  assert.equal(touched, 0);
+  assert.equal(result.outcome, "failed");
+  assert.equal(sourceEvents(h)[0]?.status, "failed");
+  assert.equal(sourceEvents(h)[0]?.errorClass, "JD_PRODUCTS_HOT_KEYWORDS_STORE_NOT_MARKET_ACCOUNT");
+});
+
+test("京东商品自动导入（第三批）：hot_keywords 在市场榜单账号店正常补昨天", async () => {
+  const h = harness();
+  const coverage = gapCoverage();
+  const dishwasher = store({ storeKey: "jd-cuizhiwang-dengweizhang", shopName: "志高商用洗碗机旗舰店" });
+  const result = await runJdProductsAutoimportTask(task({ accountKey: "jd-cuizhiwang-dengweizhang", sources: ["hot_keywords"] }), {
+    root: process.cwd(), store: dishwasher, report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readHotKeywordsCoverage: coverage.read as never,
+    runHotKeywords: (async (options: { dates: readonly string[] }) => {
+      assert.deepEqual(options.dates, ["2026-12-20"]);
+      coverage.state.exported = true;
+      return { status: "imported", batchId: "batch-hot", rowCount: 1400, rawFileSha256: "x", filePath: "x" };
+    }) as never,
+  });
+  assert.equal(result.outcome, "finished");
+  assert.equal(sourceEvents(h)[0]?.status, "imported");
+  assert.equal(sourceEvents(h)[0]?.stage, "hot_keywords");
+});
+
+test("京东商品自动导入（第三批）：三个新来源锁忙且无进展时 abandon，登录类错误归 needs_human，其余带原因码", async () => {
+  const coverage = gapCoverage();
+  const dishwasher = store({ storeKey: "jd-cuizhiwang-dengweizhang", shopName: "志高商用洗碗机旗舰店" });
+  const run = async (source: "cs_manager" | "rank_locate" | "hot_keywords", message: string) => {
+    const h = harness();
+    const throwing = (async () => { throw new Error(message); }) as never;
+    const outcome = await runJdProductsAutoimportTask(task({ accountKey: "jd-cuizhiwang-dengweizhang", sources: [source] }), {
+      root: process.cwd(), store: dishwasher, report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+      readCsManagerCoverage: coverage.read as never, runCsManager: throwing,
+      readShopInsightCoverage: coverage.read as never, runShopInsight: throwing,
+      readHotKeywordsCoverage: coverage.read as never, runHotKeywords: throwing,
+    });
+    return { outcome, event: sourceEvents(h)[0], abandoned: h.events.some((event) => event.kind === "abandon") };
+  };
+  for (const source of ["cs_manager", "rank_locate", "hot_keywords"] as const) {
+    const busy = await run(source, "吉客云已有任务正在执行：runId=x，purpose=product-master，pid=1。");
+    assert.deepEqual(busy.outcome, { outcome: "abandoned", reason: "lock_busy" }, source);
+    assert.equal(busy.abandoned, true);
+    const login = await run(source, "JD_CS_MANAGER_LOGIN_REQUIRED: 跳转到登录页");
+    assert.equal(login.outcome.outcome, "needs_human", source);
+    assert.equal(login.event?.errorClass, "JD_PRODUCTS_LOGIN_MANUAL_ACTION");
+  }
+  assert.equal((await run("cs_manager", "JD_CS_MANAGER_ORDER_COUNT_MISMATCH")).event?.errorClass, "JD_PRODUCTS_CS_MANAGER_ORDER_COUNT_MISMATCH");
+  assert.equal((await run("rank_locate", "JDSZ_RANK_LOCATE_EMPTY")).event?.errorClass, "JD_PRODUCTS_RANK_LOCATE_EMPTY");
+  assert.equal((await run("hot_keywords", "JDSZ_HOT_KEYWORDS_EMPTY")).event?.errorClass, "JD_PRODUCTS_HOT_KEYWORDS_EMPTY");
+  assert.equal((await run("hot_keywords", "JDSZ_HOT_KEYWORDS_HTTP_403")).event?.errorClass, "JD_PRODUCTS_HOT_KEYWORDS_HTTP_403");
+});
