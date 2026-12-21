@@ -12,6 +12,7 @@ import { JD_LOGISTICS_MAX_FILE_BYTES } from "../lib/inventory/jd-logistics-workb
 import { parseJdLogisticsSourceFile } from "./jd-logistics-source-file";
 import { launchDedicatedChrome, closeChromeBrowser, waitForChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
+import { terminateChromeProcess } from "../lib/jd/orphan-chrome";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
 import { startJdLogisticsDirectRoute, type JdLogisticsDirectRoute } from "../lib/jd/logistics-direct-route";
 import { writeJsonDurable } from "../lib/jackyun/json-file";
@@ -658,6 +659,8 @@ type FlowDownloader = Pick<APIRequestContext, "get">;
 function flowDownloadWatch(page: Page, context: BrowserContext, downloader: FlowDownloader) {
   const files = new Set<Download>(), pages = new Set<Page>(); let closed = false, overflow = false;
   const record = (file: Download) => {
+    // The file is fetched by Node; the page's own download would keep Chrome from exiting.
+    if (typeof file.cancel === "function") void file.cancel().catch(() => undefined);
     if (closed) return;
     if (files.size >= 32) overflow = true; else files.add(file);
   };
@@ -925,7 +928,7 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
     return previous.result;
   }
   return withJdChromiumRunLock(`jd-logistics:${options.runId}:${options.operationId}`, async () => {
-    let browser: Browser | null = null; let owned = false; let route: JdLogisticsDirectRoute | null = null; let result: JdLogisticsExportResult | undefined;
+    let browser: Browser | null = null; let owned = false; let launchedPid: number | undefined; let route: JdLogisticsDirectRoute | null = null; let result: JdLogisticsExportResult | undefined;
     let manifest: LogisticsExportManifest | undefined;
     let revealVerifyWindow = false;
     try {
@@ -935,7 +938,7 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
       const child = await launchDedicatedChrome({ executablePath: options.store.browser.executablePath,
         profileDirectory: options.store.browser.userDataDir, profileName: options.store.browser.profileName,
         port: options.store.browser.debugPort, startUrl: "about:blank", proxyPacUrl: route?.pacUrl, ...jdBrowserLaunchMode(false) });
-      owned = !!child;
+      owned = !!child; launchedPid = child?.pid;
       if (!owned) fail("JD_LOGISTICS_BROWSER_NOT_OWNED");
       await waitForChrome(options.store.browser.debugPort); browser = await connectPlaywrightBrowser(options.store.browser.debugPort);
       const context = browser.contexts()[0]; if (!context) fail("JD_LOGISTICS_BROWSER_CONTEXT_MISSING");
@@ -975,10 +978,12 @@ export async function exportJdLogistics(options: JdLogisticsExportOptions): Prom
       await browser?.close().catch(() => undefined);
       if (owned) {
         try {
-          await closeChromeBrowser(options.store.browser.debugPort);
-          if (!await logisticsDebugPortClosed(options.store.browser.debugPort)) fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED");
-        } catch { fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED"); }
-        finally { await route?.close(); }
+          let closed = false;
+          try { closed = (await closeChromeBrowser(options.store.browser.debugPort), await logisticsDebugPortClosed(options.store.browser.debugPort)); } catch { /* force kill below */ }
+          // A verified file survives a Chrome that only needed a force kill.
+          if (!closed && launchedPid && Number.isInteger(launchedPid) && launchedPid > 0) closed = await terminateChromeProcess(launchedPid, options.store.browser.debugPort);
+          if (!closed) fail("JD_LOGISTICS_BROWSER_CLEANUP_FAILED");
+        } finally { await route?.close(); }
       } else await route?.close();
       if (allowJdAutomaticVerificationWindow && revealVerifyWindow) {
         // Only for the operator to clear verification; the run still fails and

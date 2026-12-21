@@ -43,3 +43,18 @@ test("JD child scripts use owner-validated recoverable locks instead of orphanab
     assert.doesNotMatch(source, /open\(lockPath,\s*["']wx["']/);
   }
 });
+
+test("orphan reclaim runs once inside the lock before the operation and never fails it", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "jd-chromium-reclaim-"));
+  const lockDirectory = path.join(root, "global.lock");
+  try {
+    const events: string[] = [];
+    const result = await withJdChromiumRunLock("reclaim", async () => { events.push("operation"); return "ok"; }, lockDirectory,
+      async (directory) => { events.push(`reclaim:${directory}`); });
+    assert.equal(result, "ok");
+    assert.deepEqual(events, [`reclaim:${lockDirectory}`, "operation"]);
+    assert.equal(await withJdChromiumRunLock("reclaim", async () => "still ok", lockDirectory, async () => { throw new Error("boom"); }), "still ok");
+    // Default reclaim skips lock directories outside `.runtime`, so no process is listed.
+    assert.equal(await withJdChromiumRunLock("reclaim", async () => "default", lockDirectory), "default");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

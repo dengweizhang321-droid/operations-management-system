@@ -234,10 +234,10 @@ async function flowExportFixture(mode: FlowFixtureMode) {
     可用原始库存: "10", 可用库存加减数量: "-1", 可用库存结存: "9" };
   const bytes = Buffer.from([JD_FLOW_CSV_HEADERS.join(","), JD_FLOW_CSV_HEADERS.map(header => `"${values[header] ?? ""}"`).join(",")].join("\r\n"));
   const main = new EventEmitter(), context = new EventEmitter(), popups: EventEmitter[] = [];
-  let submissions = 0, nativeSaves = 0, disposals = 0;
+  let submissions = 0, nativeSaves = 0, disposals = 0, cancels = 0;
   const gets: Array<{ url: string; options: Record<string, unknown> }> = [];
   const total = mode === "row-count" ? 2 : 1;
-  const download = (url: string) => ({ url: () => url, saveAs: async () => { nativeSaves++; } });
+  const download = (url: string) => ({ url: () => url, saveAs: async () => { nativeSaves++; }, cancel: async () => { cancels++; } });
   const popup = (url: string) => {
     const candidate = new EventEmitter(); popups.push(candidate);
     context.emit("page", candidate); main.emit("popup", candidate); candidate.emit("download", download(url));
@@ -282,7 +282,7 @@ async function flowExportFixture(mode: FlowFixtureMode) {
       dispose: async () => { disposals++; } };
   } } }) as unknown as BrowserContext;
   const manifestPath = path.join(root, "export-manifest.json");
-  return { workspace, root, options, bytes, gets, manifestPath, state: () => ({ submissions, nativeSaves, disposals }),
+  return { workspace, root, options, bytes, gets, manifestPath, state: () => ({ submissions, nativeSaves, disposals, cancels }),
     listeners: () => [main, context, ...popups].flatMap(emitter => emitter.eventNames().map(name => [name, emitter.listenerCount(name)])),
     run: () => exportFlowSource(page, browserContext, page, options, manifestPath, logisticsExportIdentity(options), new Set()) };
 }
@@ -298,7 +298,8 @@ for (const mode of ["blocked", "popup", "duplicate"] as const) {
       assert.deepEqual(await readFile(result.filePath), fixture.bytes);
       assert.deepEqual((await readdir(fixture.root)).sort(), ["export-manifest.json", "source.csv"]);
       assert.deepEqual(fixture.gets, [{ url: flowAttachment, options: { timeout: 90000, maxRedirects: 0, maxRetries: 0 } }]);
-      assert.deepEqual(fixture.state(), { submissions: 1, nativeSaves: 0, disposals: 1 });
+      // The page's own browser download is cancelled once per emitted download (blocked 0, popup 1, duplicate 3).
+      assert.deepEqual(fixture.state(), { submissions: 1, nativeSaves: 0, disposals: 1, cancels: { blocked: 0, popup: 1, duplicate: 3 }[mode] });
       assert.deepEqual(fixture.listeners(), []);
     } finally { await rm(fixture.workspace, { recursive: true, force: true }); }
   });

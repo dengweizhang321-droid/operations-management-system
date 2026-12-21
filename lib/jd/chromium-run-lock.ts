@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { withJackyunRunLock } from "../jackyun/run-lock";
+import { reclaimOrphanJdHeadlessChromes } from "./orphan-chrome";
 import { assertNoJdManualVerifyWindowOpen, jdManualVerifyWindowMarkerPath } from "./manual-verify-window";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -39,10 +41,22 @@ export function isJdChromiumRunLockBusyError(error: unknown) {
   return error instanceof Error && lockBusyMessagePrefixes.some(prefix => error.message.startsWith(prefix));
 }
 
+/** The lock lives at `<root>/.runtime/jd-chromium-global.lock`. Only the Mac
+ * running copy (the root that also holds `.runtime/mac-pg-runtime`) may reclaim:
+ * a worktree or test run holds a different lock, so a headless Chrome on a store
+ * profile there may still be a live production owner. */
+async function defaultReclaim(lockDirectory: string) {
+  if (process.env.NODE_TEST_CONTEXT || path.basename(path.dirname(lockDirectory)) !== ".runtime") return;
+  const runtime = path.dirname(lockDirectory);
+  if (!(await stat(path.join(runtime, "mac-pg-runtime")).then(entry => entry.isDirectory(), () => false))) return;
+  await reclaimOrphanJdHeadlessChromes(path.dirname(runtime));
+}
+
 export async function withJdChromiumRunLock<T>(
   purpose: string,
   operation: () => Promise<T>,
   lockDirectory = defaultJdChromiumRunLockDirectory(),
+  reclaim: (lockDirectory: string) => Promise<unknown> = defaultReclaim,
 ) {
   return withJackyunRunLock({
     runId: `jd-chromium-${process.pid}-${randomUUID()}`,
@@ -52,6 +66,8 @@ export async function withJdChromiumRunLock<T>(
     // A visible manual-verification window shares the Chromium user-data root;
     // no automated stage may launch Chromium until it is closed or expires.
     await assertNoJdManualVerifyWindowOpen(jdManualVerifyWindowMarkerPath(lockDirectory));
+    // A headless Chrome left on a store profile by an earlier run would hold its debug port.
+    await Promise.resolve().then(() => reclaim(lockDirectory)).catch(() => undefined);
     return operation();
   });
 }
