@@ -14,17 +14,17 @@ export const AI_PAGE_CONTEXT_CATALOG = {
   shop: {
     label: "网店分析",
     views: ["analysis", "outlets", "platforms", "products", "promotion"],
-    suggestedTools: ["get_data_freshness", "get_netshop_product_insights", "get_netshop_product_detail", "get_netshop_promotion_insights", "get_netshop_erp_comparison", "get_netshop_performance", "get_netshop_page_data", "search_system_data"],
+    suggestedTools: ["get_data_freshness", "get_netshop_product_insights", "get_netshop_product_detail", "get_netshop_promotion_insights", "get_netshop_erp_comparison", "get_netshop_performance", "get_netshop_page_data", "get_jd_sku_keyword_ranks", "search_system_data"],
   },
   market: {
     label: "市场分析",
     views: ["ranking", "overview", "compare", "settings"],
-    suggestedTools: ["get_data_freshness", "get_market_filter_options", "get_market_overview", "get_market_top_ranking_items", "get_market_sku_trend", "get_market_brand_analysis", "get_market_price_band_analysis", "get_market_workspace_data"],
+    suggestedTools: ["get_data_freshness", "get_market_filter_options", "get_market_overview", "get_market_top_ranking_items", "get_market_sku_trend", "get_market_brand_analysis", "get_market_price_band_analysis", "get_market_workspace_data", "get_jd_hot_keywords"],
   },
   customer_service: {
     label: "客服分析",
     views: ["conversations", "manager"],
-    suggestedTools: ["get_data_freshness", "get_customer_service_conversations", "search_system_knowledge"],
+    suggestedTools: ["get_data_freshness", "get_customer_service_conversations", "get_jd_cs_manager", "search_system_knowledge"],
   },
   sales: {
     label: "销售分析",
