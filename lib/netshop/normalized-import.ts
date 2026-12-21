@@ -998,6 +998,19 @@ export function tmallProductAssetRowKey(input: {
 }
 
 
+/** Identifier columns of the Jackyun shop-goods list: long digit strings that
+ * must never be read as numeric metrics (19-digit ids exceed 2^53). */
+const JACKYUN_SHOP_GOODS_IDENTIFIER_COLUMNS = [
+  "网店商品ID", "网店SKU_ID", "网店规格编码", "货品编号", "平台编码",
+  "platGoodsId", "platSkuId", "outerSkuId", "goodsNo",
+];
+
+function withoutKeys(row: Record<string, string | number | boolean | null>, keys: readonly string[]) {
+  const rest: Record<string, string | number | boolean | null> = {};
+  for (const [key, value] of Object.entries(row)) if (!keys.includes(key)) rest[key] = value;
+  return rest;
+}
+
 export function metricsFromRow(row: Record<string, string | number | boolean | null>) {
   const metrics: Record<string, number | string | null> = {};
   for (const [key, value] of Object.entries(row)) {
@@ -1309,7 +1322,7 @@ function buildNetshopRows(input: NetshopImportInput, context: {
                   }
                 : input.source === "jackyun_shop_goods"
                 ? {
-                    ...metricsFromRow(row.raw),
+                    ...metricsFromRow(withoutKeys(row.raw, JACKYUN_SHOP_GOODS_IDENTIFIER_COLUMNS)),
                     skuPriceCents: moneyCents(row.raw["固定成本价"] ?? row.raw["成本价"] ?? row.raw["costPrice"]),
                     inventoryQuantity: numberFromUnknown(row.raw["可销库存"] ?? row.raw["可用库存"] ?? row.raw["availableInventory"]),
                   }

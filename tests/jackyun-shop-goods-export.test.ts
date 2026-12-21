@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { JackyunHttpSession, type JackyunSession } from "../lib/jackyun/direct-http";
-import { fetchJackyunShopGoods, runJackyunShopGoodsExportAndImport } from "../tools/jackyun-shop-goods-export";
+import { buildJackyunShopGoodsCsv, fetchJackyunShopGoods, runJackyunShopGoodsExportAndImport } from "../tools/jackyun-shop-goods-export";
 
 type Call = { operation: string; data: Record<string, unknown>; moduleCode: string };
 
@@ -22,7 +22,11 @@ function fakeSession(pages: unknown[]) {
   return { http, calls };
 }
 
-const item = (n: number) => ({ goodsNo: `G${n}`, platGoodsId: `P${n}`, platSkuId: `S${n}`, shopName: "店铺", platTypeName: "京东" });
+const item = (n: number) => ({
+  matchId: 1000 + n, shopId: 7, shopName: "京东-志高店", platValue: 2, platGoodsId: `P${n}`, platSkuId: `S${n}`, platSkuOuterId: `O${n}`,
+  platSkuName: "名", platSkuPrice: "1349.0000", platSkuQuantity: 5, platGoodsStatusDesc: "已上架", matchStatusStr: "已匹配",
+  erpGoodsNo: `G${n}`, erpGoodsName: `货${n}`, erpSkuName: "规格",
+});
 
 test("shop goods are read through the signed shopGoods operation, page by page", async () => {
   const full = Array.from({ length: 200 }, (_, i) => item(i));
@@ -47,16 +51,51 @@ test("rows without any known identity field are not read as an empty list", asyn
   await assert.rejects(fetchJackyunShopGoods(http), /JACKYUN_SHOP_GOODS_FIELDS_UNRECOGNIZED: rows=1; rowFields=foo,bar/);
 });
 
+test("rows are mapped from the real field names, unmatched rows are kept", async () => {
+  const unmatched = { ...item(2), shopName: "京东- 特睿思官方旗舰店", erpGoodsNo: "", erpGoodsName: "", erpSkuName: "", matchStatusStr: "未匹配", platGoodsStatusDesc: "" };
+  const noPrefix = { ...item(3), shopName: "丽力淘工厂", platValue: 114 };
+  const { http } = fakeSession([{ data: [item(1), unmatched, noPrefix] }]);
+  const rows = await fetchJackyunShopGoods(http);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].platform, "京东");
+  assert.equal(rows[1].platform, "京东");
+  assert.equal(rows[1].shopName, "京东- 特睿思官方旗舰店");
+  assert.equal(rows[1].goodsNo, "");
+  assert.equal(rows[2].platform, "其他");
+  const lines = buildJackyunShopGoodsCsv(rows).replace("\uFEFF", "").trim().split("\n");
+  assert.equal(lines[0], "平台,网店名称,网店商品ID,网店SKU_ID,网店规格编码,货品编号,货品名称,规格,固定成本价,可销库存,状态,平台编码,网店售价,网店库存,匹配状态");
+  assert.equal(lines[1], "京东,京东-志高店,P1,S1,O1,G1,货1,规格,,,已上架,2,1349.0000,5,已匹配");
+  assert.equal(lines[3], "其他,丽力淘工厂,P3,S3,O3,G3,货3,规格,,,已上架,114,1349.0000,5,已匹配");
+});
+
+test("rows where no record carries erpGoodsNo are refused", async () => {
+  const bare = (n: number) => ({ ...item(n), erpGoodsNo: "" });
+  const { http } = fakeSession([{ data: [bare(1), bare(2)] }]);
+  await assert.rejects(fetchJackyunShopGoods(http), /JACKYUN_SHOP_GOODS_FIELDS_UNRECOGNIZED: rows=2; rowFields=matchId,shopId,shopName/);
+});
+
+test("one platform SKU matched to two ERP goods is two rows, not a drift", async () => {
+  const { http } = fakeSession([{ data: [item(1), { ...item(1), matchId: 9001, erpGoodsNo: "G1-B" }] }]);
+  const rows = await fetchJackyunShopGoods(http);
+  assert.deepEqual(rows.map((row) => row.goodsNo), ["G1", "G1-B"]);
+});
+
+test("a row repeated on a later page means the pagination drifted", async () => {
+  const full = Array.from({ length: 200 }, (_, i) => item(i));
+  const { http } = fakeSession([{ data: full }, { data: [item(5)] }]);
+  await assert.rejects(fetchJackyunShopGoods(http), /JACKYUN_SHOP_GOODS_PAGINATION_CHANGED: page=1/);
+});
+
 test("an unknown response shape fails loudly", async () => {
   const { http } = fakeSession([{ list: [] }]);
   await assert.rejects(fetchJackyunShopGoods(http), /JACKYUN_SHOP_GOODS_RESPONSE_UNRECOGNIZED: resultFields=list/);
 });
 
 test("a list that never ends is refused instead of importing part of it", async () => {
-  const full = { data: Array.from({ length: 200 }, (_, i) => item(i)) };
-  const { http, calls } = fakeSession(Array.from({ length: 50 }, () => full));
+    const pages = Array.from({ length: 250 }, (_, p) => ({ data: Array.from({ length: 200 }, (_, i) => item(p * 200 + i)) }));
+  const { http, calls } = fakeSession(pages);
   await assert.rejects(fetchJackyunShopGoods(http), /JACKYUN_SHOP_GOODS_TRUNCATED/);
-  assert.equal(calls.length, 50);
+  assert.equal(calls.length, 250);
 });
 
 test("a rejected read keeps the HTTP status and platform codes, never the message", async () => {

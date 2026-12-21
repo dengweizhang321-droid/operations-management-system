@@ -962,6 +962,10 @@ async function runJackyunDailyAutoimportTaskUnguarded(task: JackyunDailyAutoimpo
     const stepFailureNeedsHuman = stepFailure !== null && jackyunDailyNeedsHuman(stepFailure);
     const stepFailureErrorClass = stepFailure !== null 
       ? errorClassFor(stepFailure, stepFailureNeedsHuman, profileError || planError ? "PREPARE" : exportError ? "EXPORT" : "IMPORT") : undefined;
+    if (stepFailure !== null && stepFailureErrorClass !== undefined) {
+      await writeAttemptFailureNote(attemptDirectory,
+        profileError || planError ? "prepare" : exportError ? "export" : "import", stepFailureErrorClass, stepFailure);
+    }
 
     // 方案.md §3 item 7: a session-level needs_human cause observed anywhere
     // this attempt (export, import, or the leading profile check) stops this

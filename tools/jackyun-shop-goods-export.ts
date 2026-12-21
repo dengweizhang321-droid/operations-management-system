@@ -18,6 +18,10 @@ export type JackyunShopGoodsRow = {
   costPrice: string;
   availableInventory: string;
   status: string;
+  platformCode: string;
+  platSkuPrice: string;
+  platSkuQuantity: string;
+  matchStatus: string;
 };
 
 export type JackyunShopGoodsExportResult = {
@@ -46,6 +50,10 @@ export function buildJackyunShopGoodsCsv(rows: readonly JackyunShopGoodsRow[]): 
     "固定成本价",
     "可销库存",
     "状态",
+    "平台编码",
+    "网店售价",
+    "网店库存",
+    "匹配状态",
   ];
   const lines = [headers.join(",")];
   for (const row of rows) {
@@ -61,40 +69,48 @@ export function buildJackyunShopGoodsCsv(rows: readonly JackyunShopGoodsRow[]): 
       row.costPrice,
       row.availableInventory,
       row.status,
+      row.platformCode,
+      row.platSkuPrice,
+      row.platSkuQuantity,
+      row.matchStatus,
     ].map((cell) => csvEscape(String(cell ?? "").trim())).join(","));
   }
   return `\uFEFF${lines.join("\n")}\n`;
 }
 
 function normalizeRecord(item: Record<string, unknown>): JackyunShopGoodsRow | null {
-  const pick = (...keys: string[]) => {
-    for (const key of keys) {
-      const val = item[key];
-      if (val !== null && val !== undefined && String(val).trim()) return String(val).trim();
-    }
-    return "";
+  const pick = (key: string) => {
+    const val = item[key];
+    return val !== null && val !== undefined ? String(val).trim() : "";
   };
-  const goodsNo = pick("goodsNo", "skuNo", "systemGoodsNo", "goodsCode", "货品编号", "系统货品编号", "规格编号");
-  const platGoodsId = pick("platGoodsId", "itemId", "numIid", "outerItemId", "spuId", "网店商品ID", "平台商品ID");
-  const platSkuId = pick("platSkuId", "skuId", "outerSkuIdPlat", "网店SKU_ID", "平台SKUID");
-  if (!goodsNo && !platGoodsId && !platSkuId) return null;
+  const platGoodsId = pick("platGoodsId");
+  const platSkuId = pick("platSkuId");
+  // Unmatched rows have no erpGoodsNo and are legitimate; identity is the platform ids.
+  if (!platGoodsId && !platSkuId) return null;
+  const shopName = pick("shopName");
+  const dash = shopName.indexOf("-");
   return {
-    platform: pick("platTypeName", "platName", "channelName", "platform", "平台") || "其他",
-    shopName: pick("shopName", "platShopName", "网店名称", "店铺名称"),
+    platform: dash >= 0 ? shopName.slice(0, dash).trim() || "其他" : "其他",
+    shopName,
     platGoodsId,
     platSkuId,
-    outerSkuId: pick("outerSkuId", "outerId", "merchantCode", "网店规格编码", "网店商家编码"),
-    goodsNo,
-    goodsName: pick("goodsName", "systemGoodsName", "skuTitle", "title", "货品名称", "网店商品名称"),
-    specName: pick("specName", "skuPropertiesName", "skuName", "规格"),
-    costPrice: pick("retailPrice", "costPrice", "fixedCost", "固定成本价"),
-    availableInventory: pick("canUseQuantity", "availableInventory", "stockQuantity", "可销库存"),
-    status: pick("statusName", "approveStatus", "status", "状态"),
+    outerSkuId: pick("platSkuOuterId"),
+    goodsNo: pick("erpGoodsNo"),
+    goodsName: pick("erpGoodsName"),
+    specName: pick("erpSkuName"),
+    // This endpoint provides neither a cost price nor an ERP sellable stock.
+    costPrice: "",
+    availableInventory: "",
+    status: pick("platGoodsStatusDesc"),
+    platformCode: pick("platValue"),
+    platSkuPrice: pick("platSkuPrice"),
+    platSkuQuantity: pick("platSkuQuantity"),
+    matchStatus: pick("matchStatusStr"),
   };
 }
 
 const SHOP_GOODS_PAGE_SIZE = 200;
-const SHOP_GOODS_MAX_PAGES = 50;
+const SHOP_GOODS_MAX_PAGES = 250;
 
 /** Field names only (never values), so a changed response shape can be read from the error. */
 function fieldNames(value: unknown) {
@@ -110,6 +126,9 @@ function fieldNames(value: unknown) {
  * loudly instead of being read as "no rows". */
 export async function fetchJackyunShopGoods(http: Pick<JackyunHttpSession, "request">): Promise<JackyunShopGoodsRow[]> {
   const captured: Record<string, unknown>[] = [];
+  // pageInfo.total is always 0 on this endpoint, so completeness rests on the
+  // short last page plus this duplicate check (a drifting page order repeats rows).
+  const seenKeys = new Set<string>();
   let firstPageShape = "-";
   for (let pageIndex = 0; pageIndex < SHOP_GOODS_MAX_PAGES; pageIndex += 1) {
     const result = await http.request<Record<string, unknown>>(
@@ -121,17 +140,29 @@ export async function fetchJackyunShopGoods(http: Pick<JackyunHttpSession, "requ
     const rows = Array.isArray(result.data) ? result.data : Array.isArray(result.rows) ? result.rows : null;
     if (!rows) throw new Error(`JACKYUN_SHOP_GOODS_RESPONSE_UNRECOGNIZED: resultFields=${fieldNames(result)}`);
     for (const item of rows) {
-      if (item && typeof item === "object" && !Array.isArray(item)) captured.push(item as Record<string, unknown>);
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const record = item as Record<string, unknown>;
+        // matchId keeps two legitimate matches of one platform SKU apart; a page
+        // served twice repeats the whole record, matchId included.
+        const key = `${record.matchId}|${record.shopId}|${record.platGoodsId}|${record.platSkuId}|${record.platSkuOuterId}`;
+        if (seenKeys.has(key)) throw new Error(`JACKYUN_SHOP_GOODS_PAGINATION_CHANGED: page=${pageIndex}`);
+        seenKeys.add(key);
+        captured.push(record);
+      }
     }
     if (rows.length < SHOP_GOODS_PAGE_SIZE) {
-      const normalized: JackyunShopGoodsRow[] = [];
-      for (const item of captured) {
-        const row = normalizeRecord(item);
-        if (row) normalized.push(row);
-      }
-      if (normalized.length > 0) return normalized;
       if (captured.length > 0) {
-        throw new Error(`JACKYUN_SHOP_GOODS_FIELDS_UNRECOGNIZED: rows=${captured.length}; rowFields=${fieldNames(captured[0])}`);
+        const first = captured[0];
+        const hasShapeKeys = "shopName" in first && "platGoodsId" in first;
+        const normalized: JackyunShopGoodsRow[] = [];
+        for (const item of captured) {
+          const row = normalizeRecord(item);
+          if (row) normalized.push(row);
+        }
+        if (!hasShapeKeys || !normalized.some((row) => row.goodsNo)) {
+          throw new Error(`JACKYUN_SHOP_GOODS_FIELDS_UNRECOGNIZED: rows=${captured.length}; rowFields=${fieldNames(first)}`);
+        }
+        return normalized;
       }
       throw new Error(`JACKYUN_SHOP_GOODS_EMPTY: 吉客云网店商品接口返回 0 行（resultFields=${firstPageShape}）`);
     }

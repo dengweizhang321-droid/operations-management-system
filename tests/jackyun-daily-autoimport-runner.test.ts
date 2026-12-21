@@ -1037,3 +1037,15 @@ test("吉客云每日自动导入：方案乙③规则版本变化且本轮尚�
   const expectedDigest = sha256(Buffer.from(`fake-rules-digest:products:epoch-b`));
   assert.equal(recapturedBaseline.rules.domains.products, expectedDigest);
 });
+
+test("吉客云每日自动导入：准备阶段失败也在本次尝试目录写 prepare-failure.json", async (t) => {
+  const f = await fixture();
+  t.after(f.teardown);
+  const h = harness();
+  const result = await runJackyunDailyAutoimportTask(task(), baseDeps(f, h, { profileReady: async () => false }));
+  assert.equal(result.outcome, "needs_human");
+  const note = await readJsonFile<{ source: string; errorClass: string }>(
+    path.join(f.root, "outputs", "autoimport", "jackyun-daily", task().logicalRunId, task().attemptId, "prepare-failure.json"));
+  assert.equal(note.source, "prepare");
+  assert.equal(note.errorClass, "MANUAL_ACTION_LOGIN_REQUIRED");
+});
