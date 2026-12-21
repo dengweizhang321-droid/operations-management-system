@@ -316,3 +316,15 @@ class KeywordRankTests(Fixture):
         self.assertEqual(insights["keywordRanks"]["items"][0]["keyword"], "词")
         self.assertEqual(set(insights) - {"keywordRanks"}, {"tradeOverview", "trafficSources", "searchWords", "b2bSummary"})
         self.assertIsNone(store_panorama._read_shop_insights("京东", "别的店", periods))
+
+
+class KeywordRankImageUrlTests(TestCase):
+    def test_http_image_links_are_served_over_https(self):
+        # 商智 returns http:// links (probed 2026-12-21); they used to be dropped, leaving every SKU without a picture.
+        self.assertEqual(
+            keyword_ranks._image_url({"商品主图": "http://img10.360buyimg.com/n3/jfs/a.png"}),
+            "https://img10.360buyimg.com/n3/jfs/a.png",
+        )
+        self.assertEqual(keyword_ranks._image_url({"商品主图": "//img10.360buyimg.com/n3/b.png"}), "https://img10.360buyimg.com/n3/b.png")
+        self.assertEqual(keyword_ranks._image_url({"商品主图": "ftp://x/y.png"}), "")
+        self.assertEqual(keyword_ranks._image_url({}), "")

@@ -92,6 +92,9 @@ def _image_url(raw) -> str:
     value = value.strip()
     if value.startswith("//"):
         value = "https:" + value
+    elif value.startswith("http://"):
+        # 商智 returns http:// image links; the JD image hosts serve the same path over https.
+        value = "https://" + value[len("http://"):]
     return value if value.startswith("https://") else ""
 
 

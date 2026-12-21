@@ -207,18 +207,22 @@ export async function runJdszHotKeywordsExportAndImport(options: {
         const browser = await connectPlaywrightBrowser(options.store.browser.debugPort);
         try {
           const page = await openOwnedJdPage(browser);
-          const captured = {
-            headers: null as Record<string, string> | null,
-            body: null as Record<string, unknown> | null,
+          // 商智 binds its check headers to the endpoint: the hot list's headers are refused
+          // (-407 不安全的请求) on the soar list, so each list replays its own captured request.
+          const captured: Record<ListKind, { headers: Record<string, string> | null; body: Record<string, unknown> | null }> = {
+            hot: { headers: null, body: null },
+            soar: { headers: null, body: null },
           };
           page.on("request", (req) => {
-            if (req.url().includes("hotKeywords/searchKeywordHotList/table.ajax") && !captured.headers) {
-              captured.headers = req.headers();
-              try {
-                captured.body = JSON.parse(req.postData() ?? "{}");
-              } catch {
-                captured.body = null;
-              }
+            const kind: ListKind | null = req.url().includes("hotKeywords/searchKeywordHotList/table.ajax")
+              ? "hot"
+              : req.url().includes("hotKeywords/searchKeywordSoarList/table.ajax") ? "soar" : null;
+            if (!kind || captured[kind].headers) return;
+            captured[kind].headers = req.headers();
+            try {
+              captured[kind].body = JSON.parse(req.postData() ?? "{}");
+            } catch {
+              captured[kind].body = null;
             }
           });
           await page.goto(HOT_KEYWORDS_PAGE_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -226,16 +230,20 @@ export async function runJdszHotKeywordsExportAndImport(options: {
           if (/passport\.jd\.com|login/i.test(page.url())) {
             throw new Error("JD_HOT_KEYWORDS_LOGIN_REQUIRED: 商智页面跳转到登录页，需要人工完成登录验证");
           }
-          for (let waited = 0; waited < 15_000 && !captured.body; waited += 500) await page.waitForTimeout(500);
-          if (!captured.headers || !captured.body) throw new Error("JDSZ_HOT_KEYWORDS_CAPTURE_MISSING");
-          fetchDates = jdszReadyDates(sortedDates, captured.body);
+          for (let waited = 0; waited < 15_000 && !captured.hot.body; waited += 500) await page.waitForTimeout(500);
+          if (!captured.hot.headers || !captured.hot.body) throw new Error("JDSZ_HOT_KEYWORDS_CAPTURE_MISSING");
+          // Open the 飙升榜 tab once so the page sends (and we capture) its own soar request.
+          await page.getByText("飙升榜", { exact: true }).first().click({ timeout: 10_000 }).catch(() => undefined);
+          for (let waited = 0; waited < 15_000 && !captured.soar.body; waited += 500) await page.waitForTimeout(500);
+          if (!captured.soar.headers || !captured.soar.body) throw new Error("JDSZ_HOT_KEYWORDS_SOAR_CAPTURE_MISSING");
+          fetchDates = jdszReadyDates(sortedDates, captured.hot.body);
           if (fetchDates.length === 0) throw new Error(`JDSZ_HOT_KEYWORDS${JDSZ_NOT_READY_MARKER}`);
 
           for (const day of fetchDates) {
             const dayRows: string[][] = [];
             for (const category of market.categories) {
               for (const listKind of ["hot", "soar"] as const) {
-                dayRows.push(...(await fetchHotKeywordList(page, day, category, listKind, captured)));
+                dayRows.push(...(await fetchHotKeywordList(page, day, category, listKind, captured[listKind])));
                 await page.waitForTimeout(700);
               }
             }
