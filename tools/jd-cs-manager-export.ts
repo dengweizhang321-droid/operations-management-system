@@ -37,6 +37,11 @@ const RECOMMENDED_FN = "kf_sug_managementData_detail";
 const DIM_PAGE_SIZE = 100;
 const ORDER_PAGE_SIZE = 50;
 const MAX_PAGES = 100;
+/** Probed 2026-12-21: after a few back-to-back calls the api.m.jd.com order lists answered 403
+ * while kf.jd.com kept working, so gateway calls are spaced out and a 403/429 is retried once. */
+const FORM_CALL_GAP_MS = 800;
+const GATEWAY_CALL_GAP_MS = 2_500;
+const THROTTLE_BACKOFF_MS = 20_000;
 
 export const JD_CS_RECEPTION_HEADERS = [
   "日期", "行类型", "客服账号", "咨询量", "接待量", "售前接待人数", "促成下单人数", "促成下单订单数",
@@ -219,6 +224,22 @@ async function callInPage(
   );
 }
 
+/** One call, retried once after a pause when JD answers 403/429 (rate limit), then spaced from the next call. */
+async function pacedCall(
+  page: import("playwright-core").Page,
+  kind: "form" | "gateway",
+  url: string,
+  payload: string,
+): Promise<CallResult> {
+  let result = await callInPage(page, kind, url, payload);
+  if (result.status === 403 || result.status === 429) {
+    await page.waitForTimeout(THROTTLE_BACKOFF_MS);
+    result = await callInPage(page, kind, url, payload);
+  }
+  await page.waitForTimeout(kind === "gateway" ? GATEWAY_CALL_GAP_MS : FORM_CALL_GAP_MS);
+  return result;
+}
+
 function assertOk(step: string, result: CallResult): Rec {
   if (result.loginRedirect) throw new Error("JD_CS_MANAGER_LOGIN_REQUIRED: 客服数据接口跳转到登录页，需要人工完成登录验证");
   if (result.status !== 200 || !result.json || result.json.code !== "success") {
@@ -234,7 +255,7 @@ function gatewayBody(functionId: string, body: Rec): string {
 async function fetchWaiterRows(page: import("playwright-core").Page, day: string): Promise<Rec[]> {
   const rows: Rec[] = [];
   for (let pageNum = 1; pageNum <= MAX_PAGES; pageNum += 1) {
-    const json = assertOk("RECEPTION", await callInPage(
+    const json = assertOk("RECEPTION", await pacedCall(
       page, "form", DIM_URL,
       `startTime=${day}&endTime=${day}&tabType=waiterDim&page=${pageNum}&pageSize=${DIM_PAGE_SIZE}`,
     ));
@@ -249,7 +270,7 @@ async function fetchWaiterRows(page: import("playwright-core").Page, day: string
 }
 
 async function fetchStoreTotals(page: import("playwright-core").Page, day: string): Promise<Rec | null> {
-  const json = assertOk("TOTAL", await callInPage(
+  const json = assertOk("TOTAL", await pacedCall(
     page, "form", DIM_URL,
     `startTime=${day}&endTime=${day}&tabType=dateDim&page=1&pageSize=${DIM_PAGE_SIZE}`,
   ));
@@ -262,7 +283,7 @@ async function fetchStoreTotals(page: import("playwright-core").Page, day: strin
 }
 
 async function fetchRecommendSummary(page: import("playwright-core").Page, day: string): Promise<Rec> {
-  const json = assertOk("SUGGEST", await callInPage(page, "form", SUG_URL, `startTime=${day}&endTime=${day}`));
+  const json = assertOk("SUGGEST", await pacedCall(page, "form", SUG_URL, `startTime=${day}&endTime=${day}`));
   const all = json.sugAll;
   return all && typeof all === "object" ? (all as Rec) : {};
 }
@@ -271,7 +292,7 @@ async function fetchPromotedOrders(page: import("playwright-core").Page, day: st
   const items: Rec[] = [];
   let expected = 0;
   for (let pageNum = 1; pageNum <= MAX_PAGES; pageNum += 1) {
-    const json = assertOk("PROMOTED", await callInPage(
+    const json = assertOk("PROMOTED", await pacedCall(
       page, "gateway", `${GATEWAY_URL}?functionId=${PROMOTED_FN}`,
       gatewayBody(PROMOTED_FN, { startTime: day, endTime: day, page: pageNum, pageSize: ORDER_PAGE_SIZE }),
     ));
@@ -290,7 +311,7 @@ async function fetchRecommendedOrders(page: import("playwright-core").Page, day:
   const items: Rec[] = [];
   let expected = 0;
   for (let pageNum = 1; pageNum <= MAX_PAGES; pageNum += 1) {
-    const json = assertOk("RECOMMENDED", await callInPage(
+    const json = assertOk("RECOMMENDED", await pacedCall(
       page, "gateway", `${GATEWAY_URL}?functionId=${RECOMMENDED_FN}`,
       gatewayBody(RECOMMENDED_FN, { startTime: day, endTime: day, page: pageNum, pageSize: ORDER_PAGE_SIZE }),
     ));
@@ -302,6 +323,22 @@ async function fetchRecommendedOrders(page: import("playwright-core").Page, day:
   }
   if (items.length !== expected) throw new Error("JD_CS_MANAGER_RECOMMEND_COUNT_MISMATCH");
   return dedupe(items.map((item) => recommendedOrderRow(day, item)), (row) => `${row[1]}\u0001${row[2]}\u0001${row[7]}\u0001${row[9]}`);
+}
+
+export type JdCsManagerImportStep = { source: JdCsManagerBatch["source"]; fileName: string; headers: readonly string[]; rows: string[][]; skipWhenEmpty: boolean };
+
+/** Import order. Coverage is judged by jd_cs_reception alone, so it goes last: if an order import
+ * fails, the day still reads as missing and the next attempt fetches all three again. */
+export function jdCsManagerImportPlan(
+  shop: string,
+  range: string,
+  rows: { promotedRows: string[][]; recommendedRows: string[][]; receptionRows: string[][] },
+): JdCsManagerImportStep[] {
+  return [
+    { source: "jd_cs_promoted_orders", fileName: `促成订单_${shop}_${range}.csv`, headers: JD_CS_PROMOTED_HEADERS, rows: rows.promotedRows, skipWhenEmpty: true },
+    { source: "jd_cs_recommended_orders", fileName: `推荐订单_${shop}_${range}.csv`, headers: JD_CS_RECOMMENDED_HEADERS, rows: rows.recommendedRows, skipWhenEmpty: true },
+    { source: "jd_cs_reception", fileName: `会话记录_${shop}_${range}.csv`, headers: JD_CS_RECEPTION_HEADERS, rows: rows.receptionRows, skipWhenEmpty: false },
+  ];
 }
 
 export async function runJdCsManagerExportAndImport(options: {
@@ -379,11 +416,7 @@ export async function runJdCsManagerExportAndImport(options: {
   await mkdir(downloadDir, { recursive: true });
   const shop = options.store.shopName;
   const range = `${startDate}_${endDate}`;
-  const plan: Array<{ source: JdCsManagerBatch["source"]; fileName: string; headers: readonly string[]; rows: string[][]; skipWhenEmpty: boolean }> = [
-    { source: "jd_cs_reception", fileName: `会话记录_${shop}_${range}.csv`, headers: JD_CS_RECEPTION_HEADERS, rows: receptionRows, skipWhenEmpty: false },
-    { source: "jd_cs_promoted_orders", fileName: `促成订单_${shop}_${range}.csv`, headers: JD_CS_PROMOTED_HEADERS, rows: promotedRows, skipWhenEmpty: true },
-    { source: "jd_cs_recommended_orders", fileName: `推荐订单_${shop}_${range}.csv`, headers: JD_CS_RECOMMENDED_HEADERS, rows: recommendedRows, skipWhenEmpty: true },
-  ];
+  const plan = jdCsManagerImportPlan(shop, range, { promotedRows, recommendedRows, receptionRows });
   const batches: JdCsManagerBatch[] = [];
   for (const item of plan) {
     if (item.skipWhenEmpty && item.rows.length === 0) continue;

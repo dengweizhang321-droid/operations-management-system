@@ -18,6 +18,7 @@ import { contiguousJdMissingRanges, normalizeJdLocalBaseUrl, readJdDailyCoverage
 import {
   readJdszShopInsightCoverage,
   runJdszShopInsightExportAndImport,
+  JDSZ_NOT_READY_MARKER,
   type JdszShopInsightKind,
 } from "../jdsz-shop-insights-export";
 import { runJdNativeSkuAssetsExportAndImport } from "../jd-native-sku-assets-export";
@@ -664,6 +665,11 @@ async function runShopInsightSource(
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
     const msg = error instanceof Error ? error.message : String(error);
+    // 商智 has not published these dates yet (validEndDay): not a failure. The days stay missing
+    // and a later backfill fetches them, so the daily task is not held partial for data JD lacks.
+    if (msg.includes(JDSZ_NOT_READY_MARKER)) {
+      return { status: "duplicate", stage: "not_ready", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
+    }
     if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
     const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
     return {
@@ -718,6 +724,11 @@ async function runGapFilledSource(
   } catch (error) {
     if (error instanceof AttemptNotCurrent) throw error;
     const msg = error instanceof Error ? error.message : String(error);
+    // 商智 has not published these dates yet (validEndDay): not a failure. The days stay missing
+    // and a later backfill fetches them, so the daily task is not held partial for data JD lacks.
+    if (msg.includes(JDSZ_NOT_READY_MARKER)) {
+      return { status: "duplicate", stage: "not_ready", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
+    }
     if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
     const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
     return {

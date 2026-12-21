@@ -1081,3 +1081,21 @@ test("京东商品自动导入（第三批）：三个新来源锁忙且无进�
   assert.equal((await run("hot_keywords", "JDSZ_HOT_KEYWORDS_EMPTY")).event?.errorClass, "JD_PRODUCTS_HOT_KEYWORDS_EMPTY");
   assert.equal((await run("hot_keywords", "JDSZ_HOT_KEYWORDS_HTTP_403")).event?.errorClass, "JD_PRODUCTS_HOT_KEYWORDS_HTTP_403");
 });
+
+test("京东商品自动导入（第三批修正）：商智还没出昨天的数据时 rank_locate / hot_keywords 记为 not_ready，不算失败", async () => {
+  const dishwasher = store({ storeKey: "jd-cuizhiwang-dengweizhang", shopName: "志高商用洗碗机旗舰店" });
+  for (const source of ["rank_locate", "hot_keywords"] as const) {
+    const h = harness();
+    const coverage = gapCoverage();
+    const result = await runJdProductsAutoimportTask(task({ accountKey: "jd-cuizhiwang-dengweizhang", sources: [source] }), {
+      root: process.cwd(), store: dishwasher, report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+      readShopInsightCoverage: coverage.read as never,
+      readHotKeywordsCoverage: coverage.read as never,
+      runShopInsight: (async () => { throw new Error("JDSZ_RANK_LOCATE_NOT_READY"); }) as never,
+      runHotKeywords: (async () => { throw new Error("JDSZ_HOT_KEYWORDS_NOT_READY"); }) as never,
+    });
+    assert.equal(result.outcome, "finished", source);
+    const event = sourceEvents(h)[0];
+    assert.deepEqual([event?.status, event?.stage, event?.errorClass], ["duplicate", "not_ready", undefined], source);
+  }
+});

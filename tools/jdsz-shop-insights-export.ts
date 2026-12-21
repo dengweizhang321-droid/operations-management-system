@@ -500,6 +500,21 @@ export function jdszReplayHeaders(captured: Record<string, string> | null | unde
   return result;
 }
 
+/** Thrown when every requested date is newer than the last day 商智 has published (`validEndDay`).
+ * The runner treats it as "not out yet", not as a failure: the day is picked up by a later backfill. */
+export const JDSZ_NOT_READY_MARKER = "_NOT_READY";
+
+/** Dates the 商智 page says are queryable: those on or before its own request's `filters.validEndDay`.
+ * When the captured request has no usable `validEndDay`, every date is kept (behaviour unchanged). */
+export function jdszReadyDates(dates: readonly string[], capturedBody: Record<string, unknown> | null | undefined): string[] {
+  const filters = capturedBody && typeof capturedBody.filters === "object" && capturedBody.filters !== null
+    ? capturedBody.filters as Record<string, unknown>
+    : null;
+  const cell = filters?.validEndDay as Record<string, unknown> | undefined;
+  const validEnd = typeof cell?.value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(cell.value) ? cell.value : null;
+  return validEnd ? dates.filter((day) => day <= validEnd) : [...dates];
+}
+
 const RANK_LOCATE_PAGE_SIZE = 500;
 const RANK_LOCATE_MAX_PAGES = 20;
 
@@ -596,8 +611,7 @@ export async function runJdszShopInsightExportAndImport(options: {
 }): Promise<JdszShopInsightImportResult> {
   if (options.dates.length === 0) throw new Error("JDSZ_SHOP_INSIGHTS_NO_DATES");
   const sortedDates = [...new Set(options.dates)].sort();
-  const startDate = sortedDates[0]!;
-  const endDate = sortedDates[sortedDates.length - 1]!;
+  let fetchDates = sortedDates;
   const source = SOURCE_BY_KIND[options.kind];
   const request = options.request ?? fetch;
 
@@ -649,8 +663,11 @@ export async function runJdszShopInsightExportAndImport(options: {
           if (options.kind === "rank_locate") {
             // The page sends its own table request a few seconds after load; replays are based on it.
             for (let waited = 0; waited < 12_000 && !captured.headers; waited += 500) await page.waitForTimeout(500);
+            // The rank page itself defaults to the day before yesterday: yesterday may not be out at 10:00.
+            fetchDates = jdszReadyDates(sortedDates, captured.body);
+            if (fetchDates.length === 0) throw new Error(`JDSZ_RANK_LOCATE${JDSZ_NOT_READY_MARKER}`);
           }
-          for (const day of sortedDates) {
+          for (const day of fetchDates) {
             if (options.kind === "trade_overview") {
               collectedRows.push(await fetchTradeOverviewRow(page, day, captured));
             } else if (options.kind === "traffic_source") {
@@ -679,6 +696,8 @@ export async function runJdszShopInsightExportAndImport(options: {
         ? ["日期", "商品SKU", "商品名称", "商品主图", "关键词", "商品排名", "曝光量", "关键词总曝光", "曝光占比", "点击量", "成交金额", "成交件数", "搜索人气指数", "搜索人气区间", "商智排名变化"]
         : ["日期", "场景", "搜索词", "搜索人数", "曝光次数", "曝光人数", "点击次数", "点击人数", "成交金额", "成交单量", "成交件数", "成交人数", "搜索点击率", "搜索转化率", "成交客单价"];
 
+  const startDate = fetchDates[0]!;
+  const endDate = fetchDates[fetchDates.length - 1]!;
   const csvText = buildCsv(headers, collectedRows);
   const bytes = Buffer.from(csvText, "utf8");
   const rawFileSha256 = createHash("sha256").update(bytes).digest("hex");

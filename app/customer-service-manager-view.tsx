@@ -15,6 +15,13 @@ type Props = { currentUser: AppCurrentUser | null };
 type OrderType = "promoted" | "recommended";
 type WaiterSort = "promotedAmountCents" | "receptionCount" | "satisfiedRate";
 const PAGE_SIZE = 20;
+/** 推荐订单接口只给状态码；2 为页面上显示的「已支付」，其他码原样标出，不猜含义。 */
+function orderStatusText(type: "promoted" | "recommended", status: string) {
+  if (!status) return "—";
+  if (type !== "recommended") return status;
+  return status === "2" ? "已支付" : `状态码 ${status}`;
+}
+
 const waiterSorts: ReadonlyArray<readonly [WaiterSort, string]> = [["promotedAmountCents", "促成金额"], ["receptionCount", "接待量"], ["satisfiedRate", "满意率"]];
 
 const fmtInt = (v: number | null | undefined) => v == null ? "—" : Math.round(v).toLocaleString("zh-CN");
@@ -124,7 +131,7 @@ export default function CustomerServiceManagerView({ currentUser }: Props) {
 
       <section className="panel"><div className="table-toolbar"><div><h2>每日接待与促成</h2><p>每个日期一组柱：接待量与促成下单人数。</p></div></div><DailyChart daily={data.daily} /></section>
 
-      <section className="panel"><div className="table-toolbar"><div><h2>推荐订单 vs 促成订单</h2><p>两张明细表口径不同，同一订单可能同时出现。</p></div></div>
+      <section className="panel"><div className="table-toolbar"><div><h2>推荐订单 vs 促成订单</h2><p>两张明细表口径不同，同一订单可能同时出现。明细按订单行计，含客服管家标为「推算」的归属，所以和上方「促成下单」指标卡（京东官方接待统计）的单数、金额可能不一致。</p></div></div>
         <div className="cs-manager-pair">
           <article><strong>促成订单（明细表）</strong><dl><dt>订单数</dt><dd>{fmtInt(pv.promoted.orderCount)}（{fmtInt(pv.promoted.lineCount)} 行）</dd><dt>促成金额</dt><dd>{fmtMoney(pv.promoted.amountCents)}</dd></dl></article>
           <article><strong>推荐订单（明细表）</strong><dl><dt>订单数</dt><dd>{fmtInt(pv.recommended.orderCount)}（{fmtInt(pv.recommended.lineCount)} 行）</dd><dt>推荐金额 / 实付</dt><dd>{fmtMoney(pv.recommended.amountCents)} / {fmtMoney(pv.recommended.paidAmountCents)}</dd><dt>推荐人数 / 下单人数</dt><dd>{fmtInt(pv.recommended.customers)} / {fmtInt(pv.recommended.orderCustomers)}</dd><dt>推荐转化率</dt><dd>{fmtPct(pv.recommended.conversionRate)}</dd></dl></article>
@@ -142,7 +149,7 @@ export default function CustomerServiceManagerView({ currentUser }: Props) {
         <div className="cs-manager-tabs"><div role="group" aria-label="订单类型" className="cs-manager-tabs">{([["promoted", "促成订单"], ["recommended", "推荐订单"]] as const).map(([key, label]) => <button type="button" key={key} className="secondary-button" aria-pressed={orderType === key} onClick={() => { setOrderType(key); setOrderPage(1); }}>{label}</button>)}</div>
           <form onSubmit={event => { event.preventDefault(); setOrderKeyword(orderInput.trim()); setOrderPage(1); }}><input type="search" maxLength={80} aria-label="订单关键词" placeholder="订单号、SKU、商品或客服，Enter 确认" value={orderInput} onChange={event => setOrderInput(event.target.value)} /></form></div></div>
         <div className="data-table-wrap"><table className="data-table" data-column-filter-scope="none"><thead><tr><th>订单编号</th><th>{orderType === "promoted" ? "咨询时间" : "推荐时间"}</th><th>下单时间</th>{orderType === "recommended" && <th>支付时间</th>}<th>客服</th><th>SKU / 商品</th><th className="cs-manager-num">数量</th><th className="cs-manager-num">金额</th>{orderType === "recommended" && <th className="cs-manager-num">实付</th>}<th>状态</th><th>另一张表</th></tr></thead>
-          <tbody>{data.orders.items.map(row => <tr key={`${row.orderId}:${row.skuId}:${row.waiter}:${row.contactTime}`}><td>{row.orderId}</td><td>{row.contactTime || "—"}</td><td>{row.orderTime || "—"}</td>{orderType === "recommended" && <td>{row.payTime || "—"}</td>}<td>{row.waiter || "—"}</td><td><strong>{row.skuId}</strong><small className="cell-note">{row.productName}</small></td><td className="cs-manager-num">{fmtInt(row.quantity)}</td><td className="cs-manager-num">{fmtMoney(row.amountCents)}</td>{orderType === "recommended" && <td className="cs-manager-num">{fmtMoney(row.paidAmountCents)}</td>}<td>{row.status || "—"}</td><td>{row.alsoInOther ? <span className="status status-warning">{orderType === "promoted" ? "也在推荐订单" : "也在促成订单"}</span> : "—"}</td></tr>)}
+          <tbody>{data.orders.items.map(row => <tr key={`${row.orderId}:${row.skuId}:${row.waiter}:${row.contactTime}`}><td>{row.orderId}</td><td>{row.contactTime || "—"}</td><td>{row.orderTime || "—"}</td>{orderType === "recommended" && <td>{row.payTime || "—"}</td>}<td>{row.waiter || "—"}</td><td><strong>{row.skuId}</strong><small className="cell-note">{row.productName}</small></td><td className="cs-manager-num">{fmtInt(row.quantity)}</td><td className="cs-manager-num">{fmtMoney(row.amountCents)}</td>{orderType === "recommended" && <td className="cs-manager-num">{fmtMoney(row.paidAmountCents)}</td>}<td>{orderStatusText(data.orders.type, row.status)}</td><td>{row.alsoInOther ? <span className="status status-warning">{orderType === "promoted" ? "也在推荐订单" : "也在促成订单"}</span> : "—"}</td></tr>)}
             {!data.orders.items.length && <tr><td colSpan={orderType === "recommended" ? 11 : 9}><p className="cs-manager-empty">{data.orders.total === 0 ? JD_BATCH3_EMPTY_NOTE : "本页没有订单"}</p></td></tr>}</tbody></table></div>
         <div className="cs-manager-pager"><button type="button" className="secondary-button" disabled={orderPage <= 1 || loading} onClick={() => setOrderPage(page => Math.max(1, page - 1))}>上一页</button><span>第 {orderPage} / {orderPages} 页</span><button type="button" className="secondary-button" disabled={orderPage >= orderPages || loading} onClick={() => setOrderPage(page => page + 1)}>下一页</button></div></section>
     </>}

@@ -14,8 +14,7 @@ import {
   indexMedian,
   indexRangeText,
   jdszReplayHeaders,
-  readNetshopSourceDateCoverage,
-} from "./jdsz-shop-insights-export";
+  readNetshopSourceDateCoverage, JDSZ_NOT_READY_MARKER, jdszReadyDates } from "./jdsz-shop-insights-export";
 
 /** 商智·热门关键词: 7 个市场类目 × 热搜榜/飙升榜，只在市场榜单账号所在店采集。 */
 
@@ -187,8 +186,7 @@ export async function runJdszHotKeywordsExportAndImport(options: {
     throw new Error("JDSZ_HOT_KEYWORDS_STORE_NOT_MARKET_ACCOUNT");
   }
   const sortedDates = [...new Set(options.dates)].sort();
-  const startDate = sortedDates[0]!;
-  const endDate = sortedDates[sortedDates.length - 1]!;
+  let fetchDates = sortedDates;
 
   const collectedRows: string[][] = [];
   await withJdChromiumRunLock(
@@ -230,8 +228,10 @@ export async function runJdszHotKeywordsExportAndImport(options: {
           }
           for (let waited = 0; waited < 15_000 && !captured.body; waited += 500) await page.waitForTimeout(500);
           if (!captured.headers || !captured.body) throw new Error("JDSZ_HOT_KEYWORDS_CAPTURE_MISSING");
+          fetchDates = jdszReadyDates(sortedDates, captured.body);
+          if (fetchDates.length === 0) throw new Error(`JDSZ_HOT_KEYWORDS${JDSZ_NOT_READY_MARKER}`);
 
-          for (const day of sortedDates) {
+          for (const day of fetchDates) {
             const dayRows: string[][] = [];
             for (const category of market.categories) {
               for (const listKind of ["hot", "soar"] as const) {
@@ -251,6 +251,8 @@ export async function runJdszHotKeywordsExportAndImport(options: {
     },
   );
 
+  const startDate = fetchDates[0]!;
+  const endDate = fetchDates[fetchDates.length - 1]!;
   const bytes = Buffer.from(buildCsv(CSV_HEADERS, collectedRows), "utf8");
   const rawFileSha256 = createHash("sha256").update(bytes).digest("hex");
   const downloadDir = path.join(options.store.browser.downloadDir, "hot_keywords");
