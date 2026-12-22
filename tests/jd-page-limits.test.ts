@@ -4,6 +4,7 @@ import test from "node:test";
 import { withJdCollectDeadline, withJdPageRequestTimeout } from "../lib/jd/page-limits";
 import { failureCode } from "../tools/autoimport/failure-reason";
 import { collectHotKeywordDays, openSoarTab } from "../tools/jdsz-hot-keywords-export";
+import { collectRankLocateDays } from "../tools/jdsz-shop-insights-export";
 
 const never = () => new Promise<never>(() => undefined);
 
@@ -84,11 +85,37 @@ test("热门关键词：5xx 单次请求重试，403 不重试；后面某天失
     return { result: typeof result === "string" ? result : [result.dates.length, result.rows.length], waits, calls };
   };
   assert.deepEqual(await collect((_day, call) => call === 1 ? "JDSZ_HOT_KEYWORDS_HTTP_500" : undefined), { result: [3, 6], waits: [3_000], calls: 7 });
-  // The second day keeps failing: the first day is kept, its own half-collected rows are not.
+  // Newest first; the second day keeps failing: the first is kept, its own half-collected rows are not.
   assert.deepEqual(await collect((day) => day === dates[1] ? "JDSZ_HOT_KEYWORDS_HTTP_502" : undefined), { result: [1, 2], waits: [3_000, 8_000], calls: 5 });
   assert.deepEqual(await collect(() => "JDSZ_HOT_KEYWORDS_HTTP_500"), { result: "JDSZ_HOT_KEYWORDS_HTTP_500", waits: [3_000, 8_000], calls: 3 });
   assert.deepEqual(await collect(() => "JDSZ_HOT_KEYWORDS_HTTP_403"), { result: "JDSZ_HOT_KEYWORDS_HTTP_403", waits: [], calls: 1 });
   assert.deepEqual((await collect((day) => day === dates[1] ? "Target closed" : undefined)).result, "Target closed");
   let clock = 0;
   assert.deepEqual((await collect(() => undefined, () => (clock += 4 * 60_000))).result, [2, 4]);
+});
+
+test("热门关键词与排名定位：从新到旧取数，较早日期失败时保留较新的天，结果按日期升序", async (t) => {
+  t.mock.method(console, "warn", () => undefined);
+  const dates = ["2026-12-06", "2026-12-07", "2026-12-08"];
+  const hot = await collectHotKeywordDays({
+    dates, categories: [{ key: "a" }], wait: async () => undefined,
+    fetchList: async (day, _category, kind) => {
+      if (day === dates[0]) throw new Error("JDSZ_HOT_KEYWORDS_EMPTY");
+      return [[day, kind]];
+    },
+  });
+  assert.deepEqual(hot, { dates: dates.slice(1), rows: [[dates[1], "hot"], [dates[1], "soar"], [dates[2], "hot"], [dates[2], "soar"]] });
+
+  const rank = async (failing: string, message: string) => {
+    const asked: string[] = [];
+    const result = await collectRankLocateDays({
+      dates, wait: async () => undefined,
+      fetchDay: async (day) => { asked.push(day); if (day === failing) throw new Error(message); return [[day]]; },
+    }).catch((error: Error) => error.message);
+    return { asked, result };
+  };
+  assert.deepEqual(await rank(dates[0]!, "JDSZ_RANK_LOCATE_HTTP_-407"), { asked: [...dates].reverse(), result: { dates: dates.slice(1), rows: [[dates[1]], [dates[2]]] } });
+  assert.deepEqual((await rank(dates[2]!, "JDSZ_RANK_LOCATE_EMPTY")).result, "JDSZ_RANK_LOCATE_EMPTY");
+  assert.deepEqual((await rank(dates[1]!, "JDSZ_RANK_LOCATE_REQUEST_TIMEOUT")).result, "JDSZ_RANK_LOCATE_REQUEST_TIMEOUT");
+  assert.deepEqual((await rank(dates[1]!, "Target closed")).result, "Target closed");
 });

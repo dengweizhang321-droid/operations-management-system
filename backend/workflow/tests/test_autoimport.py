@@ -1464,6 +1464,7 @@ class HistoryBackfillTests(TestCase):
         for stage, status, error in (
             ("history_daily_quota", "imported", None),
             ("throttled", "duplicate", "JD_PRODUCTS_CS_MANAGER_PROMOTED_HTTP_403"),
+            ("old_days_unavailable", "duplicate", "TMALL_DAILY_PLAN_UNCLASSIFIED"),
         ):
             with self.subTest(stage=stage):
                 AutomationLogicalRun.objects.all().delete()
@@ -1494,9 +1495,13 @@ class HistoryBackfillTests(TestCase):
         with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 0)):
             self.assertEqual(autoimport.requeue(run_id), {"status": "pending_claim"})
 
+    def test_history_list_may_hold_a_full_90_day_window(self):
+        self.assertTrue(autoimport._valid_history_dates([str(date(2026, 9, 1) + timedelta(days=day)) for day in range(90)]))
+
     def test_rejects_malformed_history_dates(self):
         task = self.claim(10, 0)
-        for value in ("2026-12-01", ["2026-12-1"], ["2026-02-30"], ["2026-12-01", "2026-12-01"], [1], ["2026-12-01"] * 46):
+        for value in ("2026-12-01", ["2026-12-1"], ["2026-02-30"], ["2026-12-01", "2026-12-01"], [1],
+                      [str(date(2026, 9, 1) + timedelta(days=day)) for day in range(91)]):
             with self.subTest(value=value), self.assertRaises(WorkflowApiError):
                 autoimport.report_source(task["logicalRunId"], task["attemptId"], {
                     "kind": "source", "source": "sku_daily", "status": "imported", "stage": "x", "historyMissingDates": value})

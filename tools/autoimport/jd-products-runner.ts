@@ -411,10 +411,20 @@ async function verifyAndFinalize(
 /** Rolling SKU/SPU gap window ending yesterday. The old month-to-date window
  * lost any month-end gap that was still open on the 2nd of the next month. */
 export const jdDailyGapLookbackDays = 45;
-export function jdDailyGapWindow(now: Date) {
+/** 客服管家, 排名定位 and 热门关键词 started late, so their missing days are looked for further back. */
+export const jdLongHistoryLookbackDays = 90;
+export function jdDailyGapWindow(now: Date, days = jdDailyGapLookbackDays) {
   const { endDate } = shanghaiDefaultRange(now);
-  const startDate = new Date(Date.parse(`${endDate}T00:00:00Z`) - (jdDailyGapLookbackDays - 1) * 86_400_000).toISOString().slice(0, 10);
+  const startDate = new Date(Date.parse(`${endDate}T00:00:00Z`) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
   return { startDate, endDate };
+}
+
+/** Nobody knows how far back JD still answers, so a day before the 45-day range may fail every
+ * time: a backfill that got nothing and asked only for such days closes for today instead of
+ * retrying every hour. */
+function askedOnlyOldDays(scope: AutoimportTaskScope, dates: readonly string[], now: Date) {
+  const recentStart = jdDailyGapWindow(now).startDate;
+  return scope === "history" && dates.every((date) => date < recentStart);
 }
 
 /** One export per calendar month, the only range shape the 商智 date picker has been used with. */
@@ -620,7 +630,7 @@ async function runShopInsightSource(
   now: Date,
   attemptHasProgress: () => boolean,
 ): Promise<SourceOutcome> {
-  const window = jdDailyGapWindow(now);
+  const window = jdDailyGapWindow(now, kind === "rank_locate" ? jdLongHistoryLookbackDays : jdDailyGapLookbackDays);
   const yesterday = window.endDate;
   const olderThanYesterday = (dates: readonly string[]) => dates.filter((date) => date !== yesterday);
   const readMissing = async () => (await (options.readShopInsightCoverage ?? readJdszShopInsightCoverage)({
@@ -672,6 +682,12 @@ async function runShopInsightSource(
     }
     if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
     const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
+    if (!needsHuman && !stderrIndicatesLockBusy(msg) && askedOnlyOldDays(scope, wantedDates, now)) {
+      return {
+        status: "duplicate", stage: OLD_DAYS_UNAVAILABLE_STAGE, errorClass: failureCode("JD_PRODUCTS", kind.toUpperCase(), msg), rowCount: 0,
+        historyMissingDates: olderThanYesterday(missingDates),
+      };
+    }
     return {
       status: "failed",
       stage: kind,
@@ -686,6 +702,7 @@ async function runShopInsightSource(
  * (autoimport.py CLOSED_FOR_TODAY_STAGES) and the page labels use the same names. */
 const HISTORY_DAILY_QUOTA_STAGE = "history_daily_quota";
 const THROTTLED_STAGE = "throttled";
+const OLD_DAYS_UNAVAILABLE_STAGE = "old_days_unavailable";
 
 type GapFillLimits = {
   historyDaysPerAttempt?: number;
@@ -695,7 +712,7 @@ type GapFillLimits = {
   throttled?: RegExp;
 };
 
-/** The day-gap loop shared by the daily 商智/客服 sources: read the 45-day coverage, fetch yesterday
+/** The day-gap loop shared by the daily 商智/客服 sources: read the 90-day coverage, fetch yesterday
  * (daily) or the latest 7 gap days (history), read the coverage again. Same contract as
  * `runShopInsightSource`, which keeps its own copy because it predates this helper. */
 async function runGapFilledSource(
@@ -709,7 +726,7 @@ async function runGapFilledSource(
   runExport: (dates: string[]) => Promise<{ status: "imported" | "duplicate"; batchId: string; rowCount: number }>,
   limits: GapFillLimits = {},
 ): Promise<SourceOutcome> {
-  const window = jdDailyGapWindow(now);
+  const window = jdDailyGapWindow(now, jdLongHistoryLookbackDays);
   const yesterday = window.endDate;
   const olderThanYesterday = (dates: readonly string[]) => dates.filter((date) => date !== yesterday);
   let missingDates: string[];
@@ -756,6 +773,12 @@ async function runGapFilledSource(
       };
     }
     const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
+    if (!needsHuman && !stderrIndicatesLockBusy(msg) && askedOnlyOldDays(scope, wantedDates, now)) {
+      return {
+        status: "duplicate", stage: OLD_DAYS_UNAVAILABLE_STAGE, errorClass: failureCode("JD_PRODUCTS", failureStep, msg), rowCount: 0,
+        historyMissingDates: olderThanYesterday(missingDates),
+      };
+    }
     return {
       status: "failed",
       stage,
@@ -783,7 +806,7 @@ async function runCsManagerSource(
       baseUrl, store, startDate: window.startDate, endDate: window.endDate, request: options.request ?? fetch,
     })).missingDates,
     (dates) => (options.runCsManager ?? runJdCsManagerExportAndImport)({
-      store, dates, baseUrl, request: options.request ?? fetch,
+      store, dates, baseUrl, request: options.request ?? fetch, noZeroBefore: jdDailyGapWindow(now).startDate,
     }),
     // Each day costs two api.m.jd.com order-list calls. Hourly rounds of 3 days got two stores
     // refused (403) after the third round on 2026-12-22, so a store backfills once a day.

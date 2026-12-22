@@ -135,6 +135,16 @@ export function zeroStoreTotals(): Rec {
   return { consultNum: 0, receiveNum: 0, beforeOrderCusNum: 0, orderCusNum: 0, orderNum: 0, orderWareNum: 0, orderSalePrice: 0, evaluationNum: 0, goodEvaluationNum: 0, badEvaluationNum: 0 };
 }
 
+/** JD still answers for a day it no longer keeps, just with nothing in it; a zero row for such a
+ * day would be stored as real data. */
+export function isJdCsDayEmpty(waiters: readonly Rec[], totals: Rec | null): boolean {
+  if (waiters.some((waiter) => plain(waiter.waiter))) return false;
+  return !totals || Object.keys(zeroStoreTotals()).every((key) => {
+    const value = plain(totals[key]);
+    return value === "" || Number(value) === 0;
+  });
+}
+
 export function promotedOrderRow(day: string, item: Rec): string[] {
   const qty = Number(item.num);
   const price = Number(item.singlePrice);
@@ -343,15 +353,15 @@ export async function runJdCsManagerExportAndImport(options: {
   dates: readonly string[];
   baseUrl: string;
   request?: typeof fetch;
+  /** Days before this one are never written as zero rows: an empty one counts as not available. */
+  noZeroBefore?: string;
 }): Promise<JdCsManagerImportResult> {
   if (options.dates.length === 0) throw new Error("JD_CS_MANAGER_NO_DATES");
-  const sortedDates = [...new Set(options.dates)].sort();
-  const startDate = sortedDates[0]!;
-  const endDate = sortedDates[sortedDates.length - 1]!;
-
-  const receptionRows: string[][] = [];
-  const promotedRows: string[][] = [];
-  const recommendedRows: string[][] = [];
+  const newestFirst = [...new Set(options.dates)].sort().reverse();
+  const finishedDates: string[] = [];
+  let receptionRows: string[][] = [];
+  let promotedRows: string[][] = [];
+  let recommendedRows: string[][] = [];
   await withJdChromiumRunLock(
     `jd-cs-manager-${options.store.storeKey}`,
     withJdCollectDeadline("JD_CS_MANAGER", options.store.browser.debugPort, async () => {
@@ -380,25 +390,37 @@ export async function runJdCsManagerExportAndImport(options: {
             throw new Error("JD_CS_MANAGER_IDENTITY_MISMATCH: 客服数据页没有出现注册表中的店铺名");
           }
 
-          for (const day of sortedDates) {
+          // Newest first, so that stopping at an unavailable old day leaves no skipped day behind.
+          for (const day of newestFirst) {
             const waiters = await fetchWaiterRows(page, day);
             await page.waitForTimeout(500);
             const totals = await fetchStoreTotals(page, day);
             await page.waitForTimeout(500);
             const recommend = await fetchRecommendSummary(page, day);
             await page.waitForTimeout(500);
+            // Checked before the two rate-limited gateway order lists of this day.
+            if (options.noZeroBefore && day < options.noZeroBefore && isJdCsDayEmpty(waiters, totals)) {
+              if (finishedDates.length === 0) throw new Error("JD_CS_MANAGER_OLD_DAY_EMPTY");
+              break;
+            }
+            const dayReception: string[][] = [];
             const accounts = new Set<string>();
             for (const waiter of waiters) {
               const account = plain(waiter.waiter);
               if (!account || accounts.has(account)) continue;
               accounts.add(account);
-              receptionRows.push(receptionRow(day, "客服", account, waiter));
+              dayReception.push(receptionRow(day, "客服", account, waiter));
             }
-            receptionRows.push(receptionRow(day, "店铺合计", "店铺合计", totals ?? zeroStoreTotals(), recommend));
-            promotedRows.push(...(await fetchPromotedOrders(page, day)));
+            dayReception.push(receptionRow(day, "店铺合计", "店铺合计", totals ?? zeroStoreTotals(), recommend));
+            const dayPromoted = await fetchPromotedOrders(page, day);
             await page.waitForTimeout(500);
-            recommendedRows.push(...(await fetchRecommendedOrders(page, day)));
+            const dayRecommended = await fetchRecommendedOrders(page, day);
             await page.waitForTimeout(800);
+            // Prepended: the files keep their days ascending.
+            receptionRows = dayReception.concat(receptionRows);
+            promotedRows = dayPromoted.concat(promotedRows);
+            recommendedRows = dayRecommended.concat(recommendedRows);
+            finishedDates.unshift(day);
           }
         } finally {
           await browser.close();
@@ -409,6 +431,8 @@ export async function runJdCsManagerExportAndImport(options: {
     }),
   );
 
+  const startDate = finishedDates[0]!;
+  const endDate = finishedDates[finishedDates.length - 1]!;
   const downloadDir = path.join(options.store.browser.downloadDir, "cs_manager");
   await mkdir(downloadDir, { recursive: true });
   const shop = options.store.shopName;

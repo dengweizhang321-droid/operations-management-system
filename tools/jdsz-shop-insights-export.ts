@@ -9,6 +9,7 @@ import { withJdCollectDeadline, withJdPageRequestTimeout } from "../lib/jd/page-
 import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { normalizeJdLocalBaseUrl } from "./jd-n8n-pipeline";
+import { readNetshopImportBatches, type NetshopImportBatchPage } from "./netshop-import-batches";
 
 export type JdszShopInsightKind = "trade_overview" | "traffic_source" | "search_words" | "rank_locate";
 
@@ -62,26 +63,25 @@ export async function readNetshopSourceDateCoverage(options: {
   errorPrefix: string;
 }): Promise<{ coveredDates: string[]; missingDates: string[] }> {
   const request = options.request ?? fetch;
-  const params = new URLSearchParams({
-    source: options.source,
-    platform: "京东",
-    shop: options.shopName,
-    page: "1",
-    pageSize: "100",
-  });
-  const response = await request(`${normalizeJdLocalBaseUrl(options.baseUrl)}/api/netshop/import?${params}`, {
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) {
-    throw new Error(`${options.errorPrefix}_HTTP_${response.status}`);
-  }
-  const body = (await response.json()) as {
-    items?: Array<{ status?: string; dateMin?: string | null; dateMax?: string | null; rowCount?: number }>;
-    batches?: Array<{ status?: string; dateMin?: string | null; dateMax?: string | null; rowCount?: number }>;
-  };
+  const batches = await readNetshopImportBatches(async (page) => {
+    const params = new URLSearchParams({
+      source: options.source,
+      platform: "京东",
+      shop: options.shopName,
+      page: String(page),
+      pageSize: "100",
+    });
+    const response = await request(`${normalizeJdLocalBaseUrl(options.baseUrl)}/api/netshop/import?${params}`, {
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) {
+      throw new Error(`${options.errorPrefix}_HTTP_${response.status}`);
+    }
+    return (await response.json()) as NetshopImportBatchPage;
+  }, `${options.errorPrefix}_TRUNCATED`);
   const expected = listIsoDates(options.startDate, options.endDate);
   const covered = new Set<string>();
-  for (const batch of body.items ?? body.batches ?? []) {
+  for (const batch of batches) {
     if (batch.status !== "completed" || !batch.rowCount || !batch.dateMin || !batch.dateMax) continue;
     for (const day of expected) {
       if (day >= batch.dateMin && day <= batch.dateMax) covered.add(day);
@@ -603,6 +603,34 @@ async function fetchRankLocateRows(
   return rows;
 }
 
+/** Collects day by day, newest first: JD may no longer serve the oldest days asked for. When a
+ * later (older) day is refused or empty, the finished days are returned; stopping there keeps them
+ * one run with no skipped day, which the batch's date range needs. A failure on the first day, and
+ * any other kind of failure (login, closed browser, timeout), is thrown. */
+export async function collectRankLocateDays(options: {
+  dates: readonly string[];
+  fetchDay: (day: string) => Promise<string[][]>;
+  wait: (ms: number) => Promise<unknown>;
+}): Promise<{ rows: string[][]; dates: string[] }> {
+  let rows: string[][] = [];
+  const dates: string[] = [];
+  for (const day of [...options.dates].sort().reverse()) {
+    let dayRows: string[][];
+    try {
+      dayRows = await options.fetchDay(day);
+    } catch (error) {
+      const code = error instanceof Error ? /^JDSZ_RANK_LOCATE_(?:EMPTY|HTTP_-?\d+)/.exec(error.message)?.[0] : undefined;
+      if (!code || dates.length === 0) throw error;
+      console.warn(`[jdsz-rank-locate] ${day} 失败：${code}，已取完 ${dates.length} 天`);
+      break;
+    }
+    rows = dayRows.concat(rows);
+    dates.unshift(day);
+    await options.wait(600);
+  }
+  return { rows, dates };
+}
+
 export async function runJdszShopInsightExportAndImport(options: {
   store: JdStore;
   kind: JdszShopInsightKind;
@@ -668,14 +696,19 @@ export async function runJdszShopInsightExportAndImport(options: {
             fetchDates = jdszReadyDates(sortedDates, captured.body);
             if (fetchDates.length === 0) throw new Error(`JDSZ_RANK_LOCATE${JDSZ_NOT_READY_MARKER}`);
           }
-          for (const day of fetchDates) {
+          if (options.kind === "rank_locate") {
+            const collected = await collectRankLocateDays({
+              dates: fetchDates,
+              fetchDay: (day) => fetchRankLocateRows(page, day, captured),
+              wait: (ms) => page.waitForTimeout(ms),
+            });
+            collectedRows.push(...collected.rows);
+            fetchDates = collected.dates;
+          } else for (const day of fetchDates) {
             if (options.kind === "trade_overview") {
               collectedRows.push(await fetchTradeOverviewRow(page, day, captured));
             } else if (options.kind === "traffic_source") {
               collectedRows.push(...(await fetchTrafficSourceRows(page, day, captured)));
-            } else if (options.kind === "rank_locate") {
-              collectedRows.push(...(await fetchRankLocateRows(page, day, captured)));
-              await page.waitForTimeout(600);
             } else {
               collectedRows.push(...(await fetchSearchWordsRows(page, day, captured)));
             }

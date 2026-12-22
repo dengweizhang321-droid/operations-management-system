@@ -345,6 +345,8 @@ type RunnerDependencies = {
   fetchKeywordCoverage?: typeof fetchTmallKeywordCoverage;
   runPromotionKeyword?: typeof runTmallDirectKeywordExportForDate;
   pendingPromotionDate?: (store: TmallStore) => Promise<string | null>;
+  /** Milliseconds, for the history time budget. */
+  clock?: () => number;
   runProductMaster?: typeof runTmallProductMasterTerminalStage;
   closeBrowser?: typeof closeTmallWorkflowBrowser;
   clearLoginWindow?: (store: TmallStore) => Promise<unknown>;
@@ -392,19 +394,48 @@ type SourceOutcome = {
   historyMissingDates?: string[];
 };
 
+export const tmallHistoryDaysPerAttempt = 10;
+/** A history attempt starts no further day after this long; the rest waits for the next attempt. */
+const tmallNewDayBudgetMs = 6 * 60_000;
+/** A broken platform is not asked for ten days in a row. */
+const tmallConsecutiveFailureLimit = 3;
+/** Missing days older than this range may no longer be served by the platform. */
+const tmallRecentHistoryDays = 45;
+
+/** Asked before each day of one day loop, with whether the previous day failed; the first day
+ * always starts. */
+function tmallDayGate(clock: () => number) {
+  const startedAt = clock();
+  let started = false;
+  let failedInARow = 0;
+  return (previousDayFailed: boolean) => {
+    if (!started) return (started = true);
+    failedInARow = previousDayFailed ? failedInARow + 1 : 0;
+    return failedInARow < tmallConsecutiveFailureLimit && clock() - startedAt < tmallNewDayBudgetMs;
+  };
+}
+
+/** Nobody knows how far back the platforms still answer, so an old day may fail every time: a
+ * source that got nothing and tried only old days closes for today instead of retrying hourly. */
+function triedOnlyOldDays(tried: readonly string[], deadlineDate: string) {
+  const recentStart = tmallDateDaysBack(deadlineDate, tmallRecentHistoryDays - 1);
+  return tried.length > 0 && tried.every((date) => date < recentStart);
+}
+
 /** Runs `product_daily`/`promotion_daily` for one attempt: reads the rolling
- * 45-day coverage fresh, selects the days this task is responsible for (a
- * `daily` task only yesterday; a `history` task the latest missing days, at
- * most 2 per attempt, newest first), and for each selected day runs B (fetch)
+ * 90-day coverage fresh, selects the days this task is responsible for (a
+ * `daily` task only yesterday; a `history` task the latest missing days, newest
+ * first, limited per attempt by count, time and consecutive failures), and for
+ * each selected day runs B (fetch)
  * + C (import) + P (promotion) in that order -- the sequence the n8n A/B/C/P/N
  * loop already ran per day. Coverage is re-read afterwards and alone decides
  * completeness: a `daily` source is complete once yesterday is covered and
  * reports its older missing days; a `history` source is complete once nothing
  * is missing, `partial` when it filled some days, and the backend re-claims it
  * an hour later until the rule's retry.until. An ordinary failure of one day
- * does not stop the other selected day; a failure that needs a human stops the
- * loop. Both sources share one physical B/C/P loop but are judged
- * independently, each from its own missing-date set. */
+ * does not stop the next selected day until several fail in a row; a failure
+ * that needs a human stops the loop at once. Both sources share one physical
+ * B/C/P loop but are judged independently, each from its own missing-date set. */
 async function runProductAndPromotionDaily(
   options: RunnerDependencies, store: TmallStore, baseUrl: string, deadlineDate: string, scope: AutoimportTaskScope, heartbeat: Heartbeat,
 ): Promise<{ product: SourceOutcome; promotion: SourceOutcome; needsHumanErrorClass?: string }> {
@@ -415,7 +446,6 @@ async function runProductAndPromotionDaily(
   const pendingPromotionDate = options.pendingPromotionDate ?? readPendingTmallDirectPromotionDate;
   const fetchCoverage = options.fetchCoverage ?? fetchTmallPromotionCoverage;
   const request = options.request ?? fetch;
-  const maximumGapDaysThisAttempt = 2;
 
   if (!store.initialStartDate) throw new Error("天猫店铺尚未配置起始日期，拒绝任务表每日任务");
   const windowStart = tmallDailyLookbackStart(deadlineDate, store.initialStartDate ?? "2020-01-01");
@@ -435,10 +465,10 @@ async function runProductAndPromotionDaily(
   const gaps = planTmallDailyGaps({
     startDate: windowStart, endDate: deadlineDate,
     productDailyDates: coverage.productDailyDates, promotionDates: coverage.promotionDates,
-    maximumDays: maximumGapDaysThisAttempt,
+    maximumDays: tmallHistoryDaysPerAttempt,
   });
   const missingDeadline = gaps.missingProductDates.includes(deadlineDate) || gaps.missingPromotionDates.includes(deadlineDate);
-  const selectedDates = scope === "history" ? latestTmallGapDates(gaps, maximumGapDaysThisAttempt) : missingDeadline ? [deadlineDate] : [];
+  const selectedDates = scope === "history" ? latestTmallGapDates(gaps, tmallHistoryDaysPerAttempt) : missingDeadline ? [deadlineDate] : [];
   const olderThanDeadline = (dates: readonly string[]) => dates.filter((date) => date !== deadlineDate);
   if (selectedDates.length === 0) {
     return {
@@ -460,6 +490,7 @@ async function runProductAndPromotionDaily(
   const recordLoopFailure = (side: "product_daily" | "promotion_daily", step: TmallDailyStep, error: unknown) => {
     const classified = classifyTmallDailyFailure(error, step);
     if (!loopFailures[side] || classified.needsHuman) loopFailures[side] = classified;
+    dayFailed = true;
     return classified;
   };
   const runPromotionFor = (date: string, planStartDate = windowStart) => withStageHeartbeat(heartbeat, () => runTmallPromotionStageWithTimeout(
@@ -473,7 +504,14 @@ async function runProductAndPromotionDaily(
   // A resumed day must not get a second P in the same attempt: a fresh manifest left by a
   // later day would make it fail as "covered but still has an active manifest".
   let resumedPendingDate: string | null = null;
+  const mayStartDay = tmallDayGate(options.clock ?? Date.now);
+  let dayFailed = false;
+  const startedDates: string[] = [];
+  let triedPendingDate: string | null = null;
   for (const businessDate of selectedDates) {
+    if (!mayStartDay(dayFailed)) break;
+    dayFailed = false;
+    startedDates.push(businessDate);
     let step: TmallDailyStep = "PLAN";
     try {
       await withStageHeartbeat(heartbeat, async () => {
@@ -498,8 +536,9 @@ async function runProductAndPromotionDaily(
       // A read error is left for the promotion stage to report as before.
       const pendingDate = await pendingPromotionDate(store).catch(() => null);
       if (pendingDate && pendingDate !== businessDate && pendingDate >= store.initialStartDate && pendingDate <= deadlineDate) {
+        triedPendingDate = pendingDate;
         try {
-          // The old manifest may predate the 45-day window; the plan range must still contain it.
+          // The old manifest may predate the 90-day window; the plan range must still contain it.
           await runPromotionFor(pendingDate, pendingDate < windowStart ? pendingDate : windowStart);
           resumedPendingDate = pendingDate;
         } catch (error) {
@@ -526,7 +565,7 @@ async function runProductAndPromotionDaily(
   // re-fetching product data for a day that only lacks promotion), and an
   // ordinary code on the other side would retry straight into the same wall.
   const humanStop = Object.values(loopFailures).find((failure) => failure.needsHuman);
-  // 方案.md §4 item 2 "结束后重读覆盖才算完成": re-read the full 45-day window
+  // 方案.md §4 item 2 "结束后重读覆盖才算完成": re-read the full 90-day window
   // unconditionally (success or failure above) -- a loop break on one side must
   // not skip the other side's own completeness check (应修3).
   let recheck: Awaited<ReturnType<typeof fetchTmallPromotionCoverage>>;
@@ -553,7 +592,7 @@ async function runProductAndPromotionDaily(
   const recheckGaps = planTmallDailyGaps({
     startDate: windowStart, endDate: deadlineDate,
     productDailyDates: recheck.productDailyDates, promotionDates: recheck.promotionDates,
-    maximumDays: maximumGapDaysThisAttempt,
+    maximumDays: tmallHistoryDaysPerAttempt,
   });
   // 应修4: each source's own completion is decided only from its own
   // missing-date set -- a remaining promotion gap must never fail
@@ -565,6 +604,11 @@ async function runProductAndPromotionDaily(
     const errorClass = failure?.errorClass
       ?? (scope === "history" ? "TMALL_DAILY_HISTORY_GAP_REMAINING" : "TMALL_DAILY_YESTERDAY_MISSING");
     if (scope === "history" && missing.length < before.length && !failure?.needsHuman) return { ...result, status: "partial", errorClass };
+    const tried = startedDates.filter((date) => before.includes(date));
+    if (stage === "promotion_daily" && triedPendingDate) tried.push(triedPendingDate);
+    if (scope === "history" && missing.length >= before.length && !failure?.needsHuman && triedOnlyOldDays(tried, deadlineDate)) {
+      return { status: "duplicate", stage: "old_days_unavailable", errorClass, rowCount: 0, historyMissingDates: result.historyMissingDates };
+    }
     return { ...result, status: "failed", errorClass, needsHuman: failure?.needsHuman ?? false };
   };
   const product = judge("product_daily", gaps.missingProductDates, recheckGaps.missingProductDates);
@@ -576,9 +620,10 @@ async function runProductAndPromotionDaily(
   return { product, promotion, ...(humanStop && anyGapLeft ? { needsHumanErrorClass: humanStop.errorClass } : {}) };
 }
 
-/** Rolling window of the task-queue chain (用户 2026-12-12 决定由 7 天改为 45 天).
- * The retired n8n template keeps its own `tmallDailyLookbackDays`. */
-export const tmallDailyAutoimportLookbackDays = 45;
+/** Rolling window of the task-queue chain.
+ * The retired n8n template keeps its own `tmallDailyLookbackDays`.
+ * 用户 2026-12-12 由 7 天改 45 天, 2026-12-22 改 90 天: a stop of several days before that lost 10-22..10-26. */
+export const tmallDailyAutoimportLookbackDays = 90;
 
 /** Latest missing days first; a day counts when either dataset lacks it. */
 export function latestTmallGapDates(
@@ -587,13 +632,17 @@ export function latestTmallGapDates(
   return [...new Set([...gaps.missingProductDates, ...gaps.missingPromotionDates])].sort().reverse().slice(0, maximumDays);
 }
 
+function tmallDateDaysBack(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) - days * 86_400_000).toISOString().slice(0, 10);
+}
+
 /** 方案.md §1/§4 item 2: the planner always looks at a fixed rolling window
  * ending at the deadline date, clamped to the store's own registered start
  * date -- mirrors `resolveTmallDailyPlanRange`'s own clamp, computed here
  * directly against the fixed `deadlineDate` (not real "now") so a retry
  * after midnight still uses the exact same window as the first attempt. */
 function tmallDailyLookbackStart(deadlineDate: string, initialStartDate: string): string {
-  const windowStart = new Date(Date.parse(`${deadlineDate}T00:00:00Z`) - (tmallDailyAutoimportLookbackDays - 1) * 86_400_000).toISOString().slice(0, 10);
+  const windowStart = tmallDateDaysBack(deadlineDate, tmallDailyAutoimportLookbackDays - 1);
   return windowStart > initialStartDate ? windowStart : initialStartDate;
 }
 
@@ -629,7 +678,7 @@ async function runPromotionKeyword(
   }
   const missing = before.missingDates;
   const targetDates = scope === "history"
-    ? olderThanDeadline(missing).sort().reverse().slice(0, 2)
+    ? olderThanDeadline(missing).sort().reverse().slice(0, tmallHistoryDaysPerAttempt)
     : missing.includes(deadlineDate) ? [deadlineDate] : [];
   if (!targetDates.length) {
     return { status: "duplicate", stage: "already_covered", rowCount: 0, historyMissingDates: olderThanDeadline(missing) };
@@ -637,7 +686,13 @@ async function runPromotionKeyword(
   let totalRowCount = 0;
   let lastBatchId: string | undefined;
   let failure: ClassifiedFailure | undefined;
+  const mayStartDay = tmallDayGate(options.clock ?? Date.now);
+  let dayFailed = false;
+  const startedDates: string[] = [];
   for (const businessDate of targetDates) {
+    if (!mayStartDay(dayFailed)) break;
+    dayFailed = false;
+    startedDates.push(businessDate);
     try {
       const result = await withStageHeartbeat(heartbeat, () => runTmallPromotionStageWithTimeout(
         (signal) => runForDate({ store, baseUrl, businessDate, signal }),
@@ -647,6 +702,7 @@ async function runPromotionKeyword(
       if (result.batchId) lastBatchId = result.batchId;
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
+      dayFailed = true;
       const classified = classifyTmallDailyFailure(error, "PROMOTION_KEYWORD");
       if (!failure || classified.needsHuman) failure = classified;
       if (classified.needsHuman) break;
@@ -667,6 +723,9 @@ async function runPromotionKeyword(
   }
   if (scope === "history" && afterMissing.length < missing.length && !failure?.needsHuman) {
     return { status: "partial", stage: "promotion_keyword", errorClass: failure?.errorClass ?? "TMALL_DAILY_HISTORY_GAP_REMAINING", rowCount: totalRowCount, batchId: lastBatchId, historyMissingDates: olderThanDeadline(afterMissing) };
+  }
+  if (scope === "history" && afterMissing.length >= missing.length && !failure?.needsHuman && triedOnlyOldDays(startedDates, deadlineDate)) {
+    return { status: "duplicate", stage: "old_days_unavailable", errorClass: failure?.errorClass ?? "TMALL_DAILY_HISTORY_GAP_REMAINING", rowCount: 0, historyMissingDates: olderThanDeadline(afterMissing) };
   }
   return {
     status: "failed",
@@ -712,7 +771,7 @@ async function runProductMaster(options: RunnerDependencies, store: TmallStore, 
  *    "now" -- so a retry after midnight still targets the exact same window
  *    the first attempt did.
  * 2. `product_daily`/`promotion_daily`: a fresh coverage read, B+C+P for
- *    yesterday (a `history` task: up to two older days), then a recheck that
+ *    yesterday (a `history` task: the latest older days), then a recheck that
  *    decides completeness (see runProductAndPromotionDaily).
  * 3. `product_master`: cadence-gated M; `not_due` completes immediately with
  *    no M call, matching 方案.md's "节奏不到期 -> 直接完成".

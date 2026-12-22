@@ -14,6 +14,7 @@ import {
   chooseTmallPromotionEntryPageIndex,
   installPromotionNativeDialogGuard,
 } from "./tmall-promotion-export";
+import { readNetshopImportBatches, type NetshopImportBatchPage } from "./netshop-import-batches";
 
 const TMALL_ALIMAMA_QUERY_REPORT_URL = "https://one.alimama.com/report/query.json";
 const MAX_ROWS_PER_DAY = 5_000;
@@ -60,27 +61,26 @@ export async function fetchTmallKeywordCoverage(input: {
   endDate: string;
 }): Promise<{ coveredDates: string[]; missingDates: string[] }> {
   const baseUrl = assertLocalBaseUrl(input.baseUrl);
-  const url = new URL(`${baseUrl}/api/netshop/import`);
-  url.searchParams.set("source", "tmall_promotion_keyword");
-  url.searchParams.set("platform", "天猫");
-  url.searchParams.set("shop", input.shopName);
-  url.searchParams.set("page", "1");
-  url.searchParams.set("pageSize", "100");
-  const response = await fetch(url, {
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new Error(`查询天猫关键词报表覆盖失败（HTTP ${response.status}）: ${text.slice(0, 200)}`);
-  }
-  const payload = JSON.parse(text) as {
-    items?: Array<{ status?: string; dateMin?: string | null; dateMax?: string | null; rowCount?: number }>;
-    batches?: Array<{ status?: string; dateMin?: string | null; dateMax?: string | null; rowCount?: number }>;
-  };
+  const batches = await readNetshopImportBatches(async (page) => {
+    const url = new URL(`${baseUrl}/api/netshop/import`);
+    url.searchParams.set("source", "tmall_promotion_keyword");
+    url.searchParams.set("platform", "天猫");
+    url.searchParams.set("shop", input.shopName);
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("pageSize", "100");
+    const response = await fetch(url, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(`查询天猫关键词报表覆盖失败（HTTP ${response.status}）: ${text.slice(0, 200)}`);
+    }
+    return JSON.parse(text) as NetshopImportBatchPage;
+  }, "TMALL_KEYWORD_COVERAGE_TRUNCATED");
   const expected = listIsoDates(input.startDate, input.endDate);
   const covered = new Set<string>();
-  for (const batch of payload.items ?? payload.batches ?? []) {
+  for (const batch of batches) {
     if (batch.status !== "completed" || !batch.rowCount || !batch.dateMin || !batch.dateMax) continue;
     for (const day of expected) {
       if (day >= batch.dateMin && day <= batch.dateMax) covered.add(day);

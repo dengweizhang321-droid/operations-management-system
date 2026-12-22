@@ -199,10 +199,11 @@ const SERVER_ERROR_RETRY_DELAYS_MS = [3_000, 8_000];
 /** No further day starts after this long, so finished days are saved well inside JD_COLLECT_TIMEOUT_MS. */
 const NEW_DAY_BUDGET_MS = 6 * 60_000;
 
-/** Collects day by day. 商智 answers slowly at times (15-30 s) and now and then with a 5xx
- * (2026-12-22): that request is repeated twice. Refusals (403, -407) and timeouts are not repeated.
- * When a later day still fails, the finished days are returned and the rest stays missing for the
- * next round; a failure on the first day is thrown. */
+/** Collects day by day, newest first: JD may no longer serve the oldest days asked for. 商智 answers
+ * slowly at times (15-30 s) and now and then with a 5xx (2026-12-22): that request is repeated
+ * twice. Refusals (403, -407) and timeouts are not repeated. When a later (older) day still fails,
+ * the finished days are returned (ascending) and the rest stays missing for the next round; a
+ * failure on the first day is thrown. */
 export async function collectHotKeywordDays<Category extends { key: string }>(options: {
   dates: readonly string[];
   categories: readonly Category[];
@@ -214,9 +215,9 @@ export async function collectHotKeywordDays<Category extends { key: string }>(op
   const startedAt = now();
   const rows: string[][] = [];
   const dates: string[] = [];
-  for (const day of options.dates) {
+  for (const day of [...options.dates].sort().reverse()) {
     if (dates.length > 0 && now() - startedAt > NEW_DAY_BUDGET_MS) {
-      console.warn(`[jdsz-hot-keywords] 京东响应慢，本轮先保存 ${dates.length} 天，${day} 起下次再取`);
+      console.warn(`[jdsz-hot-keywords] 京东响应慢，本轮先保存 ${dates.length} 天，${day} 及更早日期下次再取`);
       break;
     }
     const dayRows: string[][] = [];
@@ -248,7 +249,8 @@ export async function collectHotKeywordDays<Category extends { key: string }>(op
     rows.push(...dayRows);
     dates.push(day);
   }
-  return { rows, dates };
+  // Days ascending in the file (the sort is stable, so each day keeps its own row order).
+  return { rows: rows.sort((left, right) => left[0]!.localeCompare(right[0]!)), dates: dates.sort() };
 }
 
 export async function runJdszHotKeywordsExportAndImport(options: {

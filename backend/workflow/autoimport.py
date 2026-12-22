@@ -95,11 +95,13 @@ ABANDON_RETRY_DELAY = timedelta(minutes=5)
 # logical run of the same rule and day with this trigger_source.
 HISTORY_TRIGGER = "backfill"
 TASK_TRIGGERS = ("schedule", HISTORY_TRIGGER)
-HISTORY_MAX_DATES = 45
-# Runner stages that end a source's backfill for the day with days still missing
-# (jd-products-runner.ts, 客服管家): one successful round per store and day, or a
-# platform rate limit. Tomorrow's own task lists the remaining days again.
-CLOSED_FOR_TODAY_STAGES = frozenset({"history_daily_quota", "throttled"})
+HISTORY_MAX_DATES = 90
+# Runner stages that end a source's backfill for the day with days still missing:
+# 客服管家's one successful round per store and day or a platform rate limit
+# (jd-products-runner.ts), and only old days left that the platform did not give
+# (jd-products-runner.ts, tmall-daily-runner.ts). Tomorrow's own task lists the
+# remaining days again.
+CLOSED_FOR_TODAY_STAGES = frozenset({"history_daily_quota", "throttled", "old_days_unavailable"})
 
 # 并行调度 反审 可选3 (方案.md tmall-daily-task-queue-20261205 §3): first signed
 # int64 from sha256("teruisi:autoimport-tick-and-claim:v1"), the same stable-

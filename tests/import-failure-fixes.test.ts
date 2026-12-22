@@ -4,6 +4,8 @@ import test from "node:test";
 import { classifyChainItem, classifyLogicalRunStatus, isHistoryBackfillOngoing, queuedStatus } from "../lib/imports/autoimport-presentation";
 import { describeJhTaskPage, settleJhTaskPage } from "../tools/jd-logistics-export";
 import { downloadTmallProductWorkbook } from "../tools/tmall-direct-product-master-export";
+import { readNetshopSourceDateCoverage } from "../tools/jdsz-shop-insights-export";
+import { fetchTmallKeywordCoverage } from "../tools/tmall-direct-keyword-export";
 
 test("an incomplete task list is read again and leaves numbers only; other failures stop at once", async () => {
   const records: Array<Record<string, unknown>[]> = [];
@@ -54,4 +56,26 @@ test("a queued task that may not start yet does not read as about to be claimed"
   const later = "2999-01-01T00:00:00+08:00";
   assert.equal(classifyLogicalRunStatus("pending_claim", null, 5, null, later).label, "今日已停");
   assert.equal(classifyChainItem({ state: "pending", overallStatus: "pending_claim", notBeforeAt: later } as never).label, "今日已停");
+});
+
+test("batch coverage reads every page, takes a response without pagination as one, and refuses a cut list", async (t) => {
+  const batch = (day: string) => ({ status: "completed", rowCount: 1, dateMin: day, dateMax: day });
+  const pages: string[] = [];
+  const answer = (body: (page: string) => unknown) => (async (input: unknown) => {
+    const page = new URL(String(input)).searchParams.get("page")!;
+    pages.push(page);
+    return Response.json(body(page));
+  }) as typeof fetch;
+  const range = { baseUrl: "http://localhost:3000", shopName: "店", startDate: "2026-12-01", endDate: "2026-12-02" };
+  const read = (request: typeof fetch) => readNetshopSourceDateCoverage({ ...range, source: "jd_hot_keywords", errorPrefix: "X", request });
+  const twoPages = (page: string) => ({ items: [batch(page === "1" ? "2026-12-02" : "2026-12-01")], pagination: { truncated: page === "1" } });
+  assert.deepEqual((await read(answer(twoPages))).missingDates, []);
+  assert.deepEqual(pages.splice(0), ["1", "2"]);
+  assert.deepEqual((await read(answer(() => ({ items: [batch("2026-12-02")] })))).missingDates, ["2026-12-01"]);
+  assert.deepEqual(pages.splice(0), ["1"]);
+  await assert.rejects(read(answer(() => ({ items: [], pagination: { truncated: true } }))), /X_TRUNCATED/);
+  assert.equal(pages.splice(0).length, 50);
+  t.mock.method(globalThis, "fetch", answer(twoPages));
+  assert.deepEqual((await fetchTmallKeywordCoverage(range)).missingDates, []);
+  assert.deepEqual(pages, ["1", "2"]);
 });

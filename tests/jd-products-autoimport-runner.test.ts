@@ -30,6 +30,7 @@ import {
   type ReportFinalEvent,
   type ReportSourceEvent,
 } from "../tools/autoimport/jd-products-runner";
+import { isJdCsDayEmpty } from "../tools/jd-cs-manager-export";
 
 function store(overrides: Partial<JdStore> = {}): JdStore {
   return {
@@ -1161,4 +1162,67 @@ test("京东商品自动导入：cs_manager 遇 403/429 当天不再请求，且
       assert.equal(result.outcome, "finished");
     }
   }
+});
+
+test("京东商品自动导入：客服管家、排名定位、热门关键词看 90 天缺口，其余来源仍看 45 天", async () => {
+  const starts: Record<string, string> = {};
+  const reader = (name?: string) => (async (options: { startDate: string; kind?: string }) => {
+    starts[name ?? options.kind!] = options.startDate;
+    return { coveredDates: [], missingDates: [] };
+  }) as never;
+  const h = harness();
+  const dishwasher = store({ storeKey: "jd-cuizhiwang-dengweizhang", shopName: "志高商用洗碗机旗舰店" });
+  await runJdProductsAutoimportTask(task({ accountKey: "jd-cuizhiwang-dengweizhang", sources: ["cs_manager", "rank_locate", "hot_keywords", "trade_overview", "traffic_source", "search_words"] }), {
+    root: process.cwd(), store: dishwasher, report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readCsManagerCoverage: reader("cs_manager"), readHotKeywordsCoverage: reader("hot_keywords"), readShopInsightCoverage: reader(),
+  });
+  assert.deepEqual(starts, {
+    cs_manager: "2026-09-22", rank_locate: "2026-09-22", hot_keywords: "2026-09-22",
+    trade_overview: "2026-11-06", traffic_source: "2026-11-06", search_words: "2026-11-06",
+  });
+});
+
+test("京东商品自动导入：补缺只要更早日期且取不到时当天收尾，含近 45 天日期仍按失败", async () => {
+  const dishwasher = store({ storeKey: "jd-cuizhiwang-dengweizhang", shopName: "志高商用洗碗机旗舰店" });
+  const run = async (source: "cs_manager" | "rank_locate" | "hot_keywords", missing: string[], message: string, scope: "daily" | "history" = "history") => {
+    const h = harness();
+    const throwing = (async () => { throw new Error(message); }) as never;
+    const read = (async () => ({ coveredDates: [], missingDates: missing })) as never;
+    const result = await runJdProductsAutoimportTask(task({ accountKey: "jd-cuizhiwang-dengweizhang", sources: [source], scope }), {
+      root: process.cwd(), store: dishwasher, report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+      readCsManagerCoverage: read, runCsManager: throwing, readShopInsightCoverage: read, runShopInsight: throwing,
+      readHotKeywordsCoverage: read, runHotKeywords: throwing,
+    });
+    return { outcome: result.outcome, event: sourceEvents(h)[0] };
+  };
+  const old = ["2026-09-30", "2026-10-01"];
+  for (const [source, message] of [["cs_manager", "JD_CS_MANAGER_OLD_DAY_EMPTY"], ["rank_locate", "JDSZ_RANK_LOCATE_EMPTY"], ["hot_keywords", "JDSZ_HOT_KEYWORDS_HTTP_500"]] as const) {
+    const { outcome, event } = await run(source, old, message);
+    assert.equal(outcome, "finished", source);
+    assert.deepEqual([event?.status, event?.stage, event?.rowCount, event?.historyMissingDates], ["duplicate", "old_days_unavailable", 0, old], source);
+    assert.match(event?.errorClass ?? "", /^JD_PRODUCTS_/);
+    // 2026-11-06 is the oldest day of the 45-day range.
+    assert.equal((await run(source, ["2026-09-30", "2026-11-06"], message)).event?.status, "failed", source);
+  }
+  assert.equal((await run("cs_manager", old, "JD_CS_MANAGER_LOGIN_REQUIRED: 跳转到登录页")).outcome, "needs_human");
+  assert.equal((await run("cs_manager", old, "JD_CS_MANAGER_PROMOTED_HTTP_403")).event?.stage, "throttled");
+});
+
+test("京东客服管家：只有早于 45 天的空日不写 0 行，执行器传入分界日", async () => {
+  assert.equal(isJdCsDayEmpty([], null), true);
+  assert.equal(isJdCsDayEmpty([{ waiter: "" }], { consultNum: "0", orderSalePrice: "", receiveNum: "NaN" }), true);
+  assert.equal(isJdCsDayEmpty([{ waiter: "客服甲" }], null), false);
+  assert.equal(isJdCsDayEmpty([], { consultNum: 3 }), false);
+  assert.equal(isJdCsDayEmpty([], { orderSalePrice: "1,234.00" }), false);
+  const h = harness();
+  let noZeroBefore: string | undefined;
+  await runJdProductsAutoimportTask(task({ sources: ["cs_manager"] }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readCsManagerCoverage: gapCoverage().read as never,
+    runCsManager: (async (options: { noZeroBefore?: string }) => {
+      noZeroBefore = options.noZeroBefore;
+      return { status: "imported", batchId: "batch-cs", rowCount: 1, batches: [] };
+    }) as never,
+  });
+  assert.equal(noZeroBefore, "2026-11-06");
 });

@@ -253,8 +253,8 @@ export const CHAIN_ROUTES: Record<string, {
       };
     },
     // 方案.md §4 item 2 "超时上限按天猫任务单独设定" -- longer than jd's 40-minute
-    // default: up to two gap days' worth of B+C+P (each P has its own
-    // 10-minute hard timeout) plus a possible M run in the same attempt.
+    // default: several gap days of B+C+P (no new day after 6 minutes; each P
+    // has its own 10-minute hard timeout), keyword days and a possible M run.
     runOptions: (task) => ({ slot: { workflow: "tmall", storeKey: task.accountKey }, timeoutMs: tmallDailyAutoimportTimeoutMs }),
   },
   jackyun_daily: {
@@ -296,8 +296,8 @@ export const CHAIN_ROUTES: Record<string, {
 
 /** 方案.md tmall-daily-task-queue-20261205 §4 item 2 "超时上限按天猫任务单独设定
  * （例如 70 分钟，常量）" -- 反审 2026-12 第 2 轮 可选9: widened to 90 minutes
- * (两个缺口日各自 B+C+P，每个 P 又有自己的 10 分钟硬超时，加上可能紧接着跑的 M)
- * for extra headroom over the worst-case 2-gap-day-plus-M attempt. */
+ * (缺口日的 B+C+P 满 6 分钟后不再开始新的一天，关键词报表同样，每个 P 又有自己的
+ * 10 分钟硬超时，加上可能紧接着跑的 M) for headroom over the worst-case attempt. */
 export const tmallDailyAutoimportTimeoutMs = 90 * 60_000;
 
 export type SchedulerDependencies = {
