@@ -12,7 +12,8 @@ Mac 是唯一运行环境。服务栈的启停、常驻守护、本机发布、�
 | `mac_daemon_supervisor.py` | 常驻守护：15 秒巡检核心栈与 5791 辅助服务，60 秒触发本地定时维护和 `ai-ensure`，钉钉常驻进程守护与周报窗口 | LaunchAgent `com.teruisi.operations-system` |
 | `mac_publish.py` | `status`、`publish`、`schedule status|enable|disable` | `~/Applications/发布到Mac运行版.command`；LaunchAgent `com.teruisi.mac-auto-publish`（每天 03:30）已于 2026-12-12 停用 |
 | `mac_dingtalk_service.py` | 钉钉定时任务执行器、问数接收器、上新周报 | 守护、发布 |
-| `mac_postgres_backup.py` | 业务库一致性备份、复验与三份轮换 | 手动 |
+| `mac_postgres_backup.py` | 业务库一致性备份、复验与三份轮换 | 夜间备份、后台“立即备份”、手动 |
+| `mac_nightly_backup.py` | 每晚补齐数据库备份、附件快照和外置盘副本；`schedule`、`mirror`、`status`，规则见 [Mac 夜间备份](../备份与存储/backup-retention.md#mac-夜间备份) | LaunchAgent `com.teruisi.mac-nightly-backup`（须授权启用） |
 | `mac_onboard_stores.py` | 店铺凭据弹窗录入并同步开启自动导入规则 | `~/Applications/录入剩余店铺密码并开启定时导入.command` |
 | `mac_autoimport_helper.sh` | 5791 自动导入辅助服务启停 | 守护、发布、桌面应用 |
 | `stack_layout.py` | 统一的路径推导，其他脚本只从这里取路径 | 全部 |
@@ -59,7 +60,7 @@ Mac 是唯一运行环境。服务栈的启停、常驻守护、本机发布、�
 python3 -B -m unittest discover -s tools/mac/stack -p 'test_*.py'
 ```
 
-测试完全离线：在临时目录构造主机目录结构，不连接 PostgreSQL、不启动服务、不调用 launchd；网页进程用例只在临时空闲端口上启动替身进程，不碰 3000。覆盖路径推导与配置校验、23 个服务的端口与环境变量、守护与发布共用的暂停锁和服务启动锁、网页进程的识别与停止、启动后的进程号记录、定时发布只发本地 HEAD 及脏工作区推迟、发布锁、计划任务 plist 内容和 5791 脚本的路径推导。
+测试完全离线：在临时目录构造主机目录结构，不连接 PostgreSQL、不启动服务、不调用 launchd；网页进程用例只在临时空闲端口上启动替身进程，不碰 3000。覆盖路径推导与配置校验、23 个服务的端口与环境变量、守护与发布共用的暂停锁和服务启动锁、网页进程的识别与停止、启动后的进程号记录、定时发布只发本地 HEAD 及脏工作区推迟、发布锁、计划任务 plist 内容和 5791 脚本的路径推导。夜间备份用临时目录中的合成附件库和替身外置盘，覆盖班次判断、附件一致性、轮换与删除边界、外置盘识别和提醒次数，不连接 PostgreSQL，不弹通知。
 
 ## 来源
 

@@ -266,10 +266,10 @@ def preflight() -> dict:
 # ---------------------------------------------------------------- archive verification
 
 def read_archive(directory: Path, approved_sha: str | None = None, full: bool = True,
-                 *, imported: bool = False) -> dict:
-    """完整复验一个恢复点；失败抛 OperatorError。"""
+                 *, imported: bool = False, root: Path | None = None) -> dict:
+    """完整复验一个恢复点；失败抛 OperatorError。root 供夜间备份复验外置盘上的副本。"""
     directory = Path(directory)
-    root = LAYOUT.runtime_dir / "backups/postgres-imports" if imported else ARCHIVE_ROOT
+    root = root or (LAYOUT.runtime_dir / "backups/postgres-imports" if imported else ARCHIVE_ROOT)
     if directory.parent != root:
         raise OperatorError("verify", "备份目录不是固定根目录的直接子目录")
     assert_no_links(directory)
@@ -320,16 +320,17 @@ def shanghai_date(iso: str | None) -> str | None:
         return None
 
 
-def inventory(full: bool) -> tuple[list[dict], list[dict]]:
+def inventory(full: bool, root: Path | None = None) -> tuple[list[dict], list[dict]]:
+    root = root or ARCHIVE_ROOT
     valid, invalid = [], []
-    if not ARCHIVE_ROOT.exists():
+    if not root.exists():
         return valid, invalid
-    for e in sorted(os.scandir(ARCHIVE_ROOT), key=lambda x: x.name):
+    for e in sorted(os.scandir(root), key=lambda x: x.name):
         if e.name.startswith("."):
             continue
-        path = ARCHIVE_ROOT / e.name
+        path = root / e.name
         try:
-            valid.append(read_archive(path, full=full))
+            valid.append(read_archive(path, full=full, root=root))
         except OperatorError as exc:
             invalid.append({"path": str(path), "reason": str(exc)})
         except Exception as exc:  # noqa: BLE001

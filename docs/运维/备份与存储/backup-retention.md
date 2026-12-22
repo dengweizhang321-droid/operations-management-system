@@ -1,5 +1,32 @@
 # 发布与数据库备份保留
 
+## Mac 夜间备份
+
+本节是 Mac 现行做法；其后各节是 Windows 时期的约定与验收，其中后台页面的权限、导入导出和保护规则仍适用。
+
+`tools/mac/stack/mac_nightly_backup.py` 由 LaunchAgent `com.teruisi.mac-nightly-backup` 触发，不依赖 Claude、Codex 等任何桌面应用。启用、停用须用户授权；启用后不得再保留其他每日备份调度。
+
+- **班次**：每小时 15 分检查一次。最近一个 22:15（上海时间）之后没有完成的备份就补做，已有则不动。睡眠错过的在唤醒时补，关机错过的在开机登录后一小时内补。补做的一份早于下一个 22:15，不会让下一晚被跳过，所以不用“当天已有备份”或“距上次不足若干小时”来判断。
+- **数据库**：调用 `mac_postgres_backup.py`，沿用备份锁、发布互斥、复验、三份轮换与最多两份保护。发布期间让路，下一小时再做。
+- **附件**：来源为运行副本的 `.wrangler/state/v3/r2`，保存到 `~/运营管理系统附件备份/attachments-<UTC 时间>-<随机码>/`。先用 SQLite 在线备份取元数据库的一致副本，再按其中的清单逐个取文件，并核对大小与 MD5。本机使用 APFS 克隆，几乎不占额外空间。保留最新三份；若它们都含缺失或损坏的附件，另外保留最近一份完好的。
+- **外置盘**：`mirror set` 指定目录后，每次检查把本机没有复制过去的恢复点和附件快照复制到该目录的 `数据库/`、`附件/` 并复验，各按同一规则保留；没有变化的附件用硬链接，不重复占用空间。目标须是另一块物理磁盘上的 APFS 或 Mac OS 扩展格式，同盘分区和磁盘映像会被拒绝。副本是未加密的业务数据，外置盘应使用加密的 APFS。磁盘按卷标识和目录标识核对，未接入时跳过，换了盘则拒绝写入。本机备份丢失时不会清空外置盘。
+- **提醒**：三步互不阻断。同一晚连续两次检查仍失败、附件有缺损、旧份未能轮换，或外置盘超过三天没有接入时，弹 macOS 本机通知，同一问题每晚一次；不发钉钉。结果记录在 `~/Library/Application Support/TeruisiMac/backup-state/nightly.json`，每次运行另有一行日志在运行副本 `.runtime/mac-pg-runtime/logs/launchd-nightly-backup.stdout.log`。
+- **边界**：只读业务数据，不启停服务，不恢复数据。只删除本工具生成、名称与清单均有效的旧份和中断残留；外置盘上同名但已损坏的副本用本机完好的一份替换；其他文件不动。没有外置盘时，全部备份仍在同一块硬盘上，不能防止硬盘损坏或电脑丢失。
+
+以下命令从运行副本执行，`PY` 为 `.runtime/mac-pg-runtime/venv/bin/python`：
+
+```bash
+"$PY" tools/mac/stack/mac_nightly_backup.py status
+"$PY" tools/mac/stack/mac_nightly_backup.py schedule enable      # 或 disable、status
+"$PY" tools/mac/stack/mac_nightly_backup.py mirror set --directory /Volumes/<盘名>/运营管理系统备份
+"$PY" tools/mac/stack/mac_nightly_backup.py mirror clear         # 只取消配置，不删除盘上文件
+"$PY" tools/mac/stack/mac_nightly_backup.py verify-attachments --directory <附件快照目录>
+```
+
+首次写入外置盘时，macOS 可能询问是否允许 python 访问可移除宗卷，须由用户允许。启用调度或配置外置盘后，可用 `launchctl kickstart gui/$(id -u)/com.teruisi.mac-nightly-backup` 立即检查一次。
+
+恢复附件：停用 3000 网页进程后，用快照中的 `r2` 目录替换运行副本的 `.wrangler/state/v3/r2`，原目录先改名保留。数据库恢复点与附件快照应取同一晚的。两者都属于生产恢复，须用户明确确认恢复点和停机时间。
+
 2026-09-28 用户确认本约定并明确授权上线，本机已采用。Worker 保留源码 `73e60559` 的候选包，Django 运维修正最终为 `9b88f08a`；精确版本与验收见 [生产证据](../../evidence/backup-retention-production-20260928.json)。
 
 ## 日常规则
