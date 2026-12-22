@@ -10,14 +10,13 @@ from market.models import (
     MarketImageCacheJobItem,
     MarketMasterAuditLog,
     MarketMasterIdentity,
-    MarketNetshopProjection,
-    MarketNetshopProjectionControl,
     MarketPriceSnapshot,
     MarketRankingEntry,
 )
 from market.query import _conversion, overview, parse_order_count
 from sales.auth import Principal
 
+from .factories import netshop_row
 from .test_query import PRINCIPAL
 
 
@@ -118,11 +117,7 @@ class RankingColumnsTests(TestCase):
     def test_average_order_value_uses_effective_gmv_and_flags_real_sales(self):
         row = self.entry("own", gmv_cents=100, raw_json={"成交单量": "4"})
         self.entry("est", rank=2, gmv_cents=100, raw_json={"成交单量": "4"})
-        MarketNetshopProjectionControl.objects.update_or_create(id=1, defaults={"active_revision": "r"})
-        MarketNetshopProjection.objects.create(
-            projection_revision="r", projection_key="m", kind="metric", dataset="sku_daily",
-            source="jd_sku_daily", sku_id=row.sku_code, business_date="2026-08-10",
-            transaction_amount_cents=40_000)
+        netshop_row(sku_id=row.sku_code, business_date="2026-08-10", transaction_amount_cents=40_000)
         items = self.items()
         self.assertTrue(items["own"]["gmvIsReal"])
         self.assertEqual(items["own"]["gmvCents"], 40_000)

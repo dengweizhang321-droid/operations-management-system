@@ -34,8 +34,6 @@ from .models import (
     MarketMasterAuditLog,
     MarketMasterIdentity,
     MarketMasterMappingRule,
-    MarketNetshopProjection,
-    MarketNetshopProjectionControl,
     MarketPriceBandItem,
     MarketPriceBandVersion,
     MarketPriceSnapshot,
@@ -43,6 +41,7 @@ from .models import (
     MarketSkuAnnotation,
     MarketSubcategoryTaxonomy,
 )
+from .own_sales import own_daily_amounts, owned_codes
 from .revisions import iso
 from .ranking_query import ranking_page
 from .serialization import batch_payload
@@ -344,48 +343,34 @@ def _price_band(
     return candidates[0][3]
 
 
-def _projection_metrics(rows: list[MarketRankingEntry]) -> tuple[dict[int, int], set[str]]:
-    effective, owned, _real = _projection_metrics_detail(rows)
+def _own_sales_metrics(rows: list[MarketRankingEntry]) -> tuple[dict[int, int], set[int]]:
+    effective, owned, _real = _own_sales_metrics_detail(rows)
     return effective, owned
 
 
-def _projection_metrics_detail(rows: list[MarketRankingEntry]) -> tuple[dict[int, int], set[str], set[int]]:
-    """Return effective GMV, owned codes and the row ids whose GMV is real own-shop sales."""
+def _own_sales_metrics_detail(rows: list[MarketRankingEntry]) -> tuple[dict[int, int], set[int], set[int]]:
+    """Return effective GMV, own-product row ids and the row ids whose GMV is real own-shop sales."""
     if not rows:
-        return {}, set(), set()
-    control = MarketNetshopProjectionControl.objects.filter(id=1).first()
-    if not control or not control.active_revision:
         return {}, set(), set()
     sku_codes = {row.sku_code for row in rows if row.ranking_dimension != "SPU"}
     spu_codes = {row.sku_code for row in rows if row.ranking_dimension == "SPU"}
-    owned: set[str] = set()
-    base = MarketNetshopProjection.objects.filter(projection_revision=control.active_revision)
-    identities = base.filter(kind="identity")
-    if len(sku_codes) + len(spu_codes) <= 1_000:
-        identities = identities.filter(Q(sku_id__in=sku_codes) | Q(spu_id__in=spu_codes) | Q(product_code__in=sku_codes))
-    for sku_id, spu_id, product_code in identities.values_list(
-        "sku_id", "spu_id", "product_code"
-    ).iterator(chunk_size=2_000):
-        if sku_id in sku_codes or spu_id in spu_codes or product_code in sku_codes:
-            owned.update(item for item in (sku_id, spu_id, product_code) if item)
+    # Asked per dimension: a SKU code must not be marked own by an equal SPU code.
+    owned_skus = owned_codes(sku_codes, ())
+    owned_spus = owned_codes((), spu_codes)
+    owned = {
+        row.id
+        for row in rows
+        if row.sku_code in (owned_spus if row.ranking_dimension == "SPU" else owned_skus)
+    }
 
     metrics_by_code_date: dict[tuple[str, str, str], int] = defaultdict(int)
-    metric_rows = base.filter(
-        kind="metric",
-        source="jd_sku_daily",
-        business_date__gte=min(row.period_start for row in rows),
-        business_date__lte=max(row.period_end for row in rows),
+    metric_rows = own_daily_amounts(
+        sku_codes,
+        spu_codes,
+        min(row.period_start for row in rows),
+        max(row.period_end for row in rows),
     )
-    if len(sku_codes) + len(spu_codes) <= 1_000:
-        metric_rows = metric_rows.filter(Q(dataset="sku_daily", sku_id__in=sku_codes) | Q(dataset="spu_daily", spu_id__in=spu_codes))
-    metric_rows = metric_rows.values_list(
-        "dataset",
-        "sku_id",
-        "spu_id",
-        "business_date",
-        "transaction_amount_cents",
-    )
-    for dataset, sku_id, spu_id, business_date, amount in metric_rows.iterator(chunk_size=2_000):
+    for dataset, sku_id, spu_id, business_date, amount in metric_rows:
         if dataset == "sku_daily" and sku_id in sku_codes:
             metrics_by_code_date[("SKU", sku_id, business_date)] += int(amount)
         elif dataset == "spu_daily" and spu_id in spu_codes:
@@ -1278,7 +1263,7 @@ def overview(
         rows = _preferred_rows(filters)
     snapshots = _snapshot_map(rows)
     versions = _price_band_versions()
-    effective_gmv, projection_owned, real_gmv_ids = _projection_metrics_detail(rows)
+    effective_gmv, own_row_ids, real_gmv_ids = _own_sales_metrics_detail(rows)
     enriched: list[dict[str, object]] = []
     for row in rows:
         snapshot = snapshots.get(
@@ -1410,7 +1395,7 @@ def overview(
                     and candidate["row"].ranking_dimension == row.ranking_dimension
                     and candidate["row"].sku_code == row.sku_code
                 ),
-                "isOwn": row.sku_code in projection_owned or bool(sales[row.sku_code]["owned"]),
+                "isOwn": row.id in own_row_ids or bool(sales[row.sku_code]["owned"]),
                 "ownSalesCents": int(sales[row.sku_code]["ownSalesCents"]),
                 "gmvOutOfBand": False,
             }
@@ -1577,7 +1562,7 @@ def overview(
         {
             _identity(item)
             for item in summary_rows
-            if item["row"].sku_code in projection_owned or sales[item["row"].sku_code]["owned"]
+            if item["row"].id in own_row_ids or sales[item["row"].sku_code]["owned"]
         }
     )
     return {

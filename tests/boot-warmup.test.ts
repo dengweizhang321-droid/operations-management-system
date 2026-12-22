@@ -82,19 +82,18 @@ test("worker reads only the exact marker value", () => {
   assert.equal(bootWarmupSkipFor(undefined), undefined);
 });
 
-test("Worker skips exactly the three heavy runners during warmup and everything else keeps running", async () => {
+test("Worker skips exactly the two heavy runners during warmup and everything else keeps running", async () => {
   const source = await readFile(new URL("../worker/index.ts", import.meta.url), "utf8");
   const maintenance = source.slice(
     source.indexOf("async function runScheduledMarketMaintenance"),
     source.indexOf("function allowsLoopbackDevelopmentRequest"),
   );
   const calls = [...maintenance.matchAll(/runScheduledMarketTask\(\s*("[^"]+"),([\s\S]*?)\n  \);/g)];
-  assert.equal(calls.length, 9, "nine isolated runners");
+  assert.equal(calls.length, 8, "eight isolated runners");
   const skipped = calls.filter((call) => /\bbootWarmupSkip,\s*$/.test(call[2]!)).map((call) => call[1]);
   assert.deepEqual(skipped.sort(), [
     '"customer service auto analysis runner failed"',
     '"market annotation scheduled runner failed"',
-    '"market netshop projection scheduled runner failed"',
   ]);
   assert.match(maintenance, /const bootWarmupSkip = bootWarmupSkipFor\(input\.bootWarmup\)/);
   // 跳过要在执行任务之前返回，且不是 ok:true / ok:false。

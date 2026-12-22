@@ -13,14 +13,17 @@ def _read(sql, params):
         return [dict(zip(names, row)) for row in cursor.fetchall()]
 
 
-def _projected(source):
+def _own_sales(source):
     # source is an internal CTE name, never request text.
+    # The constant source/dataset/date bounds repeat what the per-period conditions
+    # imply; they let the planner narrow netshop_rows by index and are much faster.
     return f"""SELECT p.ranking_dimension,p.sku_code,p.period_start,p.period_end,
           SUM(m.transaction_amount_cents) amount
         FROM (SELECT DISTINCT ranking_dimension,sku_code,period_start,period_end FROM {source}) p
-        JOIN market_netshop_projection m ON
-          m.projection_revision=(SELECT active_revision FROM market_netshop_projection_control WHERE id=1)
-          AND m.kind='metric' AND m.source='jd_sku_daily'
+        JOIN netshop_rows m ON
+          m.source='jd_sku_daily' AND m.dataset IN ('sku_daily','spu_daily')
+          AND m.business_date>=(SELECT MIN(period_start) FROM {source})
+          AND m.business_date<=(SELECT MAX(period_end) FROM {source})
           AND m.business_date>=p.period_start AND m.business_date<=p.period_end
           AND m.dataset=CASE WHEN p.ranking_dimension='SPU' THEN 'spu_daily' ELSE 'sku_daily' END
           AND p.sku_code=CASE WHEN m.dataset='spu_daily' THEN m.spu_id ELSE m.sku_id END
@@ -105,19 +108,19 @@ def ranking_page(queryset, price_bands, page, page_size):
       FROM selected), bands AS (
         SELECT price_band value,COUNT(*) count FROM selected GROUP BY price_band
       )"""
-    # Projection values affect ranking ties, so apply the existing positive-only
+    # Own-shop sales affect ranking ties, so apply the existing positive-only
     # replacement before LIMIT. Aggregate by SKU/SPU and exact period once even
     # when several categories/scopes share that period.
     # Rank precedes GMV. Retain ALL ties at the page boundary, then apply the
-    # projection before sorting those ties; never truncate by raw GMV or ID.
+    # own-shop sales before sorting those ties; never truncate by raw GMV or ID.
     records = _read(cte + f""", ranked AS (
         SELECT s.*,RANK() OVER (ORDER BY CASE WHEN rank IS NULL THEN 1 ELSE 0 END,
           COALESCE(rank,2147483647)) rank_position FROM selected s
       ), candidates AS (SELECT * FROM ranked WHERE rank_position<=%s),
-      projected AS {materialized} ({_projected('candidates')}), ordered AS (
+      own_sales AS {materialized} ({_own_sales('candidates')}), ordered AS (
         SELECT s.id, CASE WHEN m.amount>0 THEN m.amount ELSE s.gmv_cents END effective_gmv,
           s.rank, s.official, s.price_band,s.category,s.scope,s.ranking_dimension,s.sku_code,s.period_end
-        FROM candidates s LEFT JOIN projected m ON m.ranking_dimension=s.ranking_dimension
+        FROM candidates s LEFT JOIN own_sales m ON m.ranking_dimension=s.ranking_dimension
           AND m.sku_code=s.sku_code AND m.period_start=s.period_start AND m.period_end=s.period_end
       ), page_rows AS (
         SELECT * FROM ordered ORDER BY CASE WHEN rank IS NULL THEN 1 ELSE 0 END,
@@ -127,9 +130,9 @@ def ranking_page(queryset, price_bands, page, page_size):
       ), history_rows AS (
         SELECT s.* FROM selected s JOIN page_identities p ON p.category=s.category AND p.scope=s.scope
           AND p.ranking_dimension=s.ranking_dimension AND p.sku_code=s.sku_code
-      ), history_projection AS {materialized} ({_projected('history_rows')}), history_ordered AS (
+      ), history_own_sales AS {materialized} ({_own_sales('history_rows')}), history_ordered AS (
         SELECT s.*,CASE WHEN m.amount>0 THEN m.amount ELSE s.gmv_cents END effective_gmv
-        FROM history_rows s LEFT JOIN history_projection m ON m.ranking_dimension=s.ranking_dimension
+        FROM history_rows s LEFT JOIN history_own_sales m ON m.ranking_dimension=s.ranking_dimension
           AND m.sku_code=s.sku_code AND m.period_start=s.period_start AND m.period_end=s.period_end
       ), history AS (
         SELECT o.id,LAG(o.rank) OVER (PARTITION BY o.category,o.scope,o.ranking_dimension,o.sku_code

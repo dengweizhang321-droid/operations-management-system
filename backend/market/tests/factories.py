@@ -133,3 +133,14 @@ def prepared_payload(*rows: dict[str, object], raw_seed: str = "market-file") ->
 
 def body_bytes(payload: dict[str, object]) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def netshop_row(**overrides):
+    """One netshop fact with only the columns the market reader cares about set."""
+    from netshop.models import NetshopRow
+
+    key = f"market-own-{NetshopRow.objects.count()}"
+    values = {"source_row_key": key, "source_row_hash": "0" * 64, "first_import_batch_id": "fixture",
+              "last_import_batch_id": "fixture", "source_row_number": 1, "source": "jd_sku_daily",
+              "dataset": "sku_daily", "platform": "京东", "shop_name": "自营测试店", **overrides}
+    return NetshopRow.objects.create(**values)

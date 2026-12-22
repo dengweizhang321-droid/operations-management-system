@@ -5,7 +5,6 @@ import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } fr
 import handler from "vinext/server/app-router-entry";
 import { runScheduledDjangoMarketAnnotation } from "../lib/market/django-annotation-scheduled";
 import { runDjangoMarketImageCacheBatch } from "../lib/market/django-image-cache-runner";
-import { runDjangoMarketNetshopProjectionSync } from "../lib/market/django-netshop-projection-runner";
 import { runScheduledCustomerServiceAnalysis } from "../lib/customer-service/auto-analysis-scheduled";
 import { enforceDynamicCachePolicy } from "./cache-policy";
 import { evaluateSameOriginWriteGate } from "./same-origin-write-gate";
@@ -66,7 +65,7 @@ async function runScheduledMarketTask(
 async function runScheduledMarketMaintenance(
   input: { marketImageBucket?: R2Bucket; signal?: AbortSignal; bootWarmup?: boolean } = {},
 ) {
-  // 开机预热只暂缓市场标注、客服自动分析、网店投影同步三类重任务；其余队列照常推进。
+  // 开机预热只暂缓市场标注、客服自动分析两类重任务；其余队列照常推进。
   const bootWarmupSkip = bootWarmupSkipFor(input.bootWarmup);
   const annotationsPending = runScheduledMarketTask(
     "market annotation scheduled runner failed",
@@ -99,11 +98,6 @@ async function runScheduledMarketMaintenance(
     "AI Agent scheduled runner failed",
     () => wakeAiQueue("agent"),
   );
-  const netshopProjection = await runScheduledMarketTask(
-    "market netshop projection scheduled runner failed",
-    () => runDjangoMarketNetshopProjectionSync(),
-    bootWarmupSkip,
-  );
   // 图片缓存每次只处理一个有界批次；任一 runner 失败都不能阻塞其余独立队列。
   const imageCache = await runScheduledMarketTask(
     "market image cache scheduled runner failed",
@@ -114,7 +108,7 @@ async function runScheduledMarketMaintenance(
     () => wakeAiQueue("space"),
   );
   const annotations = await annotationsPending;
-  return { aiFiles: await aiFilesPending, aiEvidence, aiWorkflow, aiAgent, netshopProjection, imageCache, annotations, aiSpace, customerServiceAnalysis: await customerServiceAnalysisPending };
+  return { aiFiles: await aiFilesPending, aiEvidence, aiWorkflow, aiAgent, imageCache, annotations, aiSpace, customerServiceAnalysis: await customerServiceAnalysisPending };
 }
 
 function allowsLoopbackDevelopmentRequest(request: Request, env: Env) {

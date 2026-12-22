@@ -1553,6 +1553,12 @@ def _validate_market_schema(cursor, *, writer: bool) -> None:
             cursor.execute("SELECT has_column_privilege(current_user, 'access_control_users', %s, 'SELECT')", [column])
             if not cursor.fetchone()[0]:
                 raise ReadinessError("market_current_principal_columns_missing")
+    if connection.vendor == "postgresql" and not writer:
+        from market.own_sales_permissions import validate_own_sales_read
+        try:
+            validate_own_sales_read(cursor)
+        except ValueError as error:
+            raise ReadinessError("market_reader_own_sales_columns_missing") from error
     tables = set(connection.introspection.table_names(cursor))
     expected = REQUIRED_MARKET_WRITER_COLUMNS if writer else REQUIRED_MARKET_COLUMNS
     for table, expected_columns in expected.items():

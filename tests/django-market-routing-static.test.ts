@@ -37,24 +37,22 @@ test("every active market API is a principal-aware thin Django edge with no D1 f
   }
 });
 
-test("scheduled market execution reaches only Django-owned queues and the Django netshop projection", async () => {
-  const [worker, annotation, projection, image, aiTools, pageTools] = await Promise.all([
+test("scheduled market execution reaches only Django-owned queues and no netshop projection copy", async () => {
+  const [worker, annotation, image, aiTools, pageTools] = await Promise.all([
     readFile(new URL("../worker/index.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/market/django-annotation-scheduled.ts", import.meta.url), "utf8"),
-    readFile(new URL("../lib/market/django-netshop-projection-runner.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/market/django-image-cache-runner.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/market/ai-tools.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/ai/page-data-tools.ts", import.meta.url), "utf8"),
   ]);
   assert.match(worker, /runScheduledDjangoMarketAnnotation/);
   assert.match(worker, /runDjangoMarketImageCacheBatch/);
-  assert.match(worker, /runDjangoMarketNetshopProjectionSync/);
+  assert.doesNotMatch(worker, /NetshopProjection|netshop-projection/i);
   assert.doesNotMatch(worker, /runScheduledCloudAnnotation|runMarketImageCacheBatch|ensureMarketNetshopProjection/);
-  for (const source of [annotation, projection, image, aiTools, pageTools]) {
+  for (const source of [annotation, image, aiTools, pageTools]) {
     assert.match(source, /DjangoMarket|django/i);
     assert.doesNotMatch(source, /getMarketDatabase|market\/database|market\/admin-service|market\/annotation-service/);
   }
-  assert.match(projection, /readDjangoNetshopConsumer/);
 });
 
 test("market edge configuration exposes separate fixed reader and writer origins", async () => {

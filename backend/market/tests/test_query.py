@@ -7,12 +7,9 @@ from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 
 from market.errors import MarketApiError
-from market.models import (
-    MarketNetshopProjection,
-    MarketNetshopProjectionControl,
-    MarketRankingEntry,
-)
-from market.query import _projection_metrics, _sales_metrics
+from market.models import MarketRankingEntry
+from market.query import _own_sales_metrics, _sales_metrics
+from market.tests.factories import netshop_row
 from sales.auth import Principal
 
 
@@ -100,73 +97,17 @@ class MarketSalesMetricsTests(SimpleTestCase):
         self.assertEqual(raised.exception.status, 503)
 
 
-class MarketProjectionMetricsTests(TestCase):
-    def test_uses_date_bounded_projection_series_and_preserves_inclusive_ranges(self) -> None:
-        MarketNetshopProjectionControl.objects.update_or_create(
-            id=1,
-            defaults={"active_revision": "projection-test", "active_total": 6},
-        )
-        MarketNetshopProjection.objects.bulk_create(
-            [
-                MarketNetshopProjection(
-                    projection_revision="projection-test",
-                    projection_key="identity-sku-1",
-                    kind="identity",
-                    sku_id="SKU-1",
-                    product_code="P-1",
-                ),
-                MarketNetshopProjection(
-                    projection_revision="projection-test",
-                    projection_key="metric-before",
-                    kind="metric",
-                    source="jd_sku_daily",
-                    dataset="sku_daily",
-                    business_date="2026-07-31",
-                    sku_id="SKU-1",
-                    transaction_amount_cents=90_000,
-                ),
-                MarketNetshopProjection(
-                    projection_revision="projection-test",
-                    projection_key="metric-first-a",
-                    kind="metric",
-                    source="jd_sku_daily",
-                    dataset="sku_daily",
-                    business_date="2026-08-01",
-                    sku_id="SKU-1",
-                    transaction_amount_cents=1_000,
-                ),
-                MarketNetshopProjection(
-                    projection_revision="projection-test",
-                    projection_key="metric-first-b",
-                    kind="metric",
-                    source="jd_sku_daily",
-                    dataset="sku_daily",
-                    business_date="2026-08-01",
-                    sku_id="SKU-1",
-                    transaction_amount_cents=500,
-                ),
-                MarketNetshopProjection(
-                    projection_revision="projection-test",
-                    projection_key="metric-middle",
-                    kind="metric",
-                    source="jd_sku_daily",
-                    dataset="sku_daily",
-                    business_date="2026-08-15",
-                    sku_id="SKU-1",
-                    transaction_amount_cents=2_000,
-                ),
-                MarketNetshopProjection(
-                    projection_revision="projection-test",
-                    projection_key="metric-after",
-                    kind="metric",
-                    source="jd_sku_daily",
-                    dataset="sku_daily",
-                    business_date="2026-09-01",
-                    sku_id="SKU-1",
-                    transaction_amount_cents=80_000,
-                ),
-            ]
-        )
+class MarketOwnSalesMetricsTests(TestCase):
+    def test_uses_date_bounded_own_sales_series_and_preserves_inclusive_ranges(self) -> None:
+        for business_date, amount in (
+            ("2026-07-31", 90_000),
+            ("2026-08-01", 1_000),
+            ("2026-08-01", 500),
+            ("2026-08-15", 2_000),
+            ("2026-09-01", 80_000),
+        ):
+            netshop_row(sku_id="SKU-1", product_code="P-1", business_date=business_date,
+                        transaction_amount_cents=amount)
         rows = [
             MarketRankingEntry(
                 id=101,
@@ -187,14 +128,14 @@ class MarketProjectionMetricsTests(TestCase):
         ]
 
         with CaptureQueriesContext(connection) as queries:
-            effective, owned = _projection_metrics(rows)
+            effective, owned = _own_sales_metrics(rows)
 
         self.assertEqual(effective, {101: 3_500, 102: 2_000})
-        self.assertEqual(owned, {"SKU-1", "P-1"})
+        self.assertEqual(owned, {101, 102})
         metric_sql = next(
             item["sql"]
             for item in queries.captured_queries
-            if "market_netshop_projection" in item["sql"] and "jd_sku_daily" in item["sql"]
+            if "netshop_rows" in item["sql"] and "business_date" in item["sql"]
         )
         self.assertIn("business_date", metric_sql)
         self.assertIn("2026-08-01", metric_sql)

@@ -5,8 +5,9 @@ from django.db import connection
 from django.test import TestCase
 from market.errors import MarketApiError
 from market.models import (MarketRankingEntry, MarketPriceSnapshot, MarketPriceBandVersion,
-                           MarketPriceBandItem, MarketNetshopProjection, MarketNetshopProjectionControl)
+                           MarketPriceBandItem)
 from market.query import overview, filter_options
+from .factories import netshop_row
 from .test_query import PRINCIPAL
 
 
@@ -56,9 +57,7 @@ class RankingPaginationTests(TestCase):
             image_content_sha256="a" * 64, confirmed_market_price_cents=10000, ai_image_price_cents=12000)
         MarketPriceBandVersion.objects.create(id="bands", category="净水", version=1, status="published")
         MarketPriceBandItem.objects.create(id="low", version_id="bands", label="低价", min_cents=0, max_cents=20000)
-        MarketNetshopProjectionControl.objects.update_or_create(id=1, defaults={"active_revision": "r"})
-        MarketNetshopProjection.objects.create(projection_revision="r", projection_key="m", kind="metric",
-            dataset="sku_daily", source="jd_sku_daily", sku_id="own", business_date="2026-08-01", transaction_amount_cents=800)
+        netshop_row(sku_id="own", business_date="2026-08-01", transaction_amount_cents=800)
         for filters in (None, {"priceBands": ["低价"]}, {"priceBands": ["未确认价格"]},
                         {"rankingDimensions": ["SPU"]}, {"query": "own", "categories": ["净水"]},
                         {"startDate": "2026-07-15", "endDate": "2026-08-01"}):
@@ -162,7 +161,6 @@ class RankingPaginationTests(TestCase):
         self.assertEqual(len(result["items"]), 10)
 
     def test_rank_boundary_keeps_all_ties_and_projects_history_outside_candidates(self):
-        MarketNetshopProjectionControl.objects.update_or_create(id=1, defaults={"active_revision": "r"})
         for i in range(35):
             code = f"tie-{i}"
             self.entry(code, rank=1 if i<25 else None, gmv_cents=100+i)
@@ -171,9 +169,8 @@ class RankingPaginationTests(TestCase):
             # historical ties, even when their rank is outside page candidates.
             self.entry(code, rank=50, period_start="2026-07-15", period_end="2026-07-31", gmv_cents=999)
             for month in ("07", "08"):
-                MarketNetshopProjection.objects.create(projection_revision="r", projection_key=f"{i}-{month}",
-                    kind="metric", dataset="sku_daily", source="jd_sku_daily", sku_id=code,
-                    business_date=f"2026-{month}-01", transaction_amount_cents=10000 if i==0 else 10*i)
+                netshop_row(sku_id=code, business_date=f"2026-{month}-01",
+                            transaction_amount_cents=10000 if i==0 else 10*i)
         for page in (1,2,3,8,11,99):
             with self.subTest(page=page):
                 ranking, report = self.query(page=page), self.query("full",page=page)

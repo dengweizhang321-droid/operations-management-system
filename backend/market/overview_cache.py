@@ -2,8 +2,8 @@
 
 HTTP responses remain `Cache-Control: no-store`. Entries are strictly scoped by
 database identity, write authority epochs, principal identity/role/scope,
-canonical query payload, both market and sales revisions, and Shanghai local
-date. Uncommitted transactions always bypass the cache.
+canonical query payload, market, sales and netshop (own-shop sales) revisions,
+and Shanghai local date. Uncommitted transactions always bypass the cache.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from django.utils import timezone
 from netshop.sales_client import read_sales_consumer
 
 from .errors import MarketApiError
+from .own_sales import own_sales_revision
 from .revisions import revision_value
 
 
@@ -166,6 +167,12 @@ def cached_market_overview(principal, payload: dict[str, object], loader) -> dic
         # 无法取得上游销售版本时安全旁路缓存，走原实时查询与既有错误契约。
         return loader()
 
+    # Read before the loader. A netshop import during the load needs no error: the
+    # entry is stored under this older key, so later requests never see it.
+    netshop_rev = own_sales_revision()
+    if netshop_rev is None:
+        return loader()
+
     market_rev = revision_value()
     payload_digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
@@ -187,6 +194,7 @@ def cached_market_overview(principal, payload: dict[str, object], loader) -> dic
         payload_digest,
         market_rev,
         sales_rev,
+        netshop_rev,
         timezone.localdate().isoformat(),
     )
 

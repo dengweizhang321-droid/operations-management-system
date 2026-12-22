@@ -44,7 +44,7 @@ AI 配置域
 - 导入重复判定绑定“市场域 + 精确业务范围 + 解析清洗后的完整规范化内容”。文件名、工作簿元数据、对象键序和行序不决定重复；业务字段、行数或范围变化必须创建新批次。
 - scope head、唯一 attempt owner、内容指纹、事实完整替换、派生数据刷新、revision 和完成回查在同一 PostgreSQL 事务中发布。过期 owner、迟到提交、冲突范围、零行和部分发布失败关闭。
 - reader 数据库角色固定只读；writer 只能对明确的 `market_*` allowlist 做所需 DML，不能 DDL、不能修改 authority、不能写销售、财务、ERP、网店或其他域。authority 只允许 migration writer 修改。
-- 网店投影同步使用完整分页、单一 owner、租约 fencing、行数回查和原子 active revision 切换；它只消费 Django 网店 consumer，不把市场库变成网店第二事实源。
+- 网店投影同步已停用（只为回退保留表和命令）：市场 reader 按列只读网店事实表，见[系统架构](../../规范/系统架构.md#跨域职责补充)。原做法使用完整分页、单一 owner、租约 fencing、行数回查和原子 active revision 切换。
 - 图片抓取和视觉模型仍由受控边缘执行器完成；领取、租约、完成、失败、退避和正式标注结果全部由 PostgreSQL 市场 writer 持有。单个标注任务上限保持 10,000 条。
 
 ## 4. 业务口径门禁
