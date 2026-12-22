@@ -4,6 +4,7 @@ import path from "node:path";
 import { type JdStore } from "../lib/jd/store-registry";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { withJdCollectDeadline, withJdPageRequestTimeout } from "../lib/jd/page-limits";
 import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { buildCsv, decimalCell, importNetshopCsv, readNetshopSourceDateCoverage } from "./jdsz-shop-insights-export";
@@ -192,7 +193,7 @@ async function callInPage(
   url: string,
   payload: string,
 ): Promise<CallResult> {
-  return page.evaluate(
+  return withJdPageRequestTimeout("JD_CS_MANAGER", page.evaluate(
     async ([callKind, target, body]) => {
       const res = await fetch(target, {
         method: "POST",
@@ -221,7 +222,7 @@ async function callInPage(
       return { status: res.status, json, loginRedirect };
     },
     [kind, url, payload] as const,
-  );
+  ));
 }
 
 /** One call, retried once after a pause when JD answers 403/429 (rate limit), then spaced from the next call. */
@@ -357,7 +358,7 @@ export async function runJdCsManagerExportAndImport(options: {
   const recommendedRows: string[][] = [];
   await withJdChromiumRunLock(
     `jd-cs-manager-${options.store.storeKey}`,
-    async () => {
+    withJdCollectDeadline("JD_CS_MANAGER", options.store.browser.debugPort, async () => {
       const launched = await launchDedicatedChrome({
         executablePath: options.store.browser.executablePath,
         profileDirectory: options.store.browser.userDataDir || options.store.browser.profileDir,
@@ -409,7 +410,7 @@ export async function runJdCsManagerExportAndImport(options: {
       } finally {
         await closeChromeBrowser(options.store.browser.debugPort).catch(() => {});
       }
-    },
+    }),
   );
 
   const downloadDir = path.join(options.store.browser.downloadDir, "cs_manager");

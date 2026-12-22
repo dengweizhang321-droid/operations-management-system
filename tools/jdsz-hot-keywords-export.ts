@@ -5,6 +5,7 @@ import path from "node:path";
 import { type JdStore } from "../lib/jd/store-registry";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { withJdCollectDeadline, withJdPageRequestTimeout } from "../lib/jd/page-limits";
 import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import {
@@ -98,7 +99,7 @@ async function fetchHotKeywordList(
   captured: { headers: Record<string, string> | null; body: Record<string, unknown> | null },
 ): Promise<string[][]> {
   const hdrs = jdszReplayHeaders(captured.headers);
-  const raw = await page.evaluate(
+  const raw = await withJdPageRequestTimeout("JDSZ_HOT_KEYWORDS", page.evaluate(
     async ([url, h, baseBody, dayText, second, third, kind, size]) => {
       const base = baseBody as Record<string, unknown>;
       const baseFilters = (typeof base.filters === "object" && base.filters !== null ? base.filters : {}) as Record<string, unknown>;
@@ -132,7 +133,7 @@ async function fetchHotKeywordList(
       return { status: res.status, data: await res.json().catch(() => null) };
     },
     [listKind === "soar" ? SOAR_LIST_URL : HOT_LIST_URL, hdrs, captured.body, day, category.secondIndId, category.thirdIndId, listKind, PAGE_SIZE] as const,
-  );
+  ));
   if (raw.status !== 200 || !raw.data) throw new Error(`JDSZ_HOT_KEYWORDS_HTTP_${raw.status}`);
   const payload = raw.data as { header?: { code?: number }; body?: unknown[] };
   if (payload.header && typeof payload.header.code === "number" && payload.header.code !== 0) {
@@ -170,6 +171,30 @@ async function fetchHotKeywordList(
   return rows;
 }
 
+/** Opens the 飙升榜 tab until the page has sent its own soar request, clicking a second time if the
+ * first click sent nothing. A blocked click and a click without a request get different codes, and
+ * the log names the element on top of the tab (tag, id and class only, never page text). */
+export async function openSoarTab(page: Pick<import("playwright-core").Page, "getByText" | "waitForTimeout">, sent: () => boolean) {
+  const tab = page.getByText("飙升榜", { exact: true }).first();
+  let clicked = false;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const failure = await tab.click({ timeout: 10_000 }).then(() => null, (error: unknown) => error);
+    clicked ||= failure === null;
+    for (let waited = 0; waited < 10_000 && !sent(); waited += 500) await page.waitForTimeout(500);
+    if (sent()) return;
+    const covering = await tab.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      if (!top) return "none";
+      if (top === el || el.contains(top) || top.contains(el)) return "tab";
+      return `${top.tagName.toLowerCase()}#${top.id}.${String(top.getAttribute("class") ?? "").slice(0, 80)}`;
+    }, undefined, { timeout: 3_000 }).catch(() => "unknown");
+    const reason = failure instanceof Error ? failure.name : failure === null ? "clicked" : "unknown";
+    console.warn(`[jdsz-hot-keywords] 飙升榜第 ${attempt} 次点击后未见请求：click=${reason} covering=${covering}`);
+  }
+  throw new Error(clicked ? "JDSZ_HOT_KEYWORDS_SOAR_CAPTURE_MISSING" : "JDSZ_HOT_KEYWORDS_SOAR_TAB_CLICK_FAILED");
+}
+
 export async function runJdszHotKeywordsExportAndImport(options: {
   store: JdStore;
   dates: readonly string[];
@@ -191,7 +216,7 @@ export async function runJdszHotKeywordsExportAndImport(options: {
   const collectedRows: string[][] = [];
   await withJdChromiumRunLock(
     `jdsz-hot-keywords-${options.store.storeKey}`,
-    async () => {
+    withJdCollectDeadline("JDSZ_HOT_KEYWORDS", options.store.browser.debugPort, async () => {
       const launched = await launchDedicatedChrome({
         executablePath: options.store.browser.executablePath,
         profileDirectory: options.store.browser.userDataDir || options.store.browser.profileDir,
@@ -233,9 +258,7 @@ export async function runJdszHotKeywordsExportAndImport(options: {
           for (let waited = 0; waited < 15_000 && !captured.hot.body; waited += 500) await page.waitForTimeout(500);
           if (!captured.hot.headers || !captured.hot.body) throw new Error("JDSZ_HOT_KEYWORDS_CAPTURE_MISSING");
           // Open the 飙升榜 tab once so the page sends (and we capture) its own soar request.
-          await page.getByText("飙升榜", { exact: true }).first().click({ timeout: 10_000 }).catch(() => undefined);
-          for (let waited = 0; waited < 15_000 && !captured.soar.body; waited += 500) await page.waitForTimeout(500);
-          if (!captured.soar.headers || !captured.soar.body) throw new Error("JDSZ_HOT_KEYWORDS_SOAR_CAPTURE_MISSING");
+          await openSoarTab(page, () => captured.soar.body !== null);
           fetchDates = jdszReadyDates(sortedDates, captured.hot.body);
           if (fetchDates.length === 0) throw new Error(`JDSZ_HOT_KEYWORDS${JDSZ_NOT_READY_MARKER}`);
 
@@ -256,7 +279,7 @@ export async function runJdszHotKeywordsExportAndImport(options: {
       } finally {
         await closeChromeBrowser(options.store.browser.debugPort).catch(() => {});
       }
-    },
+    }),
   );
 
   const startDate = fetchDates[0]!;

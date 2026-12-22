@@ -5,6 +5,7 @@ import path from "node:path";
 import { type JdStore } from "../lib/jd/store-registry";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { withJdCollectDeadline, withJdPageRequestTimeout } from "../lib/jd/page-limits";
 import { closeChromeBrowser, launchDedicatedChrome } from "../lib/jackyun/cdp-client";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { normalizeJdLocalBaseUrl } from "./jd-n8n-pipeline";
@@ -155,7 +156,7 @@ async function fetchTradeOverviewRow(
 ) {
   const hdrs = captured?.headers ?? {};
   const prevDate = previousIsoDate(targetDate);
-  const raw = await page.evaluate(
+  const raw = await withJdPageRequestTimeout("JDSZ_TRADE_OVERVIEW", page.evaluate(
     async ([day, prev, h, baseBody]) => {
       const res = await fetch("https://szgateway.jd.com/api/lowcode/tradeSummary/summary/getSummary.ajax", {
         method: "POST",
@@ -184,7 +185,7 @@ async function fetchTradeOverviewRow(
       return { status: res.status, data: await res.json().catch(() => null) };
     },
     [targetDate, prevDate, hdrs, captured?.body ?? null] as const,
-  );
+  ));
   if (raw.status !== 200 || !raw.data) {
     throw new Error(`JDSZ_TRADE_OVERVIEW_HTTP_${raw.status}`);
   }
@@ -280,7 +281,7 @@ async function fetchTrafficSourceRows(
   }
   const hdrs = captured?.headers ?? {};
   const prevDate = previousIsoDate(targetDate);
-  const raw = await page.evaluate(
+  const raw = await withJdPageRequestTimeout("JDSZ_TRAFFIC_SOURCE", page.evaluate(
     async ([day, prev, h, baseBody]) => {
       const res = await fetch("https://szgateway.jd.com/api/lowcode/flowSource/sourceTable/table.ajax", {
         method: "POST",
@@ -315,7 +316,7 @@ async function fetchTrafficSourceRows(
       return { status: res.status, data: await res.json().catch(() => null) };
     },
     [targetDate, prevDate, hdrs, captured?.body ?? null] as const,
-  );
+  ));
   if (raw.status !== 200 || !raw.data) {
     throw new Error(`JDSZ_TRAFFIC_SOURCE_HTTP_${raw.status}`);
   }
@@ -366,7 +367,7 @@ async function fetchSearchWordsRows(
   const prevDate = previousIsoDate(targetDate);
   const rows: string[][] = [];
   for (const [sceneCode, sceneName] of [[1, "店外搜索"], [2, "店内搜索"]] as const) {
-    const raw = await page.evaluate(
+    const raw = await withJdPageRequestTimeout("JDSZ_SEARCH_WORDS", page.evaluate(
       async ([day, prev, sc, h, baseBody]) => {
         const baseFilters = (baseBody && typeof baseBody.filters === "object" && baseBody.filters !== null)
           ? (baseBody.filters as Record<string, unknown>)
@@ -409,7 +410,7 @@ async function fetchSearchWordsRows(
         return { status: res.status, data: await res.json().catch(() => null) };
       },
       [targetDate, prevDate, sceneCode, hdrs, captured?.body ?? null] as const,
-    );
+    ));
     if (raw.status !== 200 || !raw.data) {
       throw new Error(`JDSZ_SEARCH_WORDS_HTTP_${raw.status}`);
     }
@@ -528,7 +529,7 @@ async function fetchRankLocateRows(
   const seen = new Set<string>();
   for (let pageNum = 1; pageNum <= RANK_LOCATE_MAX_PAGES; pageNum += 1) {
     const rowsBeforePage = rows.length;
-    const raw = await page.evaluate(
+    const raw = await withJdPageRequestTimeout("JDSZ_RANK_LOCATE", page.evaluate(
       async ([day, num, size, h, baseBody]) => {
         const base = (baseBody ?? {}) as Record<string, unknown>;
         const baseFilters = (typeof base.filters === "object" && base.filters !== null ? base.filters : {}) as Record<string, unknown>;
@@ -554,7 +555,7 @@ async function fetchRankLocateRows(
         return { status: res.status, data: await res.json().catch(() => null) };
       },
       [targetDate, pageNum, RANK_LOCATE_PAGE_SIZE, hdrs, captured?.body ?? null] as const,
-    );
+    ));
     if (raw.status !== 200 || !raw.data) throw new Error(`JDSZ_RANK_LOCATE_HTTP_${raw.status}`);
     const payload = raw.data as { header?: { code?: number }; body?: unknown[] };
     if (payload.header && typeof payload.header.code === "number" && payload.header.code !== 0) {
@@ -618,7 +619,7 @@ export async function runJdszShopInsightExportAndImport(options: {
   const collectedRows: string[][] = [];
   await withJdChromiumRunLock(
     `jdsz-${options.kind}-${options.store.storeKey}`,
-    async () => {
+    withJdCollectDeadline(`JDSZ_${options.kind.toUpperCase()}`, options.store.browser.debugPort, async () => {
       const launched = await launchDedicatedChrome({
         executablePath: options.store.browser.executablePath,
         profileDirectory: options.store.browser.userDataDir || options.store.browser.profileDir,
@@ -685,7 +686,7 @@ export async function runJdszShopInsightExportAndImport(options: {
       } finally {
         await closeChromeBrowser(options.store.browser.debugPort).catch(() => {});
       }
-    },
+    }),
   );
 
   const headers = options.kind === "trade_overview"
