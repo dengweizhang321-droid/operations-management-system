@@ -117,6 +117,17 @@ export function canRequeueBucket(bucket: AutoimportVisualStatus["bucket"]): bool
   return bucket === "needs_human" || bucket === "failed" || bucket === "partial";
 }
 
+/** A queued task with a start time ahead is waiting, not about to be claimed. Tasks are only claimed
+ * on their own day, so a start time on a later day means it will not run again today. */
+export function queuedStatus(notBeforeAt?: string | null, now = Date.now()): AutoimportVisualStatus {
+  const at = notBeforeAt ? Date.parse(notBeforeAt) : Number.NaN;
+  if (!(at > now)) return { bucket: "active", label: "排队待认领", tone: "pending" };
+  const day = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(ms);
+  if (day(at) !== day(now)) return { bucket: "active", label: "今日已停", tone: "neutral" };
+  const time = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit" }).format(at);
+  return { bucket: "active", label: `等待中 · ${time} 后执行`, tone: "pending" };
+}
+
 /** maxAttempts null = no daily limit. */
 type RetryLimit = number | null | undefined;
 
@@ -149,7 +160,7 @@ export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback: Re
     return { bucket: "active", label: "执行中", tone: "pending" };
   }
   if (item.state === "pending" || item.overallStatus === "pending_claim" || item.overallStatus === "queued") {
-    return { bucket: "active", label: "排队待认领", tone: "pending" };
+    return queuedStatus(item.notBeforeAt);
   }
   if (item.partial) return partialStatus(item.attemptCount, maxAttempts);
   if (item.state === "completed") {
@@ -179,12 +190,11 @@ export function classifyLogicalRunStatus(
   finalOutcome?: string | null,
   countedAttempts?: number,
   maxAttempts?: RetryLimit,
+  notBeforeAt?: string | null,
 ): AutoimportVisualStatus {
   if (overallStatus === "needs_human") return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
   if (overallStatus === "running") return { bucket: "active", label: "执行中", tone: "pending" };
-  if (overallStatus === "pending_claim" || overallStatus === "queued") {
-    return { bucket: "active", label: "排队待认领", tone: "pending" };
-  }
+  if (overallStatus === "pending_claim" || overallStatus === "queued") return queuedStatus(notBeforeAt);
   if (overallStatus === "finished" && finalOutcome === "partial") return partialStatus(countedAttempts, maxAttempts);
   if (overallStatus === "finished") return { bucket: "completed", label: "已完成", tone: "success" };
   if (overallStatus === "failed" || overallStatus === "result_unknown") {

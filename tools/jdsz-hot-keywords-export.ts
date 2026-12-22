@@ -195,6 +195,62 @@ export async function openSoarTab(page: Pick<import("playwright-core").Page, "ge
   throw new Error(clicked ? "JDSZ_HOT_KEYWORDS_SOAR_CAPTURE_MISSING" : "JDSZ_HOT_KEYWORDS_SOAR_TAB_CLICK_FAILED");
 }
 
+const SERVER_ERROR_RETRY_DELAYS_MS = [3_000, 8_000];
+/** No further day starts after this long, so finished days are saved well inside JD_COLLECT_TIMEOUT_MS. */
+const NEW_DAY_BUDGET_MS = 6 * 60_000;
+
+/** Collects day by day. 商智 answers slowly at times (15-30 s) and now and then with a 5xx
+ * (2026-12-22): that request is repeated twice. Refusals (403, -407) and timeouts are not repeated.
+ * When a later day still fails, the finished days are returned and the rest stays missing for the
+ * next round; a failure on the first day is thrown. */
+export async function collectHotKeywordDays<Category extends { key: string }>(options: {
+  dates: readonly string[];
+  categories: readonly Category[];
+  fetchList: (day: string, category: Category, listKind: ListKind) => Promise<string[][]>;
+  wait: (ms: number) => Promise<unknown>;
+  now?: () => number;
+}): Promise<{ rows: string[][]; dates: string[] }> {
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  const rows: string[][] = [];
+  const dates: string[] = [];
+  for (const day of options.dates) {
+    if (dates.length > 0 && now() - startedAt > NEW_DAY_BUDGET_MS) {
+      console.warn(`[jdsz-hot-keywords] 京东响应慢，本轮先保存 ${dates.length} 天，${day} 起下次再取`);
+      break;
+    }
+    const dayRows: string[][] = [];
+    let request = "";
+    try {
+      for (const category of options.categories) {
+        for (const listKind of ["hot", "soar"] as const) {
+          request = `${category.key}/${listKind}`;
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              dayRows.push(...(await options.fetchList(day, category, listKind)));
+              break;
+            } catch (error) {
+              const delay = SERVER_ERROR_RETRY_DELAYS_MS[attempt];
+              if (delay === undefined || !(error instanceof Error) || !/^JDSZ_HOT_KEYWORDS_HTTP_5\d\d\b/.test(error.message)) throw error;
+              await options.wait(delay);
+            }
+          }
+          await options.wait(700);
+        }
+      }
+      if (dayRows.length === 0) throw new Error("JDSZ_HOT_KEYWORDS_EMPTY");
+    } catch (error) {
+      const code = error instanceof Error ? /^JDSZ_HOT_KEYWORDS_[A-Z0-9_-]+/.exec(error.message)?.[0] : undefined;
+      if (code) console.warn(`[jdsz-hot-keywords] ${day} ${request} 失败：${code}，已取完 ${dates.length} 天`);
+      if (!code || dates.length === 0) throw error;
+      break;
+    }
+    rows.push(...dayRows);
+    dates.push(day);
+  }
+  return { rows, dates };
+}
+
 export async function runJdszHotKeywordsExportAndImport(options: {
   store: JdStore;
   dates: readonly string[];
@@ -213,7 +269,7 @@ export async function runJdszHotKeywordsExportAndImport(options: {
   const sortedDates = [...new Set(options.dates)].sort();
   let fetchDates = sortedDates;
 
-  const collectedRows: string[][] = [];
+  let collectedRows: string[][] = [];
   await withJdChromiumRunLock(
     `jdsz-hot-keywords-${options.store.storeKey}`,
     withJdCollectDeadline("JDSZ_HOT_KEYWORDS", options.store.browser.debugPort, async () => {
@@ -262,17 +318,14 @@ export async function runJdszHotKeywordsExportAndImport(options: {
           fetchDates = jdszReadyDates(sortedDates, captured.hot.body);
           if (fetchDates.length === 0) throw new Error(`JDSZ_HOT_KEYWORDS${JDSZ_NOT_READY_MARKER}`);
 
-          for (const day of fetchDates) {
-            const dayRows: string[][] = [];
-            for (const category of market.categories) {
-              for (const listKind of ["hot", "soar"] as const) {
-                dayRows.push(...(await fetchHotKeywordList(page, day, category, listKind, captured[listKind])));
-                await page.waitForTimeout(700);
-              }
-            }
-            if (dayRows.length === 0) throw new Error("JDSZ_HOT_KEYWORDS_EMPTY");
-            collectedRows.push(...dayRows);
-          }
+          const collected = await collectHotKeywordDays({
+            dates: fetchDates,
+            categories: market.categories,
+            fetchList: (day, category, listKind) => fetchHotKeywordList(page, day, category, listKind, captured[listKind]),
+            wait: (ms) => page.waitForTimeout(ms),
+          });
+          collectedRows = collected.rows;
+          fetchDates = collected.dates;
         } finally {
           await browser.close();
         }

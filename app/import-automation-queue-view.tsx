@@ -39,6 +39,7 @@ type LogicalRunRow = {
   finalOutcome: string | null;
   lastErrorClass: string;
   heartbeatAt: string | null;
+  notBeforeAt?: string | null;
   noAutoRetry: boolean;
   /** Older days still missing; filled by the 历史补采 task, never part of the day's own result. */
   historyMissingDays?: number;
@@ -351,7 +352,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
               const chain = chainByBackend.get(row.chainKey);
               const maxAttempts = rule?.retry.maxAttempts;
               const backfilling = isHistoryBackfillOngoing(row);
-              const visual = backfilling ? HISTORY_BACKFILL_STATUS : classifyLogicalRunStatus(row.overallStatus, row.finalOutcome, row.countedAttemptCount, maxAttempts);
+              const visual = backfilling ? HISTORY_BACKFILL_STATUS : classifyLogicalRunStatus(row.overallStatus, row.finalOutcome, row.countedAttemptCount, maxAttempts, row.notBeforeAt);
               const open = expandedRunId === row.logicalRunId;
               const detail = detailByRunId[row.logicalRunId];
               const canRequeue = row.overallStatus === "needs_human" || row.overallStatus === "failed" || visual.bucket === "partial" || backfilling;

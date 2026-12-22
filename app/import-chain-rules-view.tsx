@@ -25,6 +25,7 @@ import {
   browserGroupLabel,
   canRequeueBucket,
   classifyChainItem,
+  queuedStatus,
   isAbnormalBucket,
   matchesBrowserGroupFilter,
   phaseTone,
@@ -85,7 +86,9 @@ function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timez
       const start = formatChainStatusTime(item?.startedAt, timezone);
       return `第 ${attemptProgressLabel(item?.attemptCount ?? 1, rule.retry.maxAttempts)} 次 · ${start} 开始（${done}/${total} 项）`;
     }
-    return "已进入队列 · 等待 10 秒轮询认领";
+    const queued = queuedStatus(item?.notBeforeAt).label;
+    if (queued === "今日已停") return `已完成 ${done}/${total} 项 · 今日不再执行`;
+    return queued === "排队待认领" ? "已进入队列 · 等待 10 秒轮询认领" : `已完成 ${done}/${total} 项 · 未到执行时间`;
   }
   if (status.bucket === "partial") {
     return item?.nextRetryAt

@@ -13,7 +13,7 @@ from django.conf import settings
 from django.db import DatabaseError
 
 from .automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
-from .autoimport import load_rules
+from .autoimport import load_rules, waiting_until
 from .errors import WorkflowApiError
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -248,6 +248,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         "maxAttempts": max_attempts,
         "heartbeatAt": None,
         "nextRetryAt": None,
+        "notBeforeAt": None,
         "lastErrorClass": "",
         "noAutoRetry": False,
         "sourceResults": [],
@@ -296,6 +297,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         "attemptCount": counted_attempts,
         "heartbeatAt": _autoimport_heartbeat(summary),
         "nextRetryAt": _compute_next_retry_at(run, rule, counted_attempts, last_finished, today),
+        "notBeforeAt": waiting_until(run),
         "lastErrorClass": last_error,
         "noAutoRetry": bool(summary.get("noAutoRetry")),
         "sourceResults": projected_sources,

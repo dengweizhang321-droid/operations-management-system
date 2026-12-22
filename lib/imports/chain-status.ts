@@ -20,7 +20,9 @@ export type ChainTodayItem = {
   origin?: "autoimport"; partial?: boolean; needsHuman?: boolean;
   ruleKey?: string; chainKey?: string; browserGroup?: string;
   overallStatus?: string | null; attemptCount?: number; maxAttempts?: number | null;
-  heartbeatAt?: string | null; nextRetryAt?: string | null; lastErrorClass?: string; noAutoRetry?: boolean;
+  heartbeatAt?: string | null; nextRetryAt?: string | null;
+  /** Beijing time before which a queued task will not be claimed; null when it can be claimed now. */
+  notBeforeAt?: string | null; lastErrorClass?: string; noAutoRetry?: boolean;
   sourceResults?: ChainSourceResult[];
 };
 export type ChainTodayResponse = {

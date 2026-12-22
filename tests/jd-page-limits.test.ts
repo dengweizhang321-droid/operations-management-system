@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { withJdCollectDeadline, withJdPageRequestTimeout } from "../lib/jd/page-limits";
 import { failureCode } from "../tools/autoimport/failure-reason";
-import { openSoarTab } from "../tools/jdsz-hot-keywords-export";
+import { collectHotKeywordDays, openSoarTab } from "../tools/jdsz-hot-keywords-export";
 
 const never = () => new Promise<never>(() => undefined);
 
@@ -64,4 +64,31 @@ test("飙升榜页签：第一次没发出请求就再点一次，两种失败�
 
   await assert.rejects(openSoarTab(soarPage(["blocked", "blocked"], () => undefined).page, () => false), /SOAR_TAB_CLICK_FAILED/);
   await assert.rejects(openSoarTab(soarPage(["ok", "ok"], () => undefined).page, () => false), /SOAR_CAPTURE_MISSING/);
+});
+
+test("热门关键词：5xx 单次请求重试，403 不重试；后面某天失败时保留已取完的天", async (t) => {
+  t.mock.method(console, "warn", () => undefined);
+  const dates = ["2026-12-06", "2026-12-07", "2026-12-08"];
+  const collect = async (fail: (day: string, call: number) => string | undefined, now?: () => number) => {
+    const waits: number[] = [];
+    let calls = 0;
+    const result = await collectHotKeywordDays({
+      dates, categories: [{ key: "a" }], now,
+      wait: async (ms) => { if (ms !== 700) waits.push(ms); },
+      fetchList: async (day, _category, kind) => {
+        const code = fail(day, calls++);
+        if (code) throw new Error(code);
+        return [[day, kind]];
+      },
+    }).catch((error: Error) => error.message);
+    return { result: typeof result === "string" ? result : [result.dates.length, result.rows.length], waits, calls };
+  };
+  assert.deepEqual(await collect((_day, call) => call === 1 ? "JDSZ_HOT_KEYWORDS_HTTP_500" : undefined), { result: [3, 6], waits: [3_000], calls: 7 });
+  // The second day keeps failing: the first day is kept, its own half-collected rows are not.
+  assert.deepEqual(await collect((day) => day === dates[1] ? "JDSZ_HOT_KEYWORDS_HTTP_502" : undefined), { result: [1, 2], waits: [3_000, 8_000], calls: 5 });
+  assert.deepEqual(await collect(() => "JDSZ_HOT_KEYWORDS_HTTP_500"), { result: "JDSZ_HOT_KEYWORDS_HTTP_500", waits: [3_000, 8_000], calls: 3 });
+  assert.deepEqual(await collect(() => "JDSZ_HOT_KEYWORDS_HTTP_403"), { result: "JDSZ_HOT_KEYWORDS_HTTP_403", waits: [], calls: 1 });
+  assert.deepEqual((await collect((day) => day === dates[1] ? "Target closed" : undefined)).result, "Target closed");
+  let clock = 0;
+  assert.deepEqual((await collect(() => undefined, () => (clock += 4 * 60_000))).result, [2, 4]);
 });

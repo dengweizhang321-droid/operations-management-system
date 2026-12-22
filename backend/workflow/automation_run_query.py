@@ -58,7 +58,7 @@ from .automation_models import (
     AutomationModule,
     AutomationModuleResult,
 )
-from .autoimport import load_rules
+from .autoimport import load_rules, waiting_until
 from .errors import WorkflowApiError
 
 # Hard upper bounds. Any request asking for more is rejected outright
@@ -370,6 +370,7 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
                     "finalOutcome": summary.get("finalOutcome") if isinstance(summary.get("finalOutcome"), str) else None,
                     "lastErrorClass": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
                     "heartbeatAt": summary.get("heartbeatAt") if isinstance(summary.get("heartbeatAt"), str) else None,
+                    "notBeforeAt": waiting_until(row),
                     "noAutoRetry": bool(summary.get("noAutoRetry")),
                     "historyMissingDays": _history_missing_days(summary),
                     "moduleResultCount": rc.get("moduleResultCount", 0),

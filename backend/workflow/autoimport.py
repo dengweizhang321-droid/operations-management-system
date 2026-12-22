@@ -387,6 +387,15 @@ def _not_before_at(run: AutomationLogicalRun) -> datetime | None:
     return value
 
 
+def waiting_until(run: AutomationLogicalRun, now: datetime | None = None) -> str | None:
+    """Beijing time before which a queued task will not be claimed, for display;
+    None once it is claimable (or not queued at all)."""
+    not_before = _not_before_at(run) if run.overall_status == "pending_claim" else None
+    if not_before is None or not_before <= (now or django_timezone.now()):
+        return None
+    return not_before.astimezone(BEIJING).isoformat()
+
+
 def _counted_attempts(logical_run_id):
     """Every AutomationAttempt under this run that counts against the daily
     retry.maxAttempts budget -- every stage/recovery_reason except an

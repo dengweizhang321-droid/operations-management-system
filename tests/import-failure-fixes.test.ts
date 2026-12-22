@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isHistoryBackfillOngoing } from "../lib/imports/autoimport-presentation";
+import { classifyChainItem, classifyLogicalRunStatus, isHistoryBackfillOngoing, queuedStatus } from "../lib/imports/autoimport-presentation";
 import { describeJhTaskPage, settleJhTaskPage } from "../tools/jd-logistics-export";
 import { downloadTmallProductWorkbook } from "../tools/tmall-direct-product-master-export";
 
@@ -43,4 +43,15 @@ test("only a backfill that merely has days left is shown as ongoing", () => {
   assert.equal(isHistoryBackfillOngoing({ ...run, lastErrorClass: "TMALL_DAILY_PROMOTION_NETWORK_FAILED" }), false);
   assert.equal(isHistoryBackfillOngoing({ ...run, triggerSource: "schedule" }), false);
   assert.equal(isHistoryBackfillOngoing({ ...run, overallStatus: "needs_human" }), false);
+});
+
+test("a queued task that may not start yet does not read as about to be claimed", () => {
+  const now = Date.parse("2026-12-22T17:00:00+08:00");
+  assert.equal(queuedStatus(null, now).label, "排队待认领");
+  assert.equal(queuedStatus("2026-12-22T16:59:00+08:00", now).label, "排队待认领");
+  assert.equal(queuedStatus("2026-12-22T09:05:00+00:00", now).label, "等待中 · 17:05 后执行");
+  assert.equal(queuedStatus("2026-12-23T00:00:00+08:00", now).label, "今日已停");
+  const later = "2999-01-01T00:00:00+08:00";
+  assert.equal(classifyLogicalRunStatus("pending_claim", null, 5, null, later).label, "今日已停");
+  assert.equal(classifyChainItem({ state: "pending", overallStatus: "pending_claim", notBeforeAt: later } as never).label, "今日已停");
 });

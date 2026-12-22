@@ -16,6 +16,7 @@ from django.utils import timezone as django_timezone
 
 from sales.tests.factories import TEST_SECRET, signed_headers
 from workflow.automation_models import AutomationAttempt, AutomationLogicalRun, AutomationModuleResult
+from workflow.automation_run_query import list_logical_runs, parse_run_list_options
 from workflow.import_chain_status import CATALOG, MAX_ROWS, read_today_status
 from workflow.import_chain_views import today_status
 from workflow.errors import WorkflowApiError
@@ -546,6 +547,16 @@ class AutoimportTodayStatusTests(TestCase):
         item = self.item()
         self.assertEqual(item["state"], "running")
         self.assertFalse(item["completedToday"])
+
+    def test_queued_task_reports_a_start_time_only_while_it_lies_ahead(self):
+        run = self.make_run(plan_summary={"notBeforeAt": "2999-01-01T00:00:00+00:00"})
+        self.assertEqual(self.item()["notBeforeAt"], "2999-01-01T08:00:00+08:00")
+        listed = list_logical_runs(parse_run_list_options({"overallStatus": "pending_claim"}, page=1, page_size=20))
+        self.assertEqual(listed["items"][0]["notBeforeAt"], "2999-01-01T08:00:00+08:00")
+        for value in ("2026-12-01T00:00:00+08:00", "not a time", None):
+            run.plan_summary = {**run.plan_summary, "notBeforeAt": value}
+            run.save(update_fields=["plan_summary"])
+            self.assertIsNone(self.item()["notBeforeAt"])
 
     def test_finished_fully_succeeded_is_completed_and_excludes_abandoned_from_attempt_count(self):
         run = self.make_run(overall_status="finished", plan_summary={"finalOutcome": "finished"})
