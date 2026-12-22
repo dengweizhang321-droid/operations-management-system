@@ -15,11 +15,13 @@ type Props = { currentUser: AppCurrentUser | null };
 type OrderType = "promoted" | "recommended";
 type WaiterSort = "promotedAmountCents" | "receptionCount" | "satisfiedRate";
 const PAGE_SIZE = 20;
-/** 推荐订单接口只给状态码；2 为页面上显示的「已支付」，其他码原样标出，不猜含义。 */
+/** 推荐订单存状态码：1 待支付、2 已支付；其他数字码原样标出，不猜含义，文字状态照原样显示。 */
 function orderStatusText(type: "promoted" | "recommended", status: string) {
   if (!status) return "—";
   if (type !== "recommended") return status;
-  return status === "2" ? "已支付" : `状态码 ${status}`;
+  if (status === "1") return "待支付";
+  if (status === "2") return "已支付";
+  return /^\d+$/.test(status) ? `状态码 ${status}` : status;
 }
 
 const waiterSorts: ReadonlyArray<readonly [WaiterSort, string]> = [["promotedAmountCents", "促成金额"], ["receptionCount", "接待量"], ["satisfiedRate", "满意率"]];
@@ -134,7 +136,7 @@ export default function CustomerServiceManagerView({ currentUser }: Props) {
       <section className="panel"><div className="table-toolbar"><div><h2>推荐订单 vs 促成订单</h2><p>两张明细表口径不同，同一订单可能同时出现。明细按订单行计，含客服管家标为「推算」的归属，所以和上方「促成下单」指标卡（京东官方接待统计）的单数、金额可能不一致。</p></div></div>
         <div className="cs-manager-pair">
           <article><strong>促成订单（明细表）</strong><dl><dt>订单数</dt><dd>{fmtInt(pv.promoted.orderCount)}（{fmtInt(pv.promoted.lineCount)} 行）</dd><dt>促成金额</dt><dd>{fmtMoney(pv.promoted.amountCents)}</dd></dl></article>
-          <article><strong>推荐订单（明细表）</strong><dl><dt>订单数</dt><dd>{fmtInt(pv.recommended.orderCount)}（{fmtInt(pv.recommended.lineCount)} 行）</dd><dt>推荐金额 / 实付</dt><dd>{fmtMoney(pv.recommended.amountCents)} / {fmtMoney(pv.recommended.paidAmountCents)}</dd><dt>推荐人数 / 下单人数</dt><dd>{fmtInt(pv.recommended.customers)} / {fmtInt(pv.recommended.orderCustomers)}</dd><dt>推荐转化率</dt><dd>{fmtPct(pv.recommended.conversionRate)}</dd></dl></article>
+          <article><strong>推荐订单（明细表）</strong><dl><dt>订单数</dt><dd>{fmtInt(pv.recommended.orderCount)}（{fmtInt(pv.recommended.lineCount)} 行）</dd><dt>推荐金额 / 实付</dt><dd>{fmtMoney(pv.recommended.amountCents)} / {pv.recommended.paidAmountCents == null && pv.recommended.orderCount > 0 ? "—（导出明细不含实付）" : fmtMoney(pv.recommended.paidAmountCents)}</dd><dt>推荐人数 / 下单人数</dt><dd>{fmtInt(pv.recommended.customers)} / {fmtInt(pv.recommended.orderCustomers)}</dd><dt>推荐转化率</dt><dd>{fmtPct(pv.recommended.conversionRate)}</dd></dl></article>
         </div>
         <p className="cs-manager-note">两表重合订单 {fmtInt(pv.overlapOrders)} 个，仅作提示。{pv.note}</p>
       </section>

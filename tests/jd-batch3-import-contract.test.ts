@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+
+import { zipSync } from "fflate";
+import * as XLSX from "xlsx";
 
 import { prepareNormalizedNetshopImport } from "../lib/netshop/normalized-import";
 import type { NetshopSource } from "../lib/netshop/database";
@@ -8,12 +14,12 @@ import {
   JD_CS_RECEPTION_HEADERS,
   JD_CS_RECOMMENDED_HEADERS,
   percentCell,
-  promotedOrderRow,
   receptionRow,
-  recommendedOrderRow,
-  shanghaiTimestamp,
   zeroStoreTotals,
 } from "../tools/jd-cs-manager-export";
+import { groupJdCsDays, parseJdCsPromotedExport, parseJdCsRecommendedExport, verifyJdCsOrders } from "../tools/jd-cs-orders-file";
+import { exportJdCsOrders, withJdCsRawDir } from "../tools/jd-cs-orders-page";
+import { failureCode } from "../tools/autoimport/failure-reason";
 import { buildCsv, decimalCell, indexMedian, indexRangeText } from "../tools/jdsz-shop-insights-export";
 
 async function prepare(source: NetshopSource, csv: string, range: [string, string] = ["2026-12-20", "2026-12-20"]) {
@@ -82,51 +88,184 @@ test("百分数文字被导入器解析为小数：16.9% 是 0.169，而裸 16.9
   assert.equal(rows[1].metrics.preSaleConversionRate, 16.9);
 });
 
-test("jd_cs_promoted_orders / jd_cs_recommended_orders：行键、指标，CSV 与 raw 不含顾客字段", async () => {
-  const day = "2026-12-20";
-  const promotedItem = {
-    strOrderId: "3718440010061276", strPid: "10128148518128", goodsName: "补邮费链接", num: 2, singlePrice: 30.5,
-    service: "志高亿用-景星", groupName: "售后咨询组", consultationDate: "2026-12-20 19:46:30", orderDate: "2026-12-20 19:49:38",
-    stateDesc: "已出库", customer: "SHOULD_NEVER_APPEAR",
-  };
-  const promotedCsv = buildCsv(JD_CS_PROMOTED_HEADERS, [promotedOrderRow(day, promotedItem)]);
-  assert.ok(!promotedCsv.includes("SHOULD_NEVER_APPEAR"));
-  assert.ok(!/顾客|customer/i.test(promotedCsv));
-  const [promoted] = await prepare("jd_cs_promoted_orders", promotedCsv);
+const range = { startDate: "2026-12-19", endDate: "2026-12-20" };
+const selected = "2026-12-19 / 2026-12-20";
+const PROMOTED_FILE_HEADER = "选择日期,选择客服组（个人）,选择订单状态,选择商品编号,选择顾客账号,选择订单编号,咨询时间,下单时间,商品编号,商品名称,客服,客户,所属订单编号,商品单价(?),购买数量,订单状态,是否专享".split(",");
+const RECOMMENDED_FILE_HEADER = "选择日期,选择客服组（个人）,选择订单状态,选择商品编号,选择顾客账号,选择订单编号,推荐日期,下单时间,商品编码,商品名称,客服,技能组名称,客户,所属订单编号,商品单价,购买数量,订单状态,关联会话".split(",");
+const HIDDEN = "SHOULD_NEVER_APPEAR";
+
+function promotedLine(changes: { selected?: string; contact?: string; waiter?: string; order?: string; price?: number; quantity?: number } = {}) {
+  const contact = changes.contact ?? "2026-12-20 19:46:30";
+  return [changes.selected ?? selected, "全部", "全部", "", HIDDEN, "", contact, "2026-12-20 19:49:38", "900000000001",
+    "测试商品,甲款", changes.waiter ?? "测试客服甲(推算)", HIDDEN, changes.order ?? "8000000000000001",
+    changes.price ?? 30.5, changes.quantity ?? 2, "已出库", "否"];
+}
+
+function xlsxBytes(rows: unknown[][], header: string[] = PROMOTED_FILE_HEADER): Uint8Array {
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([header, ...rows]), "促成订单");
+  return new Uint8Array(XLSX.write(workbook, { type: "array", bookType: "xlsx" }) as ArrayBuffer);
+}
+
+/** Node has no GBK encoder: build the reverse table of the two-byte area from the decoder. */
+const gbkTable = (() => {
+  const decoder = new TextDecoder("gb18030");
+  const table = new Map<string, number[]>();
+  for (let high = 0x81; high <= 0xfe; high += 1) {
+    for (let low = 0x40; low <= 0xfe; low += 1) table.set(decoder.decode(new Uint8Array([high, low])), [high, low]);
+  }
+  return table;
+})();
+const gbk = (text: string) => Uint8Array.from([...text].flatMap((char) => char.charCodeAt(0) < 128 ? [char.charCodeAt(0)] : gbkTable.get(char)!));
+
+function recommendedLine(changes: { selected?: string; recommended?: string; waiter?: string; status?: string; name?: string } = {}) {
+  return [changes.selected ?? selected, "全部", "全部", "", HIDDEN, "", changes.recommended ?? "2026-12-19 10:26:08", "2026-12-19 10:26:25",
+    "'900000000002", changes.name ?? "测试商品,乙款,含逗号", changes.waiter ?? "测试客服乙", "测试技能组", HIDDEN, "'8000000000000002",
+    "100.00", "1", changes.status ?? "已支付", HIDDEN].join(",");
+}
+
+const zipBytes = (lines: string[], header: string[] = RECOMMENDED_FILE_HEADER) =>
+  zipSync({ "data.csv": gbk([header.join(","), ...lines].join("\r\n") + "\r\n") });
+
+/** Also asserts that the customer account and 关联会话 are in no message and no result. */
+function failsWith(code: string, work: () => unknown) {
+  assert.throws(work, (error: Error) => error.message === code && !error.message.includes(HIDDEN), code);
+}
+
+test("促成订单导出 → 导入行：去掉“推算”、金额=数量×单价、无客服组，顾客账号不出解析器", async () => {
+  const file = parseJdCsPromotedExport(xlsxBytes([promotedLine(), promotedLine(), promotedLine({ waiter: "测试客服丙（推算）", contact: "2026-12-19 08:00:00" })]));
+  assert.deepEqual([file.dataRowCount, file.ranges], [3, [range]]);
+  assert.ok(!JSON.stringify(file).includes(HIDDEN));
+  const rows = verifyJdCsOrders("promoted", file, range, 3);
+  assert.equal(rows.length, 2, "repeated order+SKU+客服 is stored once");
+  assert.deepEqual(rows[0], ["2026-12-20", "8000000000000001", "900000000001", "测试商品,甲款", "2", "30.5", "61",
+    "测试客服甲", "", "2026-12-20 19:46:30", "2026-12-20 19:49:38", "已出库"]);
+  assert.equal(rows[1]![7], "测试客服丙");
+  const [promoted] = await prepare("jd_cs_promoted_orders", buildCsv(JD_CS_PROMOTED_HEADERS, rows), ["2026-12-19", "2026-12-20"]);
   assert.equal(promoted.dataset, "cs_promoted_order_daily");
-  assert.equal(promoted.productCode, "3718440010061276");
-  assert.equal(promoted.skuId, "10128148518128");
+  assert.equal(promoted.productCode, "8000000000000001");
+  assert.equal(promoted.skuId, "900000000001");
   assert.equal(promoted.warehouseType, "已出库");
-  assert.equal(promoted.productName, "补邮费链接");
   assert.equal(promoted.metrics.quantity, 2);
   assert.equal(promoted.metrics.unitPriceCents, 3050);
   assert.equal(promoted.metrics.amountCents, 6100);
-  assert.deepEqual(Object.keys(promoted.raw).filter((key) => /顾客|customer/i.test(key)), []);
+  assert.deepEqual(Object.keys(promoted.raw).filter((key) => /顾客|客户|customer|会话/i.test(key)), []);
+});
 
-  const recommendedItem = {
-    orderId: 3718407006069994, sku: 10032142914989, skuName: "补邮费 100元", saleQtty: 1, skuAmount: 100, payAmount: 99.5,
-    waiter: "志高亿用售后-嘉雯", groupName: "售后咨询组", msgTime: 1797733568000, ordTime: 1797733585000, payTime: 1797733594000,
-    orderStatus: 2, customer: "SHOULD_NEVER_APPEAR",
-  };
-  const recommendedCsv = buildCsv(JD_CS_RECOMMENDED_HEADERS, [recommendedOrderRow(day, recommendedItem)]);
-  assert.ok(!recommendedCsv.includes("SHOULD_NEVER_APPEAR"));
-  const [recommended] = await prepare("jd_cs_recommended_orders", recommendedCsv);
+test("推荐订单导出 → 导入行：GBK、去掉前导引号、名称含逗号、状态映射、实付留空", async () => {
+  const file = parseJdCsRecommendedExport(zipBytes([
+    recommendedLine(),
+    recommendedLine({ recommended: "2026-12-20 09:00:00", status: "待支付" }),
+    recommendedLine({ waiter: "另一位测试客服", status: "已取消" }),
+  ]));
+  assert.deepEqual([file.dataRowCount, file.ranges], [3, [range]]);
+  assert.ok(!JSON.stringify(file).includes(HIDDEN));
+  const rows = verifyJdCsOrders("recommended", file, range, null);
+  assert.deepEqual(rows[0], ["2026-12-19", "8000000000000002", "900000000002", "测试商品,乙款,含逗号", "1", "100", "",
+    "测试客服乙", "测试技能组", "2026-12-19 10:26:08", "2026-12-19 10:26:25", "", "2"]);
+  assert.deepEqual(rows.map((row) => row[12]), ["2", "1", "已取消"]);
+  const prepared = await prepare("jd_cs_recommended_orders", buildCsv(JD_CS_RECOMMENDED_HEADERS, rows), ["2026-12-19", "2026-12-20"]);
+  assert.equal(new Set(prepared.map((row) => row.sourceRowKey)).size, 3);
+  const [recommended] = prepared;
   assert.equal(recommended.dataset, "cs_recommended_order_daily");
-  assert.equal(recommended.productCode, "3718407006069994");
-  assert.equal(recommended.skuId, "10032142914989");
+  assert.equal(recommended.productCode, "8000000000000002");
+  assert.equal(recommended.skuId, "900000000002");
   assert.equal(recommended.warehouseType, "2");
   assert.equal(recommended.metrics.amountCents, 10000);
-  assert.equal(recommended.metrics.paidAmountCents, 9950);
-  assert.match(String(recommended.raw["推荐时间"]), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
-  assert.equal(shanghaiTimestamp(1797733568000), "2026-12-20 10:26:08");
-  assert.deepEqual(Object.keys(recommended.raw).filter((key) => /顾客|customer/i.test(key)), []);
-  // Same order + SKU but a different recommend time or waiter is a different row.
-  const twice = await prepare("jd_cs_recommended_orders", buildCsv(JD_CS_RECOMMENDED_HEADERS, [
-    recommendedOrderRow(day, recommendedItem),
-    recommendedOrderRow(day, { ...recommendedItem, msgTime: 1797733999000 }),
-    recommendedOrderRow(day, { ...recommendedItem, waiter: "另一位客服" }),
-  ]));
-  assert.equal(new Set(twice.map((row) => row.sourceRowKey)).size, 3);
+  assert.equal(recommended.metrics.paidAmountCents, null);
+  assert.equal(recommended.raw["推荐时间"], "2026-12-19 10:26:08");
+});
+
+test("订单导出文件：只有表头为 0 行，范围、表头、行数、坏行各报固定代码", () => {
+  assert.deepEqual(verifyJdCsOrders("promoted", parseJdCsPromotedExport(xlsxBytes([])), range, 0), []);
+  assert.deepEqual(verifyJdCsOrders("recommended", parseJdCsRecommendedExport(zipBytes([])), range, null), []);
+  const promoted = (line: unknown[]) => parseJdCsPromotedExport(xlsxBytes([line]));
+  failsWith("JD_CS_MANAGER_EXPORT_RANGE_MISMATCH", () => verifyJdCsOrders("promoted", promoted(promotedLine({ selected: "2026-12-01 / 2026-12-02" })), range, null));
+  failsWith("JD_CS_MANAGER_EXPORT_RANGE_MISMATCH", () => verifyJdCsOrders("recommended",
+    parseJdCsRecommendedExport(zipBytes([recommendedLine({ recommended: "2026-12-18 23:59:59" })])), range, null));
+  failsWith("JD_CS_MANAGER_ORDER_COUNT_MISMATCH", () => verifyJdCsOrders("promoted", promoted(promotedLine()), range, 2));
+  failsWith("JD_CS_MANAGER_RECOMMEND_COUNT_MISMATCH", () => verifyJdCsOrders("recommended", parseJdCsRecommendedExport(zipBytes([])), range, 1));
+  failsWith("JD_CS_MANAGER_EXPORT_HEADER_CHANGED", () => parseJdCsPromotedExport(xlsxBytes([], PROMOTED_FILE_HEADER.slice(1))));
+  failsWith("JD_CS_MANAGER_EXPORT_HEADER_CHANGED", () => parseJdCsRecommendedExport(zipBytes([], [...RECOMMENDED_FILE_HEADER, "新列"])));
+  failsWith("JD_CS_MANAGER_EXPORT_FILE_INVALID", () => promoted(promotedLine({ order: "" })));
+  failsWith("JD_CS_MANAGER_EXPORT_FILE_INVALID", () => parseJdCsRecommendedExport(zipBytes([`${selected},${HIDDEN}`])));
+  failsWith("JD_CS_MANAGER_EXPORT_FILE_INVALID", () => parseJdCsPromotedExport(new TextEncoder().encode("<html>")));
+  failsWith("JD_CS_MANAGER_EXPORT_FILE_INVALID", () => parseJdCsRecommendedExport(zipSync({ "a.csv": gbk("x"), "b.csv": gbk("y") })));
+  assert.equal(failureCode("JD_PRODUCTS", "CS_MANAGER", new Error("JD_CS_MANAGER_EXPORT_RANGE_MISMATCH")), "JD_PRODUCTS_CS_MANAGER_EXPORT_RANGE_MISMATCH");
+});
+
+test("已完成日期按连续区间分段，每段最多 7 天，不含没要求的日期", () => {
+  assert.deepEqual(groupJdCsDays([]), []);
+  assert.deepEqual(groupJdCsDays(["2026-12-21", "2026-11-02", "2026-11-01"]), [
+    { startDate: "2026-11-01", endDate: "2026-11-02" }, { startDate: "2026-12-21", endDate: "2026-12-21" },
+  ]);
+  const nine = ["2026-10-28", "2026-10-29", "2026-10-30", "2026-10-31", "2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05"];
+  assert.deepEqual(groupJdCsDays(nine), [
+    { startDate: "2026-10-28", endDate: "2026-11-03" }, { startDate: "2026-11-04", endDate: "2026-11-05" },
+  ]);
+});
+
+/** A minimal stand-in for the order page: one export button with the page's four states. */
+function fakeOrdersPage(options: { leftover: boolean; taskDate?: string; file: Uint8Array }) {
+  let button = options.leftover ? "下载" : "导出数据";
+  const log: string[] = [];
+  const inputs = ["", ""];
+  const waiting: Array<{ match: (value: unknown) => boolean; resolve: (value: unknown) => void }> = [];
+  const emit = (value: unknown) => {
+    const index = waiting.findIndex((item) => item.match(value));
+    if (index >= 0) waiting.splice(index, 1)[0]!.resolve(value);
+  };
+  const response = (url: string) => ({ url: () => url, status: () => 200, json: async () => ({ success: "1" }), request: () => ({ postData: () => null }) });
+  const wait = (match: (value: unknown) => boolean) => new Promise((resolve) => waiting.push({ match, resolve }));
+  const download = {
+    saveAs: async (target: string) => { log.push("save"); await writeFile(target, options.file); },
+    delete: async () => { log.push("discard"); },
+  };
+  const page = {
+    on() {}, off() {},
+    waitForTimeout: async () => {},
+    getByText: () => ({ first: () => ({ isVisible: async () => false }) }),
+    getByRole: (_role: string, { name }: { name: string }) => ({
+      click: async () => {
+        if (name !== "商品促成") emit(response(`https://kf.jd.com/offlineDownload/getTaskStatus?type=${name === "客服促成" ? "2" : "11"}`));
+      },
+    }),
+    locator: (selector: string) => selector.includes("picker") ? {
+      nth: (index: number) => ({ click: async () => {}, press: async () => {}, fill: async (value: string) => { inputs[index] = value; }, inputValue: async () => inputs[index] }),
+    } : {
+      first: () => ({
+        innerText: async () => button,
+        click: async () => {
+          log.push("export");
+          button = "下载";
+          const parms = JSON.stringify({ startTime: options.taskDate ?? inputs[0], endTime: inputs[1] });
+          emit(response(`https://kf.jd.com/offlineDownload/addTask?type=2&parms=${encodeURIComponent(parms)}`));
+        },
+        locator: () => ({ click: async () => { button = "导出数据"; emit(download); } }),
+      }),
+    },
+    waitForResponse: (match: (value: unknown) => boolean) => wait((value) => value !== download && match(value)),
+    waitForEvent: () => wait((value) => value === download),
+  };
+  return { page: page as never, log };
+}
+
+test("导出按钮流程：先丢弃遗留下载，任务日期不符即拒绝，失败后原始文件目录不留", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "jd-cs-raw-"));
+  const rawDir = path.join(root, ".raw");
+  const run = (fake: ReturnType<typeof fakeOrdersPage>) =>
+    withJdCsRawDir(rawDir, () => exportJdCsOrders(fake.page, { ranges: [range], rawDir }));
+  try {
+    const wrong = fakeOrdersPage({ leftover: true, taskDate: "2026-12-01", file: new Uint8Array() });
+    await assert.rejects(run(wrong), /^Error: JD_CS_MANAGER_EXPORT_RANGE_MISMATCH$/);
+    assert.deepEqual(wrong.log, ["discard", "export"]);
+    const broken = fakeOrdersPage({ leftover: false, file: new TextEncoder().encode(HIDDEN) });
+    await assert.rejects(run(broken), /^Error: JD_CS_MANAGER_EXPORT_FILE_INVALID$/);
+    assert.deepEqual(broken.log, ["export", "save", "discard"]);
+    await assert.rejects(stat(rawDir), { code: "ENOENT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("jd_rank_locate：SKU×关键词行键，排名/曝光占比为小数，人气区间只留文字", async () => {

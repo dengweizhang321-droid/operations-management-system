@@ -9,7 +9,7 @@ export type ChainSourceResult = {
   businessState: string;
   batchId: string | null;
   reusedBatchId: string | null;
-  /** The runner's reported stage, e.g. "not_ready" when JD had not published the day yet, "throttled" when it refused the requests. */
+  /** The runner's reported stage, e.g. "not_ready" when JD had not published the day yet, "throttled" when it refused the requests, "no_permission" when the account lacks the permission. */
   evidenceSource?: string;
   errorClass: string;
 };

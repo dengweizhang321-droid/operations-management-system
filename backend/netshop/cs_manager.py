@@ -191,7 +191,15 @@ def _order_summary(qs, *, paid: bool) -> dict[str, object]:
         "amountCents": _sum_metric(qs, "amountCents"),
     }
     if paid:
-        summary["paidAmountCents"] = _sum_metric(qs, "paidAmountCents")
+        # Exported 推荐 orders carry no 实付, and a partial sum would look complete.
+        # An empty cell is stored as JSON null (SQLite would even count its text), so test the key itself.
+        lacking = Q(metrics_json__paidAmountCents=None) | Q(metrics_json__paidAmountCents__isnull=True)
+        totals = qs.aggregate(
+            lacking=Count("pk", filter=lacking),
+            total=Sum(Cast(KeyTextTransform("paidAmountCents", "metrics_json"), FloatField())),
+        )
+        complete = totals["total"] is not None and totals["lacking"] == 0
+        summary["paidAmountCents"] = int(round(totals["total"])) if complete else None
     return summary
 
 

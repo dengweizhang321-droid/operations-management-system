@@ -122,6 +122,14 @@ class CsManagerTests(Fixture):
         flagged = {item["orderId"]: item["alsoInOther"] for item in data["orders"]["items"]}
         self.assertEqual(flagged, {"O1": False, "O2": True})
 
+    def test_paid_amount_is_withheld_when_any_recommended_row_lacks_it(self):
+        self.recommended("2026-12-19", "O1", "S1", 10_000)
+        self.row("jd_cs_recommended_orders", "cs_recommended_order_daily", "2026-12-20", code="O2", sku="S1",
+                 metrics={"quantity": 1, "amountCents": 5_000, "paidAmountCents": None}, raw={"客服账号": "客服甲"})
+        recommended = cs_manager.read_cs_manager(self.spec())["promotedVsRecommended"]["recommended"]
+        self.assertEqual(recommended["amountCents"], 15_000)
+        self.assertIsNone(recommended["paidAmountCents"])
+
     def test_recommended_ratio_uses_summary_row_customers(self):
         self.total_row("2026-12-20", recommendCustomers=40, recommendOrderCustomers=10, recommendOrders=11, recommendAmountCents=9_000)
         data = cs_manager.read_cs_manager(self.spec())

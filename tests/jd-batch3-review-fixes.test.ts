@@ -21,6 +21,7 @@ test("客服管家先导入两张订单表，接待数据（覆盖判断依据�
 test("自动化中心：报 not_ready 的来源显示为京东尚未出数，其余按业务状态显示", async () => {
   const { sourceResultStateLabel } = await import("../lib/imports/autoimport-presentation");
   assert.equal(sourceResultStateLabel("verified", "not_ready"), "京东尚未出数（次日补采）");
+  assert.equal(sourceResultStateLabel("verified", "no_permission"), "子账号无权限（需主账号开通）");
   assert.equal(sourceResultStateLabel("verified", "rank_locate"), "已验真");
   assert.equal(sourceResultStateLabel(undefined, undefined), "未开始");
 });

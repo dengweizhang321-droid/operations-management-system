@@ -1101,7 +1101,7 @@ test("京东商品自动导入（第三批修正）：商智还没出昨天的�
   }
 });
 
-test("京东商品自动导入（第三批修正）：cs_manager 历史补采每次只取最近 3 个缺口日", async () => {
+test("京东商品自动导入（第三批修正）：cs_manager 历史补采每次只取最近 7 个缺口日", async () => {
   const h = harness();
   const calls: Array<readonly string[]> = [];
   let reads = 0;
@@ -1111,7 +1111,7 @@ test("京东商品自动导入（第三批修正）：cs_manager 历史补采每
       reads += 1;
       const expected = allDates(options.startDate, options.endDate);
       const missing = expected.slice(0, -1);
-      return { coveredDates: expected.filter((date) => !missing.includes(date)), missingDates: reads === 1 ? missing : missing.slice(0, -3) };
+      return { coveredDates: expected.filter((date) => !missing.includes(date)), missingDates: reads === 1 ? missing : missing.slice(0, -7) };
     }) as never,
     runCsManager: (async (options: { dates: readonly string[] }) => {
       calls.push(options.dates);
@@ -1119,7 +1119,7 @@ test("京东商品自动导入（第三批修正）：cs_manager 历史补采每
     }) as never,
   });
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0], ["2026-12-17", "2026-12-18", "2026-12-19"]);
+  assert.deepEqual(calls[0], ["2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19"]);
 });
 
 test("京东商品自动导入：cs_manager 历史补采成功一次即当天收尾，仍如实上报剩余缺口", async () => {
@@ -1161,6 +1161,25 @@ test("京东商品自动导入：cs_manager 遇 403/429 当天不再请求，且
       assert.equal(other?.status, "imported");
       assert.equal(result.outcome, "finished");
     }
+  }
+});
+
+test("京东商品自动导入：cs_manager 子账号无订单权限时当天收尾，不算需要人工，不拖住其他来源", async () => {
+  for (const scope of ["daily", "history"] as const) {
+    const h = harness();
+    const rank = gapCoverage();
+    const result = await runJdProductsAutoimportTask(task({ sources: ["cs_manager", "rank_locate"], scope }), {
+      root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+      readCsManagerCoverage: (async () => ({ coveredDates: [], missingDates: ["2026-12-18", "2026-12-19", "2026-12-20"] })) as never,
+      runCsManager: (async () => { throw new Error("JD_CS_MANAGER_ORDERS_NO_PERMISSION: 子账号没有权限"); }) as never,
+      readShopInsightCoverage: rank.read as never,
+      runShopInsight: (async () => { rank.state.exported = true; return { status: "imported", batchId: "batch-rank", rowCount: 5 }; }) as never,
+    });
+    const [cs, other] = sourceEvents(h);
+    assert.deepEqual([cs?.status, cs?.stage, cs?.errorClass], ["duplicate", "no_permission", "JD_PRODUCTS_CS_MANAGER_ORDERS_NO_PERMISSION"], scope);
+    assert.deepEqual(cs?.historyMissingDates, scope === "daily" ? [] : ["2026-12-18", "2026-12-19"]);
+    assert.equal(other?.status, "imported");
+    assert.equal(result.outcome, "finished");
   }
 });
 

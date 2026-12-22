@@ -97,11 +97,11 @@ HISTORY_TRIGGER = "backfill"
 TASK_TRIGGERS = ("schedule", HISTORY_TRIGGER)
 HISTORY_MAX_DATES = 90
 # Runner stages that end a source's backfill for the day with days still missing:
-# 客服管家's one successful round per store and day or a platform rate limit
-# (jd-products-runner.ts), and only old days left that the platform did not give
+# 客服管家's one successful round per store and day, a platform rate limit or a
+# missing account permission (jd-products-runner.ts), and only old days left that the platform did not give
 # (jd-products-runner.ts, tmall-daily-runner.ts). Tomorrow's own task lists the
 # remaining days again.
-CLOSED_FOR_TODAY_STAGES = frozenset({"history_daily_quota", "throttled", "old_days_unavailable"})
+CLOSED_FOR_TODAY_STAGES = frozenset({"history_daily_quota", "throttled", "no_permission", "old_days_unavailable"})
 
 # 并行调度 反审 可选3 (方案.md tmall-daily-task-queue-20261205 §3): first signed
 # int64 from sha256("teruisi:autoimport-tick-and-claim:v1"), the same stable-

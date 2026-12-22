@@ -702,6 +702,7 @@ async function runShopInsightSource(
  * (autoimport.py CLOSED_FOR_TODAY_STAGES) and the page labels use the same names. */
 const HISTORY_DAILY_QUOTA_STAGE = "history_daily_quota";
 const THROTTLED_STAGE = "throttled";
+const NO_PERMISSION_STAGE = "no_permission";
 const OLD_DAYS_UNAVAILABLE_STAGE = "old_days_unavailable";
 
 type GapFillLimits = {
@@ -710,6 +711,9 @@ type GapFillLimits = {
   historyOncePerDay?: boolean;
   /** Matches the platform's own rate-limit answer: no further request today. */
   throttled?: RegExp;
+  /** Matches a missing account permission: only the shop's main account can grant it, so retrying
+   * today is pointless and it is not a login problem. */
+  noPermission?: RegExp;
 };
 
 /** The day-gap loop shared by the daily 商智/客服 sources: read the 90-day coverage, fetch yesterday
@@ -764,11 +768,12 @@ async function runGapFilledSource(
       return { status: "duplicate", stage: "not_ready", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
     }
     if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
-    if (limits.throttled?.test(msg)) {
-      // Closed for today without data; the code stays in the attempt record. A throttled daily task
+    const closedStage = limits.throttled?.test(msg) ? THROTTLED_STAGE : limits.noPermission?.test(msg) ? NO_PERMISSION_STAGE : null;
+    if (closedStage) {
+      // Closed for today without data; the code stays in the attempt record. Such a daily task
       // lists no older days, so today's backfill leaves this source out; tomorrow's task lists them again.
       return {
-        status: "duplicate", stage: THROTTLED_STAGE, errorClass: failureCode("JD_PRODUCTS", failureStep, msg), rowCount: 0,
+        status: "duplicate", stage: closedStage, errorClass: failureCode("JD_PRODUCTS", failureStep, msg), rowCount: 0,
         historyMissingDates: scope === "history" ? olderThanYesterday(missingDates) : [],
       };
     }
@@ -789,7 +794,7 @@ async function runGapFilledSource(
   }
 }
 
-export const CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT = 3;
+export const CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT = 7;
 
 async function runCsManagerSource(
   options: RunnerDependencies,
@@ -808,12 +813,13 @@ async function runCsManagerSource(
     (dates) => (options.runCsManager ?? runJdCsManagerExportAndImport)({
       store, dates, baseUrl, request: options.request ?? fetch, noZeroBefore: jdDailyGapWindow(now).startDate,
     }),
-    // Each day costs two api.m.jd.com order-list calls. Hourly rounds of 3 days got two stores
-    // refused (403) after the third round on 2026-12-22, so a store backfills once a day.
+    // One export covers the whole round. Still one backfill per store and day, out of caution: JD
+    // has refused these pages before.
     {
       historyDaysPerAttempt: CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT,
       historyOncePerDay: true,
       throttled: /\bJD_CS_MANAGER_[A-Z]+_HTTP_(?:403|429)\b/,
+      noPermission: /\bJD_CS_MANAGER_ORDERS_NO_PERMISSION\b/,
     },
   );
 }

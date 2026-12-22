@@ -56,6 +56,7 @@ export const BUSINESS_STATE_LABELS: Record<string, string> = {
 export function sourceResultStateLabel(businessState: string | undefined, evidenceSource?: string) {
   if (evidenceSource === "not_ready") return "京东尚未出数（次日补采）";
   if (evidenceSource === "throttled") return "京东限流（次日补采）";
+  if (evidenceSource === "no_permission") return "子账号无权限（需主账号开通）";
   if (evidenceSource === "history_daily_quota") return "今日已补（余下次日再补）";
   if (evidenceSource === "old_days_unavailable") return "更早日期未取到（次日再试）";
   return BUSINESS_STATE_LABELS[businessState || "not_started"] || businessState || "未开始";

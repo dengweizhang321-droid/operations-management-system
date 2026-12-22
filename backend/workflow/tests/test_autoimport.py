@@ -1464,6 +1464,7 @@ class HistoryBackfillTests(TestCase):
         for stage, status, error in (
             ("history_daily_quota", "imported", None),
             ("throttled", "duplicate", "JD_PRODUCTS_CS_MANAGER_PROMOTED_HTTP_403"),
+            ("no_permission", "duplicate", "JD_PRODUCTS_CS_MANAGER_ORDERS_NO_PERMISSION"),
             ("old_days_unavailable", "duplicate", "TMALL_DAILY_PLAN_UNCLASSIFIED"),
         ):
             with self.subTest(stage=stage):
