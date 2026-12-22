@@ -50,10 +50,13 @@ export const BUSINESS_STATE_LABELS: Record<string, string> = {
   unknown: "未知",
 };
 
-/** Label for one source's result. A source that reported stage "not_ready" counts as done for the
- * day (JD had not published that date yet; a later backfill fetches it), so it must not read as 已验真. */
+/** Label for one source's result. These stages count as done for the day although days are still
+ * missing (not published yet, refused by JD, or the daily backfill round is used up), so they must
+ * not read as 已验真; a later backfill fetches the rest. */
 export function sourceResultStateLabel(businessState: string | undefined, evidenceSource?: string) {
   if (evidenceSource === "not_ready") return "京东尚未出数（次日补采）";
+  if (evidenceSource === "throttled") return "京东限流（次日补采）";
+  if (evidenceSource === "history_daily_quota") return "今日已补（余下次日再补）";
   return BUSINESS_STATE_LABELS[businessState || "not_started"] || businessState || "未开始";
 }
 

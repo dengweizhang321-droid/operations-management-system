@@ -1120,3 +1120,45 @@ test("京东商品自动导入（第三批修正）：cs_manager 历史补采每
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], ["2026-12-17", "2026-12-18", "2026-12-19"]);
 });
+
+test("京东商品自动导入：cs_manager 历史补采成功一次即当天收尾，仍如实上报剩余缺口", async () => {
+  const h = harness();
+  let reads = 0;
+  const result = await runJdProductsAutoimportTask(task({ sources: ["cs_manager"], scope: "history" }), {
+    root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+    readCsManagerCoverage: (async () => {
+      reads += 1;
+      const missing = ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19"];
+      return { coveredDates: [], missingDates: reads === 1 ? missing : missing.slice(0, 2) };
+    }) as never,
+    runCsManager: (async () => ({ status: "imported", batchId: "batch-cs", rowCount: 9, batches: [] })) as never,
+  });
+  const event = sourceEvents(h)[0];
+  assert.deepEqual([event?.status, event?.stage, event?.historyMissingDates], ["imported", "history_daily_quota", ["2026-12-15", "2026-12-16"]]);
+  assert.equal(result.outcome, "finished");
+});
+
+test("京东商品自动导入：cs_manager 遇 403/429 当天不再请求，且不拖住其他来源", async () => {
+  for (const [message, code] of [
+    ["JD_CS_MANAGER_PROMOTED_HTTP_403", "JD_PRODUCTS_CS_MANAGER_PROMOTED_HTTP_403"],
+    ["JD_CS_MANAGER_RECOMMENDED_HTTP_429", "JD_PRODUCTS_CS_MANAGER_RECOMMENDED_HTTP_429"],
+  ] as const) {
+    for (const scope of ["daily", "history"] as const) {
+      const h = harness();
+      const rank = gapCoverage();
+      const result = await runJdProductsAutoimportTask(task({ sources: ["cs_manager", "rank_locate"], scope }), {
+        root: process.cwd(), store: store(), report: h.report, heartbeat: h.heartbeat, now: batch3Now,
+        readCsManagerCoverage: (async () => ({ coveredDates: [], missingDates: ["2026-12-18", "2026-12-19", "2026-12-20"] })) as never,
+        runCsManager: (async () => { throw new Error(message); }) as never,
+        readShopInsightCoverage: rank.read as never,
+        runShopInsight: (async () => { rank.state.exported = true; return { status: "imported", batchId: "batch-rank", rowCount: 5 }; }) as never,
+      });
+      const [cs, other] = sourceEvents(h);
+      assert.deepEqual([cs?.status, cs?.stage, cs?.errorClass], ["duplicate", "throttled", code], scope);
+      // The daily task lists no older days, so no backfill of this source is created today.
+      assert.deepEqual(cs?.historyMissingDates, scope === "daily" ? [] : ["2026-12-18", "2026-12-19"]);
+      assert.equal(other?.status, "imported");
+      assert.equal(result.outcome, "finished");
+    }
+  }
+});

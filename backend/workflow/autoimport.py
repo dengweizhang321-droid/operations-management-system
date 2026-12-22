@@ -96,6 +96,10 @@ ABANDON_RETRY_DELAY = timedelta(minutes=5)
 HISTORY_TRIGGER = "backfill"
 TASK_TRIGGERS = ("schedule", HISTORY_TRIGGER)
 HISTORY_MAX_DATES = 45
+# Runner stages that end a source's backfill for the day with days still missing
+# (jd-products-runner.ts, 客服管家): one successful round per store and day, or a
+# platform rate limit. Tomorrow's own task lists the remaining days again.
+CLOSED_FOR_TODAY_STAGES = frozenset({"history_daily_quota", "throttled"})
 
 # 并行调度 反审 可选3 (方案.md tmall-daily-task-queue-20261205 §3): first signed
 # int64 from sha256("teruisi:autoimport-tick-and-claim:v1"), the same stable-
@@ -1091,7 +1095,8 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
             raise WorkflowApiError("来源结果行不存在；claim 授予的来源范围已变化", code="conflict", status=409) from error
         # During a rolling release an older scheduler may omit the scope header, so a
         # backfill runs as a daily task and reports yesterday-only completeness.
-        if run.trigger_source == HISTORY_TRIGGER and status in {"imported", "duplicate"} and history_missing_dates:
+        if (run.trigger_source == HISTORY_TRIGGER and status in {"imported", "duplicate"} and history_missing_dates
+                and stage not in CLOSED_FOR_TODAY_STAGES):
             status = "partial"
         # Every attempt keeps its own codes: sourceErrors below only holds the latest
         # per source, so an earlier cause would be lost with the next retry.
@@ -1143,7 +1148,7 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
             plan_summary_updates = {**plan_summary_updates, "sourceErrors": {**(run.plan_summary.get("sourceErrors") or {}), source: error_class[:120]}}
         elif succeeded_status and source in (run.plan_summary.get("sourceErrors") or {}):
             # Solved by this attempt; the earlier code stays in attemptErrors.
-            plan_summary_updates = {"sourceErrors": {key: value for key, value in run.plan_summary["sourceErrors"].items() if key != source}}
+            plan_summary_updates = {**plan_summary_updates, "sourceErrors": {key: value for key, value in run.plan_summary["sourceErrors"].items() if key != source}}
         if success_date_count is not None or failed_date_count is not None or batch_ids is not None:
             plan_summary_updates = {**plan_summary_updates, "dailyGap": {
                 "successDateCount": success_date_count, "failedDateCount": failed_date_count, "batchIds": batch_ids,

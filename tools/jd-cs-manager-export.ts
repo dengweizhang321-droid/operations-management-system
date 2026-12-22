@@ -39,10 +39,10 @@ const DIM_PAGE_SIZE = 100;
 const ORDER_PAGE_SIZE = 50;
 const MAX_PAGES = 100;
 /** Probed 2026-12-21: after a few back-to-back calls the api.m.jd.com order lists answered 403
- * while kf.jd.com kept working, so gateway calls are spaced 4 s apart and a 403/429 is retried once. */
+ * while kf.jd.com kept working, so gateway calls are spaced 4 s apart. A 403/429 is never repeated:
+ * the runner closes this source for the day. */
 const FORM_CALL_GAP_MS = 800;
 const GATEWAY_CALL_GAP_MS = 4_000;
-const THROTTLE_BACKOFF_MS = 20_000;
 
 export const JD_CS_RECEPTION_HEADERS = [
   "日期", "行类型", "客服账号", "咨询量", "接待量", "售前接待人数", "促成下单人数", "促成下单订单数",
@@ -225,18 +225,14 @@ async function callInPage(
   ));
 }
 
-/** One call, retried once after a pause when JD answers 403/429 (rate limit), then spaced from the next call. */
+/** One call, then spaced from the next call. */
 async function pacedCall(
   page: import("playwright-core").Page,
   kind: "form" | "gateway",
   url: string,
   payload: string,
 ): Promise<CallResult> {
-  let result = await callInPage(page, kind, url, payload);
-  if (result.status === 403 || result.status === 429) {
-    await page.waitForTimeout(THROTTLE_BACKOFF_MS);
-    result = await callInPage(page, kind, url, payload);
-  }
+  const result = await callInPage(page, kind, url, payload);
   await page.waitForTimeout(kind === "gateway" ? GATEWAY_CALL_GAP_MS : FORM_CALL_GAP_MS);
   return result;
 }

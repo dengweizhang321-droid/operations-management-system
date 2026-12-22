@@ -1460,6 +1460,27 @@ class HistoryBackfillTests(TestCase):
         self.assertEqual(reported["status"], "partial")
         self.assertEqual(AutomationModuleResult.objects.get(logical_run_id=task["logicalRunId"], dataset="sku_daily").business_state, "partial")
 
+    def test_backfill_closed_for_today_keeps_its_gap_and_is_not_retried(self):
+        for stage, status, error in (
+            ("history_daily_quota", "imported", None),
+            ("throttled", "duplicate", "JD_PRODUCTS_CS_MANAGER_PROMOTED_HTTP_403"),
+        ):
+            with self.subTest(stage=stage):
+                AutomationLogicalRun.objects.all().delete()
+                self.finish_daily(self.OLD_DAYS)
+                self.claim(10, 6)
+                task = self.claim(11, 10)
+                with _rules_file(self.RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 20)):
+                    autoimport.report_source(task["logicalRunId"], task["attemptId"], {
+                        "kind": "source", "source": "sku_daily", "status": status, "stage": stage,
+                        "historyMissingDates": ["2026-11-28"], **({"errorClass": error} if error else {})})
+                    autoimport.report_final(task["logicalRunId"], task["attemptId"], {"kind": "final", "outcome": "finished"})
+                run = self.history()
+                self.assertEqual((run.overall_status, run.plan_summary["finalOutcome"]), ("finished", "finished"))
+                self.assertEqual(run.plan_summary["historyGap"], {"sku_daily": ["2026-11-28"]})
+                self.assertEqual([item["errorClass"] for item in run.plan_summary.get("attemptErrors", [])], [error] if error else [])
+                self.assertIsNone(self.claim(14, 0))
+
     def test_backfill_cannot_be_requeued_after_the_cutoff(self):
         self.finish_daily(self.OLD_DAYS)
         self.claim(10, 6)

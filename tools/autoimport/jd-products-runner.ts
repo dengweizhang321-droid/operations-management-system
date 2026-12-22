@@ -682,6 +682,19 @@ async function runShopInsightSource(
   }
 }
 
+/** Stages that close a source for the day although days are still missing; the backend
+ * (autoimport.py CLOSED_FOR_TODAY_STAGES) and the page labels use the same names. */
+const HISTORY_DAILY_QUOTA_STAGE = "history_daily_quota";
+const THROTTLED_STAGE = "throttled";
+
+type GapFillLimits = {
+  historyDaysPerAttempt?: number;
+  /** One successful backfill per store and day; the remaining days wait for tomorrow. */
+  historyOncePerDay?: boolean;
+  /** Matches the platform's own rate-limit answer: no further request today. */
+  throttled?: RegExp;
+};
+
 /** The day-gap loop shared by the daily 商智/客服 sources: read the 45-day coverage, fetch yesterday
  * (daily) or the latest 7 gap days (history), read the coverage again. Same contract as
  * `runShopInsightSource`, which keeps its own copy because it predates this helper. */
@@ -694,7 +707,7 @@ async function runGapFilledSource(
   attemptHasProgress: () => boolean,
   readMissing: (window: { startDate: string; endDate: string }) => Promise<string[]>,
   runExport: (dates: string[]) => Promise<{ status: "imported" | "duplicate"; batchId: string; rowCount: number }>,
-  historyDaysPerAttempt = 7,
+  limits: GapFillLimits = {},
 ): Promise<SourceOutcome> {
   const window = jdDailyGapWindow(now);
   const yesterday = window.endDate;
@@ -705,7 +718,7 @@ async function runGapFilledSource(
   } catch {
     return { status: "failed", stage, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
   }
-  const wantedDates = scope === "history" ? missingDates.slice(-historyDaysPerAttempt) : missingDates.filter((d) => d === yesterday);
+  const wantedDates = scope === "history" ? missingDates.slice(-(limits.historyDaysPerAttempt ?? 7)) : missingDates.filter((d) => d === yesterday);
   if (wantedDates.length === 0) {
     return { status: "duplicate", stage: "no_gap", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
   }
@@ -718,6 +731,9 @@ async function runGapFilledSource(
       /* keep computed remaining */
     }
     const stillMissingOlder = olderThanYesterday(remaining);
+    if (scope === "history" && limits.historyOncePerDay && remaining.length > 0) {
+      return { status: res.status, stage: HISTORY_DAILY_QUOTA_STAGE, rowCount: res.rowCount, batchId: res.batchId, historyMissingDates: stillMissingOlder };
+    }
     if (scope === "history" && remaining.length > 0 && remaining.length < missingDates.length) {
       return { status: "partial", stage, rowCount: res.rowCount, batchId: res.batchId, historyMissingDates: stillMissingOlder };
     }
@@ -731,6 +747,14 @@ async function runGapFilledSource(
       return { status: "duplicate", stage: "not_ready", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
     }
     if (stderrIndicatesLockBusy(msg) && !attemptHasProgress()) throw new LockBusyAbandon();
+    if (limits.throttled?.test(msg)) {
+      // Closed for today without data; the code stays in the attempt record. A throttled daily task
+      // lists no older days, so today's backfill leaves this source out; tomorrow's task lists them again.
+      return {
+        status: "duplicate", stage: THROTTLED_STAGE, errorClass: failureCode("JD_PRODUCTS", failureStep, msg), rowCount: 0,
+        historyMissingDates: scope === "history" ? olderThanYesterday(missingDates) : [],
+      };
+    }
     const needsHuman = stderrNeedsHuman(msg) || /LOGIN_REQUIRED|IDENTITY_MISMATCH/i.test(msg);
     return {
       status: "failed",
@@ -761,9 +785,13 @@ async function runCsManagerSource(
     (dates) => (options.runCsManager ?? runJdCsManagerExportAndImport)({
       store, dates, baseUrl, request: options.request ?? fetch,
     }),
-    // Each day costs two api.m.jd.com order-list calls, which JD throttles (403) under bursts:
-    // backfill 3 days per attempt so one attempt sends about six of them.
-    CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT,
+    // Each day costs two api.m.jd.com order-list calls. Hourly rounds of 3 days got two stores
+    // refused (403) after the third round on 2026-12-22, so a store backfills once a day.
+    {
+      historyDaysPerAttempt: CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT,
+      historyOncePerDay: true,
+      throttled: /\bJD_CS_MANAGER_[A-Z]+_HTTP_(?:403|429)\b/,
+    },
   );
 }
 
