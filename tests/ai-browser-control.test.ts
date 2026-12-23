@@ -95,3 +95,12 @@ test("the switch is reset wherever the web switch is", async () => {
   assert.equal(count("setNetworkEnabled(false)"), 5);
   assert.equal(count("setNetworkEnabled(false); setImageGenEnabled(false); setBrowserEnabled(false);"), 5);
 });
+
+test("the AI browser card leads the management page and has its own quick entry", async () => {
+  const view = await readFile(new URL("../app/ai-module-view.tsx", import.meta.url), "utf8");
+  const panel = view.slice(view.indexOf('id="ai-panel-management"'));
+  // Its own Suspense closes before the slow management page starts.
+  assert.match(panel, /<Suspense[^\n]*>\s*<AiBrowserSettingsView \/>\s*<\/Suspense>\s*<Suspense[^\n]*>\s*<AiAssistantView [^\n]*workspace="management"/);
+  assert.equal(view.split("<AiBrowserSettingsView />").length - 1, 1);
+  assert.match(view, /\{ id: "ai-browser", [^\n]*zone: "AI 管理", view: "management", adminOnly: true,[^\n]*\n\s*\{ id: "management",/);
+});

@@ -74,6 +74,7 @@ const QUICK_FEATURES: readonly QuickFeatureEntry[] = [
   { id: "knowledge-rag", title: "产品知识库（参数表 / 说明书 RAG）", zone: "口径与知识", view: "configuration", subTab: "knowledge", adminOnly: true, keywords: "产品知识库 rag 向量 参数表 说明书 售后问答 召回" },
   { id: "global-prompt", title: "全局提示词（角色与回答风格）", zone: "口径与知识", view: "configuration", subTab: "global", adminOnly: true, keywords: "全局提示词 system prompt 角色 语气 小特" },
   { id: "codex-guidance", title: "Codex 智能体独立指令与预算仿真", zone: "口径与知识", view: "configuration", subTab: "codex", adminOnly: true, keywords: "codex 智能体 指令 试点 预算 token 规则v2" },
+  { id: "ai-browser", title: "AI 浏览器（启用 / 停用 / 登录网站）", zone: "AI 管理", view: "management", adminOnly: true, keywords: "浏览器 网页 登录网站 启用 停用 专用浏览器 本轮浏览器" },
   { id: "management", title: "AI 管理（模型 / 费用 / 渠道 / 生图模型 / 联网搜索）", zone: "AI 管理", view: "management", adminOnly: true, keywords: "模型 api key 密钥 默认模型 费用 账单 token 生图模型 渠道 webhook 钉钉机器人 企业微信 联网搜索 bocha tavily 中央工具" },
 ];
 
@@ -316,11 +317,13 @@ export default function AiModuleView({
     </div> : <section className="panel" role="alert">口径与知识仅允许无数据范围限制的管理员访问。</section>)}
 
     {moduleView === "management" && canManage && <div id="ai-panel-management" role="tabpanel" aria-labelledby="ai-tab-management" tabIndex={0}>
+      <Suspense fallback={<AiViewLoading label="AI 浏览器设置" />}>
+        <AiBrowserSettingsView />
+      </Suspense>
       <Suspense fallback={<AiViewLoading label={aiViewLabels.management} />}>
         <AiAssistantView currentUser={currentUser} workspace="management" />
         <AiSpaceManagementView currentUser={currentUser} />
         <AiNetworkToolsSettingsView />
-        <AiBrowserSettingsView />
       </Suspense>
     </div>}
 

@@ -301,6 +301,7 @@
 .cx-outcome strong { color:var(--color-brand,#126e60); }
 .ai-workbench-feedback.ai-browser-banner { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; max-height:none; overflow:visible; overflow-wrap:anywhere; }
 .ai-browser-banner .secondary-button { flex-shrink:0; }
+.ai-browser-settings { margin-bottom:15px; }
 .ai-browser-actions { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
 .ai-browser-actions button:disabled { opacity:.48; cursor:not-allowed; }
 .ai-browser-scope { font-size:13px; line-height:1.8; }
