@@ -5,6 +5,7 @@ from django.db import migrations, models
 
 
 ROLE = "teruisi_inventory_reader"
+WRITER_ROLE = "teruisi_inventory_writer"
 TABLE = "inventory_bulk_holds"
 COLUMNS = (
     "id",
@@ -47,9 +48,77 @@ def revoke_reader(apps, schema_editor) -> None:
     _apply_reader_grant(schema_editor, "REVOKE SELECT ({columns}) ON {table} FROM {role}")
 
 
+def _qualified_seq(seq_name: str):
+    from psycopg import sql
+
+    if "." in seq_name:
+        schema, rel = seq_name.split(".", 1)
+        return sql.SQL("{}.{}").format(
+            sql.Identifier(schema.strip('"')),
+            sql.Identifier(rel.strip('"')),
+        )
+    return sql.Identifier(seq_name.strip('"'))
+
+
+def grant_writer(apps, schema_editor) -> None:
+    if schema_editor.connection.vendor != "postgresql":
+        return
+    from psycopg import sql
+
+    with schema_editor.connection.cursor() as cursor:
+        cursor.execute(sql.SQL("REVOKE ALL ON {} FROM PUBLIC").format(sql.Identifier(TABLE)))
+        cursor.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", [WRITER_ROLE])
+        if cursor.fetchone() is None:
+            return
+        cursor.execute(
+            sql.SQL("REVOKE ALL ON {} FROM {}").format(
+                sql.Identifier(TABLE), sql.Identifier(WRITER_ROLE)
+            )
+        )
+        cursor.execute(
+            sql.SQL("GRANT SELECT, INSERT, UPDATE ON {} TO {}").format(
+                sql.Identifier(TABLE), sql.Identifier(WRITER_ROLE)
+            )
+        )
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [TABLE])
+        seq_row = cursor.fetchone()
+        if seq_row and seq_row[0]:
+            seq_ident = _qualified_seq(str(seq_row[0]))
+            cursor.execute(sql.SQL("REVOKE ALL ON SEQUENCE {} FROM PUBLIC").format(seq_ident))
+            cursor.execute(
+                sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(
+                    seq_ident, sql.Identifier(WRITER_ROLE)
+                )
+            )
+
+
+def revoke_writer(apps, schema_editor) -> None:
+    if schema_editor.connection.vendor != "postgresql":
+        return
+    from psycopg import sql
+
+    with schema_editor.connection.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", [WRITER_ROLE])
+        if cursor.fetchone() is None:
+            return
+        cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", [TABLE])
+        seq_row = cursor.fetchone()
+        if seq_row and seq_row[0]:
+            cursor.execute(
+                sql.SQL("REVOKE ALL ON SEQUENCE {} FROM {}").format(
+                    _qualified_seq(str(seq_row[0])), sql.Identifier(WRITER_ROLE)
+                )
+            )
+        cursor.execute(
+            sql.SQL("REVOKE ALL ON {} FROM {}").format(
+                sql.Identifier(TABLE), sql.Identifier(WRITER_ROLE)
+            )
+        )
+
+
 class Migration(migrations.Migration):
     dependencies = [
-        ("inventory", "0018_guangdong_category_rules"),
+        ("inventory", "0019_jd_sku_mapping_reader_grants"),
     ]
 
     operations = [
@@ -94,4 +163,5 @@ class Migration(migrations.Migration):
             },
         ),
         migrations.RunPython(grant_reader, revoke_reader),
+        migrations.RunPython(grant_writer, revoke_writer),
     ]

@@ -642,9 +642,10 @@ class SummaryAndDispatchConfirmTests(TestCase):
         self.assertEqual(summary_resp.status_code, 200, summary_resp.content)
         self.assertTrue(summary_resp.json()["ok"])
 
-    def test_migration_0019_reader_grant_contract(self) -> None:
-        mig = importlib.import_module("inventory.migrations.0019_inventory_bulk_hold_and_locks")
+    def test_migration_0020_reader_and_writer_grant_contract(self) -> None:
+        mig = importlib.import_module("inventory.migrations.0020_inventory_bulk_hold_and_locks")
         self.assertEqual(mig.ROLE, "teruisi_inventory_reader")
+        self.assertEqual(mig.WRITER_ROLE, "teruisi_inventory_writer")
         self.assertEqual(mig.TABLE, "inventory_bulk_holds")
         self.assertEqual(
             set(mig.COLUMNS),
