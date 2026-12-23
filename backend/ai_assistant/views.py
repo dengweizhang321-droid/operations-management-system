@@ -245,6 +245,7 @@ def _dispatch(request, path=""):
             r"codex-guidance": {"GET", "POST"},
             r"prompt-settings": {"GET", "POST"},
             r"network-settings": {"GET", "PATCH"},
+            r"browser-settings": {"GET", "PATCH", "POST"},
             r"dingtalk-settings": {"GET", "PATCH"},
             r"dingtalk-schedules": {"GET", "POST"},
             r"customer-service-auto-analysis-settings": {"GET", "PATCH"},
@@ -357,7 +358,7 @@ def _dispatch(request, path=""):
                 principal, write=writer and not (model_admin_read or chat_status_read) and
                     root not in {"consumer", "artifacts", "reports"}
             )
-        if root in {"models", "model-costs", "channels", "codex-guidance", "prompt-settings", "network-settings", "dingtalk-settings", "dingtalk-schedules", "customer-service-auto-analysis-settings", "market-v2-cap-approvals"} or parts[:2] in [
+        if root in {"models", "model-costs", "channels", "codex-guidance", "prompt-settings", "network-settings", "browser-settings", "dingtalk-settings", "dingtalk-schedules", "customer-service-auto-analysis-settings", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
         ]:
@@ -726,6 +727,7 @@ def _dispatch(request, path=""):
             or root == "models"
             and payload.get("action") == "test"
             or root == "consumer"
+            or root == "browser-settings"
         )
         if payload.get("action") == "test" and (parts == ["space", "profiles"]
                 or parts == ["models"] and payload.get("testMode") == "structured_output"):
@@ -796,6 +798,10 @@ def read(parts, params, principal):
         from . import pi_network
         fields(params, set())
         return pi_network.read_search_settings(principal)
+    if root == "browser-settings":
+        from . import pi_browser
+        fields(params, set())
+        return pi_browser.read_settings(principal)
     if root == "dingtalk-schedules":
         fields(params, set())
         return dingtalk_schedules.listing(principal)
@@ -933,6 +939,10 @@ def mutate(parts, params, payload, principal, request_id, method):
         from . import pi_network
         fields(params, set())
         return pi_network.save_search_settings(payload, principal), 200
+    if root == "browser-settings":
+        from . import pi_browser
+        fields(params, set())
+        return pi_browser.update_settings(payload, principal, request_id, method)
     if root == "dingtalk-schedules":
         fields(params, set())
         return (dingtalk_schedules.run_now(payload, principal) if parts[1:] == ["run"] else dingtalk_schedules.save(payload, principal)), 200
@@ -1291,6 +1301,7 @@ _LIGHTWEIGHT_WRITE_ROOTS = frozenset({
     "codex-guidance",
     "prompt-settings",
     "network-settings",
+    "browser-settings",
     "dingtalk-settings",
     "dingtalk-schedules",
     "customer-service-auto-analysis-settings",

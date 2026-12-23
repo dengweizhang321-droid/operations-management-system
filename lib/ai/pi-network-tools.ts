@@ -5,7 +5,8 @@ import { RegistryToolError, type AiToolExecutionContext } from "@/lib/ai/tool-re
  * declaration. The real execution path never calls this: a Pi session's
  * model tool calls are dispatched entirely inside Django
  * (backend/ai_assistant/pi_gateway.py's `_tool()` dispatches
- * name in pi_network.TOOLS directly to pi_network.run_command, the same way
+ * name in pi_network.TOOLS directly to pi_network.run_command (and the browser_*
+ * tools in pi_browser.TOOLS to pi_browser.run_command), the same way
  * pi_native.TOOLS and pi_business.TOOLS already bypass this handler), and a
  * Codex session's MCP tools/call goes through pi_codex.mcp() the same way.
  * This exists only so lib/ai/tool-registry.ts stays the single declared
