@@ -6,6 +6,9 @@ import { requestJson, type JsonValue } from "@/lib/http/api-client";
 export type AiBrowserStatus = { configured: boolean; reachable: boolean; enabled: boolean; running: boolean; busy: boolean };
 export const AI_BROWSER_ENDPOINT = "/api/ai/browser-settings";
 export const AI_BROWSER_TIP = "本轮允许 AI 在专用浏览器里打开、阅读网页，不能点击和输入";
+const AUTO_TIP = "AI 需要时会自己打开网页，只能看，不能点击和输入。点一下可在本对话关闭";
+const OFF_TIP = "本对话不使用浏览器。点一下恢复自动";
+const FULL_AUTO_OFF_TIP = "全程自动授权的对话默认不用浏览器，避免网页内容影响自动操作。点一下只对下一条消息生效";
 const UNREACHABLE: AiBrowserStatus = { configured: false, reachable: false, enabled: false, running: false, busy: false };
 
 export const BROWSER_TOOL_LABELS: Record<string, string> = {
@@ -23,7 +26,28 @@ export function isBrowserNotice(data: Record<string, unknown>) {
   return NOTICE_CODES.includes(data.code as BrowserNoticeCode);
 }
 
-/** Why the "本轮浏览器" switch is unavailable; empty when it can be used. */
+/** The user's choice for this conversation; null = not chosen. */
+export type BrowserChoice = boolean | null;
+/** Automatic by default, except in a full-auto conversation: page content is untrusted and writes there are not confirmed. */
+export function browserWanted(choice: BrowserChoice, fullAuto: boolean) {
+  return choice ?? !fullAuto;
+}
+export function toggleBrowserChoice(choice: BrowserChoice, fullAuto: boolean): BrowserChoice {
+  if (browserWanted(choice, fullAuto)) return fullAuto ? null : false;
+  return fullAuto ? true : null;
+}
+/** "Off" lasts for the conversation; "on" set in a full-auto conversation covers one message. */
+export function browserChoiceAfterSend(choice: BrowserChoice): BrowserChoice {
+  return choice === false ? false : null;
+}
+export function browserSwitch({ choice, fullAuto, reason }: { choice: BrowserChoice; fullAuto: boolean; reason: string }) {
+  const on = !reason && browserWanted(choice, fullAuto);
+  if (reason) return { on, label: "浏览器", title: reason };
+  if (fullAuto) return { on, label: "本轮浏览器", title: on ? AI_BROWSER_TIP : FULL_AUTO_OFF_TIP };
+  return on ? { on, label: "浏览器：自动", title: AUTO_TIP } : { on, label: "浏览器：关", title: OFF_TIP };
+}
+
+/** Why the browser switch is unavailable; empty when it can be used. */
 export function browserSwitchReason({ planMode, shopSelected, status }: { planMode: boolean; shopSelected: boolean; status: AiBrowserStatus | null }) {
   if (planMode) return "计划模式不支持 AI 浏览器";
   if (shopSelected) return "限定单店铺的对话不支持 AI 浏览器";
@@ -33,13 +57,18 @@ export function browserSwitchReason({ planMode, shopSelected, status }: { planMo
   return "";
 }
 
-/** The `network` part of a send body. With `browser` off it is exactly the body sent before the switch existed. */
+/**
+ * The `network` part of a send body. With `browser` off it is exactly the body sent before the switch existed.
+ * `available` gates web search and images; `browser` has already passed its own checks.
+ */
 export function browserNetworkPayload({ available, search, image, imageProfileId, imageSize, browser }: {
   available: boolean; search: boolean; image: boolean; imageProfileId: string; imageSize: string; browser: boolean;
 }) {
-  return available && (search || image || browser)
-    ? { network: { search, fetch: search, image,
-        ...(image ? { imageProfileId, imageSize } : {}),
+  const web = available && search;
+  const picture = available && image;
+  return web || picture || browser
+    ? { network: { search: web, fetch: web, image: picture,
+        ...(picture ? { imageProfileId, imageSize } : {}),
         ...(browser ? { browser: true } : {}) } }
     : {};
 }
@@ -75,14 +104,15 @@ export function selectBrowserBanner(events: readonly BannerEvent[], operations: 
   return null;
 }
 
-export function browserBannerText(banner: BrowserBannerState) {
+export function browserBannerText(banner: BrowserBannerState, { choice, fullAuto }: { choice: BrowserChoice; fullAuto: boolean }) {
   if (banner.kind === "using") return "AI 正在使用浏览器。需要中止时点输入框右侧的停止按钮。";
   if (banner.kind === "browser_busy") return "浏览器正在被另一个对话使用";
   if (banner.kind === "browser_url_blocked") return "这个网址不允许 AI 打开";
   const site = banner.host ? `${banner.host} ` : "这个网站";
+  const reopen = fullAuto ? "发送前请重新打开“本轮浏览器”开关。" : choice === false ? "发送前请打开浏览器开关。" : "";
   return banner.kind === "browser_needs_login"
-    ? `${site}需要登录。请打开 AI 浏览器登录，完成后回到这里发“继续”。发送前请重新打开“本轮浏览器”开关。`
-    : `${site}要求验证。请打开 AI 浏览器完成验证，然后回到这里发“继续”。发送前请重新打开“本轮浏览器”开关。`;
+    ? `${site}需要登录。请打开 AI 浏览器登录，完成后回到这里发“继续”。${reopen}`
+    : `${site}要求验证。请打开 AI 浏览器完成验证，然后回到这里发“继续”。${reopen}`;
 }
 
 export async function fetchBrowserStatus(signal: AbortSignal): Promise<AiBrowserStatus> {
@@ -112,7 +142,7 @@ export function useAiBrowserStatus(active: boolean, refreshKey: string) {
 }
 
 /** Give each banner its own key so that progress and errors do not carry over. */
-export function AiBrowserBanner({ banner }: { banner: BrowserBannerState }) {
+export function AiBrowserBanner({ banner, choice, fullAuto }: { banner: BrowserBannerState; choice: BrowserChoice; fullAuto: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const controller = useRef<AbortController | null>(null);
@@ -133,7 +163,7 @@ export function AiBrowserBanner({ banner }: { banner: BrowserBannerState }) {
   }, [host]);
   const failed = banner.kind === "browser_busy" || banner.kind === "browser_url_blocked";
   return <div className={`ai-workbench-feedback ai-browser-banner${failed || error ? " is-error" : ""}`} role={error ? "alert" : "status"}>
-    <span>{browserBannerText(banner)}</span>
+    <span>{browserBannerText(banner, { choice, fullAuto })}</span>
     {(banner.kind === "browser_needs_login" || banner.kind === "browser_needs_verification") &&
       <button type="button" className="secondary-button" disabled={busy} onClick={() => void open()}>打开 AI 浏览器</button>}
     {error && <span>{error}</span>}

@@ -158,7 +158,7 @@
 以用户确认的 [对话页效果.html](对话页效果.html) 为准，文字照抄；演示控制条不进正式页面。
 
 - 新代码集中在 `app/ai-browser-control.tsx`（状态读取、提示条、工具中文名、管理卡片可另放 `app/ai-browser-settings-view.tsx`），`app/ai-pi-agent-view.tsx` 只接线。
-- **开关“本轮浏览器”**：在“本轮联网”之后，仅 `isNetworkAdmin` 显示，默认关闭；所有重置 `networkEnabled` 的地方一并重置。可用条件：`networkToolsAvailable` 且服务 `reachable && enabled`。不可用时禁用并在 `title` 写原因，且不发送授权。发送时只在开启且可用时加 `browser: true`；仅开浏览器时 `search/fetch/image` 均为 `false`；未开时请求体与现在完全相同。
+- **开关**（2026-12-23 按用户要求改为默认自动）：在“本轮联网”之后，仅 `isNetworkAdmin` 显示。普通对话默认自动，每条消息带上授权，由 AI 判断是否使用；用户点一下可关闭，对当前对话一直有效。`full_auto` 对话默认关闭，手动打开只对下一条消息有效。切换对话或新建对话恢复默认；首条消息创建会话时不得丢失用户在草稿里选的“关”。可用条件：`networkToolsAvailable` 且服务 `reachable && enabled`。不可用时禁用并在 `title` 写原因，且不发送授权。发送时只在需要且可用时加 `browser: true`；仅开浏览器时 `search/fetch/image` 均为 `false`；未开时请求体与现在完全相同。
 - **状态读取**：`GET /api/ai/browser-settings`，仅 `isNetworkAdmin` 且页面在用时读取；进入时、窗口重新获得焦点时、浏览器提示条出现时刷新，不做定时轮询。读取失败视为服务没有运行。迟到的响应不得覆盖新状态。
 - **提示条**（放在现有 `ai-workbench-feedback` 区域，Pi 与 Codex 共用）：
   - 最新操作仍在执行，且最后一个浏览器工具只有开始没有完成：显示正在使用。Pi 的工具名在 `data.name`，Codex 在 `data.name === "system_tool"` 时的 `data.tool`。

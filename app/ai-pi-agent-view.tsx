@@ -24,7 +24,7 @@ import { AiConversationComposer, useConversationNav, useConversationSurface } fr
 import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
-import { AI_BROWSER_TIP, AiBrowserBanner, BROWSER_TOOL_LABELS, browserNetworkPayload, browserSwitchReason, browserToolName, isBrowserNotice, selectBrowserBanner, useAiBrowserStatus } from "./ai-browser-control";
+import { AiBrowserBanner, BROWSER_TOOL_LABELS, browserChoiceAfterSend, browserNetworkPayload, browserSwitch, browserSwitchReason, browserToolName, isBrowserNotice, selectBrowserBanner, toggleBrowserChoice, useAiBrowserStatus, type BrowserChoice } from "./ai-browser-control";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
@@ -315,7 +315,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [updatingAuth, setUpdatingAuth] = useState(false);
   const [networkEnabled, setNetworkEnabled] = useState(false);
   const [imageGenEnabled, setImageGenEnabled] = useState(false);
-  const [browserEnabled, setBrowserEnabled] = useState(false);
+  const [browserChoice, setBrowserChoice] = useState<BrowserChoice>(null);
   const [imageProfileId, setImageProfileId] = useState("");
   const [imageSize, setImageSize] = useState<"1024x1024" | "1024x1536" | "1536x1024">("1024x1024");
   const [spaceProfiles, setSpaceProfiles] = useState<{ id: string; name: string; imageAdmissions?: { size: string }[] }[]>([]);
@@ -496,7 +496,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     pendingRef.current = items;
     setPending(items);
   }, [storageKey]);
-  const selectSession = useCallback((id: string) => {
+  // keepBrowserChoice: the draft became this session, so it is the same conversation.
+  const selectSession = useCallback((id: string, keepBrowserChoice = false) => {
     if (id === selectedRef.current) return;
     generation.current++;
     parametersRestoredRef.current = "";
@@ -513,7 +514,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     pendingStaged.current.clear();
     setStagedFiles([]);
     setFilePreviews({}); setPreviewImage(null);
-    setSessionId(id); setDraftFullAuto(false); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
+    setSessionId(id); setDraftFullAuto(false); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
+    if (!keepBrowserChoice) setBrowserChoice(null);
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
     const previousSummary = summaryDraft.current;
     summaryDraft.current = "";
@@ -575,7 +577,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       setModelId(current => catalog.models.some(item => item.id === current) ? current : parametersRestoredRef.current ? "" : catalog.models.find(item => item.isDefault)?.id ?? catalog.models[0]?.id ?? "");
       const createPending = pendingRef.current.find(item => item.kind === "create");
       const recovered = createPending && list.items.find(item => item.createClientRequestId === createPending.clientRequestId);
-      if (recovered) { persistPending(pendingRef.current.filter(item => item !== createPending)); if (!selectedRef.current) selectSession(recovered.id); }
+      if (recovered) { persistPending(pendingRef.current.filter(item => item !== createPending)); if (!selectedRef.current) selectSession(recovered.id, true); }
     }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [revision, listLimit, serverSearch, persistPending, selectSession]);
@@ -1004,7 +1006,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       const created = await mutate<{ session: PiSession }>("create", "sessions", { title, scope: piScopeFromDraft(scope, allowedScope), shopSelection, ...(newSessionEngine === "codex" ? { engine: newSessionEngine } : {}), ...(draftFullAuto && isNetworkAdmin && !shopSelection ? { executionAuthorization: "full_auto" } : {}) });
       if (!created) return;
       id = created.session.id;
-      selectSession(id);
+      selectSession(id, true);
       environmentRef.current = `${id}:${created.session.epoch}:${created.session.generation}`;
     }
     if (stagedFiles.length) {
@@ -1038,7 +1040,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (!detail) {
       const chosenThinking = draftThinking && curSupported.includes(draftThinking) ? draftThinking : "";
       const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
-      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserEnabled(false); }
+      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); }
       return;
     }
     const queueGuard = isCodexSession && detail.queuedFollowUp !== undefined ? { queueVersion: followUp?.version ?? null } : {};
@@ -1076,7 +1078,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         : undefined;
       const result = await mutate<{ queued?: boolean; replaced?: boolean; queuedFollowUp?: CodexFollowUp }>("message", `sessions/${encodeURIComponent(id)}/messages`, { ...queueGuard, message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
       if (result && selectedRef.current === id) {
-        setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserEnabled(false); setThinkingOverride(null);
+        setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null);
         // Suggestion item (2026-12-07 review): distinguishes a fresh queue
         // from one that overwrote an already-pending message.
         if (result.queuedFollowUp) setDetail(cur => cur && cur.session.id === id ? { ...cur, queuedFollowUp: result.queuedFollowUp } : cur);
@@ -1120,7 +1122,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         // mutate() owns busyRef for the send itself; release the poll lock first.
         busyRef.current = false;
         const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
-        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserEnabled(false); setThinkingOverride(null); }
+        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); }
       } finally { stopAndEditInFlight.current = false; busyRef.current = false; setBusy(false); }
       return;
     }
@@ -1138,7 +1140,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
       : undefined;
     const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
-    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserEnabled(false); setThinkingOverride(null); }
+    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); }
   };
   const performAbort = async () => {
     const codex = detail?.session.engine === "codex";
@@ -1469,10 +1471,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // toggles here is only the UX half; both are still enforced server-side
   // regardless of what this client sends.
   const networkToolsAvailable = isNetworkAdmin && effectivePerm !== "plan" && !detail?.session.shopSelection;
-  const browserReason = browserSwitchReason({ planMode: effectivePerm === "plan", shopSelected: !!detail?.session.shopSelection, status: browserStatus });
-  const browserOn = browserEnabled && !browserReason;
+  // A draft has no server mode yet and is always created in execute mode, whatever the
+  // permission picker's default shows; an existing session follows its own mode.
+  const browserReason = browserSwitchReason({ planMode: !!sessionId && effectivePerm === "plan", shopSelected: !!(shopSelection ?? detail?.session.shopSelection), status: browserStatus });
+  const browserButton = browserSwitch({ choice: browserChoice, fullAuto: isSessionFullAuto, reason: browserReason });
   const networkPayload = browserNetworkPayload({ available: networkToolsAvailable, search: networkEnabled, image: imageGenReady,
-    imageProfileId, imageSize, browser: browserOn });
+    imageProfileId, imageSize, browser: isNetworkAdmin && browserButton.on });
   const interrupted = detail?.operations.find(operation => operation.status === "unknown");
   const frozenErrorCode = interrupted?.errorCode;
   const failureEvent = interrupted && events.find(e => e.operationId === interrupted.id && e.type === "error" && e.data.code === frozenErrorCode);
@@ -1870,7 +1874,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {streamNotice}，已切换为定时刷新。<button type="button" className="ai-workbench-text" onClick={reconnect}>重试实时同步</button>
         </div>}
         {notice && <div className="ai-workbench-feedback" role="status">{notice}</div>}
-        {browserBanner && <AiBrowserBanner key={browserBannerKey} banner={browserBanner} />}
+        {browserBanner && <AiBrowserBanner key={browserBannerKey} banner={browserBanner} choice={browserChoice} fullAuto={isSessionFullAuto} />}
         {frozen && (
           detail?.session.retired ? (
             <div className="ai-workbench-feedback ai-pi-frozen-banner ai-pi-retired-banner" role="status">
@@ -2086,8 +2090,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${networkEnabled ? " is-active" : ""}`} title={networkToolsAvailable ? "本轮允许模型使用付费公网搜索与读取任意网页，内容不可信且不能覆盖系统数据" : "计划模式或限定单店铺环境不支持联网工具"} aria-pressed={networkEnabled} disabled={!writable || !networkToolsAvailable} onClick={() => setNetworkEnabled(value => !value)}>
                 <Icon name="search" /><span className="ai-composer-trigger-label">本轮联网</span>
               </button>}
-              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${browserOn ? " is-active" : ""}`} title={browserReason || AI_BROWSER_TIP} aria-pressed={browserOn} disabled={!writable || !!browserReason} onClick={() => setBrowserEnabled(value => !value)}>
-                <Icon name="globe" /><span className="ai-composer-trigger-label">本轮浏览器</span>
+              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${browserButton.on ? " is-active" : ""}`} title={browserButton.title} aria-pressed={browserButton.on} disabled={!writable || !!browserReason} onClick={() => setBrowserChoice(choice => toggleBrowserChoice(choice, isSessionFullAuto))}>
+                <Icon name="globe" /><span className="ai-composer-trigger-label">{browserButton.label}</span>
               </button>}
               {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable || !networkToolsAvailable} title={networkToolsAvailable ? "本轮允许模型调用图片生成，草稿需人工复核" : "计划模式或限定单店铺环境不支持生图工具"} align="right" active={imageGenEnabled}>
                 {() => <>

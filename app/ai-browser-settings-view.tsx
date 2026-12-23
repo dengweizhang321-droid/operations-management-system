@@ -79,7 +79,7 @@ export default function AiBrowserSettingsView() {
 
   return <section className="panel ai-admin-card ai-browser-settings" aria-label="AI 浏览器设置" aria-busy={busy}>
     <div className="section-header">
-      <div><h3>AI 浏览器</h3><p>智能体“本轮浏览器”使用的独立浏览器，只看不操作。</p></div>
+      <div><h3>AI 浏览器</h3><p>启用后，智能体需要时会自己打开网页查看，只看不操作。</p></div>
       <button type="button" className="secondary-button" onClick={() => void refresh()} disabled={busy}>刷新状态</button>
     </div>
     {error && <p role="alert">{error}</p>}
@@ -98,6 +98,7 @@ export default function AiBrowserSettingsView() {
         <li>不打开店铺后台、推广后台、吉客云、支付和网银。</li>
         <li>看不到你日常用的 Chrome，也看不到取数用的浏览器。</li>
         <li>遇到登录或验证，AI 停下来等你处理。</li>
+        <li>“全程自动授权”的对话默认不用浏览器，需要时在对话里手动打开。</li>
       </ul>
     </div>
   </section>;
