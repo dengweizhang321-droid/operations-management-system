@@ -27,7 +27,7 @@ import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
-export type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean };
+export type PiSession = { id: string; title: string; status: string; latestOperationStatus?: string; epoch: number; generation: number; scope?: PiScope; shopSelection?: PiShopSelection | null; activeOperationId?: string | null; createClientRequestId?: string; updatedAt: string; engine?: PiEngine; retired?: boolean; executionAuthorization?: "execute" | "full_auto" };
 export type PiOperation = { guidanceVersion?: number; deliveryStatus?: "file_failed" | "file_pending"; id: string; createdAt?: string; updatedAt?: string; clientRequestId?: string; status: string; kind: string; errorCode?: string; modelId?: string; modelVersion?: number; skills?: { id: string; version: string; packageVersion?: string; sha256: string }[]; skillsLoaded?: boolean; businessIntents?: { actionId: string; actionType: string; expiresAt?: string }[] };
 export type PiFile = { retryAttempt?: number; id: string; version?: number; parentId?: string | null; previewStatus?: string; previewMime?: string; previewSize?: number; previewSha256?: string; chunked?: boolean; validationStatus?: string; validationReason?: string; createdAt?: string; operationId?: string; clientRequestId?: string; fileName: string; mimeType: string; sizeBytes: number; sha256: string; direction: string; manifest?: unknown };
 export type PiEvent = { eventSeq: number; type: string; operationId: string; data: Record<string, unknown>; createdAt: string };
@@ -274,10 +274,11 @@ const AGENT_STARTER_CHIPS: { icon: AiIconName; label: string; prompt: string }[]
   { icon: "box", label: "排查广东仓缺货 SKU", prompt: "核对广东仓近 14 天动销与可售天数，列出紧急补货清单" },
   { icon: "chart", label: "诊断旗舰店推广投入", prompt: "针对京东重点旗舰店近 7 天推广花费与投产比做分 SKU 诊断" },
 ];
-type AgentPermissionChoice = "plan" | "execute";
+type AgentPermissionChoice = "plan" | "execute" | "full_auto";
 const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   plan: "先计划后执行",
   execute: "授权内自动执行",
+  full_auto: "全程自动授权",
 };
 
 export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[] } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
@@ -304,6 +305,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [businessActions, setBusinessActions] = useState<string[]>([]);
   const isNetworkAdmin = currentUser?.role === "admin" && !currentUser.scopeRestricted;
+  const [draftFullAuto, setDraftFullAuto] = useState(false);
+  const [updatingAuth, setUpdatingAuth] = useState(false);
   const [networkEnabled, setNetworkEnabled] = useState(false);
   const [imageGenEnabled, setImageGenEnabled] = useState(false);
   const [imageProfileId, setImageProfileId] = useState("");
@@ -500,7 +503,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     pendingStaged.current.clear();
     setStagedFiles([]);
     setFilePreviews({}); setPreviewImage(null);
-    setSessionId(id); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
+    setSessionId(id); setDraftFullAuto(false); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
     const previousSummary = summaryDraft.current;
     summaryDraft.current = "";
@@ -855,6 +858,37 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const result = await mutate<{ session: PiSession }>("create", "sessions", { ...(frozen ? {} : { scope: piScopeFromDraft(scope, allowedScope), shopSelection }), ...(engine === "codex" ? { engine } : {}), prewarm: true });
     if (result) { selectSession(result.session.id); }
   };
+  const setSessionExecutionAuthorization = async (nextMode: "execute" | "full_auto") => {
+    if (!isNetworkAdmin || detail?.session.shopSelection) return;
+    if (!detail || !sessionId) {
+      setDraftFullAuto(nextMode === "full_auto");
+      setNotice(nextMode === "full_auto"
+        ? "已为新会话开启「全程自动授权」：发送后本会话全程生效（底层事实数据仍永久只读）。"
+        : "已切回「授权内自动执行」默认安全档。");
+      return;
+    }
+    if (updatingAuth || !canWrite || frozen) return;
+    setUpdatingAuth(true);
+    setError("");
+    try {
+      const result = await piJson<{ session: PiSession }>(`sessions/${encodeURIComponent(sessionId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ executionAuthorization: nextMode }),
+      });
+      setSessions(items => items.map(item => item.id === sessionId ? { ...item, executionAuthorization: result.session.executionAuthorization } : item));
+      setDetail(current => current && current.session.id === sessionId
+        ? { ...current, session: { ...current.session, executionAuthorization: result.session.executionAuthorization } }
+        : current);
+      setNotice(result.session.executionAuthorization === "full_auto"
+        ? "已为当前会话开启「全程自动授权」：本会话后续轮次持续生效，免确认直通落库（底层事实数据永久只读）。"
+        : "当前会话已切回「授权内自动执行」：系统写操作将先生成待确认卡。");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "切换会话授权档位失败。");
+    } finally {
+      setUpdatingAuth(false);
+    }
+  };
   const renameSession = async (id: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed || !canWrite || busy) return;
@@ -957,7 +991,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (!sessionId) {
       if (staleSkillSelection) { setError("所选 Pi 技能包版本已变更或撤回，请移除旧选择或选择当前审核版本。"); return; }
       const title = Array.from(submitted).slice(0, 40).join("") || "新对话";
-      const created = await mutate<{ session: PiSession }>("create", "sessions", { title, scope: piScopeFromDraft(scope, allowedScope), shopSelection, ...(newSessionEngine === "codex" ? { engine: newSessionEngine } : {}) });
+      const created = await mutate<{ session: PiSession }>("create", "sessions", { title, scope: piScopeFromDraft(scope, allowedScope), shopSelection, ...(newSessionEngine === "codex" ? { engine: newSessionEngine } : {}), ...(draftFullAuto && isNetworkAdmin && !shopSelection ? { executionAuthorization: "full_auto" } : {}) });
       if (!created) return;
       id = created.session.id;
       selectSession(id);
@@ -1404,15 +1438,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     : status
       ? (status.requested && thinkingLevels.includes(status.requested) ? status.requested : "")
       : (draftThinking && thinkingLevels.includes(draftThinking) ? draftThinking : "");
+  const isSessionFullAuto = isNetworkAdmin && !detail?.session.shopSelection
+    && (detail ? detail.session.executionAuthorization === "full_auto" : draftFullAuto);
   const effectivePerm: AgentPermissionChoice = !status?.mode
     // Codex sessions never offer "plan" (contract 5.2); before a real
-    // status arrives, fall straight to "execute" instead of briefly showing
-    // agentPermPref's own default ("先计划后执行") for an option that isn't
-    // in the list.
-    ? (isCodexSession ? "execute" : agentPermPref)
+    // status arrives, fall straight to "execute" (or "full_auto") instead of
+    // briefly showing agentPermPref's own default ("先计划后执行").
+    ? (isSessionFullAuto ? "full_auto" : isCodexSession ? "execute" : agentPermPref)
     : status.mode === "plan"
       ? "plan"
-      : "execute";
+      : isSessionFullAuto
+        ? "full_auto"
+        : "execute";
   const modeValue = status?.transition && status.transition !== "stable" ? "切换中" : AGENT_PERM_LABELS[effectivePerm];
   // G4/G5 (coordinator review): mirrors the two backend rejections exactly
   // -- pi_native.authorize()'s plan-mode gate (kind="business") blocks these
@@ -1476,9 +1513,21 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         : status.workspaceStatus;
 
   const planModeNeedsSavedPlan = status?.mode === "plan" && !(status.planRevision && status.planRevision > 0);
-  const permissionControl = <ComposerPopover label="权限" value={modeValue} icon={<Icon name="shield" />} disabled={!writable} title={`智能体执行权限：${modeValue}`} align="left" compactLabel active={effectivePerm === "execute"} wide>
+  const canToggleFullAuto = isNetworkAdmin && !detail?.session.shopSelection && !planModeNeedsSavedPlan;
+  const permissionControl = <ComposerPopover
+    label="权限"
+    value={modeValue}
+    icon={<Icon name={effectivePerm === "full_auto" ? "bolt" : "shield"} />}
+    disabled={!writable || updatingAuth}
+    title={`智能体执行权限：${modeValue}`}
+    align="left"
+    compactLabel
+    active={effectivePerm === "execute" || effectivePerm === "full_auto"}
+    triggerClassName={effectivePerm === "full_auto" ? "is-full-auto" : ""}
+    wide
+  >
     {close => <>
-      <h4>智能体执行权限</h4>
+      <h4>当前会话执行权限</h4>
       <ComposerOptions
         label="执行权限"
         value={effectivePerm}
@@ -1487,16 +1536,44 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           ...(isCodexSession ? [] : [{ value: "plan", label: "先计划后执行", hint: "先生成可执行计划，经您确认后再执行", disabled: Boolean(status?.mode && status.transition !== "stable") }]),
           {
             value: "execute",
-            label: "授权内自动执行",
+            label: "授权内自动执行（默认安全档）",
             hint: planModeNeedsSavedPlan
               ? "当前处于计划模式且尚未生成可批准计划，请先由智能体保存计划后再批准执行"
-              : "在当前账号授权范围内自动执行只读分析、文件与工具步骤；业务写操作仍须逐笔预览确认",
+              : "自动执行只读分析、制表与文件步骤；系统单据写入与钉钉动作先生成待确认卡",
             disabled: Boolean(status?.mode && (status.transition !== "stable" || planModeNeedsSavedPlan)),
           },
+          ...(isNetworkAdmin ? [{
+            value: "full_auto",
+            label: "全程自动授权（免确认直写 · 本会话持续生效）",
+            hint: detail?.session.shopSelection
+              ? "限定单店铺环境不支持全程自动授权，请使用全店范围会话"
+              : planModeNeedsSavedPlan
+                ? "请先退出计划模式后再开启全程自动授权"
+                : "切换一次本会话持续生效：备货计划、运营工作计划、监控配置、抓数补跑及钉钉协同免确认一步落库；销售/财务/网店/ERP/库存快照等底层事实数据永久只读不可更改",
+            disabled: !canToggleFullAuto || Boolean(status?.mode && status.transition !== "stable"),
+          }] : []),
         ]}
         onSelect={value => {
           const next = value as AgentPermissionChoice;
+          if (next === "full_auto") {
+            setAgentPermPref("execute");
+            if (status && status.mode === "plan" && status.transition === "stable" && status.planRevision && status.planRevision > 0) {
+              void workspaceRef.current?.submit("mode_set", {
+                mode: "execute",
+                planRevision: status.planRevision,
+                modeRevision: status.modeRevision,
+                treeVersion: status.treeVersion,
+                ...(status.scopeSha256 ? { scopeSha256: status.scopeSha256 } : {}),
+              });
+            }
+            void setSessionExecutionAuthorization("full_auto");
+            close();
+            return;
+          }
           setAgentPermPref(next);
+          if (isSessionFullAuto) {
+            void setSessionExecutionAuthorization("execute");
+          }
           if (status && next !== status.mode && status.transition === "stable") {
             if (next === "plan") {
               void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
@@ -1514,7 +1591,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         }}
       />
       <div className="ai-composer-pop-foot">
-        <span>所有模式均受服务端权限校验，业务写操作须二次确认</span>
+        <span>{effectivePerm === "full_auto" ? "本会话持续生效 · 新建对话默认回落安全档 · 底层事实数据永久禁改" : "所有模式均受服务端权限校验，默认档写操作须二次确认"}</span>
       </div>
     </>}
   </ComposerPopover>;
@@ -1818,6 +1895,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         {detail && !frozen && !isCodexSession && (!shared || latest?.status === "succeeded") && <AiPiSkillDistillation key={`${storageKey}:${sessionId}`} operations={detail.operations} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} models={models} />}
         {detail && !frozen && <AiPiWorkspace ref={workspaceRef} sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !frozen} active={active} inView={inView} panel={shared ? "chat" : panel} onPanel={next => setPanel(shared ? "chat" : next)} onEditorText={value => { setDraft(value); setPanel("chat"); }} onModelChange={setModelId} onDraftSettled={clearSubmittedDraft} onStatus={setPiStatus} onOpenSession={selectSession} models={models} files={isCodexSession ? detail.files.filter(file => canReferencePiFile(file, detail)) : detail.files} parentSkills={latest?.skills} businessIntents={latest?.businessIntents} hideTopBar={shared} hideDiagnostics={shared || isCodexSession} />}
         {detail && !isCodexSession && <AiPiBusinessActions sessionId={sessionId} epoch={detail.session.epoch} generation={detail.session.generation} ownerKey={storageKey} writable={canWrite && storageReady && !forbidden && !["frozen", "revoked"].includes(detail.session.status)} active={active} inView={inView} />}
+        {isSessionFullAuto && !frozen && (
+          <div className="ai-full-auto-banner" role="status">
+            <span><strong>⚡ 当前会话已开启「全程自动授权」</strong> · 本会话持续生效，系统单据/监控配置/抓数补跑及钉钉协同免确认直通落库；<strong>底层销售/财务/网店/ERP/库存快照数据永久只读不可更改</strong>。</span>
+            <button type="button" className="ai-full-auto-banner-btn" disabled={!writable || updatingAuth} onClick={() => { void setSessionExecutionAuthorization("execute"); }}>切回需确认档</button>
+          </div>
+        )}
         <div className="ai-workbench-scroll" hidden={!shared && panel !== "chat"} ref={scroll}
           onWheel={event => { if (event.deltaY < 0) pinned.current = false; }}
           onTouchMove={() => { pinned.current = false; }}
@@ -1840,6 +1923,26 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
             <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} analysis={piAnalysisFor(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(renderAnalysisFencesToReadableMarkdown(eventText(item))).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
           </article>)}
+          {events.filter(item => item.type === "auto_action_executed").map(item => {
+            const d = item.data;
+            const summaryObj = (d.receiptSummary && typeof d.receiptSummary === "object") ? d.receiptSummary as Record<string, unknown> : {};
+            const objectUrl = typeof d.objectUrl === "string" && d.objectUrl.startsWith("/") ? d.objectUrl : "";
+            return <div key={`pi-auto-${item.eventSeq}`} className="ai-auto-receipt-card" role="status">
+              <div className="ai-auto-receipt-head">
+                <span className="ai-auto-receipt-badge">⚡ 全程自动授权 · 已自动落库</span>
+                <strong>{String(d.title || "系统业务动作")}</strong>
+                {typeof d.payloadDigest === "string" && d.payloadDigest && <code className="ai-auto-receipt-sha">SHA:{d.payloadDigest}</code>}
+              </div>
+              {typeof d.summary === "string" && d.summary && <p className="ai-auto-receipt-summary">{d.summary}</p>}
+              <div className="ai-auto-receipt-meta">
+                {typeof summaryObj.warehouse === "string" && summaryObj.warehouse && <span>仓库：<strong>{summaryObj.warehouse}</strong></span>}
+                {typeof summaryObj.buyer === "string" && summaryObj.buyer && <span>采购员：<strong>{summaryObj.buyer}</strong></span>}
+                {typeof summaryObj.importedCount === "number" && <span>写入品项：<strong>{summaryObj.importedCount} 项</strong></span>}
+                {typeof summaryObj.totalQuantity === "number" && <span>总数量：<strong>{summaryObj.totalQuantity} 件</strong></span>}
+                {objectUrl && <a className="ai-auto-receipt-link" href={objectUrl}>查看已落库单据 ↗</a>}
+              </div>
+            </div>;
+          })}
           {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial analysis={piLiveAnalysis} /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <PiFileDownload key={file.id} file={file}/>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}

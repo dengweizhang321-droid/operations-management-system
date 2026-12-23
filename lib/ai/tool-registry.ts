@@ -1,6 +1,15 @@
 import { startPiDatasetExport, getPiDatasetExport } from "@/lib/ai/pi-export-tools";
 import { callPiNativeTool } from "@/lib/ai/pi-native-tools";
 import { callPiNetworkTool } from "@/lib/ai/pi-network-tools";
+import {
+  callPiFullAutoTool,
+  EXECUTE_AUXILIARY_CONFIG_TOOL_NAME,
+  EXECUTE_INVENTORY_PLAN_TOOL_NAME,
+  EXECUTE_WORKFLOW_OPERATION_TOOL_NAME,
+  executeAuxiliaryConfigInputSchema,
+  executeInventoryPlanInputSchema,
+  executeWorkflowOperationInputSchema,
+} from "@/lib/ai/pi-full-auto-tools";
 import { readPiNetshopPage } from "@/lib/ai/pi-netshop-tools";
 import { preparePiBusinessAction, getPiBusinessAction, getPiBusinessOptions } from "@/lib/ai/pi-business-tools";
 import { readBusinessPromotionDispatchTool } from "@/lib/ai/business-promotion-dispatch-tools";
@@ -357,6 +366,66 @@ export const aiToolRegistry = [
     risk: "external_network", allowedRoles: ["admin"], scopePolicy: "unscoped_only",
     execution: { environment: "worker_inline", mode: "background_job", allowedSurfaces: ["pi_business"], timeoutMs: 30_000, maxResultCharacters: 8_000, maxCallsPerRequest: 4 },
     handler: (args, context) => callPiNetworkTool("image_generate", args, context),
+  },
+  {
+    name: EXECUTE_INVENTORY_PLAN_TOOL_NAME,
+    title: "执行备货计划与库存监控配置操作",
+    shortDescription: "超管专用：批量/单条新建或流转备货计划、发备货群通知@采购员、维护广东仓监控配置；全程授权下直通落库，严禁改库存底表。",
+    description: "仅无数据范围限制的超级管理员可用。支持批量（1-200项）或单条新建系统备货计划（指定仓库、采购员、运营负责人、品项数量、草稿/已确认状态）、流转备货计划状态、同步钉钉备货单、向「志高/特睿思备货计划群」发送汇总通知并@采购员，以及维护广东入仓监控型号/供应商/品类规则/观察名单与库存运营参数。绝不修改实时库存快照、库龄快照、入仓流水或ERP主档等底层事实数据。当前会话开启【全程自动授权】时免确认一步落库并返回单号；默认安全档下生成待确认草稿卡。",
+    inputSchema: executeInventoryPlanInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    risk: "write",
+    allowedRoles: ["admin"],
+    scopePolicy: "unscoped_only",
+    execution: {
+      environment: "worker_inline",
+      mode: "background_job",
+      allowedSurfaces: ["pi_business"],
+      timeoutMs: 30_000,
+      maxResultCharacters: 36_000,
+      maxCallsPerRequest: 12,
+    },
+    handler: (args, context) => callPiFullAutoTool(EXECUTE_INVENTORY_PLAN_TOOL_NAME, args, context),
+  },
+  {
+    name: EXECUTE_WORKFLOW_OPERATION_TOOL_NAME,
+    title: "执行运营事务、工作计划与新品跟进操作",
+    shortDescription: "超管专用：新建/更新工作计划、评论提醒、备货转采购事项、巡店记录与新品七阶段；全程授权下免确认直通落库。",
+    description: "仅无数据范围限制的超级管理员可用。支持新建或更新运营工作计划、追加任务评论/提醒、将已确认备货计划转为采购执行事项、新建/更新日常巡店与评价处理运营记录，以及新建/更新新品立项与七阶段进度。不触碰任何销售、财务、网店、ERP或库存底层事实数据。当前会话开启【全程自动授权】时免确认一步落库并返回对象ID与链接；默认安全档下生成待确认草稿卡。",
+    inputSchema: executeWorkflowOperationInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    risk: "write",
+    allowedRoles: ["admin"],
+    scopePolicy: "unscoped_only",
+    execution: {
+      environment: "worker_inline",
+      mode: "background_job",
+      allowedSurfaces: ["pi_business"],
+      timeoutMs: 30_000,
+      maxResultCharacters: 36_000,
+      maxCallsPerRequest: 12,
+    },
+    handler: (args, context) => callPiFullAutoTool(EXECUTE_WORKFLOW_OPERATION_TOOL_NAME, args, context),
+  },
+  {
+    name: EXECUTE_AUXILIARY_CONFIG_TOOL_NAME,
+    title: "执行系统辅助配置与模板维护操作",
+    shortDescription: "超管专用：维护客服自动分析开关、新品周报配置、产品线与工作模板；不改底层事实数据，全程授权下直通落库。",
+    description: "仅无数据范围限制的超级管理员可用。支持维护客服自动分析设置、新品周报配置、产品线及工作模板等非底层事实类辅助配置。绝不修改原始客服聊天记录、销售、财务、网店或库存底表。当前会话开启【全程自动授权】时免确认一步落库；默认安全档下生成待确认草稿卡。",
+    inputSchema: executeAuxiliaryConfigInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    risk: "write",
+    allowedRoles: ["admin"],
+    scopePolicy: "unscoped_only",
+    execution: {
+      environment: "worker_inline",
+      mode: "background_job",
+      allowedSurfaces: ["pi_business"],
+      timeoutMs: 30_000,
+      maxResultCharacters: 36_000,
+      maxCallsPerRequest: 8,
+    },
+    handler: (args, context) => callPiFullAutoTool(EXECUTE_AUXILIARY_CONFIG_TOOL_NAME, args, context),
   },
   {
     name: "get_pi_netshop_performance_page", title: "分页读取网店商品与推广表现",

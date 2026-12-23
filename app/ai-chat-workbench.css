@@ -379,6 +379,20 @@
 .ai-composer-ctl { position:relative; display:inline-flex; }
 .ai-composer-trigger { display:inline-flex; align-items:center; gap:5px; border:0; background:transparent; color:var(--color-text-secondary); font-size:12px; padding:4px 8px; height:28px; border-radius:7px; white-space:nowrap; transition:background .12s ease,color .12s ease; }
 .ai-composer-trigger:hover:not(:disabled),.ai-composer-trigger[aria-expanded=true],.ai-composer-trigger.is-active { background:#eef3f0; color:var(--color-brand); }
+.ai-composer-trigger.is-full-auto { background:#dcfce7; color:#166534; border:1px solid #86efac; font-weight:600; }
+.ai-composer-trigger.is-full-auto:hover:not(:disabled),.ai-composer-trigger.is-full-auto[aria-expanded=true] { background:#bbf7d0; color:#14532d; }
+.ai-composer-trigger.is-full-auto .ai-composer-trigger-value { color:#166534; font-weight:600; }
+.ai-full-auto-banner { margin:8px 16px 0; padding:7px 12px; border-radius:10px; border:1px solid #86efac; background:#ecfdf3; color:#14532d; font-size:12px; line-height:1.5; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.ai-full-auto-banner-btn { border:1px solid #86efac; background:#fff; color:#166534; border-radius:6px; padding:2px 9px; font-size:11.5px; font-weight:500; cursor:pointer; white-space:nowrap; }
+.ai-full-auto-banner-btn:hover:not(:disabled) { background:#dcfce7; }
+.ai-auto-receipt-card { margin:10px 0; padding:12px 14px; border-radius:10px; border:1px solid #86efac; border-left:4px solid #16a34a; background:#f7fdf9; display:grid; gap:6px; font-size:12.5px; color:var(--color-text-primary); }
+.ai-auto-receipt-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.ai-auto-receipt-badge { font-size:11px; font-weight:600; padding:2px 8px; border-radius:999px; background:#dcfce7; color:#166534; border:1px solid #86efac; }
+.ai-auto-receipt-sha { font-size:11px; color:var(--color-text-muted); background:#fff; border:1px solid #dce5df; border-radius:5px; padding:1px 6px; }
+.ai-auto-receipt-summary { margin:0; font-size:12px; color:var(--color-text-secondary); }
+.ai-auto-receipt-meta { display:flex; align-items:center; gap:12px; flex-wrap:wrap; font-size:12px; color:var(--color-text-secondary); }
+.ai-auto-receipt-link { color:#166534; font-weight:600; text-decoration:none; margin-left:auto; }
+.ai-auto-receipt-link:hover { text-decoration:underline; }
 .ai-composer-trigger-value { color:var(--color-brand); font-weight:500; }
 /* G6/A (reviewer finding): the merged model+thinking trigger shows
    "模型名 · 档位" with no length cap -- unlike every other compactLabel

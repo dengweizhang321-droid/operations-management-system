@@ -29,15 +29,20 @@ type Turn = { id: string; operation?: PiOperation; events: PiEvent[]; capacityRe
 
 const text = (e: PiEvent) => typeof e.data.text === "string" ? e.data.text : "";
 const terminal = new Set(["failed", "cancelled", "canceled", "aborted", "unknown", "frozen"]);
-const skip = new Set(["provider_text_delta", "provider_text_end", "text_delta", "session_created", "user_message"]);
+const skip = new Set(["provider_text_delta", "provider_text_end", "text_delta", "session_created", "user_message", "authorization_changed"]);
 const recordTitles: Record<string, string> = {
   status: "状态", error: "执行异常", usage: "用量", file_ready: "文件就绪",
   agent_settled: "执行结束", workspace_ui: "工作区", skills_loaded: "技能已加载",
+  auto_action_executed: "全程授权自动落库", authorization_changed: "授权模式切换",
 };
 const titles: Record<string, string> = {
   request_codex_erp_dataset: "申请 ERP 销售核对", request_codex_dataset: "申请授权数据集", check_codex_dataset: "核对数据集状态",
   get_pi_netshop_performance_page: "分页读取网店商品与推广表现",
   web_search: "搜索公开资料", web_fetch: "读取网页", image_generate: "生成图片",
+  execute_inventory_plan_action: "执行备货计划与库存监控操作",
+  execute_workflow_operation_action: "执行运营事务与工作计划操作",
+  execute_auxiliary_config_action: "执行系统辅助配置操作",
+  prepare_dingtalk_action_draft: "执行钉钉与系统受控动作",
   run_pandas_analysis: "计算数据", get_data_freshness: "核对数据截止日", get_sales_summary: "查询销售汇总", get_inventory_health: "查询库存健康",
   get_sales_category_analysis: "查看品类分析", query_system_dataset: "读取业务数据", describe_system_datasets: "核对可用字段",
   get_system_dataset_records: "读取逐行记录", get_sales_analysis_records: "读取销售明细", get_sales_shop_detail: "查询店铺销售",
@@ -85,7 +90,7 @@ export function collectCodexTurns(events: PiEvent[], operations: PiOperation[]):
   const turns = new Map<string, Turn>();
   const ops = new Map(operations.map(op => [op.id, op]));
   for (const event of events) {
-    if (event.type === "session_created") continue;
+    if (event.type === "session_created" || event.type === "authorization_changed") continue;
     const id = event.operationId || `event-${event.eventSeq}`;
     if (!turns.has(id)) turns.set(id, {id, operation: ops.get(id), events: []});
     turns.get(id)!.events.push(event);
@@ -405,7 +410,8 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
   const error = operation?.errorCode || String(latestError?.data.code ?? latestError?.data.errorCode ?? "");
   const explanation = providerFailure(error, latestError?.data.responseDiagnostics) ?? (error === "ai_cancellation_check_unavailable" ? "" : failure(error) || (error && /^[a-z][a-z0-9_]{0,80}$/.test(error) ? error : ""));
   const notices = entries.filter(({event}) =>
-    !processTypes.has(event.type) && !["assistant_message","notice","artifact_status","file_ready"].includes(event.type));
+    !processTypes.has(event.type) && !["assistant_message","notice","artifact_status","file_ready","auto_action_executed"].includes(event.type));
+  const autoReceipts = entries.filter(({event}) => event.type === "auto_action_executed").map(({event}) => event);
   if (!user.length && !entries.length && !preview) return null;
   if (!events[0]?.operationId && !user.length && !replies.length && !preview) {
     return <div className="cx-comment"><Entry item={events[0]!} isCodex /></div>;
@@ -460,6 +466,30 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
         {(pending || (stopped && !target)) && <CodexCheckpoints events={events} interrupted={stopped}
           onContinue={caughtUp && status === "unknown" && error === "provider_error" &&
             session?.activeOperationId === turn.id ? onContinue : undefined}/>}
+        {autoReceipts.map(receiptEvent => {
+          const d = receiptEvent.data;
+          const summaryObj = (d.receiptSummary && typeof d.receiptSummary === "object") ? d.receiptSummary as Record<string, unknown> : {};
+          const objectUrl = typeof d.objectUrl === "string" && d.objectUrl.startsWith("/") ? d.objectUrl : "";
+          return <div key={`auto-rcpt-${receiptEvent.eventSeq}`} className="ai-auto-receipt-card" role="status">
+            <div className="ai-auto-receipt-head">
+              <span className="ai-auto-receipt-badge">⚡ 全程自动授权 · 已自动落库</span>
+              <strong>{String(d.title || "系统业务动作")}</strong>
+              {typeof d.payloadDigest === "string" && d.payloadDigest && <code className="ai-auto-receipt-sha">SHA:{d.payloadDigest}</code>}
+            </div>
+            {typeof d.summary === "string" && d.summary && <p className="ai-auto-receipt-summary">{d.summary}</p>}
+            <div className="ai-auto-receipt-meta">
+              {typeof summaryObj.warehouse === "string" && summaryObj.warehouse && <span>仓库：<strong>{summaryObj.warehouse}</strong></span>}
+              {typeof summaryObj.buyer === "string" && summaryObj.buyer && <span>采购员：<strong>{summaryObj.buyer}</strong></span>}
+              {typeof summaryObj.importedCount === "number" && <span>写入品项：<strong>{summaryObj.importedCount} 项</strong></span>}
+              {typeof summaryObj.totalQuantity === "number" && <span>总数量：<strong>{summaryObj.totalQuantity} 件</strong></span>}
+              {typeof summaryObj.updatedCount === "number" && <span>更新条数：<strong>{summaryObj.updatedCount} 条</strong></span>}
+              {typeof summaryObj.taskId === "string" && summaryObj.taskId && <span>计划 ID：<code>{summaryObj.taskId}</code></span>}
+              {typeof summaryObj.planId === "string" && summaryObj.planId && <span>备货单 ID：<code>{summaryObj.planId}</code></span>}
+              {typeof summaryObj.targetGroupName === "string" && summaryObj.targetGroupName && <span>通知群：<strong>{summaryObj.targetGroupName}</strong></span>}
+              {objectUrl && <a className="ai-auto-receipt-link" href={objectUrl}>查看已落库单据 ↗</a>}
+            </div>
+          </div>;
+        })}
         <TurnFiles actions={actions} files={outputs} title="本轮生成"/>
         {caughtUp && !pending && (firstAction || outputs.length > 0) && <div className="cx-outcome">
           {settled && <strong>{outcome}</strong>}

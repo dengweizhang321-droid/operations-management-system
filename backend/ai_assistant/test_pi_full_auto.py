@@ -1,0 +1,168 @@
+"""Unit tests for session-level full-auto execution authorization & governed write tools."""
+from __future__ import annotations
+
+import json
+from unittest import mock
+
+from django.test import TestCase
+
+from . import pi_codex, pi_full_auto, pi_service, tests
+from .pi_models import PiEvent, PiOperation, PiSession
+from .policy import AiError
+from .project_models import AiConfirmedActionDraft
+
+
+class PiFullAutoAuthorizationTests(TestCase):
+    user = tests.AiDomainTests.user
+
+    def setUp(self):
+        tests.AiDomainTests.setUp(self)
+        self.admin = self.user("admin@example.invalid", "admin", None)
+        self.scoped_admin = self.user(
+            "scoped@example.invalid",
+            "admin",
+            {"warehouses": ["广东仓"], "channels": [], "platforms": []},
+        )
+        self.operator = self.user("op@example.invalid", "operator", None)
+
+    def _create_codex_session(self, principal=None, **extra):
+        actor = principal or self.admin
+        res = pi_service.create_session(
+            {"clientRequestId": f"req-{extra.get('tag', '1')}", "engine": "codex", **({k: v for k, v in extra.items() if k != "tag"})},
+            actor,
+        )
+        return PiSession.objects.get(pk=res["session"]["id"]), res["session"]
+
+    def test_session_authorization_persists_and_restricts_to_l1_admin(self):
+        session, rec = self._create_codex_session(self.admin, tag="persist")
+        self.assertEqual(rec["executionAuthorization"], "execute")
+
+        updated = pi_service.rename_session(session.id, {"executionAuthorization": "full_auto"}, self.admin)
+        self.assertEqual(updated["session"]["executionAuthorization"], "full_auto")
+        self.assertEqual(pi_full_auto.session_authorization(session), "full_auto")
+        self.assertTrue(PiEvent.objects.filter(session=session, event_type="authorization_changed").exists())
+
+        reverted = pi_service.rename_session(session.id, {"executionAuthorization": "execute"}, self.admin)
+        self.assertEqual(reverted["session"]["executionAuthorization"], "execute")
+
+        # Non-admin and scoped admin cannot enable full_auto
+        with self.assertRaises(AiError):
+            self._create_codex_session(self.operator, tag="op", executionAuthorization="full_auto")
+        with self.assertRaises(AiError):
+            self._create_codex_session(self.scoped_admin, tag="scoped", executionAuthorization="full_auto")
+
+    def test_create_session_with_full_auto_persists_immediately(self):
+        session, rec = self._create_codex_session(self.admin, tag="create-fa", executionAuthorization="full_auto")
+        self.assertEqual(rec["executionAuthorization"], "full_auto")
+        self.assertEqual(pi_full_auto.session_authorization(session), "full_auto")
+
+    def test_run_command_draft_mode_vs_full_auto_and_idempotency(self):
+        session, _ = self._create_codex_session(self.admin, tag="run-cmd", executionAuthorization="execute")
+        op_exec = PiOperation.objects.create(
+            id="pi-op-exec-1",
+            session=session,
+            client_request_id="c-exec-1",
+            request_digest="d1",
+            epoch=1,
+            generation=1,
+            seq=1,
+            actor_role="admin",
+            scope_json="null",
+            payload_json=json.dumps({"engine": "codex", "message": "建备货单"}),
+        )
+
+        # In default execute mode, calling write tool creates a pending draft (no loopback write)
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload") as mocked_dispatch:
+            draft_res = pi_full_auto.run_command(
+                "execute_inventory_plan_action",
+                {
+                    "subAction": "batch_create_plans",
+                    "title": "广东仓 1 项测试备货单",
+                    "warehouse": "广东仓",
+                    "buyer": "梁家明",
+                    "items": [{"productCode": "ZG-TEST-01", "plannedQuantity": 10}],
+                },
+                op_exec,
+                self.admin,
+                "req-draft-1",
+            )
+            mocked_dispatch.assert_not_called()
+        self.assertTrue(draft_res["ok"])
+        self.assertFalse(draft_res["autoExecuted"])
+        self.assertEqual(draft_res["mode"], "draft_confirmation_required")
+        self.assertTrue(draft_res["confirmCode"])
+
+        op_exec.status = "succeeded"
+        op_exec.save(update_fields=["status"])
+
+        # In full_auto mode, executes immediately, emits auto_action_executed, and deduplicates replay
+        op_fa = PiOperation.objects.create(
+            id="pi-op-fa-2",
+            session=session,
+            client_request_id="c-fa-2",
+            request_digest="d2",
+            epoch=1,
+            generation=1,
+            seq=2,
+            actor_role="admin",
+            scope_json="null",
+            payload_json=json.dumps({"engine": "codex", "message": "直接建备货单", "fullAuto": True}),
+        )
+        fake_receipt = (
+            {
+                "channel": "inventory_writer_hmac",
+                "actionKind": "inventory_plan_action",
+                "result": {
+                    "ok": True,
+                    "importedCount": 1,
+                    "totalQuantity": 10,
+                    "warehouse": "广东仓",
+                    "buyer": "梁家明",
+                    "planIds": ["plan-001"],
+                    "objectUrl": "/?module=inventory&view=plan",
+                },
+            },
+            None,
+        )
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=fake_receipt) as mocked_dispatch:
+            args = {
+                "subAction": "batch_create_plans",
+                "title": "广东仓 1 项测试备货单",
+                "warehouse": "广东仓",
+                "buyer": "梁家明",
+                "items": [{"productCode": "ZG-TEST-01", "plannedQuantity": 10}],
+            }
+            first = pi_full_auto.run_command("execute_inventory_plan_action", args, op_fa, self.admin, "req-fa-1")
+            second = pi_full_auto.run_command("execute_inventory_plan_action", args, op_fa, self.admin, "req-fa-2")
+            self.assertEqual(mocked_dispatch.call_count, 1)
+
+        self.assertTrue(first["ok"])
+        self.assertTrue(first["autoExecuted"])
+        self.assertFalse(first["replayed"])
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(
+            AiConfirmedActionDraft.objects.filter(action_kind="inventory_plan_action", status="executed").count(),
+            1,
+        )
+        self.assertTrue(
+            PiEvent.objects.filter(session=session, operation=op_fa, event_type="auto_action_executed").exists()
+        )
+
+    def test_codex_subagent_strips_full_auto_write_tools(self):
+        tools = [
+            {
+                "type": "namespace",
+                "name": pi_codex.CODEX_MCP_NAMESPACE,
+                "tools": [
+                    {"type": "function", "name": "get_inventory_health"},
+                    {"type": "function", "name": "execute_inventory_plan_action"},
+                    {"type": "function", "name": "execute_workflow_operation_action"},
+                    {"type": "function", "name": "execute_auxiliary_config_action"},
+                    {"type": "function", "name": "prepare_dingtalk_action_draft"},
+                ],
+            }
+        ]
+        stripped = pi_codex._strip_network_tools(tools)
+        remaining = [t["name"] for t in stripped[0]["tools"]]
+        self.assertEqual(remaining, ["get_inventory_health"])
